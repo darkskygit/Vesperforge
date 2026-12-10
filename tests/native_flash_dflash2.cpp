@@ -1,0 +1,1133 @@
+// Synthetic GPU parity and unit suite for Flash DFlash2 verification, tap capture and sentinel.
+// Build on macOS (Apple silicon) with MLX_ROOT set:
+//   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -Itests \
+//     -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
+//     native/deepseek41.cpp native/bailing.cpp native/inkling2.cpp native/ernie55.cpp \
+//     tests/native_flash_dflash2.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     -lmlx -lobjc -framework Foundation -framework Metal -framework Accelerate \
+//     -framework CoreFoundation -framework CoreGraphics -framework ImageIO \
+//     -o target/native_flash_dflash2
+
+#include "text.cpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+const mlx::core::array& vf_vision_embedding_array(const void*) {
+    throw std::logic_error("no vision embeddings in this test");
+}
+
+namespace {
+
+namespace mx = mlx::core;
+using vf::Array;
+using vf::Quant;
+using vf::Weights;
+using namespace vf::dflash2;
+using namespace vf::flash_dflash2;
+
+int failures = 0;
+
+#define CHECK(cond, ...)                                                     \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            ++failures;                                                      \
+            std::printf("FAIL %s:%d: ", __FILE__, __LINE__);                 \
+            std::printf(__VA_ARGS__);                                        \
+            std::printf("\n");                                               \
+            throw std::runtime_error("test assertion failed");               \
+        }                                                                    \
+    } while (0)
+
+uint64_t mismatches(const Array& actual, const Array& expected) {
+    if (actual.shape() != expected.shape() || actual.dtype() != expected.dtype()) {
+        return ~uint64_t{0};
+    }
+    auto a = mx::contiguous(actual);
+    auto b = mx::contiguous(expected);
+    mx::eval(a, b);
+    const auto item = a.itemsize();
+    const auto* ap = a.data<uint8_t>();
+    const auto* bp = b.data<uint8_t>();
+    if (std::memcmp(ap, bp, a.nbytes()) == 0) {
+        return 0;
+    }
+    uint64_t count = 0;
+    for (size_t offset = 0; offset < a.nbytes(); offset += item) {
+        count += std::memcmp(ap + offset, bp + offset, item) != 0;
+    }
+    return count;
+}
+
+Array normal(const mx::Shape& shape, uint64_t seed, float scale, mx::Dtype dtype = mx::bfloat16) {
+    auto x = mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed));
+    x = mx::astype(x, dtype);
+    mx::eval(x);
+    return x;
+}
+
+void affine(Weights& w, const std::string& name, const mx::Shape& shape, int group, int bits,
+            uint64_t seed, float scale = 0.02f) {
+    auto dense = mx::random::normal(shape, mx::bfloat16, 0.0f, scale, mx::random::key(seed));
+    auto packed = mx::quantize(dense, group, bits);
+    mx::eval(packed);
+    w.overrides.insert_or_assign(name, Quant{group, bits});
+    w.tensors.insert_or_assign(name + ".weight", packed[0]);
+    w.tensors.insert_or_assign(name + ".scales", packed[1]);
+    w.tensors.insert_or_assign(name + ".biases", packed[2]);
+}
+
+void dense(Weights& w, const std::string& name, Array value) {
+    w.tensors.insert_or_assign(name, std::move(value));
+}
+
+struct Geo {
+    int hidden, rank, q_heads, value_heads, experts, top_k, inner, ple_width;
+};
+
+constexpr Geo qwen4_geo{2048, 256, 16, 32, 256, 8, 512, 128};
+constexpr int trunk_layers = 4;
+constexpr uint32_t eos_token = 248046;
+
+void hyper_connection(Weights& w, const std::string& prefix, const Geo& g, bool inject, uint64_t seed) {
+    const int width = 4 * g.hidden;
+    dense(w, prefix + ".hc_norm.weight", normal({width}, seed, 0.1f));
+    affine(w, prefix + ".input_mix_weight_down", {g.rank, width}, 64, 8, seed + 1, 0.02f);
+    affine(w, prefix + ".input_mix_weight_up", {width, g.rank}, 64, 8, seed + 2, 0.05f);
+    if (inject) {
+        affine(w, prefix + ".block_inject_weight", {4, width}, 64, 8, seed + 3, 0.02f);
+    }
+}
+
+void moe_layer(Weights& w, const std::string& prefix, const Geo& g, int shared_group, uint64_t seed) {
+    const auto mlp = prefix + ".mlp";
+    dense(w, mlp + ".gate.weight", normal({g.experts, g.hidden}, seed, 0.03f));
+    affine(w, mlp + ".switch_mlp.gate_proj", {g.experts, g.inner, g.hidden}, 64, 4, seed + 1);
+    affine(w, mlp + ".switch_mlp.up_proj", {g.experts, g.inner, g.hidden}, 64, 4, seed + 2);
+    affine(w, mlp + ".switch_mlp.down_proj", {g.experts, g.hidden, g.inner}, 64, 4, seed + 3);
+    affine(w, mlp + ".shared_expert.gate_proj", {g.inner, g.hidden}, shared_group, 8, seed + 4);
+    affine(w, mlp + ".shared_expert.up_proj", {g.inner, g.hidden}, shared_group, 8, seed + 5);
+    affine(w, mlp + ".shared_expert.down_proj", {g.hidden, g.inner}, shared_group, 8, seed + 6);
+    affine(w, mlp + ".shared_expert_gate", {1, g.hidden}, 64, 8, seed + 7, 0.05f);
+}
+
+void gdn_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto name = prefix + ".linear_attn";
+    const int value_width = g.value_heads * 128;
+    const int channels = 2 * 16 * 128 + value_width;
+    affine(w, name + ".in_proj_qkv", {channels, g.hidden}, 64, 8, seed);
+    affine(w, name + ".in_proj_z", {value_width, g.hidden}, 64, 8, seed + 1);
+    affine(w, name + ".in_proj_a", {g.value_heads, g.hidden}, 64, 8, seed + 2);
+    affine(w, name + ".in_proj_b", {g.value_heads, g.hidden}, 64, 8, seed + 3);
+    affine(w, name + ".out_proj", {g.hidden, value_width}, 64, 8, seed + 4);
+    dense(w, name + ".conv1d.weight", normal({channels, 4, 1}, seed + 5, 0.3f));
+    dense(w, name + ".A_log", normal({g.value_heads}, seed + 6, 0.5f, mx::float32));
+    dense(w, name + ".dt_bias", normal({g.value_heads}, seed + 7, 0.5f));
+    dense(w, name + ".norm.weight", mx::astype(mx::add(normal({128}, seed + 8, 0.1f), Array(1.0f)),
+                                               mx::bfloat16));
+}
+
+void qsa_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto name = prefix + ".self_attn";
+    affine(w, name + ".q_proj", {2 * g.q_heads * 256, g.hidden}, 64, 8, seed);
+    affine(w, name + ".k_proj", {512, g.hidden}, 64, 8, seed + 1);
+    affine(w, name + ".v_proj", {512, g.hidden}, 64, 8, seed + 2);
+    affine(w, name + ".o_proj", {g.hidden, g.q_heads * 256}, 64, 8, seed + 3);
+    dense(w, name + ".q_norm.weight", normal({256}, seed + 4, 0.1f));
+    dense(w, name + ".k_norm.weight", normal({256}, seed + 5, 0.1f));
+    affine(w, name + ".indexer.index_qk_proj", {640, g.hidden}, 64, 8, seed + 6, 0.03f);
+    dense(w, name + ".indexer.q_layernorm.weight", normal({128}, seed + 7, 0.1f));
+    dense(w, name + ".indexer.k_layernorm.weight", normal({128}, seed + 8, 0.1f));
+}
+
+void ple_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto ple = prefix + ".ple.";
+    const int width = 4 * g.hidden;
+    affine(w, ple + "key_proj", {width, g.hidden}, 64, 8, seed);
+    affine(w, ple + "value_proj", {g.hidden, g.hidden}, 64, 8, seed + 1);
+    for (const auto* leaf : {"norm_key.weight", "norm_query.weight", "norm_conv.weight"}) {
+        dense(w, ple + leaf, normal({width}, seed + 2, 0.1f));
+        ++seed;
+    }
+    dense(w, ple + "conv1d.weight", normal({width, 4, 1}, seed + 5, 0.3f));
+    const auto embedding = ple + "ple_embedding";
+    const int64_t multipliers[] = {1000003, 2000029, 3000017};
+    std::vector<int64_t> sizes, offsets;
+    int64_t rows = 0;
+    for (int head = 0; head < 16; ++head) {
+        sizes.push_back(997 + 13 * head);
+        offsets.push_back(rows);
+        rows += sizes.back();
+    }
+    dense(w, embedding + ".layer_multipliers", Array(multipliers, {3}, mx::int64));
+    dense(w, embedding + ".ngram_heads_vocab_sizes", Array(sizes.data(), {16}, mx::int64));
+    dense(w, embedding + ".ngram_heads_offsets", Array(offsets.data(), {16}, mx::int64));
+    dense(w, embedding + ".weight_scale", Array(1.0f, mx::bfloat16));
+    const int shard_rows = static_cast<int>(((rows + 511) / 512 * 512) / 128);
+    for (int shard = 0; shard < 128; ++shard) {
+        affine(w, embedding + ".ngram_embedding.shards." + std::to_string(shard),
+               {shard_rows, g.ple_width}, 32, 4, seed + 100 + shard, 0.5f);
+    }
+}
+
+void build_qwen4_trunk_without_mtp(vf::Model& model, const Geo& g) {
+    auto& w = model.weights;
+    affine(w, vf::embedding_name, {vf::vocabulary, g.hidden}, 64, 8, 11, 0.5f);
+    affine(w, vf::head_name, {vf::vocabulary, g.hidden}, 64, 4, 12, 0.03f);
+    hyper_connection(w, vf::mixer_name, g, false, 20);
+    for (int i = 0; i < trunk_layers; ++i) {
+        const auto prefix = "language_model.model.layers." + std::to_string(i);
+        const uint64_t seed = 1000 + 100 * i;
+        hyper_connection(w, prefix + ".attn_hyper_connection", g, true, seed);
+        hyper_connection(w, prefix + ".mlp_hyper_connection", g, true, seed + 10);
+        if (i % 4 == 3) {
+            qsa_layer(w, prefix, g, seed + 20);
+        } else {
+            gdn_layer(w, prefix, g, seed + 20);
+        }
+        if (i == 1) {
+            ple_layer(w, prefix, g, seed + 40);
+        }
+        moe_layer(w, prefix, g, 128, seed + 60);
+        mx::synchronize();
+        mx::clear_cache();
+    }
+}
+
+std::shared_ptr<DFlash2Model> make_synthetic_dflash2_model(
+    int hidden_size, int num_layers, int block_size, int sliding_window,
+    int vocab_size, std::vector<int> target_layers, DraftQuant quant, uint64_t seed) {
+    DFlash2Config cfg;
+    cfg.num_hidden_layers = num_layers;
+    cfg.block_size = block_size;
+    cfg.hidden_size = hidden_size;
+    cfg.intermediate_size = hidden_size;
+    cfg.num_attention_heads = std::max(4, hidden_size / 128);
+    cfg.num_key_value_heads = std::max(2, cfg.num_attention_heads / 4);
+    cfg.head_dim = hidden_size / cfg.num_attention_heads;
+    if (cfg.head_dim < 32 || (cfg.head_dim % 2) != 0) {
+        cfg.head_dim = 64;
+    }
+    cfg.sliding_window = sliding_window;
+    cfg.conv_kernel_size = 2;
+    cfg.conv_group_size = 16;
+    cfg.selector_rank = 32;
+    cfg.selector_top_k = 16;
+    cfg.vocab_size = vocab_size;
+    cfg.valid_vocab_size = vocab_size;
+    cfg.mask_token_id = 1;
+    cfg.rope_theta = 10000000.0f;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.max_position_embeddings = 1048576;
+    cfg.is_causal = true;
+    cfg.target_layer_ids = std::move(target_layers);
+    cfg.tap_adapter = TapAdapter::NextLayerHcAttnMixed;
+    cfg.validate();
+
+    const int D = cfg.hidden_size;
+    const int I = cfg.intermediate_size;
+    auto pos_bf16 = [&](int size, uint64_t s) {
+        return mx::astype(mx::add(normal({size}, s, 0.1f, mx::float32), Array(1.0f)), mx::bfloat16);
+    };
+    std::unordered_map<std::string, Array> t;
+    t.emplace("fc.weight", normal({D, cfg.tap_in_dim()}, seed + 1, 0.08f));
+    t.emplace("hidden_norm.weight", pos_bf16(D, seed + 2));
+    t.emplace("norm.weight", pos_bf16(D, seed + 3));
+    t.emplace("candidate_selector.hidden_projection.weight", normal({cfg.selector_rank, D}, seed + 4, 0.1f));
+    t.emplace("candidate_selector.predecessor_codebook", normal({cfg.vocab_size, cfg.selector_rank}, seed + 5, 0.1f));
+    t.emplace("candidate_selector.successor_codebook", normal({cfg.vocab_size, cfg.selector_rank}, seed + 6, 0.1f));
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        const uint64_t sb = seed + 100ULL * static_cast<uint64_t>(l + 1);
+        t.emplace(p + "input_layernorm.weight", pos_bf16(D, sb + 1));
+        t.emplace(p + "attention_conv.base_kernel", normal({2, cfg.conv_kernel_size, D}, sb + 2, 0.15f));
+        t.emplace(p + "attention_conv.kernel_projection.weight", normal({cfg.conv_proj_dim(), D}, sb + 3, 0.1f));
+        t.emplace(p + "self_attn.q_proj.weight", normal({cfg.q_dim(), D}, sb + 4, 0.1f));
+        t.emplace(p + "self_attn.k_proj.weight", normal({cfg.kv_dim(), D}, sb + 5, 0.1f));
+        t.emplace(p + "self_attn.v_proj.weight", normal({cfg.kv_dim(), D}, sb + 6, 0.1f));
+        t.emplace(p + "self_attn.o_proj.weight", normal({D, cfg.q_dim()}, sb + 7, 0.1f));
+        t.emplace(p + "self_attn.q_norm.weight", pos_bf16(cfg.head_dim, sb + 8));
+        t.emplace(p + "self_attn.k_norm.weight", pos_bf16(cfg.head_dim, sb + 9));
+        t.emplace(p + "post_attention_layernorm.weight", pos_bf16(D, sb + 10));
+        t.emplace(p + "mlp_conv.base_kernel", normal({2, cfg.conv_kernel_size, D}, sb + 11, 0.15f));
+        t.emplace(p + "mlp_conv.kernel_projection.weight", normal({cfg.conv_proj_dim(), D}, sb + 12, 0.1f));
+        t.emplace(p + "mlp.gate_proj.weight", normal({I, D}, sb + 13, 0.08f));
+        t.emplace(p + "mlp.up_proj.weight", normal({I, D}, sb + 14, 0.08f));
+        t.emplace(p + "mlp.down_proj.weight", normal({D, I}, sb + 15, 0.08f));
+    }
+    return std::make_shared<DFlash2Model>(DFlash2Model::load(cfg, t, quant));
+}
+
+void check_array(const std::optional<Array>& a, const std::optional<Array>& b, const char* name) {
+    if (a.has_value() != b.has_value()) {
+        CHECK(false, "%s presence differs", name);
+    }
+    if (a && mismatches(*a, *b) != 0) {
+        auto diff = mx::max(mx::abs(mx::subtract(mx::astype(*a, mx::float32),
+                                                 mx::astype(*b, mx::float32))));
+        mx::eval(diff);
+        CHECK(false, "%s differs (max_abs=%g)", name, static_cast<double>(diff.item<float>()));
+    }
+}
+
+void check_attention_cache(const vf::AttentionCache& a, const vf::AttentionCache& b) {
+    CHECK(a.kv_length == b.kv_length && a.max_capacity == b.max_capacity, "K/V bounds differ");
+    if (a.kv_length > 0) {
+        const auto prefix = [](const Array& x, int length) {
+            return mx::slice(x, {0, 0, 0}, {x.shape(0), length, x.shape(2)});
+        };
+        CHECK(mismatches(prefix(*a.keys, a.kv_length), prefix(*b.keys, b.kv_length)) == 0, "keys differ");
+        CHECK(mismatches(prefix(*a.values, a.kv_length), prefix(*b.values, b.kv_length)) == 0, "values differ");
+    }
+    check_array(a.conv_tail, b.conv_tail, "conv_tail");
+    check_array(a.recurrent, b.recurrent, "recurrent");
+    check_array(a.index_tail, b.index_tail, "index_tail");
+    check_array(a.index_tail_positions, b.index_tail_positions, "index_tail_positions");
+    CHECK(a.index_keys.has_value() == b.index_keys.has_value(), "index bank presence differs");
+    if (a.index_keys && b.index_keys) {
+        CHECK(mismatches(vf::attention_detail::index_prefix(a),
+                         vf::attention_detail::index_prefix(b)) == 0, "index bank differs");
+    }
+    CHECK(a.qk_scales.has_value() == b.qk_scales.has_value(), "Q/K scales presence differs");
+    if (a.qk_scales && b.qk_scales) {
+        CHECK(a.qk_scales->size() == b.qk_scales->size(), "Q/K scales size differs");
+        for (size_t n = 0; n < a.qk_scales->size(); ++n) {
+            check_array((*a.qk_scales)[n], (*b.qk_scales)[n], "qk_scale");
+        }
+    }
+}
+
+void check_trunk_state(const vf::Session& a, const vf::Session& b) {
+    CHECK(a.layers.size() == b.layers.size(), "layer count mismatch");
+    for (size_t i = 0; i < a.layers.size(); ++i) {
+        check_attention_cache(a.layers[i].attention, b.layers[i].attention);
+        const auto& pa = a.layers[i].ple;
+        const auto& pb = b.layers[i].ple;
+        CHECK(pa.token_history == pb.token_history &&
+              pa.hash_tables.has_value() == pb.hash_tables.has_value(), "PLE state differs");
+        check_array(pa.conv_tail, pb.conv_tail, "PLE conv_tail");
+    }
+}
+
+void check_dflash_state_equal(const DFlash2State& a, const DFlash2State& b) {
+    CHECK(a.committed_length() == b.committed_length() && a.valid_count == b.valid_count &&
+          a.write_cursor == b.write_cursor, "DFlash2State cursors differ");
+    CHECK(a.recent_positions(a.valid_count) == b.recent_positions(b.valid_count),
+          "DFlash2State recent_positions differ");
+    for (int l = 0; l < a.num_layers; ++l) {
+        CHECK(mismatches(a.slice_ring(a.ring_k[static_cast<size_t>(l)], a.valid_count),
+                         b.slice_ring(b.ring_k[static_cast<size_t>(l)], b.valid_count)) == 0,
+              "DFlash2State ring_k differs at layer %d", l);
+        CHECK(mismatches(a.slice_ring(a.ring_v[static_cast<size_t>(l)], a.valid_count),
+                         b.slice_ring(b.ring_v[static_cast<size_t>(l)], b.valid_count)) == 0,
+              "DFlash2State ring_v differs at layer %d", l);
+    }
+}
+
+std::vector<int32_t> positions(int first, int count) {
+    std::vector<int32_t> p;
+    p.reserve(static_cast<size_t>(count) * 3u);
+    for (int i = 0; i < count; ++i) {
+        p.insert(p.end(), 3, first + i);
+    }
+    return p;
+}
+
+std::vector<uint32_t> make_prompt(int length, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> ids(static_cast<size_t>(length));
+    for (auto& id : ids) {
+        id = rng() % 248000u;
+    }
+    ids[static_cast<size_t>(length / 3)] = eos_token;
+    return ids;
+}
+
+void test_clamp_even_verify_rows() {
+    const std::array<int, 11> budgets{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 100};
+    const std::array<int, 4> blocks{2, 4, 8, 16};
+    for (int b : blocks) {
+        for (int rem : budgets) {
+            const int expected = (rem <= 1) ? 0 : (std::min({b, rem, 8}) & ~1);
+            CHECK(clamp_even_verify_rows(b, rem) == expected,
+                  "clamp_even_verify_rows(%d, %d) mismatch", b, rem);
+        }
+    }
+    CHECK(clamp_even_verify_rows(0, 10) == 0, "block_size 0 must return 0");
+    CHECK(clamp_even_verify_rows(1, 10) == 0, "block_size 1 must return 0");
+    CHECK(clamp_even_verify_rows(3, 5) == 2, "odd block_size 3 with budget 5 must clamp to 2");
+    std::cout << "[PASS] test_clamp_even_verify_rows\n";
+}
+
+void test_sentinel_ema_circuit_breaker_and_recovery() {
+    FlashDFlash2Sentinel s;
+    CHECK(std::abs(s.ema_accept_len - 2.0) < 1e-9 && !s.disabled && s.should_use_draft(),
+          "initial sentinel state mismatch");
+
+    // Warmup of 7 low steps must not disable.
+    for (int i = 0; i < 7; ++i) {
+        s.observe_step(1);
+        CHECK(!s.disabled && s.should_use_draft(), "sentinel disabled before warmup completed");
+    }
+    // Step 8..10 build low streak 1..3 while EMA < 1.35, still enabled.
+    for (int i = 0; i < 3; ++i) {
+        s.observe_step(1);
+        CHECK(s.ema_accept_len < s.disable_threshold && !s.disabled && s.low_streak == i + 1,
+              "unexpected low_streak progression");
+    }
+    // High accept resets streak.
+    s.observe_step(8);
+    CHECK(s.ema_accept_len >= s.disable_threshold && s.low_streak == 0 && !s.disabled,
+          "streak must reset when EMA recovers above threshold");
+
+    // Drive EMA below threshold again and hit 4 consecutive low steps.
+    for (int i = 0; i < 20 && !s.disabled; ++i) {
+        s.observe_step(1);
+    }
+    CHECK(s.disabled && !s.should_use_draft(), "sentinel failed to trip after 4 low steps");
+
+    // Cooldown of 64 plain decode tokens.
+    for (int t = 1; t <= 63; ++t) {
+        s.observe_plain_decode(1);
+        CHECK(s.disabled && !s.should_use_draft(), "probe allowed before 64 cooldown tokens");
+    }
+    s.observe_plain_decode(1);
+    CHECK(s.disabled && s.should_use_draft(), "probe must be allowed at 64 cooldown tokens");
+
+    // Failed probe keeps disabled and resets cooldown.
+    s.observe_step(1);
+    CHECK(s.disabled && !s.should_use_draft() && s.cooldown_tokens == 0,
+          "failed probe must reset cooldown and stay disabled");
+
+    s.observe_plain_decode(64);
+    CHECK(s.should_use_draft(), "second probe must open after 64 plain tokens");
+
+    // Successful probe recovers EMA >= 1.35 and re-enables drafting.
+    s.observe_step(8);
+    CHECK(!s.disabled && s.low_streak == 0 && s.should_use_draft() &&
+          s.ema_accept_len >= s.disable_threshold,
+          "successful probe must re-enable sentinel");
+
+    // Re-trip down near EMA=1.0 and verify a 2-token probe (1 accepted draft) recovers immediately.
+    for (int i = 0; i < 30; ++i) {
+        if (s.disabled) {
+            s.observe_plain_decode(64);
+        }
+        s.observe_step(1);
+    }
+    CHECK(s.disabled && s.ema_accept_len < 1.1, "expected low EMA near 1.0");
+    s.observe_plain_decode(64);
+    s.observe_step(2);
+    CHECK(!s.disabled && s.low_streak == 0 && s.should_use_draft() &&
+          s.ema_accept_len >= 2.0,
+          "2-token probe must immediately re-enable sentinel and lift EMA");
+
+    s.reset();
+    CHECK(!s.disabled && s.steps_observed == 0 && std::abs(s.ema_accept_len - 2.0) < 1e-9,
+          "sentinel reset failed");
+    std::cout << "[PASS] test_sentinel_ema_circuit_breaker_and_recovery\n";
+}
+
+void test_tap_buffer_1m_window_and_hc_paths(vf::Model& shared_model,
+                                           const std::shared_ptr<DFlash2Model>& dflash_q4) {
+    // Part 1: 8-chunk simulated long prefill (total 20000, sliding_window 64).
+    const int D = 64;
+    const int win = 64;
+    const int total = 20000;
+    auto dmodel = make_synthetic_dflash2_model(D, 1, 8, win, 64, {1, 3, 5}, DraftQuant::Bf16, 700);
+    FlashDFlash2TapBuffer buf(dmodel->config, 8);
+    CHECK(buf.attn_layer_to_slot.at(2) == 0 && buf.attn_layer_to_slot.at(4) == 1 &&
+          buf.attn_layer_to_slot.at(6) == 2, "attn_layer_to_slot mapping mismatch");
+
+    // Out-of-bounds target_layer_id + 1 must be rejected.
+    bool threw = false;
+    try {
+        auto bad_cfg = dmodel->config;
+        bad_cfg.target_layer_ids = {1, 7};
+        FlashDFlash2TapBuffer bad_buf(bad_cfg, 8);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw, "lid + 1 == num_model_layers must throw");
+
+    const std::array<std::pair<int, int>, 8> chunks{{
+        {0, 3000}, {3000, 3000}, {6000, 3000}, {9000, 3000},
+        {12000, 3000}, {15000, 4900}, {19900, 64}, {19964, 36}
+    }};
+    std::vector<Array> ref_slots;
+    for (int s = 0; s < 3; ++s) {
+        ref_slots.push_back(normal({win, D}, 8100ULL + static_cast<uint64_t>(s), 0.25f));
+    }
+
+    const Array skipped_dummy = mx::zeros({3000, D}, mx::bfloat16);
+    for (size_t c = 0; c < 6; ++c) {
+        for (int lid : {2, 4, 6}) {
+            buf.observe_prefill_mixed(lid, skipped_dummy, chunks[c].first, total);
+        }
+        CHECK(buf.empty() && buf.buffered_rows(0) == 0,
+              "early chunks before win_start must not allocate or buffer taps");
+    }
+
+    // Chunks 6 and 7 overlap [19936, 20000).
+    for (int s = 0; s < 3; ++s) {
+        const int lid = dmodel->config.target_layer_ids[static_cast<size_t>(s)] + 1;
+        // Chunk 6: [19900, 19964), tail rows [36, 64) map to ref_slots[s][0..28).
+        Array c6 = mx::concatenate({mx::zeros({36, D}, mx::bfloat16),
+                                    mx::slice(ref_slots[static_cast<size_t>(s)], {0, 0}, {28, D})}, 0);
+        buf.observe_prefill_mixed(lid, c6, chunks[6].first, total);
+        CHECK(buf.buffered_rows(s) == 28, "chunk 6 tail count mismatch");
+
+        // Chunk 7: [19964, 20000), rows [0, 36) map to ref_slots[s][28..64).
+        Array c7 = mx::slice(ref_slots[static_cast<size_t>(s)], {28, 0}, {64, D});
+        buf.observe_prefill_mixed(lid, c7, chunks[7].first, total);
+        CHECK(buf.buffered_rows(s) == 64, "chunk 7 tail count mismatch");
+    }
+
+    auto st_buf = dmodel->create_state();
+    auto st_ref = dmodel->create_state();
+    buf.flush_to_state(*dmodel, st_buf);
+    CHECK(buf.empty(), "flush_to_state must clear tap buffer");
+    CHECK(st_buf.committed_length() == 20000 && st_buf.valid_count == 64,
+          "flushed state length mismatch");
+    const auto pos = st_buf.recent_positions(64);
+    for (int i = 0; i < 64; ++i) {
+        CHECK(pos[static_cast<size_t>(i)] == 19936 + i, "recent_positions mismatch");
+    }
+    Array ref_concat = mx::concatenate(ref_slots, -1);
+    dmodel->commit_context(st_ref, ref_concat, 19936);
+    check_dflash_state_equal(st_buf, st_ref);
+    Array embed = normal({64, D}, 8200, 0.2f);
+    Array lm_w = normal({64, D}, 8201, 0.2f);
+    const auto p_full = dmodel->propose_block_with_weight(st_buf, 5u, embed, lm_w);
+    CHECK(p_full.draft_tokens == dmodel->propose_block_with_weight(st_ref, 5u, embed, lm_w).draft_tokens,
+          "1M tail tap proposal mismatch");
+    std::vector<int32_t> blk_ids(static_cast<size_t>(dmodel->config.block_size), dmodel->config.mask_token_id);
+    blk_ids[0] = 5;
+    Array blk_embeds = mx::take(embed, Array(blk_ids.data(), {dmodel->config.block_size}, mx::int32), 0);
+    const auto p_emb = dmodel->propose_block_with_embeddings(st_buf, 5u, blk_embeds, [&](const Array& h) {
+        return mx::matmul(mx::astype(h, mx::float32), mx::transpose(mx::astype(lm_w, mx::float32)));
+    });
+    CHECK(p_emb.draft_tokens == p_full.draft_tokens, "propose_block_with_embeddings mismatch");
+
+    // Part 2: 0-ULP NextLayerHcAttnMixed parity across hc_bulk_prefill_layer, flash_hc_v2 and hc_block.
+    auto run_hc_path_check = [&](bool batch_defaults, bool decoding_step, int rows) {
+        shared_model.scoped_batch_defaults = batch_defaults;
+        vf::Session sess(shared_model, 256);
+        sess.attach_flash_dflash2(dflash_q4);
+        const auto ids = make_prompt(rows, 4242);
+        const auto pos_ids = positions(0, rows);
+        uint32_t tok = 0;
+
+        // Run direct reference of the layer-by-layer HC path alongside forward().
+        vf::Session ref_sess(shared_model, 256);
+        auto rx = vf::embedding(shared_model.weights, ids, {}, vf::embedding_name, vf::streams);
+        const Array rpos(pos_ids.data(), {rows, 3}, mx::int32);
+        const bool use_bulk = !decoding_step && rows >= 64 &&
+            vf::flash_hc_bulk::available(shared_model.scoped_batch_defaults, shared_model.width());
+        const bool use_hv2 = decoding_step && rows == 1 &&
+            vf::flash_hc_v2::enabled(shared_model.scoped_batch_defaults);
+        const bool use_cross = use_hv2 && vf::flash_hc_v2::cross_write_enabled(shared_model.scoped_batch_defaults);
+        vf::HcResidual carry;
+        std::vector<Array> direct_taps;
+        for (int i = 0; i < trunk_layers; ++i) {
+            const auto& layer = shared_model.layers[static_cast<size_t>(i)];
+            const auto& prefix = layer.prefix;
+            if (layer.has_ple) {
+                vf::flush_hc_residual(rx, carry);
+                rx = rx + vf::ple(shared_model.weights, prefix, rx, ids, shared_model.eos,
+                                  ref_sess.layers[static_cast<size_t>(i)].ple,
+                                  shared_model.ple_source(static_cast<size_t>(i)), decoding_step);
+            }
+            const auto attn_p = prefix + ".attn_hyper_connection";
+            const auto mlp_p = prefix + ".mlp_hyper_connection";
+            const auto r_attn = [&](const Array& mixed) {
+                if (i >= 1 && i <= 3) {
+                    direct_taps.push_back(mixed);
+                }
+                return vf::attention(shared_model.weights, prefix, layer.linear, mixed, rpos,
+                                     ref_sess.layers[static_cast<size_t>(i)].attention,
+                                     shared_model.rotary, decoding_step && rows == 1);
+            };
+            const auto r_mlp = [&](const Array& mixed) {
+                return vf::moe(shared_model, prefix + ".mlp", mixed,
+                               (decoding_step && rows == 1) ? &ref_sess.layers[static_cast<size_t>(i)].decode_moe : nullptr);
+            };
+            if (use_bulk) {
+                rx = vf::hc_bulk_prefill_layer(shared_model.weights, attn_p, mlp_p, std::move(rx),
+                                               r_attn, r_mlp, &carry, true, i + 1 < trunk_layers);
+            } else if (use_hv2) {
+                std::optional<vf::flash_hc_v2::Result> fa;
+                if (carry) {
+                    const vf::flash_hc_v2::ResidualWrite aw{carry->first, carry->second};
+                    fa = vf::flash_hc_v2::project(shared_model.weights, attn_p, rx, true, &aw);
+                } else {
+                    fa = vf::flash_hc_v2::project(shared_model.weights, attn_p, rx, true);
+                }
+                CHECK(fa.has_value(), "flash_hc_v2 attn project must succeed");
+                if (carry) {
+                    rx = fa->residual;
+                    carry.reset();
+                }
+                auto br = r_attn(fa->mixed);
+                const vf::flash_hc_v2::ResidualWrite mw{br, fa->injection};
+                auto fm = vf::flash_hc_v2::project(shared_model.weights, mlp_p, rx, true, &mw);
+                CHECK(fm.has_value(), "flash_hc_v2 mlp project must succeed");
+                auto mo = r_mlp(fm->mixed);
+                if (use_cross) {
+                    rx = fm->residual;
+                    carry.emplace(std::move(mo), fm->injection);
+                } else {
+                    rx = vf::hc_write(fm->residual, mo, fm->injection);
+                }
+            } else {
+                vf::flush_hc_residual(rx, carry);
+                rx = vf::hc_block(shared_model.weights, attn_p, rx, r_attn);
+                rx = vf::hc_block(shared_model.weights, mlp_p, rx, r_mlp);
+            }
+            mx::eval(rx);
+        }
+        auto direct_state = dflash_q4->create_state();
+        dflash_q4->commit_context(direct_state, mx::concatenate(direct_taps, -1), 0);
+
+        vf::forward(sess, ids, pos_ids.data(), {}, {}, vf::vocabulary, &tok, decoding_step);
+        check_dflash_state_equal(sess.flash_dflash2->state, direct_state);
+    };
+
+    run_hc_path_check(true, false, 64);
+    run_hc_path_check(false, false, 64);
+    run_hc_path_check(true, true, 1);
+    run_hc_path_check(false, true, 1);
+
+    // Part 3: prefill_flash_cohort tap capture parity (1-view 0-ULP vs forward, 2-view vs unattached cohort).
+    {
+        shared_model.scoped_batch_defaults = true;
+        const auto ids0 = make_prompt(96, 5101);
+        const auto ids1 = make_prompt(80, 5102);
+        const auto pos0 = positions(0, 96);
+        const auto pos1 = positions(0, 80);
+
+        vf::Session single0(shared_model, 256);
+        vf::Session single1(shared_model, 256);
+        single0.attach_flash_dflash2(dflash_q4);
+        single1.attach_flash_dflash2(dflash_q4);
+        uint32_t s_seed0 = 0, s_seed1 = 0;
+        vf::forward(single0, ids0, pos0.data(), {}, {}, vf::vocabulary, &s_seed0, false);
+        vf::forward(single1, ids1, pos1.data(), {}, {}, vf::vocabulary, &s_seed1, false);
+
+        // 1-view cohort must match single-session forward() 0-ULP in both trunk and DFlash2State.
+        vf::Session solo0(shared_model, 256);
+        solo0.attach_flash_dflash2(dflash_q4);
+        solo0.flash_dflash2->set_expected_prompt_tokens(96);
+        const std::array<VfCohortSegment, 1> solo_segs{{
+            {&solo0, ids0.data(), pos0.data(), static_cast<uint32_t>(ids0.size()), vf_cohort_emit_seed},
+        }};
+        std::array<uint32_t, 1> solo_seeds{};
+        vf::prefill_cohort(shared_model, solo_segs, solo_seeds);
+        CHECK(solo_seeds[0] == s_seed0 && solo0.flash_dflash2->expected_prompt_tokens == 0,
+              "1-view cohort seed/expected_prompt_tokens mismatch");
+        check_trunk_state(solo0, single0);
+        check_dflash_state_equal(solo0.flash_dflash2->state, single0.flash_dflash2->state);
+
+        // 2-view cohort with flash_dflash2 attached must match unattached 2-view cohort 0-ULP.
+        vf::Session coh0_ref(shared_model, 256);
+        vf::Session coh1_ref(shared_model, 256);
+        const std::array<VfCohortSegment, 2> ref_segs{{
+            {&coh0_ref, ids0.data(), pos0.data(), static_cast<uint32_t>(ids0.size()), vf_cohort_emit_seed},
+            {&coh1_ref, ids1.data(), pos1.data(), static_cast<uint32_t>(ids1.size()), vf_cohort_emit_seed},
+        }};
+        std::array<uint32_t, 2> ref_seeds{};
+        vf::prefill_cohort(shared_model, ref_segs, ref_seeds);
+
+        vf::Session coh0(shared_model, 256);
+        vf::Session coh1(shared_model, 256);
+        coh0.attach_flash_dflash2(dflash_q4);
+        coh1.attach_flash_dflash2(dflash_q4);
+        coh0.flash_dflash2->set_expected_prompt_tokens(96);
+        coh1.flash_dflash2->set_expected_prompt_tokens(80);
+        const std::array<VfCohortSegment, 2> segs{{
+            {&coh0, ids0.data(), pos0.data(), static_cast<uint32_t>(ids0.size()), vf_cohort_emit_seed},
+            {&coh1, ids1.data(), pos1.data(), static_cast<uint32_t>(ids1.size()), vf_cohort_emit_seed},
+        }};
+        std::array<uint32_t, 2> c_seeds{};
+        vf::prefill_cohort(shared_model, segs, c_seeds);
+        CHECK(c_seeds[0] == ref_seeds[0] && c_seeds[1] == ref_seeds[1] &&
+              c_seeds[0] == s_seed0 && c_seeds[1] == s_seed1, "cohort seed mismatch");
+        CHECK(coh0.flash_dflash2->expected_prompt_tokens == 0 &&
+              coh1.flash_dflash2->expected_prompt_tokens == 0,
+              "cohort prefill must clear completed expected_prompt_tokens");
+        check_trunk_state(coh0, coh0_ref);
+        check_trunk_state(coh1, coh1_ref);
+        CHECK(coh0.flash_dflash2->state.committed_length() == 96 &&
+              coh1.flash_dflash2->state.committed_length() == 80 &&
+              coh0.flash_dflash2->state.recent_positions(coh0.flash_dflash2->state.valid_count) ==
+                  single0.flash_dflash2->state.recent_positions(single0.flash_dflash2->state.valid_count) &&
+              coh1.flash_dflash2->state.recent_positions(coh1.flash_dflash2->state.valid_count) ==
+                  single1.flash_dflash2->state.recent_positions(single1.flash_dflash2->state.valid_count),
+              "2-view cohort DFlash2State positions mismatch");
+        CHECK(vf::propose_flash_dflash2(coh0, c_seeds[0], 96) &&
+              vf::propose_flash_dflash2(coh1, c_seeds[1], 80),
+              "propose after 2-view cohort prefill failed");
+    }
+
+    mx::synchronize();
+    mx::clear_cache();
+    std::cout << "[PASS] test_tap_buffer_1m_window_and_hc_paths\n";
+}
+
+void test_qwen4_e2e_verify_and_bit_exact_parity(vf::Model& model,
+                                                 const std::shared_ptr<DFlash2Model>& dflash_model) {
+    model.scoped_batch_defaults = true;
+    CHECK(!model.flash_mtp.has_value(), "model must not carry built-in flash_mtp");
+
+    // Verify attach_flash_dflash2 rejects vocab mismatch fail-fast.
+    {
+        auto bad_vocab = make_synthetic_dflash2_model(
+            qwen4_geo.hidden, 1, 8, 2048, 128, {0, 1, 2}, DraftQuant::Q4, 9201);
+        vf::Session tmp(model, 512);
+        bool threw_vocab = false;
+        try {
+            tmp.attach_flash_dflash2(bad_vocab);
+        } catch (const std::invalid_argument&) {
+            threw_vocab = true;
+        }
+        CHECK(threw_vocab, "attach_flash_dflash2 must reject mismatched vocab_size");
+    }
+
+    // Verify attaching external flash_dflash2 invalidates built-in flash_mtp and reset() keeps it disabled.
+    {
+        vf::Session tmp(model, 4096);
+        tmp.flash_mtp.emplace(4096);
+        CHECK(tmp.flash_mtp->valid, "flash_mtp must start valid");
+        tmp.attach_flash_dflash2(dflash_model);
+        CHECK(!tmp.flash_mtp->valid && tmp.flash_dflash2 && tmp.flash_dflash2->valid,
+              "attaching flash_dflash2 must invalidate built-in flash_mtp");
+        tmp.reset();
+        CHECK(!tmp.flash_mtp->valid && tmp.flash_dflash2->valid,
+              "session.reset() must reset flash_dflash2 and keep flash_mtp invalidated");
+
+        // Verify vf_text_mtp_enable invalidates flash_dflash2 (mutual exclusion).
+        model.mtp_requested = true;
+        model.flash_mtp.emplace(vf::flash_mtp::Layout{"mtp", "mtp.layers.0", "mtp.hyper_connection_mixer", qwen4_geo.top_k});
+        char mtp_err[256]{};
+        CHECK(vf_text_mtp_enable(&tmp, mtp_err, sizeof(mtp_err)) == 0, "vf_text_mtp_enable failed: %s", mtp_err);
+        CHECK(!tmp.flash_dflash2->valid && tmp.flash_mtp && tmp.flash_mtp->valid,
+              "vf_text_mtp_enable must invalidate flash_dflash2");
+        model.flash_mtp.reset();
+        model.mtp_requested = false;
+    }
+
+    const int prompt_len = 2100;
+    const auto prompt_ids = make_prompt(prompt_len, 1);
+
+    auto run_prefill = [&](vf::Session& s) {
+        uint32_t seed = 0;
+        for (int start = 0; start < prompt_len; start += 1024) {
+            const int count = std::min(1024, prompt_len - start);
+            const auto pos = positions(start, count);
+            const bool last = start + count == prompt_len;
+            vf::forward(s, {prompt_ids.data() + start, static_cast<size_t>(count)}, pos.data(),
+                        {}, {}, vf::vocabulary, last ? &seed : nullptr, false);
+        }
+        return seed;
+    };
+
+    std::vector<uint32_t> greedy;
+    {
+        vf::Session oracle(model, 2560);
+        const uint32_t oracle_seed = run_prefill(oracle);
+        greedy.push_back(oracle_seed);
+        for (int i = 0; i < 64; ++i) {
+            const auto pos = positions(prompt_len + i, 1);
+            uint32_t next = 0;
+            vf::forward(oracle, {&greedy.back(), 1}, pos.data(), {}, {}, vf::vocabulary, &next, true);
+            greedy.push_back(next);
+        }
+    }
+    mx::synchronize();
+    mx::clear_cache();
+
+    vf::Session ref(model, 2560);
+    vf::Session subj(model, 2560);
+    subj.attach_flash_dflash2(dflash_model);
+    subj.flash_dflash2->set_expected_prompt_tokens(prompt_len);
+
+    const uint32_t ref_seed = run_prefill(ref);
+    const uint32_t subj_seed = run_prefill(subj);
+    CHECK(ref_seed == greedy[0] && ref_seed == subj_seed, "prefill seed mismatch");
+    CHECK(subj.flash_dflash2->state.committed_length() == prompt_len &&
+          subj.flash_dflash2->expected_prompt_tokens == 0,
+          "DFlash2State committed_length mismatch or expected_prompt_tokens not cleared after prefill");
+    check_trunk_state(subj, ref);
+
+    auto advance_ref = [&](int start_idx, int count) {
+        for (int k = 0; k < count; ++k) {
+            const int idx = start_idx + k;
+            const auto pos = positions(prompt_len + idx, 1);
+            uint32_t next = 0;
+            vf::forward(ref, {&greedy[static_cast<size_t>(idx)], 1}, pos.data(),
+                        {}, {}, vf::vocabulary, &next, true);
+            CHECK(next == greedy[static_cast<size_t>(idx + 1)], "ref diverged from oracle");
+        }
+    };
+
+    int at = 0;
+    std::vector<uint32_t> committed;
+
+    // 1. Test first step with empty pending_draft (falls back to 1 plain decode and proposes next).
+    vf::verify_flash_dflash2_step(subj, greedy[static_cast<size_t>(at)], prompt_len + at, 32, committed);
+    CHECK(committed.size() == 1 && committed[0] == greedy[static_cast<size_t>(at + 1)],
+          "initial fallback step mismatch");
+    CHECK(subj.flash_dflash2->has_pending_draft(prompt_len + at + 1) &&
+          subj.flash_dflash2->pending_draft.size() == 7,
+          "propose_block did not generate B-1 = 7 draft tokens");
+    advance_ref(at, 1);
+    at += 1;
+    check_trunk_state(subj, ref);
+
+    // 2. Test rows = 2, 4, 6, 8 across full accept, partial accept, full reject (count = 1),
+    //    and odd budgets (3, 5, 7 -> 2, 4, 6 rows) and budget = 1.
+    struct VerifyCase {
+        int draft_len;
+        int match_count;
+        int budget;
+        int expected_rows;
+        int expected_count;
+    };
+    const std::array<VerifyCase, 11> cases{{
+        {1, 1, 32, 2, 2},   // rows=2 full accept
+        {1, 0, 32, 2, 1},   // rows=2 full reject
+        {3, 3, 32, 4, 4},   // rows=4 full accept
+        {3, 1, 32, 4, 2},   // rows=4 partial accept
+        {3, 0, 32, 4, 1},   // rows=4 full reject
+        {5, 5, 32, 6, 6},   // rows=6 full accept
+        {5, 2, 32, 6, 3},   // rows=6 partial accept
+        {7, 7, 32, 8, 8},   // rows=8 full accept
+        {7, 4, 32, 8, 5},   // rows=8 partial accept
+        {7, 7, 5,  4, 4},   // odd budget 5 -> 4 rows
+        {7, 7, 3,  2, 2},   // odd budget 3 -> 2 rows
+    }};
+    for (const auto& vc : cases) {
+        auto& df = *subj.flash_dflash2;
+        df.pending_draft.clear();
+        for (int j = 0; j < vc.draft_len; ++j) {
+            const uint32_t tok = (j < vc.match_count)
+                ? greedy[static_cast<size_t>(at + 1 + j)]
+                : (greedy[static_cast<size_t>(at + 1 + j)] + 1u) % vf::vocabulary;
+            df.pending_draft.push_back(tok);
+        }
+        df.pending_position = prompt_len + at;
+        const int prev_pos = df.state.committed_length();
+        vf::verify_flash_dflash2_step(subj, greedy[static_cast<size_t>(at)],
+                                      prompt_len + at, vc.budget, committed);
+        CHECK(static_cast<int>(committed.size()) == vc.expected_count,
+              "verify count mismatch: got %zu expected %d", committed.size(), vc.expected_count);
+        for (int k = 0; k < vc.expected_count; ++k) {
+            CHECK(committed[static_cast<size_t>(k)] == greedy[static_cast<size_t>(at + 1 + k)],
+                  "verified token %d mismatch", k);
+        }
+        CHECK(df.state.committed_length() == prev_pos + vc.expected_count,
+              "DFlash2State committed_length must advance only by accepted count");
+        advance_ref(at, vc.expected_count);
+        at += vc.expected_count;
+        check_trunk_state(subj, ref);
+    }
+
+    // Odd budget = 7 -> 6 rows, and budget = 1 -> 1 row plain decode.
+    {
+        auto& df = *subj.flash_dflash2;
+        df.pending_draft.clear();
+        for (int j = 0; j < 7; ++j) {
+            df.pending_draft.push_back(greedy[static_cast<size_t>(at + 1 + j)]);
+        }
+        df.pending_position = prompt_len + at;
+        vf::verify_flash_dflash2_step(subj, greedy[static_cast<size_t>(at)],
+                                      prompt_len + at, 7, committed);
+        CHECK(committed.size() == 6, "odd budget 7 must verify 6 rows");
+        advance_ref(at, 6);
+        at += 6;
+        check_trunk_state(subj, ref);
+
+        vf::verify_flash_dflash2_step(subj, greedy[static_cast<size_t>(at)],
+                                      prompt_len + at, 1, committed);
+        CHECK(committed.size() == 1 && committed[0] == greedy[static_cast<size_t>(at + 1)],
+              "budget 1 must fall back to 1-token decode");
+        advance_ref(at, 1);
+        at += 1;
+        check_trunk_state(subj, ref);
+    }
+
+    // 3. In-block EOS truncation (row 1 hits stop_id in a 4-row verify, then row 0 hits stop_id).
+    for (int stop_offset : {2, 1}) {
+        auto& df = *subj.flash_dflash2;
+        subj.stop_ids = {greedy[static_cast<size_t>(at + stop_offset)]};
+        df.pending_draft = {
+            greedy[static_cast<size_t>(at + 1)],
+            greedy[static_cast<size_t>(at + 2)],
+            greedy[static_cast<size_t>(at + 3)],
+        };
+        df.pending_position = prompt_len + at;
+        const int prev_pos = df.state.committed_length();
+        vf::verify_flash_dflash2_step(subj, greedy[static_cast<size_t>(at)],
+                                      prompt_len + at, 16, committed);
+        CHECK(static_cast<int>(committed.size()) == stop_offset,
+              "EOS truncation expected %d tokens, got %zu", stop_offset, committed.size());
+        CHECK(committed.back() == subj.stop_ids[0], "EOS token mismatch");
+        CHECK(df.pending_draft.empty() && df.pending_position == -1,
+              "must not draft past EOS");
+        CHECK(df.state.committed_length() == prev_pos + stop_offset,
+              "DFlash2State committed_length mismatch on EOS truncation");
+        advance_ref(at, stop_offset);
+        at += stop_offset;
+        check_trunk_state(subj, ref);
+        subj.stop_ids.clear();
+    }
+
+    // 4. Non-finite logits rollback (poison row 0 and row 2).
+    {
+        constexpr uint32_t poisoned = 248111;
+        const auto scales_name = std::string(vf::embedding_name) + ".scales";
+        const auto orig_scales = model.weights.get(scales_name);
+        auto poison = mx::slice_update(
+            orig_scales,
+            mx::full({1, orig_scales.shape(1)}, std::numeric_limits<float>::quiet_NaN(), orig_scales.dtype()),
+            {poisoned, 0}, {poisoned + 1, orig_scales.shape(1)});
+        mx::eval(poison);
+        model.weights.tensors.insert_or_assign(scales_name, poison);
+
+        auto& df = *subj.flash_dflash2;
+        const auto stats_before = df.stats;
+        const int dpos_before = df.state.committed_length();
+        const double ema_before = df.sentinel.ema_accept_len;
+        for (bool poison_row0 : {true, false}) {
+            df.pending_draft = {
+                greedy[static_cast<size_t>(at + 1)],
+                poison_row0 ? greedy[static_cast<size_t>(at + 2)] : poisoned,
+                greedy[static_cast<size_t>(at + 3)],
+            };
+            df.pending_position = prompt_len + at;
+            bool threw_nf = false;
+            try {
+                vf::verify_flash_dflash2_step(
+                    subj, poison_row0 ? poisoned : greedy[static_cast<size_t>(at)],
+                    prompt_len + at, 16, committed);
+            } catch (const vf::NonFiniteMtpLogits&) {
+                threw_nf = true;
+            }
+            CHECK(threw_nf && committed.empty(), "non-finite verify must throw and commit 0 tokens");
+            CHECK(df.pending_draft.empty() && df.pending_position == -1,
+                  "non-finite verify must clear pending draft");
+            CHECK(df.state.committed_length() == dpos_before &&
+                  df.stats.verify_steps == stats_before.verify_steps &&
+                  df.stats.committed == stats_before.committed &&
+                  std::abs(df.sentinel.ema_accept_len - ema_before) < 1e-12,
+                  "non-finite verify polluted DFlash2State, Stats or Sentinel");
+            check_trunk_state(subj, ref);
+        }
+        model.weights.tensors.insert_or_assign(scales_name, orig_scales);
+
+        // Verify recovery step after non-finite rollback remains 0-ULP bit-identical.
+        CHECK(vf::propose_flash_dflash2(subj, greedy[static_cast<size_t>(at)], prompt_len + at),
+              "propose after non-finite rollback failed");
+        df.pending_draft[0] = greedy[static_cast<size_t>(at + 1)];
+        vf::verify_flash_dflash2_step(subj, greedy[static_cast<size_t>(at)],
+                                      prompt_len + at, 16, committed);
+        CHECK(!committed.empty() && committed[0] == greedy[static_cast<size_t>(at + 1)],
+              "post-nonfinite recovery mismatch");
+        advance_ref(at, static_cast<int>(committed.size()));
+        at += static_cast<int>(committed.size());
+        check_trunk_state(subj, ref);
+    }
+
+    // 5. Sentinel circuit breaker end-to-end check inside verify_flash_dflash2_step.
+    {
+        auto& df = *subj.flash_dflash2;
+        df.sentinel.reset();
+        df.sentinel.min_warmup_steps = 2;
+        df.sentinel.low_streak_limit = 2;
+        df.sentinel.probe_cooldown_tokens = 4;
+        // Trip the sentinel with repeated full rejections (count = 1).
+        for (int k = 0; k < 10 && !df.sentinel.disabled; ++k) {
+            df.pending_draft = {(greedy[static_cast<size_t>(at + 1)] + 1u) % vf::vocabulary};
+            df.pending_position = prompt_len + at;
+            vf::verify_flash_dflash2_step(subj, greedy[static_cast<size_t>(at)],
+                                          prompt_len + at, 16, committed);
+            CHECK(committed.size() == 1 && committed[0] == greedy[static_cast<size_t>(at + 1)],
+                  "rejection step mismatch");
+            advance_ref(at, 1);
+            at += 1;
+        }
+        CHECK(df.sentinel.disabled, "sentinel should disable after low-acceptance streak");
+        const uint64_t dis_before = df.stats.sentinel_disabled_steps;
+        for (int k = 0; k < 4; ++k) {
+            vf::verify_flash_dflash2_step(subj, greedy[static_cast<size_t>(at)],
+                                          prompt_len + at, 16, committed);
+            CHECK(committed.size() == 1 && committed[0] == greedy[static_cast<size_t>(at + 1)],
+                  "disabled fallback decode mismatch");
+            advance_ref(at, 1);
+            at += 1;
+        }
+        CHECK(df.stats.sentinel_disabled_steps == dis_before + 4,
+              "sentinel_disabled_steps counter mismatch");
+        CHECK(df.has_pending_draft(prompt_len + at),
+              "probe draft must be armed after probe_cooldown_tokens plain decodes");
+        check_trunk_state(subj, ref);
+    }
+
+    // 6. Multi-turn continuation (Turn 2), non-contiguous timeline defense and snapshot import.
+    {
+        // Turn 2 continuation with stale expected_prompt_tokens < chunk_start.
+        vf::Session turn2(model, 512);
+        turn2.attach_flash_dflash2(dflash_model);
+        turn2.flash_dflash2->set_expected_prompt_tokens(64);
+        const auto t1_ids = make_prompt(64, 6001);
+        const auto t1_pos = positions(0, 64);
+        uint32_t t_seed = 0;
+        vf::forward(turn2, t1_ids, t1_pos.data(), {}, {}, vf::vocabulary, &t_seed, false);
+        CHECK(turn2.flash_dflash2->state.committed_length() == 64 &&
+              turn2.flash_dflash2->expected_prompt_tokens == 0,
+              "Turn 1 must clear expected_prompt_tokens");
+
+        // Stale expected_prompt_tokens from Turn 1 or partial Turn 1 must not drop Turn 2 taps.
+        turn2.flash_dflash2->set_expected_prompt_tokens(50);
+        const auto t2_ids = make_prompt(16, 6002);
+        const auto t2_pos = positions(64, 16);
+        vf::forward(turn2, t2_ids, t2_pos.data(), {}, {}, vf::vocabulary, &t_seed, false);
+        CHECK(turn2.flash_dflash2->valid && turn2.flash_dflash2->state.committed_length() == 80 &&
+              turn2.flash_dflash2->expected_prompt_tokens == 0,
+              "Turn 2 continuation must capture taps and advance committed_length");
+
+        // Non-contiguous positions must smoothly invalidate without throwing.
+        std::vector<int32_t> non_contig_pos = positions(80, 4);
+        non_contig_pos[3] = 85;
+        vf::forward(turn2, {t2_ids.data(), 4}, non_contig_pos.data(), {}, {}, vf::vocabulary, &t_seed, false);
+        CHECK(!turn2.flash_dflash2->valid, "non-contiguous positions must invalidate flash_dflash2 smoothly");
+
+        // Backward/gap chunk_start must also smoothly invalidate without throwing.
+        vf::Session gap_s(model, 512);
+        gap_s.attach_flash_dflash2(dflash_model);
+        vf::forward(gap_s, t1_ids, t1_pos.data(), {}, {}, vf::vocabulary, &t_seed, false);
+        CHECK(gap_s.flash_dflash2->valid && gap_s.flash_dflash2->state.committed_length() == 64,
+              "setup failed");
+        const auto gap_pos = positions(70, 4);
+        vf::forward(gap_s, {t2_ids.data(), 4}, gap_pos.data(), {}, {}, vf::vocabulary, &t_seed, false);
+        CHECK(!gap_s.flash_dflash2->valid, "gapped chunk_start must invalidate flash_dflash2 smoothly");
+
+        // Snapshot export / import alignment (session snapshot length must be a multiple of 256).
+        const auto s_ids = make_prompt(256, 6003);
+        const auto s_pos = positions(0, 256);
+        vf::Session snap_src(model, 512);
+        vf::forward(snap_src, s_ids, s_pos.data(), {}, {}, vf::vocabulary, nullptr, false);
+        struct SnapBuf {
+            std::vector<std::vector<uint8_t>> blocks;
+            std::vector<uint8_t> anchor;
+        } snap;
+        auto sink = [](void* user, uint32_t kind, uint64_t, const uint8_t* data, size_t size) -> bool {
+            auto* b = static_cast<SnapBuf*>(user);
+            if (kind == 0) {
+                b->blocks.emplace_back(data, data + size);
+            } else {
+                b->anchor.assign(data, data + size);
+            }
+            return true;
+        };
+        const uint64_t end256 = 256;
+        char snap_err[256]{};
+        CHECK(vf_text_session_snapshot_export(&snap_src, 256, &end256, 1, true, sink, &snap,
+                                              snap_err, sizeof(snap_err)) == 0,
+              "snapshot export failed: %s", snap_err);
+        std::vector<const uint8_t*> ptrs;
+        std::vector<size_t> sizes;
+        for (const auto& blk : snap.blocks) {
+            ptrs.push_back(blk.data());
+            sizes.push_back(blk.size());
+        }
+        vf::Session snap_dst(model, 512);
+        snap_dst.attach_flash_dflash2(dflash_model);
+        CHECK(vf_text_session_snapshot_import(&snap_dst, 256, ptrs.data(), sizes.data(), ptrs.size(),
+                                              snap.anchor.data(), snap.anchor.size(), nullptr,
+                                              snap_err, sizeof(snap_err)) == 0,
+              "snapshot import failed: %s", snap_err);
+        CHECK(snap_dst.flash_dflash2->valid &&
+              snap_dst.flash_dflash2->state.committed_length() == 256 &&
+              snap_dst.flash_dflash2->state.valid_count == 0,
+              "snapshot import must align DFlash2State next_pos to length");
+        const auto p256 = positions(256, 1);
+        uint32_t next256 = 0;
+        vf::forward(snap_dst, {&t_seed, 1}, p256.data(), {}, {}, vf::vocabulary, &next256, true);
+        CHECK(snap_dst.flash_dflash2->state.committed_length() == 257 &&
+              vf::propose_flash_dflash2(snap_dst, next256, 257),
+              "decode and propose after snapshot import failed");
+    }
+
+    // 7. Invalidate / reset checks.
+    subj.leave_mtp();
+    CHECK(!subj.flash_dflash2->valid && subj.flash_dflash2->pending_draft.empty(),
+          "leave_mtp must invalidate flash_dflash2");
+    subj.reset();
+    CHECK(subj.flash_dflash2->valid && subj.flash_dflash2->state.committed_length() == 0 &&
+          subj.flash_dflash2->stats.committed == 0,
+          "session.reset() must reset flash_dflash2 cleanly");
+
+    mx::synchronize();
+    mx::clear_cache();
+    std::cout << "[PASS] test_qwen4_e2e_verify_and_bit_exact_parity\n";
+}
+
+}  // namespace
+
+int main() {
+    const auto t0 = std::chrono::steady_clock::now();
+    mx::set_default_device(mx::Device::gpu);
+    mx::set_cache_limit(size_t{128} << 20);
+    mx::reset_peak_memory();
+    try {
+        test_clamp_even_verify_rows();
+        test_sentinel_ema_circuit_breaker_and_recovery();
+
+        std::vector<uint8_t> plan;
+        for (int i = 0; i < trunk_layers; ++i) {
+            plan.push_back(static_cast<uint8_t>((i % 4 != 3 ? 1 : 0) | (i == 1 ? 2 : 0)));
+        }
+        void* handle = nullptr;
+        char err[512]{};
+        CHECK(vf_text_model_new(plan.data(), plan.size(), eos_token, qwen4_geo.top_k, true,
+                                64, 8, 0, false, false, &handle, err, sizeof(err)) == 0,
+              "vf_text_model_new failed: %s", err);
+        auto& shared_model = *static_cast<vf::Model*>(handle);
+        build_qwen4_trunk_without_mtp(shared_model, qwen4_geo);
+        CHECK(vf_text_model_check(handle, err, sizeof(err)) == 0, "vf_text_model_check failed: %s", err);
+        auto dflash_model = make_synthetic_dflash2_model(
+            qwen4_geo.hidden, 2, 8, 2048, vf::vocabulary, {0, 1, 2}, DraftQuant::Q4, 9200);
+        mx::synchronize();
+        mx::clear_cache();
+
+        test_tap_buffer_1m_window_and_hc_paths(shared_model, dflash_model);
+        test_qwen4_e2e_verify_and_bit_exact_parity(shared_model, dflash_model);
+
+        dflash_model.reset();
+        vf_text_model_free(handle);
+        mx::synchronize();
+        mx::clear_cache();
+    } catch (const std::exception& e) {
+        std::cerr << "FAILED: " << e.what() << '\n';
+        return 1;
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double peak_mib = static_cast<double>(mx::get_peak_memory()) / (1024.0 * 1024.0);
+    std::cout << "All native_flash_dflash2 tests passed in " << secs
+              << "s (peak_metal_mib=" << peak_mib << ", failures=" << failures << ")\n";
+    return failures == 0 ? 0 : 1;
+}

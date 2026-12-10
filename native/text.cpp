@@ -22,6 +22,7 @@
 #include "qwen35_decode_eval.hpp"
 #include "qwen27_mtp.hpp"
 #include "flash_mtp.hpp"
+#include "flash_dflash2.hpp"
 #include "glm_batch.hpp"
 #include "glm_mtp.hpp"
 #include "glm_mmap_embed.hpp"
@@ -364,6 +365,7 @@ struct Session {
     // Present only after vf_text_mtp_enable. Plain sessions never touch it.
     std::optional<qwen27_mtp::State> mtp;
     std::optional<flash_mtp::State> flash_mtp;
+    std::optional<flash_dflash2::FlashDFlash2Session> flash_dflash2;
     std::optional<glm_mtp::State> glm_mtp_state;
     // Set while a verification check replays plain decodes that must not fold the head.
     bool fold_suppressed = false;
@@ -384,8 +386,30 @@ struct Session {
         if (flash_mtp) {
             flash_mtp->invalidate();
         }
+        if (flash_dflash2) {
+            flash_dflash2->invalidate();
+        }
         if (glm_mtp_state) {
             glm_mtp::invalidate(*glm_mtp_state);
+        }
+    }
+
+    void attach_flash_dflash2(std::shared_ptr<const dflash2::DFlash2Model> dflash_model) {
+        if (model.dense_27b || model.glm) {
+            throw std::invalid_argument("DFlash2 attachment requires a Flash-Next or Qwen4 model");
+        }
+        if (!dflash_model) {
+            throw std::invalid_argument("DFlash2 attachment requires a non-null model");
+        }
+        if (dflash_model->config.hidden_size != model.flash_geom.hidden_size) {
+            throw std::invalid_argument("DFlash2 hidden_size does not match trunk geometry");
+        }
+        if (dflash_model->config.vocab_size != vocabulary) {
+            throw std::invalid_argument("DFlash2 vocab_size does not match trunk vocabulary");
+        }
+        flash_dflash2.emplace(std::move(dflash_model), static_cast<int>(model.layers.size()));
+        if (flash_mtp) {
+            flash_mtp->invalidate();
         }
     }
 
@@ -477,6 +501,12 @@ struct Session {
         }
         if (flash_mtp) {
             flash_mtp.emplace(context_len);
+        }
+        if (flash_dflash2) {
+            flash_dflash2->reset();
+            if (flash_mtp) {
+                flash_mtp->invalidate();
+            }
         }
         if (glm_mtp_state) {
             glm_mtp_state.emplace(context_len);
@@ -1332,6 +1362,43 @@ void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_
     if (seed) *seed = read_scores(scores, logits);
 }
 
+std::optional<int> prepare_dflash_capture_total(
+    flash_dflash2::FlashDFlash2Session& df, const int32_t* position_ids, int rows, bool decoding) {
+    if (!df.valid || !df.model) {
+        return std::nullopt;
+    }
+    if (rows <= 0 || !position_ids) {
+        df.invalidate();
+        return std::nullopt;
+    }
+    const int chunk_start = position_ids[0];
+    if (chunk_start < 0 || chunk_start + rows > df.model->config.max_position_embeddings) {
+        df.invalidate();
+        return std::nullopt;
+    }
+    for (int r = 0; r < rows; ++r) {
+        if (position_ids[3 * r] != chunk_start + r) {
+            df.invalidate();
+            return std::nullopt;
+        }
+    }
+    if (df.state.valid_count != 0 && chunk_start != df.state.committed_length()) {
+        df.invalidate();
+        return std::nullopt;
+    }
+    df.pending_draft.clear();
+    df.pending_position = -1;
+    int total_prompt = chunk_start + rows;
+    if (!decoding && df.expected_prompt_tokens > 0) {
+        if (chunk_start >= df.expected_prompt_tokens) {
+            df.expected_prompt_tokens = 0;
+        } else {
+            total_prompt = df.expected_prompt_tokens;
+        }
+    }
+    return total_prompt;
+}
+
 void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* position_ids,
              std::span<const VisionSpan> vision, std::span<float> logits, size_t vocab_size,
              uint32_t* token_id, bool decoding = false,
@@ -1493,6 +1560,35 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         const FlashFold fold{&session, hidden, tokens, position_ids[3 * (rows - 1)]};
         flash_mtp_observe(model, {&fold, 1}, bulk);
     };
+    const bool capture_dflash = !model.dense_27b && !model.glm &&
+        session.flash_dflash2 && session.flash_dflash2->valid && !session.fold_suppressed;
+    if (capture_dflash && !vision.empty()) {
+        session.flash_dflash2->invalidate();
+    }
+    const std::optional<int> dflash_total_prompt = (capture_dflash && vision.empty())
+        ? prepare_dflash_capture_total(*session.flash_dflash2, position_ids, rows, decoding)
+        : std::nullopt;
+    struct ClearDFlashTapOnThrow {
+        flash_dflash2::FlashDFlash2Session* df = nullptr;
+        ~ClearDFlashTapOnThrow() {
+            if (df) {
+                df->tap_buffer.clear();
+            }
+        }
+    } dflash_guard{dflash_total_prompt ? &*session.flash_dflash2 : nullptr};
+    const auto flush_dflash_taps = [&] {
+        if (!dflash_total_prompt || !session.flash_dflash2 || !session.flash_dflash2->valid) {
+            dflash_guard.df = nullptr;
+            return;
+        }
+        auto& df = *session.flash_dflash2;
+        df.tap_buffer.flush_to_state(*df.model, df.state);
+        if (!decoding && df.expected_prompt_tokens > 0 &&
+            position_ids[0] + rows >= df.expected_prompt_tokens) {
+            df.expected_prompt_tokens = 0;
+        }
+        dflash_guard.df = nullptr;
+    };
     for (size_t i = 0; i < model.layers.size(); ++i) {
         const auto& layer = model.layers[i];
         auto& state = session.layers[i];
@@ -1514,6 +1610,20 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             const auto attention_prefix = prefix + ".attn_hyper_connection";
             const auto mlp_prefix = prefix + ".mlp_hyper_connection";
             const auto attn_branch = [&](const Array& mixed) {
+                if (dflash_total_prompt && session.flash_dflash2 && session.flash_dflash2->valid) {
+                    const bool eager_tap = !decoding && !prefill_pipeline;
+                    if (const Array* tail = session.flash_dflash2->tap_buffer.observe_prefill_mixed(
+                            static_cast<int>(i), mixed, position_ids[0], *dflash_total_prompt, eager_tap)) {
+                        if (prefill_pipeline) {
+                            prefill_pipeline->keep(*tail);
+                        }
+#ifdef VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL
+                        if (pending) {
+                            pending->keep(*tail);
+                        }
+#endif
+                    }
+                }
                 return attention(weights, prefix, layer.linear, mixed, positions, state.attention, model.rotary, decoding && rows == 1);
             };
             const auto mlp_branch = [&](const Array& mixed) {
@@ -1600,6 +1710,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
                     fold_flash_head(hc_bulk);
                     // Prefill callbacks and the next chunk observe materialized caches.
                     flash_prefill_layer_evals += prefill_pipeline->fence();
+                    flush_dflash_taps();
                 }
             }
             continue;
@@ -1651,6 +1762,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         }
         if (!prefill_pipeline) {
             fold_flash_head();
+            flush_dflash_taps();
         }
         return;
     }
@@ -1695,6 +1807,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         });
         if (!prefill_pipeline) {
             fold_flash_head();
+            flush_dflash_taps();
         }
         return;
     }
@@ -1711,6 +1824,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
     }
     if (!prefill_pipeline) {
         fold_flash_head();
+        flush_dflash_taps();
     }
 }
 
@@ -1890,6 +2004,27 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
                           flash_prefill_pipeline::enabled();
     flash_prefill_pipeline::Pipeline pending;
     HcResidual bulk_carry;
+    std::vector<std::optional<int>> dflash_totals(views.size());
+    for (size_t v = 0; v < views.size(); ++v) {
+        auto& s = views[v].session;
+        if (s.flash_dflash2 && s.flash_dflash2->valid && !s.fold_suppressed) {
+            dflash_totals[v] = prepare_dflash_capture_total(
+                *s.flash_dflash2, views[v].position_ids, views[v].rows, false);
+        }
+    }
+    struct ClearCohortDFlashTaps {
+        std::span<const CohortView> views;
+        std::vector<std::optional<int>>& totals;
+        bool active = true;
+        ~ClearCohortDFlashTaps() {
+            if (!active) return;
+            for (size_t v = 0; v < views.size(); ++v) {
+                if (totals[v] && views[v].session.flash_dflash2) {
+                    views[v].session.flash_dflash2->tap_buffer.clear();
+                }
+            }
+        }
+    } cohort_dflash_guard{views, dflash_totals};
     for (size_t i = 0; i < model.layers.size(); ++i) {
         const auto& layer = model.layers[i];
         if (layer.has_ple) {
@@ -1903,6 +2038,21 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
             x = x + mx::concatenate(std::move(additions), 0);
         }
         const auto attend = [&](const Array& mixed) {
+            for (size_t v = 0; v < views.size(); ++v) {
+                if (dflash_totals[v] && views[v].session.flash_dflash2 &&
+                    views[v].session.flash_dflash2->valid) {
+                    auto& df = *views[v].session.flash_dflash2;
+                    if (df.tap_buffer.attn_layer_to_slot.contains(static_cast<int>(i))) {
+                        if (const Array* tail = df.tap_buffer.observe_prefill_mixed(
+                                static_cast<int>(i), views[v].slice(mixed),
+                                views[v].position_ids[0], *dflash_totals[v], false)) {
+                            if (pipeline) {
+                                pending.keep(*tail);
+                            }
+                        }
+                    }
+                }
+            }
             return flash_cohort_attention(model, layer, i, mixed, views);
         };
         const auto mlp = [&](const Array& mixed) {
@@ -1953,6 +2103,18 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
         flash_mtp_observe(model, folds, bulk);
     }
     flash_prefill_layer_evals += pending.fence();
+    for (size_t v = 0; v < views.size(); ++v) {
+        if (dflash_totals[v] && views[v].session.flash_dflash2 &&
+            views[v].session.flash_dflash2->valid) {
+            auto& df = *views[v].session.flash_dflash2;
+            df.tap_buffer.flush_to_state(*df.model, df.state);
+            if (df.expected_prompt_tokens > 0 &&
+                views[v].position_ids[0] + views[v].rows >= df.expected_prompt_tokens) {
+                df.expected_prompt_tokens = 0;
+            }
+        }
+    }
+    cohort_dflash_guard.active = false;
     return x;
 }
 
@@ -2858,31 +3020,38 @@ bool flash_mtp_check() {
 //
 // VESPERFORGE_FLASH_MTP_CHECK=1 replays the committed rows as plain decodes from a
 // savepoint and fails on the first difference (gate tooling. The replayed state is kept).
-void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int32_t position,
-                           MtpStep& result, std::span<float> logits) {
+struct FlashVerifyOutput {
+    std::array<uint32_t, flash_mtp::max_verify_rows> verified{};
+    int count = 1;
+    Array head_rows{0.0f};
+    bool early_ple = false;
+    std::optional<Array> draft;
+    std::optional<Array> predicted_pending;
+    std::optional<transaction::AttentionMark> head_before;
+};
+
+FlashVerifyOutput verify_flash_trunk_rows(
+    Session& session, std::span<const uint32_t> ids, int32_t position, std::span<float> logits,
+    const std::vector<int>* tap_attn_layers = nullptr, std::vector<Array>* captured_taps = nullptr,
+    flash_mtp::State* mtp_head = nullptr) {
     constexpr int max_rows = flash_mtp::max_verify_rows;
     const auto& model = session.model;
-    if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
-        throw std::invalid_argument("Flash MTP verification requires Flash-Next with its head on GPU");
-    }
-    if (!session.flash_mtp || !session.flash_mtp->valid || !session.flash_mtp->pending ||
-        !session.flash_mtp->consumed) {
-        throw std::logic_error("Flash MTP verification needs a drafted session");
-    }
-    auto& head = *session.flash_mtp;
-    if (head.pending_position + 1 != position) {
-        throw std::invalid_argument("MTP verification position does not follow the head");
+    if (model.dense_27b || model.glm || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("Flash trunk verification requires Flash-Next or Qwen4 on GPU");
     }
     const int rows = static_cast<int>(ids.size());
     // PLE gathers the rows in pairs. Copy steps keep even widths.
     if (rows < 2 || rows > max_rows || rows % 2 != 0) {
-        throw std::invalid_argument("Flash MTP verification needs 2, 4, 6 or 8 rows");
+        throw std::invalid_argument("Flash trunk verification needs 2, 4, 6 or 8 rows");
     }
     if (std::any_of(ids.begin(), ids.end(), [](uint32_t id) { return id >= static_cast<uint32_t>(vocabulary); })) {
         throw std::invalid_argument("MTP verification token exceeds the vocabulary");
     }
     if (!logits.empty() && logits.size() != static_cast<size_t>(rows) * vocabulary) {
         throw std::invalid_argument("MTP verification logits need one vocabulary row per input");
+    }
+    if (tap_attn_layers && captured_taps) {
+        captured_taps->assign(tap_attn_layers->size(), Array(0.0f));
     }
     const bool check = flash_mtp_check() && session.savepoints.depth() < transaction::max_depth;
     auto before = session.capture_trunk();
@@ -2979,6 +3148,14 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
             x = x + mx::concatenate(outputs, 0);
         }
         const auto attn = [&](const Array& mixed) {
+            if (tap_attn_layers && captured_taps) {
+                for (size_t s = 0; s < tap_attn_layers->size(); ++s) {
+                    if ((*tap_attn_layers)[s] == i) {
+                        (*captured_taps)[s] = mixed;
+                        pending.keep(std::optional<Array>{mixed});
+                    }
+                }
+            }
             if (layer.linear) {
                 const auto name = prefix + ".linear_attn";
                 const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
@@ -3024,8 +3201,12 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         }
     }
 
+    FlashVerifyOutput out;
+    out.early_ple = early_ple;
     // The head reads the residual streams with the last MLP write applied.
-    const auto head_rows = hc_residual ? hc_write(x, hc_residual->first, hc_residual->second) : x;
+    if (mtp_head != nullptr) {
+        out.head_rows = hc_residual ? hc_write(x, hc_residual->first, hc_residual->second) : x;
+    }
     auto fused_readout = [&]() -> std::optional<flash_hc_v2::Result> {
         if (!hc_v2) {
             return std::nullopt;
@@ -3048,16 +3229,12 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
     if (scores.shape() != mx::Shape{rows, vocabulary}) {
         throw std::runtime_error("invalid Flash MTP verification logits shape");
     }
-    std::array<uint32_t, max_rows> verified{};
-    std::optional<Array> draft;
-    std::optional<Array> predicted_pending;
-    std::optional<transaction::AttentionMark> head_before;
-    const auto stats_before = head.stats;
+    const auto stats_before = mtp_head ? mtp_head->stats : flash_mtp::Stats{};
     const auto totals_before = flash_mtp::totals;
     const auto restore_head = [&] {
-        if (head_before) {
-            transaction::restore(head.attention, *head_before);
-            head.stats = stats_before;
+        if (mtp_head && out.head_before) {
+            transaction::restore(mtp_head->attention, *out.head_before);
+            mtp_head->stats = stats_before;
             flash_mtp::totals = totals_before;
         }
     };
@@ -3088,21 +3265,21 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         // more to re-draft on rejections than the removed host synchronization saves.
         // VESPERFORGE_MTP_SPEC_WIDE=0 limits prediction to the draft pair.
         const auto* spec_draft = std::getenv("VESPERFORGE_MTP_SPEC_DRAFT");
-        const bool use_spec_draft = spec_draft
+        const bool use_spec_draft = mtp_head != nullptr && (spec_draft
             ? std::string_view(spec_draft) != "0"
-            : model.flash_geom.hidden_size <= 2048;
+            : model.flash_geom.hidden_size <= 2048);
         const auto* spec_wide = rows > 2 ? std::getenv("VESPERFORGE_MTP_SPEC_WIDE") : nullptr;
         if (use_spec_draft && (!spec_wide || std::string_view(spec_wide) != "0") && !session.stops(ids[1])) {
             // The trunk graph already owns its weights. The head uses the base weights.
             hot.reset();
-            head_before = transaction::capture(head.attention);
+            out.head_before = transaction::capture(mtp_head->attention);
             try {
                 const auto next_token = mx::reshape(mx::slice(readout, {rows - 1, 1}, {rows, 2}), {1});
                 const auto next_ids = mx::concatenate({Array(ids.data() + 1, {rows - 1}, mx::uint32), next_token});
-                predicted_pending = flash_mtp::own_row(head_rows, rows - 1);
-                draft = flash_mtp_draft_token(model, head, head_rows, next_ids);
+                out.predicted_pending = flash_mtp::own_row(out.head_rows, rows - 1);
+                out.draft = flash_mtp_draft_token(model, *mtp_head, out.head_rows, next_ids);
                 std::vector<Array> roots;
-                flash_mtp::retain(roots, head);
+                flash_mtp::retain(roots, *mtp_head);
                 for (const auto& root : roots) {
                     pending.keep(root);
                 }
@@ -3110,7 +3287,7 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
                     // Submit trunk readout and speculative draft asynchronously so the GPU never
                     // stalls, then wake as soon as readout completes to start Stage 1 PLE I/O.
                     mx::async_eval(readout);
-                    auto [submitted, cache_arrays] = pending.take(head_rows, *draft, *predicted_pending);
+                    auto [submitted, cache_arrays] = pending.take(out.head_rows, *out.draft, *out.predicted_pending);
                     mx::async_eval(submitted);
                     mx::eval(readout);
                     const auto* words = readout.data<uint32_t>();
@@ -3119,18 +3296,18 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
                             pending.finish(submitted, cache_arrays);
                             throw NonFiniteMtpLogits();
                         }
-                        verified[r] = words[2 * r + 1];
+                        out.verified[r] = words[2 * r + 1];
                     }
                     count = 1;
-                    while (count < rows && verified[count - 1] == ids[count] &&
-                           !session.stops(verified[count - 1])) {
+                    while (count < rows && out.verified[count - 1] == ids[count] &&
+                           !session.stops(out.verified[count - 1])) {
                         ++count;
                     }
                     readout_parsed = true;
-                    launch_ple_stage1(verified[count - 1], count);
+                    launch_ple_stage1(out.verified[count - 1], count);
                     pending.finish(submitted, cache_arrays);
                 } else {
-                    pending.eval(readout, head_rows, *draft, *predicted_pending);
+                    pending.eval(readout, out.head_rows, *out.draft, *out.predicted_pending);
                 }
             } catch (...) {
                 mx::synchronize();
@@ -3139,7 +3316,11 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
                 throw;
             }
         } else {
-            pending.eval(readout, head_rows);
+            if (mtp_head != nullptr) {
+                pending.eval(readout, out.head_rows);
+            } else {
+                pending.eval(readout);
+            }
             hot.reset();
         }
         ++verify_device_readouts;
@@ -3151,13 +3332,17 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
                     restore_head();
                     throw NonFiniteMtpLogits();
                 }
-                verified[r] = words[2 * r + 1];
+                out.verified[r] = words[2 * r + 1];
             }
         }
     } else {
         // Host readout matches the one-token path.
         auto host_scores = mx::astype(scores, mx::float32);
-        pending.eval(host_scores, head_rows);
+        if (mtp_head != nullptr) {
+            pending.eval(host_scores, out.head_rows);
+        } else {
+            pending.eval(host_scores);
+        }
         hot.reset();
         const float* row_scores = host_scores.data<float>();
         if (!std::all_of(row_scores, row_scores + rows * vocabulary, [](float v) { return std::isfinite(v); })) {
@@ -3168,21 +3353,21 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
             std::copy_n(row_scores, logits.size(), logits.data());
         }
         for (int r = 0; r < rows; ++r) {
-            verified[r] = host_argmax(row_scores + r * vocabulary, vocabulary);
+            out.verified[r] = host_argmax(row_scores + r * vocabulary, vocabulary);
         }
     }
     // Row k + 1 holds while row k verified its input and that token does not end the request.
     if (!readout_parsed) {
         count = 1;
-        while (count < rows && verified[count - 1] == ids[count] && !session.stops(verified[count - 1])) {
+        while (count < rows && out.verified[count - 1] == ids[count] && !session.stops(out.verified[count - 1])) {
             ++count;
         }
-        launch_ple_stage1(verified[count - 1], count);
+        launch_ple_stage1(out.verified[count - 1], count);
     }
-    if (count < rows && draft) {
+    if (count < rows && out.draft) {
         restore_head();
-        head_before.reset();
-        draft.reset();
+        out.head_before.reset();
+        out.draft.reset();
     }
 
     if (check) {
@@ -3204,13 +3389,13 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         }
         session.fold_suppressed = false;
         for (int r = 0; r < count; ++r) {
-            if (replay[r] != verified[r]) {
+            if (replay[r] != out.verified[r]) {
                 session.restore_trunk(before);
                 restore_head();
                 char message[160];
                 std::snprintf(message, sizeof(message),
                               "Flash MTP verification differs from plain decode at position %d, row %d: %u vs %u",
-                              position, r, verified[r], replay[r]);
+                              position, r, out.verified[r], replay[r]);
                 throw std::runtime_error(message);
             }
         }
@@ -3228,9 +3413,34 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         }
     }
     before.layers.clear();
-    head_before.reset();
+    out.head_before.reset();
     after_row.clear();
     ple_after_row.clear();
+    out.count = count;
+    return out;
+}
+
+void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int32_t position,
+                           MtpStep& result, std::span<float> logits) {
+    constexpr int max_rows = flash_mtp::max_verify_rows;
+    const auto& model = session.model;
+    if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("Flash MTP verification requires Flash-Next with its head on GPU");
+    }
+    if (!session.flash_mtp || !session.flash_mtp->valid || !session.flash_mtp->pending ||
+        !session.flash_mtp->consumed) {
+        throw std::logic_error("Flash MTP verification needs a drafted session");
+    }
+    auto& head = *session.flash_mtp;
+    if (head.pending_position + 1 != position) {
+        throw std::invalid_argument("MTP verification position does not follow the head");
+    }
+    if (session.flash_dflash2) {
+        session.flash_dflash2->invalidate();
+    }
+    auto trunk = verify_flash_trunk_rows(session, ids, position, logits, nullptr, nullptr, &head);
+    const int count = trunk.count;
+    const int rows = static_cast<int>(ids.size());
 
     ++head.stats.verify_steps;
     ++flash_mtp::totals.verify_steps;
@@ -3239,41 +3449,181 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         ++flash_mtp::totals.accepted;
     }
     for (int k = 0; k < max_rows; ++k) {
-        result.tokens[k] = verified[std::min(k, count - 1)];
+        result.tokens[k] = trunk.verified[std::min(k, count - 1)];
     }
     result.count = static_cast<uint32_t>(count);
-    const bool draft_ready = draft.has_value();
+    const bool draft_ready = trunk.draft.has_value();
     if (!draft_ready) {
         // The head folds every committed row with the token after it and drafts past the last.
-        draft = flash_mtp_draft_token(model, head, count == rows ? head_rows : flash_mtp::rows(head_rows, 0, count),
-                                      Array(verified.data(), {count}, mx::uint32));
+        trunk.draft = flash_mtp_draft_token(model, head, count == rows ? trunk.head_rows : flash_mtp::rows(trunk.head_rows, 0, count),
+                                            Array(trunk.verified.data(), {count}, mx::uint32));
     }
     head.stats.committed += result.count;
     flash_mtp::totals.committed += result.count;
     const int last = count - 1;
-    head.pending = draft_ready ? std::move(*predicted_pending) : flash_mtp::own_row(head_rows, last);
+    head.pending = draft_ready ? std::move(*trunk.predicted_pending) : flash_mtp::own_row(trunk.head_rows, last);
     head.pending_position = position + last;
     head.consumed = true;
     if (!draft_ready) {
-        std::vector<Array> roots{*draft};
+        std::vector<Array> roots{*trunk.draft};
         flash_mtp::retain(roots, head);
         mx::eval(std::move(roots));
     }
-    result.draft = draft->item<uint32_t>();
+    result.draft = trunk.draft->item<uint32_t>();
     head.copy.append(ids.first(count));
-    if (early_ple && !check && !session.stops(verified[count - 1])) {
+    if (trunk.early_ple && !flash_mtp_check() && !session.stops(trunk.verified[count - 1])) {
+        const auto& w = model.weights;
+        const int layers = static_cast<int>(model.layers.size());
         for (int i = 0; i < layers; ++i) {
             if (model.layers[i].has_ple) {
                 if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
                     const std::array<uint32_t, 2> draft_hist{
                         session.layers[i].ple.token_history[1],
-                        verified[count - 1],
+                        trunk.verified[count - 1],
                     };
                     ple_detail::prefetch_at(w, model.layers[i].prefix, {&result.draft, 1},
                                             model.eos, session.layers[i].ple, src, draft_hist);
                 }
             }
         }
+    }
+}
+
+bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t position) {
+    if (!session.flash_dflash2 || !session.flash_dflash2->valid || !session.flash_dflash2->model) {
+        return false;
+    }
+    auto& df = *session.flash_dflash2;
+    const auto& dmodel = *df.model;
+    const int block_size = dmodel.config.block_size;
+    if (!df.sentinel.should_use_draft() || session.stops(anchor_token) ||
+        position < 0 || position + block_size > dmodel.config.max_position_embeddings ||
+        anchor_token >= static_cast<uint32_t>(dmodel.config.vocab_size)) {
+        df.pending_draft.clear();
+        df.pending_position = -1;
+        return false;
+    }
+    std::vector<uint32_t> blk_ids(static_cast<size_t>(block_size),
+                                  static_cast<uint32_t>(dmodel.config.mask_token_id));
+    blk_ids[0] = anchor_token;
+    Array blk_embeds = session.model.weights.embedding(
+        Array(blk_ids.data(), {block_size}, mx::uint32), embedding_name);
+    auto proposal = dmodel.propose_block_with_embeddings(
+        df.state, anchor_token, blk_embeds,
+        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, true); },
+        0.0f, 0, position);
+    df.pending_draft = std::move(proposal.draft_tokens);
+    df.pending_position = position;
+    return !df.pending_draft.empty();
+}
+
+[[maybe_unused]] void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position,
+                                                int remaining_budget, std::vector<uint32_t>& committed_out) {
+    committed_out.clear();
+    if (session.model.dense_27b || session.model.glm || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("DFlash2 verification requires Flash-Next or Qwen4 on GPU");
+    }
+    if (!session.flash_dflash2 || !session.flash_dflash2->valid || !session.flash_dflash2->model) {
+        throw std::logic_error("DFlash2 verification needs an active FlashDFlash2Session");
+    }
+    if (tok0 >= static_cast<uint32_t>(vocabulary)) {
+        throw std::invalid_argument("DFlash2 verification token exceeds the vocabulary");
+    }
+    if (remaining_budget <= 0) {
+        return;
+    }
+    auto& df = *session.flash_dflash2;
+    const auto& dmodel = *df.model;
+    df.tap_buffer.flush_to_state(dmodel, df.state);
+
+    const bool sentinel_allowed = df.sentinel.should_use_draft();
+    int valid_drafts = 0;
+    if (sentinel_allowed && df.pending_position == position) {
+        while (valid_drafts < static_cast<int>(df.pending_draft.size()) &&
+               df.pending_draft[static_cast<size_t>(valid_drafts)] < static_cast<uint32_t>(vocabulary)) {
+            ++valid_drafts;
+        }
+    }
+    const int rows = (sentinel_allowed && df.pending_position == position && valid_drafts > 0)
+        ? flash_dflash2::clamp_even_verify_rows(std::min(dmodel.config.block_size, valid_drafts + 1),
+                                                remaining_budget)
+        : 0;
+
+    if (rows < 2) {
+        if (!sentinel_allowed) {
+            ++df.stats.sentinel_disabled_steps;
+        }
+        df.pending_draft.clear();
+        df.pending_position = -1;
+        const int32_t pos3[3] = {position, position, position};
+        uint32_t next_tok = 0;
+        forward(session, {&tok0, 1}, pos3, {}, {}, vocabulary, &next_tok, true);
+        committed_out.push_back(next_tok);
+        ++df.stats.committed;
+        if (!sentinel_allowed && df.sentinel.disabled) {
+            df.sentinel.observe_plain_decode(1);
+        }
+        if (remaining_budget > 1 && !session.stops(next_tok) && df.sentinel.should_use_draft()) {
+            propose_flash_dflash2(session, next_tok, position + 1);
+        }
+        return;
+    }
+
+    std::array<uint32_t, flash_mtp::max_verify_rows> ids{};
+    ids[0] = tok0;
+    for (int r = 1; r < rows; ++r) {
+        ids[static_cast<size_t>(r)] = df.pending_draft[static_cast<size_t>(r - 1)];
+    }
+
+    std::vector<Array> captured_taps;
+    FlashVerifyOutput trunk;
+    try {
+        trunk = verify_flash_trunk_rows(
+            session, {ids.data(), static_cast<size_t>(rows)}, position, {},
+            &df.tap_buffer.tap_attn_layers, &captured_taps, nullptr);
+    } catch (...) {
+        df.pending_draft.clear();
+        df.pending_position = -1;
+        df.tap_buffer.clear();
+        throw;
+    }
+
+    const int count = trunk.count;
+    const int D = dmodel.config.hidden_size;
+    std::vector<Array> tap_slices;
+    tap_slices.reserve(captured_taps.size());
+    for (const auto& t : captured_taps) {
+        if (t.ndim() != 2 || t.shape(0) != rows || t.shape(1) != D) {
+            throw std::runtime_error("verify_flash_dflash2_step: captured tap shape mismatch");
+        }
+        Array sl = (count == rows) ? t : mx::slice(t, {0, 0}, {count, D});
+        if (sl.dtype() != mx::bfloat16) {
+            sl = mx::astype(std::move(sl), mx::bfloat16);
+        }
+        tap_slices.push_back(std::move(sl));
+    }
+    Array tap_concat = (tap_slices.size() == 1)
+        ? std::move(tap_slices[0])
+        : mx::concatenate(std::move(tap_slices), -1);
+    std::vector<int> tap_positions(static_cast<size_t>(count));
+    for (int r = 0; r < count; ++r) {
+        tap_positions[static_cast<size_t>(r)] = position + r;
+    }
+    dmodel.commit_context(df.state, tap_concat, tap_positions);
+
+    committed_out.assign(trunk.verified.begin(), trunk.verified.begin() + count);
+    ++df.stats.verify_steps;
+    df.stats.draft_tokens += static_cast<uint64_t>(rows - 1);
+    df.stats.accepted += static_cast<uint64_t>(count - 1);
+    df.stats.committed += static_cast<uint64_t>(count);
+    df.sentinel.observe_step(count);
+
+    df.pending_draft.clear();
+    df.pending_position = -1;
+    const uint32_t next_anchor = trunk.verified[static_cast<size_t>(count - 1)];
+    const int next_remaining = remaining_budget - count;
+    if (next_remaining > 1 && !session.stops(next_anchor) && df.sentinel.should_use_draft()) {
+        propose_flash_dflash2(session, next_anchor, position + count);
     }
 }
 
@@ -3380,6 +3730,9 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         if (lane.tok0 >= static_cast<uint32_t>(vocabulary) ||
             lane.draft1 >= static_cast<uint32_t>(vocabulary)) {
             throw std::invalid_argument("MTP verification token exceeds the vocabulary");
+        }
+        if (lane.session->flash_dflash2) {
+            lane.session->flash_dflash2->invalidate();
         }
         ids[2 * n] = lane.tok0;
         ids[2 * n + 1] = lane.draft1;
@@ -6903,6 +7256,9 @@ extern "C" int vf_text_mtp_enable(void* handle, char* error, size_t capacity) no
                 throw std::invalid_argument("the model was loaded without MTP weights");
             }
             session.flash_mtp.emplace(session.context_len);
+            if (session.flash_dflash2) {
+                session.flash_dflash2->invalidate();
+            }
             return;
         }
         if (!model.mtp_requested || !model.weights.has("language_model.mtp.fc.weight")) {
@@ -7283,6 +7639,10 @@ extern "C" int vf_text_session_snapshot_import(
             vf::snapshot::import_session(session, static_cast<int64_t>(length), records, {anchor, anchor_size}, limit);
             if (tokens && session.flash_mtp && session.flash_mtp->valid) {
                 session.flash_mtp->copy.append({tokens, static_cast<size_t>(length)});
+            }
+            if (session.flash_dflash2) {
+                session.flash_dflash2->reset();
+                session.flash_dflash2->state.next_pos = static_cast<int>(length);
             }
         } catch (...) {
             session.reset();

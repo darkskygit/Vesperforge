@@ -486,19 +486,15 @@ public:
     }
 
     template <class LmHeadFn>
-    DFlash2Proposal propose_block(const DFlash2State& state, uint32_t anchor_token_id, const Array& embed_tokens,
-                                  LmHeadFn&& lm_head_fn, float temperature = 0.0f, uint64_t sample_seed = 0,
-                                  int query_pos_override = -1) const {
+    DFlash2Proposal propose_block_with_embeddings(const DFlash2State& state, uint32_t anchor_token_id, const Array& blk_embeds,
+                                                  LmHeadFn&& lm_head_fn, float temperature = 0.0f, uint64_t sample_seed = 0,
+                                                  int query_pos_override = -1) const {
         const int B = config.block_size, D = config.hidden_size, P = (query_pos_override >= 0) ? query_pos_override : state.next_pos;
         if (anchor_token_id >= static_cast<uint32_t>(config.vocab_size) || P < 0 || P + B > config.max_position_embeddings)
             throw std::out_of_range("DFlash2Model::propose_block: token or position out of range");
-        if (embed_tokens.ndim() != 2 || embed_tokens.shape(1) != D ||
-            embed_tokens.shape(0) <= std::max(static_cast<int>(anchor_token_id), config.mask_token_id))
-            throw std::invalid_argument("DFlash2Model::propose_block: invalid embed_tokens shape");
-        std::vector<int32_t> blk_ids(static_cast<size_t>(B), config.mask_token_id);
-        blk_ids[0] = static_cast<int32_t>(anchor_token_id);
-        Array x = mx::take(embed_tokens, Array(blk_ids.data(), {B}, mx::int32), 0);
-        if (x.dtype() != mx::bfloat16) x = mx::astype(x, mx::bfloat16);
+        if (blk_embeds.ndim() != 2 || blk_embeds.shape(0) != B || blk_embeds.shape(1) != D)
+            throw std::invalid_argument("DFlash2Model::propose_block_with_embeddings: invalid blk_embeds shape");
+        Array x = blk_embeds.dtype() == mx::bfloat16 ? blk_embeds : mx::astype(blk_embeds, mx::bfloat16);
         std::vector<int32_t> q_pos_vec(static_cast<size_t>(B));
         for (int r = 0; r < B; ++r) q_pos_vec[static_cast<size_t>(r)] = P + r;
         Array blk_pos(q_pos_vec.data(), {B}, mx::int32);
@@ -560,6 +556,22 @@ public:
             : mx::slice(mx::argpartition(mx::negative(logits), k - 1, -1), {0, 0}, {B - 1, k});
         return select_candidates(h_prop, cand_ids, mx::take_along_axis(logits, cand_ids, -1),
                                  anchor_token_id, config, weights, temperature, sample_seed);
+    }
+    template <class LmHeadFn>
+    DFlash2Proposal propose_block(const DFlash2State& state, uint32_t anchor_token_id, const Array& embed_tokens,
+                                  LmHeadFn&& lm_head_fn, float temperature = 0.0f, uint64_t sample_seed = 0,
+                                  int query_pos_override = -1) const {
+        const int B = config.block_size, D = config.hidden_size;
+        if (anchor_token_id >= static_cast<uint32_t>(config.vocab_size))
+            throw std::out_of_range("DFlash2Model::propose_block: token or position out of range");
+        if (embed_tokens.ndim() != 2 || embed_tokens.shape(1) != D ||
+            embed_tokens.shape(0) <= std::max(static_cast<int>(anchor_token_id), config.mask_token_id))
+            throw std::invalid_argument("DFlash2Model::propose_block: invalid embed_tokens shape");
+        std::vector<int32_t> blk_ids(static_cast<size_t>(B), config.mask_token_id);
+        blk_ids[0] = static_cast<int32_t>(anchor_token_id);
+        Array x = mx::take(embed_tokens, Array(blk_ids.data(), {B}, mx::int32), 0);
+        return propose_block_with_embeddings(state, anchor_token_id, x, std::forward<LmHeadFn>(lm_head_fn),
+                                             temperature, sample_seed, query_pos_override);
     }
     DFlash2Proposal propose_block_with_weight(const DFlash2State& state, uint32_t anchor_token_id, const Array& embed_tokens,
                                               const Array& lm_head_weight, float temperature = 0.0f, uint64_t sample_seed = 0,
