@@ -1,4 +1,4 @@
-//! On-disk v1 format, little-endian. Page zero identifies the segment and the
+//! On-disk v2 format, little-endian. Page zero identifies the segment and the
 //! start of its directory. Each directory page precedes one padded payload
 //! and one commit page. Recovery can skip payloads using directory lengths.
 //! The commit authenticates the directory (including the payload digest).
@@ -16,10 +16,11 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 use std::time::Instant;
 
 pub const PAGE_BYTES: usize = 16 * 1024;
+pub const CELL_BYTES: usize = 4 * PAGE_BYTES;
 pub const SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_PAYLOAD_BYTES: usize = SEGMENT_BYTES as usize - 3 * PAGE_BYTES;
 pub(crate) const PAGE: u64 = PAGE_BYTES as u64;
@@ -28,7 +29,27 @@ pub(crate) const MAX_BATCH_RECORDS: usize = 128;
 const SEGMENT_MAGIC: &[u8; 8] = b"VFCTXSEG";
 const ENTRY_MAGIC: &[u8; 8] = b"VFCTXENT";
 const COMMIT_MAGIC: &[u8; 8] = b"VFCTXEND";
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
+const CELL_COUNT_OFFSET: usize = 96;
+const CELL_DIGESTS_OFFSET: usize = CELL_COUNT_OFFSET + size_of::<u64>();
+const DIGEST_BYTES: usize = 32;
+const MAX_BATCH_READERS: usize = 4;
+const MAX_CELLS: usize = (PAGE_BYTES - CELL_DIGESTS_OFFSET) / DIGEST_BYTES;
+
+fn hot_length(length: usize, cell_count: usize) -> Option<usize> {
+    if length == 0 || length > MAX_PAYLOAD_BYTES || cell_count > MAX_CELLS {
+        return None;
+    }
+    if cell_count == 0 {
+        return Some(length);
+    }
+    let hot = length.checked_sub(cell_count * CELL_BYTES)?;
+    (hot > 0 && hot.is_multiple_of(PAGE_BYTES)).then_some(hot)
+}
+
+pub(super) fn valid_layout(length: usize, cell_count: usize) -> bool {
+    hot_length(length, cell_count).is_some()
+}
 
 #[repr(C, align(16384))]
 #[derive(Clone)]
@@ -147,8 +168,20 @@ fn read_at(file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         if consumed == buffer.len() {
             return Ok(None);
         }
+        let remaining = &mut buffer[consumed..];
+        if remaining.len() <= 4 * 1024 * 1024 {
+            // SAFETY: the destination is writable and the file stays open during pread.
+            return checked_io(unsafe {
+                libc::pread(
+                    file.as_raw_fd(),
+                    remaining.as_mut_ptr().cast(),
+                    remaining.len(),
+                    offset as i64,
+                )
+            });
+        }
         // Break large reads into a single vectored transfer with page-aligned lanes.
-        let mut buffers: Vec<_> = buffer[consumed..]
+        let mut buffers: Vec<_> = remaining
             .chunks_mut(4 * 1024 * 1024)
             .map(IoSliceMut::new)
             .collect();
@@ -232,6 +265,16 @@ impl SegmentFile {
         }
     }
 
+    fn cell_digest(&self, key: BlockKey, index: usize, bytes: &[u8]) -> [u8; DIGEST_BYTES] {
+        // Hash a fixed-size binding so the cell can stay in its aligned buffer.
+        let mut binding = [0; 80];
+        binding[..8].copy_from_slice(b"VFCTXCEL");
+        binding[8..40].copy_from_slice(&key.0);
+        binding[40..48].copy_from_slice(&(index as u64).to_le_bytes());
+        binding[48..].copy_from_slice(&crypto::sha256(bytes));
+        self.digest(&binding)
+    }
+
     fn transform(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
         if let Some(crypto) = &self.crypto {
             crypto.apply(offset, bytes)?;
@@ -286,19 +329,30 @@ impl SegmentFile {
             2 => PayloadKind::Anchor,
             _ => return Err(corrupt("unknown context payload kind")),
         };
-        let length = number(&page.0, 56);
-        if length == 0 || length > MAX_PAYLOAD_BYTES as u64 {
-            return Err(corrupt("context payload length out of range"));
-        }
+        let length = usize::try_from(number(&page.0, 56))
+            .map_err(|_| corrupt("context payload length out of range"))?;
+        let cell_count = usize::try_from(number(&page.0, CELL_COUNT_OFFSET))
+            .map_err(|_| corrupt("context cell count out of range"))?;
+        let hot_length =
+            hot_length(length, cell_count).ok_or_else(|| corrupt("invalid context cell layout"))?;
+        let id = RecordId {
+            key: BlockKey(page.0[8..40].try_into().unwrap()),
+            kind,
+            end: number(&page.0, 48),
+        };
+        let hot_digest = page.0[64..96].try_into().unwrap();
+        let cells_end = CELL_DIGESTS_OFFSET + cell_count * DIGEST_BYTES;
+        let cell_digests = page.0[CELL_DIGESTS_OFFSET..cells_end]
+            .as_chunks::<DIGEST_BYTES>()
+            .0
+            .into();
         let entry = DirectoryEntry {
-            id: RecordId {
-                key: BlockKey(page.0[8..40].try_into().unwrap()),
-                kind,
-                end: number(&page.0, 48),
-            },
+            id,
             offset,
-            length: length as usize,
-            digest: page.0[64..96].try_into().unwrap(),
+            length,
+            hot_length,
+            hot_digest,
+            cell_digests,
         };
         if entry.next() > file_len {
             return Err(corrupt("context record has no complete commit page"));
@@ -315,11 +369,57 @@ impl SegmentFile {
         Ok(Some(entry))
     }
 
-    fn read_payload(&self, entry: &DirectoryEntry) -> io::Result<Payload> {
-        let mut pages = AlignedPages::new(padded(entry.length));
+    fn verify_hot(&self, entry: &DirectoryEntry, bytes: &[u8]) -> io::Result<()> {
+        if self.digest(bytes) != entry.hot_digest {
+            return Err(corrupt("context hot payload checksum mismatch"));
+        }
+        Ok(())
+    }
+
+    fn verify_cell(&self, entry: &DirectoryEntry, index: usize, bytes: &[u8]) -> io::Result<()> {
+        if self.cell_digest(entry.id.key, index, bytes) != entry.cell_digests[index] {
+            return Err(corrupt("context cell checksum mismatch"));
+        }
+        Ok(())
+    }
+
+    fn read_hot(&self, entry: &DirectoryEntry) -> io::Result<Payload> {
+        let mut pages = AlignedPages::new(padded(entry.hot_length));
         self.read(entry.offset + PAGE, pages.bytes_mut())?;
-        if self.digest(pages.bytes()) != entry.digest {
-            return Err(corrupt("context payload checksum mismatch"));
+        self.verify_hot(entry, pages.bytes())?;
+        Ok(Payload {
+            pages,
+            length: entry.hot_length,
+        })
+    }
+
+    fn read_cell(&self, entry: &DirectoryEntry, index: usize) -> io::Result<Payload> {
+        if index >= entry.cell_digests.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "context cell index out of range",
+            ));
+        }
+        let mut pages = AlignedPages::new(CELL_BYTES);
+        let offset = entry.offset + PAGE + (entry.hot_length + index * CELL_BYTES) as u64;
+        self.read(offset, pages.bytes_mut())?;
+        self.verify_cell(entry, index, pages.bytes())?;
+        Ok(Payload {
+            pages,
+            length: CELL_BYTES,
+        })
+    }
+
+    fn read_payload(&self, entry: &DirectoryEntry) -> io::Result<Payload> {
+        if entry.cell_digests.is_empty() {
+            return self.read_hot(entry);
+        }
+        let mut pages = AlignedPages::new(entry.length);
+        self.read(entry.offset + PAGE, pages.bytes_mut())?;
+        let (hot, cells) = pages.bytes().split_at(entry.hot_length);
+        self.verify_hot(entry, hot)?;
+        for (index, cell) in cells.chunks_exact(CELL_BYTES).enumerate() {
+            self.verify_cell(entry, index, cell)?;
         }
         Ok(Payload {
             pages,
@@ -328,12 +428,13 @@ impl SegmentFile {
     }
 }
 
-#[derive(Clone, Copy)]
 struct DirectoryEntry {
     id: RecordId,
     offset: u64,
     length: usize,
-    digest: [u8; 32],
+    hot_length: usize,
+    hot_digest: [u8; DIGEST_BYTES],
+    cell_digests: Box<[[u8; DIGEST_BYTES]]>,
 }
 
 impl DirectoryEntry {
@@ -348,7 +449,18 @@ impl DirectoryEntry {
         directory.0[40] = self.id.kind as u8;
         put_number(&mut directory.0, 48, self.id.end);
         put_number(&mut directory.0, 56, self.length as u64);
-        directory.0[64..96].copy_from_slice(&self.digest);
+        directory.0[64..96].copy_from_slice(&self.hot_digest);
+        put_number(
+            &mut directory.0,
+            CELL_COUNT_OFFSET,
+            self.cell_digests.len() as u64,
+        );
+        for (slot, digest) in directory.0[CELL_DIGESTS_OFFSET..]
+            .chunks_exact_mut(DIGEST_BYTES)
+            .zip(self.cell_digests.iter())
+        {
+            slot.copy_from_slice(digest);
+        }
 
         let mut commit = Page::zero();
         commit.0[..8].copy_from_slice(COMMIT_MAGIC);
@@ -381,41 +493,144 @@ impl IndexedBlock {
     pub(super) fn read(&self) -> io::Result<Payload> {
         self.segment.read_payload(&self.entry)
     }
-}
 
-/// The pinned block keeps its segment generation readable through GC.
-pub struct BlockLease(Arc<IndexedBlock>);
-
-impl Clone for BlockLease {
-    fn clone(&self) -> Self {
-        Self::pin(&self.0)
+    pub(super) fn cell_count(&self) -> usize {
+        self.entry.cell_digests.len()
     }
 }
 
-impl Drop for BlockLease {
+/// A durable lease pins its segment through GC. An ephemeral lease is
+/// revoked when its connection closes.
+#[derive(Clone)]
+pub struct BlockLease(LeaseSource);
+
+#[derive(Clone)]
+enum LeaseSource {
+    Durable(SegmentPin),
+    Ephemeral {
+        id: RecordId,
+        target: EphemeralTarget,
+        entry: Weak<IndexedBlock>,
+    },
+}
+
+struct SegmentPin(Arc<IndexedBlock>);
+
+impl SegmentPin {
+    fn new(entry: &Arc<IndexedBlock>) -> Self {
+        entry.segment.leases.fetch_add(1, Relaxed);
+        Self(Arc::clone(entry))
+    }
+}
+
+impl Clone for SegmentPin {
+    fn clone(&self) -> Self {
+        Self::new(&self.0)
+    }
+}
+
+impl Drop for SegmentPin {
     fn drop(&mut self) {
         self.0.segment.leases.fetch_sub(1, Relaxed);
     }
 }
 
+pub struct CellReadRequest<'a> {
+    pub lease: &'a BlockLease,
+    pub index: usize,
+}
+
 impl BlockLease {
-    fn pin(entry: &Arc<IndexedBlock>) -> Self {
-        entry.segment.leases.fetch_add(1, Relaxed);
-        Self(Arc::clone(entry))
-    }
-
     pub fn id(&self) -> RecordId {
-        self.0.id()
+        match &self.0 {
+            LeaseSource::Durable(pin) => pin.0.id(),
+            LeaseSource::Ephemeral { id, .. } => *id,
+        }
     }
 
+    fn with_entry<T>(&self, read: impl FnOnce(&IndexedBlock) -> io::Result<T>) -> io::Result<T> {
+        match &self.0 {
+            LeaseSource::Durable(pin) => read(&pin.0),
+            LeaseSource::Ephemeral { target, entry, .. } => {
+                // Disconnect takes the write lock before dropping the keys.
+                let _live = target.set.read().unwrap();
+                let disconnected =
+                    || io::Error::new(io::ErrorKind::BrokenPipe, "ephemeral context disconnected");
+                if target.closed.load(Acquire) {
+                    return Err(disconnected());
+                }
+                let entry = entry
+                    .upgrade()
+                    .ok_or_else(|| corrupt("ephemeral record invalidated"))?;
+                let result = read(&entry);
+                if target.closed.load(Acquire) {
+                    return Err(disconnected());
+                }
+                result
+            }
+        }
+    }
+
+    pub fn cell_count(&self) -> io::Result<usize> {
+        self.with_entry(|entry| Ok(entry.cell_count()))
+    }
+
+    /// Read and verify the hot region. An unpaged record is entirely hot.
+    pub fn read_hot(&self) -> io::Result<Payload> {
+        self.with_entry(|entry| entry.segment.read_hot(&entry.entry))
+    }
+
+    /// Read and verify the complete serialized record.
     pub fn read(&self) -> io::Result<Payload> {
-        self.0.read()
+        self.with_entry(IndexedBlock::read)
+    }
+
+    /// Return one result per request in input order, with up to four readers
+    /// per batch. Failed requests leave results for the other cells intact.
+    pub fn read_cells_batch(requests: &[CellReadRequest<'_>]) -> Vec<io::Result<Payload>> {
+        fn read_chunk(requests: &[CellReadRequest<'_>]) -> Vec<io::Result<Payload>> {
+            requests
+                .iter()
+                .map(|request| {
+                    request
+                        .lease
+                        .with_entry(|entry| entry.segment.read_cell(&entry.entry, request.index))
+                })
+                .collect()
+        }
+
+        if requests.len() < MAX_BATCH_READERS {
+            return read_chunk(requests);
+        }
+        std::thread::scope(|scope| {
+            let mut chunks = requests.chunks(requests.len().div_ceil(MAX_BATCH_READERS));
+            let first = chunks.next().unwrap();
+            let readers: Vec<_> = chunks
+                .map(|chunk| {
+                    let worker = std::thread::Builder::new()
+                        .spawn_scoped(scope, move || read_chunk(chunk))
+                        .ok();
+                    (chunk, worker)
+                })
+                .collect();
+            let mut results = Vec::with_capacity(requests.len());
+            results.extend(read_chunk(first));
+            for (chunk, worker) in readers {
+                let cells = match worker {
+                    Some(worker) => worker.join().unwrap(),
+                    None => read_chunk(chunk),
+                };
+                results.extend(cells);
+            }
+            results
+        })
     }
 }
 
 pub(super) struct WriteRecord<'a> {
     pub id: RecordId,
     pub length: usize,
+    pub cell_count: usize,
     pub pages: &'a [u8],
 }
 
@@ -546,8 +761,8 @@ impl SegmentSet {
         loop {
             match segment.read_entry(offset, file_len, &mut page) {
                 Ok(Some(entry)) => {
-                    entries.push(entry);
                     offset = entry.next();
+                    entries.push(entry);
                 }
                 Ok(None) => break,
                 Err(error)
@@ -562,10 +777,10 @@ impl SegmentSet {
                 Err(error) => return Err(error),
             }
         }
-        // A power loss may leave a complete trailer and a torn final payload.
-        // Older committed bodies are validated when restored.
+        // A power loss may leave a complete trailer and a torn final hot region.
+        // Cold cells are checked on demand, including those of the last record.
         while let Some(entry) = entries.last() {
-            match segment.read_payload(entry) {
+            match segment.read_hot(entry) {
                 Ok(_) => break,
                 Err(error)
                     if matches!(
@@ -611,11 +826,20 @@ impl SegmentSet {
                 if end + record_extent(record) > SEGMENT_BYTES {
                     break;
                 }
+                let hot_length = hot_length(record.length, record.cell_count)
+                    .expect("validated context write layout");
+                let (hot, cells) = record.pages.split_at(padded(hot_length));
                 let entry = DirectoryEntry {
                     id: record.id,
                     offset: end,
                     length: record.length,
-                    digest: segment.digest(record.pages),
+                    hot_length,
+                    hot_digest: segment.digest(hot),
+                    cell_digests: cells
+                        .chunks_exact(CELL_BYTES)
+                        .enumerate()
+                        .map(|(index, cell)| segment.cell_digest(record.id.key, index, cell))
+                        .collect(),
                 };
                 let (mut directory, mut commit) = entry.encode(&segment);
                 if segment.crypto.is_some() {
@@ -668,20 +892,22 @@ impl SegmentSet {
         let mut pending = Vec::new();
         for record in records {
             if let Some(existing) = self.index.get(&record.id.key) {
-                if existing.id() != record.id {
+                if existing.id() != record.id || existing.cell_count() != record.cell_count {
                     return Err(corrupt("context key refers to a different record"));
                 }
                 existing.last_use.store(self.generation, Relaxed);
                 continue;
             }
-            match unique.insert(record.id.key, record.id) {
-                Some(id) if id != record.id => {
+            let identity = (record.id, record.cell_count);
+            match unique.insert(record.id.key, identity) {
+                Some(other) if other != identity => {
                     return Err(corrupt("inconsistent context key in batch"));
                 }
                 Some(_) => {}
                 None => pending.push(WriteRecord {
                     id: record.id,
                     length: record.length,
+                    cell_count: record.cell_count,
                     pages: record.pages,
                 }),
             }
@@ -787,7 +1013,7 @@ impl ContextStore {
         let set = self.set.lock().unwrap();
         let entry = set.index.get(&key)?;
         entry.last_use.store(set.generation, Relaxed);
-        Some(BlockLease::pin(entry))
+        Some(BlockLease(LeaseSource::Durable(SegmentPin::new(entry))))
     }
 
     /// A missing, torn or modified record is a cache miss. Drop the invalid
@@ -812,7 +1038,9 @@ impl ContextStore {
                 if set
                     .index
                     .get(&key)
-                    .is_some_and(|entry| Arc::ptr_eq(entry, &lease.0))
+                    .is_some_and(|entry| {
+                        matches!(&lease.0, LeaseSource::Durable(pin) if Arc::ptr_eq(entry, &pin.0))
+                    })
                 {
                     set.index.remove(&key);
                 }
@@ -841,7 +1069,7 @@ impl ContextStore {
             policy,
             target: Arc::new(EphemeralState {
                 closed: AtomicBool::new(false),
-                set: Mutex::new(set),
+                set: RwLock::new(set),
             }),
             flights: Singleflight::default(),
         })
@@ -863,14 +1091,14 @@ pub(super) type EphemeralTarget = Arc<EphemeralState>;
 
 pub(super) struct EphemeralState {
     closed: AtomicBool,
-    set: Mutex<Option<SegmentSet>>,
+    set: RwLock<Option<SegmentSet>>,
 }
 
 pub(super) fn capture_ephemeral(
     target: &EphemeralTarget,
     records: &[WriteRecord<'_>],
 ) -> io::Result<()> {
-    let mut live = target.set.lock().unwrap();
+    let mut live = target.set.write().unwrap();
     if target.closed.load(Acquire) {
         return Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
@@ -890,7 +1118,26 @@ impl EphemeralStore {
     /// Whether a committed record of `key` is indexed. It does not read the record.
     pub fn contains(&self, key: BlockKey) -> bool {
         !self.target.closed.load(Acquire)
-            && self.target.set.lock().unwrap().as_ref().is_some_and(|set| set.index.contains_key(&key))
+            && self
+                .target
+                .set
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|set| set.index.contains_key(&key))
+    }
+
+    pub fn lease(&self, key: BlockKey) -> Option<BlockLease> {
+        let live = self.target.set.read().unwrap();
+        if self.target.closed.load(Acquire) {
+            return None;
+        }
+        let entry = live.as_ref()?.index.get(&key)?;
+        Some(BlockLease(LeaseSource::Ephemeral {
+            id: entry.id(),
+            target: Arc::clone(&self.target),
+            entry: Arc::downgrade(entry),
+        }))
     }
 
     pub fn restore(&self, key: BlockKey) -> io::Result<Option<Arc<Payload>>> {
@@ -905,22 +1152,26 @@ impl EphemeralStore {
     }
 
     fn load(&self, key: BlockKey) -> io::Result<Option<Payload>> {
-        let mut live = self.target.set.lock().unwrap();
-        let Some(set) = live.as_mut() else {
+        let Some(lease) = self.lease(key) else {
             return Ok(None);
         };
-        let Some(entry) = set.index.get(&key) else {
-            return Ok(None);
-        };
-        match entry.read() {
+        match lease.read() {
             Ok(payload) => Ok(Some(payload)),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(None),
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                set.index.remove(&key);
+                let mut live = self.target.set.write().unwrap();
+                if let Some(set) = live.as_mut()
+                    && let Some(entry) = set.index.get(&key)
+                    && matches!(&lease.0, LeaseSource::Ephemeral { entry: pinned, .. }
+                        if pinned.as_ptr() == Arc::as_ptr(entry))
+                {
+                    set.index.remove(&key);
+                }
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -931,7 +1182,7 @@ impl EphemeralStore {
     /// Files whose unlink failed are treated as ciphertext orphans at reopen.
     pub fn disconnect(&self) -> io::Result<()> {
         self.target.closed.store(true, Release);
-        let mut live = self.target.set.lock().unwrap();
+        let mut live = self.target.set.write().unwrap();
         let Some(mut set) = live.take() else {
             return Ok(());
         };
@@ -955,6 +1206,37 @@ impl Drop for EphemeralStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_digest_binds_identical_bytes_to_key_and_index() {
+        let nonce = crypto::random::<8>().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "context-cell-digests-{:016x}",
+            u64::from_ne_bytes(nonce)
+        ));
+        {
+            let store = ContextStore::open(&path).unwrap();
+            let (plain, _) = store.set.lock().unwrap().create().unwrap();
+            let ephemeral = store.ephemeral(EphemeralColdPolicy::Encrypted).unwrap();
+            let (encrypted, _) = ephemeral
+                .target
+                .set
+                .write()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .create()
+                .unwrap();
+            let bytes = vec![5; CELL_BYTES];
+            for segment in [plain, encrypted] {
+                let key = BlockKey([1; 32]);
+                let digest = segment.cell_digest(key, 0, &bytes);
+                assert_ne!(digest, segment.cell_digest(key, 1, &bytes));
+                assert_ne!(digest, segment.cell_digest(BlockKey([2; 32]), 0, &bytes));
+            }
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn device_capture_skips_a_busy_segment_index_or_collection() {

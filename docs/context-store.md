@@ -12,7 +12,25 @@ cohort boundaries do not participate in the key. When `context_store_dir` is
 configured (unset by default in `vesperforge-serve`), cache rows and recurrent
 anchors use self-describing append-only 256 MiB segments. The segment
 commits with a tail marker. Startup rebuilds the index from committed
-headers and tails.
+directories and tails. The store removes segments from older format versions
+and reconstructs their state from request history when needed.
+
+Each version 2 record occupies a 16 KiB directory, a page-aligned payload
+and a 16 KiB commit page. An unpaged record uses one digest for its payload.
+A paged record begins with a nonempty hot region padded to 16 KiB, followed
+by contiguous 64 KiB cells. The directory stores the payload length, hot
+digest, cell count and one 32-byte digest per cell. The commit page covers
+the directory. Each cell digest covers the block key, cell index and a
+SHA-256 hash of the cell bytes. Encrypted segments use HMAC-SHA256 for the
+binding and decrypt from the cell's file offset with AES-256-CTR.
+
+A lease reads the hot region without loading cold cells. Cell reads use one
+uncached positional read per request, and batches return results in request
+order with up to four readers per batch. Full reads verify the hot region
+and every cell. Startup verifies the hot region of the last committed record
+and defers its cold reads until requested. A durable lease protects the
+segment from collection. Disconnect revokes ephemeral leases and removes
+their segment keys.
 
 At a device fence, the owner may copy committed rows into a 512 MiB
 page-aligned write-behind ring. The writer coalesces up to 4 MiB of data (with

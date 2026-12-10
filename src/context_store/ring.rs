@@ -1,8 +1,8 @@
 use super::crypto::EphemeralColdPolicy;
 use super::key::RecordId;
 use super::segment::{
-    ContextStore, EphemeralStore, EphemeralTarget, MAX_BATCH_RECORDS, MAX_PAYLOAD_BYTES,
-    PAGE_BYTES, WriteRecord, capture_ephemeral, padded,
+    ContextStore, EphemeralStore, EphemeralTarget, MAX_BATCH_RECORDS, PAGE_BYTES, WriteRecord,
+    capture_ephemeral, padded, valid_layout,
 };
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -86,6 +86,7 @@ struct Pending {
     start: u64,
     reserved: u64,
     len: usize,
+    cell_count: usize,
     ticket: CaptureTicket,
 }
 
@@ -192,7 +193,19 @@ impl WriteBehindRing {
     /// Copy fence-committed bytes into the ring. Ticket allocation and
     /// reservation setup occur before this call; the writer owns disk I/O.
     pub fn try_enqueue(&self, id: RecordId, bytes: &[u8], ticket: &CaptureTicket) -> Enqueue {
-        self.enqueue(Target::Persistent, id, bytes, ticket)
+        self.try_enqueue_paged(id, bytes, 0, ticket)
+    }
+
+    /// Queue a page-aligned hot region followed by `cell_count` contiguous
+    /// 64 KiB cells. With zero cells, queue an ordinary payload.
+    pub fn try_enqueue_paged(
+        &self,
+        id: RecordId,
+        bytes: &[u8],
+        cell_count: usize,
+        ticket: &CaptureTicket,
+    ) -> Enqueue {
+        self.enqueue(Target::Persistent, id, bytes, cell_count, ticket)
     }
 
     pub fn try_enqueue_ephemeral(
@@ -202,13 +215,25 @@ impl WriteBehindRing {
         bytes: &[u8],
         ticket: &CaptureTicket,
     ) -> Enqueue {
+        self.try_enqueue_ephemeral_paged(store, id, bytes, 0, ticket)
+    }
+
+    /// Queue the same cell layout in the connection's encrypted store.
+    pub fn try_enqueue_ephemeral_paged(
+        &self,
+        store: &EphemeralStore,
+        id: RecordId,
+        bytes: &[u8],
+        cell_count: usize,
+        ticket: &CaptureTicket,
+    ) -> Enqueue {
         if store.policy == EphemeralColdPolicy::MemoryOnly {
             return Enqueue::SkippedMemoryOnly;
         }
         let Some(target) = store.capture_target() else {
             return Enqueue::Closed;
         };
-        self.enqueue(Target::Ephemeral(target), id, bytes, ticket)
+        self.enqueue(Target::Ephemeral(target), id, bytes, cell_count, ticket)
     }
 
     fn enqueue(
@@ -216,9 +241,10 @@ impl WriteBehindRing {
         target: Target,
         id: RecordId,
         bytes: &[u8],
+        cell_count: usize,
         ticket: &CaptureTicket,
     ) -> Enqueue {
-        if bytes.is_empty() || bytes.len() > MAX_PAYLOAD_BYTES {
+        if !valid_layout(bytes.len(), cell_count) {
             return Enqueue::InvalidSize;
         }
         let capacity = self.capacity_bytes();
@@ -271,6 +297,7 @@ impl WriteBehindRing {
             start,
             reserved,
             len: bytes.len(),
+            cell_count,
             ticket: ticket.clone(),
         });
         queue.cursor = (start + size) % capacity;
@@ -362,6 +389,7 @@ fn drain(shared: &Shared, store: &ContextStore) {
                 .map(|entry| WriteRecord {
                     id: entry.id,
                     length: entry.len,
+                    cell_count: entry.cell_count,
                     // SAFETY: this writer alone frees reservations, after capture.
                     pages: unsafe { shared.arena.read(entry.start as usize, padded(entry.len)) },
                 })

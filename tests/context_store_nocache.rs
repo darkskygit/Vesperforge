@@ -12,9 +12,10 @@ use vesperforge::context_store::residency::{
 use vesperforge::context_store::ring::{CaptureTicket, Enqueue, WriteBehindRing};
 use vesperforge::context_store::segment::{PAGE_BYTES, SEGMENT_BYTES};
 use vesperforge::context_store::{
-    AcquireRoute, BlockKey, ContextStore, EphemeralColdPolicy, KeyDomain, PayloadKind, RecordId,
-    ResidencyTier,
+    AcquireRoute, BlockKey, BlockLease, CELL_BYTES, CellReadRequest, ContextStore,
+    EphemeralColdPolicy, EphemeralStore, KeyDomain, PayloadKind, RecordId, ResidencyTier,
 };
+use vesperforge::moss_lora::Sha256;
 
 const MIB: usize = 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -300,6 +301,304 @@ fn gc_compacts_recent_records_and_leaves_leased_segments_alone() {
         store.lease(record(1).key).unwrap().read().unwrap().as_ref(),
         b"keep"
     );
+}
+
+fn paged_bytes(tag: u8, count: usize) -> Vec<u8> {
+    let mut bytes = vec![tag; PAGE_BYTES + count * CELL_BYTES];
+    for (index, cell) in bytes[PAGE_BYTES..].chunks_exact_mut(CELL_BYTES).enumerate() {
+        cell[..8].copy_from_slice(&(index as u64).to_le_bytes());
+    }
+    bytes
+}
+
+fn capture_paged(
+    store: &ContextStore,
+    ephemeral: Option<&EphemeralStore>,
+    records: &[(usize, Vec<u8>)],
+) {
+    let ring = WriteBehindRing::with_capacity(store.clone(), 16 * MIB as u64).unwrap();
+    let tickets: Vec<_> = records
+        .iter()
+        .enumerate()
+        .map(|(i, (count, bytes))| {
+            let id = record(i as u8 + 1);
+            enqueue(|ticket| match ephemeral {
+                Some(scope) => ring.try_enqueue_ephemeral_paged(scope, id, bytes, *count, ticket),
+                None => ring.try_enqueue_paged(id, bytes, *count, ticket),
+            })
+        })
+        .collect();
+    ring.finish().unwrap();
+    assert!(tickets.iter().all(CaptureTicket::durable));
+}
+
+#[test]
+fn paged_records_round_trip_and_read_only_requested_bytes() {
+    for encrypted in [false, true] {
+        let dir = TempDir::new();
+        let mut store = ContextStore::open(&dir.0).unwrap();
+        let ephemeral = encrypted.then(|| store.ephemeral(EphemeralColdPolicy::Encrypted).unwrap());
+        let records = [
+            (0, b"ordinary".to_vec()),
+            (80, paged_bytes(2, 80)),
+            (96, paged_bytes(3, 96)),
+        ];
+        capture_paged(&store, ephemeral.as_ref(), &records);
+        let inputs = records.map(|(_, bytes)| bytes);
+        let payload_bytes = inputs
+            .iter()
+            .map(|bytes| bytes.len().next_multiple_of(PAGE_BYTES))
+            .sum::<usize>();
+        assert_eq!(
+            store.io_counters().written_bytes,
+            (payload_bytes + 7 * PAGE_BYTES) as u64
+        );
+
+        if !encrypted {
+            drop(store);
+            store = ContextStore::open(&dir.0).unwrap();
+            // Header, three directory and commit pairs, empty slot and last hot region.
+            assert_eq!(store.io_counters().read_bytes, (9 * PAGE_BYTES) as u64);
+        }
+        let lease = |tag| {
+            let key = record(tag).key;
+            match &ephemeral {
+                Some(scope) => scope.lease(key).unwrap(),
+                None => store.lease(key).unwrap(),
+            }
+        };
+        let leases = [lease(1), lease(2), lease(3)];
+        let before = store.io_counters().read_bytes;
+        for ((lease, bytes), count) in leases.iter().zip(&inputs).zip([0, 80, 96]) {
+            assert_eq!(lease.cell_count().unwrap(), count);
+            let hot = &bytes[..bytes.len() - count * CELL_BYTES];
+            assert_eq!(lease.read_hot().unwrap().as_ref(), hot);
+        }
+        assert_eq!(
+            store.io_counters().read_bytes - before,
+            (3 * PAGE_BYTES) as u64
+        );
+
+        let order = [(2, 95), (1, 11), (2, 0), (1, 79), (1, 1), (2, 95)];
+        let requests = order.map(|(block, index)| CellReadRequest {
+            lease: &leases[block],
+            index,
+        });
+        let before = store.io_counters().read_bytes;
+        for ((block, index), result) in order
+            .into_iter()
+            .zip(BlockLease::read_cells_batch(&requests))
+        {
+            let start = PAGE_BYTES + index * CELL_BYTES;
+            assert_eq!(
+                result.unwrap().as_ref(),
+                &inputs[block][start..start + CELL_BYTES]
+            );
+        }
+        assert_eq!(
+            store.io_counters().read_bytes - before,
+            (order.len() * CELL_BYTES) as u64
+        );
+        let before = store.io_counters().read_bytes;
+        let invalid = [
+            CellReadRequest {
+                lease: &leases[0],
+                index: 0,
+            },
+            CellReadRequest {
+                lease: &leases[1],
+                index: 80,
+            },
+        ];
+        for result in BlockLease::read_cells_batch(&invalid) {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(store.io_counters().read_bytes, before);
+        for (lease, bytes) in leases.iter().zip(&inputs) {
+            assert_eq!(lease.read().unwrap().as_ref(), bytes.as_slice());
+        }
+        if let Some(scope) = ephemeral {
+            scope.disconnect().unwrap();
+            assert!(dir.segments().is_empty());
+            assert_eq!(
+                leases[1].read_hot().unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            assert_eq!(
+                BlockLease::read_cells_batch(&requests)[0]
+                    .as_ref()
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+}
+
+#[test]
+fn paged_cell_corruption_is_isolated_after_reopen_and_during_encrypted_reads() {
+    for encrypted in [false, true] {
+        let dir = TempDir::new();
+        let mut store = ContextStore::open(&dir.0).unwrap();
+        let ephemeral = encrypted.then(|| store.ephemeral(EphemeralColdPolicy::Encrypted).unwrap());
+        let records = [(80, paged_bytes(1, 80)), (96, paged_bytes(2, 96))];
+        capture_paged(&store, ephemeral.as_ref(), &records);
+        let inputs = records.map(|(_, bytes)| bytes);
+
+        let path = dir.segments().pop().unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let first = (3 * PAGE_BYTES) as u64;
+        let second = first + (inputs[0].len() + 2 * PAGE_BYTES) as u64;
+        let offset = |base, index| base + index as u64 * CELL_BYTES as u64;
+        let swap = |a, b| {
+            let (mut left, mut right) = (vec![0; CELL_BYTES], vec![0; CELL_BYTES]);
+            file.read_exact_at(&mut left, a).unwrap();
+            file.read_exact_at(&mut right, b).unwrap();
+            file.write_all_at(&right, a).unwrap();
+            file.write_all_at(&left, b).unwrap();
+        };
+        swap(first, offset(first, 1));
+        swap(offset(first, 2), second);
+        let mut byte = [0];
+        let flipped = offset(second, 95);
+        file.read_exact_at(&mut byte, flipped).unwrap();
+        byte[0] ^= 1;
+        file.write_all_at(&byte, flipped).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        if !encrypted {
+            drop(store);
+            store = ContextStore::open(&dir.0).unwrap();
+        }
+        let leases = [1, 2].map(|tag| match &ephemeral {
+            Some(scope) => scope.lease(record(tag).key).unwrap(),
+            None => store.lease(record(tag).key).unwrap(),
+        });
+        let order = [
+            (0, 0, false),
+            (0, 1, false),
+            (0, 2, false),
+            (1, 0, false),
+            (1, 95, false),
+            (1, 1, true),
+        ];
+        let requests = order.map(|(block, index, _)| CellReadRequest {
+            lease: &leases[block],
+            index,
+        });
+        for ((block, index, valid), result) in order
+            .into_iter()
+            .zip(BlockLease::read_cells_batch(&requests))
+        {
+            if valid {
+                let start = PAGE_BYTES + index * CELL_BYTES;
+                assert_eq!(
+                    result.unwrap().as_ref(),
+                    &inputs[block][start..start + CELL_BYTES]
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(error.to_string(), "context cell checksum mismatch");
+            }
+        }
+        for (lease, bytes) in leases.iter().zip(&inputs) {
+            assert_eq!(lease.read_hot().unwrap().as_ref(), &bytes[..PAGE_BYTES]);
+            assert_eq!(lease.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
+}
+
+#[test]
+fn paged_gc_preserves_layout_and_respects_cloned_leases() {
+    let dir = TempDir::new();
+    let store = ContextStore::open(&dir.0).unwrap();
+    let bytes = paged_bytes(1, 80);
+    let ring = WriteBehindRing::with_capacity(store.clone(), 8 * MIB as u64).unwrap();
+    let ticket = enqueue(|ticket| ring.try_enqueue_paged(record(1), &bytes, 80, ticket));
+    let stale = enqueue(|ticket| ring.try_enqueue(record(2), b"expire", ticket));
+    ring.finish().unwrap();
+    assert!(ticket.durable() && stale.durable());
+    let source = dir.segments().pop().unwrap();
+    drop(store);
+
+    let store = ContextStore::open(&dir.0).unwrap();
+    store.advance_generation();
+    let lease = store.lease(record(1).key).unwrap();
+    let clone = lease.clone();
+    drop(lease);
+    capture(&store, &[(record(3), b"destination")]);
+    let marks = Watermarks {
+        high_bytes: SEGMENT_BYTES,
+        low_bytes: SEGMENT_BYTES,
+        keep_generations: 1,
+    };
+    assert_eq!(store.collect(marks).unwrap().leased_segments, 1);
+    assert!(source.exists());
+    assert_eq!(clone.read_hot().unwrap().as_ref(), &bytes[..PAGE_BYTES]);
+    drop(clone);
+    let collected = store.collect(marks).unwrap();
+    assert_eq!(collected.segments_removed, 1);
+    assert_eq!(collected.blocks_compacted, 1);
+    assert!(!source.exists());
+    assert!(store.lease(record(2).key).is_none());
+    let lease = store.lease(record(1).key).unwrap();
+    assert_eq!(lease.cell_count().unwrap(), 80);
+    assert_eq!(lease.read().unwrap().as_ref(), bytes.as_slice());
+}
+
+#[test]
+fn paged_layout_and_segment_version_are_validated() {
+    for (offset, bytes) in [
+        (0, *b"BADCTSEG"),
+        (8, 1_u64.to_le_bytes()),
+        (PAGE_BYTES + 96, u64::MAX.to_le_bytes()),
+        (PAGE_BYTES + 96, 1_u64.to_le_bytes()),
+    ] {
+        let dir = TempDir::new();
+        let store = ContextStore::open(&dir.0).unwrap();
+        let ring = WriteBehindRing::with_capacity(store.clone(), (5 * PAGE_BYTES) as u64).unwrap();
+        let ticket = CaptureTicket::default();
+        for (length, count) in [
+            (CELL_BYTES, 1),
+            (CELL_BYTES + 1, 1),
+            (PAGE_BYTES, usize::MAX),
+        ] {
+            assert!(matches!(
+                ring.try_enqueue_paged(record(1), &vec![0; length], count, &ticket),
+                Enqueue::InvalidSize
+            ));
+        }
+        ring.finish().unwrap();
+        capture(&store, &[(record(1), b"ordinary")]);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.segments().pop().unwrap())
+            .unwrap();
+        file.write_all_at(&bytes, offset as u64).unwrap();
+        if offset == 8 {
+            let mut header = [0; 32];
+            file.read_exact_at(&mut header, 0).unwrap();
+            let mut hasher = Sha256::new();
+            hasher.update(&header);
+            file.write_all_at(&hasher.finalize(), 32).unwrap();
+        }
+        file.sync_all().unwrap();
+        drop(file);
+        drop(store);
+        let store = ContextStore::open(&dir.0).unwrap();
+        assert!(store.lease(record(1).key).is_none());
+        capture(&store, &[(record(1), b"rebuilt")]);
+        assert_eq!(
+            store.lease(record(1).key).unwrap().read().unwrap().as_ref(),
+            b"rebuilt"
+        );
+    }
 }
 
 #[test]

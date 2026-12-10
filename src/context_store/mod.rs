@@ -11,4 +11,4 @@ pub mod segment;
 pub use crate::governor::{AcquireRoute, DualGateBudget, ResidencyTier};
 pub use crypto::EphemeralColdPolicy;
 pub use key::{BlockKey, KeyDomain, PayloadKind, RecordId};
-pub use segment::{BlockLease, ContextStore, EphemeralStore};
+pub use segment::{BlockLease, CELL_BYTES, CellReadRequest, ContextStore, EphemeralStore};

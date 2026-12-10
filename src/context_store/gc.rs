@@ -107,6 +107,7 @@ impl ContextStore {
                     let record = WriteRecord {
                         id: entry.id(),
                         length: payload.as_ref().len(),
+                        cell_count: entry.cell_count(),
                         pages: payload.padded_bytes(),
                     };
                     set.append(&[record])?;

@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::context_store::ring::{CaptureStatus, CaptureTicket, Enqueue, WriteBehindRing};
 use crate::context_store::segment::{MAX_PAYLOAD_BYTES, Payload};
-use crate::context_store::{BlockKey, ContextStore, EphemeralStore, KeyDomain, RecordId};
+use crate::context_store::{
+    BlockKey, BlockLease, ContextStore, EphemeralStore, KeyDomain, RecordId,
+};
 use crate::deepseek41_loader::{PinnedShard, RegionDigest};
 use crate::moss_lora::Sha256;
 use crate::quant_config::{QuantSpec, Source};
@@ -216,6 +218,34 @@ impl CacheScope {
 
     fn target(&self) -> usize {
         self.ephemeral.as_ref().map_or(0, |store| Arc::as_ptr(store) as usize)
+    }
+
+    /// Pin an indexed block for hot and cell reads in this request's scope.
+    pub fn lease(&self, key: BlockKey) -> Option<BlockLease> {
+        self.ephemeral
+            .as_ref()
+            .and_then(|store| store.lease(key))
+            .or_else(|| self.cache.store.lease(key))
+    }
+
+    /// Queue a hot region followed by contiguous cells in this request's scope.
+    pub fn try_enqueue_paged(
+        &self,
+        id: RecordId,
+        bytes: &[u8],
+        cell_count: usize,
+        ticket: &CaptureTicket,
+    ) -> Enqueue {
+        match &self.ephemeral {
+            Some(store) => self
+                .cache
+                .ring
+                .try_enqueue_ephemeral_paged(store, id, bytes, cell_count, ticket),
+            None => self
+                .cache
+                .ring
+                .try_enqueue_paged(id, bytes, cell_count, ticket),
+        }
     }
 
     fn present(&self, key: BlockKey) -> bool {
@@ -568,10 +598,7 @@ impl CacheScope {
         // A busy queue is the writer popping records, which holds the lock for a few
         // instructions. Only a full ring, a closed scope or an invalid size skips the capture.
         let outcome = loop {
-            let outcome = match &self.ephemeral {
-                Some(store) => self.cache.ring.try_enqueue_ephemeral(store, id, bytes, &ticket),
-                None => self.cache.ring.try_enqueue(id, bytes, &ticket),
-            };
+            let outcome = self.try_enqueue_paged(id, bytes, 0, &ticket);
             if !matches!(outcome, Enqueue::SkippedBusy) {
                 break outcome;
             }

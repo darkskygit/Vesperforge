@@ -144,7 +144,7 @@ from the accepted prefix. Disk prompt snapshots are unavailable for this family.
 Detailed contracts and wire invariants for the serving daemon and media/context pipelines live alongside this overview:
 
 - [`text-api.md`](./text-api.md) — HTTP/SSE + WebSocket `Responses API`, `/v1/chat/completions`, native multi-dialect tool injection, byte-level streaming parser, parallel tool calls, JSON Schema bitmask constraints, and stateless Philox Gumbel-max sampling readout.
-- [`context-store.md`](./context-store.md) — Dual-track `F_NOCACHE` page-aligned disk context cache (`context-*.seg` and AES-256-CTR `ephemeral-*.seg`), non-blocking write-behind ring, and `Singleflight` restore.
+- [`context-store.md`](./context-store.md) describes the `F_NOCACHE` segment cache, including version 2 hot regions and independently verified cold cells, the write-behind ring and singleflight restore.
 - [`images.md`](./images.md) — GPU-resident `ImageFrame`, Python-free native `Real-ESRGAN` / `Real-CUGAN` super-resolution with exact halo/SE-barrier tiling, multi-dialect `MOSS-Image` `.safetensors` `FP32` static LoRA fusion (`0-ULP` pristine restoration), and block-group cooperative GPU yielding.
 - [`runtime.md`](./runtime.md) — Single-owner GPU `Coordinator`, priority scheduling, preemptive `response.interrupt` rollback, and SQLite WAL persistence.
 - [`operations.md`](./operations.md) — `vesperforge-serve` TOML configuration, unified-memory admission caps, endpoints, and deployment runbook.
