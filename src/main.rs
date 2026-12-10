@@ -68,9 +68,11 @@ Options:
                          convert while the model loads: auto, bf16, q8 or oq4 (default: auto,
                          the widest layout whose weights fit in half of the host memory)
       --quant-cache DIR  Keep converted Hugging Face or GGUF checkpoints in DIR and
-                         load them from there next time
+                         load them from there next time (or VESPERFORGE_QUANT_CACHE_DIR)
       --context-cache DIR Restore the longest cached prompt prefix from DIR and store this
                          prompt's prefix there (text prompts only)
+      --context-cache-max-gib N
+                         Collect old context-cache segments above N GiB after the run
       --json             Write one JSON result to stdout
       --dry-run          Render and tokenize the prompt without loading weights or images
       --requests PATH    Run text JSONL requests, or use - for stdin
@@ -118,7 +120,9 @@ struct Options {
     draft_model: Option<PathBuf>,
     draft_quant: Option<vesperforge::dflash2::DraftQuant>,
     convert: quant_convert::Options,
+    quant_cache_from_cli: bool,
     context_cache: Option<PathBuf>,
+    context_cache_max_gib: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,13 +285,30 @@ fn split_long_flag(raw: OsString) -> CliResult<(String, Option<OsString>)> {
     Err("Expected a UTF-8 option name".into())
 }
 
-fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
-    parse_args_with_tty(args, io::stdin().is_terminal())
+fn resolve_quant_cache(explicit: Option<PathBuf>, env_dir: Option<OsString>) -> Option<PathBuf> {
+    explicit.or_else(|| env_dir.filter(|value| !value.is_empty()).map(PathBuf::from))
 }
 
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
+    parse_args_with_env(
+        args,
+        io::stdin().is_terminal(),
+        env::var_os("VESPERFORGE_QUANT_CACHE_DIR"),
+    )
+}
+
+#[cfg(test)]
 fn parse_args_with_tty(
     args: impl IntoIterator<Item = OsString>,
     stdin_is_terminal: bool,
+) -> CliResult<Command> {
+    parse_args_with_env(args, stdin_is_terminal, None)
+}
+
+fn parse_args_with_env(
+    args: impl IntoIterator<Item = OsString>,
+    stdin_is_terminal: bool,
+    quant_cache_env: Option<OsString>,
 ) -> CliResult<Command> {
     let mut model = None;
     let mut prompt = None;
@@ -319,6 +340,7 @@ fn parse_args_with_tty(
     let mut draft_quant = None;
     let mut convert = quant_convert::Options::default();
     let mut context_cache = None;
+    let mut context_cache_max_gib = None;
     let mut args = args.into_iter();
 
     while let Some(arg) = args.next() {
@@ -482,6 +504,15 @@ fn parse_args_with_tty(
                 thinking = true;
             }
             "--context-cache" => context_cache = Some(PathBuf::from(value()?)),
+            "--context-cache-max-gib" => {
+                context_cache_max_gib = Some(
+                    text()?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&gib| gib > 0 && gib.checked_mul(1 << 30).is_some())
+                        .ok_or("--context-cache-max-gib requires a positive integer number of GiB")?,
+                );
+            }
             "--json" => {
                 reject_inline(inline)?;
                 json = true;
@@ -508,6 +539,11 @@ fn parse_args_with_tty(
     if draft_model.is_some() && matches!(mtp, Some(MtpMode::Draft | MtpMode::Probe)) {
         return Err("--draft-model cannot be combined with --mtp or --mtp-probe".into());
     }
+    if context_cache_max_gib.is_some() && context_cache.is_none() {
+        return Err("--context-cache-max-gib requires --context-cache".into());
+    }
+    let quant_cache_from_cli = convert.cache.is_some();
+    convert.cache = resolve_quant_cache(convert.cache, quant_cache_env);
 
     if let Some(requests) = requests {
         if mtp == Some(MtpMode::Probe) {
@@ -517,7 +553,7 @@ fn parse_args_with_tty(
             return Err("--requests already emits JSONL and cannot be combined with --json".into());
         }
         if prompt.is_some() || prompt_file.is_some() || system.is_some() || !images.is_empty()
-            || thinking || dry_run || context_cache.is_some()
+            || thinking || dry_run || context_cache.is_some() || context_cache_max_gib.is_some()
             || temperature.is_some() || top_p.is_some() || top_k.is_some() || seed.is_some()
             || !stops.is_empty() || raw || hide_thinking
         {
@@ -540,6 +576,7 @@ fn parse_args_with_tty(
             precision,
             sentinel: sentinel.unwrap_or_default(),
             convert,
+            quant_cache_from_cli,
         }));
     }
     if stream {
@@ -619,7 +656,9 @@ fn parse_args_with_tty(
         draft_model,
         draft_quant,
         convert,
+        quant_cache_from_cli,
         context_cache,
+        context_cache_max_gib,
     }))
 }
 
@@ -682,8 +721,39 @@ pub(crate) fn validate_model_path(path: &Path) -> CliResult<()> {
     Ok(())
 }
 
+pub(crate) fn unused_convert_warnings(
+    convert: &quant_convert::Options,
+    quant_cache_from_cli: bool,
+    is_gguf: bool,
+    checkpoint: &Checkpoint,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let skips_quant_convert = is_gguf
+        || checkpoint.bailing
+        || checkpoint.inkling2
+        || checkpoint.ernie55
+        || checkpoint.deepseek41;
+    if skips_quant_convert && convert.target != quant_convert::Target::Auto {
+        warnings.push(format!(
+            "vesperforge: warning: --convert-target {} applies only to Hugging Face FP8 and GPTQ checkpoints and is ignored for this model",
+            convert.target.name()
+        ));
+    }
+    if quant_cache_from_cli
+        && convert.cache.is_some()
+        && (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55)
+    {
+        warnings.push(
+            "vesperforge: warning: --quant-cache applies only to Hugging Face FP8/GPTQ, DeepSeek, and GGUF checkpoints and is ignored for this model"
+                .into(),
+        );
+    }
+    warnings
+}
+
 pub(crate) fn warn_unused_convert_options(
     convert: &quant_convert::Options,
+    quant_cache_from_cli: bool,
     is_gguf: bool,
     checkpoint: &Checkpoint,
     quiet: bool,
@@ -691,23 +761,60 @@ pub(crate) fn warn_unused_convert_options(
     if quiet {
         return;
     }
-    let skips_quant_convert = is_gguf
-        || checkpoint.bailing
-        || checkpoint.inkling2
-        || checkpoint.ernie55
-        || checkpoint.deepseek41;
-    if skips_quant_convert && convert.target != quant_convert::Target::Auto {
-        eprintln!(
-            "vesperforge: warning: --convert-target {} applies only to Hugging Face FP8 and GPTQ checkpoints and is ignored for this model",
-            convert.target.name()
-        );
+    for warning in unused_convert_warnings(convert, quant_cache_from_cli, is_gguf, checkpoint) {
+        eprintln!("{warning}");
     }
-    if convert.cache.is_some()
-        && (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55)
-    {
-        eprintln!(
-            "vesperforge: warning: --quant-cache applies only to Hugging Face FP8/GPTQ, DeepSeek, and GGUF checkpoints and is ignored for this model"
-        );
+}
+
+pub(crate) fn open_context_cache(dir: &Path, quiet: bool) -> CliResult<Option<Arc<SessionCache>>> {
+    match SessionCache::open(dir) {
+        Ok(cache) => {
+            cache.store().advance_generation();
+            Ok(Some(Arc::new(cache)))
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            if !quiet {
+                eprintln!(
+                    "vesperforge: note: context cache {} is locked by another process, continuing without disk cache",
+                    dir.display()
+                );
+            }
+            Ok(None)
+        }
+        Err(error) => Err(format!("Open the context cache: {error}").into()),
+    }
+}
+
+fn context_cache_watermarks(max_gib: u64) -> Option<vesperforge::context_store::gc::Watermarks> {
+    let high_bytes = max_gib.checked_mul(1u64 << 30).filter(|&bytes| bytes > 0)?;
+    let low_bytes = ((u128::from(high_bytes) * 4) / 5) as u64;
+    Some(vesperforge::context_store::gc::Watermarks {
+        high_bytes,
+        low_bytes,
+        keep_generations: 2,
+    })
+}
+
+fn collect_context_cache(
+    store: &vesperforge::context_store::ContextStore,
+    max_gib: u64,
+    quiet: bool,
+) -> Option<vesperforge::context_store::gc::Collection> {
+    let Some(watermarks) = context_cache_watermarks(max_gib) else {
+        if !quiet {
+            eprintln!("vesperforge: warning: invalid --context-cache-max-gib {max_gib}");
+        }
+        return None;
+    };
+    store.advance_generation();
+    match store.collect(watermarks) {
+        Ok(report) => Some(report),
+        Err(error) => {
+            if !quiet {
+                eprintln!("vesperforge: warning: failed to collect context cache: {error}");
+            }
+            None
+        }
     }
 }
 
@@ -1156,7 +1263,13 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
                 .or_else(|| cfg["model_type"].as_str())
                 .map(str::to_owned)
         });
-    warn_unused_convert_options(&options.convert, gguf.is_some(), &checkpoint, options.quiet);
+    warn_unused_convert_options(
+        &options.convert,
+        options.quant_cache_from_cli,
+        gguf.is_some(),
+        &checkpoint,
+        options.quiet,
+    );
     let wired = options.glm_wired_gib.filter(|_| !checkpoint.inkling2 && !checkpoint.ernie55)
         .map(|gib| glm_wired::Budget::for_checkpoint(gib, &model_path))
         .transpose()?;
@@ -1231,7 +1344,10 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let effective_no_mtp = options.no_mtp || sampling_active;
     if sampling_active
         && !options.quiet
-        && (options.mtp_override == Some(true) || options.draft_model.is_some())
+        && (options.mtp_override == Some(true)
+            || options.draft_model.is_some()
+            || (options.mtp_override.is_none()
+                && (checkpoint.deepseek41 || checkpoint.inkling2 || checkpoint.ernie55)))
     {
         eprintln!("vesperforge: note: disabled greedy speculative drafting for temperature > 0");
     }
@@ -1409,9 +1525,12 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         session.enable_dflash2()?;
     }
     let mut decoder = Decoder::new(mtp, loaded_dflash2.is_some(), sampling.clone());
-    let cache = options.context_cache.as_deref().map(SessionCache::open).transpose()
-        .map_err(|error| format!("Open the context cache: {error}"))?
-        .map(Arc::new);
+    let cache = options
+        .context_cache
+        .as_deref()
+        .map(|dir| open_context_cache(dir, options.quiet))
+        .transpose()?
+        .flatten();
     let weights = if multimodal.is_none() && cache.is_some() {
         Some(model.fingerprint_source_weights(options.convert.cache.as_deref())?)
     } else {
@@ -1547,7 +1666,11 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let generated_tokens = generated.len();
     let wired_receipt = wired.map(glm_wired::Scope::finish).transpose()?;
     if let Some(cache) = cache.and_then(Arc::into_inner) {
+        let store = options.context_cache_max_gib.map(|_| cache.store().clone());
         cache.finish().map_err(|error| format!("Write the context cache: {error}"))?;
+        if let (Some(max_gib), Some(store)) = (options.context_cache_max_gib, store) {
+            let _ = collect_context_cache(&store, max_gib, options.quiet);
+        }
     }
     if options.json {
         let mut result = json!({
@@ -2255,4 +2378,230 @@ fn multimodal_first_token_samples_when_active_and_uses_greedy_token_otherwise() 
         sample_multimodal_first_token(&out, &spec, true, 19).unwrap(),
         expected
     );
+}
+
+#[cfg(test)]
+#[test]
+fn context_cache_max_gib_validation_and_watermarks() {
+    let parse = |args: &[&str]| parse_args_with_env(args.iter().map(OsString::from), true, None);
+    let Command::Run(space) = parse(&[
+        "--prompt", "hi", "--context-cache", "/tmp/ctx", "--context-cache-max-gib", "4",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(space.context_cache_max_gib, Some(4));
+    let Command::Run(eq) = parse(&[
+        "--prompt", "hi", "--context-cache=/tmp/ctx", "--context-cache-max-gib=1",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(eq.context_cache_max_gib, Some(1));
+
+    assert!(parse(&["--prompt", "hi", "--context-cache", "/tmp/ctx", "--context-cache-max-gib", "0"]).is_err());
+    assert!(parse(&["--prompt", "hi", "--context-cache", "/tmp/ctx", "--context-cache-max-gib", "abc"]).is_err());
+    assert!(parse(&["--prompt", "hi", "--context-cache", "/tmp/ctx", "--context-cache-max-gib", "17179869184"]).is_err());
+    let missing_cache = match parse(&["--prompt", "hi", "--context-cache-max-gib", "4"]) {
+        Ok(_) => panic!("expected error without --context-cache"),
+        Err(err) => err.to_string(),
+    };
+    assert!(missing_cache.contains("--context-cache-max-gib requires --context-cache"), "{missing_cache}");
+    assert!(HELP.contains("--context-cache-max-gib"));
+    assert!(HELP.contains("VESPERFORGE_QUANT_CACHE_DIR"));
+
+    let wm1 = context_cache_watermarks(1).unwrap();
+    assert_eq!(wm1.high_bytes, 1u64 << 30);
+    assert!(wm1.high_bytes >= 2 * vesperforge::context_store::segment::SEGMENT_BYTES);
+    assert_eq!(wm1.low_bytes, ((u128::from(1u64 << 30) * 4) / 5) as u64);
+    assert_eq!(wm1.keep_generations, 2);
+
+    let wm10 = context_cache_watermarks(10).unwrap();
+    assert_eq!(wm10.high_bytes, 10u64 << 30);
+    assert_eq!(wm10.low_bytes, 8u64 << 30);
+    assert_eq!(wm10.keep_generations, 2);
+}
+
+#[cfg(test)]
+#[test]
+fn context_cache_lock_conflict_falls_back_to_none_and_collect_runs() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = env::temp_dir().join(format!("vf-cli-ctx-lock-{}-{nanos}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let held = vesperforge::context_store::ContextStore::open(&dir).unwrap();
+    assert!(open_context_cache(&dir, true).unwrap().is_none());
+    let collected = collect_context_cache(&held, 1, true).unwrap();
+    assert_eq!(collected.before_bytes, 0);
+    assert_eq!(collected.after_bytes, 0);
+    drop(held);
+
+    let reopened = open_context_cache(&dir, true).unwrap();
+    assert!(reopened.is_some());
+    if let Some(cache) = reopened.and_then(Arc::into_inner) {
+        let store = cache.store().clone();
+        cache.finish().unwrap();
+        assert!(collect_context_cache(&store, 1, true).is_some());
+    }
+
+    let file_path = dir.join("not-a-directory");
+    fs::write(&file_path, b"x").unwrap();
+    assert!(open_context_cache(&file_path, true).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn context_cache_reopen_collects_unhit_segments_and_preserves_leased_and_new_keys() {
+    use vesperforge::context_store::{
+        BlockKey, PayloadKind, RecordId,
+        ring::{CaptureTicket, Enqueue},
+    };
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = env::temp_dir().join(format!("vf-cli-ctx-gc-{}-{nanos}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    let write_record = |cache: &SessionCache, id: RecordId, bytes: &[u8]| {
+        let ticket = CaptureTicket::default();
+        loop {
+            match cache.ring().try_enqueue(id, bytes, &ticket) {
+                Enqueue::Queued => break,
+                Enqueue::SkippedBusy => std::thread::yield_now(),
+                other => panic!("unexpected enqueue result: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            ticket.status(),
+            vesperforge::context_store::ring::CaptureStatus::Pending
+                | vesperforge::context_store::ring::CaptureStatus::Durable
+        ));
+    };
+
+    let record_for = |tag: u8| RecordId {
+        key: BlockKey([tag; 32]),
+        kind: PayloadKind::Anchor,
+        end: u64::from(tag) * 256,
+    };
+
+    // Each reopen appends to a new 256 MiB sparse segment, so 5 opens produce 1.25 GiB (> 1 GiB).
+    for tag in 1u8..=5 {
+        let cache = SessionCache::open(&dir).unwrap();
+        write_record(&cache, record_for(tag), &[tag; 128]);
+        cache.finish().unwrap();
+    }
+
+    let cache = Arc::into_inner(open_context_cache(&dir, true).unwrap().unwrap()).unwrap();
+    let store = cache.store().clone();
+    // Touch one historical key via lease (generation 1) and drop the lease before collection.
+    let touched = store.lease(record_for(1).key).expect("historical key 1 present");
+    assert_eq!(touched.read().unwrap().as_ref(), &[1u8; 128]);
+    drop(touched);
+
+    // Append a new key in generation 1 so a sixth active segment exists for compaction.
+    write_record(&cache, record_for(99), &[99u8; 128]);
+    cache.finish().unwrap();
+
+    let report = collect_context_cache(&store, 1, true).unwrap();
+    let low_bytes = context_cache_watermarks(1).unwrap().low_bytes;
+    assert!(report.segments_removed > 0, "expected segment eviction, got {report:?}");
+    assert!(
+        report.after_bytes <= low_bytes,
+        "after_bytes {} exceeded low_bytes {low_bytes}",
+        report.after_bytes
+    );
+    assert_eq!(
+        store.lease(record_for(1).key).unwrap().read().unwrap().as_ref(),
+        &[1u8; 128]
+    );
+    assert_eq!(
+        store.lease(record_for(99).key).unwrap().read().unwrap().as_ref(),
+        &[99u8; 128]
+    );
+    assert!(store.lease(record_for(2).key).is_none());
+
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn quant_cache_env_opt_in_and_cli_precedence() {
+    let parse = |args: &[&str], env_val: Option<&str>| {
+        parse_args_with_env(
+            args.iter().map(OsString::from),
+            true,
+            env_val.map(OsString::from),
+        )
+    };
+    let Command::Run(none_unset) = parse(&["--prompt", "hi"], None).unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(none_unset.convert.cache, None);
+    assert!(!none_unset.quant_cache_from_cli);
+
+    let Command::Run(none_empty) = parse(&["--prompt", "hi"], Some("")).unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(none_empty.convert.cache, None);
+    assert!(!none_empty.quant_cache_from_cli);
+
+    let Command::Run(from_env) = parse(&["--prompt", "hi"], Some("/tmp/env-qcache")).unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(from_env.convert.cache.as_deref(), Some(Path::new("/tmp/env-qcache")));
+    assert!(!from_env.quant_cache_from_cli);
+
+    let Command::Run(cli_wins) = parse(
+        &["--prompt", "hi", "--quant-cache", "/tmp/cli-qcache"],
+        Some("/tmp/env-qcache"),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(cli_wins.convert.cache.as_deref(), Some(Path::new("/tmp/cli-qcache")));
+    assert!(cli_wins.quant_cache_from_cli);
+
+    let Command::Batch(batch_env) = parse(&["--requests", "-"], Some("/tmp/env-qcache")).unwrap() else {
+        panic!("expected Batch");
+    };
+    assert_eq!(batch_env.convert.cache.as_deref(), Some(Path::new("/tmp/env-qcache")));
+    assert!(!batch_env.quant_cache_from_cli);
+
+    let Command::Batch(batch_cli) = parse(
+        &["--requests", "-", "--quant-cache=/tmp/cli-qcache"],
+        Some("/tmp/env-qcache"),
+    )
+    .unwrap() else {
+        panic!("expected Batch");
+    };
+    assert_eq!(batch_cli.convert.cache.as_deref(), Some(Path::new("/tmp/cli-qcache")));
+    assert!(batch_cli.quant_cache_from_cli);
+
+    for checkpoint in [
+        Checkpoint { bailing: true, ..Checkpoint::default() },
+        Checkpoint { inkling2: true, ..Checkpoint::default() },
+        Checkpoint { ernie55: true, ..Checkpoint::default() },
+    ] {
+        assert!(
+            unused_convert_warnings(&from_env.convert, from_env.quant_cache_from_cli, false, &checkpoint)
+                .is_empty(),
+            "env quant cache must not warn for {checkpoint:?}"
+        );
+        assert!(
+            unused_convert_warnings(&batch_env.convert, batch_env.quant_cache_from_cli, false, &checkpoint)
+                .is_empty(),
+            "batch env quant cache must not warn for {checkpoint:?}"
+        );
+        let cli_warnings =
+            unused_convert_warnings(&cli_wins.convert, cli_wins.quant_cache_from_cli, false, &checkpoint);
+        assert_eq!(cli_warnings.len(), 1);
+        assert!(cli_warnings[0].contains("--quant-cache") && cli_warnings[0].contains("is ignored"));
+    }
 }

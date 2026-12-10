@@ -52,6 +52,7 @@ pub struct Options {
     pub precision: PrecisionMode,
     pub sentinel: SentinelMode,
     pub convert: crate::quant_convert::Options,
+    pub quant_cache_from_cli: bool,
 }
 
 #[derive(Deserialize)]
@@ -982,6 +983,7 @@ struct Run<'a, 'model> {
     rotation: Rotation,
     /// Sessions of finished lanes that wait for their release while others decode.
     retired: Retired<TextSession<'model>>,
+    noted_lane_draft_disabled: bool,
 }
 
 impl<'a, 'model> Run<'a, 'model> {
@@ -2403,7 +2405,13 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
     let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&path), Checkpoint::from_gguf);
-    crate::warn_unused_convert_options(&options.convert, gguf.is_some(), &checkpoint, options.quiet);
+    crate::warn_unused_convert_options(
+        &options.convert,
+        options.quant_cache_from_cli,
+        gguf.is_some(),
+        &checkpoint,
+        options.quiet,
+    );
     let mut cache = if checkpoint.deepseek41 {
         BatchPhaseCache::deepseek41()
     } else {
@@ -2532,6 +2540,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if !options.quiet && let Some(routes) = &moe_routes {
         eprintln!("Flash MoE {routes}");
     }
+    if !options.quiet && checkpoint.bailing && options.streams > 1 && model.mtp_loaded() {
+        eprintln!("vesperforge: note: Bailing NextN draft head skips multi-lane decode steps");
+    }
     let mut moe_route_start = [0u64; 3];
     unsafe { vf_flash_moe_route_counts(moe_route_start.as_mut_ptr()) };
     let glm_post_load_memory = model.is_glm().then(vesperforge::bench_memory::Memory::sample);
@@ -2555,6 +2566,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         sentinel: Sentinel::new(options.sentinel),
         rotation: Rotation::default(),
         retired: Retired::default(),
+        noted_lane_draft_disabled: false,
     };
     let think = if checkpoint.ernie55 {
         let (open, close) = (vesperforge::ernie55_chat::Control::ThinkOpen, vesperforge::ernie55_chat::Control::ThinkClose);
@@ -2629,6 +2641,28 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                             run.next_admit_seq, (requested, mode), options.streams, think,
                             options.context_length) {
                     Ok(lane) => {
+                        if !options.quiet && !run.noted_lane_draft_disabled {
+                            if model.dflash2_loaded() && !lane.session.dflash2_active() {
+                                eprintln!(
+                                    "vesperforge: note: disabled greedy DFlash2 drafting for sampled or constrained batch lane"
+                                );
+                                run.noted_lane_draft_disabled = true;
+                            } else if model.mtp_loaded()
+                                && ((matches!(
+                                    model.kind(),
+                                    precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55
+                                ) && lane.core.special)
+                                    || (!matches!(
+                                        model.kind(),
+                                        precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55
+                                    ) && !text_engine::lane_mtp(true, lane.plan, !lane.core.special)))
+                            {
+                                eprintln!(
+                                    "vesperforge: note: disabled greedy MTP drafting for sampled, constrained, or non-exact batch lane"
+                                );
+                                run.noted_lane_draft_disabled = true;
+                            }
+                        }
                         run.next_admit_seq += 1;
                         run.sentinel.count_request();
                         slots[slot] = Some(lane);

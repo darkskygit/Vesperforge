@@ -1151,6 +1151,14 @@ pub fn configure_inkling2_wired(
     let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
     let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let (wired, budget) = plan_inkling2_wired(manifest, limits, streams, mtp, requested, cap)?;
+    #[cfg(not(test))]
+    if mtp && !budget.with_mtp && !crate::quant_convert::is_quiet() {
+        let reason = inkling2_scratch(manifest, streams, true)
+            .ok()
+            .and_then(|scratch| manifest.mtp_drop_reason(requested, streams, wired, scratch).ok().flatten())
+            .unwrap_or("unavailable for this configuration");
+        eprintln!("vesperforge: note: Inkling 2 DSpark draft head disabled ({reason})");
+    }
     let mut previous = 0;
     if !unsafe { vf_text_wired_exchange(wired, &mut previous) } {
         return Err(TextError::other("MLX rejected the Inkling 2 wired limit".into()));

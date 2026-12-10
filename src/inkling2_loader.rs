@@ -144,87 +144,146 @@ impl Inkling2Config {
             .map_err(|err| format!("Inkling 2 config: {err}"))?;
         let text = &config.text_config;
         let topology = &text.loop_config;
-        let expected = [
-            (config.eos_token_id as usize, EOS_TOKEN_ID as usize),
-            (text.hidden_size, 2304),
-            (text.num_hidden_layers, 24),
-            (text.vocab_size, 201024),
-            (text.unpadded_vocab_size, 200058),
-            (text.num_attention_heads, 24),
-            (text.num_key_value_heads, 8),
-            (text.head_dim, 128),
-            (text.swa_num_attention_heads, 24),
-            (text.swa_num_key_value_heads, 8),
-            (text.swa_head_dim, 128),
-            (text.d_rel, 16),
-            (text.rel_extent, 1024),
-            (text.sconv_kernel_size, 4),
-            (text.sliding_window_size, 1024),
-            (text.n_layers_per_attn_res_block, 6),
-            (text.n_routed_experts, 128),
-            (text.num_experts_per_tok, 8),
-            (text.n_shared_experts, 0),
-            (text.intermediate_size, 1152),
-            (topology.core_start, 6),
-            (topology.core_end, 18),
-            (topology.num_passes, 3),
-            (topology.gate_rank, 64),
-        ];
-        if expected.iter().any(|(value, supported)| value != supported)
-            || text.model_type != "inkling2_loop_text"
-            || text.torch_dtype != "bfloat16"
-            || text.local_layer_ids != LOCAL_LAYERS
-            || text.model_max_length == 0
-            || text.model_max_length > i32::MAX as usize
-            || text.log_scaling_n_floor == 0
-            || text.q_bias
-            || text.o_bias
-            || topology.is_varloop
-            || text.tie_word_embeddings
-            || text.gate_activation != "sigmoid"
-            || !text.norm_after_topk
-            || !text.inference_moe_w13_interleaved
-            || !text.use_value_norm_no_gamma
-            || !text.attn_res_normalize_values
-            || !text.use_gate_bias
-            || [
-                text.rms_norm_eps,
-                text.qk_l2_clip_threshold,
-                text.rel_l2_clip_threshold,
-                text.log_scaling_alpha,
-                text.final_logit_softcapping,
-                text.mlp_gate_softcap,
-                text.mlp_up_softcap,
-                text.route_scale,
-            ]
-            .iter()
-            .any(|value| !value.is_finite() || *value <= 0.0)
-        {
-            return Err("unsupported Inkling 2 text configuration".into());
+        let check_eq = |field: &str, got: &dyn std::fmt::Display, expected: &dyn std::fmt::Display| -> Result<(), String> {
+            Err(format!("unsupported Inkling 2 text configuration: {field} is {got}, expected {expected}"))
+        };
+        for (field, value, supported) in [
+            ("eos_token_id", config.eos_token_id as usize, EOS_TOKEN_ID as usize),
+            ("text_config.hidden_size", text.hidden_size, 2304),
+            ("text_config.num_hidden_layers", text.num_hidden_layers, 24),
+            ("text_config.vocab_size", text.vocab_size, 201024),
+            ("text_config.unpadded_vocab_size", text.unpadded_vocab_size, 200058),
+            ("text_config.num_attention_heads", text.num_attention_heads, 24),
+            ("text_config.num_key_value_heads", text.num_key_value_heads, 8),
+            ("text_config.head_dim", text.head_dim, 128),
+            ("text_config.swa_num_attention_heads", text.swa_num_attention_heads, 24),
+            ("text_config.swa_num_key_value_heads", text.swa_num_key_value_heads, 8),
+            ("text_config.swa_head_dim", text.swa_head_dim, 128),
+            ("text_config.d_rel", text.d_rel, 16),
+            ("text_config.rel_extent", text.rel_extent, 1024),
+            ("text_config.sconv_kernel_size", text.sconv_kernel_size, 4),
+            ("text_config.sliding_window_size", text.sliding_window_size, 1024),
+            ("text_config.n_layers_per_attn_res_block", text.n_layers_per_attn_res_block, 6),
+            ("text_config.n_routed_experts", text.n_routed_experts, 128),
+            ("text_config.num_experts_per_tok", text.num_experts_per_tok, 8),
+            ("text_config.n_shared_experts", text.n_shared_experts, 0),
+            ("text_config.intermediate_size", text.intermediate_size, 1152),
+            ("text_config.loop_config.core_start", topology.core_start, 6),
+            ("text_config.loop_config.core_end", topology.core_end, 18),
+            ("text_config.loop_config.num_passes", topology.num_passes, 3),
+            ("text_config.loop_config.gate_rank", topology.gate_rank, 64),
+        ] {
+            if value != supported {
+                return check_eq(field, &value, &supported).map(|()| config);
+            }
         }
-        if let Some(mtp) = &config.mtp_config
-            && (mtp.hidden_size != text.hidden_size
-                || mtp.num_hidden_layers != 3
-                || mtp.num_attention_heads != text.num_attention_heads
-                || mtp.num_key_value_heads != text.num_key_value_heads
-                || mtp.head_dim != text.head_dim
-                || mtp.intermediate_size != 9216
-                || mtp.max_position_embeddings == 0
-                || mtp.torch_dtype != "bfloat16"
-                || mtp.q_bias
-                || mtp.o_bias
-                || !mtp.rms_norm_eps.is_finite()
-                || mtp.rms_norm_eps <= 0.0
-                || !mtp.rope_theta.is_finite()
-                || mtp.rope_theta <= 0.0
-                || mtp.local_layer_ids != [0, 2]
-                || mtp.sliding_window_size != text.sliding_window_size
-                || mtp.block_size != 8
-                || mtp.markov_rank != 256
-                || mtp.markov_head_type != "rnn_hidden"
-                || mtp.target_layer_ids != [5, 23, 41, 48])
-        {
-            return Err("unsupported Inkling 2 MTP configuration".into());
+        if text.model_type != "inkling2_loop_text" {
+            return check_eq("text_config.model_type", &text.model_type, &"inkling2_loop_text").map(|()| config);
+        }
+        if text.torch_dtype != "bfloat16" {
+            return check_eq("text_config.torch_dtype", &text.torch_dtype, &"bfloat16").map(|()| config);
+        }
+        if text.local_layer_ids != LOCAL_LAYERS {
+            return check_eq(
+                "text_config.local_layer_ids",
+                &format_args!("{:?}", text.local_layer_ids),
+                &format_args!("{LOCAL_LAYERS:?}"),
+            )
+            .map(|()| config);
+        }
+        if text.model_max_length == 0 || text.model_max_length > i32::MAX as usize {
+            return check_eq(
+                "text_config.model_max_length",
+                &text.model_max_length,
+                &format_args!("1..={}", i32::MAX),
+            )
+            .map(|()| config);
+        }
+        if text.log_scaling_n_floor == 0 {
+            return check_eq("text_config.log_scaling_n_floor", &text.log_scaling_n_floor, &"> 0").map(|()| config);
+        }
+        for (field, got, expected) in [
+            ("text_config.q_bias", text.q_bias, false),
+            ("text_config.o_bias", text.o_bias, false),
+            ("text_config.loop_config.is_varloop", topology.is_varloop, false),
+            ("text_config.tie_word_embeddings", text.tie_word_embeddings, false),
+            ("text_config.norm_after_topk", text.norm_after_topk, true),
+            ("text_config.inference_moe_w13_interleaved", text.inference_moe_w13_interleaved, true),
+            ("text_config.use_value_norm_no_gamma", text.use_value_norm_no_gamma, true),
+            ("text_config.attn_res_normalize_values", text.attn_res_normalize_values, true),
+            ("text_config.use_gate_bias", text.use_gate_bias, true),
+        ] {
+            if got != expected {
+                return check_eq(field, &got, &expected).map(|()| config);
+            }
+        }
+        if text.gate_activation != "sigmoid" {
+            return check_eq("text_config.gate_activation", &text.gate_activation, &"sigmoid").map(|()| config);
+        }
+        for (field, value) in [
+            ("text_config.rms_norm_eps", text.rms_norm_eps),
+            ("text_config.qk_l2_clip_threshold", text.qk_l2_clip_threshold),
+            ("text_config.rel_l2_clip_threshold", text.rel_l2_clip_threshold),
+            ("text_config.log_scaling_alpha", text.log_scaling_alpha),
+            ("text_config.final_logit_softcapping", text.final_logit_softcapping),
+            ("text_config.mlp_gate_softcap", text.mlp_gate_softcap),
+            ("text_config.mlp_up_softcap", text.mlp_up_softcap),
+            ("text_config.route_scale", text.route_scale),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return check_eq(field, &value, &"finite > 0").map(|()| config);
+            }
+        }
+        if let Some(mtp) = &config.mtp_config {
+            let mtp_err = |field: &str, got: &dyn std::fmt::Display, expected: &dyn std::fmt::Display| -> String {
+                format!("unsupported Inkling 2 MTP configuration: {field} is {got}, expected {expected}")
+            };
+            for (field, got, expected) in [
+                ("mtp_config.hidden_size", mtp.hidden_size, text.hidden_size),
+                ("mtp_config.num_hidden_layers", mtp.num_hidden_layers, 3),
+                ("mtp_config.num_attention_heads", mtp.num_attention_heads, text.num_attention_heads),
+                ("mtp_config.num_key_value_heads", mtp.num_key_value_heads, text.num_key_value_heads),
+                ("mtp_config.head_dim", mtp.head_dim, text.head_dim),
+                ("mtp_config.intermediate_size", mtp.intermediate_size, 9216),
+                ("mtp_config.sliding_window_size", mtp.sliding_window_size, text.sliding_window_size),
+                ("mtp_config.block_size", mtp.block_size, 8),
+                ("mtp_config.markov_rank", mtp.markov_rank, 256),
+            ] {
+                if got != expected {
+                    return Err(mtp_err(field, &got, &expected));
+                }
+            }
+            if mtp.max_position_embeddings == 0 {
+                return Err(mtp_err("mtp_config.max_position_embeddings", &mtp.max_position_embeddings, &"> 0"));
+            }
+            if mtp.torch_dtype != "bfloat16" {
+                return Err(mtp_err("mtp_config.torch_dtype", &mtp.torch_dtype, &"bfloat16"));
+            }
+            if mtp.q_bias {
+                return Err(mtp_err("mtp_config.q_bias", &mtp.q_bias, &false));
+            }
+            if mtp.o_bias {
+                return Err(mtp_err("mtp_config.o_bias", &mtp.o_bias, &false));
+            }
+            if !mtp.rms_norm_eps.is_finite() || mtp.rms_norm_eps <= 0.0 {
+                return Err(mtp_err("mtp_config.rms_norm_eps", &mtp.rms_norm_eps, &"finite > 0"));
+            }
+            if !mtp.rope_theta.is_finite() || mtp.rope_theta <= 0.0 {
+                return Err(mtp_err("mtp_config.rope_theta", &mtp.rope_theta, &"finite > 0"));
+            }
+            if mtp.local_layer_ids != [0, 2] {
+                return Err(mtp_err("mtp_config.local_layer_ids", &format_args!("{:?}", mtp.local_layer_ids), &"[0, 2]"));
+            }
+            if mtp.markov_head_type != "rnn_hidden" {
+                return Err(mtp_err("mtp_config.markov_head_type", &mtp.markov_head_type, &"rnn_hidden"));
+            }
+            if mtp.target_layer_ids != [5, 23, 41, 48] {
+                return Err(mtp_err(
+                    "mtp_config.target_layer_ids",
+                    &format_args!("{:?}", mtp.target_layer_ids),
+                    &"[5, 23, 41, 48]",
+                ));
+            }
         }
         Ok(config)
     }
@@ -983,6 +1042,30 @@ impl Inkling2Manifest {
         })
     }
 
+    /// Explain why MTP was omitted under `wired_limit`, or `None` when it fits.
+    pub fn mtp_drop_reason(
+        &self,
+        context_len: usize,
+        streams: usize,
+        wired_limit: u64,
+        mtp_scratch: Inkling2Scratch,
+    ) -> Result<Option<&'static str>, String> {
+        if !self.has_mtp() {
+            return Ok(Some("checkpoint has no MTP weights"));
+        }
+        let Some(mtp) = self.config.mtp_config.as_ref() else {
+            return Ok(Some("checkpoint has no MTP config"));
+        };
+        if context_len > mtp.max_position_embeddings {
+            return Ok(Some("context exceeds MTP limit"));
+        }
+        let draft = self.memory_budget(context_len, streams, true, mtp_scratch)?;
+        if draft.peak_bytes > wired_limit {
+            return Ok(Some("insufficient wired memory headroom"));
+        }
+        Ok(None)
+    }
+
     /// Prefer MTP when it fits the actual wired budget for the requested lanes and context.
     pub fn admit(
         &self,
@@ -1202,5 +1285,66 @@ mod tests {
             raw[key] = value;
             assert_eq!(Format::from_group(&raw), None, "{key}");
         }
+    }
+
+    #[test]
+    fn inkling2_config_error_names_mismatched_field_and_values() {
+        let raw: Value = serde_json::from_str(&format!(
+            r#"{{
+                "model_type": "inkling2_loop",
+                "eos_token_id": {EOS_TOKEN_ID},
+                "text_config": {{
+                    "model_type": "inkling2_loop_text",
+                    "torch_dtype": "bfloat16",
+                    "hidden_size": 1024,
+                    "num_hidden_layers": 24,
+                    "model_max_length": 1048576,
+                    "vocab_size": 201024,
+                    "unpadded_vocab_size": 200058,
+                    "num_attention_heads": 24,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "q_bias": false,
+                    "o_bias": false,
+                    "d_rel": 16,
+                    "rel_extent": 1024,
+                    "rms_norm_eps": 1e-6,
+                    "qk_l2_clip_threshold": 1.0,
+                    "rel_l2_clip_threshold": 1.0,
+                    "use_value_norm_no_gamma": true,
+                    "log_scaling_n_floor": 1,
+                    "log_scaling_alpha": 1.0,
+                    "local_layer_ids": {LOCAL_LAYERS:?},
+                    "sconv_kernel_size": 4,
+                    "final_logit_softcapping": 30.0,
+                    "swa_head_dim": 128,
+                    "swa_num_attention_heads": 24,
+                    "swa_num_key_value_heads": 8,
+                    "sliding_window_size": 1024,
+                    "n_layers_per_attn_res_block": 6,
+                    "attn_res_normalize_values": true,
+                    "n_routed_experts": 128,
+                    "num_experts_per_tok": 8,
+                    "n_shared_experts": 0,
+                    "intermediate_size": 1152,
+                    "mlp_gate_softcap": 1.0,
+                    "mlp_up_softcap": 1.0,
+                    "route_scale": 1.0,
+                    "use_gate_bias": true,
+                    "loop_config": {{
+                        "core_start": 6,
+                        "core_end": 18,
+                        "num_passes": 3,
+                        "gate_rank": 64,
+                        "is_varloop": false
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        let err = Inkling2Config::from_config(&raw).unwrap_err();
+        assert!(err.contains("text_config.hidden_size"), "{err}");
+        assert!(err.contains("1024"), "{err}");
+        assert!(err.contains("2304"), "{err}");
     }
 }

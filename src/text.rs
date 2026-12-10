@@ -1957,9 +1957,24 @@ impl TextModel {
                 crate::load_policy::configure_deepseek41_wired_manifest(&manifest, streams, false)?;
             }
         } else {
+            let had_dspark_weights = manifest.has_dspark_weights();
+            let has_dspark_config = manifest.config.dspark_config().is_some();
             crate::load_policy::select_deepseek41_dspark(
                 &mut manifest, crate::bench_memory::wired_limits(), streams, None, None,
             );
+            #[cfg(not(test))]
+            if want_dspark && !manifest.has_dspark_weights() && !quant_convert::is_quiet() {
+                let reason = if !had_dspark_weights {
+                    "checkpoint has no DSpark weights"
+                } else if !has_dspark_config {
+                    "checkpoint has no DSpark config"
+                } else {
+                    "insufficient unified memory headroom"
+                };
+                eprintln!("vesperforge: note: DeepSeek DSpark draft head disabled ({reason})");
+            }
+            #[cfg(test)]
+            let _ = (want_dspark, had_dspark_weights, has_dspark_config);
         }
         let dspark_cfg = if manifest.has_dspark_weights() {
             manifest.config.dspark_config()
@@ -2445,6 +2460,13 @@ impl TextModel {
                             hit_cache = Some(path.to_path_buf());
                         }
                         Err(gguf::CacheLoadError::Corrupt) => {
+                            #[cfg(not(test))]
+                            if !quant_convert::is_quiet() {
+                                eprintln!(
+                                    "vesperforge: note: ignoring corrupt GGUF quant cache {}, rebuilding from checkpoint",
+                                    path.display()
+                                );
+                            }
                             let _ = fs::remove_file(path);
                         }
                         Err(gguf::CacheLoadError::Fatal(err)) => {
@@ -2479,6 +2501,13 @@ impl TextModel {
             self.apply_flash_draft_head_policy();
             if let Err(err) = native_call(|err, cap| unsafe { vf_text_model_check(model, err, cap) }) {
                 if let Some(bad_cache) = hit_cache.take() {
+                    #[cfg(not(test))]
+                    if !quant_convert::is_quiet() {
+                        eprintln!(
+                            "vesperforge: note: ignoring invalid GGUF quant cache {}, rebuilding from checkpoint",
+                            bad_cache.display()
+                        );
+                    }
                     unsafe { vf_text_model_clear_weights(model) };
                     let _ = fs::remove_file(&bad_cache);
                     loaded = false;
@@ -2880,6 +2909,12 @@ impl TextModel {
             self.policy_cap_bytes,
             is_ultra_gpu,
         );
+        #[cfg(not(test))]
+        if self.streams == 1 && !is_ultra_gpu && draft_bytes > 0 && !allowed && !quant_convert::is_quiet() {
+            eprintln!(
+                "vesperforge: note: Flash MTP 3-bit draft head disabled (insufficient unified memory headroom), using shared lm_head"
+            );
+        }
         unsafe { vf_flash_mtp_draft_head_policy(native, allowed) };
     }
 
@@ -2996,6 +3031,13 @@ impl TextModel {
             vf_text_evict_resident_tables(self.native.as_ptr(), &mut evicted, err, cap)
         });
         self.evicted_table_bytes.fetch_add(evicted, Ordering::Release);
+        #[cfg(not(test))]
+        if result.is_ok() && evicted > 0 && !quant_convert::is_quiet() {
+            eprintln!(
+                "vesperforge: note: evicted resident embedding tables ({:.1} GiB) to stream from disk",
+                evicted as f64 / (1u64 << 30) as f64
+            );
+        }
         if result.is_err() {
             self.resident_tables_evicted.store(false, Ordering::Release);
         }
@@ -5758,96 +5800,234 @@ impl Config {
         let rope = &cfg.rope_parameters;
         let flash = &cfg.flash;
         let a3b = family == ModelFamily::Qwen4Moe35B;
-        let common = [
-            (cfg.num_attention_heads, if a3b { 16 } else { 24 }),
-            (cfg.head_dim, 256),
-            (cfg.linear_num_key_heads, 16),
-            (cfg.linear_num_value_heads, if a3b { 32 } else { 48 }),
-            (cfg.linear_key_head_dim, 128),
-            (cfg.linear_value_head_dim, 128),
-            (cfg.linear_conv_kernel_dim, 4),
-            (cfg.vocab_size, 248320),
-        ];
-        let common_ok = common.iter().all(|(got, expected)| got == expected)
-            && cfg.layer_types.len() == cfg.num_hidden_layers
-            && cfg.rms_norm_eps == 1e-6
-            && (gguf || !cfg.tie_word_embeddings)
-            && rope.rope_theta == 1e7
-            && rope.partial_rotary_factor == 0.25
-            && rope.mrope_interleaved
-            && rope.mrope_section == [11, 11, 10]
-            && self
-                .vision_config
-                .as_ref()
-                .is_none_or(|v| v.spatial_merge_size == 2);
+        let name = match family {
+            ModelFamily::FlashNext => "Flash-Next",
+            ModelFamily::Qwen4Moe35B => "Qwen4-35B-A3B",
+            ModelFamily::Dense27B => "Qwen3.8-27B",
+        };
+        let fail = |field: &str, got: &dyn fmt::Display, expected: &dyn fmt::Display| -> TextError {
+            TextError::other(format!(
+                "unsupported {name} checkpoint geometry: {field} is {got}, expected {expected}"
+            ))
+        };
+        for (field, got, expected) in [
+            ("num_attention_heads", cfg.num_attention_heads, if a3b { 16 } else { 24 }),
+            ("head_dim", cfg.head_dim, 256),
+            ("linear_num_key_heads", cfg.linear_num_key_heads, 16),
+            ("linear_num_value_heads", cfg.linear_num_value_heads, if a3b { 32 } else { 48 }),
+            ("linear_key_head_dim", cfg.linear_key_head_dim, 128),
+            ("linear_value_head_dim", cfg.linear_value_head_dim, 128),
+            ("linear_conv_kernel_dim", cfg.linear_conv_kernel_dim, 4),
+            ("vocab_size", cfg.vocab_size, 248320),
+        ] {
+            if got != expected {
+                return Err(fail(field, &got, &expected));
+            }
+        }
+        if cfg.layer_types.len() != cfg.num_hidden_layers {
+            return Err(fail("layer_types.len()", &cfg.layer_types.len(), &cfg.num_hidden_layers));
+        }
+        if cfg.rms_norm_eps != 1e-6 {
+            return Err(fail("rms_norm_eps", &cfg.rms_norm_eps, &1e-6));
+        }
+        if !gguf && cfg.tie_word_embeddings {
+            return Err(fail("tie_word_embeddings", &cfg.tie_word_embeddings, &false));
+        }
+        if rope.rope_theta != 1e7 {
+            return Err(fail("rope_parameters.rope_theta", &rope.rope_theta, &1e7));
+        }
+        if rope.partial_rotary_factor != 0.25 {
+            return Err(fail("rope_parameters.partial_rotary_factor", &rope.partial_rotary_factor, &0.25));
+        }
+        if !rope.mrope_interleaved {
+            return Err(fail("rope_parameters.mrope_interleaved", &rope.mrope_interleaved, &true));
+        }
+        if rope.mrope_section != [11, 11, 10] {
+            return Err(fail(
+                "rope_parameters.mrope_section",
+                &format_args!("{:?}", rope.mrope_section),
+                &"[11, 11, 10]",
+            ));
+        }
+        if let Some(vision) = self.vision_config.as_ref()
+            && vision.spatial_merge_size != 2
+        {
+            return Err(fail("vision_config.spatial_merge_size", &vision.spatial_merge_size, &2));
+        }
         let context_ok = if gguf {
             rope.supports_gguf_context(cfg.max_position_embeddings)
         } else {
             rope.supports_context(cfg.max_position_embeddings)
         };
-        let supported = match family {
-            ModelFamily::FlashNext | ModelFamily::Qwen4Moe35B => {
-                let geometry = [
-                    (cfg.hidden_size, if a3b { 2048 } else { 2560 }),
-                    (cfg.num_hidden_layers, if a3b { 40 } else { 48 }),
-                    (cfg.num_key_value_heads, 2),
-                    (flash.hc_count, 4),
-                    (flash.hc_lowrank, if a3b { 256 } else { 320 }),
-                    (flash.num_experts, if a3b { 256 } else { 512 }),
-                    (flash.ngram_size, 3),
-                    (flash.heads_per_ngram, 8),
-                    (flash.ngram_vocab_size_base, if a3b { 10_000_000 } else { 20_000_000 }),
-                    (flash.ple_embed_dim, cfg.hidden_size),
-                    (flash.ple_conv_kernel_size, 4),
-                    (flash.split_ngram_parts, 128),
-                    (flash.make_ngram_vocab_size_divisible_by, if a3b { 512 } else { 128 }),
-                    (flash.indexer_budget, 2048),
-                    (flash.indexer_compress_ratio, 4),
-                    (flash.indexer_head_dim, 128),
-                    (flash.indexer_kv_heads, 1),
-                    (flash.indexer_n_heads, 4),
-                ];
-                geometry.iter().all(|(got, expected)| got == expected)
-                    && flash.ple_layer_ids == [2]
-                    && context_ok
-                    && if a3b {
-                        flash.num_experts_per_tok == 8
-                            && flash.moe_intermediate_size == Some(512)
-                            && flash.shared_expert_intermediate_size == Some(512)
-                    } else {
-                        matches!(flash.num_experts_per_tok, 5 | 10)
-                            && flash.moe_intermediate_size.unwrap_or(640) == 640
-                            && (1..=i32::MAX as usize)
-                                .contains(&flash.shared_expert_intermediate_size.unwrap_or(640))
-                            && (gguf || cfg.max_position_embeddings != 1_048_576)
+        if !context_ok {
+            if let (Some(kind), Some(rope_type)) = (rope.kind.as_deref(), rope.rope_type.as_deref())
+                && kind != rope_type
+            {
+                return Err(fail("rope_parameters.type", &kind, &rope_type));
+            }
+            match rope.kind() {
+                None | Some("default") => {
+                    if gguf && cfg.max_position_embeddings == 0 {
+                        return Err(fail("max_position_embeddings", &cfg.max_position_embeddings, &"> 0"));
                     }
+                    if !gguf && !matches!(cfg.max_position_embeddings, 262_144 | 1_000_000 | 1_048_576) {
+                        return Err(fail(
+                            "max_position_embeddings",
+                            &cfg.max_position_embeddings,
+                            &"262144, 1000000 or 1048576",
+                        ));
+                    }
+                    if let Some(factor) = rope.factor {
+                        return Err(fail("rope_parameters.factor", &factor, &"none"));
+                    }
+                    if let Some(orig) = rope.original_max_position_embeddings {
+                        return Err(fail(
+                            "rope_parameters.original_max_position_embeddings",
+                            &orig,
+                            &"none",
+                        ));
+                    }
+                }
+                Some("yarn") => {
+                    if rope.factor != Some(4.0) {
+                        return Err(fail(
+                            "rope_parameters.factor",
+                            &format_args!("{:?}", rope.factor),
+                            &"Some(4.0)",
+                        ));
+                    }
+                    return Err(fail(
+                        "rope_parameters.original_max_position_embeddings",
+                        &format_args!("{:?}", rope.original_max_position_embeddings),
+                        &"Some(262144)",
+                    ));
+                }
+                Some(other) => {
+                    return Err(fail("rope_parameters.rope_type", &other, &"default or yarn"));
+                }
+            }
+        }
+        match family {
+            ModelFamily::FlashNext | ModelFamily::Qwen4Moe35B => {
+                for (field, got, expected) in [
+                    ("hidden_size", cfg.hidden_size, if a3b { 2048 } else { 2560 }),
+                    ("num_hidden_layers", cfg.num_hidden_layers, if a3b { 40 } else { 48 }),
+                    ("num_key_value_heads", cfg.num_key_value_heads, 2),
+                    ("hc_count", flash.hc_count, 4),
+                    ("hc_lowrank", flash.hc_lowrank, if a3b { 256 } else { 320 }),
+                    ("num_experts", flash.num_experts, if a3b { 256 } else { 512 }),
+                    ("ngram_size", flash.ngram_size, 3),
+                    ("heads_per_ngram", flash.heads_per_ngram, 8),
+                    ("ngram_vocab_size_base", flash.ngram_vocab_size_base, if a3b { 10_000_000 } else { 20_000_000 }),
+                    ("ple_embed_dim", flash.ple_embed_dim, cfg.hidden_size),
+                    ("ple_conv_kernel_size", flash.ple_conv_kernel_size, 4),
+                    ("split_ngram_parts", flash.split_ngram_parts, 128),
+                    ("make_ngram_vocab_size_divisible_by", flash.make_ngram_vocab_size_divisible_by, if a3b { 512 } else { 128 }),
+                    ("indexer_budget", flash.indexer_budget, 2048),
+                    ("indexer_compress_ratio", flash.indexer_compress_ratio, 4),
+                    ("indexer_head_dim", flash.indexer_head_dim, 128),
+                    ("indexer_kv_heads", flash.indexer_kv_heads, 1),
+                    ("indexer_n_heads", flash.indexer_n_heads, 4),
+                ] {
+                    if got != expected {
+                        return Err(fail(field, &got, &expected));
+                    }
+                }
+                if flash.ple_layer_ids != [2] {
+                    return Err(fail("ple_layer_ids", &format_args!("{:?}", flash.ple_layer_ids), &"[2]"));
+                }
+                if a3b {
+                    if flash.num_experts_per_tok != 8 {
+                        return Err(fail("num_experts_per_tok", &flash.num_experts_per_tok, &8));
+                    }
+                    if flash.moe_intermediate_size != Some(512) {
+                        return Err(fail(
+                            "moe_intermediate_size",
+                            &format_args!("{:?}", flash.moe_intermediate_size),
+                            &"Some(512)",
+                        ));
+                    }
+                    if flash.shared_expert_intermediate_size != Some(512) {
+                        return Err(fail(
+                            "shared_expert_intermediate_size",
+                            &format_args!("{:?}", flash.shared_expert_intermediate_size),
+                            &"Some(512)",
+                        ));
+                    }
+                } else {
+                    if !matches!(flash.num_experts_per_tok, 5 | 10) {
+                        return Err(fail("num_experts_per_tok", &flash.num_experts_per_tok, &"5 or 10"));
+                    }
+                    let moe_inter = flash.moe_intermediate_size.unwrap_or(640);
+                    if moe_inter != 640 {
+                        return Err(fail("moe_intermediate_size", &moe_inter, &640));
+                    }
+                    let shared_inter = flash.shared_expert_intermediate_size.unwrap_or(640);
+                    if !(1..=i32::MAX as usize).contains(&shared_inter) {
+                        return Err(fail(
+                            "shared_expert_intermediate_size",
+                            &shared_inter,
+                            &format_args!("1..={}", i32::MAX),
+                        ));
+                    }
+                    if !gguf && cfg.max_position_embeddings == 1_048_576 {
+                        return Err(fail(
+                            "max_position_embeddings",
+                            &cfg.max_position_embeddings,
+                            &"262144 or 1000000",
+                        ));
+                    }
+                }
             }
             ModelFamily::Dense27B => {
-                cfg.hidden_size == 5120
-                    && cfg.num_hidden_layers == 64
-                    && cfg.num_key_value_heads == 4
-                    && cfg.intermediate_size == Some(17408)
-                    && cfg.full_attention_interval == Some(4)
-                    && cfg.attn_output_gate == Some(true)
-                    && cfg.output_gate_type.as_deref() == Some("swish")
-                    && context_ok
-                    && cfg.layer_types.iter().enumerate().all(|(index, layer)| {
-                        layer
-                            == if (index + 1) % 4 == 0 {
-                                "full_attention"
-                            } else {
-                                "linear_attention"
-                            }
-                    })
+                for (field, got, expected) in [
+                    ("hidden_size", cfg.hidden_size, 5120),
+                    ("num_hidden_layers", cfg.num_hidden_layers, 64),
+                    ("num_key_value_heads", cfg.num_key_value_heads, 4),
+                ] {
+                    if got != expected {
+                        return Err(fail(field, &got, &expected));
+                    }
+                }
+                if cfg.intermediate_size != Some(17408) {
+                    return Err(fail(
+                        "intermediate_size",
+                        &format_args!("{:?}", cfg.intermediate_size),
+                        &"Some(17408)",
+                    ));
+                }
+                if cfg.full_attention_interval != Some(4) {
+                    return Err(fail(
+                        "full_attention_interval",
+                        &format_args!("{:?}", cfg.full_attention_interval),
+                        &"Some(4)",
+                    ));
+                }
+                if cfg.attn_output_gate != Some(true) {
+                    return Err(fail(
+                        "attn_output_gate",
+                        &format_args!("{:?}", cfg.attn_output_gate),
+                        &"Some(true)",
+                    ));
+                }
+                if cfg.output_gate_type.as_deref() != Some("swish") {
+                    return Err(fail(
+                        "output_gate_type",
+                        &format_args!("{:?}", cfg.output_gate_type),
+                        &"Some(\"swish\")",
+                    ));
+                }
+                for (index, layer) in cfg.layer_types.iter().enumerate() {
+                    let expected = if (index + 1) % 4 == 0 {
+                        "full_attention"
+                    } else {
+                        "linear_attention"
+                    };
+                    if layer != expected {
+                        return Err(fail(&format!("layer_types[{index}]"), layer, &expected));
+                    }
+                }
             }
-        };
-        if !common_ok || !supported {
-            let name = match family {
-                ModelFamily::FlashNext => "Flash-Next",
-                ModelFamily::Qwen4Moe35B => "Qwen4-35B-A3B",
-                ModelFamily::Dense27B => "Qwen3.8-27B",
-            };
-            return Err(TextError::other(format!("unsupported {name} checkpoint geometry")));
         }
         cfg.layer_types
             .iter()
@@ -7134,11 +7314,25 @@ mod tests {
         // The native model receives `yarn_4x` exactly as Flash-Next 1M does.
         assert!(cfg.text_config.rope_parameters.yarn_4x(1_000_000));
 
-        // Mismatched YaRN parameters stay rejected.
+        // Mismatched YaRN parameters stay rejected with field name and values.
         let mut wrong = yarn;
         wrong["factor"] = 2.0.into();
         let cfg = dense27_config(1_000_000, wrong);
-        assert!(cfg.layer_plan(cfg.family().unwrap()).is_err());
+        let err = cfg.layer_plan(cfg.family().unwrap()).unwrap_err().to_string();
+        assert!(err.contains("rope_parameters.factor"), "{err}");
+        assert!(err.contains("2.0"), "{err}");
+        assert!(err.contains("4.0"), "{err}");
+    }
+
+    #[test]
+    fn checked_layer_plan_reports_exact_mismatched_field_and_values() {
+        let mut raw: serde_json::Value = serde_json::from_str(QWEN4_CONFIG).unwrap();
+        raw["text_config"]["hidden_size"] = 1024.into();
+        let cfg: Config = serde_json::from_value(raw).unwrap();
+        let err = cfg.layer_plan(cfg.family().unwrap()).unwrap_err().to_string();
+        assert!(err.contains("hidden_size"), "{err}");
+        assert!(err.contains("1024"), "{err}");
+        assert!(err.contains("2048"), "{err}");
     }
 
 

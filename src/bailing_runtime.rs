@@ -47,19 +47,45 @@ struct NativeConfig {
 
 impl NativeConfig {
     fn new(c: &BailingConfig) -> Result<Self, TextError> {
-        if c.fp8_block_size != [128, 128]
-            || c.num_attention_heads != c.num_key_value_heads
-            || c.num_shared_experts != 1
-            || !c.norm_topk_prob
-            || !c.no_kda_lora
-            || !c.kda_safe_gate
-            || c.intermediate_size == 0
-            || c.moe_intermediate_size == 0
-            || c.rotary_dim != c.qk_rope_head_dim
-        {
-            return Err(TextError::other(
-                "unsupported Bailing checkpoint geometry".into(),
+        let unsupported = |field: &str, got: &dyn std::fmt::Display, expected: &dyn std::fmt::Display| {
+            TextError::other(format!(
+                "unsupported Bailing checkpoint geometry: {field} is {got}, expected {expected}"
+            ))
+        };
+        if c.fp8_block_size != [128, 128] {
+            return Err(unsupported(
+                "fp8_block_size",
+                &format_args!("{:?}", c.fp8_block_size),
+                &"[128, 128]",
             ));
+        }
+        if c.num_attention_heads != c.num_key_value_heads {
+            return Err(unsupported(
+                "num_attention_heads",
+                &c.num_attention_heads,
+                &c.num_key_value_heads,
+            ));
+        }
+        if c.num_shared_experts != 1 {
+            return Err(unsupported("num_shared_experts", &c.num_shared_experts, &1));
+        }
+        if !c.norm_topk_prob {
+            return Err(unsupported("norm_topk_prob", &c.norm_topk_prob, &true));
+        }
+        if !c.no_kda_lora {
+            return Err(unsupported("no_kda_lora", &c.no_kda_lora, &true));
+        }
+        if !c.kda_safe_gate {
+            return Err(unsupported("kda_safe_gate", &c.kda_safe_gate, &true));
+        }
+        if c.intermediate_size == 0 {
+            return Err(unsupported("intermediate_size", &c.intermediate_size, &"> 0"));
+        }
+        if c.moe_intermediate_size == 0 {
+            return Err(unsupported("moe_intermediate_size", &c.moe_intermediate_size, &"> 0"));
+        }
+        if c.rotary_dim != c.qk_rope_head_dim {
+            return Err(unsupported("rotary_dim", &c.rotary_dim, &c.qk_rope_head_dim));
         }
         let yarn = c.rope_scaling.as_ref();
         let int = |value| {
@@ -460,9 +486,16 @@ impl TextModel {
         apply_wired: bool,
         mut options: BailingLoadOptions,
     ) -> Result<Self, TextError> {
+        let want_mtp = mtp && crate::load_policy::bailing_mtp_enabled();
         let mut manifest =
-            BailingManifest::inspect(path, mtp && crate::load_policy::bailing_mtp_enabled())
+            BailingManifest::inspect(path, want_mtp)
                 .map_err(|err| file_error(path, err))?;
+        #[cfg(not(test))]
+        if want_mtp && !manifest.has_mtp_weights() && !crate::quant_convert::is_quiet() {
+            eprintln!(
+                "vesperforge: note: Bailing NextN draft head disabled (checkpoint has no NextN weights)"
+            );
+        }
         manifest
             .config
             .apply_runtime_context(requested)
@@ -488,6 +521,18 @@ impl TextModel {
         native_config.q3_draft_head = u32::from(crate::load_policy::bailing_mtp_draft_head_admitted(
             &manifest, streams, kv_q8, options,
         ));
+        #[cfg(not(test))]
+        if native_config.q3_draft_head == 0
+            && streams == 1
+            && options.allow_draft_head
+            && manifest.q3_draft_head_bytes().is_some()
+            && std::env::var_os("VESPERFORGE_BAILING_Q3_DRAFT_HEAD").is_none_or(|mode| mode != "0")
+            && !crate::quant_convert::is_quiet()
+        {
+            eprintln!(
+                "vesperforge: note: Bailing Q3 draft head disabled (insufficient unified memory headroom), using BF16 draft head"
+            );
+        }
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_bailing_model_new(&native_config, u32::from(kv_q8), &mut native, err, cap)
@@ -578,4 +623,48 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bailing_native_config_error_names_mismatched_field_and_values() {
+        let raw = serde_json::json!({
+            "model_type": "bailing_moe_v3",
+            "vocab_size": 157184,
+            "hidden_size": 4096,
+            "num_hidden_layers": 40,
+            "layer_group_size": 4,
+            "first_k_dense_replace": 1,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 16,
+            "head_dim": 128,
+            "intermediate_size": 12288,
+            "moe_intermediate_size": 1024,
+            "moe_shared_expert_intermediate_size": 2048,
+            "num_experts": 512,
+            "num_experts_per_tok": 8,
+            "n_group": 8,
+            "topk_group": 4,
+            "routed_scaling_factor": 2.5,
+            "num_shared_experts": 1,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "rotary_dim": 64,
+            "v_head_dim": 128,
+            "short_conv_kernel_size": 4,
+            "max_position_embeddings": 262144,
+            "norm_topk_prob": true,
+            "no_kda_lora": true,
+            "kda_safe_gate": true
+        });
+        let cfg = BailingConfig::from_value(&raw).unwrap();
+        let err = NativeConfig::new(&cfg).err().expect("expected error").to_string();
+        assert!(err.contains("num_attention_heads"), "{err}");
+        assert!(err.contains("32"), "{err}");
+        assert!(err.contains("16"), "{err}");
+    }
 }
