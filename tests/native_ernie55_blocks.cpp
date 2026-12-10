@@ -721,6 +721,130 @@ void test_grouped_wo_a_and_tail_fp8() {
               << ", 5th_block_err=" << fifth_block_err << ")\n";
 }
 
+void test_fused_spine_and_moe_zero_ulp() {
+    for (int d : {16, 64, 256, 4096}) {
+        for (int n : {1, 8, 64}) {
+            Array pre = make_f32({n, 4}, static_cast<uint32_t>(800 + d + n), 0.5f);
+            Array post = make_f32({n, 4}, static_cast<uint32_t>(900 + d + n), 0.5f);
+            Array comb = make_f32({n, 4, 4}, static_cast<uint32_t>(1000 + d + n), 0.5f);
+            Array xb = make_bf16({n, 4, d}, static_cast<uint32_t>(1100 + d + n), 0.5f);
+            Array yb = make_bf16({n, d}, static_cast<uint32_t>(1200 + d + n), 0.5f);
+            Array nwb = make_bf16({d}, static_cast<uint32_t>(1300 + d + n), 1.0f);
+            Array xf = make_f32({n, 4, d}, static_cast<uint32_t>(1400 + d + n), 0.5f);
+            Array yf = make_f32({n, d}, static_cast<uint32_t>(1500 + d + n), 0.5f);
+            Array nwf = make_f32({d}, static_cast<uint32_t>(1600 + d + n), 1.0f);
+            check(bits_equal(mhc_pre_norm(xb, pre, nwb, 1e-6f), mhc_pre_norm_stock(xb, pre, nwb, 1e-6f)) &&
+                  bits_equal(mhc_pre_norm(xf, pre, nwf, 1e-6f), mhc_pre_norm_stock(xf, pre, nwf, 1e-6f)),
+                  "mhc_pre_norm 0-ULP vs stock");
+            check(bits_equal(mhc_post_combine(xb, yb, post, comb), mhc_post_combine_stock(xb, yb, post, comb)) &&
+                  bits_equal(mhc_post_combine(xf, yf, post, comb), mhc_post_combine_stock(xf, yf, post, comb)) &&
+                  bits_equal(mhc_post_combine(xb, yf, post, comb), mhc_post_combine_stock(xb, yf, post, comb)),
+                  "mhc_post_combine 0-ULP vs stock");
+        }
+    }
+    for (int n : {9, 255, 2048}) {
+        Array g = make_bf16({n, 8}, static_cast<uint32_t>(1700 + n), 3.0f);
+        Array u = make_bf16({n, 8}, static_cast<uint32_t>(1800 + n), 6.0f);
+        check(bits_equal(situ_glu(g, u, 4.0f, 25.0f), situ_glu_stock(g, u, 4.0f, 25.0f)) &&
+              bits_equal(situ_glu(g, u, 4.0f, 25.0f, mx::float32), situ_glu_stock(g, u, 4.0f, 25.0f, mx::float32)),
+              "situ_glu 0-ULP vs stock");
+    }
+    {
+        Ernie55Config cfg;
+        cfg.hidden_size = 64;
+        cfg.hc_mult = 4;
+        MhcWeights mw_t;
+        mw_t.mapping_proj_t = mx::contiguous(mx::transpose(make_f32({cfg.mhc_flat_dim(), cfg.mhc_proj_dim()}, 1901, 0.25f)));
+        mw_t.alpha_pre = Array({0.8f});
+        mw_t.alpha_post = Array({1.1f});
+        mw_t.alpha_res = Array({0.9f});
+        mw_t.bias = make_f32({cfg.mhc_proj_dim()}, 1902, 0.1f);
+        Array x = make_bf16({8, cfg.hc_mult, cfg.hidden_size}, 1903, 0.4f);
+        MhcMixes full = mhc_compute_mixes(x, mw_t, cfg, true);
+        for (int i = 0; i < 8; ++i) {
+            MhcMixes single = mhc_compute_mixes(slice_rows(x, i, i + 1), mw_t, cfg, true);
+            check(bits_equal(slice_rows(full.pre, i, i + 1), single.pre) &&
+                  bits_equal(slice_rows(full.post, i, i + 1), single.post) &&
+                  bits_equal(slice_rows(full.comb, i, i + 1), single.comb),
+                  "pretransposed mHC W=8 row exactness 0-ULP");
+        }
+    }
+    for (auto [m, e, k, norm_prob, learnable] : {std::tuple{1, 4, 2, true, true},
+                                                {8, 32, 10, true, false},
+                                                {16, 512, 10, false, true},
+                                                {16, 512, 10, true, true}}) {
+        Ernie55Config cfg;
+        cfg.hidden_size = 64;
+        cfg.n_routed_experts = e;
+        cfg.num_experts_per_tok = k;
+        cfg.norm_topk_prob = norm_prob;
+        cfg.routed_scaling_factor_learnable = learnable;
+        LatentMoeWeights w;
+        w.gate = LinearWeight::make_dense(make_bf16({e, 64}, static_cast<uint32_t>(2000 + e), 0.25f));
+        w.gate_1 = LinearWeight::make_dense(make_bf16({e, 64}, static_cast<uint32_t>(2100 + e), 0.25f));
+        w.e_score_correction_bias = make_f32({e}, static_cast<uint32_t>(2200 + e), 0.3f);
+        w.routed_scaling_factor_param = make_f32({e}, static_cast<uint32_t>(2300 + e), 1.0f);
+        Array x = make_bf16({m, 64}, static_cast<uint32_t>(2400 + m), 0.5f);
+        MoeRouteOutput fus = ernie55_moe_route(x, w, cfg, true);
+        MoeRouteOutput stk = ernie55_moe_route_stock(x, w, cfg, true);
+        check(bits_equal(fus.expert_ids, stk.expert_ids) &&
+              bits_equal(fus.weights, stk.weights) &&
+              bits_equal(fus.raw_scores, stk.raw_scores),
+              "fused ernie55_moe_route 0-ULP vs stock");
+    }
+    {
+        Ernie55Config cfg;
+        cfg.hidden_size = 64;
+        cfg.n_routed_experts = 64;
+        cfg.num_experts_per_tok = 10;
+        LatentMoeWeights w;
+        w.gate = LinearWeight::make_dense(mx::zeros({64, 64}, mx::bfloat16));
+        w.gate_1 = LinearWeight::make_dense(mx::zeros({64, 64}, mx::bfloat16));
+        std::vector<float> bias(64, 0.0f);
+        bias[0] = std::numeric_limits<float>::quiet_NaN();
+        bias[17] = std::numeric_limits<float>::quiet_NaN();
+        w.e_score_correction_bias = Array(bias.data(), {64}, mx::float32);
+        w.routed_scaling_factor_param = make_f32({64}, 2500, 1.0f);
+        Array x = mx::zeros({2, 64}, mx::bfloat16);
+        MoeRouteOutput fus = ernie55_moe_route(x, w, cfg, true);
+        MoeRouteOutput stk = ernie55_moe_route_stock(x, w, cfg, true);
+        check(bits_equal(fus.expert_ids, stk.expert_ids) && bits_equal(fus.weights, stk.weights),
+              "fused ernie55_moe_route NaN/tie-break 0-ULP vs stock");
+
+        // Edge cases: NaN vs -INF, -0.0f vs +0.0f, and NaN logit normalization propagation.
+        LatentMoeWeights edge_w = w;
+        Array l_zero = mx::zeros({1, 64}, mx::float32);
+        std::vector<float> edge_bias(64, -std::numeric_limits<float>::infinity());
+        edge_bias[5] = std::numeric_limits<float>::quiet_NaN();
+        edge_w.e_score_correction_bias = Array(edge_bias.data(), {64}, mx::float32);
+        MoeRouteOutput f1 = ernie55_moe_route_from_logits(l_zero, l_zero, edge_w, cfg);
+        MoeRouteOutput s1 = ernie55_moe_route_from_logits_stock(l_zero, l_zero, edge_w, cfg);
+        check(bits_equal(f1.expert_ids, s1.expert_ids) && bits_equal(f1.weights, s1.weights),
+              "router NaN vs -INF 0-ULP");
+
+        std::vector<float> sz_bias(64, -0.0f);
+        sz_bias[3] = 0.0f;
+        sz_bias[9] = 0.0f;
+        edge_w.e_score_correction_bias = Array(sz_bias.data(), {64}, mx::float32);
+        Array l_neg = mx::full({1, 64}, -1000.0f, mx::float32);
+        MoeRouteOutput f2 = ernie55_moe_route_from_logits(l_neg, l_neg, edge_w, cfg);
+        MoeRouteOutput s2 = ernie55_moe_route_from_logits_stock(l_neg, l_neg, edge_w, cfg);
+        check(bits_equal(f2.expert_ids, s2.expert_ids) && bits_equal(f2.weights, s2.weights),
+              "router -0.0f vs +0.0f 0-ULP");
+
+        std::vector<float> l_nan_vec(64, std::numeric_limits<float>::quiet_NaN());
+        for (int i = 1; i < cfg.num_experts_per_tok; ++i) l_nan_vec[static_cast<size_t>(i)] = 0.0f;
+        Array l_nan(l_nan_vec.data(), {1, 64}, mx::float32);
+        edge_w.e_score_correction_bias = mx::zeros({64}, mx::float32);
+        MoeRouteOutput f3 = ernie55_moe_route_from_logits(l_nan, l_zero, edge_w, cfg);
+        MoeRouteOutput s3 = ernie55_moe_route_from_logits_stock(l_nan, l_zero, edge_w, cfg);
+        check(bits_equal(f3.expert_ids, s3.expert_ids) && bits_equal(f3.weights, s3.weights),
+              "router NaN norm_topk_prob propagation 0-ULP");
+        check(std::isnan(f3.weights.data<float>()[0]), "router NaN norm_topk_prob propagates NaN");
+    }
+    std::cout << "PASS fused spine and MoE 0-ULP parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -731,6 +855,7 @@ int main() {
     test_multimax_real_bf16();
     test_latent_moe_mxfp4();
     test_grouped_wo_a_and_tail_fp8();
+    test_fused_spine_and_moe_zero_ulp();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;

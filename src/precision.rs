@@ -75,6 +75,7 @@ impl Plan {
     pub const C_GLM_INDEXED_NAX_LONG: Self = Self(1 << 3);
     pub const C_MOSS_D1C: Self = Self(1 << 4);
     pub const C_BAILING_PREFILL: Self = Self(1 << 5);
+    pub const C_ERNIE55_PREFILL: Self = Self(1 << 6);
     // K class.
     pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
     // W class.
@@ -92,13 +93,14 @@ impl Plan {
     pub const DECODE_ONLY: Self = Self(Self::K_MASK.0 | Self::W_MASK.0);
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 11] = [
+    pub const KNOWN: [(Self, &'static str); 12] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
         (Self::C_GLM_INDEXED_NAX_LONG, "C_GLM_INDEXED_NAX_LONG"),
         (Self::C_MOSS_D1C, "C_MOSS_D1C"),
         (Self::C_BAILING_PREFILL, "C_BAILING_PREFILL"),
+        (Self::C_ERNIE55_PREFILL, "C_ERNIE55_PREFILL"),
         (Self::K_QWEN_KV_Q8, "K_QWEN_KV_Q8"),
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
@@ -152,7 +154,7 @@ impl Plan {
     }
 
     pub const fn for_decode(self) -> Self {
-        self.without(Self::C_BAILING_PREFILL)
+        self.without(Self::C_BAILING_PREFILL.union(Self::C_ERNIE55_PREFILL))
     }
 
     /// Return the stable names of the set bits.
@@ -247,6 +249,9 @@ pub fn auto_plan_for(model: ModelKind, context_len: usize, max_width: usize) -> 
     if model == ModelKind::Bailing {
         // Ling prefill kernels have a tolerance-qualified Auto exception.
         Plan::C_BAILING_PREFILL
+    } else if model == ModelKind::Ernie55 {
+        // Preserve the existing wide prefill route.
+        Plan::C_ERNIE55_PREFILL
     } else {
         lookup(AUTO_CERTIFIED, model, context_len, max_width)
     }
@@ -446,6 +451,17 @@ mod tests {
         assert_eq!(plan.for_prefill(), Plan::C_BAILING_PREFILL);
         assert_eq!(plan.for_decode(), Plan::EXACT);
         assert_eq!(resolve(PrecisionMode::Exact, ModelKind::Bailing, 4096, 4), Plan::EXACT);
+    }
+
+    #[test]
+    fn ernie_prefill_plan_is_explicit_and_stripped_from_decode() {
+        let plan = Plan::C_ERNIE55_PREFILL;
+        assert_eq!(auto_plan_for(ModelKind::Ernie55, 4096, 4), plan);
+        assert_eq!(plan.validate(), Ok(plan));
+        assert_eq!(plan.names(), ["C_ERNIE55_PREFILL"]);
+        assert_eq!(plan.for_prefill(), plan);
+        assert_eq!(plan.for_decode(), Plan::EXACT);
+        assert_eq!(resolve(PrecisionMode::Exact, ModelKind::Ernie55, 4096, 4), Plan::EXACT);
     }
 
     #[test]

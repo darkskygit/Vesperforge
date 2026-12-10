@@ -977,7 +977,7 @@ inline Array dense_linear_exact_metal(const Array& x, const Array& w,
     }
     constexpr int sg = 4;
     const int lanes = m_rows >= 1 && m_rows <= 8 ? m_rows : 1;
-    const bool vector = wc.dtype() == mx::bfloat16 && k_in % 4 == 0;
+    const bool vector = (wc.dtype() == mx::bfloat16 || wc.dtype() == mx::float32) && k_in % 4 == 0;
     const int32_t dims_buf[] = {n_out, k_in};
     Array dims(dims_buf, {2}, mx::int32);
     return kernel({x, wc, dims}, {{m_rows, n_out}}, {out_dtype},

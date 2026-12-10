@@ -1285,15 +1285,17 @@ void ernie55_forward(Session& state, std::span<const uint32_t> ids, const int32_
                      std::span<float> logits, uint32_t* seed, bool decoding) {
     ernie55_validate(state, ids, positions, 3);
     const auto plan = precision::current().effective();
-    if (plan != precision::exact || (decoding && ids.size() != 1)) {
+    if ((plan & ~precision::c_ernie55_prefill) != precision::exact || (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid ERNIE 5.5 decode length or precision plan");
     }
     std::vector<int32_t> tokens(ids.begin(), ids.end());
     std::vector<ernie55::Ernie55Session*> sessions{&*state.ernie55};
     const auto& model = *state.model.ernie55;
     const auto scores = decoding
-        ? ernie55::forward_decode_batch(model, sessions, tokens, plan)
-        : ernie55::forward_prefill(model, *state.ernie55, tokens, plan);
+        ? ernie55::forward_decode_batch(model, sessions, tokens, precision::for_phase(plan, precision::Phase::decode))
+        : ernie55::forward_prefill(model, *state.ernie55, tokens,
+                                  plan & ~precision::c_ernie55_prefill, false,
+                                  !(plan & precision::c_ernie55_prefill));
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -1994,7 +1996,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     }
     if (model.ernie55) {
         const auto plan = precision::current().effective();
-        if (plan != precision::exact || segments.size() > 4) {
+        if ((plan & ~precision::c_ernie55_prefill) != precision::exact || segments.size() > 4) {
             throw std::invalid_argument("invalid ERNIE 5.5 prefill plan or width");
         }
         std::vector<ernie55::PrefillLane> lanes;
@@ -2011,7 +2013,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             tokens.emplace_back(ids.begin(), ids.end());
             lanes.push_back({&*state->ernie55, tokens.back()});
         }
-        const auto logits = ernie55::forward_prefill_cohort(*model.ernie55, lanes, plan);
+        const auto logits = ernie55::forward_prefill_cohort(*model.ernie55, lanes,
+            plan & ~precision::c_ernie55_prefill, false, !(plan & precision::c_ernie55_prefill));
         for (size_t i = 0; i < seeds.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
                 seeds[i] = read_scores(mx::slice(logits, {static_cast<int>(i), 0},
@@ -6164,7 +6167,10 @@ extern "C" int vf_ernie55_dspark_step(void* handle, uint32_t token, int32_t max_
                                       uint32_t plan, uint32_t* out, size_t* count,
                                       char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        if (!vf_ernie55_dspark_ready(handle) || max_emit < 1 || !out || !count || plan != vf::precision::exact) {
+        vf::precision::check(plan);
+        const auto decode_plan = vf::precision::for_phase(plan, vf::precision::Phase::decode);
+        if (!vf_ernie55_dspark_ready(handle) || max_emit < 1 || !out || !count ||
+            decode_plan != vf::precision::exact || (plan & ~vf::precision::c_ernie55_prefill) != 0) {
             throw std::invalid_argument("invalid ERNIE 5.5 DSpark step");
         }
         auto& state = *static_cast<vf::Session*>(handle);
@@ -6193,11 +6199,11 @@ extern "C" int vf_ernie55_dspark_step(void* handle, uint32_t token, int32_t max_
         auto& stats = state.ernie55_dspark_stats;
         if (rows == 1) {
             std::vector<vf::ernie55::Ernie55Session*> lanes{&session};
-            out[0] = vf::read_scores(vf::ernie55::forward_decode_batch(model, lanes, {tokens.data(), 1}, plan), {});
+            out[0] = vf::read_scores(vf::ernie55::forward_decode_batch(model, lanes, {tokens.data(), 1}, decode_plan), {});
             *count = 1;
         } else {
             const auto result = vf::ernie55::forward_dspark_verify(
-                model, session, {tokens.data(), rows}, plan, state.stop_ids);
+                model, session, {tokens.data(), rows}, decode_plan, state.stop_ids);
             for (size_t i = 0; i < result.emitted_tokens.size(); ++i) out[i] = result.emitted_tokens[i];
             *count = result.emitted_tokens.size();
             stats.accepted += static_cast<uint64_t>(result.accepted_drafts);

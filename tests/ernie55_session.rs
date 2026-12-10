@@ -10,7 +10,7 @@ use vesperforge::{
         Checkpoint, EnvKnobs, LoadPolicyInput, ModelLoad, ernie55_lane_memory, ernie55_weight_bytes,
         resolve,
     },
-    precision::{ModelKind, Plan, PrecisionMode, auto_plan_for},
+    precision::{ModelKind, Plan, PrecisionMode, auto_plan_for, resolve as resolve_plan},
     protocol::{ReplaySegKind, StopReason},
     quant_convert::{self, Target},
     stream_parser::{ParserConfig, Step, StreamParser},
@@ -95,7 +95,14 @@ fn cli_dry_run_selects_ernie_and_preserves_literal_reasoning_tags() {
     let (dspark_base, dspark_per_tok) = ernie55_lane_memory(true);
     assert!(dspark_base > plain_base);
     assert_eq!(dspark_per_tok, plain_per_tok);
-    assert_eq!(auto_plan_for(ModelKind::Ernie55, 1_048_576, 4), Plan::EXACT);
+    assert_eq!(
+        auto_plan_for(ModelKind::Ernie55, 1_048_576, 4),
+        Plan::C_ERNIE55_PREFILL
+    );
+    assert_eq!(
+        resolve_plan(PrecisionMode::Exact, ModelKind::Ernie55, 1_048_576, 4),
+        Plan::EXACT
+    );
 
     let no_mtp = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
         .arg("--model")

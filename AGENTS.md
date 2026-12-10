@@ -47,14 +47,17 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 - `--precision exact` (`Plan::EXACT`) is bit-exact: same input, same tokens, on every width and every run. `--precision auto`
   shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. A fused kernel
   enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph,
-  with three approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
+  with four approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
   bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
   stock reference within tolerance, `MOSS-Image` `--precision auto` defaults to native `BF16` block projections with an
   `FP32` residual trunk (while `--precision exact` keeps `TF32`/`FP32` and `VESPERFORGE_MOSS_FP16_PROJ=1` or
-  `VESPERFORGE_MOSS_FP16_SDPA=1` enables the opt-in prescaled `FP16` paths), and Ling-3.2 fused Metal kernels. Ling-3.2 uses paged Flash-MLA and block-FP8 matrix MoE prefill in
+  `VESPERFORGE_MOSS_FP16_SDPA=1` enables the opt-in prescaled `FP16` paths), Ling-3.2 fused Metal kernels, and ERNIE-5.5
+  prefill kernels (`Plan::C_ERNIE55_PREFILL`). Ling-3.2 uses paged Flash-MLA and block-FP8 matrix MoE prefill in
   `auto` and `fast`, and reference prefill for long chunks in `exact`. The 2-pass paged MLA decode
   path keeps bit-exact single-row, batched-decode, and NextN verify self-consistency in every mode,
-  with outputs verified against the FP32 reference within tolerance.
+  with outputs verified against the FP32 reference within tolerance. ERNIE-5.5 uses Metal 4 NAX 4-SG Split-D prefill
+  attention and BF16 absorbed MLA matmul in `auto` and `fast` (verified within tolerance against the FP32 reference),
+  while `--precision exact`, single-row and batched decode, and DSpark verification keep bit-exact FP32/reference paths.
 - Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
   `native/precision_env.hpp`. That header is for test and probe harnesses only.
 - Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated

@@ -159,13 +159,51 @@ inline MhcMixes mhc_split_sinkhorn(const Array& proj,
     return {res[0], res[1], res[2]};
 }
 
+inline constexpr char kErnieQuadIoHeader[] = R"metal(
+template <typename T>
+inline float4 vf_ernie_read_quad(device const T* p) {
+    if constexpr (metal::is_same_v<T, bfloat16_t>) {
+        const ushort4 w = ushort4(*reinterpret_cast<device const packed_ushort4*>(p));
+        return as_type<float4>(uint4(w) << 16);
+    } else {
+        return float4(*reinterpret_cast<device const packed_float4*>(p));
+    }
+}
+
+template <typename T>
+inline void vf_ernie_write_quad(device T* p, float4 v) {
+    if constexpr (metal::is_same_v<T, bfloat16_t>) {
+        const ushort4 w(
+            as_type<ushort>(static_cast<bfloat16_t>(v.x)),
+            as_type<ushort>(static_cast<bfloat16_t>(v.y)),
+            as_type<ushort>(static_cast<bfloat16_t>(v.z)),
+            as_type<ushort>(static_cast<bfloat16_t>(v.w)));
+        *reinterpret_cast<device packed_ushort4*>(p) = w;
+    } else {
+        *reinterpret_cast<device packed_float4*>(p) = v;
+    }
+}
+
+template <typename T>
+inline void vf_ernie_write_t4(device T* p, T a, T b, T c, T d) {
+    if constexpr (metal::is_same_v<T, bfloat16_t>) {
+        *reinterpret_cast<device packed_ushort4*>(p) = ushort4(
+            as_type<ushort>(a), as_type<ushort>(b), as_type<ushort>(c), as_type<ushort>(d));
+    } else {
+        *reinterpret_cast<device packed_float4*>(p) = float4(a, b, c, d);
+    }
+}
+)metal";
+
 // Compute 4-stream mHC routing coefficients from x [N, hc_mult, hidden_size].
 // Uses r = 1 / (sqrt(mean(v^2)) + hc_eps) with epsilon outside the square root.
-inline Array mhc_project(const Array& rows, const Array& weight, bool exact_lanes) {
+inline Array mhc_project(const Array& rows, const Array& weight, bool exact_lanes,
+                         bool pretransposed = false) {
     if (exact_lanes && mx::default_device() == mx::Device::gpu) {
-        return vf::bailing::dense_linear_exact_metal(rows, mx::transpose(weight), mx::float32);
+        return vf::bailing::dense_linear_exact_metal(
+            rows, pretransposed ? weight : mx::transpose(weight), mx::float32);
     }
-    return mx::matmul(rows, weight);
+    return mx::matmul(rows, pretransposed ? mx::transpose(weight) : weight);
 }
 
 inline MhcMixes mhc_compute_mixes(const Array& x,
@@ -178,8 +216,13 @@ inline MhcMixes mhc_compute_mixes(const Array& x,
     const int n = x.shape(0);
     const int k_dim = cfg.mhc_flat_dim();
     const int mix_hc = cfg.mhc_proj_dim();
-    if (w.mapping_proj.ndim() != 2 ||
-        w.mapping_proj.shape(0) != k_dim || w.mapping_proj.shape(1) != mix_hc) {
+    if (w.mapping_proj_t) {
+        if (w.mapping_proj_t->ndim() != 2 ||
+            w.mapping_proj_t->shape(0) != mix_hc || w.mapping_proj_t->shape(1) != k_dim) {
+            throw std::invalid_argument("mhc_compute_mixes: mapping_proj_t shape mismatch");
+        }
+    } else if (w.mapping_proj.ndim() != 2 ||
+               w.mapping_proj.shape(0) != k_dim || w.mapping_proj.shape(1) != mix_hc) {
         throw std::invalid_argument("mhc_compute_mixes: mapping_proj shape mismatch");
     }
 
@@ -188,10 +231,12 @@ inline MhcMixes mhc_compute_mixes(const Array& x,
     Array denom = mx::add(mx::sqrt(mean_sq), Array(cfg.hc_eps, mx::float32));
     Array r_inv = mx::reshape(mx::divide(Array(1.0f, mx::float32), denom), {n});
 
-    Array mp = w.mapping_proj.dtype() == mx::float32
-        ? w.mapping_proj
-        : mx::astype(w.mapping_proj, mx::float32);
-    Array proj = mhc_project(v, mp, exact_lanes);
+    Array proj = w.mapping_proj_t
+        ? mhc_project(v, *w.mapping_proj_t, exact_lanes, true)
+        : mhc_project(v, w.mapping_proj.dtype() == mx::float32
+                             ? w.mapping_proj
+                             : mx::astype(w.mapping_proj, mx::float32),
+                      exact_lanes);
     return mhc_split_sinkhorn(proj, r_inv, w, n, cfg);
 }
 
@@ -203,21 +248,105 @@ inline Array mhc_pre_mix(const Array& x, const Array& pre) {
     return u.dtype() == x.dtype() ? u : mx::astype(u, x.dtype());
 }
 
-// Pre-mix followed by standard branch RMSNorm (epsilon inside square root).
-inline Array mhc_pre_norm(const Array& x,
-                          const Array& pre,
-                          const Array& norm_weight,
-                          float rms_norm_eps) {
+// Stock MLX pre-mix followed by branch RMSNorm (epsilon inside square root).
+inline Array mhc_pre_norm_stock(const Array& x,
+                                const Array& pre,
+                                const Array& norm_weight,
+                                float rms_norm_eps) {
     Array u = mhc_pre_mix(x, pre);
     return mx::fast::rms_norm(u, norm_weight, rms_norm_eps);
 }
 
-// Post-combine residual update: X'_j = sum_i A_{i, j} * X_i + post_j * y.
+// Fused 1R+1W Metal pre-mix and RMSNorm matching mhc_pre_norm_stock at 0 ULP.
+inline Array mhc_pre_norm(const Array& x,
+                          const Array& pre,
+                          const Array& norm_weight,
+                          float rms_norm_eps) {
+    if (mx::default_device() != mx::Device::gpu || x.ndim() != 3 || pre.ndim() != 2 ||
+        norm_weight.ndim() != 1) {
+        return mhc_pre_norm_stock(x, pre, norm_weight, rms_norm_eps);
+    }
+    const int n = x.shape(0);
+    const int hc = x.shape(1);
+    const int d = x.shape(2);
+    if (n <= 0 || hc <= 0 || hc > 8 || d <= 0 || d > 4096 || (d % 4) != 0 ||
+        x.dtype() != norm_weight.dtype() ||
+        (x.dtype() != mx::bfloat16 && x.dtype() != mx::float32) ||
+        pre.shape(0) != n || pre.shape(1) != hc || norm_weight.shape(0) != d) {
+        return mhc_pre_norm_stock(x, pre, norm_weight, rms_norm_eps);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_pre_norm", {"x", "pre", "nw", "eps_arr", "dims"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint n_threads = threads_per_threadgroup.x;
+        const uint d = uint(dims[0]);
+        const uint hc = uint(dims[1]);
+        const float eps = eps_arr;
+        const uint idx = tid * 4u;
+
+        float4 u_cached = float4(0.0f);
+        float sum_sq = 0.0f;
+        if (idx < d) {
+            const size_t x_base = size_t(row) * hc * d + idx;
+            const size_t p_base = size_t(row) * hc;
+            float4 acc = float4(0.0f);
+            for (uint i = 0; i < hc; ++i) {
+                acc += pre[p_base + i] * vf_ernie_read_quad(x + x_base + size_t(i) * d);
+            }
+            u_cached = float4(
+                float(static_cast<T>(acc.x)), float(static_cast<T>(acc.y)),
+                float(static_cast<T>(acc.z)), float(static_cast<T>(acc.w)));
+            sum_sq = metal::fma(u_cached.x, u_cached.x, sum_sq);
+            sum_sq = metal::fma(u_cached.y, u_cached.y, sum_sq);
+            sum_sq = metal::fma(u_cached.z, u_cached.z, sum_sq);
+            sum_sq = metal::fma(u_cached.w, u_cached.w, sum_sq);
+        }
+
+        sum_sq = simd_sum(sum_sq);
+        threadgroup float sg_sums[32];
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint n_sgs = (n_threads + 31u) / 32u;
+        if (lane == 0u) sg_sums[sg] = sum_sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float total_sq = simd_sum((lane < n_sgs) ? sg_sums[lane] : 0.0f);
+            if (lane == 0u) sg_sums[0] = metal::precise::rsqrt(total_sq / float(d) + eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = sg_sums[0];
+
+        if (idx < d) {
+            vf_ernie_write_t4(
+                out + size_t(row) * d + idx,
+                static_cast<T>(u_cached.x * inv) * nw[idx + 0u],
+                static_cast<T>(u_cached.y * inv) * nw[idx + 1u],
+                static_cast<T>(u_cached.z * inv) * nw[idx + 2u],
+                static_cast<T>(u_cached.w * inv) * nw[idx + 3u]);
+        }
+        )metal",
+        kErnieQuadIoHeader, true);
+
+    Array pf = pre.dtype() == mx::float32 ? pre : mx::astype(pre, mx::float32);
+    const uint32_t needed = static_cast<uint32_t>(d / 4);
+    const uint32_t tg = std::min(1024u, ((needed + 31u) / 32u) * 32u);
+    const int32_t dims_buf[2] = {d, hc};
+    return kernel(
+        {x, pf, norm_weight, Array(rms_norm_eps, mx::float32), Array(dims_buf, {2}, mx::int32)},
+        {{n, d}}, {x.dtype()}, {static_cast<uint32_t>(n) * tg, 1u, 1u}, {tg, 1u, 1u},
+        {{"T", x.dtype()}}, std::nullopt, false, {})[0];
+}
+
+// Stock MLX post-combine residual update: X'_j = sum_i A_{i, j} * X_i + post_j * y.
 // comb has shape [N, hc_mult (src i), hc_mult (dst j)].
-inline Array mhc_post_combine(const Array& x_streams,
-                              const Array& branch_y,
-                              const Array& post,
-                              const Array& comb) {
+inline Array mhc_post_combine_stock(const Array& x_streams,
+                                    const Array& branch_y,
+                                    const Array& post,
+                                    const Array& comb) {
     Array xf = mx::astype(x_streams, mx::float32);
     Array yf = mx::astype(branch_y, mx::float32);
     Array pf = post.dtype() == mx::float32 ? post : mx::astype(post, mx::float32);
@@ -228,6 +357,68 @@ inline Array mhc_post_combine(const Array& x_streams,
     Array term_branch = mx::multiply(mx::expand_dims(pf, -1), mx::expand_dims(yf, 1));
     Array out = mx::add(term_res, term_branch);
     return out.dtype() == x_streams.dtype() ? out : mx::astype(out, x_streams.dtype());
+}
+
+// Fused 1R+1W Metal post-combine residual update avoiding 4D intermediate allocation.
+inline Array mhc_post_combine(const Array& x_streams,
+                              const Array& branch_y,
+                              const Array& post,
+                              const Array& comb) {
+    if (mx::default_device() != mx::Device::gpu || x_streams.ndim() != 3 ||
+        branch_y.ndim() != 2 || post.ndim() != 2 || comb.ndim() != 3) {
+        return mhc_post_combine_stock(x_streams, branch_y, post, comb);
+    }
+    const int n = x_streams.shape(0);
+    const int hc = x_streams.shape(1);
+    const int d = x_streams.shape(2);
+    if (n <= 0 || hc <= 0 || hc > 8 || d <= 0 || (d % 4) != 0 ||
+        (x_streams.dtype() != mx::bfloat16 && x_streams.dtype() != mx::float32) ||
+        (branch_y.dtype() != mx::bfloat16 && branch_y.dtype() != mx::float32) ||
+        branch_y.shape(0) != n || branch_y.shape(1) != d ||
+        post.shape(0) != n || post.shape(1) != hc ||
+        comb.shape(0) != n || comb.shape(1) != hc || comb.shape(2) != hc) {
+        return mhc_post_combine_stock(x_streams, branch_y, post, comb);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_post_combine", {"x", "y", "post", "comb", "dims"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint row = thread_position_in_grid.y;
+        const uint col = thread_position_in_grid.x * 4u;
+        const uint d = uint(dims[0]);
+        const uint hc = uint(dims[1]);
+        if (col >= d) return;
+
+        float4 xv[8];
+        const size_t x_base = size_t(row) * hc * d + col;
+        for (uint i = 0; i < hc; ++i) {
+            xv[i] = vf_ernie_read_quad(x + x_base + size_t(i) * d);
+        }
+        const float4 yv = vf_ernie_read_quad(y + size_t(row) * d + col);
+        const size_t c_base = size_t(row) * hc * hc;
+        const size_t p_base = size_t(row) * hc;
+        for (uint j = 0; j < hc; ++j) {
+            float4 res = float4(0.0f);
+            for (uint i = 0; i < hc; ++i) {
+                res += comb[c_base + size_t(i) * hc + j] * xv[i];
+            }
+            const float pv = post[p_base + j];
+            vf_ernie_write_quad(out + x_base + size_t(j) * d, res + pv * yv);
+        }
+        )metal",
+        kErnieQuadIoHeader, true);
+
+    Array pf = post.dtype() == mx::float32 ? post : mx::astype(post, mx::float32);
+    Array cf = comb.dtype() == mx::float32 ? comb : mx::astype(comb, mx::float32);
+    const uint32_t quads = static_cast<uint32_t>(d / 4);
+    const uint32_t tg_x = std::min(128u, ((quads + 31u) / 32u) * 32u);
+    const uint32_t gx = ((quads + tg_x - 1u) / tg_x) * tg_x;
+    const int32_t dims_buf[2] = {d, hc};
+    return kernel(
+        {x_streams, branch_y, pf, cf, Array(dims_buf, {2}, mx::int32)},
+        {{n, hc, d}}, {x_streams.dtype()}, {gx, static_cast<uint32_t>(n), 1u}, {tg_x, 1u, 1u},
+        {{"X_T", x_streams.dtype()}, {"Y_T", branch_y.dtype()}}, std::nullopt, false, {})[0];
 }
 
 // Terminal mhc_contract stream weights:
@@ -245,8 +436,13 @@ inline Array mhc_contract_scores(const Array& x,
     const int n = x.shape(0);
     const int hc = cfg.hc_mult;
     const int k_dim = cfg.mhc_flat_dim();
-    if (w.hc_head_fn.ndim() != 2 ||
-        w.hc_head_fn.shape(0) != k_dim || w.hc_head_fn.shape(1) != hc) {
+    if (w.hc_head_fn_t) {
+        if (w.hc_head_fn_t->ndim() != 2 ||
+            w.hc_head_fn_t->shape(0) != hc || w.hc_head_fn_t->shape(1) != k_dim) {
+            throw std::invalid_argument("mhc_contract_scores: hc_head_fn_t shape mismatch");
+        }
+    } else if (w.hc_head_fn.ndim() != 2 ||
+               w.hc_head_fn.shape(0) != k_dim || w.hc_head_fn.shape(1) != hc) {
         throw std::invalid_argument("mhc_contract_scores: hc_head_fn shape mismatch");
     }
 
@@ -257,10 +453,12 @@ inline Array mhc_contract_scores(const Array& x,
         ? mx::add(mx::sqrt(mean_sq), Array(cfg.rms_norm_eps, mx::float32))
         : mx::sqrt(mx::add(mean_sq, Array(cfg.rms_norm_eps, mx::float32)));
 
-    Array fn = w.hc_head_fn.dtype() == mx::float32
-        ? w.hc_head_fn
-        : mx::astype(w.hc_head_fn, mx::float32);
-    Array proj = mhc_project(v, fn, exact_lanes);
+    Array proj = w.hc_head_fn_t
+        ? mhc_project(v, *w.hc_head_fn_t, exact_lanes, true)
+        : mhc_project(v, w.hc_head_fn.dtype() == mx::float32
+                             ? w.hc_head_fn
+                             : mx::astype(w.hc_head_fn, mx::float32),
+                      exact_lanes);
     Array scale = mx::reshape(mx::astype(w.hc_head_scale, mx::float32), {1, 1});
     Array base = mx::reshape(mx::astype(w.hc_head_base, mx::float32), {1, hc});
 
@@ -289,13 +487,13 @@ inline Array mhc_contract_norm(const Array& x,
     return mx::fast::rms_norm(h_raw, final_norm_weight, cfg.rms_norm_eps);
 }
 
-// SiTU-GLU activation computed in FP32 and returned in input dtype (or explicit out_dtype):
+// Stock MLX SiTU-GLU reference computed in FP32 and returned in input dtype (or explicit out_dtype):
 //   SiTU_GLU(g, u) = beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta)
-inline Array situ_glu(const Array& g,
-                      const Array& u,
-                      float beta = 4.0f,
-                      float linear_beta = 25.0f,
-                      std::optional<mx::Dtype> out_dtype = std::nullopt) {
+inline Array situ_glu_stock(const Array& g,
+                            const Array& u,
+                            float beta = 4.0f,
+                            float linear_beta = 25.0f,
+                            std::optional<mx::Dtype> out_dtype = std::nullopt) {
     Array gf = mx::astype(g, mx::float32);
     Array uf = mx::astype(u, mx::float32);
     Array inv_beta = Array(1.0f / beta, mx::float32);
@@ -308,6 +506,62 @@ inline Array situ_glu(const Array& g,
     Array y = mx::multiply(gate_act, up_act);
     const mx::Dtype target = out_dtype.value_or(g.dtype());
     return y.dtype() == target ? y : mx::astype(y, target);
+}
+
+// Fused Metal SiTU-GLU matching situ_glu_stock at 0 ULP.
+inline Array situ_glu(const Array& g,
+                      const Array& u,
+                      float beta = 4.0f,
+                      float linear_beta = 25.0f,
+                      std::optional<mx::Dtype> out_dtype = std::nullopt) {
+    const mx::Dtype target = out_dtype.value_or(g.dtype());
+    const int64_t total = static_cast<int64_t>(g.size());
+    if (mx::default_device() != mx::Device::gpu || total <= 0 || total > INT32_MAX ||
+        g.shape() != u.shape() || g.dtype() != u.dtype() ||
+        (g.dtype() != mx::bfloat16 && g.dtype() != mx::float32) ||
+        (target != mx::bfloat16 && target != mx::float32)) {
+        return situ_glu_stock(g, u, beta, linear_beta, out_dtype);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_situ_glu", {"g", "u", "params", "n_elems"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint idx = thread_position_in_grid.x * 4u;
+        const uint n = uint(n_elems[0]);
+        if (idx >= n) return;
+        const float beta = params[0];
+        const float inv_beta = params[1];
+        const float lbeta = params[2];
+        const float inv_lbeta = params[3];
+        const auto eval_one = [&](float gf, float uf) {
+            const float gate_act = (beta * metal::precise::tanh(gf * inv_beta)) * vf_bailing_sigmoid_f32(gf);
+            return gate_act * (lbeta * metal::precise::tanh(uf * inv_lbeta));
+        };
+        if (idx + 4u <= n) {
+            const float4 gf = vf_ernie_read_quad(g + idx);
+            const float4 uf = vf_ernie_read_quad(u + idx);
+            vf_ernie_write_quad(
+                out + idx,
+                float4(eval_one(gf.x, uf.x), eval_one(gf.y, uf.y),
+                       eval_one(gf.z, uf.z), eval_one(gf.w, uf.w)));
+        } else {
+            for (uint k = idx; k < n; ++k) {
+                out[k] = static_cast<OUT_T>(eval_one(float(g[k]), float(u[k])));
+            }
+        }
+        )metal",
+        std::string(vf::bailing::bailing_sigmoid_source) + kErnieQuadIoHeader, true);
+
+    const int32_t n_elems = static_cast<int32_t>(total);
+    const float params[4] = {beta, 1.0f / beta, linear_beta, 1.0f / linear_beta};
+    const uint32_t n_quads = (static_cast<uint32_t>(n_elems) + 3u) / 4u;
+    const uint32_t gx = ((n_quads + 255u) / 256u) * 256u;
+    Array flat = kernel(
+        {g, u, Array(params, {4}, mx::float32), Array(&n_elems, {1}, mx::int32)},
+        {{n_elems}}, {target}, {gx, 1u, 1u}, {256u, 1u, 1u},
+        {{"IN_T", g.dtype()}, {"OUT_T", target}}, std::nullopt, false, {})[0];
+    return mx::reshape(flat, g.shape());
 }
 
 // Layer-0 dense SiTU-GLU MLP: down(SiTU_GLU(gate(x), up(x))).
@@ -367,16 +621,14 @@ inline Array scores_to_desc_keys_gpu(const Array& scores) {
 //   s_i = sigmoid(W_gate x)_i + sigmoid(W_gate_1 x)_i
 //   rank by s_i + e_score_correction_bias_i (bias used for ranking only)
 //   a_i = (s_i / max(sum_selected(s), 1e-20)) * routed_scaling_factor_param_i
-inline MoeRouteOutput ernie55_moe_route(const Array& x,
-                                        const LatentMoeWeights& w,
-                                        const Ernie55Config& cfg,
-                                        bool exact_lanes = true) {
-    const int m = x.shape(0);
+inline MoeRouteOutput ernie55_moe_route_from_logits_stock(const Array& logits_0,
+                                                        const Array& logits_1,
+                                                        const LatentMoeWeights& w,
+                                                        const Ernie55Config& cfg) {
+    const int m = logits_0.shape(0);
     const int num_experts = cfg.n_routed_experts;
     const int top_k = cfg.num_experts_per_tok;
 
-    Array logits_0 = ernie55_linear(x, w.gate, exact_lanes, mx::float32);
-    Array logits_1 = ernie55_linear(x, w.gate_1, exact_lanes, mx::float32);
     Array s = mx::add(mx::sigmoid(logits_0), mx::sigmoid(logits_1));
 
     Array bias_f = mx::reshape(mx::astype(w.e_score_correction_bias, mx::float32), {1, num_experts});
@@ -407,6 +659,121 @@ inline MoeRouteOutput ernie55_moe_route(const Array& x,
         weights = mx::multiply(s_norm, Array(cfg.routed_scaling_factor, mx::float32));
     }
     return {expert_ids, weights, s};
+}
+
+inline MoeRouteOutput ernie55_moe_route_stock(const Array& x,
+                                              const LatentMoeWeights& w,
+                                              const Ernie55Config& cfg,
+                                              bool exact_lanes = true) {
+    Array logits_0 = ernie55_linear(x, w.gate, exact_lanes, mx::float32);
+    Array logits_1 = ernie55_linear(x, w.gate_1, exact_lanes, mx::float32);
+    return ernie55_moe_route_from_logits_stock(logits_0, logits_1, w, cfg);
+}
+
+inline MoeRouteOutput ernie55_moe_route_from_logits(const Array& logits_0,
+                                                    const Array& logits_1,
+                                                    const LatentMoeWeights& w,
+                                                    const Ernie55Config& cfg) {
+    const int m = logits_0.shape(0);
+    const int num_experts = cfg.n_routed_experts;
+    const int top_k = cfg.num_experts_per_tok;
+
+    if (mx::default_device() != mx::Device::gpu || m <= 0 || num_experts <= 0 ||
+        num_experts > 1024 || top_k <= 0 || top_k > num_experts) {
+        return ernie55_moe_route_from_logits_stock(logits_0, logits_1, w, cfg);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_moe_route",
+        {"logits0", "logits1", "bias", "scale_param", "fixed_scale"},
+        {"ids", "weights", "raw_scores"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const int row = int(threadgroup_position_in_grid.x);
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup float s_buf[E_MAX];
+        threadgroup uint ord_buf[E_MAX];
+        threadgroup uint sel_ids[TOP_K];
+        threadgroup float sel_s[TOP_K];
+        const size_t base = size_t(row) * E_MAX;
+
+        for (uint e = lane; e < E_MAX; e += 32u) {
+            const float sv = vf_bailing_sigmoid_f32(logits0[base + e]) +
+                             vf_bailing_sigmoid_f32(logits1[base + e]);
+            raw_scores[base + e] = sv;
+            s_buf[e] = sv;
+            const float bv = sv + float(bias[e]);
+            uint desc_ord = 0xFFFFFFFFu;
+            if (!metal::isnan(bv)) {
+                const uint bits = as_type<uint>(bv);
+                const uint asc_ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+                desc_ord = ~asc_ord;
+            }
+            ord_buf[e] = desc_ord;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint used = 0u;
+        for (uint k = 0u; k < TOP_K; ++k) {
+            uint best_id = E_MAX;
+            uint best_ord = 0xFFFFFFFFu;
+            for (uint e = lane; e < E_MAX; e += 32u) {
+                if ((used & (1u << (e >> 5))) != 0u) continue;
+                const uint ord = ord_buf[e];
+                if (ord < best_ord || (ord == best_ord && e < best_id)) {
+                    best_ord = ord;
+                    best_id = e;
+                }
+            }
+            const uint best = simd_min(best_ord);
+            const uint winner = simd_min((best_ord == best && best_id < E_MAX) ? best_id : uint(E_MAX));
+            if (best_id == winner && winner < E_MAX) {
+                used |= 1u << (winner >> 5);
+                sel_ids[k] = winner;
+                sel_s[k] = s_buf[winner];
+                ids[size_t(row) * TOP_K + k] = winner;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint k = lane; k < TOP_K; k += 32u) {
+            float s_norm = sel_s[k];
+            if constexpr (NORM_TOPK) {
+                float sum = 0.0f;
+                for (uint j = 0u; j < TOP_K; ++j) sum += sel_s[j];
+                const float denom = (sum < 1e-20f) ? 1e-20f : sum;
+                s_norm = s_norm / denom;
+            }
+            const float sc = LEARNABLE_SCALE ? float(scale_param[sel_ids[k]]) : fixed_scale;
+            weights[size_t(row) * TOP_K + k] = s_norm * sc;
+        }
+        )metal", vf::bailing::bailing_sigmoid_source);
+
+    Array bias_f = mx::reshape(mx::astype(w.e_score_correction_bias, mx::float32), {num_experts});
+    Array scale_p = cfg.routed_scaling_factor_learnable
+        ? mx::reshape(mx::astype(w.routed_scaling_factor_param, mx::float32), {num_experts})
+        : Array(&cfg.routed_scaling_factor, {1}, mx::float32);
+    auto out = kernel(
+        {logits_0, logits_1, bias_f, scale_p, Array(cfg.routed_scaling_factor, mx::float32)},
+        {{m, top_k}, {m, top_k}, {m, num_experts}},
+        {mx::uint32, mx::float32, mx::float32},
+        {static_cast<uint32_t>(m) * 32u, 1u, 1u},
+        {32u, 1u, 1u},
+        {{"E_MAX", num_experts},
+         {"TOP_K", top_k},
+         {"NORM_TOPK", cfg.norm_topk_prob ? 1 : 0},
+         {"LEARNABLE_SCALE", cfg.routed_scaling_factor_learnable ? 1 : 0}},
+        std::nullopt, false, {});
+    return {out[0], out[1], out[2]};
+}
+
+inline MoeRouteOutput ernie55_moe_route(const Array& x,
+                                        const LatentMoeWeights& w,
+                                        const Ernie55Config& cfg,
+                                        bool exact_lanes = true) {
+    Array logits_0 = ernie55_linear(x, w.gate, exact_lanes, mx::float32);
+    Array logits_1 = ernie55_linear(x, w.gate_1, exact_lanes, mx::float32);
+    return ernie55_moe_route_from_logits(logits_0, logits_1, w, cfg);
 }
 
 // Project x through a native 3D MXFP4 expert bank for selected expert_ids [M, top_k].
@@ -481,61 +848,47 @@ inline Array latent_moe_forward(const Array& x,
     MoeRouteOutput route = ernie55_moe_route(x, w, cfg, exact_lanes);
     Array z = ernie55_linear(x, w.fc1_latent_proj, exact_lanes, x.dtype());
 
-    Array e_flat = mx::reshape(route.expert_ids, {n_routes});
-    Array order = mx::argsort(e_flat);
-    Array sorted_e = mx::take(e_flat, order, 0);
-    Array tok_idx = mx::floor_divide(mx::astype(order, mx::int32), Array(top_k, mx::int32));
-    Array z_sorted = mx::reshape(mx::take(z, tok_idx, 0), {n_routes, 1, cfg.moe_latent_size});
-
     // Keep the row-vector reduction in exact mode. The sorted matrix route may
     // select a different reduction order when an expert receives more rows.
     const bool sorted_matrix = !exact_lanes;
-    Array g_sorted = mx::gather_qmm(
-        z_sorted,
-        w.w1_bank.packed,
-        w.w1_bank.scales,
-        std::nullopt,
-        std::nullopt,
-        sorted_e,
-        true,
-        w.w1_bank.group_size,
-        w.w1_bank.bits,
-        "mxfp4",
-        std::nullopt,
-        sorted_matrix);
-    Array u_sorted = mx::gather_qmm(
-        z_sorted,
-        w.w3_bank.packed,
-        w.w3_bank.scales,
-        std::nullopt,
-        std::nullopt,
-        sorted_e,
-        true,
-        w.w3_bank.group_size,
-        w.w3_bank.bits,
-        "mxfp4",
-        std::nullopt,
-        sorted_matrix);
-    Array act_sorted = situ_glu(
-        g_sorted, u_sorted, cfg.activation_situ_beta, cfg.activation_situ_linear_beta, z.dtype());
-    Array e_sorted = mx::gather_qmm(
-        act_sorted,
-        w.w2_bank.packed,
-        w.w2_bank.scales,
-        std::nullopt,
-        std::nullopt,
-        sorted_e,
-        true,
-        w.w2_bank.group_size,
-        w.w2_bank.bits,
-        "mxfp4",
-        std::nullopt,
-        sorted_matrix);
+    // Skip route sorting for small exact-row batches where argsort overhead exceeds cache reuse.
+    const bool sort_routes = sorted_matrix || m > 16;
 
-    Array inv_order = mx::argsort(order);
-    Array e_out = mx::reshape(
-        mx::take(mx::squeeze(e_sorted, 1), inv_order, 0),
-        {m, top_k, cfg.moe_latent_size});
+    Array e_flat = mx::reshape(route.expert_ids, {n_routes});
+    std::optional<Array> order;
+    Array route_e = e_flat;
+    Array z_routes(0.0f);
+    if (sort_routes) {
+        order = mx::argsort(e_flat);
+        route_e = mx::take(e_flat, *order, 0);
+        Array tok_idx = mx::floor_divide(mx::astype(*order, mx::int32), Array(top_k, mx::int32));
+        z_routes = mx::reshape(mx::take(z, tok_idx, 0), {n_routes, 1, cfg.moe_latent_size});
+    } else {
+        z_routes = mx::reshape(
+            mx::broadcast_to(mx::expand_dims(z, 1), {m, top_k, cfg.moe_latent_size}),
+            {n_routes, 1, cfg.moe_latent_size});
+    }
+
+    Array g_routes = mx::gather_qmm(
+        z_routes, w.w1_bank.packed, w.w1_bank.scales, std::nullopt, std::nullopt,
+        route_e, true, w.w1_bank.group_size, w.w1_bank.bits, "mxfp4",
+        std::nullopt, sorted_matrix);
+    Array u_routes = mx::gather_qmm(
+        z_routes, w.w3_bank.packed, w.w3_bank.scales, std::nullopt, std::nullopt,
+        route_e, true, w.w3_bank.group_size, w.w3_bank.bits, "mxfp4",
+        std::nullopt, sorted_matrix);
+    Array act_routes = situ_glu(
+        g_routes, u_routes, cfg.activation_situ_beta, cfg.activation_situ_linear_beta, z.dtype());
+    Array e_routes = mx::gather_qmm(
+        act_routes, w.w2_bank.packed, w.w2_bank.scales, std::nullopt, std::nullopt,
+        route_e, true, w.w2_bank.group_size, w.w2_bank.bits, "mxfp4",
+        std::nullopt, sorted_matrix);
+
+    Array e_flat_out = mx::squeeze(e_routes, 1);
+    if (order) {
+        e_flat_out = mx::take(e_flat_out, mx::argsort(*order), 0);
+    }
+    Array e_out = mx::reshape(e_flat_out, {m, top_k, cfg.moe_latent_size});
 
     Array routed_latent = mx::sum(
         mx::multiply(mx::astype(e_out, mx::float32), mx::expand_dims(route.weights, -1)), 1);

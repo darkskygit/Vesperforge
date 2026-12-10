@@ -1449,8 +1449,135 @@ void test_multi_page_16_plus_boundary() {
         for (int i = 0; i < rows_p; ++i) {
             if (kptr[i] != 0xFFFFFFFFFFFFFFFFULL) all_max = false;
         }
+        // Verify all 8d checks passed.
         check(all_max, "indexer_page_keys must map NaN sum to UINT64_MAX for h_idx=" +
                            std::to_string(h_idx));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Reference 0-ULP parity, multi-page Split-K W=4, NaN-poisoned tail pool
+// ---------------------------------------------------------------------------
+void test_ref_parity_splitk_and_nan_pool() {
+    std::cout << "[9/9] Reference 0-ULP parity, multi-page Split-K W=4, NaN tail pool...\n";
+    std::mt19937 rng(909);
+
+    // 9a. Reference per-group loop vs 3D fused grouped_o_proj_3d at 0 ULP.
+    {
+        auto cfg = Ernie55AttnConfig::mini_synthetic(128, 16, 32);
+        cfg.num_attention_heads = 32; cfg.head_dim = 128; cfg.o_groups = 4; cfg.o_lora_rank = 128;
+        cfg.validate();
+        auto w = make_hca_weights(cfg, true, 910);
+        const auto& groups = w.o_group_weights(cfg);
+        Array o_mix = rand_bf16({5, cfg.num_attention_heads, cfg.head_dim}, rng, 0.4f);
+        Array qr = rand_bf16({5, cfg.q_lora_rank}, rng, 0.4f);
+        mx::eval({o_mix, qr});
+        const int g_in = cfg.hca_o_group_in_dim();
+        Array grouped = mx::reshape(o_mix, {5, cfg.o_groups, g_in});
+        std::vector<Array> ref_parts;
+        for (int g = 0; g < cfg.o_groups; ++g) {
+            ref_parts.push_back(ernie55_linear(mx::squeeze(mx::slice(grouped, {0, g, 0}, {5, g + 1, g_in}), 1),
+                                               groups[static_cast<size_t>(g)], true, mx::bfloat16));
+        }
+        Array ref_gate = mx::astype(mx::sigmoid(ernie55_linear(qr, w.gate_proj, true, mx::float32)), mx::bfloat16);
+        Array ref = ernie55_linear(mx::multiply(mx::concatenate(ref_parts, -1), ref_gate), w.o_proj, true, mx::bfloat16);
+        check(bits_equal(hca_output_from_mixed(cfg, w, o_mix, qr, true), ref),
+              "3D o_group projection must match per-group reference loop at 0 ULP");
+    }
+
+    // 9b. Multi-split HCA (n_global > 128) and 20-page MLA Split-K (m_sel > 128) W=4 vs W=1 at 0 ULP.
+    {
+        auto cfg = Ernie55AttnConfig::mini_synthetic(4, 16, 160);
+        cfg.hca_global_page_rows = 128; cfg.mla_page_rows = 32; cfg.validate();
+        auto wh = make_hca_weights(cfg, true, 911);
+        const std::vector<int> h_pos{200, 560, 600, 680};
+        std::vector<Ernie55HcaState> href, hbat;
+        for (int l = 0; l < 4; ++l) {
+            href.emplace_back(cfg); hbat.emplace_back(cfg);
+            const int ng = h_pos[static_cast<size_t>(l)] / cfg.compress_ratio;
+            for (int r0 = 0; r0 < ng; r0 += 128) {
+                Array gp = rand_bf16({std::min(128, ng - r0), cfg.head_dim}, rng, 0.25f);
+                mx::eval(gp); href.back().global_pool.append(gp); hbat.back().global_pool.append(mx::copy(gp));
+            }
+            Array sw = rand_bf16({cfg.sliding_window, cfg.head_dim}, rng, 0.25f);
+            mx::eval(sw);
+            href.back().swa_ring.write_rows(h_pos[static_cast<size_t>(l)] - cfg.sliding_window, sw);
+            hbat.back().swa_ring.write_rows(h_pos[static_cast<size_t>(l)] - cfg.sliding_window, mx::copy(sw));
+            href.back().total_tokens = hbat.back().total_tokens = h_pos[static_cast<size_t>(l)];
+        }
+        Array x4 = rand_bf16({4, cfg.hidden_size}, rng, 0.3f);
+        Array yh4 = hca_forward_batch(cfg, wh, {&hbat[0], &hbat[1], &hbat[2], &hbat[3]}, x4, h_pos, true);
+        for (int l = 0; l < 4; ++l)
+            check(bits_equal(mx::slice(yh4, {l, 0}, {l + 1, cfg.hidden_size}),
+                             hca_forward(cfg, wh, href[static_cast<size_t>(l)],
+                                         mx::slice(x4, {l, 0}, {l + 1, cfg.hidden_size}), h_pos[static_cast<size_t>(l)], true)),
+                  "HCA multi-split W=4 == W=1");
+        auto wm = make_mla_weights(cfg, true, 912);
+        const std::vector<int> m_pos{600, 610, 620, 630};
+        std::vector<Ernie55MlaDsaState> mref, mbat;
+        for (int l = 0; l < 4; ++l) {
+            mref.emplace_back(cfg); mbat.emplace_back(cfg);
+            const int n = m_pos[static_cast<size_t>(l)];
+            for (int r0 = 0; r0 < n; r0 += 32) {
+                const int take = std::min(32, n - r0);
+                Array lp = rand_bf16({take, cfg.mla_latent_stride()}, rng, 0.2f), ip = rand_bf16({take, cfg.index_head_dim}, rng, 0.2f);
+                mx::eval({lp, ip});
+                mref.back().latent_pool.append(lp); mref.back().index_k_pool.append(ip);
+                mbat.back().latent_pool.append(mx::copy(lp)); mbat.back().index_k_pool.append(mx::copy(ip));
+            }
+            mref.back().total_tokens = mbat.back().total_tokens = n;
+        }
+        Array ym4 = mla_dsa_forward_batch(cfg, wm, {&mbat[0], &mbat[1], &mbat[2], &mbat[3]}, x4, m_pos, true);
+        for (int l = 0; l < 4; ++l)
+            check(bits_equal(mx::slice(ym4, {l, 0}, {l + 1, cfg.hidden_size}),
+                             mla_dsa_forward(cfg, wm, mref[static_cast<size_t>(l)],
+                                             mx::slice(x4, {l, 0}, {l + 1, cfg.hidden_size}), m_pos[static_cast<size_t>(l)], true)),
+                  "MLA 20-page Split-K W=4 == W=1");
+
+        // MLA 14->15 page boundary (pos=447, page_rows=32, window=160 > 128): seq=1, 8, 20 exact 0-ULP at anchor.
+        auto cfg_b = Ernie55AttnConfig::mini_synthetic(128, 160, 160);
+        cfg_b.mla_page_rows = 32; cfg_b.validate();
+        auto wb = make_mla_weights(cfg_b, true, 913);
+        Ernie55MlaDsaState st_b0(cfg_b);
+        for (int r0 = 0; r0 < 447; r0 += 32) {
+            const int take = std::min(32, 447 - r0);
+            Array lp = rand_bf16({take, cfg_b.mla_latent_stride()}, rng, 0.2f), ip = rand_bf16({take, cfg_b.index_head_dim}, rng, 0.2f);
+            mx::eval({lp, ip}); st_b0.latent_pool.append(lp); st_b0.index_k_pool.append(ip);
+        }
+        st_b0.total_tokens = 447;
+        auto mark_b = st_b0.capture_mark();
+        Array xb20 = rand_bf16({20, cfg_b.hidden_size}, rng, 0.3f);
+        mx::eval(xb20);
+        Array y_s1 = mla_dsa_forward(cfg_b, wb, st_b0, mx::slice(xb20, {0, 0}, {1, cfg_b.hidden_size}), 447, true);
+        st_b0.restore_mark(mark_b);
+        Array y_s8 = mx::slice(mla_dsa_forward(cfg_b, wb, st_b0, mx::slice(xb20, {0, 0}, {8, cfg_b.hidden_size}), 447, true),
+                               {0, 0}, {1, cfg_b.hidden_size});
+        st_b0.restore_mark(mark_b);
+        Array y_s20 = mx::slice(mla_dsa_forward(cfg_b, wb, st_b0, xb20, 447, true), {0, 0}, {1, cfg_b.hidden_size});
+        check(bits_equal(y_s1, y_s8) && bits_equal(y_s1, y_s20),
+              "MLA 14->15 page boundary (window=160) seq=1/8/20 must match at 0 ULP");
+    }
+
+    // 9c. NaN-poisoned tail pool regression across step=1..64.
+    {
+        auto cfg = Ernie55AttnConfig::mini_synthetic(128, 4, 8);
+        cfg.index_n_heads = 16; cfg.index_head_dim = 128; cfg.mla_page_rows = 64;
+        PagedBf16Pool pool(128, 64, 1024);
+        Array nan_page = mx::full({64, 128}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        mx::eval(nan_page);
+        for (int step : {1, 7, 16, 31, 32, 33, 48, 64}) {
+            pool.reset();
+            Array valid = rand_bf16({step, 128}, rng, 0.3f);
+            Array page = (step < 64) ? mx::slice_update(nan_page, valid, {0, 0}, {step, 128}) : valid;
+            mx::eval(page); pool.append(page); pool.truncate(step);
+            const int qn = std::max(1, std::min(step, 20));
+            Array iq = rand_bf16({qn, 16, 128}, rng, 0.3f), u = rand_f32({qn, 16}, rng, 0.3f);
+            std::vector<int> qpos(static_cast<size_t>(qn));
+            for (int i = 0; i < qn; ++i) qpos[static_cast<size_t>(i)] = step - qn + i;
+            check(bits_equal(select_mla_dsa_indices(cfg, iq, u, pool, qpos, true),
+                             select_mla_dsa_indices(cfg, iq, u, pool, qpos, false)),
+                  "NaN-poisoned pool exact vs fast mismatch at step=" + std::to_string(step));
+        }
     }
 }
 
@@ -1470,6 +1597,7 @@ int main() {
     test_mla_dsa_sparse_vs_dense_and_full_pipeline();
     test_batch_w4_independence_and_parity();
     test_multi_page_16_plus_boundary();
+    test_ref_parity_splitk_and_nan_pool();
 
     mx::synchronize();
 

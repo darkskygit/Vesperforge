@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -423,11 +424,12 @@ struct GroupedLinearWeight {
 // Per-branch 4-stream mHC weights (attention or MLP hyper-connection).
 // Checkpoint stores mapping_proj in [hc_mult * hidden_size, (2 + hc_mult) * hc_mult] layout.
 struct MhcWeights {
-    Array mapping_proj;  // F32 [hc_mult * hidden_size, (2 + hc_mult) * hc_mult]
-    Array alpha_pre;     // F32 [1]
-    Array alpha_post;    // F32 [1]
-    Array alpha_res;     // F32 [1]
-    Array bias;          // F32 [(2 + hc_mult) * hc_mult]
+    Array mapping_proj;                // F32 [hc_mult * hidden_size, (2 + hc_mult) * hc_mult]
+    std::optional<Array> mapping_proj_t;  // Pre-transposed row-contiguous F32 [mix_hc, k_dim]
+    Array alpha_pre;                   // F32 [1]
+    Array alpha_post;                  // F32 [1]
+    Array alpha_res;                   // F32 [1]
+    Array bias;                        // F32 [(2 + hc_mult) * hc_mult]
 
     MhcWeights()
         : mapping_proj(Array(0.0f)),
@@ -437,16 +439,18 @@ struct MhcWeights {
           bias(Array(0.0f)) {}
 
     size_t nbytes() const {
-        return mapping_proj.nbytes() + alpha_pre.nbytes() + alpha_post.nbytes() +
+        const size_t proj_bytes = mapping_proj_t ? mapping_proj_t->nbytes() : mapping_proj.nbytes();
+        return proj_bytes + alpha_pre.nbytes() + alpha_post.nbytes() +
                alpha_res.nbytes() + bias.nbytes();
     }
 };
 
 // Terminal 4-stream collapse head (model.mhc_contract and model.mtp.mhc_contract).
 struct MhcContractWeights {
-    Array hc_head_fn;     // F32 [hc_mult * hidden_size, hc_mult]
-    Array hc_head_base;   // F32 [hc_mult]
-    Array hc_head_scale;  // F32 [1]
+    Array hc_head_fn;                // F32 [hc_mult * hidden_size, hc_mult]
+    std::optional<Array> hc_head_fn_t;  // Pre-transposed row-contiguous F32 [hc_mult, k_dim]
+    Array hc_head_base;              // F32 [hc_mult]
+    Array hc_head_scale;             // F32 [1]
 
     MhcContractWeights()
         : hc_head_fn(Array(0.0f)),
@@ -454,7 +458,8 @@ struct MhcContractWeights {
           hc_head_scale(Array(0.0f)) {}
 
     size_t nbytes() const {
-        return hc_head_fn.nbytes() + hc_head_base.nbytes() + hc_head_scale.nbytes();
+        const size_t fn_bytes = hc_head_fn_t ? hc_head_fn_t->nbytes() : hc_head_fn.nbytes();
+        return fn_bytes + hc_head_base.nbytes() + hc_head_scale.nbytes();
     }
 };
 

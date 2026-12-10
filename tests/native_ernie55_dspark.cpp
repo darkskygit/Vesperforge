@@ -1102,6 +1102,36 @@ void test_greedy_and_sampled_verify() {
               "test4: sampled K==0 verify failed");
     }
 
+    // Verify pretransposed mHC weights preserve 0-ULP DSpark draft tokens and step logits.
+    {
+        auto f_pt = make_fixture(2026);
+        Ernie55DsparkState s_raw(f_pt.cfg);
+        Ernie55DsparkState s_pt(f_pt.cfg);
+        Array cap = make_bf16({16, 3 * f_pt.cfg.hidden_size}, 2027, 0.35f);
+        commit_context(f_pt.cfg, f_pt.dspark, s_raw, cap, 0, true);
+        DsparkProposeOptions p_opts;
+        p_opts.return_step_logits = true;
+        auto prop_raw = propose_dspark_block(
+            f_pt.cfg, f_pt.dspark, f_pt.embed_tokens, f_pt.lm_head, &f_pt.multimax, s_raw, 9u, p_opts);
+
+        f_pt.dspark.mhc_contract.hc_head_fn_t =
+            mx::contiguous(mx::transpose(f_pt.dspark.mhc_contract.hc_head_fn));
+        f_pt.dspark.mhc_contract.hc_head_fn = Array(0.0f);
+        for (auto& st : f_pt.dspark.stages) {
+            st.attn_mhc.mapping_proj_t = mx::contiguous(mx::transpose(st.attn_mhc.mapping_proj));
+            st.attn_mhc.mapping_proj = Array(0.0f);
+            st.mlp_mhc.mapping_proj_t = mx::contiguous(mx::transpose(st.mlp_mhc.mapping_proj));
+            st.mlp_mhc.mapping_proj = Array(0.0f);
+        }
+        commit_context(f_pt.cfg, f_pt.dspark, s_pt, cap, 0, true);
+        auto prop_pt = propose_dspark_block(
+            f_pt.cfg, f_pt.dspark, f_pt.embed_tokens, f_pt.lm_head, &f_pt.multimax, s_pt, 9u, p_opts);
+        check(prop_raw.draft_tokens == prop_pt.draft_tokens,
+              "dspark pretransposed mHC draft_tokens 0-ULP");
+        check(to_host_bf16_bits(*prop_raw.step_logits) == to_host_bf16_bits(*prop_pt.step_logits),
+              "dspark pretransposed mHC step_logits 0-ULP");
+    }
+
     std::cout << "[PASS] test_greedy_and_sampled_verify\n";
 }
 

@@ -84,6 +84,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     "native_inkling2_fused": [([], {})],
     "native_ernie55": [([], {})],
     "native_ernie55_dspark": [([], {})],
+    "native_ernie55_prefill_attn": [([], {})],
 }
 
 # Suites whose default mode reads an external checkpoint or fixture, with what it needs.

@@ -26,14 +26,17 @@ Array random_array(const mx::Shape& shape, mx::Dtype dtype, std::mt19937& rng, f
     return mx::astype(Array(values.data(), shape), dtype);
 }
 
-Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100) {
+Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100, int num_layers = 4) {
     Ernie55Config cfg;
     cfg.vocab_size = 96;
     cfg.hidden_size = 64;
-    cfg.num_hidden_layers = 4;
+    cfg.num_hidden_layers = num_layers;
     cfg.intermediate_size = 128;
     cfg.max_position_embeddings = max_pos;
-    cfg.compress_ratios = {128, 128, 128, -2};
+    cfg.compress_ratios.clear();
+    for (int l = 0; l < num_layers; ++l) {
+        cfg.compress_ratios.push_back((l % 4 == 3) ? -2 : 128);
+    }
     cfg.num_attention_heads = 4;
     cfg.head_dim = cfg.v_head_dim = 64;
     cfg.qk_nope_head_dim = cfg.qk_rope_head_dim = 32;
@@ -57,12 +60,12 @@ Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100) {
     cfg.dspark_block_size = 7;
     cfg.dspark_markov_rank = 16;
     cfg.dspark_noise_token_id = 3;
-    cfg.dspark_target_layer_ids = {1, 2, 3};
+    cfg.dspark_target_layer_ids = {num_layers - 3, num_layers - 2, num_layers - 1};
     return cfg;
 }
 
-Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100) {
-    Ernie55Model model(fixture_config(with_dspark, max_pos), with_dspark);
+Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100, int num_layers = 4) {
+    Ernie55Model model(fixture_config(with_dspark, max_pos, num_layers), with_dspark);
     const auto& cfg = model.config;
     std::mt19937 rng(81);
     const int d = cfg.hidden_size;
@@ -250,6 +253,12 @@ void test_trunk() {
     check(hca0.linear_o_group_proj.out_dim == 0 &&
           static_cast<int>(hca0.cached_o_groups.size()) == model.config.o_groups,
           "HCA linear_o_group_proj releases stacked handle after building group views");
+    check(model.contract.hc_head_fn_t.has_value() && model.contract.hc_head_fn.ndim() == 0 &&
+          model.layers[0].attention_mix.mapping_proj_t.has_value() &&
+          model.layers[0].attention_mix.mapping_proj.ndim() == 0 &&
+          model.layers[0].mlp_mix.mapping_proj_t.has_value() &&
+          model.layers[0].mlp_mix.mapping_proj.ndim() == 0,
+          "finish_weights pretransposes mHC projections and releases raw weights");
     std::array<int32_t, 134> sequence{};
     for (size_t i = 0; i < sequence.size(); ++i) sequence[i] = (11 * i + 1) % model.config.vocab_size;
     const std::span<const int32_t> tokens = sequence;
@@ -373,6 +382,11 @@ void test_nax_prefill_parity() {
 void test_dspark_end_to_end() {
     auto model = fixture(true, 2200);
     check(model.dspark.has_value(), "dspark weights loaded");
+    check(model.dspark->mhc_contract.hc_head_fn_t.has_value() &&
+          model.dspark->mhc_contract.hc_head_fn.ndim() == 0 &&
+          model.dspark->stages[0].attn_mhc.mapping_proj_t.has_value() &&
+          model.dspark->stages[0].attn_mhc.mapping_proj.ndim() == 0,
+          "finish_weights pretransposes DSpark mHC projections");
 
     // 1. Greedy generation with 3-stage DSpark vs plain single-token decode across the 128 boundary.
     std::vector<int32_t> prompt(122);
@@ -472,6 +486,28 @@ void test_dspark_end_to_end() {
               << dspark_bytes << " bytes\n";
 }
 
+void test_small_batch_async_eval_parity() {
+    auto model = fixture(true, 1100, 10);
+    std::array<int32_t, 24> tokens{};
+    for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<int32_t>((5 * i + 3) % model.config.vocab_size);
+    const std::span<const int32_t> span = tokens;
+
+    Ernie55Session ref_sess(model);
+    auto ref_logits = forward_prefill(model, ref_sess, span, vf::precision::exact, true, true);
+    Ernie55Session dec_sess(model);
+    forward_prefill(model, dec_sess, span.first(18), vf::precision::exact, false, true);
+    std::vector<Array> dec_rows;
+    Ernie55Session* lane = &dec_sess;
+    for (size_t i = 18; i < tokens.size(); ++i) {
+        dec_rows.push_back(forward_decode_batch(model, {&lane, 1}, span.subspan(i, 1)));
+    }
+    identical(mx::concatenate(dec_rows, 0), slice(ref_logits, 18, 24), "10L rows<64 async_eval decode 0-ULP");
+    std::vector<Array> roots;
+    dec_sess.collect_roots(roots);
+    mx::synchronize();
+    for (const auto& r : roots) check(r.is_available(), "no dangling lazy graph after async_eval decode");
+}
+
 }  // namespace
 
 int main() {
@@ -480,6 +516,7 @@ int main() {
         test_trunk();
         test_nax_prefill_parity();
         test_dspark_end_to_end();
+        test_small_batch_async_eval_parity();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ERNIE 5.5 trunk test failed: " << error.what() << '\n';

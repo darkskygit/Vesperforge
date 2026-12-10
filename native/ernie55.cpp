@@ -263,6 +263,48 @@ void Ernie55Model::finish_weights() {
     if (!tensors_.empty()) {
         throw std::invalid_argument("unexpected ERNIE 5.5 tensor " + tensors_.begin()->first);
     }
+
+    std::vector<Array> mhc_transposed;
+    mhc_transposed.reserve(layers.size() * 2 + 1 + (dspark ? dspark->stages.size() * 2 + 1 : 0));
+    const auto pretranspose_mix = [&](MhcWeights& mix) {
+        Array mp = mix.mapping_proj.dtype() == mx::float32
+            ? mix.mapping_proj
+            : mx::astype(mix.mapping_proj, mx::float32);
+        mix.mapping_proj_t = mx::contiguous(mx::transpose(mp));
+        mhc_transposed.push_back(*mix.mapping_proj_t);
+    };
+    const auto pretranspose_contract = [&](MhcContractWeights& c) {
+        Array fn = c.hc_head_fn.dtype() == mx::float32
+            ? c.hc_head_fn
+            : mx::astype(c.hc_head_fn, mx::float32);
+        c.hc_head_fn_t = mx::contiguous(mx::transpose(fn));
+        mhc_transposed.push_back(*c.hc_head_fn_t);
+    };
+    pretranspose_contract(contract);
+    for (auto& block : layers) {
+        pretranspose_mix(block.attention_mix);
+        pretranspose_mix(block.mlp_mix);
+    }
+    if (dspark) {
+        pretranspose_contract(dspark->mhc_contract);
+        for (auto& st : dspark->stages) {
+            pretranspose_mix(st.attn_mhc);
+            pretranspose_mix(st.mlp_mhc);
+        }
+    }
+    mx::eval(mhc_transposed);
+    contract.hc_head_fn = Array(0.0f);
+    for (auto& block : layers) {
+        block.attention_mix.mapping_proj = Array(0.0f);
+        block.mlp_mix.mapping_proj = Array(0.0f);
+    }
+    if (dspark) {
+        dspark->mhc_contract.hc_head_fn = Array(0.0f);
+        for (auto& st : dspark->stages) {
+            st.attn_mhc.mapping_proj = Array(0.0f);
+            st.mlp_mhc.mapping_proj = Array(0.0f);
+        }
+    }
 }
 
 Ernie55Session::Ernie55Session(const Ernie55Model& m, bool capture_enabled)
@@ -423,7 +465,8 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
                 }
             }
         }
-        if (rows >= 64 && (l + 1) % 6 == 0 && l + 1 < model.layers.size()) {
+        const size_t stage_layers = rows >= 64 ? 6 : 8;
+        if ((l + 1) % stage_layers == 0 && l + 1 < model.layers.size()) {
             std::vector<Array> stage;
             stage.push_back(x);
             for (const auto& lane : lanes) {
@@ -502,7 +545,10 @@ Array forward_prefill_cohort(const Ernie55Model& model, std::span<const PrefillL
             throw std::invalid_argument("invalid ERNIE 5.5 prefill lane");
         }
     }
-    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    std::optional<mx::config::ScopedUpdate> tf32;
+    if (exact_prefill) {
+        tf32.emplace(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    }
     constexpr size_t chunk_rows = 1024;
     const size_t per_lane = chunk_rows / lanes.size();
     std::vector<std::vector<Array>> outputs(lanes.size());

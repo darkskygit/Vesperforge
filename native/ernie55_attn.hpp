@@ -9,6 +9,8 @@
 //   - Exact prefix commit and rollback across block and window boundaries
 
 #include "ernie55_types.hpp"
+#include "ernie55_indexer.hpp"
+#include "ernie55_prefill_attn.hpp"
 #include "bailing_quant.hpp"
 #include "metal_kernel.hpp"
 
@@ -23,6 +25,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -835,8 +838,24 @@ inline Array make_float32_array(const float* data, const mx::Shape& shape) {
     return Array(std::move(buf), shape, mx::float32);
 }
 
+struct RopeFreqKey {
+    int rope_dim; uint32_t base_bits; int original_max_pos; uint32_t factor_bits; int beta_fast; int beta_slow;
+    bool operator==(const RopeFreqKey&) const = default;
+};
+
 inline Array yarn_inv_freqs_gpu(int rope_dim, float base, int original_max_pos,
                                  float factor, int beta_fast, int beta_slow) {
+    uint32_t base_bits = 0, factor_bits = 0;
+    std::memcpy(&base_bits, &base, sizeof(base));
+    std::memcpy(&factor_bits, &factor, sizeof(factor));
+    const RopeFreqKey key{rope_dim, base_bits, original_max_pos, factor_bits, beta_fast, beta_slow};
+    static std::mutex cache_mu;
+    static std::vector<std::pair<RopeFreqKey, Array>> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        for (const auto& e : cache) if (e.first == key) return e.second;
+    }
+
     const int half = rope_dim / 2;
     std::vector<float> freqs(static_cast<size_t>(half));
     for (int i = 0; i < half; ++i) {
@@ -861,7 +880,12 @@ inline Array yarn_inv_freqs_gpu(int rope_dim, float base, int original_max_pos,
             freqs[static_cast<size_t>(i)] = (f / factor) * (1.0f - smooth) + f * smooth;
         }
     }
-    return make_float32_array(freqs.data(), {half});
+    Array out = make_float32_array(freqs.data(), {half});
+    mx::eval(out);
+    std::lock_guard<std::mutex> lock(cache_mu);
+    for (const auto& e : cache) if (e.first == key) return e.second;
+    cache.emplace_back(key, out);
+    return out;
 }
 
 inline Array plain_inv_freqs_gpu(int rope_dim, float base) {
@@ -1126,294 +1150,315 @@ inline Array apply_vha_postmix(const Array& o, const Array& u, const Array& v) {
 
 namespace detail {
 
-inline Array run_hca_global_batch(const Array& q, const Array& sink, const Array& positions,
-                                  const std::vector<const PagedBf16Page*>& pages,
-                                  size_t page_offset, int batch_rows, int batch_start_row,
-                                  int compress_ratio, int head_dim,
-                                  const Array* m_in, const Array* l_in, const Array* acc_in,
-                                  std::optional<Array>& m_out, std::optional<Array>& l_out,
-                                  std::optional<Array>& acc_out) {
-    constexpr int kMaxBatchPages = 16;
-    const int seq = q.shape(0);
-    const int num_heads = q.shape(1);
-    const int head_groups = (num_heads + 7) / 8;
-    const bool first_batch = (m_in == nullptr);
+inline Array run_hca_global_splitk(const Array& q, const Array& sink, const Array& positions,
+                                   const Array& lane_of_q, const Array& lane_page_off,
+                                   const std::vector<Array>& page_arrays,
+                                   int page_rows, int compress_ratio, int head_dim, int n_splits,
+                                   int row_offset, int row_limit,
+                                   const Array* m_in, const Array* l_in, const Array* acc_in,
+                                   Array& m_out, Array& l_out) {
+    constexpr int kMaxSplitPages = 12;
+    const int seq = q.shape(0), num_heads = q.shape(1), head_groups = (num_heads + 7) / 8;
+    const bool has_prev = (m_in != nullptr);
+    const int32_t pvals[7] = {seq, num_heads, compress_ratio, page_rows, n_splits, row_offset, row_limit};
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_hca_global_splitk",
+        indexer_detail::paged_inputs("page", 9,
+            {"q", "sink", "positions", "lane_of_q", "lane_page_off", "params", "m_in", "l_in", "acc_in"},
+            kMaxSplitPages),
+        {"m_out", "l_out", "acc_out"},
+        R"metal(
+        constexpr int EPT = HEAD_DIM / 32, BK = 128;
+        const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y, s = threadgroup_position_in_grid.z;
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint h = hg * 8u + sg;
+        const int seq = params[0], num_heads = params[1], compress_ratio = params[2];
+        const int page_rows = params[3], n_splits = params[4], row_off = params[5], row_lim = params[6];
+        if (int(t) >= seq || int(s) >= n_splits) return;
+        const int n_global = min((positions[t] + 1) / compress_ratio, row_lim);
+        const int r0 = HAS_PREV ? row_off : (row_off + int(s) * BK);
+        const int r1 = HAS_PREV ? n_global : min(r0 + BK, n_global);
+        const float sm_scale = rsqrt(float(HEAD_DIM));
+        const size_t part_idx = (size_t(t) * uint(num_heads) + h) * uint(n_splits) + s;
 
-    const size_t n_pages = std::min<size_t>(kMaxBatchPages, pages.size() - page_offset);
-    const int page_rows = pages[page_offset]->capacity_rows;
-    const int32_t pvals[5] = {seq, num_heads, batch_rows, batch_start_row, compress_ratio};
-    Array params = make_int32_array(pvals, {5});
-
-    static const auto make_kernel = [](bool first) {
-        std::vector<std::string> inputs{"q", "sink", "positions", "params", "m_in", "l_in", "acc_in"};
-        for (int i = 0; i < kMaxBatchPages; ++i) {
-            inputs.push_back("page" + std::to_string(i));
-        }
-        return vf::metal_kernel(
-            first ? "vf_ernie55_hca_global_first" : "vf_ernie55_hca_global_next",
-            inputs, {"m_out", "l_out", "acc_out"},
-            R"metal(
-            constexpr int EPT = HEAD_DIM / 32;
-            const uint t = threadgroup_position_in_grid.x;
-            const uint hg = threadgroup_position_in_grid.y;
-            const uint tid = thread_index_in_threadgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            const uint h = hg * 8u + sg;
-
-            const int seq = params[0];
-            const int num_heads = params[1];
-            const int batch_rows = params[2];
-            const int batch_start_row = params[3];
-            const int compress_ratio = params[4];
-            if (int(t) >= seq) return;
-
-            const int pos = positions[t];
-            const int n_global = (pos + 1) / compress_ratio;
-            const int vis_end = min(batch_rows, max(0, n_global - batch_start_row));
-            const float sm_scale = rsqrt(float(HEAD_DIM));
-            const size_t state_idx = size_t(t) * uint(num_heads) + h;
-
-            float q_reg[EPT];
-            float acc[EPT];
-            float m_run = -INFINITY;
-            float l_run = 0.0f;
-
-            if (int(h) < num_heads) {
-                const device T* q_ptr = q + (size_t(t) * uint(num_heads) + h) * uint(HEAD_DIM) + lane * uint(EPT);
-                for (int j = 0; j < EPT; ++j) {
-                    q_reg[j] = float(q_ptr[j]);
-                }
-                if (FIRST_BATCH) {
-                    m_run = sink[h];
-                    l_run = 1.0f;
-                    for (int j = 0; j < EPT; ++j) acc[j] = 0.0f;
-                } else {
-                    m_run = m_in[state_idx];
-                    l_run = l_in[state_idx];
-                    const size_t a_base = state_idx * uint(HEAD_DIM) + lane * uint(EPT);
-                    for (int j = 0; j < EPT; ++j) acc[j] = acc_in[a_base + uint(j)];
-                }
+        float q_reg[EPT], acc[EPT], m_run = -INFINITY, l_run = 0.0f;
+        if (int(h) < num_heads) {
+            if (HAS_PREV) {
+                const size_t si = size_t(t) * uint(num_heads) + h;
+                m_run = m_in[si]; l_run = l_in[si];
+                const device float* ap = acc_in + si * uint(HEAD_DIM) + lane * uint(EPT);
+                for (int j = 0; j < EPT; ++j) acc[j] = ap[j];
+            } else {
+                for (int j = 0; j < EPT; ++j) acc[j] = 0.0f;
             }
-
+            if (r0 < r1) {
+                const device T* qp = q + (size_t(t) * uint(num_heads) + h) * uint(HEAD_DIM) + lane * uint(EPT);
+                for (int j = 0; j < EPT; ++j) q_reg[j] = float(qp[j]);
+            }
+        }
+        if (r0 < r1) {
+            const int pg_base = lane_page_off[lane_of_q[t]];
+            const device bfloat* pp[12] = { page0, page1, page2, page3, page4, page5, page6, page7, page8, page9, page10, page11 };
             threadgroup bfloat kv_tile[8][HEAD_DIM];
-            const device bfloat* page_ptrs[16] = {
-                page0, page1, page2, page3, page4, page5, page6, page7,
-                page8, page9, page10, page11, page12, page13, page14, page15
-            };
-
-            for (int base = 0; base < vis_end; base += 8) {
-                const int take = min(8, vis_end - base);
-                const int total_elems = take * HEAD_DIM;
-                for (int idx = int(tid); idx < total_elems; idx += 256) {
-                    const int r = idx / HEAD_DIM;
-                    const int d = idx % HEAD_DIM;
-                    const int row_in_batch = base + r;
-                    const int pg = row_in_batch / PAGE_ROWS;
-                    const int row = row_in_batch % PAGE_ROWS;
-                    kv_tile[r][d] = bfloat(page_ptrs[pg][size_t(row) * uint(HEAD_DIM) + uint(d)]);
+            for (int base = r0; base < r1; base += 8) {
+                const int take = min(8, r1 - base);
+                for (int idx = int(tid); idx < take * HEAD_DIM; idx += 256) {
+                    const int r = idx / HEAD_DIM, d = idx % HEAD_DIM, gr = base + r - row_off;
+                    kv_tile[r][d] = pp[pg_base + gr / page_rows][size_t(gr % page_rows) * uint(HEAD_DIM) + uint(d)];
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-
                 if (int(h) < num_heads) {
                     for (int r = 0; r < take; ++r) {
                         float dot = 0.0f;
-                        const threadgroup bfloat* kv_ptr = &kv_tile[r][lane * uint(EPT)];
-                        for (int j = 0; j < EPT; ++j) {
-                            dot += q_reg[j] * float(kv_ptr[j]);
-                        }
-                        const float score = simd_sum(dot) * sm_scale;
-                        const float m_next = max(m_run, score);
-                        const float keep = exp(m_run - m_next);
-                        const float w = exp(score - m_next);
-                        m_run = m_next;
-                        l_run = l_run * keep + w;
-                        for (int j = 0; j < EPT; ++j) {
-                            acc[j] = acc[j] * keep + w * float(kv_ptr[j]);
-                        }
+                        const threadgroup bfloat* kp = &kv_tile[r][lane * uint(EPT)];
+                        for (int j = 0; j < EPT; ++j) dot += q_reg[j] * float(kp[j]);
+                        const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                        const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                        const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
+                        m_run = m_next; l_run = l_run * keep + w;
+                        for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + w * float(kp[j]);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-
-            if (int(h) < num_heads) {
-                if (lane == 0u) {
-                    m_out[state_idx] = m_run;
-                    l_out[state_idx] = l_run;
-                }
-                device float* dst = acc_out + state_idx * uint(HEAD_DIM) + lane * uint(EPT);
-                for (int j = 0; j < EPT; ++j) {
-                    dst[j] = acc[j];
-                }
-            }
-            )metal");
-    };
-    static const auto k_first = make_kernel(true);
-    static const auto k_next = make_kernel(false);
-
+        }
+        if (int(h) < num_heads) {
+            if (lane == 0u) { m_out[part_idx] = m_run; l_out[part_idx] = l_run; }
+            device float* dst = acc_out + part_idx * uint(HEAD_DIM) + lane * uint(EPT);
+            for (int j = 0; j < EPT; ++j) dst[j] = acc[j];
+        }
+        )metal");
     Array dummy_f32 = mx::zeros({64}, mx::float32);
-    std::vector<Array> args;
-    args.reserve(7 + kMaxBatchPages);
-    args.push_back(mx::contiguous(q));
-    args.push_back(mx::contiguous(sink));
-    args.push_back(positions);
-    args.push_back(params);
-    args.push_back(first_batch ? dummy_f32 : *m_in);
-    args.push_back(first_batch ? dummy_f32 : *l_in);
-    args.push_back(first_batch ? dummy_f32 : *acc_in);
-    for (size_t i = 0; i < kMaxBatchPages; ++i) {
-        const size_t idx = (i < n_pages) ? (page_offset + i) : page_offset;
-        args.push_back(pages[idx]->rows);
-    }
-
-    auto res = (first_batch ? k_first : k_next)(
-        args,
-        {{seq, num_heads}, {seq, num_heads}, {seq, num_heads, head_dim}},
-        {mx::float32, mx::float32, mx::float32},
-        {seq * 256, head_groups, 1}, {256, 1, 1},
-        {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"PAGE_ROWS", page_rows},
-         {"FIRST_BATCH", first_batch}},
-        std::nullopt, false, {});
-    m_out = std::move(res[0]);
-    l_out = std::move(res[1]);
-    acc_out = std::move(res[2]);
-    return *acc_out;
+    auto args = indexer_detail::bind_pages(
+        {mx::contiguous(q), mx::contiguous(sink), positions, lane_of_q, lane_page_off,
+         make_int32_array(pvals, {7}), has_prev ? *m_in : dummy_f32,
+         has_prev ? *l_in : dummy_f32, has_prev ? *acc_in : dummy_f32},
+        page_arrays, kMaxSplitPages);
+    auto res = kernel(args, {{seq, num_heads, n_splits}, {seq, num_heads, n_splits}, {seq, num_heads, n_splits, head_dim}},
+                      {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, n_splits}, {256, 1, 1},
+                      {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"HAS_PREV", has_prev}}, std::nullopt, false, {});
+    m_out = std::move(res[0]); l_out = std::move(res[1]);
+    return std::move(res[2]);
 }
 
-inline Array run_hca_swa_finalize(const Array& q, const Array& swa_src, const Array& sink,
-                                  const Array& positions, int sliding_window, int ring_size,
-                                  bool use_ring, int swa_base, int head_dim,
-                                  const Array* m_in, const Array* l_in, const Array* acc_in) {
-    const int seq = q.shape(0);
-    const int num_heads = q.shape(1);
-    const int head_groups = (num_heads + 7) / 8;
-    const bool has_accum = (m_in != nullptr);
-    const int32_t pvals[6] = {seq, num_heads, sliding_window, ring_size,
-                              use_ring ? 1 : 0, swa_base};
-    Array params = make_int32_array(pvals, {6});
-
-    static const auto make_kernel = [](bool accum) {
-        return vf::metal_kernel(
-            accum ? "vf_ernie55_hca_swa_accum" : "vf_ernie55_hca_swa_init",
-            {"q", "swa_ring", "sink", "positions", "params", "m_in", "l_in", "acc_in"},
-            {"out"},
-            R"metal(
-            constexpr int EPT = HEAD_DIM / 32;
-            const uint t = threadgroup_position_in_grid.x;
-            const uint hg = threadgroup_position_in_grid.y;
-            const uint tid = thread_index_in_threadgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            const uint h = hg * 8u + sg;
-
-            const int seq = params[0];
-            const int num_heads = params[1];
-            const int swa_window = params[2];
-            const int ring_size = params[3];
-            const bool use_ring = params[4] != 0;
-            const int swa_base = params[5];
-            if (int(t) >= seq) return;
-
-            const int pos = positions[t];
-            const int k_begin = max(0, pos - swa_window + 1);
-            const int k_count = pos - k_begin + 1;
-            const float sm_scale = rsqrt(float(HEAD_DIM));
-            const size_t state_idx = size_t(t) * uint(num_heads) + h;
-
-            float q_reg[EPT];
-            float acc[EPT];
-            float m_run = -INFINITY;
-            float l_run = 0.0f;
-
-            if (int(h) < num_heads) {
-                const device T* q_ptr = q + (size_t(t) * uint(num_heads) + h) * uint(HEAD_DIM) + lane * uint(EPT);
-                for (int j = 0; j < EPT; ++j) {
-                    q_reg[j] = float(q_ptr[j]);
-                }
-                if (HAS_ACCUM) {
-                    m_run = m_in[state_idx];
-                    l_run = l_in[state_idx];
-                    const size_t a_base = state_idx * uint(HEAD_DIM) + lane * uint(EPT);
-                    for (int j = 0; j < EPT; ++j) acc[j] = acc_in[a_base + uint(j)];
-                } else {
-                    m_run = sink[h];
-                    l_run = 1.0f;
-                    for (int j = 0; j < EPT; ++j) acc[j] = 0.0f;
+inline Array run_hca_swa_merge(const Array& q, const Array& sink, const Array& positions,
+                               const Array& lane_of_q, const Array& swa_meta,
+                               const std::vector<Array>& swa_arrays,
+                               int sliding_window, int ring_size, int head_dim, int n_splits,
+                               const Array* m_part, const Array* l_part, const Array* acc_part) {
+    constexpr int kMaxSwaLanes = 4;
+    const int seq = q.shape(0), num_heads = q.shape(1), head_groups = (num_heads + 7) / 8;
+    const bool has_splits = (m_part != nullptr && n_splits > 0);
+    const int32_t pvals[5] = {seq, num_heads, sliding_window, ring_size, has_splits ? n_splits : 0};
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_hca_swa_merge",
+        indexer_detail::paged_inputs("swa", 9,
+            {"q", "sink", "positions", "lane_of_q", "swa_meta", "params", "m_part", "l_part", "acc_part"},
+            kMaxSwaLanes),
+        {"out"},
+        R"metal(
+        constexpr int EPT = HEAD_DIM / 32;
+        const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint h = hg * 8u + sg;
+        const int seq = params[0], num_heads = params[1], swa_window = params[2], ring_size = params[3], n_splits = params[4];
+        if (int(t) >= seq) return;
+        const int pos = positions[t], ln = lane_of_q[t];
+        const bool use_ring = swa_meta[ln * 2] != 0;
+        const int swa_base = swa_meta[ln * 2 + 1], k_begin = max(0, pos - swa_window + 1), k_count = pos - k_begin + 1;
+        const float sm_scale = rsqrt(float(HEAD_DIM));
+        const size_t state_idx = size_t(t) * uint(num_heads) + h;
+        float q_reg[EPT], acc[EPT], m_run = -INFINITY, l_run = 0.0f;
+        if (int(h) < num_heads) {
+            const device T* qp = q + state_idx * uint(HEAD_DIM) + lane * uint(EPT);
+            for (int j = 0; j < EPT; ++j) q_reg[j] = float(qp[j]);
+            m_run = sink[h]; l_run = 1.0f;
+            for (int j = 0; j < EPT; ++j) acc[j] = 0.0f;
+            for (int s = 0; s < n_splits; ++s) {
+                const size_t pi = state_idx * uint(n_splits) + uint(s);
+                const float ls = l_part[pi];
+                if (ls > 0.0f) {
+                    const float ms = m_part[pi], m_next = max(m_run, ms);
+                    const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                    const float take = isfinite(m_next) ? exp(ms - m_next) : 0.0f;
+                    m_run = m_next; l_run = l_run * keep + ls * take;
+                    const device float* ap = acc_part + pi * uint(HEAD_DIM) + lane * uint(EPT);
+                    for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + ap[j] * take;
                 }
             }
-
-            threadgroup bfloat kv_tile[8][HEAD_DIM];
-            for (int base = 0; base < k_count; base += 8) {
-                const int take = min(8, k_count - base);
-                const int total_elems = take * HEAD_DIM;
-                for (int idx = int(tid); idx < total_elems; idx += 256) {
-                    const int r = idx / HEAD_DIM;
-                    const int d = idx % HEAD_DIM;
-                    const int kp = k_begin + base + r;
-                    const int slot = use_ring ? (kp % ring_size) : (kp - swa_base);
-                    kv_tile[r][d] = bfloat(swa_ring[size_t(slot) * uint(HEAD_DIM) + uint(d)]);
+        }
+        const device bfloat* swa_ptrs[4] = {swa0, swa1, swa2, swa3};
+        const device bfloat* swa_src = swa_ptrs[ln];
+        threadgroup bfloat kv_tile[8][HEAD_DIM];
+        for (int base = 0; base < k_count; base += 8) {
+            const int take = min(8, k_count - base);
+            for (int idx = int(tid); idx < take * HEAD_DIM; idx += 256) {
+                const int r = idx / HEAD_DIM, d = idx % HEAD_DIM, kp = k_begin + base + r;
+                const int slot = use_ring ? (kp % ring_size) : (kp - swa_base);
+                kv_tile[r][d] = swa_src[size_t(slot) * uint(HEAD_DIM) + uint(d)];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (int(h) < num_heads) {
+                for (int r = 0; r < take; ++r) {
+                    float dot = 0.0f;
+                    const threadgroup bfloat* kp = &kv_tile[r][lane * uint(EPT)];
+                    for (int j = 0; j < EPT; ++j) dot += q_reg[j] * float(kp[j]);
+                    const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                    const float keep = exp(m_run - m_next), w = exp(score - m_next);
+                    m_run = m_next; l_run = l_run * keep + w;
+                    for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + w * float(kp[j]);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (int(h) < num_heads) {
+            device T* op = out + state_idx * uint(HEAD_DIM) + lane * uint(EPT);
+            const float inv_l = 1.0f / l_run;
+            for (int j = 0; j < EPT; ++j) op[j] = static_cast<T>(acc[j] * inv_l);
+        }
+        )metal");
+    Array dummy_f32 = mx::zeros({64}, mx::float32);
+    auto args = indexer_detail::bind_pages(
+        {mx::contiguous(q), mx::contiguous(sink), positions, lane_of_q, swa_meta, make_int32_array(pvals, {5}),
+         has_splits ? *m_part : dummy_f32, has_splits ? *l_part : dummy_f32, has_splits ? *acc_part : dummy_f32},
+        swa_arrays, kMaxSwaLanes);
+    return kernel(args, {{seq, num_heads, head_dim}}, {q.dtype()}, {seq * 256, head_groups, 1}, {256, 1, 1},
+                  {{"T", q.dtype()}, {"HEAD_DIM", head_dim}}, std::nullopt, false, {})[0];
+}
 
-                if (int(h) < num_heads) {
-                    for (int r = 0; r < take; ++r) {
-                        float dot = 0.0f;
-                        const threadgroup bfloat* kv_ptr = &kv_tile[r][lane * uint(EPT)];
-                        for (int j = 0; j < EPT; ++j) {
-                            dot += q_reg[j] * float(kv_ptr[j]);
-                        }
-                        const float score = simd_sum(dot) * sm_scale;
-                        const float m_next = max(m_run, score);
-                        const float keep = exp(m_run - m_next);
-                        const float w = exp(score - m_next);
-                        m_run = m_next;
-                        l_run = l_run * keep + w;
-                        for (int j = 0; j < EPT; ++j) {
-                            acc[j] = acc[j] * keep + w * float(kv_ptr[j]);
-                        }
+// Single-launch grid.z=o_groups 3D FP8 projection using cached per-group views.
+// Works even after Ernie55HcaWeights::linear_o_group_proj is released at load.
+inline Array grouped_o_proj_3d(const Array& o_mixed,
+                               const std::vector<LinearWeight>& groups,
+                               int o_groups,
+                               int g_out,
+                               int g_in,
+                               bool exact_lanes) {
+    constexpr int kMaxGroups = 8;
+    const int seq = o_mixed.shape(0);
+    if (o_groups <= 0 || o_groups > kMaxGroups ||
+        static_cast<int>(groups.size()) != o_groups ||
+        mx::default_device() != mx::Device::gpu ||
+        (g_out % vf::bailing::kFp8BlockSize) != 0) {
+        return Array(0.0f);
+    }
+    for (int g = 0; g < o_groups; ++g) {
+        if (groups[static_cast<size_t>(g)].format != vf::bailing::WeightFormat::fp8_block_128 ||
+            groups[static_cast<size_t>(g)].out_dim != g_out ||
+            groups[static_cast<size_t>(g)].in_dim != g_in) {
+            return Array(0.0f);
+        }
+    }
+    Array xc = mx::contiguous(o_mixed);
+    if (!exact_lanes && seq >= 16 &&
+        size_t(o_groups) * size_t(g_out) * size_t(g_in) * sizeof(uint16_t) <= vf::bailing::fp8_prefill_budget) {
+        std::vector<Array> w_deq;
+        w_deq.reserve(static_cast<size_t>(o_groups));
+        for (int g = 0; g < o_groups; ++g) {
+            w_deq.push_back(vf::bailing::dequantize_fp8_block_128_bf16_metal(
+                groups[static_cast<size_t>(g)].weight, groups[static_cast<size_t>(g)].scales));
+        }
+        Array w3 = mx::transpose(mx::stack(w_deq, 0), {0, 2, 1});
+        Array x3 = mx::transpose(mx::reshape(mx::astype(xc, mx::bfloat16), {seq, o_groups, g_in}), {1, 0, 2});
+        return mx::reshape(mx::transpose(mx::matmul(x3, w3), {1, 0, 2}), {seq, o_groups * g_out});
+    }
+
+    static const auto fp8_3d = vf::metal_kernel(
+        "vf_ernie55_ogroup_fp8_3d",
+        []() {
+            std::vector<std::string> in{"x", "scales", "dims"};
+            for (int i = 0; i < kMaxGroups; ++i) in.push_back("w" + std::to_string(i));
+            return in;
+        }(),
+        {"y"},
+        R"metal(
+        const int m_rows = dims[0], g_out = dims[1], g_in = dims[2], kb = dims[3], o_groups = dims[4], sb_g = dims[5];
+        const int lid = int(thread_index_in_simdgroup);
+        const int first = int(threadgroup_position_in_grid.x) * W_LANES;
+        const int row = int(threadgroup_position_in_grid.y) * SG + int(simdgroup_index_in_threadgroup);
+        const int grp = int(threadgroup_position_in_grid.z);
+        const bool valid_row = row < g_out && grp < o_groups;
+        constexpr bool staged = W_LANES >= 4 && metal::is_same_v<T, bfloat16_t>;
+        if (!staged && !valid_row) return;
+        const int count = FULL_ROWS ? W_LANES : min(W_LANES, m_rows - first);
+        const int safe_row = min(row, g_out - 1);
+        const device uint8_t* ws[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
+        device const uint8_t* w_row = ws[grp] + size_t(safe_row) * g_in;
+        const size_t s_base = size_t(grp * sb_g + safe_row / 128) * kb;
+        threadgroup ushort4 tile[staged ? 2 * W_LANES * 32 : 1];
+
+        float acc[W_LANES] = {};
+        for (int b = 0; b < kb; ++b) {
+            const int block = b * 128, end = min(block + 128, g_in);
+            const float s256 = scales[s_base + b] * 256.0f;
+            const int k = block + lid * 4, slot = (b & 1) * W_LANES * 32 + lid;
+            if constexpr (staged) {
+                for (int m = int(simdgroup_index_in_threadgroup); m < count; m += SG) {
+                    if (FULL_BLOCKS || k < end) {
+                        const auto src = x + (size_t(first + m) * o_groups + grp) * g_in + k;
+                        tile[slot + m * 32] = ushort4(*reinterpret_cast<device const packed_ushort4*>(src));
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-
-            if (int(h) < num_heads) {
-                device T* out_ptr = out + state_idx * uint(HEAD_DIM) + lane * uint(EPT);
-                const float inv_l = 1.0f / l_run;
-                for (int j = 0; j < EPT; ++j) {
-                    out_ptr[j] = static_cast<T>(acc[j] * inv_l);
+            if (valid_row && (FULL_BLOCKS || k < end)) {
+                const float4 weight = fp8_quad(w_row + k);
+                #pragma unroll
+                for (int m = 0; m < W_LANES; ++m) {
+                    if (m >= count) break;
+                    const float4 input = staged
+                        ? as_type<float4>(uint4(tile[slot + m * 32]) << 16)
+                        : read_quad(x + (size_t(first + m) * o_groups + grp) * g_in + k);
+                    acc[m] += accumulate_quad(0.0f, input, weight) * s256;
                 }
             }
-            )metal");
-    };
-    static const auto k_accum = make_kernel(true);
-    static const auto k_init = make_kernel(false);
+        }
+        if (!valid_row) return;
+        const int total_out = o_groups * g_out;
+        #pragma unroll
+        for (int m = 0; m < W_LANES; ++m) {
+            if (m >= count) break;
+            const float total = simd_sum(acc[m]);
+            if (lid == 0) y[size_t(first + m) * total_out + grp * g_out + row] = static_cast<bfloat16_t>(total);
+        }
+        )metal", vf::bailing::fp8_projection_header, true);
 
-    Array dummy_f32 = mx::zeros({64}, mx::float32);
-    return (has_accum ? k_accum : k_init)(
-        {mx::contiguous(q), mx::contiguous(swa_src), mx::contiguous(sink), positions, params,
-         has_accum ? *m_in : dummy_f32, has_accum ? *l_in : dummy_f32,
-         has_accum ? *acc_in : dummy_f32},
-        {{seq, num_heads, head_dim}}, {q.dtype()},
-        {seq * 256, head_groups, 1}, {256, 1, 1},
-        {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"HAS_ACCUM", has_accum}},
-        std::nullopt, false, {})[0];
+    if ((g_in % 4) != 0) return Array(0.0f);
+    const int lanes = std::clamp(seq, 1, 8);
+    const int sg = lanes >= 4 && xc.dtype() == mx::bfloat16 && g_out >= 8 * vf::bailing::kFp8BlockSize ? 8 : 4;
+    const int sb_g = groups[0].scales.shape(0), kb = groups[0].scales.shape(1);
+    std::vector<Array> sc_parts;
+    sc_parts.reserve(static_cast<size_t>(o_groups));
+    for (int i = 0; i < o_groups; ++i) sc_parts.push_back(groups[static_cast<size_t>(i)].scales);
+    const int32_t dims[] = {seq, g_out, g_in, kb, o_groups, sb_g};
+    std::vector<Array> args{xc, mx::concatenate(sc_parts, 0), make_int32_array(dims, {6})};
+    for (int i = 0; i < kMaxGroups; ++i) args.push_back(groups[static_cast<size_t>(i < o_groups ? i : 0)].weight);
+    return fp8_3d(args, {{seq, o_groups * g_out}}, {mx::bfloat16},
+                  {32 * ((seq + lanes - 1) / lanes), ((g_out + sg - 1) / sg) * sg, o_groups},
+                  {32, sg, 1},
+                  {{"T", xc.dtype()}, {"SG", sg}, {"W_LANES", lanes},
+                   {"FULL_BLOCKS", (g_in % 128) == 0}, {"FULL_ROWS", (seq % lanes) == 0}},
+                  std::nullopt, false, {})[0];
 }
 
 }  // namespace detail
 
-// Compress x [T, hidden_size] into HCA state, update SWA ring, and return [T, H, D] after
-// attention, VHA post-mixing, and inverse RoPE.
-inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
-                                const Ernie55HcaWeights& w,
-                                Ernie55HcaState& state,
-                                const Array& x,
-                                const Array& q_rot,
-                                int start_pos,
-                                bool exact_lanes = true) {
-    const int seq = x.shape(0);
-    if (seq == 0) {
-        return mx::zeros({0, cfg.num_attention_heads, cfg.head_dim}, x.dtype());
-    }
+struct HcaSwaSource {
+    Array src;
+    bool use_ring = true;
+    int swa_base = 0;
+    HcaSwaSource() : src(Array(0.0f)) {}
+};
+
+inline HcaSwaSource hca_update_state_from_proj(const Ernie55AttnConfig& cfg,
+                                               const Ernie55HcaWeights& w,
+                                               Ernie55HcaState& state,
+                                               const Array& v_new,
+                                               const Array& g_proj,
+                                               const Array& swa_kv,
+                                               const Array& yarn_freqs,
+                                               int start_pos,
+                                               int seq) {
     if (start_pos != state.total_tokens) {
         throw std::logic_error("HCA start_pos must match state.total_tokens");
     }
@@ -1421,10 +1466,6 @@ inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
         throw std::length_error("HCA sequence exceeds max_position_embeddings");
     }
 
-    // 1. Block compressor: g_t = W_wgate x_t + ape[t % C], v_t = W_wkv x_t.
-    Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
-    Array v_new = ernie55_linear(x_bf16, w.compressor_linear_wkv, exact_lanes, mx::float32);
-    Array g_proj = ernie55_linear(x_bf16, w.compressor_linear_wgate, exact_lanes, mx::float32);
     std::vector<int> ape_indices(static_cast<size_t>(seq));
     for (int i = 0; i < seq; ++i) {
         ape_indices[static_cast<size_t>(i)] = (start_pos + i) % cfg.compress_ratio;
@@ -1474,16 +1515,11 @@ inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
         }
     }
 
-    const Array yarn_freqs = detail::yarn_inv_freqs_gpu(
-        cfg.qk_rope_head_dim, cfg.compress_rope_theta,
-        cfg.original_max_position_embeddings, cfg.yarn_factor,
-        cfg.yarn_beta_fast, cfg.yarn_beta_slow);
-
     if (!comp_kv_blocks.empty()) {
-        Array kv_blk = mx::stack(comp_kv_blocks, 0);      // [B, C, D] F32
-        Array gate_blk = mx::stack(comp_gate_blocks, 0);  // [B, C, D] F32
+        Array kv_blk = mx::stack(comp_kv_blocks, 0);
+        Array gate_blk = mx::stack(comp_gate_blocks, 0);
         Array weights = mx::softmax(gate_blk, 1, true);
-        Array pooled = mx::sum(mx::multiply(weights, kv_blk), 1);  // [B, D] F32
+        Array pooled = mx::sum(mx::multiply(weights, kv_blk), 1);
         Array normed = rms_norm(pooled, w.compressor_norm, cfg.rms_norm_eps, mx::bfloat16);
         Array compressed = apply_partial_rope_positions(
             normed, yarn_freqs, comp_positions,
@@ -1491,84 +1527,175 @@ inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
         state.global_pool.append(compressed);
     }
 
-    // 2. Shared raw KV for SWA-128.
+    HcaSwaSource out;
+    out.use_ring = (seq <= state.swa_slack);
+    if (out.use_ring) {
+        state.swa_ring.write_rows(start_pos, swa_kv);
+        out.src = state.swa_ring.ring_array();
+    } else {
+        Array hist = state.swa_ring.read_recent_chronological(cfg.sliding_window - 1);
+        const int hist_len = hist.shape(0);
+        out.swa_base = start_pos - hist_len;
+        out.src = (hist_len > 0) ? mx::concatenate({hist, swa_kv}, 0) : swa_kv;
+        state.swa_ring.write_rows(start_pos, swa_kv);
+    }
+    state.total_tokens = start_pos + seq;
+    return out;
+}
+
+inline Array hca_run_chunked_splitk_swa(const Ernie55AttnConfig& cfg,
+                                        const Array& q_rot, const Array& sink_f32,
+                                        const Array& pos_arr, const Array& lq_arr,
+                                        const Array& swa_meta_arr, const std::vector<Array>& swa_arrs,
+                                        const std::vector<Array>& page_arrays, const Array& lane_page_off,
+                                        int page_rows, int ring_size, int max_global) {
+    const int seq = q_rot.shape(0);
+    if (max_global <= 0) {
+        return detail::run_hca_swa_merge(q_rot, sink_f32, pos_arr, lq_arr, swa_meta_arr, swa_arrs,
+            cfg.sliding_window, ring_size, cfg.head_dim, 0, nullptr, nullptr, nullptr);
+    }
+    constexpr size_t kMaxSplitPages = 12;
+    const int n_sp_total = std::max(1, (max_global + 127) / 128);
+    const int q_step = std::max(1, 512 / n_sp_total);
+    auto run_sub = [&](const Array& q_sub, const Array& p_sub, const Array& l_sub) -> Array {
+        if (page_arrays.size() <= kMaxSplitPages) {
+            Array mp(0.0f), lp(0.0f);
+            Array ap = detail::run_hca_global_splitk(q_sub, sink_f32, p_sub, l_sub, lane_page_off,
+                page_arrays, page_rows, cfg.compress_ratio, cfg.head_dim, n_sp_total, 0, max_global,
+                nullptr, nullptr, nullptr, mp, lp);
+            return detail::run_hca_swa_merge(q_sub, sink_f32, p_sub, l_sub, swa_meta_arr, swa_arrs,
+                cfg.sliding_window, ring_size, cfg.head_dim, n_sp_total, &mp, &lp, &ap);
+        }
+        if ((page_rows % 128) == 0) {
+            std::vector<Array> m_parts, l_parts, a_parts;
+            for (size_t p0 = 0; p0 < page_arrays.size(); p0 += kMaxSplitPages) {
+                const size_t p_end = std::min(page_arrays.size(), p0 + kMaxSplitPages);
+                std::vector<Array> sp(page_arrays.begin() + static_cast<ptrdiff_t>(p0),
+                                      page_arrays.begin() + static_cast<ptrdiff_t>(p_end));
+                const int32_t lo[2] = {0, static_cast<int32_t>(sp.size())};
+                const int row_off = static_cast<int>(p0) * page_rows;
+                const int row_lim = std::min(max_global, static_cast<int>(p_end) * page_rows);
+                const int w_sp = std::max(1, (row_lim - row_off + 127) / 128);
+                Array mp(0.0f), lp(0.0f);
+                Array ap = detail::run_hca_global_splitk(q_sub, sink_f32, p_sub, l_sub,
+                    detail::make_int32_array(lo, {2}), sp, page_rows, cfg.compress_ratio, cfg.head_dim,
+                    w_sp, row_off, row_lim, nullptr, nullptr, nullptr, mp, lp);
+                m_parts.push_back(std::move(mp)); l_parts.push_back(std::move(lp)); a_parts.push_back(std::move(ap));
+            }
+            Array ma = m_parts.size() == 1 ? m_parts[0] : mx::concatenate(m_parts, 2);
+            Array la = l_parts.size() == 1 ? l_parts[0] : mx::concatenate(l_parts, 2);
+            Array aa = a_parts.size() == 1 ? a_parts[0] : mx::concatenate(a_parts, 2);
+            return detail::run_hca_swa_merge(q_sub, sink_f32, p_sub, l_sub, swa_meta_arr, swa_arrs,
+                cfg.sliding_window, ring_size, cfg.head_dim, ma.shape(2), &ma, &la, &aa);
+        }
+        Array m_run = mx::full({q_sub.shape(0), cfg.num_attention_heads}, -std::numeric_limits<float>::infinity(), mx::float32);
+        Array l_run = mx::zeros({q_sub.shape(0), cfg.num_attention_heads}, mx::float32);
+        Array acc_run = mx::zeros({q_sub.shape(0), cfg.num_attention_heads, cfg.head_dim}, mx::float32);
+        for (size_t p0 = 0; p0 < page_arrays.size(); p0 += kMaxSplitPages) {
+            const size_t p_end = std::min(page_arrays.size(), p0 + kMaxSplitPages);
+            std::vector<Array> sp(page_arrays.begin() + static_cast<ptrdiff_t>(p0),
+                                  page_arrays.begin() + static_cast<ptrdiff_t>(p_end));
+            const int32_t lo[2] = {0, static_cast<int32_t>(sp.size())};
+            Array mn(0.0f), ln(0.0f);
+            Array an = detail::run_hca_global_splitk(q_sub, sink_f32, p_sub, l_sub,
+                detail::make_int32_array(lo, {2}), sp, page_rows, cfg.compress_ratio, cfg.head_dim,
+                1, static_cast<int>(p0) * page_rows, std::min(max_global, static_cast<int>(p_end) * page_rows),
+                &m_run, &l_run, &acc_run, mn, ln);
+            m_run = std::move(mn); l_run = std::move(ln); acc_run = std::move(an);
+        }
+        return detail::run_hca_swa_merge(q_sub, sink_f32, p_sub, l_sub, swa_meta_arr, swa_arrs,
+            cfg.sliding_window, ring_size, cfg.head_dim, 1, &m_run, &l_run, &acc_run);
+    };
+    if (seq <= q_step) return run_sub(q_rot, pos_arr, lq_arr);
+    std::vector<Array> parts;
+    for (int q0 = 0; q0 < seq; q0 += q_step) {
+        const int q1 = std::min(seq, q0 + q_step);
+        parts.push_back(run_sub(mx::slice(q_rot, {q0, 0, 0}, {q1, cfg.num_attention_heads, cfg.head_dim}),
+                                mx::slice(pos_arr, {q0}, {q1}), mx::slice(lq_arr, {q0}, {q1})));
+        mx::async_eval(parts.back());
+    }
+    return mx::concatenate(parts, 0);
+}
+
+inline Array hca_attention_single_lane(const Ernie55AttnConfig& cfg,
+                                       const Ernie55HcaWeights& w,
+                                       const Ernie55HcaState& state,
+                                       const Array& q_rot,
+                                       const HcaSwaSource& swa,
+                                       int start_pos,
+                                       bool exact_lanes = true) {
+    const int seq = q_rot.shape(0);
+    Array sink_f32 = w.attn_sink.dtype() == mx::float32 ? w.attn_sink : mx::astype(w.attn_sink, mx::float32);
+    if (!exact_lanes && mx::metal::is_nax_available() && seq >= 16 && cfg.head_dim == 512 &&
+        q_rot.dtype() == mx::bfloat16) {
+        return hca_prefill_attention(
+            q_rot, sink_f32, state.global_pool, swa.src, start_pos,
+            cfg.compress_ratio, cfg.sliding_window, swa.swa_base,
+            swa.use_ring ? state.swa_ring.ring_size() : 0);
+    }
+    std::vector<int32_t> q_positions(static_cast<size_t>(seq)), lq(static_cast<size_t>(seq), 0);
+    for (int i = 0; i < seq; ++i) q_positions[static_cast<size_t>(i)] = start_pos + i;
+    Array pos_arr = detail::make_int32_array(q_positions.data(), {seq});
+    const int max_global = (start_pos + seq) / cfg.compress_ratio;
+    std::vector<Array> page_arrays;
+    if (max_global > 0) {
+        for (size_t p = 0; p < state.global_pool.page_count(); ++p) {
+            if (state.global_pool.page_valid_rows(p, max_global) <= 0) break;
+            page_arrays.push_back(state.global_pool.page_ptr(p)->rows);
+        }
+    }
+    const int32_t lo[2] = {0, static_cast<int32_t>(page_arrays.size())}, sm[2] = {swa.use_ring ? 1 : 0, swa.swa_base};
+    return hca_run_chunked_splitk_swa(cfg, q_rot, sink_f32, pos_arr, detail::make_int32_array(lq.data(), {seq}),
+        detail::make_int32_array(sm, {2}), {mx::contiguous(swa.src)}, page_arrays,
+        detail::make_int32_array(lo, {2}), state.global_pool.page_rows(), state.swa_ring.ring_size(), max_global);
+}
+
+inline Array hca_core_attention_from_proj(const Ernie55AttnConfig& cfg,
+                                          const Ernie55HcaWeights& w,
+                                          Ernie55HcaState& state,
+                                          const Array& v_new,
+                                          const Array& g_proj,
+                                          const Array& swa_kv,
+                                          const Array& q_rot,
+                                          const Array& yarn_freqs,
+                                          int start_pos,
+                                          bool exact_lanes = true) {
+    const int seq = q_rot.shape(0);
+    if (seq == 0) {
+        return mx::zeros({0, cfg.num_attention_heads, cfg.head_dim}, q_rot.dtype());
+    }
+    HcaSwaSource swa = hca_update_state_from_proj(
+        cfg, w, state, v_new, g_proj, swa_kv, yarn_freqs, start_pos, seq);
+    return hca_attention_single_lane(cfg, w, state, q_rot, swa, start_pos, exact_lanes);
+}
+
+// Compress x [T, hidden_size] into HCA state, update SWA ring, and return [T, H, D] after
+// attention, VHA post-mixing, and inverse RoPE.
+inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
+                                const Ernie55HcaWeights& w,
+                                Ernie55HcaState& state,
+                                const Array& x,
+                                const Array& q_rot,
+                                int start_pos,
+                                bool exact_lanes = true) {
+    const int seq = x.shape(0);
+    if (seq == 0) {
+        return mx::zeros({0, cfg.num_attention_heads, cfg.head_dim}, x.dtype());
+    }
+    Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
+    Array v_new = ernie55_linear(x_bf16, w.compressor_linear_wkv, exact_lanes, mx::float32);
+    Array g_proj = ernie55_linear(x_bf16, w.compressor_linear_wgate, exact_lanes, mx::float32);
+    const Array yarn_freqs = detail::yarn_inv_freqs_gpu(
+        cfg.qk_rope_head_dim, cfg.compress_rope_theta,
+        cfg.original_max_position_embeddings, cfg.yarn_factor,
+        cfg.yarn_beta_fast, cfg.yarn_beta_slow);
     Array raw_kv_proj = ernie55_linear(x_bf16, w.linear_kv_proj, exact_lanes, mx::bfloat16);
     Array raw_kv = rms_norm(raw_kv_proj, w.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array swa_kv = apply_partial_rope_range(
         raw_kv, yarn_freqs, start_pos, 1,
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
-    const bool use_swa_ring = (seq <= state.swa_slack);
-    Array swa_src(0.0f);
-    int swa_base = 0;
-    if (use_swa_ring) {
-        state.swa_ring.write_rows(start_pos, swa_kv);
-        swa_src = state.swa_ring.ring_array();
-    } else {
-        Array hist = state.swa_ring.read_recent_chronological(cfg.sliding_window - 1);
-        const int hist_len = hist.shape(0);
-        swa_base = start_pos - hist_len;
-        swa_src = (hist_len > 0) ? mx::concatenate({hist, swa_kv}, 0) : swa_kv;
-        state.swa_ring.write_rows(start_pos, swa_kv);
-    }
-    state.total_tokens = start_pos + seq;
-
-    // 3. Attention over completed global compressed rows + SWA-128 + attn_sink.
-    std::vector<int> q_positions(static_cast<size_t>(seq));
-    for (int i = 0; i < seq; ++i) {
-        q_positions[static_cast<size_t>(i)] = start_pos + i;
-    }
-    Array pos_arr = detail::make_int32_array(q_positions.data(), {seq});
-    Array sink_f32 = w.attn_sink.dtype() == mx::float32
-                         ? w.attn_sink
-                         : mx::astype(w.attn_sink, mx::float32);
-
-    const int max_global = (start_pos + seq) / cfg.compress_ratio;
-    std::optional<Array> m_run;
-    std::optional<Array> l_run;
-    std::optional<Array> acc_run;
-
-    if (max_global > 0) {
-        std::vector<const PagedBf16Page*> pages;
-        const size_t n_pages = state.global_pool.page_count();
-        pages.reserve(n_pages);
-        for (size_t p = 0; p < n_pages; ++p) {
-            if (state.global_pool.page_valid_rows(p, max_global) <= 0) {
-                break;
-            }
-            pages.push_back(state.global_pool.page_ptr(p));
-        }
-
-        const int page_rows = state.global_pool.page_rows();
-        constexpr size_t kMaxBatchPages = 16;
-        for (size_t p0 = 0; p0 < pages.size(); p0 += kMaxBatchPages) {
-            const int batch_start_row = static_cast<int>(p0) * page_rows;
-            int batch_rows = 0;
-            const size_t p_end = std::min(pages.size(), p0 + kMaxBatchPages);
-            for (size_t p = p0; p < p_end; ++p) {
-                batch_rows += state.global_pool.page_valid_rows(p, max_global);
-            }
-            if (batch_rows <= 0) {
-                break;
-            }
-            std::optional<Array> m_next, l_next, acc_next;
-            detail::run_hca_global_batch(
-                q_rot, sink_f32, pos_arr, pages, p0, batch_rows, batch_start_row,
-                cfg.compress_ratio, cfg.head_dim,
-                m_run ? &*m_run : nullptr, l_run ? &*l_run : nullptr,
-                acc_run ? &*acc_run : nullptr, m_next, l_next, acc_next);
-            m_run = std::move(m_next);
-            l_run = std::move(l_next);
-            acc_run = std::move(acc_next);
-        }
-    }
-
-    Array attn_out = detail::run_hca_swa_finalize(
-        q_rot, swa_src, sink_f32, pos_arr,
-        cfg.sliding_window, state.swa_ring.ring_size(), use_swa_ring, swa_base,
-        cfg.head_dim, m_run ? &*m_run : nullptr, l_run ? &*l_run : nullptr,
-        acc_run ? &*acc_run : nullptr);
-
-    // 4. VHA post-mix + inverse RoPE at current query positions.
+    Array attn_out = hca_core_attention_from_proj(
+        cfg, w, state, v_new, g_proj, swa_kv, q_rot, yarn_freqs, start_pos, exact_lanes);
     Array mixed = apply_vha_postmix(attn_out, w.vha_postmix_U, w.vha_postmix_V);
     return apply_partial_rope_range(
         mixed, yarn_freqs, start_pos, 1,
@@ -1584,50 +1711,25 @@ inline Array hca_output_from_mixed(const Ernie55AttnConfig& cfg,
     if (seq == 0) {
         return mx::zeros({0, cfg.hidden_size}, o_mixed.dtype());
     }
-    const auto& groups = w.o_group_weights(cfg);
     const int g_in = cfg.hca_o_group_in_dim();
-    Array grouped = mx::reshape(o_mixed, {seq, cfg.o_groups, g_in});
-    std::vector<Array> group_outs;
-    group_outs.reserve(static_cast<size_t>(cfg.o_groups));
-    for (int g = 0; g < cfg.o_groups; ++g) {
-        Array in_g = mx::squeeze(mx::slice(grouped, {0, g, 0}, {seq, g + 1, g_in}), 1);
-        group_outs.push_back(ernie55_linear(in_g, groups[static_cast<size_t>(g)],
-                                            exact_lanes, mx::bfloat16));
+    const auto& groups = w.o_group_weights(cfg);
+    Array wo_a = detail::grouped_o_proj_3d(
+        o_mixed, groups, cfg.o_groups, cfg.o_lora_rank, g_in, exact_lanes);
+    if (wo_a.ndim() != 2) {
+        Array grouped = mx::reshape(o_mixed, {seq, cfg.o_groups, g_in});
+        std::vector<Array> group_outs;
+        group_outs.reserve(static_cast<size_t>(cfg.o_groups));
+        for (int g = 0; g < cfg.o_groups; ++g) {
+            Array in_g = mx::squeeze(mx::slice(grouped, {0, g, 0}, {seq, g + 1, g_in}), 1);
+            group_outs.push_back(ernie55_linear(in_g, groups[static_cast<size_t>(g)],
+                                                exact_lanes, mx::bfloat16));
+        }
+        wo_a = mx::concatenate(group_outs, -1);
     }
-    Array wo_a = mx::concatenate(group_outs, -1);  // [T, o_groups * o_lora_rank]
     Array gate_logits = ernie55_linear(qr, w.gate_proj, exact_lanes, mx::float32);
     Array gate = mx::astype(mx::sigmoid(gate_logits), mx::bfloat16);
     Array gated = mx::multiply(wo_a, gate);
     return ernie55_linear(gated, w.o_proj, exact_lanes, mx::bfloat16);
-}
-
-inline Array hca_forward(const Ernie55AttnConfig& cfg,
-                         const Ernie55HcaWeights& w,
-                         Ernie55HcaState& state,
-                         const Array& x,
-                         int start_pos,
-                         bool exact_lanes = true) {
-    const int seq = x.shape(0);
-    if (seq == 0) {
-        return mx::zeros({0, cfg.hidden_size}, mx::bfloat16);
-    }
-    Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
-    Array q_down = ernie55_linear(x_bf16, w.linear_q_down_proj, exact_lanes, mx::bfloat16);
-    Array qr = rms_norm(q_down, w.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-    Array q_up = ernie55_linear(qr, w.linear_q_up_proj, exact_lanes, mx::bfloat16);
-    Array q_heads = mx::reshape(q_up, {seq, cfg.num_attention_heads, cfg.head_dim});
-    Array q_norm = rms_norm(q_heads, std::nullopt, cfg.rms_norm_eps, mx::bfloat16);
-
-    const Array yarn_freqs = detail::yarn_inv_freqs_gpu(
-        cfg.qk_rope_head_dim, cfg.compress_rope_theta,
-        cfg.original_max_position_embeddings, cfg.yarn_factor,
-        cfg.yarn_beta_fast, cfg.yarn_beta_slow);
-    Array q_rot = apply_partial_rope_range(
-        q_norm, yarn_freqs, start_pos, 1,
-        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
-
-    Array o_mixed = hca_core_attention(cfg, w, state, x_bf16, q_rot, start_pos, exact_lanes);
-    return hca_output_from_mixed(cfg, w, o_mixed, qr, exact_lanes);
 }
 
 inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
@@ -1670,20 +1772,108 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
         q_norm, yarn_freqs, positions,
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
 
-    std::vector<Array> lane_outs;
-    lane_outs.reserve(static_cast<size_t>(width));
+    // Hoist lane-independent KV and compressor projections out of the lane loop.
+    Array v_all = ernie55_linear(x_bf16, w.compressor_linear_wkv, exact_lanes, mx::float32);
+    Array g_all = ernie55_linear(x_bf16, w.compressor_linear_wgate, exact_lanes, mx::float32);
+    Array raw_kv_all = rms_norm(
+        ernie55_linear(x_bf16, w.linear_kv_proj, exact_lanes, mx::bfloat16),
+        w.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
+    Array swa_kv_all = apply_partial_rope_positions(
+        raw_kv_all, yarn_freqs, positions,
+        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
+
+    std::vector<HcaSwaSource> swa_sources(static_cast<size_t>(width));
     int begin = 0;
     for (int lane = 0; lane < width; ++lane) {
         const int end = begin + row_counts[lane];
-        Array x_l = mx::slice(x_bf16, {begin, 0}, {end, cfg.hidden_size});
-        Array q_l = mx::slice(q_rot, {begin, 0, 0}, {end, cfg.num_attention_heads, cfg.head_dim});
-        lane_outs.push_back(hca_core_attention(
-            cfg, w, *states[static_cast<size_t>(lane)], x_l, q_l,
-            start_positions[static_cast<size_t>(lane)], exact_lanes));
+        Array v_l = (begin == 0 && end == rows) ? v_all : mx::slice(v_all, {begin, 0}, {end, cfg.head_dim});
+        Array g_l = (begin == 0 && end == rows) ? g_all : mx::slice(g_all, {begin, 0}, {end, cfg.head_dim});
+        Array swa_l = (begin == 0 && end == rows) ? swa_kv_all : mx::slice(swa_kv_all, {begin, 0}, {end, cfg.head_dim});
+        swa_sources[static_cast<size_t>(lane)] = hca_update_state_from_proj(
+            cfg, w, *states[static_cast<size_t>(lane)], v_l, g_l, swa_l, yarn_freqs,
+            start_positions[static_cast<size_t>(lane)], row_counts[lane]);
         begin = end;
     }
-    Array o_mixed = lane_outs.size() == 1 ? lane_outs[0] : mx::concatenate(lane_outs, 0);
+
+    // Merge up to 4 lanes into one fixed-block Split-K global + SWA launch.
+    std::vector<Array> merged_pages;
+    std::vector<int32_t> lane_page_off(static_cast<size_t>(width + 1), 0);
+    int max_global_all = 0;
+    const int page_rows0 = states[0]->global_pool.page_rows();
+    const int ring_size0 = states[0]->swa_ring.ring_size();
+    const bool prefer_nax_prefill =
+        !exact_lanes && mx::metal::is_nax_available() && cfg.head_dim == 512 &&
+        q_rot.dtype() == mx::bfloat16 &&
+        std::any_of(row_counts.begin(), row_counts.end(), [](int rc) { return rc >= 16; });
+    bool can_merge = (width <= 4) && !prefer_nax_prefill;
+    for (int lane = 0; lane < width && can_merge; ++lane) {
+        const auto& st = *states[static_cast<size_t>(lane)];
+        if (st.global_pool.page_rows() != page_rows0 || st.swa_ring.ring_size() != ring_size0) {
+            can_merge = false;
+            break;
+        }
+        const int lg = (start_positions[lane] + row_counts[lane]) / cfg.compress_ratio;
+        max_global_all = std::max(max_global_all, lg);
+        lane_page_off[static_cast<size_t>(lane)] = static_cast<int32_t>(merged_pages.size());
+        for (size_t p = 0; p < st.global_pool.page_count(); ++p) {
+            if (st.global_pool.page_valid_rows(p, lg) <= 0) break;
+            merged_pages.push_back(st.global_pool.page_ptr(p)->rows);
+        }
+        if (merged_pages.size() > 12) can_merge = false;
+    }
+    lane_page_off[static_cast<size_t>(width)] = static_cast<int32_t>(merged_pages.size());
+
+    Array attn_all(0.0f);
+    if (can_merge) {
+        std::vector<int32_t> pos_i32(positions.begin(), positions.end()), lq, sm;
+        std::vector<Array> sa;
+        lq.reserve(static_cast<size_t>(rows)); sm.reserve(static_cast<size_t>(width * 2)); sa.reserve(static_cast<size_t>(width));
+        for (int lane = 0; lane < width; ++lane) {
+            for (int r = 0; r < row_counts[lane]; ++r) lq.push_back(lane);
+            sm.push_back(swa_sources[static_cast<size_t>(lane)].use_ring ? 1 : 0);
+            sm.push_back(swa_sources[static_cast<size_t>(lane)].swa_base);
+            sa.push_back(mx::contiguous(swa_sources[static_cast<size_t>(lane)].src));
+        }
+        Array pos_a = detail::make_int32_array(pos_i32.data(), {rows}), lq_a = detail::make_int32_array(lq.data(), {rows});
+        Array sm_a = detail::make_int32_array(sm.data(), {width * 2});
+        Array sink_f32 = w.attn_sink.dtype() == mx::float32 ? w.attn_sink : mx::astype(w.attn_sink, mx::float32);
+        attn_all = hca_run_chunked_splitk_swa(cfg, q_rot, sink_f32, pos_a, lq_a, sm_a, sa,
+            merged_pages, detail::make_int32_array(lane_page_off.data(), {width + 1}),
+            page_rows0, ring_size0, max_global_all);
+    } else {
+        std::vector<Array> lane_outs;
+        lane_outs.reserve(static_cast<size_t>(width));
+        begin = 0;
+        for (int lane = 0; lane < width; ++lane) {
+            const int end = begin + row_counts[lane];
+            Array q_l = (begin == 0 && end == rows) ? q_rot
+                            : mx::slice(q_rot, {begin, 0, 0}, {end, cfg.num_attention_heads, cfg.head_dim});
+            lane_outs.push_back(hca_attention_single_lane(
+                cfg, w, *states[static_cast<size_t>(lane)], q_l,
+                swa_sources[static_cast<size_t>(lane)], start_positions[static_cast<size_t>(lane)],
+                exact_lanes));
+            begin = end;
+        }
+        attn_all = lane_outs.size() == 1 ? lane_outs[0] : mx::concatenate(lane_outs, 0);
+    }
+    Array mixed_all = apply_vha_postmix(attn_all, w.vha_postmix_U, w.vha_postmix_V);
+    Array o_mixed = apply_partial_rope_positions(
+        mixed_all, yarn_freqs, positions,
+        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
     return hca_output_from_mixed(cfg, w, o_mixed, qr, exact_lanes);
+}
+
+inline Array hca_forward(const Ernie55AttnConfig& cfg,
+                         const Ernie55HcaWeights& w,
+                         Ernie55HcaState& state,
+                         const Array& x,
+                         int start_pos,
+                         bool exact_lanes = true) {
+    if (x.shape(0) == 0) return mx::zeros({0, cfg.hidden_size}, mx::bfloat16);
+    const std::vector<Ernie55HcaState*> states{&state};
+    const int sp[1] = {start_pos};
+    const int rc[1] = {x.shape(0)};
+    return hca_forward_cohort(cfg, w, states, x, sp, rc, exact_lanes);
 }
 
 inline Array hca_forward_batch(const Ernie55AttnConfig& cfg,
@@ -1707,162 +1897,17 @@ inline Array indexer_page_keys(const Array& iq,
                                const Array& page_k,
                                const Array& old_counts,
                                int page_base_idx) {
-    const int q_len = iq.shape(0);
-    const int h_idx = iq.shape(1);
-    const int d_idx = iq.shape(2);
     const int rows_p = page_k.shape(0);
-
-    const std::array<int32_t, 3> pvals{q_len, rows_p, page_base_idx};
-    Array params = make_int32_array(pvals.data(), {3});
-
-    if ((h_idx % 8) == 0 && (d_idx % 8) == 0) {
-        static const auto simd_kernel = vf::metal_kernel(
-            "vf_ernie55_indexer_page_simd",
-            {"iq", "u", "page_k", "old_counts", "params"},
-            {"keys"},
-            R"metal(
-            #include <metal_simdgroup_matrix>
-            const int k_tile = int(threadgroup_position_in_grid.x) * 8;
-            const int t = int(threadgroup_position_in_grid.y);
-            const uint tid = thread_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-
-            const int q_len = params[0];
-            const int rows_p = params[1];
-            const int page_base = params[2];
-            if (t >= q_len || k_tile >= rows_p) return;
-
-            const int old_cnt = old_counts[t];
-            if (page_base + k_tile >= old_cnt) {
-                if (tid < 8u) {
-                    const int col = k_tile + int(tid);
-                    if (col < rows_p) {
-                        const size_t idx = size_t(t) * uint(rows_p) + uint(col);
-                        keys[idx] = 0xFFFFFFFFFFFFFFFFULL;
-                    }
-                }
-                return;
-            }
-
-            constexpr int K_TILES = D_IDX / 8;
-            const uint frag_row = ((lane >> 2) & 4u) + ((lane >> 1) & 3u);
-            const uint frag_col = (((lane >> 2) & 2u) | (lane & 1u)) * 2u;
-
-            simdgroup_matrix<float, 8, 8> k_mats[K_TILES];
-            for (int tile = 0; tile < K_TILES; ++tile) {
-                float2 kvals(0.0f);
-                const int k_dim = tile * 8 + int(frag_row);
-                for (int c = 0; c < 2; ++c) {
-                    const int row_k = k_tile + int(frag_col) + c;
-                    if (row_k < rows_p) {
-                        kvals[c] = float(page_k[size_t(row_k) * uint(D_IDX) + uint(k_dim)]);
-                    }
-                }
-                reinterpret_cast<thread float2&>(k_mats[tile].thread_elements()) = kvals;
-            }
-
-            threadgroup float head_weighted[H_IDX][8];
-            for (int h_base = int(sg) * 8; h_base < H_IDX; h_base += 64) {
-                simdgroup_matrix<float, 8, 8> acc(0.0f);
-                const int h = h_base + int(frag_row);
-                const device T* iq_row = iq + (size_t(t) * uint(H_IDX) + uint(h)) * uint(D_IDX);
-                for (int tile = 0; tile < K_TILES; ++tile) {
-                    const int k_dim = tile * 8 + int(frag_col);
-                    const float2 qvals = float2(float(iq_row[k_dim]), float(iq_row[k_dim + 1]));
-                    simdgroup_matrix<float, 8, 8> q_mat;
-                    reinterpret_cast<thread float2&>(q_mat.thread_elements()) = qvals;
-                    simdgroup_multiply_accumulate(acc, q_mat, k_mats[tile], acc);
-                }
-                const float2 dots = reinterpret_cast<thread float2&>(acc.thread_elements());
-                const float uw = u[size_t(t) * uint(H_IDX) + uint(h)];
-                head_weighted[h][frag_col] = max(0.0f, dots[0]) * uw;
-                head_weighted[h][frag_col + 1u] = max(0.0f, dots[1]) * uw;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (tid < 8u) {
-                const int col = k_tile + int(tid);
-                if (col < rows_p) {
-                    const size_t out_idx = size_t(t) * uint(rows_p) + uint(col);
-                    const int j_global = page_base + col;
-                    if (j_global >= old_cnt) {
-                        keys[out_idx] = 0xFFFFFFFFFFFFFFFFULL;
-                    } else {
-                        float sum = 0.0f;
-                        for (int h = 0; h < H_IDX; ++h) {
-                            sum += head_weighted[h][tid];
-                        }
-                        if (metal::isnan(sum)) {
-                            keys[out_idx] = 0xFFFFFFFFFFFFFFFFULL;
-                        } else {
-                            if (sum == 0.0f) sum = 0.0f;
-                            const uint bits = as_type<uint>(sum);
-                            const uint ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-                            keys[out_idx] = (ulong(~ord) << 32) | ulong(uint(j_global));
-                        }
-                    }
-                }
-            }
-            )metal");
-
-        const int gx = ((rows_p + 7) / 8) * 256;
-        auto res = simd_kernel(
-            {mx::contiguous(iq), mx::contiguous(u), page_k, old_counts, params},
-            {{q_len, rows_p}}, {mx::uint64},
-            {gx, q_len, 1}, {256, 1, 1},
-            {{"T", iq.dtype()}, {"H_IDX", h_idx}, {"D_IDX", d_idx}},
-            std::nullopt, false, {});
-        return std::move(res[0]);
-    }
-
-    static const auto fallback_kernel = vf::metal_kernel(
-        "vf_ernie55_indexer_page_scalar",
-        {"iq", "u", "page_k", "old_counts", "params"},
-        {"keys"},
-        R"metal(
-        const int col = int(thread_position_in_grid.x);
-        const int t = int(thread_position_in_grid.y);
-        const int q_len = params[0];
-        const int rows_p = params[1];
-        const int page_base = params[2];
-        if (col >= rows_p || t >= q_len) return;
-
-        const size_t out_idx = size_t(t) * uint(rows_p) + uint(col);
-        const int j_global = page_base + col;
-        if (j_global >= old_counts[t]) {
-            keys[out_idx] = 0xFFFFFFFFFFFFFFFFULL;
-            return;
-        }
-        const device T* k_row = page_k + size_t(col) * uint(D_IDX);
-        float sum = 0.0f;
-        for (int h = 0; h < H_IDX; ++h) {
-            const device T* q_row = iq + (size_t(t) * uint(H_IDX) + uint(h)) * uint(D_IDX);
-            float dot = 0.0f;
-            for (int d = 0; d < D_IDX; ++d) {
-                dot += float(q_row[d]) * float(k_row[d]);
-            }
-            const float relu_d = dot > 0.0f ? dot : 0.0f;
-            sum += relu_d * u[size_t(t) * uint(H_IDX) + uint(h)];
-        }
-        if (metal::isnan(sum)) {
-            keys[out_idx] = 0xFFFFFFFFFFFFFFFFULL;
-        } else {
-            if (sum == 0.0f) sum = 0.0f;
-            const uint bits = as_type<uint>(sum);
-            const uint ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-            keys[out_idx] = (ulong(~ord) << 32) | ulong(uint(j_global));
-        }
-        )metal");
-
-    const int gx = ((rows_p + 63) / 64) * 64;
-    auto res = fallback_kernel(
-        {mx::contiguous(iq), mx::contiguous(u), page_k, old_counts, params},
-        {{q_len, rows_p}}, {mx::uint64},
-        {gx, q_len, 1}, {64, 1, 1},
-        {{"T", iq.dtype()}, {"H_IDX", h_idx}, {"D_IDX", d_idx}},
-        std::nullopt, false, {});
-    return std::move(res[0]);
+    std::vector<Array> pages{mx::contiguous(page_k)};
+    Array k32 = indexer_detail::score_pages_simd(
+        iq, u, pages, old_counts, rows_p, rows_p, page_base_idx);
+    Array j_ids = mx::broadcast_to(
+        mx::expand_dims(mx::arange(page_base_idx, page_base_idx + rows_p, mx::uint64), 0),
+        k32.shape());
+    Array packed = mx::bitwise_or(mx::left_shift(mx::astype(k32, mx::uint64), Array(uint64_t{32})),
+                                  j_ids);
+    return mx::where(mx::equal(k32, Array(uint32_t{0xFFFFFFFFu})),
+                     Array(uint64_t{0xFFFFFFFFFFFFFFFFULL}), packed);
 }
 
 inline Array run_mla_sparse_batch(const Array& q_abs, const Array& q_rope,
@@ -1874,7 +1919,8 @@ inline Array run_mla_sparse_batch(const Array& q_abs, const Array& q_rope,
                                   bool dense_causal, bool first_batch, bool last_batch,
                                   const Array* m_in, const Array* l_in, const Array* acc_in,
                                   std::optional<Array>& m_out, std::optional<Array>& l_out,
-                                  std::optional<Array>& acc_out) {
+                                  std::optional<Array>& acc_out,
+                                  int topk_w = 0) {
     constexpr int kMaxBatchPages = 16;
     const int seq = q_abs.shape(0);
     const int num_heads = q_abs.shape(1);
@@ -1882,8 +1928,8 @@ inline Array run_mla_sparse_batch(const Array& q_abs, const Array& q_rope,
     const int head_groups = (num_heads + 7) / 8;
     const int page_rows = pages[page_offset]->capacity_rows;
 
-    const int32_t pvals[5] = {seq, num_heads, batch_rows, batch_start_row, m_sel};
-    Array params = make_int32_array(pvals, {5});
+    const int32_t pvals[6] = {seq, num_heads, batch_rows, batch_start_row, m_sel, topk_w};
+    Array params = make_int32_array(pvals, {6});
     Array scale_arr = make_float32_array(&sm_scale, {1});
 
     static const auto make_kernel = [](bool dense, bool first, bool last) {
@@ -1990,66 +2036,86 @@ inline Array run_mla_sparse_batch(const Array& q_abs, const Array& q_rope,
             } else {
                 const size_t row_ids_base = size_t(t) * uint(m_sel);
                 const int batch_end_row = batch_start_row + batch_rows;
-                for (int base = 0; base < m_sel; base += 8) {
-                    if (tid < 8u) {
-                        const int s = base + int(tid);
-                        int loc = -1;
-                        uchar ok = 0u;
-                        if (s < m_sel) {
-                            const int gid = selected_ids[row_ids_base + uint(s)];
-                            if (gid >= batch_start_row && gid < batch_end_row && gid <= pos) {
-                                loc = gid - batch_start_row;
-                                ok = 1u;
+                const int topk_w = params[5];
+                int seg_lo[2] = {0, m_sel};
+                int seg_hi[2] = {m_sel, m_sel};
+                int n_segs = 1;
+                if (topk_w > 0 && topk_w <= m_sel) {
+                    auto bsearch = [&](int target) -> int {
+                        int l = 0, r = topk_w;
+                        while (l < r) {
+                            const int mid = (l + r) >> 1;
+                            const int v = selected_ids[row_ids_base + uint(mid)];
+                            if (v >= 0 && v < target) l = mid + 1;
+                            else r = mid;
+                        }
+                        return l;
+                    };
+                    seg_lo[0] = bsearch(batch_start_row);
+                    seg_hi[0] = bsearch(batch_end_row);
+                    seg_lo[1] = topk_w;
+                    seg_hi[1] = m_sel;
+                    n_segs = 2;
+                }
+                for (int sg_i = 0; sg_i < n_segs; ++sg_i) {
+                    const int s_lo = seg_lo[sg_i];
+                    const int s_hi = seg_hi[sg_i];
+                    for (int base = s_lo; base < s_hi; base += 8) {
+                        if (tid < 8u) {
+                            const int s = base + int(tid);
+                            int loc = -1;
+                            uchar ok = 0u;
+                            if (s < s_hi) {
+                                const int gid = selected_ids[row_ids_base + uint(s)];
+                                if (gid >= batch_start_row && gid < batch_end_row && gid <= pos) {
+                                    loc = gid - batch_start_row;
+                                    ok = 1u;
+                                }
                             }
+                            slot_loc[tid] = loc;
+                            slot_ok[tid] = ok;
                         }
-                        slot_loc[tid] = loc;
-                        slot_ok[tid] = ok;
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                    bool any_ok = false;
-                    for (int r = 0; r < 8; ++r) {
-                        if (slot_ok[r] != 0u) {
-                            any_ok = true;
-                            break;
-                        }
-                    }
-                    if (!any_ok) {
                         threadgroup_barrier(mem_flags::mem_threadgroup);
-                        continue;
-                    }
 
-                    for (int idx = int(tid); idx < 8 * STRIDE; idx += 256) {
-                        const int r = idx / STRIDE;
-                        if (slot_ok[r] == 0u) continue;
-                        const int d = idx % STRIDE;
-                        const int row_in_batch = slot_loc[r];
-                        const int pg = row_in_batch / PAGE_ROWS;
-                        const int row = row_in_batch % PAGE_ROWS;
-                        kv_tile[r][d] = bfloat(page_ptrs[pg][size_t(row) * uint(STRIDE) + uint(d)]);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                    if (int(h) < num_heads) {
+                        bool any_ok = false;
                         for (int r = 0; r < 8; ++r) {
+                            if (slot_ok[r] != 0u) { any_ok = true; break; }
+                        }
+                        if (!any_ok) {
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            continue;
+                        }
+
+                        for (int idx = int(tid); idx < 8 * STRIDE; idx += 256) {
+                            const int r = idx / STRIDE;
                             if (slot_ok[r] == 0u) continue;
-                            float dot = 0.0f;
-                            const threadgroup bfloat* c_ptr = &kv_tile[r][lane * uint(EPT_KV)];
-                            const threadgroup bfloat* k_ptr = &kv_tile[r][uint(R_KV) + lane * uint(EPT_ROPE)];
-                            for (int j = 0; j < EPT_KV; ++j) dot += qa_reg[j] * float(c_ptr[j]);
-                            for (int j = 0; j < EPT_ROPE; ++j) dot += qr_reg[j] * float(k_ptr[j]);
-                            const float score = simd_sum(dot) * sm_scale;
-                            const float m_next = max(m_run, score);
-                            const float keep = exp(m_run - m_next);
-                            const float w = exp(score - m_next);
-                            m_run = m_next;
-                            l_run = l_run * keep + w;
-                            for (int j = 0; j < EPT_KV; ++j) {
-                                acc[j] = acc[j] * keep + w * float(c_ptr[j]);
+                            const int d = idx % STRIDE;
+                            const int row_in_batch = slot_loc[r];
+                            const int pg = row_in_batch / PAGE_ROWS;
+                            const int row = row_in_batch % PAGE_ROWS;
+                            kv_tile[r][d] = bfloat(page_ptrs[pg][size_t(row) * uint(STRIDE) + uint(d)]);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                        if (int(h) < num_heads) {
+                            for (int r = 0; r < 8; ++r) {
+                                if (slot_ok[r] == 0u) continue;
+                                float dot = 0.0f;
+                                const threadgroup bfloat* c_ptr = &kv_tile[r][lane * uint(EPT_KV)];
+                                const threadgroup bfloat* k_ptr = &kv_tile[r][uint(R_KV) + lane * uint(EPT_ROPE)];
+                                for (int j = 0; j < EPT_KV; ++j) dot += qa_reg[j] * float(c_ptr[j]);
+                                for (int j = 0; j < EPT_ROPE; ++j) dot += qr_reg[j] * float(k_ptr[j]);
+                                const float score = simd_sum(dot) * sm_scale;
+                                const float m_next = max(m_run, score);
+                                const float keep = exp(m_run - m_next);
+                                const float w = exp(score - m_next);
+                                m_run = m_next;
+                                l_run = l_run * keep + w;
+                                for (int j = 0; j < EPT_KV; ++j) acc[j] = acc[j] * keep + w * float(c_ptr[j]);
                             }
                         }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
                     }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
             )metal";
@@ -2136,6 +2202,183 @@ inline Array run_mla_sparse_batch(const Array& q_abs, const Array& q_rope,
     return *acc_out;
 }
 
+// Parallel Split-K sparse MLA decode over up to 14 pages per independent batch
+// (<= 23 buffers), followed by fixed-order reduce so W=4 matches W=1 at 0 ULP.
+inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rope,
+                                          const Array& sink_f32, const Array& selected_ids,
+                                          const Array& positions,
+                                          const std::vector<const PagedBf16Page*>& pages,
+                                          int page_rows, int max_vis, int topk_w,
+                                          int r_kv, int rope_dim, float sm_scale) {
+    constexpr int kMaxSplitPages = 14, kCandBlock = 256;
+    const int seq = q_abs.shape(0), num_heads = q_abs.shape(1), m_sel = selected_ids.shape(1);
+    const int head_groups = (num_heads + 7) / 8;
+    const int splits_per_batch = std::max(1, (m_sel + kCandBlock - 1) / kCandBlock);
+    const int n_batches = std::max(1, static_cast<int>((pages.size() + kMaxSplitPages - 1) / kMaxSplitPages));
+    const int q_step = std::max(1, 512 / (n_batches * splits_per_batch));
+    if (seq > q_step) {
+        std::vector<Array> parts;
+        for (int q0 = 0; q0 < seq; q0 += q_step) {
+            const int q1 = std::min(seq, q0 + q_step);
+            parts.push_back(run_mla_sparse_splitk_decode(
+                mx::slice(q_abs, {q0, 0, 0}, {q1, num_heads, r_kv}),
+                mx::slice(q_rope, {q0, 0, 0}, {q1, num_heads, rope_dim}),
+                sink_f32, mx::slice(selected_ids, {q0, 0}, {q1, m_sel}),
+                mx::slice(positions, {q0}, {q1}), pages, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale));
+            mx::async_eval(parts.back());
+        }
+        return mx::concatenate(parts, 0);
+    }
+
+    static const auto splitk_kernel = vf::metal_kernel(
+        "vf_ernie55_mla_sparse_splitk",
+        indexer_detail::paged_inputs("page", 6,
+            {"q_abs", "q_rope", "selected_ids", "positions", "params", "scale"}, kMaxSplitPages),
+        {"m_out", "l_out", "acc_out"},
+        R"metal(
+        constexpr int EPT_KV = R_KV / 32, EPT_ROPE = ROPE_DIM / 32, STRIDE = R_KV + ROPE_DIM;
+        const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y, sp = threadgroup_position_in_grid.z;
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint h = hg * 8u + sg;
+        const int seq = params[0], num_heads = params[1], batch_rows = params[2];
+        const int batch_start = params[3], m_sel = params[4], topk_w = params[5], n_sp = params[6];
+        if (int(t) >= seq || int(sp) >= n_sp) return;
+        const int pos = positions[t], batch_end = batch_start + batch_rows;
+        const float sm_scale = scale[0];
+        const size_t part_idx = (size_t(t) * uint(num_heads) + h) * uint(n_sp) + sp, row_ids_base = size_t(t) * uint(m_sel);
+        auto bsearch = [&](int target) -> int {
+            int l = 0, r = topk_w;
+            while (l < r) {
+                const int mid = (l + r) >> 1, v = selected_ids[row_ids_base + uint(mid)];
+                if (v >= 0 && v < target) l = mid + 1; else r = mid;
+            }
+            return l;
+        };
+        const int lo0 = (topk_w > 0 && topk_w <= m_sel) ? bsearch(batch_start) : 0;
+        const int hi0 = (topk_w > 0 && topk_w <= m_sel) ? bsearch(batch_end) : m_sel;
+        const int cnt0 = hi0 - lo0;
+        const int near_lo = (topk_w > 0 && topk_w <= m_sel && pos >= batch_start && (pos - (m_sel - topk_w)) < batch_end) ? topk_w : m_sel;
+        const int total_cand = cnt0 + (m_sel - near_lo);
+        const int c_begin = int(sp) * 256, c_end = min(c_begin + 256, total_cand);
+
+        float qa_reg[EPT_KV], qr_reg[EPT_ROPE], acc[EPT_KV], m_run = -INFINITY, l_run = 0.0f;
+        if (int(h) < num_heads) {
+            for (int j = 0; j < EPT_KV; ++j) acc[j] = 0.0f;
+            if (c_begin < c_end) {
+                const device T* qap = q_abs + (size_t(t) * uint(num_heads) + h) * uint(R_KV) + lane * uint(EPT_KV);
+                const device T* qrp = q_rope + (size_t(t) * uint(num_heads) + h) * uint(ROPE_DIM) + lane * uint(EPT_ROPE);
+                for (int j = 0; j < EPT_KV; ++j) qa_reg[j] = float(qap[j]);
+                for (int j = 0; j < EPT_ROPE; ++j) qr_reg[j] = float(qrp[j]);
+            }
+        }
+        if (c_begin < c_end) {
+            const device bfloat* pp[14] = { page0, page1, page2, page3, page4, page5, page6, page7, page8, page9, page10, page11, page12, page13 };
+            threadgroup bfloat kv_tile[8][STRIDE];
+            threadgroup int slot_loc[8]; threadgroup uchar slot_ok[8];
+            for (int base = c_begin; base < c_end; base += 8) {
+                if (tid < 8u) {
+                    const int c = base + int(tid); int loc = -1; uchar ok = 0u;
+                    if (c < c_end) {
+                        const int gid = selected_ids[row_ids_base + uint((c < cnt0) ? (lo0 + c) : (near_lo + c - cnt0))];
+                        if (gid >= batch_start && gid < batch_end && gid <= pos) { loc = gid - batch_start; ok = 1u; }
+                    }
+                    slot_loc[tid] = loc; slot_ok[tid] = ok;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                bool any_ok = false;
+                for (int r = 0; r < 8; ++r) if (slot_ok[r]) { any_ok = true; break; }
+                if (!any_ok) { threadgroup_barrier(mem_flags::mem_threadgroup); continue; }
+                for (int idx = int(tid); idx < 8 * STRIDE; idx += 256) {
+                    const int r = idx / STRIDE;
+                    if (!slot_ok[r]) continue;
+                    const int d = idx % STRIDE, rb = slot_loc[r];
+                    kv_tile[r][d] = pp[rb / PAGE_ROWS][size_t(rb % PAGE_ROWS) * uint(STRIDE) + uint(d)];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (int(h) < num_heads) {
+                    for (int r = 0; r < 8; ++r) {
+                        if (!slot_ok[r]) continue;
+                        float dot = 0.0f;
+                        const threadgroup bfloat* cp = &kv_tile[r][lane * uint(EPT_KV)];
+                        const threadgroup bfloat* kp = &kv_tile[r][uint(R_KV) + lane * uint(EPT_ROPE)];
+                        for (int j = 0; j < EPT_KV; ++j) dot += qa_reg[j] * float(cp[j]);
+                        for (int j = 0; j < EPT_ROPE; ++j) dot += qr_reg[j] * float(kp[j]);
+                        const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                        const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                        const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
+                        m_run = m_next; l_run = l_run * keep + w;
+                        for (int j = 0; j < EPT_KV; ++j) acc[j] = acc[j] * keep + w * float(cp[j]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (int(h) < num_heads) {
+            if (lane == 0u) { m_out[part_idx] = m_run; l_out[part_idx] = l_run; }
+            device float* dst = acc_out + part_idx * uint(R_KV) + lane * uint(EPT_KV);
+            for (int j = 0; j < EPT_KV; ++j) dst[j] = acc[j];
+        }
+        )metal");
+
+    static const auto reduce_kernel = vf::metal_kernel(
+        "vf_ernie55_mla_splitk_reduce", {"sink", "m_all", "l_all", "acc_all", "params"}, {"out"},
+        R"metal(
+        constexpr int EPT_KV = R_KV / 32;
+        const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, h = hg * 8u + sg;
+        if (int(t) >= params[0] || int(h) >= params[1]) return;
+        const size_t si = size_t(t) * uint(params[1]) + h;
+        float m_run = sink[h], l_run = 1.0f, acc[EPT_KV];
+        for (int j = 0; j < EPT_KV; ++j) acc[j] = 0.0f;
+        for (int s = 0; s < params[2]; ++s) {
+            const size_t pi = si * uint(params[2]) + uint(s);
+            const float ls = l_all[pi];
+            if (ls > 0.0f) {
+                const float ms = m_all[pi], m_next = max(m_run, ms);
+                const float keep = exp(m_run - m_next), take = exp(ms - m_next);
+                m_run = m_next; l_run = l_run * keep + ls * take;
+                const device float* ap = acc_all + pi * uint(R_KV) + lane * uint(EPT_KV);
+                for (int j = 0; j < EPT_KV; ++j) acc[j] = acc[j] * keep + ap[j] * take;
+            }
+        }
+        device T* op = out + si * uint(R_KV) + lane * uint(EPT_KV);
+        const float inv_l = 1.0f / l_run;
+        for (int j = 0; j < EPT_KV; ++j) op[j] = static_cast<T>(acc[j] * inv_l);
+        )metal");
+
+    Array qa_c = mx::contiguous(q_abs), qr_c = mx::contiguous(q_rope), sel_c = mx::contiguous(selected_ids);
+    Array scale_arr = make_float32_array(&sm_scale, {1});
+    std::vector<Array> m_parts, l_parts, a_parts;
+    for (size_t p0 = 0; p0 < pages.size(); p0 += kMaxSplitPages) {
+        const size_t p_end = std::min(pages.size(), p0 + kMaxSplitPages);
+        const int b_start = static_cast<int>(p0) * page_rows;
+        int b_rows = 0;
+        std::vector<Array> bp;
+        bp.reserve(p_end - p0);
+        for (size_t p = p0; p < p_end; ++p) {
+            b_rows += std::max(0, std::min(max_vis - static_cast<int>(p) * page_rows, pages[p]->capacity_rows));
+            bp.push_back(pages[p]->rows);
+        }
+        const int32_t pvals[7] = {seq, num_heads, b_rows, b_start, m_sel, topk_w, splits_per_batch};
+        auto args = indexer_detail::bind_pages(
+            {qa_c, qr_c, sel_c, positions, make_int32_array(pvals, {7}), scale_arr}, bp, kMaxSplitPages);
+        auto res = splitk_kernel(
+            args, {{seq, num_heads, splits_per_batch}, {seq, num_heads, splits_per_batch},
+                   {seq, num_heads, splits_per_batch, r_kv}},
+            {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, splits_per_batch}, {256, 1, 1},
+            {{"T", q_abs.dtype()}, {"R_KV", r_kv}, {"ROPE_DIM", rope_dim}, {"PAGE_ROWS", page_rows}},
+            std::nullopt, false, {});
+        m_parts.push_back(std::move(res[0])); l_parts.push_back(std::move(res[1])); a_parts.push_back(std::move(res[2]));
+    }
+    Array m_all = m_parts.size() == 1 ? m_parts[0] : mx::concatenate(m_parts, 2);
+    Array l_all = l_parts.size() == 1 ? l_parts[0] : mx::concatenate(l_parts, 2);
+    Array a_all = a_parts.size() == 1 ? a_parts[0] : mx::concatenate(a_parts, 2);
+    const int32_t rvals[3] = {seq, num_heads, m_all.shape(2)};
+    return reduce_kernel({mx::contiguous(sink_f32), m_all, l_all, a_all, make_int32_array(rvals, {3})},
+                         {{seq, num_heads, r_kv}}, {q_abs.dtype()}, {seq * 256, head_groups, 1}, {256, 1, 1},
+                         {{"T", q_abs.dtype()}, {"R_KV", r_kv}}, std::nullopt, false, {})[0];
+}
+
 }  // namespace detail
 
 // Select top-K older indices in [0, max(0, pos+1-window)) and append unique recent window
@@ -2145,7 +2388,8 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
                                     const Array& iq,
                                     const Array& u,
                                     const PagedBf16Pool& index_k_pool,
-                                    const std::vector<int>& query_positions) {
+                                    const std::vector<int>& query_positions,
+                                    bool exact_lanes = true) {
     const int seq = iq.shape(0);
     if (seq == 0) {
         return mx::zeros({0, 1}, mx::int32);
@@ -2156,10 +2400,12 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
     int max_old = 0;
     int max_pos = 0;
     std::vector<int32_t> old_counts(static_cast<size_t>(seq));
+    std::vector<int32_t> q_pos_i32(static_cast<size_t>(seq));
     for (int i = 0; i < seq; ++i) {
         const int p = query_positions[static_cast<size_t>(i)];
         const int old_cnt = std::max(0, p + 1 - cfg.mla_sliding_window);
         old_counts[static_cast<size_t>(i)] = old_cnt;
+        q_pos_i32[static_cast<size_t>(i)] = p;
         max_old = std::max(max_old, old_cnt);
         max_pos = std::max(max_pos, p);
     }
@@ -2169,113 +2415,201 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
 
     const int topk = cfg.index_topk;
     const int win = cfg.mla_sliding_window;
-    const int q_chunk = 16;
+    const int topk_w = std::min(topk, max_old);
+    const int near_w = std::min(win, max_pos + 1);
+    if (max_old <= 0) {
+        std::vector<int32_t> near_buf(static_cast<size_t>(seq) * static_cast<size_t>(near_w), -1);
+        for (int i = 0; i < seq; ++i) {
+            const int p = q_pos_i32[static_cast<size_t>(i)];
+            for (int j = 0; j <= p; ++j) {
+                near_buf[static_cast<size_t>(i) * static_cast<size_t>(near_w) +
+                         static_cast<size_t>(j)] = j;
+            }
+        }
+        return detail::make_int32_array(near_buf.data(), {seq, near_w});
+    }
+
+    // Bound per-tile uint32 key buffer to <= 51.2 MiB at 200K and <= 256 MiB at 1M.
+    const int q_tile = (max_old > 100000) ? 64 : 128;
     const int page_rows = index_k_pool.page_rows();
+    const int chunk_stride = indexer_detail::kIndexerMaxPages * page_rows;
 
-    // 1. Streaming paged top-K selection over [0, old_count) in bounded query chunks.
-    Array topk_ids = mx::full({seq, 0}, -1, mx::int32);
-    if (max_old > 0) {
-        std::vector<Array> chunk_topk;
-        for (int q0 = 0; q0 < seq; q0 += q_chunk) {
-            const int qn = std::min(q_chunk, seq - q0);
-            Array iq_sub = (q0 == 0 && qn == seq)
-                               ? iq
-                               : mx::slice(iq, {q0, 0, 0}, {q0 + qn, cfg.index_n_heads, cfg.index_head_dim});
-            Array u_sub = (q0 == 0 && qn == seq)
-                              ? u
-                              : mx::slice(u, {q0, 0}, {q0 + qn, cfg.index_n_heads});
-            int chunk_max_old = 0;
-            for (int i = 0; i < qn; ++i) {
-                chunk_max_old = std::max(chunk_max_old, old_counts[static_cast<size_t>(q0 + i)]);
-            }
-            if (chunk_max_old <= 0) {
-                chunk_topk.push_back(mx::full({qn, std::min(topk, max_old)}, -1, mx::int32));
-                continue;
-            }
-            Array old_arr = detail::make_int32_array(old_counts.data() + q0, {qn});
-
-            std::optional<Array> best_keys;
-            std::optional<Array> best_ids;
-            size_t pages_since_eval = 0;
-            for (size_t p = 0; p < index_k_pool.page_count(); ++p) {
-                const int rows_p = index_k_pool.page_valid_rows(p, chunk_max_old);
-                if (rows_p <= 0) {
-                    break;
-                }
-                const int page_base = static_cast<int>(p) * page_rows;
-                Array page_k = mx::slice(index_k_pool.page_ptr(p)->rows,
-                                         {0, 0}, {rows_p, cfg.index_head_dim});
-                Array key_p = detail::indexer_page_keys(
-                    iq_sub, u_sub, page_k, old_arr, page_base);
-                Array id_base = mx::broadcast_to(
-                    mx::expand_dims(mx::arange(page_base, page_base + rows_p, mx::int32), 0),
-                    {qn, rows_p});
-                Array id_p = mx::where(
-                    mx::less(id_base, mx::expand_dims(old_arr, 1)), id_base, Array(-1, mx::int32));
-
-                if (!best_keys) {
-                    if (rows_p <= topk) {
-                        best_keys = std::move(key_p);
-                        best_ids = std::move(id_p);
-                    } else {
-                        Array part = mx::argpartition(key_p, topk, -1);
-                        Array top_loc = mx::astype(mx::slice(part, {0, 0}, {qn, topk}), mx::int32);
-                        best_keys = mx::take_along_axis(key_p, top_loc, -1);
-                        best_ids = mx::take_along_axis(id_p, top_loc, -1);
-                    }
-                } else {
-                    Array merged_keys = mx::concatenate({*best_keys, key_p}, -1);
-                    Array merged_ids = mx::concatenate({*best_ids, id_p}, -1);
-                    const int width = merged_keys.shape(1);
-                    if (width <= topk) {
-                        best_keys = std::move(merged_keys);
-                        best_ids = std::move(merged_ids);
-                    } else {
-                        Array part = mx::argpartition(merged_keys, topk, -1);
-                        Array top_loc = mx::astype(mx::slice(part, {0, 0}, {qn, topk}), mx::int32);
-                        best_keys = mx::take_along_axis(merged_keys, top_loc, -1);
-                        best_ids = mx::take_along_axis(merged_ids, top_loc, -1);
-                    }
-                }
-                if (++pages_since_eval == 16) {
-                    mx::eval({*best_keys, *best_ids});
-                    pages_since_eval = 0;
-                }
-            }
-
-            // Sort ascending while pushing -1 sentinel to the end.
-            const int inf_i32 = std::numeric_limits<int32_t>::max();
-            Array sort_in = mx::where(mx::greater_equal(*best_ids, Array(0, mx::int32)),
-                                      *best_ids, Array(inf_i32, mx::int32));
-            Array sorted = mx::sort(sort_in, -1);
-            Array clean = mx::where(mx::less(sorted, Array(inf_i32, mx::int32)),
-                                    sorted, Array(-1, mx::int32));
-            const int cur_w = clean.shape(1);
-            const int target_w = std::min(topk, max_old);
-            if (cur_w < target_w) {
-                clean = mx::concatenate(
-                    {clean, mx::full({qn, target_w - cur_w}, -1, mx::int32)}, -1);
-            }
-            mx::async_eval(clean);
-            chunk_topk.push_back(std::move(clean));
+    std::vector<Array> tile_outs;
+    for (int q0 = 0; q0 < seq; q0 += q_tile) {
+        const int qn = std::min(q_tile, seq - q0);
+        Array iq_sub = (q0 == 0 && qn == seq)
+                           ? iq
+                           : mx::slice(iq, {q0, 0, 0}, {q0 + qn, cfg.index_n_heads, cfg.index_head_dim});
+        Array u_sub = (q0 == 0 && qn == seq)
+                          ? u
+                          : mx::slice(u, {q0, 0}, {q0 + qn, cfg.index_n_heads});
+        int tile_max_old = 0;
+        for (int i = 0; i < qn; ++i) {
+            tile_max_old = std::max(tile_max_old, old_counts[static_cast<size_t>(q0 + i)]);
         }
-        topk_ids = chunk_topk.size() == 1 ? chunk_topk[0] : mx::concatenate(chunk_topk, 0);
+        Array old_arr = detail::make_int32_array(old_counts.data() + q0, {qn});
+        Array pos_arr = detail::make_int32_array(q_pos_i32.data() + q0, {qn});
+
+        if (tile_max_old <= 0) {
+            std::vector<Array> dummy{mx::full({qn, 1}, uint32_t{0xFFFFFFFFu}, mx::uint32)};
+            tile_outs.push_back(indexer_detail::radix_select_chunks(
+                dummy, old_arr, pos_arr, 1, topk, topk_w, near_w));
+            if (seq > q_tile) mx::async_eval(tile_outs.back());
+            continue;
+        }
+
+        std::vector<Array> key_chunks;
+        const size_t total_pages = index_k_pool.page_count();
+        for (size_t p0 = 0; p0 < total_pages; p0 += indexer_detail::kIndexerMaxPages) {
+            int batch_rows = 0;
+            std::vector<Array> batch_pages;
+            const size_t p_end = std::min(total_pages, p0 + indexer_detail::kIndexerMaxPages);
+            for (size_t p = p0; p < p_end; ++p) {
+                const int valid = index_k_pool.page_valid_rows(p, tile_max_old);
+                if (valid <= 0) break;
+                batch_rows += valid;
+                batch_pages.push_back(index_k_pool.page_ptr(p)->rows);
+            }
+            if (batch_rows <= 0) break;
+            const int batch_base = static_cast<int>(p0) * page_rows;
+            key_chunks.push_back(indexer_detail::score_pages_nax_or_simd(
+                iq_sub, u_sub, batch_pages, old_arr,
+                page_rows, batch_rows, batch_base, !exact_lanes));
+        }
+
+        tile_outs.push_back(indexer_detail::radix_select_chunks(
+            key_chunks, old_arr, pos_arr, chunk_stride, topk, topk_w, near_w));
+        if (seq > q_tile) mx::async_eval(tile_outs.back());
+    }
+    return tile_outs.size() == 1 ? tile_outs[0] : mx::concatenate(tile_outs, 0);
+}
+
+inline Array mla_dsa_latent_attn_from_proj(const Ernie55AttnConfig& cfg,
+                                           const Ernie55MlaDsaWeights& w,
+                                           Ernie55MlaDsaState& state,
+                                           const Array& latent_rows,
+                                           const Array& ik_had,
+                                           const Array& q_abs,
+                                           const Array& q_rope_rot,
+                                           const Array* iq_had_all,
+                                           const Array* u_all,
+                                           int start_pos,
+                                           bool exact_lanes) {
+    const int seq = q_abs.shape(0);
+    if (seq == 0) {
+        return mx::zeros({0, cfg.mla_num_attention_heads, cfg.mla_kv_lora_rank}, mx::bfloat16);
+    }
+    if (start_pos != state.total_tokens) {
+        throw std::logic_error("MLA-DSA start_pos must match state.total_tokens");
+    }
+    if (start_pos + seq > cfg.max_position_embeddings) {
+        throw std::length_error("MLA-DSA sequence exceeds max_position_embeddings");
     }
 
-    // 2. Append disjoint recent window [old_count, pos] (up to mla_sliding_window tokens).
-    const int near_width = std::min(win, max_pos + 1);
-    std::vector<int32_t> near_buf(static_cast<size_t>(seq) * static_cast<size_t>(near_width), -1);
-    for (int i = 0; i < seq; ++i) {
-        const int p = query_positions[static_cast<size_t>(i)];
-        const int old_cnt = old_counts[static_cast<size_t>(i)];
-        const int near_cnt = p + 1 - old_cnt;
-        for (int j = 0; j < near_cnt; ++j) {
-            near_buf[static_cast<size_t>(i) * static_cast<size_t>(near_width) +
-                     static_cast<size_t>(j)] = old_cnt + j;
+    state.latent_pool.append(latent_rows);
+    state.index_k_pool.append(ik_had);
+    state.total_tokens = start_pos + seq;
+
+    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(
+        cfg.mla_qk_nope_head_dim + cfg.mla_qk_rope_head_dim));
+    Array sink_f32 = w.softmax_offset_f32();
+    const int page_rows = state.latent_pool.page_rows();
+
+    auto run_seg = [&](int s0, int s1, bool dense_bypass) -> Array {
+        const int seg_len = s1 - s0;
+        Array qa_s = (s0 == 0 && s1 == seq)
+                         ? q_abs
+                         : mx::slice(q_abs, {s0, 0, 0}, {s1, cfg.mla_num_attention_heads, cfg.mla_kv_lora_rank});
+        Array qr_s = (s0 == 0 && s1 == seq)
+                         ? q_rope_rot
+                         : mx::slice(q_rope_rot, {s0, 0, 0}, {s1, cfg.mla_num_attention_heads, cfg.mla_qk_rope_head_dim});
+        std::vector<int> seg_pos(static_cast<size_t>(seg_len));
+        for (int i = 0; i < seg_len; ++i) {
+            seg_pos[static_cast<size_t>(i)] = start_pos + s0 + i;
         }
+        Array selected = mx::zeros({1, 1}, mx::int32);
+        if (!dense_bypass) {
+            Array iq_s = (s0 == 0 && s1 == seq)
+                             ? *iq_had_all
+                             : mx::slice(*iq_had_all, {s0, 0, 0}, {s1, cfg.index_n_heads, cfg.index_head_dim});
+            Array u_s = (s0 == 0 && s1 == seq)
+                            ? *u_all
+                            : mx::slice(*u_all, {s0, 0}, {s1, cfg.index_n_heads});
+            selected = select_mla_dsa_indices(cfg, iq_s, u_s, state.index_k_pool, seg_pos, exact_lanes);
+        }
+
+        if (!exact_lanes && mx::metal::is_nax_available() && seg_len >= 16 &&
+            cfg.mla_kv_lora_rank == 512 && cfg.mla_qk_rope_head_dim == 64 &&
+            qa_s.dtype() == mx::bfloat16 && qr_s.dtype() == mx::bfloat16) {
+            return mla_prefill_attention(
+                qa_s, qr_s, sink_f32, state.latent_pool, selected,
+                start_pos + s0, sm_scale, dense_bypass);
+        }
+
+        Array pos_arr = detail::make_int32_array(seg_pos.data(), {seg_len});
+        const int max_vis = start_pos + s1;
+        std::vector<const PagedBf16Page*> pages;
+        for (size_t p = 0; p < state.latent_pool.page_count(); ++p) {
+            if (state.latent_pool.page_valid_rows(p, max_vis) <= 0) break;
+            pages.push_back(state.latent_pool.page_ptr(p));
+        }
+
+        const int max_old_seg = std::max(0, max_vis - cfg.mla_sliding_window);
+        const int topk_w = dense_bypass ? 0 : std::min(cfg.index_topk, max_old_seg);
+        if (!dense_bypass && (exact_lanes || seg_len <= 16) && selected.shape(1) > 128) {
+            return detail::run_mla_sparse_splitk_decode(
+                qa_s, qr_s, sink_f32, selected, pos_arr, pages, page_rows, max_vis,
+                topk_w, cfg.mla_kv_lora_rank, cfg.mla_qk_rope_head_dim, sm_scale);
+        }
+
+        constexpr size_t kMaxBatchPages = 16;
+        std::optional<Array> m_run, l_run, acc_run;
+        Array o_lat(0.0f);
+        for (size_t p0 = 0; p0 < pages.size(); p0 += kMaxBatchPages) {
+            const bool first_b = (p0 == 0);
+            const bool last_b = (p0 + kMaxBatchPages >= pages.size());
+            const int b_start = static_cast<int>(p0) * page_rows;
+            int b_rows = 0;
+            const size_t p_end = std::min(pages.size(), p0 + kMaxBatchPages);
+            for (size_t p = p0; p < p_end; ++p) {
+                b_rows += state.latent_pool.page_valid_rows(p, max_vis);
+            }
+            std::optional<Array> m_next, l_next, acc_next;
+            Array res = detail::run_mla_sparse_batch(
+                qa_s, qr_s, sink_f32, selected, pos_arr, pages, p0, b_rows, b_start,
+                cfg.mla_kv_lora_rank, cfg.mla_qk_rope_head_dim, sm_scale,
+                dense_bypass, first_b, last_b,
+                m_run ? &*m_run : nullptr, l_run ? &*l_run : nullptr,
+                acc_run ? &*acc_run : nullptr, m_next, l_next, acc_next, topk_w);
+            if (last_b) {
+                o_lat = std::move(res);
+            } else {
+                m_run = std::move(m_next);
+                l_run = std::move(l_next);
+                acc_run = std::move(acc_next);
+            }
+        }
+        return o_lat;
+    };
+
+    const int bypass_limit = cfg.mla_max_selected();
+    if (start_pos < bypass_limit && start_pos + seq > bypass_limit) {
+        const int split = bypass_limit - start_pos;
+        return mx::concatenate({run_seg(0, split, true), run_seg(split, seq, false)}, 0);
     }
-    Array near_arr = detail::make_int32_array(near_buf.data(), {seq, near_width});
-    return topk_ids.shape(1) == 0 ? near_arr : mx::concatenate({topk_ids, near_arr}, -1);
+    return run_seg(0, seq, start_pos + seq <= bypass_limit);
+}
+
+inline Array mla_absorb_matmul(const Array& inp, const Array& proj, bool exact_lanes) {
+    if (!exact_lanes && inp.shape(0) >= 16) {
+        Array x_h = mx::transpose(
+            inp.dtype() == mx::bfloat16 ? inp : mx::astype(inp, mx::bfloat16), {1, 0, 2});
+        Array w_bf = proj.dtype() == mx::bfloat16 ? proj : mx::astype(proj, mx::bfloat16);
+        return mx::transpose(mx::matmul(x_h, w_bf), {1, 0, 2});
+    }
+    Array x_h = mx::transpose(mx::astype(inp, mx::float32), {1, 0, 2});
+    return mx::astype(mx::transpose(row_exact_matmul(x_h, proj, exact_lanes), {1, 0, 2}),
+                      mx::bfloat16);
 }
 
 // Execute MLA-DSA core attention (appending latent + index K to state, selecting sparse or
@@ -2294,197 +2628,46 @@ inline Array mla_dsa_core_attention(const Ernie55AttnConfig& cfg,
     if (seq == 0) {
         return mx::zeros({0, cfg.mla_num_attention_heads, cfg.mla_v_head_dim}, mx::bfloat16);
     }
-    if (start_pos != state.total_tokens) {
-        throw std::logic_error("MLA-DSA start_pos must match state.total_tokens");
-    }
-    if (start_pos + seq > cfg.max_position_embeddings) {
-        throw std::length_error("MLA-DSA sequence exceeds max_position_embeddings");
-    }
 
     Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
     const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.mla_qk_rope_head_dim, cfg.mla_rope_theta);
+    const Array idx_freqs = detail::plain_inv_freqs_gpu(cfg.index_rope_dim, cfg.mla_rope_theta);
 
-    // 1. Append [c_kv, k_rope] to paged latent pool.
     Array kv_a = ernie55_linear(x_bf16, w.kv_a_proj_with_mqa, exact_lanes, mx::bfloat16);
-    Array c_kv_raw = mx::slice(kv_a, {0, 0}, {seq, cfg.mla_kv_lora_rank});
-    Array k_rope_raw = mx::slice(kv_a, {0, cfg.mla_kv_lora_rank},
-                                 {seq, cfg.mla_kv_lora_rank + cfg.mla_qk_rope_head_dim});
-    Array c_kv = rms_norm(c_kv_raw, w.kv_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
+    Array c_kv = rms_norm(mx::slice(kv_a, {0, 0}, {seq, cfg.mla_kv_lora_rank}),
+                          w.kv_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array k_rope = apply_partial_rope_range(
-        k_rope_raw, plain_freqs, start_pos, 1, 0, cfg.mla_qk_rope_head_dim, true, false);
-    state.latent_pool.append(mx::concatenate({c_kv, k_rope}, -1));
+        mx::slice(kv_a, {0, cfg.mla_kv_lora_rank}, {seq, cfg.mla_kv_lora_rank + cfg.mla_qk_rope_head_dim}),
+        plain_freqs, start_pos, 1, 0, cfg.mla_qk_rope_head_dim, true, false);
+    Array latent_rows = mx::concatenate({c_kv, k_rope}, -1);
 
-    // 2. Append indexer K (LayerNorm -> NeoX RoPE on first 64 dims -> orthogonal Hadamard).
     Array ik_raw = ernie55_linear(x_bf16, w.indexer_wk, exact_lanes, mx::bfloat16);
     Array ik_norm = layer_norm(
         ik_raw, w.indexer_k_norm_weight, w.indexer_k_norm_bias, cfg.index_layer_norm_eps, mx::bfloat16);
-    const Array idx_freqs = detail::plain_inv_freqs_gpu(cfg.index_rope_dim, cfg.mla_rope_theta);
-    Array ik_rope = apply_partial_rope_range(
-        ik_norm, idx_freqs, start_pos, 1, 0, cfg.index_rope_dim, false, false);
-    Array ik_had = apply_orthogonal_hadamard(ik_rope);
-    state.index_k_pool.append(ik_had);
-    state.total_tokens = start_pos + seq;
+    Array ik_had = apply_orthogonal_hadamard(apply_partial_rope_range(
+        ik_norm, idx_freqs, start_pos, 1, 0, cfg.index_rope_dim, false, false));
 
-    // 3. Split batch if it straddles the bypass boundary (index_topk + mla_sliding_window).
-    const int bypass_limit = cfg.mla_max_selected();
-    if (start_pos < bypass_limit && start_pos + seq > bypass_limit) {
-        const int split = bypass_limit - start_pos;
-        auto [w_uk, w_uv_t] = w.decompose_kv_b(cfg);
-        (void)w_uk;
-        (void)w_uv_t;
-        auto run_segment = [&](int s0, int s1, bool dense_bypass) -> Array {
-            const int seg_len = s1 - s0;
-            Array qn_s = mx::slice(q_nope, {s0, 0, 0},
-                                   {s1, cfg.mla_num_attention_heads, cfg.mla_qk_nope_head_dim});
-            Array qr_rot_s = mx::slice(q_rope_rot, {s0, 0, 0},
-                                       {s1, cfg.mla_num_attention_heads, cfg.mla_qk_rope_head_dim});
-            Array qr_s = mx::slice(qr, {s0, 0}, {s1, cfg.mla_q_lora_rank});
-            Array x_s = mx::slice(x_bf16, {s0, 0}, {s1, cfg.hidden_size});
-
-            auto [w_uk_l, w_uv_t_l] = w.decompose_kv_b(cfg);
-            Array qn_h = mx::transpose(mx::astype(qn_s, mx::float32), {1, 0, 2});
-            Array q_abs = mx::astype(
-                mx::transpose(row_exact_matmul(qn_h, w_uk_l, exact_lanes), {1, 0, 2}),
-                mx::bfloat16);
-
-            Array selected = mx::zeros({1, 1}, mx::int32);
-            std::vector<int> seg_pos(static_cast<size_t>(seg_len));
-            for (int i = 0; i < seg_len; ++i) {
-                seg_pos[static_cast<size_t>(i)] = start_pos + s0 + i;
-            }
-            if (!dense_bypass) {
-                Array iq_raw = mx::reshape(
-                    ernie55_linear(qr_s, w.indexer_wq_b, exact_lanes, mx::bfloat16),
-                    {seg_len, cfg.index_n_heads, cfg.index_head_dim});
-                Array iq_rope = apply_partial_rope_range(
-                    iq_raw, idx_freqs, start_pos + s0, 1, 0, cfg.index_rope_dim, false, false);
-                Array iq_had = apply_orthogonal_hadamard(iq_rope);
-                const float iw_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim * cfg.index_n_heads));
-                Array u = ernie55_linear(x_s, w.indexer_weights_proj, exact_lanes, mx::float32) *
-                          Array(iw_scale, mx::float32);
-                selected = select_mla_dsa_indices(cfg, iq_had, u, state.index_k_pool, seg_pos);
-            }
-
-            Array pos_arr = detail::make_int32_array(seg_pos.data(), {seg_len});
-            Array sink_f32 = w.softmax_offset_f32();
-            const int max_vis = start_pos + s1;
-            std::vector<const PagedBf16Page*> pages;
-            for (size_t p = 0; p < state.latent_pool.page_count(); ++p) {
-                if (state.latent_pool.page_valid_rows(p, max_vis) <= 0) break;
-                pages.push_back(state.latent_pool.page_ptr(p));
-            }
-            const int page_rows = state.latent_pool.page_rows();
-            const float sm_scale = 1.0f / std::sqrt(static_cast<float>(
-                cfg.mla_qk_nope_head_dim + cfg.mla_qk_rope_head_dim));
-            constexpr size_t kMaxBatchPages = 16;
-            std::optional<Array> m_run, l_run, acc_run;
-            Array o_lat(0.0f);
-            for (size_t p0 = 0; p0 < pages.size(); p0 += kMaxBatchPages) {
-                const bool first_b = (p0 == 0);
-                const bool last_b = (p0 + kMaxBatchPages >= pages.size());
-                const int b_start = static_cast<int>(p0) * page_rows;
-                int b_rows = 0;
-                const size_t p_end = std::min(pages.size(), p0 + kMaxBatchPages);
-                for (size_t p = p0; p < p_end; ++p) {
-                    b_rows += state.latent_pool.page_valid_rows(p, max_vis);
-                }
-                std::optional<Array> m_next, l_next, acc_next;
-                Array res = detail::run_mla_sparse_batch(
-                    q_abs, qr_rot_s, sink_f32, selected, pos_arr, pages, p0, b_rows, b_start,
-                    cfg.mla_kv_lora_rank, cfg.mla_qk_rope_head_dim, sm_scale,
-                    dense_bypass, first_b, last_b,
-                    m_run ? &*m_run : nullptr, l_run ? &*l_run : nullptr,
-                    acc_run ? &*acc_run : nullptr, m_next, l_next, acc_next);
-                if (last_b) {
-                    o_lat = std::move(res);
-                } else {
-                    m_run = std::move(m_next);
-                    l_run = std::move(l_next);
-                    acc_run = std::move(acc_next);
-                }
-            }
-            Array o_lat_h = mx::transpose(mx::astype(o_lat, mx::float32), {1, 0, 2});
-            Array o_exp = mx::astype(
-                mx::transpose(row_exact_matmul(o_lat_h, w_uv_t_l, exact_lanes), {1, 0, 2}),
-                mx::bfloat16);
-            return apply_vha_postmix(o_exp, w.vha_postmix_U, w.vha_postmix_V);
-        };
-        return mx::concatenate({run_segment(0, split, true), run_segment(split, seq, false)}, 0);
-    }
-
-    const bool dense_bypass = (start_pos + seq <= bypass_limit);
     auto [w_uk, w_uv_t] = w.decompose_kv_b(cfg);
-    Array qn_h = mx::transpose(mx::astype(q_nope, mx::float32), {1, 0, 2});
-    Array q_abs = mx::astype(
-        mx::transpose(row_exact_matmul(qn_h, w_uk, exact_lanes), {1, 0, 2}),
-        mx::bfloat16);
+    Array q_abs = mla_absorb_matmul(q_nope, w_uk, exact_lanes);
 
-    std::vector<int> q_positions(static_cast<size_t>(seq));
-    for (int i = 0; i < seq; ++i) {
-        q_positions[static_cast<size_t>(i)] = start_pos + i;
-    }
-
-    Array selected = mx::zeros({1, 1}, mx::int32);
-    if (!dense_bypass) {
+    std::optional<Array> iq_had;
+    std::optional<Array> u;
+    if (start_pos + seq > cfg.mla_max_selected()) {
         Array iq_raw = mx::reshape(
             ernie55_linear(qr, w.indexer_wq_b, exact_lanes, mx::bfloat16),
             {seq, cfg.index_n_heads, cfg.index_head_dim});
-        Array iq_rope = apply_partial_rope_range(
-            iq_raw, idx_freqs, start_pos, 1, 0, cfg.index_rope_dim, false, false);
-        Array iq_had = apply_orthogonal_hadamard(iq_rope);
+        iq_had = apply_orthogonal_hadamard(apply_partial_rope_range(
+            iq_raw, idx_freqs, start_pos, 1, 0, cfg.index_rope_dim, false, false));
         const float iw_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim * cfg.index_n_heads));
-        Array u = ernie55_linear(x_bf16, w.indexer_weights_proj, exact_lanes, mx::float32) *
-                  Array(iw_scale, mx::float32);
-        selected = select_mla_dsa_indices(cfg, iq_had, u, state.index_k_pool, q_positions);
+        u = ernie55_linear(x_bf16, w.indexer_weights_proj, exact_lanes, mx::float32) *
+            Array(iw_scale, mx::float32);
     }
 
-    Array pos_arr = detail::make_int32_array(q_positions.data(), {seq});
-    Array sink_f32 = w.softmax_offset_f32();
-    const int max_vis = start_pos + seq;
-    std::vector<const PagedBf16Page*> pages;
-    for (size_t p = 0; p < state.latent_pool.page_count(); ++p) {
-        if (state.latent_pool.page_valid_rows(p, max_vis) <= 0) {
-            break;
-        }
-        pages.push_back(state.latent_pool.page_ptr(p));
-    }
+    Array o_lat = mla_dsa_latent_attn_from_proj(
+        cfg, w, state, latent_rows, ik_had, q_abs, q_rope_rot,
+        iq_had ? &*iq_had : nullptr, u ? &*u : nullptr, start_pos, exact_lanes);
 
-    const int page_rows = state.latent_pool.page_rows();
-    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(
-        cfg.mla_qk_nope_head_dim + cfg.mla_qk_rope_head_dim));
-    constexpr size_t kMaxBatchPages = 16;
-    std::optional<Array> m_run, l_run, acc_run;
-    Array o_lat(0.0f);
-
-    for (size_t p0 = 0; p0 < pages.size(); p0 += kMaxBatchPages) {
-        const bool first_b = (p0 == 0);
-        const bool last_b = (p0 + kMaxBatchPages >= pages.size());
-        const int b_start = static_cast<int>(p0) * page_rows;
-        int b_rows = 0;
-        const size_t p_end = std::min(pages.size(), p0 + kMaxBatchPages);
-        for (size_t p = p0; p < p_end; ++p) {
-            b_rows += state.latent_pool.page_valid_rows(p, max_vis);
-        }
-        std::optional<Array> m_next, l_next, acc_next;
-        Array res = detail::run_mla_sparse_batch(
-            q_abs, q_rope_rot, sink_f32, selected, pos_arr, pages, p0, b_rows, b_start,
-            cfg.mla_kv_lora_rank, cfg.mla_qk_rope_head_dim, sm_scale,
-            dense_bypass, first_b, last_b,
-            m_run ? &*m_run : nullptr, l_run ? &*l_run : nullptr,
-            acc_run ? &*acc_run : nullptr, m_next, l_next, acc_next);
-        if (last_b) {
-            o_lat = std::move(res);
-        } else {
-            m_run = std::move(m_next);
-            l_run = std::move(l_next);
-            acc_run = std::move(acc_next);
-        }
-    }
-
-    Array o_lat_h = mx::transpose(mx::astype(o_lat, mx::float32), {1, 0, 2});
-    Array o_exp = mx::astype(
-        mx::transpose(row_exact_matmul(o_lat_h, w_uv_t, exact_lanes), {1, 0, 2}),
-        mx::bfloat16);
+    Array o_exp = mla_absorb_matmul(o_lat, w_uv_t, exact_lanes);
     return apply_vha_postmix(o_exp, w.vha_postmix_U, w.vha_postmix_V);
 }
 
@@ -2503,35 +2686,6 @@ inline Array mla_dsa_output_from_mixed(const Ernie55AttnConfig& cfg,
     Array gate = mx::astype(mx::sigmoid(gate_logits), mx::bfloat16);
     Array gated = mx::multiply(o_flat, gate);
     return ernie55_linear(gated, w.o_proj, exact_lanes, mx::bfloat16);
-}
-
-inline Array mla_dsa_forward(const Ernie55AttnConfig& cfg,
-                             const Ernie55MlaDsaWeights& w,
-                             Ernie55MlaDsaState& state,
-                             const Array& x,
-                             int start_pos,
-                             bool exact_lanes = true) {
-    const int seq = x.shape(0);
-    if (seq == 0) {
-        return mx::zeros({0, cfg.hidden_size}, mx::bfloat16);
-    }
-    Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
-    Array q_a = ernie55_linear(x_bf16, w.q_a_proj, exact_lanes, mx::bfloat16);
-    Array qr = rms_norm(q_a, w.q_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-    Array q_b = ernie55_linear(qr, w.q_b_proj, exact_lanes, mx::bfloat16);
-    const int q_head_dim = cfg.mla_qk_nope_head_dim + cfg.mla_qk_rope_head_dim;
-    Array q_heads = mx::reshape(q_b, {seq, cfg.mla_num_attention_heads, q_head_dim});
-    Array q_nope = mx::slice(q_heads, {0, 0, 0},
-                             {seq, cfg.mla_num_attention_heads, cfg.mla_qk_nope_head_dim});
-    Array q_rope_raw = mx::slice(q_heads, {0, 0, cfg.mla_qk_nope_head_dim},
-                                 {seq, cfg.mla_num_attention_heads, q_head_dim});
-    const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.mla_qk_rope_head_dim, cfg.mla_rope_theta);
-    Array q_rope_rot = apply_partial_rope_range(
-        q_rope_raw, plain_freqs, start_pos, 1, 0, cfg.mla_qk_rope_head_dim, true, false);
-
-    Array o_mixed = mla_dsa_core_attention(
-        cfg, w, state, x_bf16, qr, q_nope, q_rope_rot, start_pos, exact_lanes);
-    return mla_dsa_output_from_mixed(cfg, w, o_mixed, qr, exact_lanes);
 }
 
 inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
@@ -2573,24 +2727,85 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
     Array q_rope_rot = apply_partial_rope_positions(
         q_rope_raw, plain_freqs, positions, 0, cfg.mla_qk_rope_head_dim, true, false);
 
-    std::vector<Array> lane_outs;
-    lane_outs.reserve(static_cast<size_t>(width));
+    // Hoist lane-independent KV, indexer, W_uk, and W_uv_t projections out of the lane loop.
+    const Array idx_freqs = detail::plain_inv_freqs_gpu(cfg.index_rope_dim, cfg.mla_rope_theta);
+    Array kv_a_all = ernie55_linear(x_bf16, w.kv_a_proj_with_mqa, exact_lanes, mx::bfloat16);
+    Array c_kv_all = rms_norm(mx::slice(kv_a_all, {0, 0}, {rows, cfg.mla_kv_lora_rank}),
+                              w.kv_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
+    Array k_rope_all = apply_partial_rope_positions(
+        mx::slice(kv_a_all, {0, cfg.mla_kv_lora_rank}, {rows, cfg.mla_kv_lora_rank + cfg.mla_qk_rope_head_dim}),
+        plain_freqs, positions, 0, cfg.mla_qk_rope_head_dim, true, false);
+    Array latent_all = mx::concatenate({c_kv_all, k_rope_all}, -1);
+
+    Array ik_raw_all = ernie55_linear(x_bf16, w.indexer_wk, exact_lanes, mx::bfloat16);
+    Array ik_norm_all = layer_norm(
+        ik_raw_all, w.indexer_k_norm_weight, w.indexer_k_norm_bias, cfg.index_layer_norm_eps, mx::bfloat16);
+    Array ik_had_all = apply_orthogonal_hadamard(apply_partial_rope_positions(
+        ik_norm_all, idx_freqs, positions, 0, cfg.index_rope_dim, false, false));
+
+    auto [w_uk, w_uv_t] = w.decompose_kv_b(cfg);
+    Array q_abs_all = mla_absorb_matmul(q_nope, w_uk, exact_lanes);
+
+    bool any_sparse = false;
+    const int bypass_limit = cfg.mla_max_selected();
+    for (int lane = 0; lane < width; ++lane) {
+        if (start_positions[lane] + row_counts[lane] > bypass_limit) {
+            any_sparse = true;
+            break;
+        }
+    }
+    std::optional<Array> iq_had_all;
+    std::optional<Array> u_all;
+    if (any_sparse) {
+        Array iq_raw_all = mx::reshape(
+            ernie55_linear(qr, w.indexer_wq_b, exact_lanes, mx::bfloat16),
+            {rows, cfg.index_n_heads, cfg.index_head_dim});
+        iq_had_all = apply_orthogonal_hadamard(apply_partial_rope_positions(
+            iq_raw_all, idx_freqs, positions, 0, cfg.index_rope_dim, false, false));
+        const float iw_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim * cfg.index_n_heads));
+        u_all = ernie55_linear(x_bf16, w.indexer_weights_proj, exact_lanes, mx::float32) *
+                Array(iw_scale, mx::float32);
+    }
+
+    std::vector<Array> lane_lats;
+    lane_lats.reserve(static_cast<size_t>(width));
     int begin = 0;
     for (int lane = 0; lane < width; ++lane) {
         const int end = begin + row_counts[lane];
-        Array x_l = mx::slice(x_bf16, {begin, 0}, {end, cfg.hidden_size});
-        Array qr_l = mx::slice(qr, {begin, 0}, {end, cfg.mla_q_lora_rank});
-        Array qn_l = mx::slice(q_nope, {begin, 0, 0},
-                               {end, cfg.mla_num_attention_heads, cfg.mla_qk_nope_head_dim});
-        Array qrr_l = mx::slice(q_rope_rot, {begin, 0, 0},
-                                {end, cfg.mla_num_attention_heads, cfg.mla_qk_rope_head_dim});
-        lane_outs.push_back(mla_dsa_core_attention(
-            cfg, w, *states[static_cast<size_t>(lane)], x_l, qr_l, qn_l, qrr_l,
+        const bool full = (begin == 0 && end == rows);
+        Array lat_l = full ? latent_all : mx::slice(latent_all, {begin, 0}, {end, cfg.mla_latent_stride()});
+        Array ik_l = full ? ik_had_all : mx::slice(ik_had_all, {begin, 0}, {end, cfg.index_head_dim});
+        Array qa_l = full ? q_abs_all : mx::slice(q_abs_all, {begin, 0, 0}, {end, cfg.mla_num_attention_heads, cfg.mla_kv_lora_rank});
+        Array qrr_l = full ? q_rope_rot : mx::slice(q_rope_rot, {begin, 0, 0}, {end, cfg.mla_num_attention_heads, cfg.mla_qk_rope_head_dim});
+        std::optional<Array> iq_l;
+        std::optional<Array> u_l;
+        if (any_sparse) {
+            iq_l = full ? *iq_had_all : mx::slice(*iq_had_all, {begin, 0, 0}, {end, cfg.index_n_heads, cfg.index_head_dim});
+            u_l = full ? *u_all : mx::slice(*u_all, {begin, 0}, {end, cfg.index_n_heads});
+        }
+        lane_lats.push_back(mla_dsa_latent_attn_from_proj(
+            cfg, w, *states[static_cast<size_t>(lane)], lat_l, ik_l, qa_l, qrr_l,
+            iq_l ? &*iq_l : nullptr, u_l ? &*u_l : nullptr,
             start_positions[static_cast<size_t>(lane)], exact_lanes));
         begin = end;
     }
-    Array o_mixed = lane_outs.size() == 1 ? lane_outs[0] : mx::concatenate(lane_outs, 0);
+    Array o_lat_all = lane_lats.size() == 1 ? lane_lats[0] : mx::concatenate(lane_lats, 0);
+    Array o_exp = mla_absorb_matmul(o_lat_all, w_uv_t, exact_lanes);
+    Array o_mixed = apply_vha_postmix(o_exp, w.vha_postmix_U, w.vha_postmix_V);
     return mla_dsa_output_from_mixed(cfg, w, o_mixed, qr, exact_lanes);
+}
+
+inline Array mla_dsa_forward(const Ernie55AttnConfig& cfg,
+                             const Ernie55MlaDsaWeights& w,
+                             Ernie55MlaDsaState& state,
+                             const Array& x,
+                             int start_pos,
+                             bool exact_lanes = true) {
+    if (x.shape(0) == 0) return mx::zeros({0, cfg.hidden_size}, mx::bfloat16);
+    const std::vector<Ernie55MlaDsaState*> states{&state};
+    const int sp[1] = {start_pos};
+    const int rc[1] = {x.shape(0)};
+    return mla_dsa_forward_cohort(cfg, w, states, x, sp, rc, exact_lanes);
 }
 
 inline Array mla_dsa_forward_batch(const Ernie55AttnConfig& cfg,
