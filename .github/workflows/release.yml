@@ -36,7 +36,9 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           serve=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/vf-serve/Cargo.toml | head -1)
+          proto=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/vf-harness-proto/Cargo.toml | head -1)
           [[ "$version" == "$serve" ]] || { echo "::error::Cargo.toml $version != vf-serve $serve"; exit 1; }
+          [[ "$version" == "$proto" ]] || { echo "::error::Cargo.toml $version != vf-harness-proto $proto"; exit 1; }
           if [[ -n "$RELEASE_TAG" ]]; then
             [[ "$RELEASE_TAG" == "v$version" ]] || {
               echo "::error::tag $RELEASE_TAG does not match Cargo.toml version $version"; exit 1; }

@@ -148,3 +148,4 @@ Detailed contracts and wire invariants for the serving daemon and media/context 
 - [`images.md`](./images.md) — GPU-resident `ImageFrame`, Python-free native `Real-ESRGAN` / `Real-CUGAN` super-resolution with exact halo/SE-barrier tiling, multi-dialect `MOSS-Image` `.safetensors` `FP32` static LoRA fusion (`0-ULP` pristine restoration), and block-group cooperative GPU yielding.
 - [`runtime.md`](./runtime.md) — Single-owner GPU `Coordinator`, priority scheduling, preemptive `response.interrupt` rollback, and SQLite WAL persistence.
 - [`operations.md`](./operations.md) — `vesperforge-serve` TOML configuration, unified-memory admission caps, endpoints, and deployment runbook.
+- [`vf-harness-architecture.md`](./vf-harness-architecture.md) describes the decoupled native harness architecture, tree-native session storage, bounded declarative UI protocol, and extension microkernel.

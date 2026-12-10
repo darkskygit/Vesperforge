@@ -229,13 +229,14 @@ impl Store {
             let bytes = data.len().saturating_add(wire.len());
             let mut kept_bytes = bytes;
             while let Some(key) = parent {
-                let (data, bytes): (Vec<u8>, usize) = tx
+                let (data, bytes): (Vec<u8>, i64) = tx
                     .query_row("SELECT replay, bytes FROM responses WHERE id=?1", [&key], |row| {
                         Ok((row.get(0)?, row.get(1)?))
                     })
                     .optional()
                     .map_err(storage)?
                     .ok_or_else(parent_missing)?;
+                let bytes = usize::try_from(bytes).map_err(|_| Fault::internal())?;
                 parent = decode::<StoredTurn>(&data)?.parent;
                 kept_bytes = kept_bytes.saturating_add(bytes);
                 if kept_bytes > budget {
@@ -249,14 +250,16 @@ impl Store {
             if kept_bytes > budget {
                 return Err(history_limit());
             }
+            let row_bytes = i64::try_from(bytes).map_err(|_| history_limit())?;
             tx.execute(
                 "INSERT INTO responses(id,replay,expires,weights_digest,wire,bytes,last_access)
                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![id, data, deadline, turn.weights_digest, wire, bytes, access],
+                params![id, data, deadline, turn.weights_digest, wire, row_bytes, access],
             ).map_err(storage)?;
-            let mut total: usize = tx.query_row(
+            let total_i64: i64 = tx.query_row(
                 "SELECT coalesce(sum(bytes),0) FROM responses", [], |row| row.get(0),
             ).map_err(storage)?;
+            let mut total = usize::try_from(total_i64).map_err(|_| Fault::internal())?;
             if total > budget {
                 let mut oldest = tx.prepare(
                     "SELECT rowid,bytes FROM responses WHERE last_access<?1 ORDER BY last_access,rowid",
@@ -266,7 +269,9 @@ impl Store {
                 while total > budget {
                     let row = rows.next().map_err(storage)?.ok_or_else(Fault::internal)?;
                     victims.push(row.get::<_, i64>(0).map_err(storage)?);
-                    total -= row.get::<_, usize>(1).map_err(storage)?;
+                    let victim_bytes = usize::try_from(row.get::<_, i64>(1).map_err(storage)?)
+                        .map_err(|_| Fault::internal())?;
+                    total -= victim_bytes;
                 }
                 for rowid in victims {
                     tx.execute("DELETE FROM responses WHERE rowid=?1", [rowid]).map_err(storage)?;
@@ -569,8 +574,8 @@ mod tests {
         assert_eq!(legacy["model"], "fixture");
         assert_eq!(legacy["output"], json!([{"type":"message"}]));
         let db = Connection::open(&path).unwrap();
-        let bytes: usize = db.query_row("SELECT bytes FROM responses WHERE id='legacy'", [], |row| row.get(0)).unwrap();
-        assert_eq!(bytes, replay.len());
+        let bytes: i64 = db.query_row("SELECT bytes FROM responses WHERE id='legacy'", [], |row| row.get(0)).unwrap();
+        assert_eq!(bytes, replay.len() as i64);
         db.execute("UPDATE responses SET expires=0", []).unwrap();
         assert_eq!(store.response("legacy".into()).await.unwrap_err().code, "response_not_found");
         assert_eq!(store.delete_response("legacy".into()).await.unwrap_err().code, "response_not_found");

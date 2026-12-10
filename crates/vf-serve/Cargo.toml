@@ -18,7 +18,7 @@ futures-util = "0.3"
 libc = "0.2"
 minijinja = { version = "2", features = ["json", "loop_controls"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
 self_cell = "1"
 sha2 = "0.10"
 subtle = "2"

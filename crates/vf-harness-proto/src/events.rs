@@ -1,0 +1,232 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::tree::Node;
+
+/// Lifecycle state reported for a fenced run on a branch.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPhase {
+    Running,
+    Parked,
+    Done,
+    Aborted,
+    Interrupted,
+    Failed,
+}
+
+/// Incremental server-sent event payload for browser and headless clients.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    TokenDelta {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+        epoch: u64,
+        delta: String,
+    },
+    ReasoningDelta {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+        epoch: u64,
+        delta: String,
+    },
+    NodeCommitted {
+        session_uid: String,
+        branch_id: String,
+        node: Node,
+    },
+    BranchMoved {
+        session_uid: String,
+        branch_id: String,
+        #[serde(default)]
+        head_node_id: Option<i64>,
+        rev: u64,
+    },
+    DocPatch {
+        session_uid: String,
+        scope: String,
+        plugin_id: String,
+        #[serde(default)]
+        branch_id: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+        value: Value,
+    },
+    UiRegistryUpdated {
+        view_revision: u64,
+        #[serde(default)]
+        slots: Vec<String>,
+    },
+    RunState {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+        epoch: u64,
+        phase: RunPhase,
+    },
+    Error {
+        code: String,
+        message: String,
+        #[serde(default)]
+        pointer: Option<String>,
+    },
+}
+
+/// Ordered SSE envelope carrying a monotonic change-log sequence cursor.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ServerEventEnvelope {
+    pub seq: u64,
+    pub event: ServerEvent,
+}
+
+/// Client semantic action command dispatched to mutate server-owned state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionRequest {
+    pub instance: String,
+    pub view_revision: u64,
+    pub action_id: String,
+    pub op_id: String,
+    #[serde(default)]
+    pub input: Value,
+}
+
+/// Outcome returned by the server for a semantic action command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ActionResponse {
+    Accepted {
+        op_id: String,
+        rev: u64,
+    },
+    StaleView {
+        expected_revision: u64,
+        current_revision: u64,
+    },
+    Rejected {
+        code: String,
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::NodeKind;
+    use serde_json::json;
+
+    fn must<T, E: std::fmt::Display>(res: Result<T, E>) -> T {
+        match res {
+            Ok(val) => val,
+            Err(err) => panic!("unexpected error: {err}"),
+        }
+    }
+
+    #[test]
+    fn events_and_action_roundtrip_json() {
+        let events = vec![
+            ServerEvent::TokenDelta {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                epoch: 2,
+                delta: "hello".to_owned(),
+            },
+            ServerEvent::ReasoningDelta {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                epoch: 2,
+                delta: "thinking".to_owned(),
+            },
+            ServerEvent::NodeCommitted {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                node: Node {
+                    id: 10,
+                    session_uid: "s1".to_owned(),
+                    parent_id: Some(9),
+                    gen_id: Some(1),
+                    kind: NodeKind::Assistant,
+                    call_node_id: None,
+                    call_id: None,
+                    body: "done".to_owned(),
+                    meta: None,
+                    blobs: Vec::new(),
+                    created_ms: 100,
+                },
+            },
+            ServerEvent::BranchMoved {
+                session_uid: "s1".to_owned(),
+                branch_id: "exp".to_owned(),
+                head_node_id: Some(10),
+                rev: 4,
+            },
+            ServerEvent::DocPatch {
+                session_uid: "s1".to_owned(),
+                scope: "branch".to_owned(),
+                plugin_id: "repo.check".to_owned(),
+                branch_id: Some("main".to_owned()),
+                key: Some("summary".to_owned()),
+                value: json!({ "passed": 12 }),
+            },
+            ServerEvent::UiRegistryUpdated {
+                view_revision: 5,
+                slots: vec!["render.tool:repo.check".to_owned()],
+            },
+            ServerEvent::RunState {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                epoch: 2,
+                phase: RunPhase::Done,
+            },
+            ServerEvent::Error {
+                code: "stale_view".to_owned(),
+                message: "View revision mismatch".to_owned(),
+                pointer: Some("/view_revision".to_owned()),
+            },
+        ];
+
+        for (idx, event) in events.into_iter().enumerate() {
+            let env = ServerEventEnvelope {
+                seq: idx as u64 + 1,
+                event,
+            };
+            let encoded = must(serde_json::to_string(&env));
+            let decoded: ServerEventEnvelope = must(serde_json::from_str(&encoded));
+            assert_eq!(env, decoded);
+        }
+
+        let req = ActionRequest {
+            instance: "card-7".to_owned(),
+            view_revision: 5,
+            action_id: "rerun_checks".to_owned(),
+            op_id: "op-99".to_owned(),
+            input: json!({ "filter": "unit" }),
+        };
+        let req_back: ActionRequest = must(serde_json::from_str(&must(serde_json::to_string(&req))));
+        assert_eq!(req, req_back);
+
+        let responses = [
+            ActionResponse::Accepted {
+                op_id: "op-99".to_owned(),
+                rev: 6,
+            },
+            ActionResponse::StaleView {
+                expected_revision: 5,
+                current_revision: 6,
+            },
+            ActionResponse::Rejected {
+                code: "forbidden".to_owned(),
+                message: "Read-only mode".to_owned(),
+            },
+        ];
+        for resp in responses {
+            let back: ActionResponse = must(serde_json::from_str(&must(serde_json::to_string(&resp))));
+            assert_eq!(resp, back);
+        }
+    }
+}

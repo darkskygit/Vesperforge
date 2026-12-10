@@ -656,7 +656,7 @@ async fn responses_sse_history_parallel_tools_schema_and_chat() {
         "wal"
     );
     assert_eq!(
-        sql.query_row("SELECT count(*) FROM responses", [], |r| r.get::<_, u64>(0))
+        sql.query_row("SELECT count(*) FROM responses", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         1
     );
@@ -783,7 +783,7 @@ async fn websocket_is_idle_free_and_supports_private_prewarm_and_rollback() {
     );
     assert_eq!(
         h.sql()
-            .query_row("SELECT count(*) FROM responses", [], |r| r.get::<_, u64>(0))
+            .query_row("SELECT count(*) FROM responses", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         0
     );

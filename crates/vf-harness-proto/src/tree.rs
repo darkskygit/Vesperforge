@@ -1,0 +1,195 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Session-level metadata stored for a causal conversation tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub uid: String,
+    pub workspace_root: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_branch")]
+    pub active_branch: String,
+    pub created_ms: i64,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+fn default_branch() -> String {
+    "main".to_owned()
+}
+
+/// Named branch pointer into an append-only session node tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    pub session_uid: String,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub head_node_id: Option<i64>,
+    pub rev: u64,
+    pub updated_ms: i64,
+}
+
+/// Causal node kind in the append-only conversation tree.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    System,
+    User,
+    Assistant,
+    Reasoning,
+    ToolCall,
+    ToolResult,
+    SkippedToolResult,
+    Compaction,
+    Summary,
+    PluginStatePatch,
+}
+
+/// Content-addressed blob attachment reference bound to a node slot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub slot: String,
+    pub recipe_hash: String,
+    pub content_hash: String,
+    pub mime: String,
+    pub byte_len: u64,
+}
+
+/// Immutable node entry in a session tree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub id: i64,
+    pub session_uid: String,
+    #[serde(default)]
+    pub parent_id: Option<i64>,
+    #[serde(default)]
+    pub gen_id: Option<i64>,
+    pub kind: NodeKind,
+    #[serde(default)]
+    pub call_node_id: Option<i64>,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub meta: Option<Value>,
+    #[serde(default)]
+    pub blobs: Vec<BlobRef>,
+    pub created_ms: i64,
+}
+
+/// Execution domain classification for tool intent tracking.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecClass {
+    Read,
+    FsWrite,
+    Shell,
+    Plugin,
+}
+
+/// Durable execution state recorded around external side effects.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecStatus {
+    Pending,
+    Running,
+    Committed,
+    Failed,
+    Unknown,
+}
+
+/// Tool execution ledger record capturing intent, frozen arguments, and file images.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExecRecord {
+    pub call_node_id: i64,
+    pub run_id: i64,
+    pub class: ExecClass,
+    pub status: ExecStatus,
+    #[serde(default)]
+    pub final_args: Option<Value>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub before_recipe: Option<String>,
+    #[serde(default)]
+    pub after_recipe: Option<String>,
+    #[serde(default)]
+    pub receipt_recipe: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn must<T, E: std::fmt::Display>(res: Result<T, E>) -> T {
+        match res {
+            Ok(val) => val,
+            Err(err) => panic!("unexpected error: {err}"),
+        }
+    }
+
+    #[test]
+    fn tree_dtos_roundtrip_json() {
+        let meta = SessionMeta {
+            uid: "0194f000-0000-7000-8000-000000000001".to_owned(),
+            workspace_root: "/workspace/repo".to_owned(),
+            title: "Harness prototype".to_owned(),
+            active_branch: "main".to_owned(),
+            created_ms: 1_700_000_000_000,
+            archived: false,
+        };
+        let meta_back: SessionMeta = must(serde_json::from_str(&must(serde_json::to_string(&meta))));
+        assert_eq!(meta, meta_back);
+
+        let branch = Branch {
+            session_uid: meta.uid.clone(),
+            id: "main".to_owned(),
+            name: "Main".to_owned(),
+            head_node_id: Some(42),
+            rev: 7,
+            updated_ms: 1_700_000_001_000,
+        };
+        let branch_back: Branch = must(serde_json::from_str(&must(serde_json::to_string(&branch))));
+        assert_eq!(branch, branch_back);
+
+        let node = Node {
+            id: 42,
+            session_uid: meta.uid,
+            parent_id: Some(41),
+            gen_id: Some(9),
+            kind: NodeKind::SkippedToolResult,
+            call_node_id: Some(40),
+            call_id: Some("call_c".to_owned()),
+            body: "[Skipped: user branched before execution]".to_owned(),
+            meta: Some(json!({ "is_error": true })),
+            blobs: vec![BlobRef {
+                slot: "attachment:0".to_owned(),
+                recipe_hash: "aa".repeat(32),
+                content_hash: "bb".repeat(32),
+                mime: "image/png".to_owned(),
+                byte_len: 1024,
+            }],
+            created_ms: 1_700_000_002_000,
+        };
+        let node_back: Node = must(serde_json::from_str(&must(serde_json::to_string(&node))));
+        assert_eq!(node, node_back);
+
+        let exec = ExecRecord {
+            call_node_id: 40,
+            run_id: 3,
+            class: ExecClass::FsWrite,
+            status: ExecStatus::Committed,
+            final_args: Some(json!({ "path": "src/main.rs" })),
+            file_path: Some("src/main.rs".to_owned()),
+            before_recipe: Some("cc".repeat(32)),
+            after_recipe: Some("dd".repeat(32)),
+            receipt_recipe: None,
+        };
+        let exec_back: ExecRecord = must(serde_json::from_str(&must(serde_json::to_string(&exec))));
+        assert_eq!(exec, exec_back);
+    }
+}

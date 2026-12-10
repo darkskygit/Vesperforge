@@ -1,6 +1,7 @@
 [workspace]
-members = [".", "crates/vf-serve"]
+members = [".", "crates/vf-serve", "crates/vf-harness-proto"]
 default-members = ["."]
+exclude = ["web"]
 resolver = "2"
 
 [package]
