@@ -76,6 +76,7 @@ impl Plan {
     pub const C_MOSS_D1C: Self = Self(1 << 4);
     pub const C_BAILING_PREFILL: Self = Self(1 << 5);
     pub const C_ERNIE55_PREFILL: Self = Self(1 << 6);
+    pub const C_QWEN_DFLASH_QMM: Self = Self(1 << 7);
     // K class.
     pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
     // W class.
@@ -91,11 +92,15 @@ impl Plan {
     pub const FAST_MASK: Self = Self(0x7f00_0000);
     /// Knobs that may only act in decode. Prefill always keeps a clean exact frontier.
     pub const DECODE_ONLY: Self = Self(
-        Self::K_MASK.0 | Self::W_MASK.0 | Self::C_QWEN_WIDE_M4.0 | Self::C_FLASH_WIDE_QMV.0,
+        Self::K_MASK.0
+            | Self::W_MASK.0
+            | Self::C_QWEN_WIDE_M4.0
+            | Self::C_FLASH_WIDE_QMV.0
+            | Self::C_QWEN_DFLASH_QMM.0,
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 12] = [
+    pub const KNOWN: [(Self, &'static str); 13] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
@@ -103,6 +108,7 @@ impl Plan {
         (Self::C_MOSS_D1C, "C_MOSS_D1C"),
         (Self::C_BAILING_PREFILL, "C_BAILING_PREFILL"),
         (Self::C_ERNIE55_PREFILL, "C_ERNIE55_PREFILL"),
+        (Self::C_QWEN_DFLASH_QMM, "C_QWEN_DFLASH_QMM"),
         (Self::K_QWEN_KV_Q8, "K_QWEN_KV_Q8"),
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
@@ -116,6 +122,11 @@ impl Plan {
 
     pub const fn is_exact(self) -> bool {
         self.0 == 0
+    }
+
+    /// DFlash2 accepts exact verification and the dedicated Qwen27 projection experiment.
+    pub fn allows_dflash2(self, kind: ModelKind) -> bool {
+        self.is_exact() || (kind == ModelKind::Qwen27 && self == Self::C_QWEN_DFLASH_QMM)
     }
 
     pub const fn contains(self, other: Self) -> bool {
@@ -485,6 +496,30 @@ impl VfHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dflash2_qmm_is_decode_only_and_limited_to_qwen27() {
+        let plan = Plan::C_QWEN_DFLASH_QMM;
+        assert_eq!(plan.bits(), 0x80);
+        assert_eq!(plan.validate(), Ok(plan));
+        assert_eq!(plan.names(), ["C_QWEN_DFLASH_QMM"]);
+        assert!(Plan::DECODE_ONLY.contains(plan));
+        assert_eq!(plan.for_prefill(), Plan::EXACT);
+        assert_eq!(plan.for_decode(), plan);
+        for width in 1..=4 {
+            assert_eq!(plan.for_decode_width(width), plan);
+        }
+
+        assert!(plan.allows_dflash2(ModelKind::Qwen27));
+        for kind in [ModelKind::Qwen27, ModelKind::FlashNext, ModelKind::Qwen4Moe35B] {
+            assert!(Plan::EXACT.allows_dflash2(kind));
+            assert!(!Plan::K_QWEN_KV_Q8.allows_dflash2(kind));
+            assert!(!Plan::C_QWEN_WIDE_M4.allows_dflash2(kind));
+            assert!(!(plan | Plan::K_QWEN_KV_Q8).allows_dflash2(kind));
+        }
+        assert!(!plan.allows_dflash2(ModelKind::FlashNext));
+        assert!(!plan.allows_dflash2(ModelKind::Qwen4Moe35B));
+    }
     use std::collections::HashMap;
 
     #[test]
@@ -536,12 +571,17 @@ mod tests {
         let plan = Plan::C_TF32_PREFILL
             | Plan::C_QWEN_WIDE_M4
             | Plan::C_FLASH_WIDE_QMV
+            | Plan::C_QWEN_DFLASH_QMM
             | Plan::K_QWEN_KV_Q8
             | Plan::W_HOT_HI6
             | Plan::FAST_MOSS_NEWTON_SKIP;
         assert_eq!(
             Plan::DECODE_ONLY,
-            Plan(Plan::K_MASK.0 | Plan::W_MASK.0 | Plan::C_QWEN_WIDE_M4.0 | Plan::C_FLASH_WIDE_QMV.0)
+            Plan::K_MASK
+                | Plan::W_MASK
+                | Plan::C_QWEN_WIDE_M4
+                | Plan::C_FLASH_WIDE_QMV
+                | Plan::C_QWEN_DFLASH_QMM
         );
         assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::FAST_MOSS_NEWTON_SKIP);
         assert_eq!(Plan::C_QWEN_WIDE_M4.for_prefill(), Plan::EXACT);

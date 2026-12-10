@@ -456,6 +456,14 @@ impl TextError {
         self.interrupted
     }
 
+    /// A DFlash2 step can fail in the verify trunk or its plain decode path.
+    pub fn is_dflash2_nonfinite(&self) -> bool {
+        matches!(
+            self.message.as_str(),
+            "non-finite MTP verification logits" | "non-finite text logits"
+        )
+    }
+
     pub(crate) fn other(message: String) -> Self {
         Self { kind: TextErrorKind::Other, message, interrupted: false }
     }
@@ -921,6 +929,14 @@ impl StreamingWeights {
             }
             _ => Ok(()),
         }
+    }
+}
+
+fn dflash2_batch_plan(mut plans: impl Iterator<Item = Plan>) -> Plan {
+    if plans.any(Plan::is_exact) {
+        Plan::EXACT
+    } else {
+        Plan::C_QWEN_DFLASH_QMM
     }
 }
 
@@ -3550,9 +3566,9 @@ impl TextModel {
                     "Qwen27 DFlash2 batch lane requires a ready armed draft".into(),
                 ));
             }
-            if !session.plan.is_exact() {
+            if !session.plan.allows_dflash2(self.kind) {
                 return Err(TextError::other(
-                    "DFlash2 verification requires an exact precision plan".into(),
+                    "unsupported precision plan for Qwen27 DFlash2 verification".into(),
                 ));
             }
             if *max_rows < 2 {
@@ -3598,6 +3614,8 @@ impl TextModel {
             };
             lanes.len()
         ];
+        // A shared trunk must preserve the exact trajectory of any exact lane.
+        let plan = dflash2_batch_plan(lanes.iter().map(|(session, _, _)| session.plan.for_decode()));
         for (session, _, _) in lanes.iter_mut() {
             session.ready = false;
         }
@@ -3605,6 +3623,7 @@ impl TextModel {
             vf_text_dflash2_verify_qwen27_batch(
                 inputs.as_ptr(),
                 inputs.len(),
+                plan.bits(),
                 steps.as_mut_ptr(),
                 err,
                 cap,
@@ -5267,9 +5286,9 @@ impl TextSession<'_> {
                 "the model was loaded without an external DFlash2 draft".into(),
             ));
         }
-        if !self.plan.is_exact() {
+        if !self.plan.allows_dflash2(self.model.kind) {
             return Err(TextError::other(
-                "DFlash2 drafting requires an exact precision plan".into(),
+                "unsupported precision plan for DFlash2 drafting".into(),
             ));
         }
         native_call(|err, cap| unsafe { vf_text_session_dflash2_enable(self.native.as_ptr(), err, cap) })
@@ -5318,6 +5337,11 @@ impl TextSession<'_> {
 
     /// Run one DFlash2 verification step (falling back cleanly to plain 1-token decode when unarmed).
     pub fn dflash2_verify_step(&mut self, token: u32, max_rows: usize) -> Result<DFlash2Step, TextError> {
+        if !self.plan.allows_dflash2(self.model.kind) {
+            return Err(TextError::other(
+                "unsupported precision plan for DFlash2 verification".into(),
+            ));
+        }
         if !self.ready {
             return Err(TextError::other(
                 "prefill is required before DFlash2 verification".into(),
@@ -5345,6 +5369,7 @@ impl TextSession<'_> {
                 token,
                 self.next_position,
                 budget as u32,
+                self.plan.for_decode().bits(),
                 tokens.as_mut_ptr(),
                 MTP_VERIFY_ROWS,
                 &mut count,
@@ -6873,6 +6898,7 @@ unsafe extern "C" {
         tok0: u32,
         position: i32,
         remaining_budget: u32,
+        plan: u32,
         out_tokens: *mut u32,
         out_capacity: usize,
         out_count: *mut usize,
@@ -6883,6 +6909,7 @@ unsafe extern "C" {
     fn vf_text_dflash2_verify_qwen27_batch(
         lanes: *const NativeDFlash2BatchLane,
         count: usize,
+        plan: u32,
         steps: *mut NativeDFlash2BatchStep,
         error: *mut c_char,
         capacity: usize,
@@ -7254,6 +7281,22 @@ pub(crate) static CACHE_LIMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dflash2_batch_plan_protects_exact_sessions() {
+        let exact = Plan::EXACT;
+        let qmm = Plan::C_QWEN_DFLASH_QMM;
+        for (plans, expected) in [
+            (&[exact][..], exact),
+            (&[exact, exact][..], exact),
+            (&[exact, qmm][..], exact),
+            (&[qmm, exact, qmm][..], exact),
+            (&[qmm][..], qmm),
+            (&[qmm, qmm][..], qmm),
+        ] {
+            assert_eq!(dflash2_batch_plan(plans.iter().copied()), expected);
+        }
+    }
 
     // Geometry and representative affine overrides from mlx-community's oQ4e-mtp
     // config at 1818a053e7a73515b84be7661dd628c4db7e375f.

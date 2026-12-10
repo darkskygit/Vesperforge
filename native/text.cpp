@@ -8191,7 +8191,7 @@ extern "C" int vf_text_session_dflash2_propose(
 }
 
 extern "C" int vf_text_session_dflash2_verify_step(
-    void* handle, uint32_t tok0, int32_t position, uint32_t remaining_budget,
+    void* handle, uint32_t tok0, int32_t position, uint32_t remaining_budget, uint32_t plan,
     uint32_t* out_tokens, size_t out_capacity, size_t* out_count, bool* out_next_armed,
     char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
@@ -8199,7 +8199,11 @@ extern "C" int vf_text_session_dflash2_verify_step(
             throw std::invalid_argument("invalid DFlash2 verify step arguments");
         }
         auto& session = *static_cast<vf::Session*>(handle);
-        vf::precision::Scope scope(vf::call_context(&session.model, vf::precision::exact,
+        if (plan != vf::precision::exact &&
+            (!session.model.dense_27b || plan != vf::precision::c_qwen_dflash_qmm)) {
+            throw std::invalid_argument("unsupported precision plan for DFlash2 verification");
+        }
+        vf::precision::Scope scope(vf::call_context(&session.model, plan,
                                                     vf::precision::Phase::decode, nullptr, 0));
         std::vector<uint32_t> committed;
         bool next_armed = false;
@@ -8224,11 +8228,14 @@ extern "C" int vf_text_session_dflash2_verify_step(
 }
 
 extern "C" int vf_text_dflash2_verify_qwen27_batch(
-    const vf::DFlash2BatchLane* lanes, size_t count, vf::DFlash2BatchStep* steps,
+    const vf::DFlash2BatchLane* lanes, size_t count, uint32_t plan, vf::DFlash2BatchStep* steps,
     char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         const auto* model = lanes && count > 0 && lanes[0].session ? &lanes[0].session->model : nullptr;
-        vf::precision::Scope scope(vf::call_context(model, vf::precision::exact,
+        if (plan != vf::precision::exact && plan != vf::precision::c_qwen_dflash_qmm) {
+            throw std::invalid_argument("unsupported precision plan for Qwen27 DFlash2 verification");
+        }
+        vf::precision::Scope scope(vf::call_context(model, plan,
                                                     vf::precision::Phase::decode, nullptr, 0));
         vf::verify_qwen27_dflash2_lanes({lanes, count}, {steps, count});
     });

@@ -31,6 +31,7 @@ inline constexpr Plan c_glm_indexed_nax_long = 1u << 3;
 inline constexpr Plan c_moss_d1c = 1u << 4;
 inline constexpr Plan c_bailing_prefill = 1u << 5;
 inline constexpr Plan c_ernie55_prefill = 1u << 6;
+inline constexpr Plan c_qwen_dflash_qmm = 1u << 7;
 // K class: cache shadows. Decode only.
 inline constexpr Plan k_qwen_kv_q8 = 1u << 8;
 // W class: hot weight overlays. Decode only.
@@ -44,11 +45,11 @@ inline constexpr Plan c_mask = 0x0000'00ffu;
 inline constexpr Plan k_mask = 0x0000'0f00u;
 inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan fast_mask = 0x7f00'0000u;
-inline constexpr Plan decode_only = k_mask | w_mask | c_qwen_wide_m4 | c_flash_wide_qmv;
+inline constexpr Plan decode_only = k_mask | w_mask | c_qwen_wide_m4 | c_flash_wide_qmv | c_qwen_dflash_qmm;
 inline constexpr Plan prefill_only = c_bailing_prefill | c_ernie55_prefill;
 inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv |
     c_glm_indexed_nax_long | c_moss_d1c | c_bailing_prefill | c_ernie55_prefill |
-    k_qwen_kv_q8 | w_hot_hi6 | w_hot_hi5 | w_hot_hi4 | fast_moss_newton_skip;
+    c_qwen_dflash_qmm | k_qwen_kv_q8 | w_hot_hi6 | w_hot_hi5 | w_hot_hi4 | fast_moss_newton_skip;
 
 inline void check(Plan plan) {
     if ((plan & ~known) != 0) {

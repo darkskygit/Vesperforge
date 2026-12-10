@@ -590,6 +590,66 @@ void iq4_nl_embed_zero_copy_and_stop_first_draft_cases() {
     std::printf("Driver IQ4_NL embed_tokens zero-copy and stop-at-draft[0] guards, 0 bit differences\n");
 }
 
+void verify_projection_plan_case() {
+    Fixture fixture;
+    fixture.weights.pair_exact_four = true;
+    const auto draft = fixture.draft_model();
+    Driver driver(fixture.weights, fixture.layers, fixture.rotary, draft);
+    Fixture::Caches initial;
+    const auto [anchor, tap] = fixture.serial(initial, 2, 0);
+    auto initial_draft = draft.create_state();
+    draft.commit_context(initial_draft, tap, 0);
+
+    auto exact_cache = initial;
+    const auto [exact_token, exact_tap] = fixture.serial(exact_cache, anchor, 1);
+    auto exact_draft = initial_draft;
+    draft.commit_context(exact_draft, exact_tap, 1);
+
+    constexpr uint64_t projections = 16;
+    for (const int rows : {4, steps}) {
+        for (const auto plan : {precision::exact, precision::c_qwen_dflash_qmm}) {
+            precision::Context context;
+            context.plan = plan;
+            context.routing.row_exact_qmv = precision::Override::enabled;
+            const precision::Scope scope(context);
+            const bool exact = plan == precision::exact;
+            auto cache = initial;
+            auto state = initial_draft;
+            dflash2::DFlash2Proposal proposal;
+            proposal.draft_tokens.assign(rows - 1, 2);
+            const std::array<Driver::Lane, 1> lane{{{
+                cache, anchor, proposal, 1, [](uint32_t) { return true; }, state,
+            }}};
+
+            const auto row_calls = row_exact_qmv::calls[rows];
+            const auto stock_calls = dense_stock_m4_projection_calls;
+            const auto result = driver.verify(lane, rows);
+            require(row_exact_qmv::calls[rows] - row_calls == (exact ? projections : 0),
+                    "verify projection route must select all row-exact projections or none");
+            if (rows == 4) {
+                require(dense_stock_m4_projection_calls - stock_calls == (exact ? 0 : projections),
+                        "stock verify must reach quantized_matmul for every projection");
+            }
+            require(!result[0].nonfinite && result[0].tokens.size() == 1 && result[0].stopped &&
+                    cache[1].length == 2 && state.next_pos == 2, "verify must retain just the terminal row");
+            if (exact) {
+                require(result[0].tokens[0] == exact_token, "exact verify token");
+                compare_cache(cache, exact_cache, "explicit exact verify");
+                compare_draft(state, exact_draft, "explicit exact verify");
+            }
+
+            cache = initial;
+            state = initial_draft;
+            proposal.draft_tokens.back() = vocab - 1;
+            const auto rejected = driver.verify(lane, rows);
+            require(rejected[0].nonfinite && rejected[0].tokens.empty(), "poisoned verify must reject the block");
+            compare_cache(cache, initial, "non-finite verify rollback");
+            compare_draft(state, initial_draft, "non-finite verify rollback");
+        }
+    }
+    std::printf("Verify plans: R4 exact/stock 16 projections each, R8 exact/stock finite and rollback\n");
+}
+
 void driver_cases() {
     Fixture fixture;
     const auto draft = fixture.draft_model();
@@ -712,6 +772,7 @@ int main() {
         qmv_cases();
         sdpa_cases();
         driver_cases();
+        verify_projection_plan_case();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

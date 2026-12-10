@@ -417,8 +417,8 @@ private:
     }
 
     Array delta_rows(const std::string& name, const Array& input, std::span<const Lane> lanes,
-                     size_t layer, int rows, std::span<DeltaMark> saved) const {
-        auto projected = attention_detail::delta_inputs(weights_, name, input, true);
+                     size_t layer, int rows, std::span<DeltaMark> saved, bool exact_lanes) const {
+        auto projected = attention_detail::delta_inputs(weights_, name, input, exact_lanes);
         std::array<AttentionCache*, qwen27_pair_sdpa::max_lanes> caches{};
         for (size_t n = 0; n < lanes.size(); ++n) {
             caches[n] = &lanes[n].caches[layer].delta;
@@ -525,55 +525,60 @@ private:
         const size_t marks_per_layer = lanes.size() * (rows - 1);
         std::vector<DeltaMark> saved(layers_.size() * marks_per_layer);
         std::vector<std::optional<Array>> taps(draft_.config.target_layer_ids.size());
-        auto scope = precision::current();
-        scope.default_row_exact_qmv = true;
-        const precision::Scope exact(scope);
-
-        auto x = weights_.embedding(ids, embedding_name_);
-        if (x.dtype() != mx::bfloat16 || x.ndim() != 2 || x.shape(1) != draft_.config.hidden_size) {
-            throw std::invalid_argument("Qwen27 DFlash2 target embeddings must match the BF16 trunk");
-        }
-        constexpr int eval_group = 8;
-        qwen35::DecodeEvaluation pending(eval_group, layers_.size(), lanes.size());
-        for (size_t layer = 0; layer < layers_.size(); ++layer) {
-            const auto& [prefix, linear] = layers_[layer];
-            x = qwen35::block_with_attention(weights_, prefix, x, [&](const Array& input) {
-                if (linear) {
-                    const auto name = prefix + ".linear_attn";
-                    auto out = delta_rows(name, input, lanes, layer, rows,
-                        std::span(saved).subspan(layer * marks_per_layer, marks_per_layer));
-                    return weights_.linear(out, name + ".out_proj", true);
-                }
-                const auto name = prefix + ".self_attn";
-                std::array<qwen35::Cache*, qwen27_pair_sdpa::max_lanes> caches{};
-                for (size_t n = 0; n < lanes.size(); ++n) {
-                    caches[n] = &lanes[n].caches[layer];
-                }
-                auto state = qwen35::full_state_rows_batch(weights_, name,
-                    qwen35::full_inputs(weights_, name, input, true), positions,
-                    {caches.data(), lanes.size()}, rows, rotary_);
-                return weights_.linear(state, name + ".o_proj", true);
-            }, true);
-            for (size_t n = 0; n < taps.size(); ++n) {
-                if (draft_.config.target_layer_ids[n] == static_cast<int>(layer)) {
-                    taps[n] = x;
-                    pending.keep(x);
-                }
-            }
-            for (const auto& lane : lanes) pending.keep(lane.caches[layer]);
-            if (layers_.size() > eval_group) pending.submit(layer + 1, x);
-        }
         const int vocab = draft_.config.vocab_size;
         const bool greedy = std::all_of(lanes.begin(), lanes.end(),
                                         [](const Lane& lane) { return lane.temperature == 0.0f; });
-        const Array readout = [&] {
-            auto scores = weights_.linear(qwen35::norm(weights_, x, qwen35::norm_name), head_name_, true);
-            return greedy ? verify_readout(scores) : mx::contiguous(mx::astype(scores, mx::float32));
+        const std::pair<Array, Array> trunk = [&] {
+            const bool exact_lanes = !precision::current().has(precision::c_qwen_dflash_qmm);
+            auto context = precision::current();
+            context.default_row_exact_qmv = exact_lanes;
+            const precision::Scope scope(context);
+
+            auto x = weights_.embedding(ids, embedding_name_);
+            if (x.dtype() != mx::bfloat16 || x.ndim() != 2 || x.shape(1) != draft_.config.hidden_size) {
+                throw std::invalid_argument("Qwen27 DFlash2 target embeddings must match the BF16 trunk");
+            }
+            constexpr int eval_group = 8;
+            qwen35::DecodeEvaluation pending(eval_group, layers_.size(), lanes.size());
+            for (size_t layer = 0; layer < layers_.size(); ++layer) {
+                const auto& [prefix, linear] = layers_[layer];
+                x = qwen35::block_with_attention(weights_, prefix, x, [&](const Array& input) {
+                    if (linear) {
+                        const auto name = prefix + ".linear_attn";
+                        auto out = delta_rows(name, input, lanes, layer, rows,
+                            std::span(saved).subspan(layer * marks_per_layer, marks_per_layer), exact_lanes);
+                        return weights_.linear(out, name + ".out_proj", exact_lanes);
+                    }
+                    const auto name = prefix + ".self_attn";
+                    std::array<qwen35::Cache*, qwen27_pair_sdpa::max_lanes> caches{};
+                    for (size_t n = 0; n < lanes.size(); ++n) {
+                        caches[n] = &lanes[n].caches[layer];
+                    }
+                    auto state = qwen35::full_state_rows_batch(weights_, name,
+                        qwen35::full_inputs(weights_, name, input, exact_lanes), positions,
+                        {caches.data(), lanes.size()}, rows, rotary_);
+                    return weights_.linear(state, name + ".o_proj", exact_lanes);
+                }, exact_lanes);
+                for (size_t n = 0; n < taps.size(); ++n) {
+                    if (draft_.config.target_layer_ids[n] == static_cast<int>(layer)) {
+                        taps[n] = x;
+                        pending.keep(x);
+                    }
+                }
+                for (const auto& lane : lanes) pending.keep(lane.caches[layer]);
+                if (layers_.size() > eval_group) pending.submit(layer + 1, x);
+            }
+            Array readout = [&] {
+                auto scores = weights_.linear(qwen35::norm(weights_, x, qwen35::norm_name), head_name_, exact_lanes);
+                return greedy ? verify_readout(scores) : mx::contiguous(mx::astype(scores, mx::float32));
+            }();
+            std::vector<Array> features;
+            for (const auto& tap : taps) features.push_back(*tap);
+            auto tap_concat = mx::concatenate(std::move(features), 1);
+            pending.finish(readout, tap_concat);
+            return std::pair{std::move(readout), std::move(tap_concat)};
         }();
-        std::vector<Array> features;
-        for (const auto& tap : taps) features.push_back(*tap);
-        auto tap_concat = mx::concatenate(std::move(features), 1);
-        pending.finish(readout, tap_concat);
+        const auto& [readout, tap_concat] = trunk;
 
         std::vector<Result> results;
         results.reserve(lanes.size());

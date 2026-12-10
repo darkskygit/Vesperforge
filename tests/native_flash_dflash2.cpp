@@ -1230,7 +1230,7 @@ void test_dflash2_c_ffi_smoke(void* model_handle) {
     size_t out_count = 0;
     bool next_armed = false;
     CHECK(vf_text_session_dflash2_verify_step(
-              sess_handle, seed_tok, prompt_len, 16,
+              sess_handle, seed_tok, prompt_len, 16, vf::precision::exact,
               out_toks, 8, &out_count, &next_armed, err, sizeof(err)) == 0,
           "vf_text_session_dflash2_verify_step failed: %s", err);
     CHECK(out_count >= 1 && out_count <= 8, "verify_step must commit 1..8 tokens");

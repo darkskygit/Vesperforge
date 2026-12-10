@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::moss_lora::{Sha256, hex_sha256};
+use crate::precision::Plan;
 
 const MAX_SAFETENSORS_HEADER: usize = 100_000_000;
 const QUANT_GROUP_SIZE: usize = 64;
@@ -365,6 +366,8 @@ pub struct ExternalDraftReceipt {
     #[serde(default)]
     pub sentinel_disabled_steps: u64,
     pub lossless_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_plan: Option<String>,
     pub output_tokens_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_output_tokens_sha256: Option<String>,
@@ -394,6 +397,8 @@ impl ExternalDraftReceipt {
         _committed_tokens: u64,
         sentinel_disabled_steps: u64,
         output_tokens: &[u32],
+        sampling_active: bool,
+        plan: Plan,
     ) -> Self {
         // Verify steps commit `1 + accepted_in_step`, whereas sentinel fallback emits plain rows.
         // Keep `committed_tokens` scoped to verify steps so conservation bounds hold cleanly.
@@ -406,6 +411,12 @@ impl ExternalDraftReceipt {
             (reported_committed as f64) / (verify_steps as f64)
         } else {
             0.0
+        };
+        let decode_plan = plan.for_decode();
+        let lossless_mode = match (decode_plan.is_exact(), sampling_active) {
+            (true, false) => "greedy_0ulp_certified",
+            (true, true) => "stochastic_unbiased_certified",
+            (false, _) => "lossy_plan_verify",
         };
         Self {
             enabled: true,
@@ -424,7 +435,9 @@ impl ExternalDraftReceipt {
             committed_tokens: reported_committed,
             mean_acceptance_length,
             sentinel_disabled_steps,
-            lossless_mode: "greedy_0ulp_certified".to_string(),
+            lossless_mode: lossless_mode.into(),
+            verify_plan: (!decode_plan.is_exact())
+                .then(|| format!("{:#x} ({})", decode_plan.bits(), decode_plan.names().join("|"))),
             output_tokens_sha256: hash_output_tokens_sha256(output_tokens),
             baseline_output_tokens_sha256: None,
         }
@@ -1392,6 +1405,7 @@ mod tests {
             mean_acceptance_length: 4918.0 / 1024.0,
             sentinel_disabled_steps: 0,
             lossless_mode: "greedy_0ulp_certified".into(),
+            verify_plan: None,
             output_tokens_sha256: hash_output_tokens_sha256(&[10, 20, 30]),
             baseline_output_tokens_sha256: Some(hash_output_tokens_sha256(&[10, 20, 30])),
         };
@@ -1500,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn external_draft_receipt_zero_verify_steps_enforces_zero_committed() {
+    fn external_draft_receipt_reports_commit_counts_and_verify_mode() {
         let dir = temp_dir("receipt-zero");
         let cfg_val = mini_config_json();
         let cfg = DFlash2Config::from_json(&cfg_val).unwrap();
@@ -1519,10 +1533,29 @@ mod tests {
             9,
             3,
             &[1, 2, 3],
+            false,
+            Plan::EXACT,
         );
         assert_eq!(receipt.verify_steps, 0);
         assert_eq!(receipt.committed_tokens, 0);
         assert_eq!(receipt.mean_acceptance_length, 0.0);
+
+        let candidate = Plan::C_QWEN_DFLASH_QMM;
+        for (plan, sampled, expected_mode, expected_plan) in [
+            (Plan::EXACT, false, "greedy_0ulp_certified", None),
+            (Plan::EXACT, true, "stochastic_unbiased_certified", None),
+            (candidate, false, "lossy_plan_verify", Some("0x80 (C_QWEN_DFLASH_QMM)")),
+            (candidate, true, "lossy_plan_verify", Some("0x80 (C_QWEN_DFLASH_QMM)")),
+        ] {
+            let receipt = ExternalDraftReceipt::from_run(
+                &manifest, DraftQuant::Q4, 1_000_000, 1, 7, 0, 1, 0, &[1], sampled, plan,
+            );
+            assert_eq!(receipt.lossless_mode, expected_mode);
+            assert_eq!(receipt.verify_plan.as_deref(), expected_plan);
+            let encoded = serde_json::to_value(&receipt).unwrap();
+            assert_eq!(encoded.get("verify_plan").and_then(Value::as_str), expected_plan);
+            assert_eq!(serde_json::from_value::<ExternalDraftReceipt>(encoded).unwrap(), receipt);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

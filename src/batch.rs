@@ -662,6 +662,14 @@ fn resolve_batch_sampling(
     }
 }
 
+fn plan_for_batch_lane(plan: Plan, use_external_draft: bool) -> Plan {
+    if use_external_draft {
+        plan
+    } else {
+        plan.without(Plan::C_QWEN_DFLASH_QMM)
+    }
+}
+
 fn admit<'model>(
     model: &'model TextModel,
     chat: &Chat,
@@ -771,20 +779,34 @@ fn admit<'model>(
     let mut session = model
         .session(context)
         .map_err(|err| ("context_limit", err.to_string()))?;
-    let plan = text_engine::lane_plan(
-        model.kind(),
-        model.mtp_loaded() || model.dflash2_loaded(),
-        mode,
-        context,
-        max_width,
-    );
+    let use_external_draft = model.dflash2_loaded() && !special;
+    let plan = if use_external_draft {
+        let plan = precision::try_resolve(mode, model.kind(), context, 1)
+            .map_err(|err| ("precision_plan", err))?;
+        if !plan.allows_dflash2(model.kind()) {
+            return Err((
+                "precision_plan",
+                format!("--draft-model does not support precision plan {plan:?} for {:?}", model.kind()),
+            ));
+        }
+        plan
+    } else {
+        text_engine::lane_plan(
+            model.kind(),
+            model.mtp_loaded() || model.dflash2_loaded(),
+            mode,
+            context,
+            max_width,
+        )
+    };
+    let plan = plan_for_batch_lane(plan, use_external_draft);
     session.set_precision_mode(mode);
     session
         .set_plan(plan)
         .map_err(|err| ("precision_plan", err.to_string()))?;
     // An MTP verification whose row 0 is terminal commits only row 0 (the S1 frontier).
     session.set_stop_ids(&terminal);
-    if model.dflash2_loaded() && !special && plan.is_exact() {
+    if use_external_draft {
         session
             .enable_dflash2()
             .map_err(|err| ("dflash2", err.to_string()))?;
@@ -878,6 +900,8 @@ struct Stats {
     dflash2_accepted: u64,
     dflash2_committed: u64,
     dflash2_sentinel_disabled_steps: u64,
+    dflash2_verify_plan: Plan,
+    dflash2_sampling_active: bool,
     dflash2_output_streams: Vec<(u64, Vec<u32>)>,
 }
 
@@ -1110,6 +1134,7 @@ impl<'a, 'model> Run<'a, 'model> {
                 self.stats.dflash2_accepted += df.accepted;
                 self.stats.dflash2_committed += df.committed;
                 self.stats.dflash2_sentinel_disabled_steps += df.sentinel_disabled_steps;
+                self.stats.dflash2_sampling_active |= df.verify_steps > 0 && core.spec.temperature > 0.0;
                 self.stats.dflash2_output_streams.push((admit_seq, generation.ids.clone()));
             }
         }
@@ -1516,7 +1541,7 @@ fn decode_tick<'model>(
     for slot in sampled {
         decode_sampled(slots, slot, run)?;
     }
-    if model.dflash2_loaded() && plan.is_exact() && !run.observe_margins {
+    if model.dflash2_loaded() && plan.allows_dflash2(model.kind()) && !run.observe_margins {
         let mut plain = Vec::new();
         let mut dflash = Vec::new();
         for slot in ready {
@@ -1540,7 +1565,7 @@ fn decode_tick<'model>(
                 }
             }
             for chunk in batch_ready.chunks(4) {
-                decode_dflash2_qwen27_batch(model, slots, chunk, run)?;
+                decode_dflash2_qwen27_batch(model, slots, chunk, plan, run)?;
             }
             for slot in fallback {
                 decode_dflash2_step(slots, slot, run)?;
@@ -1606,6 +1631,7 @@ fn decode_dflash2_qwen27_batch<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
     ready: &[usize],
+    plan: Plan,
     run: &mut Run<'_, 'model>,
 ) -> CliResult<()> {
     let mut batch_slots = Vec::with_capacity(ready.len());
@@ -1629,6 +1655,7 @@ fn decode_dflash2_qwen27_batch<'model>(
     drop(inputs);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
+    let ready_at = finished - run.started;
     match result {
         Ok(steps) => {
             let timed = batch_slots
@@ -1636,18 +1663,24 @@ fn decode_dflash2_qwen27_batch<'model>(
                 .any(|&slot| !slots[slot].as_ref().expect("ready slot").warmup);
             run.stats.record_decode(width, elapsed, timed);
             for (&slot, step) in batch_slots.iter().zip(steps) {
+                let lane = slots[slot].as_mut().expect("ready slot");
                 if step.nonfinite {
+                    if !lane.plan.is_exact() && run.trigger(slots, slot, Trigger::NonFinite, ready_at)? {
+                        continue;
+                    }
                     let lane = slots[slot].take().expect("ready slot");
                     let line_no = lane.line_no;
                     run.fail_lane(lane, "decode", format!("line {line_no}: non-finite dflash2 decode step"))?;
                     continue;
                 }
-                let lane = slots[slot].as_mut().expect("ready slot");
                 lane.record_decode(width, elapsed);
                 let warmup = lane.warmup;
+                if !warmup {
+                    run.stats.dflash2_verify_plan = run.stats.dflash2_verify_plan | plan;
+                }
                 for &token in step.committed() {
                     run.stats.record_token(warmup);
-                    run.accept(slots, slot, token, None, finished - run.started)?;
+                    run.accept(slots, slot, token, None, ready_at)?;
                     if slots[slot].is_none() {
                         break;
                     }
@@ -1674,24 +1707,35 @@ fn decode_dflash2_step<'model>(
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
     let remaining = lane.generation.limit - lane.generation.ids.len();
+    let previous_verify_steps = (!lane.warmup && !lane.plan.is_exact())
+        .then(|| lane.session.dflash2_stats().verify_steps);
     let start = Instant::now();
     let result = lane.session.dflash2_verify_step(token, remaining);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
+    let ready_at = finished - run.started;
     match result {
         Ok(step) => {
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
+            if previous_verify_steps.is_some_and(|steps| lane.session.dflash2_stats().verify_steps > steps) {
+                run.stats.dflash2_verify_plan = run.stats.dflash2_verify_plan | lane.plan;
+            }
             run.stats.record_decode(1, elapsed, !warmup);
             for &token in step.committed() {
                 run.stats.record_token(warmup);
-                run.accept(slots, slot, token, None, finished - run.started)?;
+                run.accept(slots, slot, token, None, ready_at)?;
                 if slots[slot].is_none() {
                     break;
                 }
             }
         }
         Err(err) => {
+            if !lane.plan.is_exact() && err.is_dflash2_nonfinite()
+                && run.trigger(slots, slot, Trigger::NonFinite, ready_at)?
+            {
+                return Ok(());
+            }
             let lane = slots[slot].take().expect("ready slot");
             let line_no = lane.line_no;
             run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
@@ -2343,6 +2387,34 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
 
 #[cfg(test)]
 #[test]
+fn batch_decode_tick_strips_qmm_from_lanes_without_dflash2() {
+    let qmm = Plan::C_QWEN_DFLASH_QMM;
+    assert_eq!(plan_for_batch_lane(qmm, true), qmm);
+    assert_eq!(plan_for_batch_lane(qmm, false), Plan::EXACT);
+    assert_eq!(
+        plan_for_batch_lane(qmm | Plan::K_QWEN_KV_Q8, false),
+        Plan::K_QWEN_KV_Q8
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn batch_decode_tick_keeps_dflash2_qmm_separate_from_exact() {
+    let qmm = Plan::C_QWEN_DFLASH_QMM;
+    let active = [(0, qmm, false), (1, Plan::EXACT, false), (2, qmm, false)];
+    let mut rotation = Rotation::default();
+    assert_eq!(
+        select_decode_tick_slots(&active, &mut rotation),
+        Some((Plan::EXACT, vec![], vec![1]))
+    );
+    assert_eq!(
+        select_decode_tick_slots(&active, &mut rotation),
+        Some((qmm, vec![], vec![0, 2]))
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn fast_decode_keeps_its_half_prefill_time_budget() {
     let default = decode_slice_max(None);
     for (prefill, decode, steps) in [(0.5, 0.0035, 72), (0.8, 0.0025, 160)] {
@@ -2499,7 +2571,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     );
     let draft_setup = if let Some(draft_dir) = &options.draft_model {
         if options.precision == PrecisionMode::Fast {
-            return Err("--draft-model requires lossless exact or auto precision".into());
+            return Err("--draft-model requires --precision exact or --precision auto".into());
         }
         let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
         let (target_kind, target_spec) = TextModel::probe_dflash2_target(&path)?;
@@ -3121,6 +3193,8 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             stats.dflash2_committed,
             stats.dflash2_sentinel_disabled_steps,
             &dflash2_output_tokens,
+            stats.dflash2_sampling_active,
+            stats.dflash2_verify_plan,
         ));
     }
     // No session may outlive the model.

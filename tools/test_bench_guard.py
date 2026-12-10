@@ -968,6 +968,47 @@ class ReceiptGuardrailTest(unittest.TestCase):
         )
         self.assertTrue(ok, violations)
 
+        lossy = dict(missing_base, lossless_mode="lossy_plan_verify", verify_plan="0x80 (C_QWEN_DFLASH_QMM)")
+        ok, violations = bench_guard.validate_benchmark_receipt(
+            _valid_offline_receipt(external_draft=lossy, precision="auto")
+        )
+        self.assertTrue(ok, violations)
+        for bad_plan in (
+            None, 0x80, "", "   ", "exact", "Plan::EXACT", "0x000 (EXACT)", "0",
+            "Plan(0x0)", "Plan(0x0:EXACT)", "0x80 (EXACT)", "0x80 (0x0)", "Plan(0x00_00)",
+        ):
+            with self.subTest(verify_plan=bad_plan):
+                ok, violations = bench_guard.check_external_draft(
+                    {"external_draft": dict(lossy, verify_plan=bad_plan)}
+                )
+                self.assertFalse(ok)
+                self.assertTrue(any("MISSING_EXTERNAL_DRAFT_VERIFY_PLAN" in v for v in violations), violations)
+        for precision in (
+            {"precision": "exact"},
+            {"precision_mode": " EXACT "},
+            {"precision": {"default": "exact", "certification_version": 2}},
+            {"precision_mode": {"default": "auto", "mode": " Exact "}},
+        ):
+            with self.subTest(precision=precision):
+                ok, violations = bench_guard.validate_benchmark_receipt(
+                    _valid_offline_receipt(external_draft=lossy, **precision)
+                )
+                self.assertFalse(ok)
+                self.assertTrue(any("LOSSY_EXTERNAL_DRAFT_ON_EXACT_TRACK" in v for v in violations), violations)
+
+        for mode in ("greedy_0ulp_certified", "stochastic_unbiased_certified"):
+            for plan in ("0x80 (C_QWEN_DFLASH_QMM)", "0x80 (EXACT)", 0x80):
+                with self.subTest(certified_mode=mode, verify_plan=plan):
+                    ok, violations = bench_guard.check_external_draft(
+                        {"external_draft": dict(base_ext, lossless_mode=mode, verify_plan=plan)}
+                    )
+                    self.assertFalse(ok)
+                    self.assertTrue(any("LOSSY_EXTERNAL_DRAFT_VERIFY_PLAN_ON_CERTIFIED_MODE" in v for v in violations))
+            ok, violations = bench_guard.check_external_draft(
+                {"external_draft": dict(base_ext, lossless_mode=mode, verify_plan="Plan(0x0:EXACT)")}
+            )
+            self.assertTrue(ok, violations)
+
         # Strict bool check for enabled (missing/None/int/str rejected).
         for bad_enabled_obj in ({}, {"enabled": None}, {"enabled": 1}, {"enabled": "true"}):
             ok, violations = bench_guard.check_external_draft({"external_draft": bad_enabled_obj})

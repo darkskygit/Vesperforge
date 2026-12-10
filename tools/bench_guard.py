@@ -319,7 +319,7 @@ CHERRY_PICK_AGGREGATIONS: frozenset[str] = frozenset(
 )
 ALLOWED_EXTERNAL_DRAFT_LICENSES: frozenset[str] = frozenset({"Apache-2.0", "MIT"})
 ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES: frozenset[str] = frozenset(
-    {"greedy_0ulp_certified", "stochastic_unbiased_certified"}
+    {"greedy_0ulp_certified", "stochastic_unbiased_certified", "lossy_plan_verify"}
 )
 _SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 
@@ -1239,6 +1239,17 @@ def check_environment_guard(
     return (not violations, violations)
 
 
+def _declares_exact_precision(value: Any) -> bool:
+    modes = (value.get("default"), value.get("mode")) if isinstance(value, Mapping) else (value,)
+    return any(isinstance(mode, str) and mode.strip().casefold() == "exact" for mode in modes)
+
+
+def _verify_plan_tags(value: Any) -> list[str]:
+    if not isinstance(value, str):
+        return []
+    return [tag for tag in re.findall(r"[a-z0-9_]+", value.casefold()) if tag != "plan"]
+
+
 def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
     """Enforce license, provenance, and lossless hash parity for optional external drafts."""
     violations: list[str] = []
@@ -1320,6 +1331,26 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
             f"INVALID_EXTERNAL_DRAFT_LOSSLESS_MODE: lossless_mode={lossless_mode!r} "
             f"must be one of {sorted(ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES)}"
         )
+
+    verify_plan = ext.get("verify_plan")
+    plan_tags = _verify_plan_tags(verify_plan)
+    exact_tags = [re.fullmatch(r"exact|(?:0[xob])?[0_]*0[0_]*", tag) is not None for tag in plan_tags]
+    if lossless_mode == "lossy_plan_verify":
+        if not plan_tags or any(exact_tags):
+            violations.append(
+                "MISSING_EXTERNAL_DRAFT_VERIFY_PLAN: lossy_plan_verify requires a non-exact verify_plan"
+            )
+        if any(_declares_exact_precision(receipt.get(field)) for field in ("precision", "precision_mode")):
+            violations.append(
+                "LOSSY_EXTERNAL_DRAFT_ON_EXACT_TRACK: exact precision requires lossless verification"
+            )
+    elif lossless_mode in ("greedy_0ulp_certified", "stochastic_unbiased_certified"):
+        if verify_plan is not None and (
+            not isinstance(verify_plan, str) or (verify_plan.strip() and not (plan_tags and all(exact_tags)))
+        ):
+            violations.append(
+                "LOSSY_EXTERNAL_DRAFT_VERIFY_PLAN_ON_CERTIFIED_MODE: certified verification requires an exact plan"
+            )
 
     if lossless_mode == "greedy_0ulp_certified":
         out_hash = ext.get("output_tokens_sha256")

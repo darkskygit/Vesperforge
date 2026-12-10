@@ -1359,7 +1359,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         None
     } else if let Some(draft_dir) = &options.draft_model {
         if options.precision == PrecisionMode::Fast {
-            return Err("--draft-model requires lossless exact or auto precision".into());
+            return Err("--draft-model requires --precision exact or --precision auto".into());
         }
         let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
         let (_, target_spec) = vesperforge::text::TextModel::probe_dflash2_target(&model_path)?;
@@ -1511,11 +1511,13 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             (model.session_unbounded()?, remaining, prompt_tokens.max(1))
         }
     };
-    let plan = if loaded_dflash2.is_some() {
-        Plan::EXACT
-    } else {
-        precision::try_resolve(options.precision, model.kind(), plan_context, 1)?
-    };
+    let plan = precision::try_resolve(options.precision, model.kind(), plan_context, 1)?;
+    if loaded_dflash2.is_some() && !plan.allows_dflash2(model.kind()) {
+        return Err(format!(
+            "--draft-model does not support precision plan {plan:?} for {:?}",
+            model.kind()
+        ).into());
+    }
     session.set_plan(plan)?;
     session.set_stop_ids(&chat.eos_ids());
     if mtp != MtpMode::Off {
@@ -1660,6 +1662,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             stats.committed,
             stats.sentinel_disabled_steps,
             &generated,
+            sampling_active,
+            if stats.verify_steps > 0 { plan } else { Plan::EXACT },
         )
     });
     let generation_seconds = start.elapsed().as_secs_f64();
@@ -1993,6 +1997,8 @@ mod batch_cli_tests {
             12,
             4,
             &tokens,
+            false,
+            Plan::EXACT,
         );
         let value = json!({ "external_draft": receipt });
         let ext = value.get("external_draft").expect("external_draft object");
