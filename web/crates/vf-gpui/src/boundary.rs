@@ -287,6 +287,10 @@ impl SlotBoundaryRegistry {
         }
     }
 
+    pub fn remove_plugin(&mut self, plugin_id: &str) {
+        self.records.retain(|k, _| k.plugin_id != plugin_id);
+    }
+
     pub fn summary(&self) -> HealthSummary {
         let mut out = HealthSummary::default();
         for rec in self.records.values() {
@@ -378,5 +382,17 @@ mod tests {
         assert_eq!(reg.record_failure("p1", "111", diag.clone()), PluginHealthState::Degraded);
         assert_eq!(reg.record_failure("p1", "111", diag.clone()), PluginHealthState::Degraded);
         assert_eq!(reg.record_failure("p1", "111", diag), PluginHealthState::BreakerOpen);
+    }
+
+    #[test]
+    fn remove_plugin_clears_records_and_summary() {
+        let mut reg = SlotBoundaryRegistry::new();
+        reg.register_plugin("p1", "111");
+        reg.set_needs_trust("p1", "111", true);
+        assert_eq!(reg.summary().needs_trust, 1);
+
+        reg.remove_plugin("p1");
+        assert!(reg.records().is_empty());
+        assert_eq!(reg.summary(), HealthSummary::default());
     }
 }

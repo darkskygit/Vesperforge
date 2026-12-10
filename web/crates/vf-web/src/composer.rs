@@ -37,6 +37,20 @@ pub struct BranchDraft {
     pub attachments: Vec<DraftAttachment>,
     #[serde(default)]
     pub queued_text: Option<String>,
+    #[serde(default)]
+    pub retry_op_id: Option<String>,
+    #[serde(default)]
+    pub retry_head_node_id: Option<Option<i64>>,
+}
+
+/// In-flight prompt submission preserved until the server acknowledges or rejects it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPromptSend {
+    pub session_uid: String,
+    pub branch_id: String,
+    pub head_node_id: Option<i64>,
+    pub draft: BranchDraft,
+    pub op_id: String,
 }
 
 /// Built-in slash command entry offered in the `/` popover.
@@ -87,6 +101,7 @@ pub enum ComposerKeyOutcome {
 #[derive(Clone, Debug)]
 pub struct ComposerState {
     pub drafts: BTreeMap<(String, String), BranchDraft>,
+    pub pending_sends: BTreeMap<String, PendingPromptSend>,
     pub is_composing: bool,
     pub slash_menu_open: bool,
     pub slash_selected: usize,
@@ -107,6 +122,7 @@ impl ComposerState {
     pub fn new() -> Self {
         Self {
             drafts: BTreeMap::new(),
+            pending_sends: BTreeMap::new(),
             is_composing: false,
             slash_menu_open: false,
             slash_selected: 0,
@@ -134,6 +150,10 @@ impl ComposerState {
         if !self.slash_menu_open {
             self.slash_selected = 0;
         }
+        if entry.text != text {
+            entry.retry_op_id = None;
+            entry.retry_head_node_id = None;
+        }
         entry.text = text;
     }
 
@@ -142,6 +162,8 @@ impl ComposerState {
             .drafts
             .entry((session_uid.to_owned(), branch_id.to_owned()))
             .or_default();
+        entry.retry_op_id = None;
+        entry.retry_head_node_id = None;
         entry.attachments.push(att);
     }
 
@@ -166,7 +188,12 @@ impl ComposerState {
             .drafts
             .get_mut(&(session_uid.to_owned(), branch_id.to_owned()))
         {
+            let before = draft.attachments.len();
             draft.attachments.retain(|a| a.id != attachment_id);
+            if draft.attachments.len() != before {
+                draft.retry_op_id = None;
+                draft.retry_head_node_id = None;
+            }
         }
     }
 
@@ -175,6 +202,60 @@ impl ComposerState {
             .remove(&(session_uid.to_owned(), branch_id.to_owned()));
         self.slash_menu_open = false;
         self.slash_selected = 0;
+    }
+
+    /// Moves the active branch draft into `pending_sends` while a prompt request is in flight.
+    pub fn begin_pending_send(
+        &mut self,
+        session_uid: &str,
+        branch_id: &str,
+        head_node_id: Option<i64>,
+        op_id: String,
+        mut draft: BranchDraft,
+    ) {
+        draft.retry_op_id = None;
+        draft.retry_head_node_id = None;
+        self.clear_draft(session_uid, branch_id);
+        self.pending_sends.insert(
+            op_id.clone(),
+            PendingPromptSend {
+                session_uid: session_uid.to_owned(),
+                branch_id: branch_id.to_owned(),
+                head_node_id,
+                draft,
+                op_id,
+            },
+        );
+    }
+
+    /// Discards the buffered draft after the server accepts the prompt command.
+    pub fn finish_pending_send(&mut self, op_id: &str) -> Option<PendingPromptSend> {
+        self.pending_sends.remove(op_id)
+    }
+
+    /// Restores the failed draft and optional retry identity unless the user already edited new content.
+    pub fn fail_pending_send(&mut self, op_id: &str, retry_same_op: bool) -> bool {
+        let Some(pending) = self.pending_sends.remove(op_id) else {
+            return false;
+        };
+        let key = (pending.session_uid, pending.branch_id);
+        let occupied = self
+            .drafts
+            .get(&key)
+            .is_some_and(|d| !d.text.is_empty() || !d.attachments.is_empty());
+        if occupied {
+            return false;
+        }
+        let mut restored = pending.draft;
+        if retry_same_op {
+            restored.retry_op_id = Some(pending.op_id);
+            restored.retry_head_node_id = Some(pending.head_node_id);
+        } else {
+            restored.retry_op_id = None;
+            restored.retry_head_node_id = None;
+        }
+        self.drafts.insert(key, restored);
+        true
     }
 
     pub fn pending_uploads_count(&self, session_uid: &str, branch_id: &str) -> usize {
@@ -690,5 +771,51 @@ mod tests {
         comp.remove_attachment("s1", "main", "att-1");
         assert!(comp.draft_for("s1", "main").attachments.is_empty());
         assert!(comp.can_send("s1", "main", false));
+    }
+
+    #[test]
+    fn pending_send_restores_draft_and_skips_when_user_edited_new_text() {
+        let mut comp = ComposerState::new();
+        comp.set_draft_text("s1", "main", "retry me".to_owned());
+        comp.add_attachment(
+            "s1",
+            "main",
+            DraftAttachment {
+                id: "att-1".to_owned(),
+                name: "log.txt".to_owned(),
+                mime: "text/plain".to_owned(),
+                byte_len: 42,
+                state: AttachmentUploadState::Ready {
+                    recipe_hash: "abcd".to_owned(),
+                },
+            },
+        );
+        let snap = comp.draft_for("s1", "main");
+        comp.begin_pending_send("s1", "main", Some(7), "op-inst-1".to_owned(), snap);
+        assert!(comp.draft_for("s1", "main").text.is_empty());
+        assert!(comp.fail_pending_send("op-inst-1", true));
+        let restored = comp.draft_for("s1", "main");
+        assert_eq!(restored.text, "retry me");
+        assert_eq!(restored.attachments.len(), 1);
+        assert_eq!(restored.retry_op_id.as_deref(), Some("op-inst-1"));
+        assert_eq!(restored.retry_head_node_id, Some(Some(7)));
+
+        comp.set_draft_text("s1", "main", "edited text".to_owned());
+        assert_eq!(comp.draft_for("s1", "main").retry_op_id, None);
+        assert_eq!(comp.draft_for("s1", "main").retry_head_node_id, None);
+
+        let second = comp.draft_for("s1", "main");
+        comp.begin_pending_send("s1", "main", Some(8), "op-inst-2".to_owned(), second);
+        comp.set_draft_text("s1", "main", "user typed new message".to_owned());
+        assert!(!comp.fail_pending_send("op-inst-2", true));
+        assert_eq!(comp.draft_for("s1", "main").text, "user typed new message");
+
+        let third = comp.draft_for("s1", "main");
+        comp.begin_pending_send("s1", "main", Some(9), "op-inst-3".to_owned(), third);
+        assert!(comp.fail_pending_send("op-inst-3", false));
+        let non_retry = comp.draft_for("s1", "main");
+        assert_eq!(non_retry.text, "user typed new message");
+        assert_eq!(non_retry.retry_op_id, None);
+        assert_eq!(non_retry.retry_head_node_id, None);
     }
 }

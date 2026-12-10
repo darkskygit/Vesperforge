@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -284,6 +286,8 @@ pub struct PathSnapshot {
     pub head: Option<i64>,
     pub rev: u64,
     #[serde(default)]
+    pub last_seq: i64,
+    #[serde(default)]
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub run: Option<PathRunView>,
@@ -548,8 +552,25 @@ pub struct ClientState {
     pub pending_trust_op: Option<(String, String, String)>,
     pub last_trust_error: Option<(String, String, String)>,
     pub pending_reload_ops: BTreeMap<String, (String, String)>,
+    op_prefix: String,
     next_op_counter: u64,
     next_branch_counter: u64,
+}
+
+fn default_op_prefix() -> String {
+    static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_usize(std::ptr::from_ref(&seq) as usize);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        hasher.write_u32(std::process::id());
+        if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            hasher.write_u128(dur.as_nanos());
+        }
+    }
+    format!("{:016x}-{seq}", hasher.finish())
 }
 
 impl Default for ClientState {
@@ -600,15 +621,30 @@ impl ClientState {
             pending_trust_op: None,
             last_trust_error: None,
             pending_reload_ops: BTreeMap::new(),
+            op_prefix: default_op_prefix(),
             next_op_counter: 1,
             next_branch_counter: 1,
+        }
+    }
+
+    pub fn with_op_prefix(safe_mode: bool, prefix: impl Into<String>) -> Self {
+        let mut state = Self::new(safe_mode);
+        state.set_op_prefix(prefix);
+        state
+    }
+
+    pub fn set_op_prefix(&mut self, prefix: impl Into<String>) {
+        let raw = prefix.into();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            self.op_prefix = trimmed.to_owned();
         }
     }
 
     pub fn next_op_id(&mut self) -> String {
         let id = self.next_op_counter;
         self.next_op_counter = self.next_op_counter.saturating_add(1);
-        format!("op-{id}")
+        format!("op-{}-{id}", self.op_prefix)
     }
 
     pub fn active_branch_id(&self) -> Option<&str> {
@@ -628,6 +664,14 @@ impl ClientState {
 
     /// Loads a full session snapshot (resets tree & branch views cleanly).
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
+        let switching_session = self
+            .session
+            .as_ref()
+            .is_some_and(|prev| prev.uid != snap.session.uid);
+        if switching_session {
+            self.trusted_hashes.clear();
+            self.prompted_trust_keys.clear();
+        }
         self.session = Some(snap.session);
         self.branches = snap
             .branches
@@ -686,16 +730,17 @@ impl ClientState {
             &plugin.content_hash,
             plugin.plugin_path.clone(),
         );
-        if plugin.disabled {
-            self.boundary.set_disabled(&plugin.plugin_id, true);
-        }
+        self.boundary
+            .set_disabled(&plugin.plugin_id, plugin.disabled);
         let key = (plugin.plugin_id.clone(), plugin.content_hash.clone());
-        let needs_trust = plugin.needs_trust
-            && matches!(plugin.tier, PluginTier::B | PluginTier::C1)
-            && !self.trusted_hashes.contains(&key);
+        if plugin.needs_trust {
+            self.trusted_hashes.remove(&key);
+        }
+        let needs_trust =
+            plugin.needs_trust && matches!(plugin.tier, PluginTier::B | PluginTier::C1);
+        self.boundary
+            .set_needs_trust(&plugin.plugin_id, &plugin.content_hash, needs_trust);
         if needs_trust {
-            self.boundary
-                .set_needs_trust(&plugin.plugin_id, &plugin.content_hash, true);
             self.pending_trust_requests
                 .insert(plugin.plugin_id.clone(), plugin.into_trust_request());
         } else {
@@ -708,6 +753,7 @@ impl ClientState {
                 report.clone(),
             );
         }
+        self.remove_plugin_views(&plugin.plugin_id);
         for spec in &plugin.views {
             if let Err(err) = validate_view_spec(spec) {
                 self.boundary.record_failure(
@@ -737,6 +783,54 @@ impl ClientState {
             .insert(plugin.plugin_id.clone(), plugin);
     }
 
+    fn remove_plugin_views(&mut self, plugin_id: &str) {
+        self.plugin_views.retain(|_, entries| {
+            entries.retain(|spec| spec.plugin_id != plugin_id);
+            !entries.is_empty()
+        });
+    }
+
+    /// Removes a workspace plugin and all of its host state on tombstone delivery.
+    pub fn remove_plugin_entry(&mut self, plugin_id: &str) {
+        self.plugin_registrations.remove(plugin_id);
+        self.remove_plugin_views(plugin_id);
+        self.plugin_docs
+            .retain(|(_, pid, _, _), _| pid != plugin_id);
+        self.pending_trust_requests.remove(plugin_id);
+        self.prompted_trust_keys.retain(|(pid, _)| pid != plugin_id);
+        self.reload_reloading.remove(plugin_id);
+        self.reload_dismissed_hashes
+            .retain(|(pid, _)| pid != plugin_id);
+        if self
+            .reload_success
+            .as_ref()
+            .is_some_and(|(pid, _, _)| pid == plugin_id)
+        {
+            self.reload_success = None;
+        }
+        if self
+            .pending_trust_op
+            .as_ref()
+            .is_some_and(|(_, pid, _)| pid == plugin_id)
+        {
+            self.pending_trust_op = None;
+        }
+        if self
+            .last_trust_error
+            .as_ref()
+            .is_some_and(|(pid, _, _)| pid == plugin_id)
+        {
+            self.last_trust_error = None;
+        }
+        self.pending_reload_ops
+            .retain(|_, (pid, _)| pid != plugin_id);
+        self.popover_expanded_details.remove(plugin_id);
+        if self.popover_overflow_plugin.as_deref() == Some(plugin_id) {
+            self.popover_overflow_plugin = None;
+        }
+        self.boundary.remove_plugin(plugin_id);
+    }
+
     /// Loads a branch path snapshot returned by `GET /v1/sessions/{s}/branches/{b}`.
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
         let session_uid = snap.addr.session.clone();
@@ -760,7 +854,7 @@ impl ClientState {
             }],
             nodes: snap.nodes,
             execs: Vec::new(),
-            last_seq: 0,
+            last_seq: u64::try_from(snap.last_seq).unwrap_or(0),
             view_revision: 1,
             plugins: snap.plugins,
             models: Vec::new(),
@@ -963,11 +1057,20 @@ impl ClientState {
                     overlay.sandbox_details = parse_sandbox_details(&overlay.ui_details);
                     return;
                 }
-                if scope == "plugin_trust"
-                    && let Ok(reg) = serde_json::from_value::<PluginRegistration>(value.clone())
-                {
-                    self.register_plugin_entry(reg);
-                    return;
+                if scope == "plugin_trust" {
+                    if value.get("removed").and_then(Value::as_bool) == Some(true) {
+                        let target_id = value
+                            .get("plugin_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(plugin_id.as_str());
+                        self.remove_plugin_entry(target_id);
+                        return;
+                    }
+                    if let Ok(reg) = serde_json::from_value::<PluginRegistration>(value.clone()) {
+                        self.register_plugin_entry(reg);
+                        return;
+                    }
                 }
                 if scope == "plugin_reload" {
                     self.apply_plugin_reload_patch(&plugin_id, &value, 0);
@@ -2517,6 +2620,7 @@ mod tests {
             },
             head: Some(1),
             rev: 4,
+            last_seq: 0,
             nodes: vec![sample_node(1, None, NodeKind::Config, "model=qwen4")],
             run: Some(PathRunView {
                 id: 7,
@@ -2709,6 +2813,7 @@ mod tests {
             },
             head: None,
             rev: 0,
+            last_seq: 0,
             nodes: Vec::new(),
             run: None,
             approvals: Vec::new(),
@@ -2807,5 +2912,257 @@ mod tests {
             ov.ui_details.get("has_stderr").and_then(Value::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn unique_op_ids_across_instances_and_deterministic_prefix_override() {
+        let mut client_a = ClientState::new(false);
+        let mut client_b = ClientState::new(false);
+        let a1 = client_a.next_op_id();
+        let a2 = client_a.next_op_id();
+        let b1 = client_b.next_op_id();
+        assert_ne!(a1, a2);
+        assert_ne!(a1, b1);
+
+        let mut deterministic = ClientState::with_op_prefix(false, "tab-alpha");
+        assert_eq!(deterministic.next_op_id(), "op-tab-alpha-1");
+        deterministic.set_op_prefix("tab-beta");
+        assert_eq!(deterministic.next_op_id(), "op-tab-beta-2");
+    }
+
+    #[test]
+    fn load_path_snapshot_preserves_last_seq_for_incremental_sse() {
+        let with_seq: PathSnapshot = serde_json::from_value(json!({
+            "addr": { "session": "s-seq", "branch": "main" },
+            "head": null,
+            "rev": 3,
+            "last_seq": 42,
+            "nodes": [],
+            "run": null,
+            "approvals": [],
+            "plugins": []
+        }))
+        .unwrap_or_else(|e| panic!("deserialize path snapshot with last_seq: {e}"));
+        let mut st = ClientState::new(false);
+        st.load_path_snapshot(with_seq);
+        assert_eq!(st.last_seq, 42);
+
+        let without_seq: PathSnapshot = serde_json::from_value(json!({
+            "addr": { "session": "s-seq", "branch": "main" },
+            "head": null,
+            "rev": 1,
+            "nodes": []
+        }))
+        .unwrap_or_else(|e| panic!("deserialize legacy path snapshot: {e}"));
+        st.load_path_snapshot(without_seq);
+        assert_eq!(st.last_seq, 0);
+    }
+
+    #[test]
+    fn plugin_trust_tombstone_removes_plugin_and_same_hash_reenable_restores() {
+        let mut st = ClientState::new(false);
+        st.load_path_snapshot(PathSnapshot {
+            addr: SessionAddr {
+                session: "s-plugin".to_owned(),
+                branch: "main".to_owned(),
+            },
+            head: None,
+            rev: 1,
+            last_seq: 1,
+            nodes: Vec::new(),
+            run: None,
+            approvals: Vec::new(),
+            plugins: Vec::new(),
+        });
+
+        let view_json = json!({
+            "version": 1,
+            "slot": { "slot": "topbar_items" },
+            "local": {},
+            "root": { "kind": "text", "value": "Plugin item" }
+        });
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::DocPatch {
+                session_uid: "s-plugin".to_owned(),
+                scope: "plugin_trust".to_owned(),
+                plugin_id: "p.demo".to_owned(),
+                branch_id: Some("main".to_owned()),
+                key: None,
+                value: json!({
+                    "plugin_id": "p.demo",
+                    "content_hash": "hash-same",
+                    "origin": "project",
+                    "disabled": false,
+                    "needs_trust": false,
+                    "views": [view_json.clone()],
+                }),
+            },
+        });
+        assert!(st.plugin_registrations.contains_key("p.demo"));
+        assert_eq!(st.plugin_views.get("topbar.items").map(Vec::len), Some(1));
+        assert!(!st.boundary.is_blocked("p.demo", "hash-same"));
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::DocPatch {
+                session_uid: "s-plugin".to_owned(),
+                scope: "plugin_trust".to_owned(),
+                plugin_id: "p.demo".to_owned(),
+                branch_id: Some("main".to_owned()),
+                key: None,
+                value: json!({
+                    "plugin_id": "p.demo",
+                    "content_hash": "hash-same",
+                    "origin": "project",
+                    "disabled": true,
+                    "needs_trust": false,
+                    "views": [view_json.clone()],
+                }),
+            },
+        });
+        assert!(st.boundary.is_blocked("p.demo", "hash-same"));
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 4,
+            event: ServerEvent::DocPatch {
+                session_uid: "s-plugin".to_owned(),
+                scope: "plugin_trust".to_owned(),
+                plugin_id: "p.demo".to_owned(),
+                branch_id: Some("main".to_owned()),
+                key: None,
+                value: json!({
+                    "plugin_id": "p.demo",
+                    "content_hash": "hash-same",
+                    "origin": "project",
+                    "disabled": false,
+                    "needs_trust": false,
+                    "views": [view_json.clone()],
+                }),
+            },
+        });
+        assert!(!st.boundary.is_blocked("p.demo", "hash-same"));
+        assert_eq!(st.plugin_views.get("topbar.items").map(Vec::len), Some(1));
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 5,
+            event: ServerEvent::DocPatch {
+                session_uid: "s-plugin".to_owned(),
+                scope: "plugin_trust".to_owned(),
+                plugin_id: "p.demo".to_owned(),
+                branch_id: Some("main".to_owned()),
+                key: None,
+                value: json!({
+                    "plugin_id": "p.demo",
+                    "content_hash": "hash-same",
+                    "origin": "project",
+                    "removed": true,
+                    "disabled": true,
+                    "needs_trust": false,
+                    "views": [],
+                }),
+            },
+        });
+        assert!(!st.plugin_registrations.contains_key("p.demo"));
+        assert!(!st.plugin_views.contains_key("topbar.items"));
+        assert!(st.boundary.records().is_empty());
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 6,
+            event: ServerEvent::DocPatch {
+                session_uid: "s-plugin".to_owned(),
+                scope: "plugin_trust".to_owned(),
+                plugin_id: "p.demo".to_owned(),
+                branch_id: Some("main".to_owned()),
+                key: None,
+                value: json!({
+                    "plugin_id": "p.demo",
+                    "content_hash": "hash-same",
+                    "origin": "project",
+                    "disabled": false,
+                    "needs_trust": false,
+                    "views": [view_json],
+                }),
+            },
+        });
+        assert!(st.plugin_registrations.contains_key("p.demo"));
+        assert!(!st.boundary.is_blocked("p.demo", "hash-same"));
+        assert_eq!(st.plugin_views.get("topbar.items").map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn authoritative_needs_trust_and_session_switch_clear_stale_trust_cache() {
+        let mut st = ClientState::new(false);
+        st.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s-one".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Session 1".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s-one".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: None,
+                rev: 1,
+                updated_ms: 1,
+            }],
+            nodes: Vec::new(),
+            execs: Vec::new(),
+            last_seq: 1,
+            view_revision: 1,
+            plugins: Vec::new(),
+            models: Vec::new(),
+        });
+
+        st.trusted_hashes
+            .insert(("p.auth".to_owned(), "hash-1".to_owned()));
+        st.prompted_trust_keys
+            .insert(("p.auth".to_owned(), "hash-1".to_owned()));
+        st.register_plugin_entry(PluginRegistration {
+            plugin_id: "p.auth".to_owned(),
+            content_hash: "hash-1".to_owned(),
+            origin: Origin::Project,
+            tier: PluginTier::C1,
+            needs_trust: true,
+            ..PluginRegistration::default()
+        });
+        assert!(
+            !st.trusted_hashes
+                .contains(&("p.auth".to_owned(), "hash-1".to_owned()))
+        );
+        assert!(st.pending_trust_requests.contains_key("p.auth"));
+
+        st.trusted_hashes
+            .insert(("p.auth".to_owned(), "hash-1".to_owned()));
+        st.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s-two".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Session 2".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 2,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s-two".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: None,
+                rev: 1,
+                updated_ms: 2,
+            }],
+            nodes: Vec::new(),
+            execs: Vec::new(),
+            last_seq: 1,
+            view_revision: 1,
+            plugins: Vec::new(),
+            models: Vec::new(),
+        });
+        assert!(st.trusted_hashes.is_empty());
+        assert!(st.prompted_trust_keys.is_empty());
     }
 }

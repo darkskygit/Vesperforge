@@ -21,9 +21,44 @@ let reconnectSeconds = 1;
 let scheduled = false;
 let imeComposing = false;
 let securityDialogOpen = false;
+let fallbackOpCounter = 1;
 const MAX_IFRAME_QUEUE = 64;
 const surfaceFrames = new Map();
 const measuredKeys = new Set();
+
+function createInstanceOpPrefix() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+const instanceOpPrefix = createInstanceOpPrefix();
+
+function nextFallbackOpId() {
+  const id = fallbackOpCounter;
+  fallbackOpCounter += 1;
+  return `op-${instanceOpPrefix}-host-${id}`;
+}
+
+function syncUrlLocation(sessionUid, branchId) {
+  if (!window.history || typeof window.history.replaceState !== "function") return;
+  const url = new URL(window.location.href);
+  if (sessionUid) {
+    url.searchParams.set("session", sessionUid);
+  }
+  if (branchId && branchId !== "main") {
+    url.searchParams.set("branch", branchId);
+  } else {
+    url.searchParams.delete("branch");
+  }
+  window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+}
 
 function isSafeSurfaceEntrypoint(ep) {
   if (typeof ep !== "string" || ep.length === 0 || ep.length > 512) return false;
@@ -344,8 +379,40 @@ async function dispatchAndExecute(uiEvent) {
 }
 
 async function sendCommand(command) {
-  const resp = await postJson("/v1/commands", command);
+  const { status, data: resp } = await postJsonWithStatus("/v1/commands", command);
   if (client) {
+    if (command && command.type === "prompt") {
+      const ok = Boolean(
+        resp &&
+          (status === 0 || (status >= 200 && status < 300)) &&
+          !resp.code &&
+          resp.status !== "rejected",
+      );
+      const retrySameOp =
+        !ok &&
+        (!resp ||
+          status === 0 ||
+          status >= 500 ||
+          resp.code === "internal" ||
+          /^http_5\d\d$/.test(resp.code || ""));
+      const message = !resp
+        ? "Request failed"
+        : resp.message || (resp.code ? `Request failed (${resp.code})` : "");
+      try {
+        client.handle_prompt_response_json(
+          JSON.stringify({
+            op_id: command.op || "",
+            ok,
+            retry_same_op: retrySameOp,
+            message,
+          }),
+        );
+        scheduleRender();
+      } catch (err) {
+        console.error("handle_prompt_response failed", err);
+      }
+      return resp;
+    }
     const effective = resp || {
       status: "rejected",
       code: "transport",
@@ -370,10 +437,18 @@ async function loadBranchSnapshot(sessionUid, branchId) {
     );
     if (resp.ok) {
       const snapText = await resp.text();
+      let snapshotLastSeq = 0;
+      try {
+        const snapObj = JSON.parse(snapText);
+        if (snapObj && typeof snapObj.last_seq === "number" && snapObj.last_seq > 0) {
+          snapshotLastSeq = Math.floor(snapObj.last_seq);
+        }
+      } catch (_) {}
       client.load_snapshot_json(snapText);
       const uid = client.active_session_uid() || sessionUid;
       const bid = client.active_branch_id() || branch;
-      connectEventStream(uid, bid);
+      syncUrlLocation(uid, bid);
+      connectEventStream(uid, bid, snapshotLastSeq);
       scheduleRender();
       return true;
     }
@@ -394,7 +469,18 @@ async function executeIntent(intent) {
   switch (intent.kind) {
     case "navigate_url":
       if (typeof intent.url === "string" && /^\/(?![\/\\])/.test(intent.url)) {
-        window.location.assign(intent.url);
+        const target = new URL(intent.url, window.location.origin);
+        if (target.pathname === "/") {
+          const current = new URL(window.location.href);
+          for (const [k, v] of current.searchParams.entries()) {
+            if (k !== "safe" && !target.searchParams.has(k)) {
+              target.searchParams.set(k, v);
+            }
+          }
+          window.location.assign(`${target.pathname}${target.search}${target.hash}`);
+        } else {
+          window.location.assign(intent.url);
+        }
       }
       break;
     case "open_target":
@@ -488,7 +574,7 @@ async function executeIntent(intent) {
         await sendCommand({
           type: "action",
           addr: { session: intent.session_uid || activeSid || "", branch: intent.branch_id || activeBid || "main" },
-          op: intent.op_id || `host-${Date.now()}`,
+          op: intent.op_id || nextFallbackOpId(),
           instance: "host",
           view_revision: viewRev,
           action_id: intent.kind,
@@ -510,29 +596,54 @@ async function executeIntent(intent) {
   }
 }
 
-async function postJson(url, body) {
+async function postJsonWithStatus(url, body) {
   try {
     const res = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok && ![400, 404, 409, 501].includes(res.status)) return null;
     const text = await res.text();
-    return text ? JSON.parse(text) : null;
+    if (!res.ok) {
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === "object" && (parsed.code || parsed.message || parsed.status)) {
+            return { status: res.status, data: parsed };
+          }
+        } catch (_) {}
+      }
+      return {
+        status: res.status,
+        data: {
+          status: "rejected",
+          code: `http_${res.status}`,
+          message: `HTTP ${res.status}`,
+        },
+      };
+    }
+    return { status: res.status, data: text ? JSON.parse(text) : null };
   } catch (err) {
     console.error("postJson failed", url, err);
-    return null;
+    return { status: 0, data: null };
   }
 }
 
-function connectEventStream(sessionUid, branchId) {
+async function postJson(url, body) {
+  const { data } = await postJsonWithStatus(url, body);
+  return data;
+}
+
+function connectEventStream(sessionUid, branchId, minAfter = 0) {
+  window.clearTimeout(reconnectTimer);
+  reconnectTimer = null;
   if (eventSource) {
     eventSource.close();
     eventSource = null;
   }
   const branch = branchId || "main";
-  const after = client ? client.last_seq() : 0;
+  const clientSeq = client ? client.last_seq() : 0;
+  const after = clientSeq > 0 ? clientSeq : minAfter;
   const url = `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branch)}/events?after=${after}`;
   eventSource = new EventSource(url);
   eventSource.onopen = () => {
@@ -772,6 +883,7 @@ async function boot() {
   try {
     await init();
     client = new WasmClient(darkQuery.matches, safeMode);
+    client.set_op_prefix(instanceOpPrefix);
     client.set_reduced_motion(reducedMotionQuery.matches);
     client.set_now_ms(Math.floor(performance.now()));
     if (bootRing0) {

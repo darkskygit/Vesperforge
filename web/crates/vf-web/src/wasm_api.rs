@@ -47,6 +47,10 @@ impl WasmClient {
         self.app.set_reduced_motion(reduced);
     }
 
+    pub fn set_op_prefix(&mut self, prefix: &str) {
+        self.app.state.set_op_prefix(prefix);
+    }
+
     pub fn load_snapshot_json(&mut self, raw: &str) -> Result<(), JsValue> {
         let val: Value = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid snapshot: {err}")))?;
@@ -165,6 +169,18 @@ impl WasmClient {
         Ok(())
     }
 
+    pub fn handle_prompt_response_json(&mut self, raw: &str) -> Result<(), JsValue> {
+        let resp: PromptResponseInput = serde_json::from_str(raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid prompt response: {err}")))?;
+        self.app.handle_prompt_response(
+            &resp.op_id,
+            resp.ok,
+            resp.retry_same_op,
+            resp.message.as_deref(),
+        );
+        Ok(())
+    }
+
     pub fn apply_theme_override_json(&mut self, origin: &str, raw_req: &str, viewport_h: f32) -> Result<String, JsValue> {
         let parsed_origin = match origin {
             "core" => vf_harness_proto::ext::Origin::Core,
@@ -229,4 +245,14 @@ struct ShortcutInput {
     key: String,
     #[serde(default)]
     repeat: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct PromptResponseInput {
+    op_id: String,
+    ok: bool,
+    #[serde(default)]
+    retry_same_op: bool,
+    #[serde(default)]
+    message: Option<String>,
 }

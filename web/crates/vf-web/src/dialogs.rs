@@ -238,6 +238,26 @@ impl SecurityDialogQueue {
         }
     }
 
+    /// Removes active and queued trust dialogs for a removed plugin.
+    pub fn remove_trust_for_plugin(&mut self, plugin_id: &str, now_ms: u64) -> Option<i64> {
+        self.pending.retain(|item| {
+            !matches!(
+                item,
+                QueuedSecurityDialog::Trust(t) if t.req.plugin_id == plugin_id
+            )
+        });
+        let active_matches = self.active.as_ref().is_some_and(|active| {
+            matches!(
+                &active.payload,
+                QueuedSecurityDialog::Trust(t) if t.req.plugin_id == plugin_id
+            )
+        });
+        if active_matches {
+            return self.advance(now_ms);
+        }
+        None
+    }
+
     pub fn next_timer_ms(&self, now_ms: u64, reduced_motion: bool) -> Option<u64> {
         let active = self.active.as_ref()?;
         let mut next: Option<u64> = None;

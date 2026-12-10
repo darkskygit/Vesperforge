@@ -246,6 +246,9 @@ impl VfWebApp {
         self.state.load_snapshot(snap);
         self.tree_nav.selected_node_id = self.state.active_branch().and_then(|b| b.head_node_id);
         self.dialogs = SecurityDialogQueue::new();
+        self.state
+            .prompted_trust_keys
+            .retain(|key| self.state.trusted_hashes.contains(key));
         self.last_capsule_severity = self.state.boundary.highest_state();
         self.capsule_pulse_until_ms = None;
         self.enqueue_pending_trust_if_idle();
@@ -255,12 +258,41 @@ impl VfWebApp {
         self.state.load_path_snapshot(snap);
         self.tree_nav.selected_node_id = self.state.active_branch().and_then(|b| b.head_node_id);
         self.dialogs = SecurityDialogQueue::new();
+        self.state
+            .prompted_trust_keys
+            .retain(|key| self.state.trusted_hashes.contains(key));
         self.last_capsule_severity = self.state.boundary.highest_state();
         self.capsule_pulse_until_ms = None;
         self.enqueue_pending_trust_if_idle();
     }
 
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
+        let removed_trust_plugin = match &env.event {
+            vf_harness_proto::events::ServerEvent::DocPatch {
+                session_uid,
+                scope,
+                plugin_id,
+                value,
+                ..
+            } if scope == "plugin_trust"
+                && self
+                    .state
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.uid == *session_uid)
+                && value.get("removed").and_then(Value::as_bool) == Some(true) =>
+            {
+                Some(
+                    value
+                        .get("plugin_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(plugin_id.as_str())
+                        .to_owned(),
+                )
+            }
+            _ => None,
+        };
         let is_trust_patch = matches!(
             &env.event,
             vf_harness_proto::events::ServerEvent::DocPatch { scope, .. } if scope == "plugin_trust"
@@ -270,6 +302,11 @@ impl VfWebApp {
             && *ts == 0
         {
             *ts = self.now_ms;
+        }
+        if let Some(pid) = removed_trust_plugin
+            && let Some(ret) = self.dialogs.remove_trust_for_plugin(&pid, self.now_ms)
+        {
+            self.set_focused_node(Some(ret));
         }
         if is_trust_patch {
             self.enqueue_pending_trust_if_idle();
@@ -335,6 +372,30 @@ impl VfWebApp {
             self.set_focused_node(Some(ret));
         }
         self.sync_health_cues();
+    }
+
+    /// Settles an in-flight prompt submission, restoring draft and optional retry identity on failure.
+    pub fn handle_prompt_response(
+        &mut self,
+        op_id: &str,
+        ok: bool,
+        retry_same_op: bool,
+        message: Option<&str>,
+    ) {
+        if ok {
+            self.composer.finish_pending_send(op_id);
+            return;
+        }
+        self.composer.fail_pending_send(op_id, retry_same_op);
+        let err_text = message
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("Request failed")
+            .to_owned();
+        self.state.toast = Some(ToastMessage {
+            text: err_text,
+            tone: Tone::Danger,
+        });
     }
 
     fn set_focused_node(&mut self, node_id: Option<i64>) {
@@ -920,15 +981,8 @@ impl VfWebApp {
             self.key_router.route(&chord, ctx, self.state.safe_mode),
             KeyRouteResult::Reserved(ReservedAction::ToggleSafeMode)
         ) {
-            self.state.safe_mode = !self.state.safe_mode;
-            let target = if self.state.safe_mode {
-                "/?safe=1"
-            } else {
-                "/"
-            };
-            intents.push(ClientIntent::NavigateUrl {
-                url: target.to_owned(),
-            });
+            let url = self.toggle_safe_mode_url();
+            intents.push(ClientIntent::NavigateUrl { url });
             return (true, intents);
         }
 
@@ -1758,14 +1812,8 @@ impl VfWebApp {
                 }
             }
             "ring0:toggle_safe_mode" => {
-                self.state.safe_mode = !self.state.safe_mode;
-                intents.push(ClientIntent::NavigateUrl {
-                    url: if self.state.safe_mode {
-                        "/?safe=1".to_owned()
-                    } else {
-                        "/".to_owned()
-                    },
-                });
+                let url = self.toggle_safe_mode_url();
+                intents.push(ClientIntent::NavigateUrl { url });
             }
             "ring0:open_recovery" => {
                 intents.push(ClientIntent::NavigateUrl {
@@ -1878,13 +1926,31 @@ impl VfWebApp {
                 _ => None,
             })
             .collect();
-        let head_node_id = self
-            .state
-            .branches
-            .get(branch_id)
-            .and_then(|b| b.head_node_id);
-        let op_id = self.state.next_op_id();
-        self.composer.clear_draft(session_uid, branch_id);
+        let (head_node_id, op_id) = match draft.retry_op_id.clone() {
+            Some(retry_op) => {
+                let retry_head = draft.retry_head_node_id.unwrap_or_else(|| {
+                    self.state
+                        .branches
+                        .get(branch_id)
+                        .and_then(|b| b.head_node_id)
+                });
+                (retry_head, retry_op)
+            }
+            None => (
+                self.state
+                    .branches
+                    .get(branch_id)
+                    .and_then(|b| b.head_node_id),
+                self.state.next_op_id(),
+            ),
+        };
+        self.composer.begin_pending_send(
+            session_uid,
+            branch_id,
+            head_node_id,
+            op_id.clone(),
+            draft.clone(),
+        );
         Some(ClientIntent::SendMessage {
             session_uid: session_uid.to_owned(),
             branch_id: branch_id.to_owned(),
@@ -1930,14 +1996,8 @@ impl VfWebApp {
                 }
             }
             "/safe" => {
-                self.state.safe_mode = !self.state.safe_mode;
-                intents.push(ClientIntent::NavigateUrl {
-                    url: if self.state.safe_mode {
-                        "/?safe=1".to_owned()
-                    } else {
-                        "/".to_owned()
-                    },
-                });
+                let url = self.toggle_safe_mode_url();
+                intents.push(ClientIntent::NavigateUrl { url });
             }
             "/recovery" => {
                 intents.push(ClientIntent::NavigateUrl {
@@ -1945,6 +2005,28 @@ impl VfWebApp {
                 });
             }
             _ => {}
+        }
+    }
+
+    fn toggle_safe_mode_url(&mut self) -> String {
+        self.state.safe_mode = !self.state.safe_mode;
+        let mut query_parts = Vec::new();
+        if let Some(session) = &self.state.session {
+            query_parts.push(format!("session={}", encode_query_component(&session.uid)));
+            if session.active_branch != "main" {
+                query_parts.push(format!(
+                    "branch={}",
+                    encode_query_component(&session.active_branch)
+                ));
+            }
+        }
+        if self.state.safe_mode {
+            query_parts.push("safe=1".to_owned());
+        }
+        if query_parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/?{}", query_parts.join("&"))
         }
     }
 
@@ -2466,6 +2548,20 @@ impl VfWebApp {
             y += 32.0;
         }
     }
+}
+
+fn encode_query_component(raw: &str) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4278,5 +4374,390 @@ mod tests {
             matches!(c, DrawCommand::Text { text, .. } if text == "(v) rb.p reloaded. Now running 3333333.")
         }));
         assert!((app.last_transcript_viewport_h - (with_strip_h + 32.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
+        use vf_harness_proto::events::ServerEvent;
+        use vf_harness_proto::tree::SessionAddr;
+
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.state.set_op_prefix("test-inst");
+        app.load_path_snapshot(PathSnapshot {
+            addr: SessionAddr {
+                session: "s1".to_owned(),
+                branch: "main".to_owned(),
+            },
+            head: Some(1),
+            rev: 1,
+            last_seq: 1,
+            nodes: Vec::new(),
+            run: None,
+            approvals: Vec::new(),
+            plugins: Vec::new(),
+        });
+
+        app.dispatch_ui_event(UiEvent::ComposerInput {
+            text: "send with image".to_owned(),
+        });
+        app.dispatch_ui_event(UiEvent::ComposerPasteFiles {
+            files: vec![AttachmentMeta {
+                id: "att-1".to_owned(),
+                name: "shot.png".to_owned(),
+                mime: "image/png".to_owned(),
+                byte_len: 128,
+            }],
+        });
+        app.dispatch_ui_event(UiEvent::ComposerAttachmentUpdated {
+            id: "att-1".to_owned(),
+            state: AttachmentUploadState::Ready {
+                recipe_hash: "blob-hash-1".to_owned(),
+            },
+        });
+
+        let first_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+            key: "Enter".to_owned(),
+            shift: false,
+            key_code: 13,
+            is_composing: false,
+        });
+        let Some(ClientIntent::SendMessage {
+            op_id: first_op,
+            head_node_id: first_head,
+            text,
+            attachment_blobs,
+            ..
+        }) = first_intents.first().cloned()
+        else {
+            panic!("expected SendMessage intent, got {first_intents:?}");
+        };
+        assert_eq!(first_head, Some(1));
+        assert_eq!(text, "send with image");
+        assert_eq!(attachment_blobs.len(), 1);
+        assert!(app.composer.draft_for("s1", "main").text.is_empty());
+        assert!(app.composer.pending_sends.contains_key(&first_op));
+
+        // Simulate SSE advancing branch head while transport response was lost.
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::BranchMoved {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                head_node_id: Some(9),
+                rev: 2,
+            },
+        });
+
+        app.handle_prompt_response(&first_op, false, true, Some("Request failed"));
+        let restored = app.composer.draft_for("s1", "main");
+        assert_eq!(restored.text, "send with image");
+        assert_eq!(restored.attachments.len(), 1);
+        assert_eq!(restored.retry_op_id.as_deref(), Some(first_op.as_str()));
+        assert_eq!(restored.retry_head_node_id, Some(Some(1)));
+        assert_eq!(
+            app.state.toast.as_ref().map(|t| (t.text.as_str(), t.tone)),
+            Some(("Request failed", Tone::Danger))
+        );
+
+        let retry_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+            key: "Enter".to_owned(),
+            shift: false,
+            key_code: 13,
+            is_composing: false,
+        });
+        let Some(ClientIntent::SendMessage {
+            op_id: retry_op,
+            head_node_id: retry_head,
+            text: retry_text,
+            attachment_blobs: retry_blobs,
+            ..
+        }) = retry_intents.first().cloned()
+        else {
+            panic!("expected retry SendMessage intent, got {retry_intents:?}");
+        };
+        assert_eq!(retry_op, first_op);
+        assert_eq!(retry_head, Some(1));
+        assert_eq!(retry_text, "send with image");
+        assert_eq!(retry_blobs.len(), 1);
+
+        app.handle_prompt_response(&retry_op, true, false, None);
+        assert!(app.composer.pending_sends.is_empty());
+        assert!(app.composer.draft_for("s1", "main").text.is_empty());
+        assert!(app.composer.draft_for("s1", "main").attachments.is_empty());
+
+        // Definitive 409 rejection keeps draft+attachments but allocates a fresh op_id and head.
+        app.dispatch_ui_event(UiEvent::ComposerInput {
+            text: "conflict retry".to_owned(),
+        });
+        app.dispatch_ui_event(UiEvent::ComposerPasteFiles {
+            files: vec![AttachmentMeta {
+                id: "att-2".to_owned(),
+                name: "diff.png".to_owned(),
+                mime: "image/png".to_owned(),
+                byte_len: 64,
+            }],
+        });
+        app.dispatch_ui_event(UiEvent::ComposerAttachmentUpdated {
+            id: "att-2".to_owned(),
+            state: AttachmentUploadState::Ready {
+                recipe_hash: "blob-hash-2".to_owned(),
+            },
+        });
+        let third_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+            key: "Enter".to_owned(),
+            shift: false,
+            key_code: 13,
+            is_composing: false,
+        });
+        let Some(ClientIntent::SendMessage {
+            op_id: third_op,
+            head_node_id: third_head,
+            ..
+        }) = third_intents.first().cloned()
+        else {
+            panic!("expected third SendMessage intent");
+        };
+        assert_ne!(third_op, first_op);
+        assert_eq!(third_head, Some(9));
+
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::BranchMoved {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                head_node_id: Some(12),
+                rev: 3,
+            },
+        });
+        app.handle_prompt_response(&third_op, false, false, Some("branch head is Some(12)"));
+        let after_409 = app.composer.draft_for("s1", "main");
+        assert_eq!(after_409.text, "conflict retry");
+        assert_eq!(after_409.attachments.len(), 1);
+        assert_eq!(after_409.retry_op_id, None);
+        assert_eq!(after_409.retry_head_node_id, None);
+
+        let fourth_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+            key: "Enter".to_owned(),
+            shift: false,
+            key_code: 13,
+            is_composing: false,
+        });
+        let Some(ClientIntent::SendMessage {
+            op_id: fourth_op,
+            head_node_id: fourth_head,
+            attachment_blobs: fourth_blobs,
+            ..
+        }) = fourth_intents.first().cloned()
+        else {
+            panic!("expected fourth SendMessage intent");
+        };
+        assert_ne!(fourth_op, third_op);
+        assert_eq!(fourth_head, Some(12));
+        assert_eq!(fourth_blobs.len(), 1);
+    }
+
+    #[test]
+    fn safe_mode_navigation_preserves_session_and_branch_across_triggers() {
+        use vf_harness_proto::tree::SessionAddr;
+
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_path_snapshot(PathSnapshot {
+            addr: SessionAddr {
+                session: "s-keep".to_owned(),
+                branch: "feat/ui".to_owned(),
+            },
+            head: None,
+            rev: 1,
+            last_seq: 1,
+            nodes: Vec::new(),
+            run: None,
+            approvals: Vec::new(),
+            plugins: Vec::new(),
+        });
+
+        let frame = app.render_frame(1280.0, 800.0, 1.0);
+        let Some(safe_hit) = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "ring0:toggle_safe_mode")
+            .cloned()
+        else {
+            panic!("missing ring0:toggle_safe_mode hit region");
+        };
+        let btn_intents = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: safe_hit.rect.x + 2.0,
+            y: safe_hit.rect.y + 2.0,
+        });
+        assert_eq!(
+            btn_intents,
+            vec![ClientIntent::NavigateUrl {
+                url: "/?session=s-keep&branch=feat%2Fui&safe=1".to_owned()
+            }]
+        );
+
+        app.dispatch_ui_event(UiEvent::ComposerInput {
+            text: "/safe".to_owned(),
+        });
+        let slash_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+            key: "Enter".to_owned(),
+            shift: false,
+            key_code: 13,
+            is_composing: false,
+        });
+        assert_eq!(
+            slash_intents,
+            vec![ClientIntent::NavigateUrl {
+                url: "/?session=s-keep&branch=feat%2Fui".to_owned()
+            }]
+        );
+
+        let key_intents = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: true,
+            shift: false,
+            key: "s".to_owned(),
+            repeat: false,
+        });
+        assert_eq!(
+            key_intents,
+            vec![ClientIntent::NavigateUrl {
+                url: "/?session=s-keep&branch=feat%2Fui&safe=1".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
+        use crate::state::{PluginRegistration, PluginTier};
+        use vf_harness_proto::events::ServerEvent;
+        use vf_harness_proto::ext::Origin;
+        use vf_harness_proto::tree::SessionAddr;
+
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        let view_json = json!({
+            "version": 1,
+            "slot": { "slot": "topbar_items" },
+            "local": {},
+            "root": { "kind": "text", "value": "Widget" }
+        });
+        app.load_path_snapshot(PathSnapshot {
+            addr: SessionAddr {
+                session: "s-trust".to_owned(),
+                branch: "main".to_owned(),
+            },
+            head: None,
+            rev: 1,
+            last_seq: 1,
+            nodes: Vec::new(),
+            run: None,
+            approvals: Vec::new(),
+            plugins: vec![PluginRegistration {
+                plugin_id: "ws.gone".to_owned(),
+                content_hash: "aaaa1111bbbb2222".to_owned(),
+                origin: Origin::Project,
+                tier: PluginTier::C1,
+                needs_trust: true,
+                views: vec![
+                    serde_json::from_value(view_json.clone())
+                        .unwrap_or_else(|e| panic!("bad view spec: {e}")),
+                ],
+                ..PluginRegistration::default()
+            }],
+        });
+
+        assert!(app.dialogs.is_open());
+        assert_eq!(app.state.boundary.records().len(), 1);
+        assert_eq!(
+            app.state.plugin_views.get("topbar.items").map(Vec::len),
+            Some(1)
+        );
+
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::DocPatch {
+                session_uid: "s-trust".to_owned(),
+                scope: "plugin_trust".to_owned(),
+                plugin_id: "ws.gone".to_owned(),
+                branch_id: Some("main".to_owned()),
+                key: None,
+                value: json!({
+                    "plugin_id": "ws.gone",
+                    "content_hash": "aaaa1111bbbb2222",
+                    "origin": "project",
+                    "removed": true,
+                    "disabled": true,
+                    "needs_trust": false,
+                    "views": [],
+                }),
+            },
+        });
+
+        assert!(!app.dialogs.is_open());
+        assert!(app.state.boundary.records().is_empty());
+        assert!(app.state.plugin_views.is_empty());
+        assert!(!app.state.plugin_registrations.contains_key("ws.gone"));
+
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::DocPatch {
+                session_uid: "s-trust".to_owned(),
+                scope: "plugin_trust".to_owned(),
+                plugin_id: "ws.gone".to_owned(),
+                branch_id: Some("main".to_owned()),
+                key: None,
+                value: json!({
+                    "plugin_id": "ws.gone",
+                    "content_hash": "aaaa1111bbbb2222",
+                    "origin": "project",
+                    "disabled": false,
+                    "needs_trust": true,
+                    "tier": "C1",
+                    "views": [view_json],
+                }),
+            },
+        });
+        assert!(app.dialogs.is_open());
+        assert!(!app.state.boundary.is_blocked("ws.gone", "aaaa1111bbbb2222"));
+        assert_eq!(
+            app.state.plugin_views.get("topbar.items").map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
+        use crate::state::{PluginRegistration, PluginTier};
+        use vf_harness_proto::ext::Origin;
+        use vf_harness_proto::tree::SessionAddr;
+
+        let make_snap = |branch: &str| PathSnapshot {
+            addr: SessionAddr {
+                session: "s-reprompt".to_owned(),
+                branch: branch.to_owned(),
+            },
+            head: None,
+            rev: 1,
+            last_seq: 1,
+            nodes: Vec::new(),
+            run: None,
+            approvals: Vec::new(),
+            plugins: vec![PluginRegistration {
+                plugin_id: "ws.untrusted".to_owned(),
+                content_hash: "deadbeef1234".to_owned(),
+                origin: Origin::Project,
+                tier: PluginTier::C1,
+                needs_trust: true,
+                ..PluginRegistration::default()
+            }],
+        };
+
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_path_snapshot(make_snap("main"));
+        assert!(app.dialogs.is_open());
+
+        app.load_path_snapshot(make_snap("alt"));
+        assert!(app.dialogs.is_open());
     }
 }
