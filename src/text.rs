@@ -4187,13 +4187,20 @@ fn flash_cohort_tail_layout(
         );
     }
     if max_segment > 1024 {
-        let head = rems[0];
+        let (target, head) = rems
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by_key(|&(lane, rem)| (rem, std::cmp::Reverse(lane)))?;
         if (1025..=max_segment).contains(&head)
-            && rems[1..].iter().any(|&rem| (1..=2 * max_segment).contains(&rem))
+            && rems
+                .iter()
+                .enumerate()
+                .any(|(lane, &rem)| lane != target && (1..=2 * max_segment).contains(&rem))
         {
             let step = ((head - 512) & !63).max(64);
             if step < head {
-                return Some(vec![(0, pending[0].cursor..pending[0].cursor + step)]);
+                return Some(vec![(target, pending[target].cursor..pending[target].cursor + step)]);
             }
         }
     }
@@ -7963,6 +7970,125 @@ mod tests {
             flash_cohort_tail_layout(&[&tail_a, &tail_b], 1024),
             Some(vec![(0, 997_376..998_000), (1, 997_376..998_000)]),
         );
+    }
+
+    #[test]
+    fn flash_cohort_tail_layout_trims_longest_lane_under_cursor_rotation() {
+        let prompt = |len, cursor| TextPrefill {
+            schedule: PrefillChunks::Full(4096),
+            tokens: vec![0; len],
+            positions: Vec::new(),
+            cursor,
+            next_position: len as i32,
+            stop: None,
+        };
+        let rotated = [
+            prompt(1_040_000, 1_040_000 - 582),
+            prompt(1_040_000, 1_040_000 - 3338),
+            prompt(1_040_000, 1_040_000 - 544),
+            prompt(1_040_000, 1_040_000 - 521),
+        ];
+        assert_eq!(
+            flash_cohort_tail_layout(&rotated.each_ref(), 4096),
+            Some(vec![(1, (1_040_000 - 3338)..(1_040_000 - 522))]),
+        );
+
+        let converged = [
+            prompt(1_040_000, 1_040_000 - 582),
+            prompt(1_040_000, 1_040_000 - 522),
+            prompt(1_040_000, 1_040_000 - 544),
+            prompt(1_040_000, 1_040_000 - 521),
+        ];
+        assert_eq!(
+            flash_cohort_tail_layout(&converged.each_ref(), 4096),
+            Some(vec![
+                (0, (1_040_000 - 582)..1_040_000),
+                (1, (1_040_000 - 522)..1_040_000),
+                (2, (1_040_000 - 544)..1_040_000),
+                (3, (1_040_000 - 521)..1_040_000),
+            ]),
+        );
+
+        let cross_segment = [
+            prompt(10_000, 10_000 - 3430),
+            prompt(10_000, 10_000 - 5000),
+            prompt(10_000, 10_000 - 3360),
+            prompt(10_000, 10_000 - 3401),
+        ];
+        assert_eq!(flash_cohort_tail_layout(&cross_segment.each_ref(), 4096), None);
+    }
+
+    #[test]
+    fn flash_cohort_tail_layout_converges_rotated_wide_cohorts_without_early_finish() {
+        let cases: [&[usize]; 4] = [
+            &[131_064, 131_055, 131_048, 131_067],
+            &[4088, 4079, 4072, 4091],
+            &[3430, 3338, 3360, 3401],
+            &[3430, 5000, 3360, 3401],
+        ];
+        for lengths in cases {
+            for start_cursor in 0..lengths.len() {
+                let mut prompts: Vec<_> = lengths
+                    .iter()
+                    .map(|&len| TextPrefill {
+                        schedule: PrefillChunks::Full(4096),
+                        tokens: vec![0; len],
+                        positions: Vec::new(),
+                        cursor: 0,
+                        next_position: len as i32,
+                        stop: None,
+                    })
+                    .collect();
+                let mut cursor = start_cursor;
+                let mut steps = Vec::new();
+                loop {
+                    let width = prompts.len();
+                    let selected: Vec<usize> = (0..width)
+                        .map(|offset| (cursor + offset) % width)
+                        .filter(|&slot| prompts[slot].cursor < prompts[slot].tokens.len())
+                        .collect();
+                    if selected.is_empty() {
+                        break;
+                    }
+                    let pending: Vec<_> = selected.iter().map(|&slot| &prompts[slot]).collect();
+                    let layout = if pending.len() >= 2 {
+                        flash_cohort_tail_layout(&pending, 4096).unwrap_or_else(|| {
+                            cohort_layout_with_max(&pending, 1, 4096, 4096, true)
+                        })
+                    } else {
+                        cohort_layout_with_max(&pending, 1, 4096, 4096, true)
+                    };
+                    assert!(!layout.is_empty());
+                    cursor = (selected[0] + 1) % width;
+                    let step: Vec<_> = layout
+                        .into_iter()
+                        .map(|(lane, range)| (selected[lane], range))
+                        .collect();
+                    for (slot, range) in &step {
+                        assert_eq!(prompts[*slot].cursor, range.start);
+                        prompts[*slot].cursor = range.end;
+                    }
+                    steps.push(step);
+                    assert!(steps.len() < 10_000);
+                }
+                assert!(steps.len() >= 2);
+                for step in &steps[..steps.len() - 1] {
+                    assert!(step.iter().all(|(slot, range)| range.end < prompts[*slot].tokens.len()));
+                }
+                let mut finished_lanes: Vec<usize> = steps
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .map(|(slot, range)| {
+                        assert_eq!(range.end, prompts[*slot].tokens.len());
+                        assert!(range.len() <= 1024);
+                        *slot
+                    })
+                    .collect();
+                finished_lanes.sort_unstable();
+                assert_eq!(finished_lanes, [0, 1, 2, 3]);
+            }
+        }
     }
 
     fn pending_prompt(len: usize, chunk: usize) -> TextPrefill {
