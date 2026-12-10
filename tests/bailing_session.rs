@@ -196,23 +196,23 @@ fn batch_stream_stops_inside_literal_without_leaking_it() {
 #[test]
 fn cli_nextn_matches_both_disable_switches() {
     let fixture = support::session_fixture("cli-mtp", false, false);
-    let run = |env: &str, flag: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
-            .args([
-                "--model",
-                fixture.root().to_str().unwrap(),
-                "--prompt",
-                "prompt",
-                "--json",
-                "--max-tokens",
-                "9",
-                "--precision",
-                "exact",
-                flag,
-            ])
-            .env("VESPERFORGE_MTP", env)
-            .output()
-            .unwrap();
+    let run = |env: &str, flag: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vesperforge"));
+        command.args([
+            "--model",
+            fixture.root().to_str().unwrap(),
+            "--prompt",
+            "prompt",
+            "--json",
+            "--max-tokens",
+            "9",
+            "--precision",
+            "exact",
+        ]);
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command.env("VESPERFORGE_MTP", env).output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -220,9 +220,17 @@ fn cli_nextn_matches_both_disable_switches() {
         );
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
-    let draft = run("1", "--mtp");
+    let draft = run("1", Some("--mtp"));
     assert!(draft["mtp"]["head"]["accepted"].as_u64().unwrap() > 0);
-    for plain in [run("0", "--mtp"), run("1", "--no-mtp")] {
+    // Explicit --mtp overrides VESPERFORGE_MTP=0, and VESPERFORGE_MTP=1 enables NextN when unset.
+    for enabled in [run("0", Some("--mtp")), run("1", None)] {
+        assert!(enabled["mtp"]["head"]["accepted"].as_u64().unwrap() > 0);
+        for key in ["text", "generated_tokens", "stop_reason"] {
+            assert_eq!(draft[key], enabled[key]);
+        }
+    }
+    // VESPERFORGE_MTP=0 disables NextN when unset, and explicit --no-mtp overrides VESPERFORGE_MTP=1.
+    for plain in [run("0", None), run("1", Some("--no-mtp"))] {
         assert!(plain["mtp"].is_null());
         for key in ["text", "generated_tokens", "stop_reason"] {
             assert_eq!(draft[key], plain[key]);
