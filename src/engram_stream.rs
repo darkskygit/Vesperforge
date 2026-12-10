@@ -2679,6 +2679,10 @@ impl GlmStreamEmbed {
         self.cache.allocated_bytes()
     }
 
+    pub(crate) fn cache_limit(&self) -> usize {
+        self.cache.max_bytes.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn table_bytes(&self) -> u64 {
         self.components.iter().map(TensorRange::byte_len).sum()
     }

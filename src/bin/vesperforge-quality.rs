@@ -119,7 +119,9 @@ fn run() -> Result<(), &'static str> {
     let family_wired = checkpoint.manages_wired_budget();
     let wired = wired_gib.filter(|_| !family_wired)
         .map(|gib| {
-            glm_wired::Budget::for_checkpoint(gib, model, vesperforge::load_policy::ModelLoad::Plain, 1).and_then(|budget| {
+            glm_wired::Budget::for_checkpoint(
+                gib, model, vesperforge::load_policy::ModelLoad::Plain, vesperforge::quant_convert::Target::Auto, 1,
+            ).and_then(|budget| {
                 budget.enter_observed(|admission| {
                     eprintln!("glm_wired_limits {}", json!(admission));
                 })

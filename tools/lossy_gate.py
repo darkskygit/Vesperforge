@@ -44,6 +44,7 @@ THRESHOLDS = {
 HIGH_MARGIN = 2.0
 FR_RATIO_MAX = 2.0
 FR_WINDOW = 64
+FR_STEPS = 256
 SLOPE_T_SIGNIFICANT = 2.0
 DEPTH_BUCKETS = (4096, 16384, 65536)
 NEEDLES_REQUIRED = 64
@@ -86,7 +87,7 @@ def depth_bucket(depth):
 
 
 def finite(value):
-    return value is not None and isinstance(value, (int, float)) and math.isfinite(value)
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def _valid_dflash_teacher_record(record, rows, verify_steps):
@@ -153,7 +154,7 @@ def summarize_teacher(records):
     kls, buckets, rows = [], {}, {}
     high, flips, nonfinite = 0, 0, 0
     nll_exact = nll_cand = 0.0
-    steps = agreements = 0
+    steps = agreements = nll_targets = 0
     dflash_complete = True
     transitions_complete = True
     for record in records:
@@ -180,6 +181,11 @@ def summarize_teacher(records):
         for step in record["steps"]:
             stats = step["stats"]
             steps += 1
+            exact, candidate = stats.get("nll_exact"), stats.get("nll_cand")
+            if finite(exact) and finite(candidate) and exact >= 0 and candidate >= 0:
+                nll_targets += 1
+                nll_exact += exact
+                nll_cand += candidate
             if not stats.get("finite", 1) or not finite(stats.get("kl_full")):
                 nonfinite += 1
                 continue
@@ -193,9 +199,9 @@ def summarize_teacher(records):
             if stats["exact_margin"] >= HIGH_MARGIN:
                 high += 1
                 flips += stats["exact_top1"] != stats["cand_top1"]
-            if finite(stats.get("nll_exact")) and finite(stats.get("nll_cand")):
-                nll_exact += stats["nll_exact"]
-                nll_cand += stats["nll_cand"]
+    delta_nll = None
+    if nll_targets == steps and finite(nll_exact) and finite(nll_cand) and nll_exact > 0:
+        delta_nll = (nll_cand - nll_exact) / nll_exact
     p99 = {bucket: percentile(values, 99) for bucket, values in sorted(buckets.items())}
     summary = {
         "steps": steps,
@@ -207,7 +213,8 @@ def summarize_teacher(records):
         "high_margin_steps": high,
         "high_margin_flips": flips,
         "flip_rate": flips / high if high else 0.0,
-        "delta_nll": (nll_cand - nll_exact) / nll_exact if nll_exact > 0 else 0.0,
+        "nll_targets": nll_targets,
+        "delta_nll": delta_nll,
         "dflash_complete": dflash_complete,
         "transitions_complete": transitions_complete,
     }
@@ -261,11 +268,18 @@ def summarize_fr256(record):
         ratio = math.inf
     has_recurrent_state = record.get("has_recurrent_state", True)
     states = record.get("states", [])
-    valid_states = [s for s in states if finite(s.get("relative_frobenius"))]
-    slope, stderr, t = linear_slope(
-        [s["step"] for s in valid_states],
-        [s["relative_frobenius"] for s in valid_states],
+    positions = [s.get("step") for s in states]
+    positions_valid = (
+        all(type(step) is int and 0 <= step <= steps for step in positions)
+        and all(left < right for left, right in zip(positions, positions[1:]))
     )
+    valid_states = [s for s in states if finite(s.get("relative_frobenius"))]
+    slope = t = 0.0
+    if positions_valid:
+        slope, _, t = linear_slope(
+            [s["step"] for s in valid_states],
+            [s["relative_frobenius"] for s in valid_states],
+        )
     final_error = valid_states[-1]["relative_frobenius"] if valid_states else math.nan
     missing_state = bool(has_recurrent_state) and (
         len(valid_states) < 3 or len(valid_states) != len(states) or not finite(final_error)
@@ -273,18 +287,31 @@ def summarize_fr256(record):
     rows_val = record.get("dflash_verify_rows")
     steps_val = record.get("dflash_verify_steps")
     dflash_complete = True
-    if rows_val is not None or steps_val is not None:
+    final_block = 1
+    if "dflash_verify_rows" in record or "dflash_verify_steps" in record:
         dflash_complete = (
             type(rows_val) is int and 2 <= rows_val <= 8
             and type(steps_val) is int and steps_val > 0
             and _valid_dflash_fr256_record(record, rows_val, steps_val)
         )
+        if dflash_complete:
+            final_block = record["steps"][-1]["row_idx"] + 1
+    requested = record.get("requested_steps", FR_STEPS)
+    trajectory = record.get("trajectory")
+    trajectory_complete = (
+        type(requested) is int and 0 < requested <= steps
+        and steps - requested < final_block
+        and ("trajectory" not in record or isinstance(trajectory, list) and len(trajectory) == steps + 1)
+    )
     return {
         "id": record.get("id"),
         "has_recurrent_state": bool(has_recurrent_state),
         "state_samples": len(valid_states),
+        "state_positions_valid": positions_valid,
         "state_missing": missing_state,
         "steps": steps,
+        "requested_steps": requested,
+        "trajectory_complete": trajectory_complete,
         "kl_nonfinite": kl_nonfinite,
         "kl_head": head,
         "kl_tail": tail,
@@ -298,9 +325,17 @@ def summarize_fr256(record):
 
 
 def summarize_width(records):
-    divergent = [r["id"] for r in records
-                 if not r["seeds_equal"] or any(d is not None for d in r["first_divergence"])]
-    return {"probes": len(records), "divergent": divergent}
+    divergent, invalid = [], []
+    for record in records:
+        seeds = record.get("seeds_equal")
+        divergence = record.get("first_divergence")
+        steps = record.get("steps")
+        if not (type(steps) is int and steps > 0 and type(seeds) is bool
+                and isinstance(divergence, list) and len(divergence) == 2):
+            invalid.append(record.get("id"))
+        elif not seeds or any(step is not None for step in divergence):
+            divergent.append(record.get("id"))
+    return {"probes": len(records), "divergent": divergent, "invalid": invalid}
 
 
 def summarize_needles(records):
@@ -366,12 +401,19 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
                   present and teacher["max_p99_kl"] <= limits["p99_kl"]),
             check("high_margin_flip_rate", get("flip_rate"), limits["flip_rate"],
                   present and teacher["flip_rate"] <= limits["flip_rate"]),
+            check("teacher_nll_targets", get("nll_targets"), get("steps"),
+                  present and teacher["nll_targets"] == teacher["steps"]),
             check("delta_nll", get("delta_nll"), limits["delta_nll"],
-                  present and teacher["delta_nll"] <= limits["delta_nll"]),
+                  present and finite(teacher["delta_nll"]) and teacher["delta_nll"] <= limits["delta_nll"]),
         ]
     if "fr256" in required:
         runs = summary.get("fr256") or []
         incomplete_dflash = [r.get("id") for r in runs if not r.get("dflash_complete", True)]
+        incomplete = [{"id": r["id"], "requested": r["requested_steps"], "actual": r["steps"]}
+                      for r in runs if not r["trajectory_complete"]]
+        invalid_positions = [r["id"] for r in runs if not r["state_positions_valid"]]
+        checks.append(check("fr256_trajectory_length", incomplete, [], bool(runs) and not incomplete))
+        checks.append(check("fr256_state_positions", invalid_positions, [], bool(runs) and not invalid_positions))
         nonfinite = sum(r["kl_nonfinite"] for r in runs)
         checks.append(check("fr256_nonfinite_steps", nonfinite, 0,
                             bool(runs) and nonfinite == 0 and not incomplete_dflash))
@@ -389,6 +431,8 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
             checks.append(check("fr256_state_growth", bad, [], bool(runs) and not bad))
     if "width" in required:
         width = summary.get("width")
+        checks.append(check("width_evidence", width and width["invalid"], [],
+                            width is not None and width["probes"] > 0 and not width["invalid"]))
         checks.append(check("width_invariance_divergent", width and width["divergent"], [],
                             width is not None and width["probes"] > 0 and not width["divergent"]))
     if "needles" in required:
@@ -524,6 +568,12 @@ def main(argv=None):
         if args.dflash_block_rows is not None:
             extra.extend(["--dflash-block-rows", str(args.dflash_block_rows)])
         records = run_probes(args.binary, args.model, plan, probes, extra)
+        fr_requests = {p["id"]: p.get("steps", FR_STEPS) for p in probes if p["op"] == "fr256"}
+        for row in records:
+            if row.get("op") == "fr256":
+                requested = fr_requests.get(row.get("id"))
+                if requested is None or row.get("requested_steps", FR_STEPS) != requested:
+                    row["error"] = "fr256 response does not match the requested length"
         if args.records:
             Path(args.records).write_text("".join(json.dumps(r) + "\n" for r in records))
     else:

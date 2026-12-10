@@ -1347,9 +1347,10 @@ pub(crate) fn bailing_mtp_draft_head_admitted(
 
 /// Expected resident weight bytes for the selected load tier and stream count.
 pub fn planned_resident_weight_bytes(
-    path: &Path, load: ModelLoad, streams: usize, limits: Option<[u64; 4]>, wired: u64,
+    path: &Path, load: ModelLoad, target: crate::quant_convert::Target, streams: usize,
+    limits: Option<[u64; 4]>, host: u64, wired: u64,
 ) -> Result<u64, TextError> {
-    let (total, table, mode) = crate::text::weight_stream_plan(path, load)?;
+    let (total, table, mode) = crate::text::weight_stream_plan(path, load, target, host)?;
     Ok(resident_after_streaming(total, table, mode, streams, limits, wired))
 }
 
@@ -1372,16 +1373,23 @@ pub(crate) fn resident_after_streaming(
 pub fn plan_wired_bytes(
     candidates_gib: &[u64], limits: [u64; 4], host_total: u64, floor: u64,
 ) -> Option<u64> {
-    let mut static_limits = limits;
-    if host_total > 0 {
-        static_limits[1] = static_limits[1].min(host_total);
+    let (rung, dynamic) = wired_pool_choices(candidates_gib, limits, host_total, floor);
+    rung.or_else(|| (dynamic >= floor && dynamic > 0).then_some(dynamic))
+}
+
+fn wired_pool_choices(
+    candidates: &[u64], mut limits: [u64; 4], host: u64, floor: u64,
+) -> (Option<u64>, u64) {
+    if limits[2] != 1 {
+        return (None, 0);
     }
-    if let Some(bytes) = select_wired_bytes(candidates_gib, static_limits, floor) {
-        return Some(bytes);
+    if host > 0 {
+        limits[1] = limits[1].min(host);
     }
-    let ceiling = dynamic_wired_ceiling(candidates_gib, limits, host_total)?;
-    let available = ceiling.min(limits[1].saturating_sub(scaled_host_reserve(limits[0])));
-    (limits[2] == 1 && available >= floor && available > 0).then_some(available)
+    let rung = select_wired_bytes(candidates, limits, floor);
+    let dynamic = dynamic_wired_ceiling(candidates, limits, host).unwrap_or(0)
+        .min(limits[1].saturating_sub(scaled_host_reserve(limits[0])));
+    (rung, dynamic)
 }
 
 fn dynamic_wired_ceiling(candidates_gib: &[u64], limits: [u64; 4], host_total: u64) -> Option<u64> {
@@ -1421,63 +1429,37 @@ pub fn plan_text_wired_bytes(
     plan_wired_bytes(candidates, limits, host, floor)
 }
 
-/// Select a budget with one live snapshot and no waiting.
-pub fn default_wired_bytes_for_load_no_wait(
-    path: &Path, candidates: &[u64], load: ModelLoad, streams: usize,
-) -> Option<u64> {
-    default_wired_for_load_no_wait(path, candidates, load, streams).ok().flatten()
-        .map(|(wired, _)| wired)
-}
-
-fn default_wired_for_load_no_wait(
-    path: &Path, candidates: &[u64], load: ModelLoad, streams: usize,
-) -> Result<Option<(u64, u64)>, TextError> {
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let Some(limits) = crate::bench_memory::wired_limits() else {
-        return Ok(None);
-    };
-    let host = crate::text::host_memory_bytes().unwrap_or(0);
-    let floor = planned_resident_weight_bytes(path, load, streams, Some(limits),
-        planning_wired_ceiling(candidates, limits, host))?;
-    Ok(plan_wired_bytes(candidates, limits, host, floor).map(|wired| (wired, floor)))
-}
-
-/// Select the default wired budget for a single stream without an explicit draft head.
-pub fn default_wired_for_checkpoint_no_wait(
-    path: &Path, candidates: &[u64],
-) -> Result<Option<(u64, u64)>, TextError> {
-    default_wired_for_load_no_wait(path, candidates, ModelLoad::Plain, 1)
-}
-
-pub fn default_wired_bytes_no_wait(path: &Path, candidates: &[u64]) -> Option<u64> {
-    default_wired_bytes_for_load_no_wait(path, candidates, ModelLoad::Plain, 1)
-}
-
-pub fn default_wired_for_checkpoint(
-    path: &Path, candidates: &[u64],
-) -> Result<Option<(u64, u64)>, TextError> {
-    default_wired_for_load(path, candidates, ModelLoad::Plain, 1)
-}
-
-pub fn default_wired_bytes(path: &Path, candidates: &[u64]) -> Option<u64> {
-    default_wired_for_checkpoint(path, candidates).ok().flatten().map(|(wired, _)| wired)
-}
-
 /// Wait for the driver to unpin a previous process's pool when a candidate can fit.
+/// Skip automatic admission when the policy has no candidates or the host sample is unavailable.
+/// A sampled host must admit a pool that covers the resident weights.
 pub fn default_wired_for_load(
-    path: &Path, candidates: &[u64], load: ModelLoad, streams: usize,
+    path: &Path, candidates: &[u64], load: ModelLoad, target: crate::quant_convert::Target, streams: usize,
 ) -> Result<Option<(u64, u64)>, TextError> {
-    let Some(mut limits) = crate::bench_memory::wired_limits() else {
-        return Ok(None);
-    };
+    let limits = if candidates.is_empty() { None } else { crate::bench_memory::wired_limits() };
     let host = crate::text::host_memory_bytes().unwrap_or(0);
+    wait_for_default_wired(
+        candidates, limits, host, streams,
+        || crate::text::weight_stream_plan(path, load, target, host),
+        || {
+            std::thread::sleep(Duration::from_millis(250));
+            crate::bench_memory::wired_limits()
+        },
+    )
+}
+
+fn wait_for_default_wired(
+    candidates: &[u64], limits: Option<[u64; 4]>, host: u64, streams: usize,
+    weights: impl FnOnce() -> Result<(u64, u64, crate::engram_stream::StreamMode), TextError>,
+    mut resample: impl FnMut() -> Option<[u64; 4]>,
+) -> Result<Option<(u64, u64)>, TextError> {
     if candidates.is_empty() {
         return Ok(None);
     }
+    let Some(mut limits) = limits else {
+        return Ok(None);
+    };
     let top = dynamic_wired_ceiling(candidates, limits, host).unwrap_or(0);
-    let (total, table, mode) = crate::text::weight_stream_plan(path, load)?;
+    let (total, table, mode) = weights()?;
     let resident = |limits| resident_after_streaming(
         total, table, mode, streams, Some(limits), planning_wired_ceiling(candidates, limits, host),
     );
@@ -1488,7 +1470,7 @@ pub fn default_wired_for_load(
             && bytes >= resident(limits));
     let minimum = if let Some(bytes) = target { bytes } else { resident(limits) };
     if target.is_none() && minimum > top {
-        return Ok(None);
+        return Err(default_wired_admission_error(candidates, limits, host, minimum));
     }
     let needed = minimum.saturating_add(reserve);
     for step in 0..120 {
@@ -1507,13 +1489,26 @@ pub fn default_wired_for_load(
                 limits[1] as f64 / GIB as f64,
             );
         }
-        std::thread::sleep(Duration::from_millis(250));
-        if let Some(updated) = crate::bench_memory::wired_limits() {
+        if let Some(updated) = resample() {
             limits = updated;
         }
     }
     let floor = resident(limits);
-    Ok(plan_wired_bytes(candidates, limits, host, floor).map(|bytes| (bytes, floor)))
+    plan_wired_bytes(candidates, limits, host, floor)
+        .map(|bytes| Some((bytes, floor)))
+        .ok_or_else(|| default_wired_admission_error(candidates, limits, host, floor))
+}
+
+fn default_wired_admission_error(
+    candidates: &[u64], limits: [u64; 4], host: u64, floor: u64,
+) -> TextError {
+    let (rung, dynamic) = wired_pool_choices(candidates, limits, host, 1);
+    let available = rung.unwrap_or(0).max(dynamic);
+    let pressure = limits[2];
+    TextError::other(format!(
+        "Automatic wired admission needs {:.2} GiB of resident weights. Only {:.2} GiB is admissible after the reserve and wired limits (memory pressure {pressure})",
+        floor as f64 / GIB as f64, available as f64 / GIB as f64,
+    ))
 }
 
 unsafe extern "C" {
@@ -1866,6 +1861,52 @@ mod tests {
             );
             assert_eq!(floor, expected * GIB);
             assert_eq!(plan_wired_bytes(FLASH_NEXT_WIRED_GIB, limits, host, floor), Some(188 * GIB));
+        }
+    }
+
+    #[test]
+    fn automatic_wired_admission_distinguishes_skips_from_insufficient_memory() {
+        let host = 128 * GIB;
+        let limits = [120 * GIB, 72 * GIB, 1, 0];
+        let unused = || -> Result<_, TextError> {
+            panic!("skipping wired admission must not read checkpoint weights");
+        };
+        let no_wait = || -> Option<[u64; 4]> { panic!("this wired plan must not wait") };
+        assert_eq!(wait_for_default_wired(&[], Some(limits), host, 1, unused, no_wait).unwrap(), None);
+        assert_eq!(wait_for_default_wired(FLASH_NEXT_WIRED_GIB, None, host, 1, unused, no_wait).unwrap(), None);
+
+        let trunk = 82 * GIB + 7 * GIB / 100;
+        let table = 29 * GIB;
+        let weights = || Ok((trunk + table, table, crate::engram_stream::StreamMode::Auto));
+        let err = wait_for_default_wired(FLASH_NEXT_WIRED_GIB, Some(limits), host, 1, weights, || Some(limits))
+            .unwrap_err().to_string();
+        assert!(err.contains("82.07 GiB"), "{err}");
+        assert!(err.contains("62.00 GiB"), "{err}");
+
+        let recovered = [120 * GIB, 103 * GIB, 1, 0];
+        assert_eq!(
+            wait_for_default_wired(FLASH_NEXT_WIRED_GIB, Some(limits), host, 1, weights, || Some(recovered)).unwrap(),
+            Some((93 * GIB, trunk)),
+        );
+    }
+
+    #[test]
+    fn automatic_wired_error_reports_the_largest_admissible_pool() {
+        let cases = [
+            (192, [184 * GIB, 190 * GIB, 1, 0], 160, 156, &[192, 144][..]),
+            (256, [224 * GIB, 208 * GIB, 1, 0], 193, 192, &[200, 184][..]),
+            (256, [224 * GIB, 230 * GIB, 2, 0], 165, 0, GLM_NEXTN_WIRED_GIB),
+        ];
+        for (host, limits, minimum, available, candidates) in cases {
+            let err = default_wired_admission_error(candidates, limits, host * GIB, minimum * GIB).to_string();
+            assert!(available < minimum);
+            assert!(err.contains(&format!("needs {minimum}.00 GiB")), "{err}");
+            assert!(err.contains(&format!("Only {available}.00 GiB is admissible")), "{err}");
+            assert_eq!(plan_wired_bytes(candidates, limits, host * GIB, minimum * GIB), None);
+            assert_eq!(plan_wired_bytes(candidates, limits, host * GIB, available * GIB + 1), None);
+            if available > 0 {
+                assert_eq!(plan_wired_bytes(candidates, limits, host * GIB, available * GIB), Some(available * GIB));
+            }
         }
     }
 

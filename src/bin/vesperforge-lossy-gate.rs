@@ -295,6 +295,9 @@ impl Gate {
     }
 
     fn rollback(&self, id: &str, prompt: &[u32], steps: usize) -> Result<Value> {
+        if steps == 0 {
+            return Err("rollback needs at least one step".into());
+        }
         let mut session = self.session(prompt.len() + steps + 1, self.plan)?;
         let seed = session.prefill(prompt)?.token_id;
         let frontier = session.savepoint()?;
@@ -486,6 +489,9 @@ impl Gate {
     }
 
     fn width(&self, id: &str, prompt: &[u32], steps: usize) -> Result<Value> {
+        if steps == 0 {
+            return Err("width needs at least one step".into());
+        }
         let context = prompt.len() + steps + 1;
         let mut single = self.session(context, self.plan)?;
         let seed = single.prefill(prompt)?.token_id;
@@ -1138,7 +1144,10 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                     Probe::Rollback { id, prompt_ids, steps } => (id, gate.rollback(id, prompt_ids, *steps)),
                     Probe::Teacher { id, prompt_ids, targets } => (id, gate.teacher(id, prompt_ids, targets)),
                     Probe::Fr256 { id, prompt_ids, steps, probe_every } => {
-                        (id, gate.fr256(id, prompt_ids, *steps, *probe_every))
+                        (id, gate.fr256(id, prompt_ids, *steps, *probe_every).map(|mut row| {
+                            row["requested_steps"] = json!(steps);
+                            row
+                        }))
                     }
                     Probe::Width { id, prompt_ids, steps } => (id, gate.width(id, prompt_ids, *steps)),
                     Probe::Needles { id, prompt_ids, questions } => (id, gate.needles(id, prompt_ids, questions)),
@@ -1218,6 +1227,24 @@ mod tests {
     fn dflash_qmm_requires_draft_before_model_load() {
         let error = run(["--model", "missing-checkpoint", "--plan", "0x80"].map(String::from)).unwrap_err();
         assert_eq!(error.to_string(), "the DFlash2 QMM plan requires --draft-model");
+    }
+
+    #[test]
+    fn rollback_and_width_reject_zero_steps_before_loading() {
+        let gate = Gate {
+            model_path: PathBuf::new(),
+            sparse_nax: false,
+            wired_limit: None,
+            model: OnceCell::new(),
+            chat: None,
+            plan: Plan::EXACT,
+            draft: None,
+            rows: 0,
+            verify_steps: Cell::new(0),
+        };
+        assert_eq!(gate.rollback("r", &[1], 0).unwrap_err().to_string(), "rollback needs at least one step");
+        assert_eq!(gate.width("w", &[1], 0).unwrap_err().to_string(), "width needs at least one step");
+        assert!(gate.model.get().is_none());
     }
 
     #[test]

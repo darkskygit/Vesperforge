@@ -2400,6 +2400,15 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(est, (128 * 128 * 2) as u64);
+            let load = crate::load_policy::ModelLoad::Plain;
+            for (target, bytes) in [(Target::Bf16, 128 * 128 * 2), (Target::Q8, 128 * 128 * 17 / 16)] {
+                assert_eq!(
+                    crate::load_policy::planned_resident_weight_bytes(
+                        &dir_ok, load, target, 1, None, 64 * GIB, GIB,
+                    ).unwrap(),
+                    bytes,
+                );
+            }
             let _ = fs::remove_dir_all(&dir_ok);
 
             // 2. Accepted text FP8 missing its scale must still error.

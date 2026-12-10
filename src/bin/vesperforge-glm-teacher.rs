@@ -70,6 +70,7 @@ fn run() -> Result<(), &'static str> {
         wired_gib,
         model,
         vesperforge::load_policy::ModelLoad::Plain,
+        vesperforge::quant_convert::Target::Auto,
         1,
     )
     .and_then(|budget| {

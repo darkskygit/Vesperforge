@@ -1378,9 +1378,13 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         &EnvKnobs::from_env(),
     );
     let wired = match options.wired_gib.filter(|_| !checkpoint.manages_wired_budget()) {
-        Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &model_path, policy.load, 1)?),
+        Some(gib) => Some(glm_wired::Budget::for_checkpoint(
+            gib, &model_path, policy.load, options.convert.target, 1,
+        )?),
         None if !policy.wired_candidates_gib.is_empty() => {
-            glm_wired::Budget::default_for_checkpoint(&model_path, policy.wired_candidates_gib, policy.load, 1)?
+            glm_wired::Budget::default_for_checkpoint(
+                &model_path, policy.wired_candidates_gib, policy.load, options.convert.target, 1,
+            )?
         }
         None => None,
     };

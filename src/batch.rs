@@ -2615,9 +2615,13 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         Ok(())
     };
     let wired_budget = match options.wired_gib.filter(|_| !checkpoint.manages_wired_budget()) {
-        Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &path, policy.load, options.streams)?),
+        Some(gib) => Some(glm_wired::Budget::for_checkpoint(
+            gib, &path, policy.load, options.convert.target, options.streams,
+        )?),
         None if !policy.wired_candidates_gib.is_empty() => {
-            glm_wired::Budget::default_for_checkpoint(&path, policy.wired_candidates_gib, policy.load, options.streams)?
+            glm_wired::Budget::default_for_checkpoint(
+                &path, policy.wired_candidates_gib, policy.load, options.convert.target, options.streams,
+            )?
         }
         None => None,
     };

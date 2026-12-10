@@ -152,7 +152,7 @@ class SummaryTest(unittest.TestCase):
         self.assertFalse(gate.receipt(0x80, "C", records)["pass"])
         dflash_records = dflash_suite_records()
         self.assertTrue(gate.receipt(0x80, "C", dflash_records)["pass"])
-        partial_fr = dflash_suite_records(fr_committed=[8] * 32 + [2])
+        partial_fr = dflash_suite_records(fr_committed=[8] * 31 + [7, 3])
         self.assertTrue(gate.receipt(0x80, "C", partial_fr)["pass"])
         for rows, steps in [(1, 3), (8, 0), (None, 3), (8, None)]:
             dflash_records[-1].update(dflash_verify_rows=rows, dflash_verify_steps=steps)
@@ -311,6 +311,75 @@ class VerdictTest(unittest.TestCase):
         records[-1]["hits"] = [True] * 63
         self.assertFalse(self.verdict(records, "W")[1])
 
+    def test_teacher_requires_finite_nll_for_each_target(self):
+        for bad in (None, math.nan, math.inf, -math.inf, True):
+            with self.subTest(nll=bad):
+                records = suite_records()
+                records[1]["steps"][0]["stats"]["nll_cand"] = bad
+                checks, passed = self.verdict(records, "C")
+                self.assertFalse(passed)
+                nll = next(c for c in checks if c["name"] == "teacher_nll_targets")
+                self.assertEqual(nll["value"], 511)
+                self.assertEqual(nll["limit"], 512)
+                self.assertFalse(nll["pass"])
+
+    def test_teacher_rejects_negative_nll_before_aggregation(self):
+        for side in ("nll_exact", "nll_cand"):
+            with self.subTest(side=side):
+                records = suite_records()
+                rows = records[1]["steps"]
+                rows[0]["stats"][side] = -1.0
+                rows[1]["stats"][side] = 5.0
+                checks, passed = self.verdict(records, "C")
+                self.assertFalse(passed)
+                nll = next(c for c in checks if c["name"] == "teacher_nll_targets")
+                self.assertEqual((nll["value"], nll["limit"]), (511, 512))
+                self.assertFalse(nll["pass"])
+
+    def test_fr256_rejects_truncated_steps_and_invalid_state_positions(self):
+        record = fr256([0.0] * 2, [0.0, 0.0, 0.0])
+        for state, step in zip(record["states"], (0, 1, 256)):
+            state["step"] = step
+        summary = gate.summarize([record])
+        checks, passed = gate.verdict("C", summary, required=("fr256",))
+        self.assertFalse(passed)
+        self.assertEqual({c["name"] for c in checks if not c["pass"]},
+                         {"fr256_trajectory_length", "fr256_state_positions"})
+
+        record.update(requested_steps=2)
+        for last, expected in ((2, True), (256, False), (1, False), (-1, False), (2.0, False)):
+            with self.subTest(last=last):
+                record["states"][-1]["step"] = last
+                self.assertEqual(gate.receipt(1, "C", [record], required=("fr256",))["pass"], expected)
+
+    def test_fr256_rejects_an_extra_draft_block_after_reaching_the_target(self):
+        for tail, expected in (([7, 3], True), ([8, 2], False)):
+            with self.subTest(tail=tail):
+                records = dflash_suite_records(fr_committed=[8] * 31 + tail)
+                self.assertEqual(gate.receipt(0x80, "C", records)["pass"], expected)
+
+    def test_width_requires_two_lane_results_and_a_boolean_seed_comparison(self):
+        for fields in ({"first_divergence": []}, {"seeds_equal": 1}, {"seeds_equal": "true"}):
+            with self.subTest(fields=fields):
+                records = suite_records()
+                records[3].update(fields)
+                checks, passed = self.verdict(records, "C")
+                self.assertFalse(passed)
+                width = next(c for c in checks if c["name"] == "width_evidence")
+                self.assertEqual(width["value"], ["w"])
+                self.assertFalse(width["pass"])
+
+    def test_width_requires_a_positive_integer_step_count(self):
+        for steps in (0, -1, True, 1.0, None):
+            with self.subTest(steps=steps):
+                records = suite_records()
+                records[3]["steps"] = steps
+                checks, passed = self.verdict(records, "C")
+                self.assertFalse(passed)
+                width = next(c for c in checks if c["name"] == "width_evidence")
+                self.assertEqual(width["value"], ["w"])
+                self.assertFalse(width["pass"])
+
     def test_fr256_rejects_invalid_kl_steps(self):
         for bad in (None, math.nan, math.inf, -math.inf, "missing"):
             with self.subTest(kl=bad):
@@ -393,6 +462,30 @@ class SuiteAndCliTest(unittest.TestCase):
             result = json.loads(out.read_text())
             self.assertEqual((result["draft_model"], result["draft_quant"], result["dflash_block_rows"]),
                              ("draft", "q8", 8))
+
+    def test_run_and_evaluate_use_explicit_short_fr256_request(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            suite = tmp / "suite.json"
+            records = tmp / "records.jsonl"
+            out = tmp / "receipt.json"
+            suite.write_text(json.dumps({"fr256": [{"id": "f", "prompt_ids": [1], "steps": 4}]}))
+            row = fr256([0.0] * 4, [0.0] * 4, every=1)
+            row.update(requested_steps=4, trajectory=[1, 2, 3, 4, 5])
+            run = ["run", "--binary", "B", "--model", "M", "--suite", str(suite)]
+            options = ["--plan", "1", "--stages", "fr256", "--records", str(records), "--out", str(out)]
+            with patch.object(gate, "run_probes", return_value=[row]):
+                self.assertEqual(gate.main(run + options), 0)
+                self.assertEqual(gate.main(["evaluate"] + options), 0)
+
+            for mismatch in (2, 256):
+                with self.subTest(mismatch=mismatch):
+                    with patch.object(gate, "run_probes", return_value=[dict(row, requested_steps=mismatch)]):
+                        self.assertEqual(gate.main(run + options), 1)
+                    result = json.loads(out.read_text())
+                    self.assertEqual(result["summary"]["errors"], ["f"])
 
     def test_evaluate_and_run_with_a_fake_binary(self):
         records = suite_records()

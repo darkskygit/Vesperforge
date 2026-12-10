@@ -1,7 +1,7 @@
 use crate::chat::CliResult;
 use serde::Serialize;
 use std::path::Path;
-use vesperforge::load_policy;
+use vesperforge::{load_policy, quant_convert};
 
 const GIB: u64 = 1 << 30;
 
@@ -15,12 +15,15 @@ pub struct Budget {
 }
 
 impl Budget {
-    pub fn for_checkpoint(gib: u64, path: &Path, load: load_policy::ModelLoad, streams: usize) -> CliResult<Self> {
+    pub fn for_checkpoint(
+        gib: u64, path: &Path, load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
+    ) -> CliResult<Self> {
         let requested = gib
             .checked_mul(GIB)
             .ok_or("The wired budget is too large")?;
         let limits = vesperforge::bench_memory::wired_limits();
-        let checkpoint = load_policy::planned_resident_weight_bytes(path, load, streams, limits, requested)?;
+        let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
+        let checkpoint = load_policy::planned_resident_weight_bytes(path, load, target, streams, limits, host, requested)?;
         if requested < checkpoint {
             return Err(format!(
                 "The wired budget must cover {:.2} GiB of resident checkpoint weights",
@@ -35,9 +38,9 @@ impl Budget {
     }
 
     pub fn default_for_checkpoint(
-        path: &Path, candidates_gib: &[u64], load: load_policy::ModelLoad, streams: usize,
+        path: &Path, candidates_gib: &[u64], load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
     ) -> CliResult<Option<Self>> {
-        Ok(load_policy::default_wired_for_load(path, candidates_gib, load, streams)?
+        Ok(load_policy::default_wired_for_load(path, candidates_gib, load, target, streams)?
             .map(|(requested, checkpoint)| Self { requested, checkpoint }))
     }
 
@@ -142,6 +145,38 @@ mod tests {
     use super::*;
 
     const BUDGET: u64 = 192 * GIB;
+
+    #[test]
+    fn manual_wired_budget_covers_normalized_hf_weights() {
+        use std::{fs, io::Write};
+
+        let dir = std::env::temp_dir().join(format!("vf-wired-hf-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_5"}"#).unwrap();
+        let bytes = GIB + 2;
+        let header = serde_json::json!({
+            "model.layers.0.self_attn.q_proj.weight": {
+                "dtype": "BF16",
+                "shape": [1, bytes / 2],
+                "data_offsets": [0, bytes],
+            }
+        }).to_string();
+        let mut shard = fs::File::create(dir.join("model.safetensors")).unwrap();
+        shard.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        shard.write_all(header.as_bytes()).unwrap();
+        // Only the header has payload. The planner must not read the sparse tensor.
+        shard.set_len(8 + header.len() as u64 + bytes).unwrap();
+        let budget = |gib| Budget::for_checkpoint(
+            gib, &dir, load_policy::ModelLoad::Plain, quant_convert::Target::Auto, 1,
+        );
+        let too_small = budget(1);
+        let fits = budget(2);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let err = too_small.err().expect("one GiB is below the converted weight floor").to_string();
+        assert!(err.contains("wired budget must cover"), "{err}");
+        assert_eq!(fits.unwrap().checkpoint, bytes);
+    }
 
     #[test]
     fn studio_256_gib_admits_192_gib_with_raised_wired_limit() {

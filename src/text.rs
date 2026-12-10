@@ -2536,8 +2536,9 @@ impl TextModel {
         let streamable = checkpoint.streamable_ple()?.map(|ple| ple.bytes()).unwrap_or_default();
         let limits = crate::bench_memory::wired_limits();
         let host = host_memory_bytes().unwrap_or(0);
+        let wired = load_policy::current_wired_limit();
         let expected = load_policy::resident_after_streaming(
-            total_weight_bytes, streamable.resident, self.stream_mode, self.streams, limits, load_policy::current_wired_limit(),
+            total_weight_bytes, streamable.resident, self.stream_mode, self.streams, limits, wired,
         );
         let stream_at_load = expected < total_weight_bytes;
         if let Some(tensor) = table {
@@ -2547,12 +2548,18 @@ impl TextModel {
                 stream_at_load, tensor.encoding.name(),
             );
         }
-        check_resident_fits_host(expected, host, limits)?;
         let standby = if streamable.resident > 0 && self.stream_mode != StreamMode::Never {
             checkpoint.prepare_ple_stream()?
         } else {
             None
         };
+        if let Some((engine, ple_bytes)) = &standby {
+            engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
+                host, wired, total_weight_bytes.saturating_sub(ple_bytes.resident),
+            ));
+        }
+        let cache_limit = standby.as_ref().map_or(0, |(engine, _)| engine.cache_limit() as u64);
+        check_startup_weights(expected, if stream_at_load { cache_limit } else { 0 }, host, limits)?;
 
         let full_cache = match dir {
             Some(dir) => Some(checkpoint.cache_path_steps(dir, self.mtp).await?),
@@ -2596,9 +2603,6 @@ impl TextModel {
         }
         self.loaded_weight_bytes = total_weight_bytes;
         if let Some((engine, ple_bytes)) = standby {
-            engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
-                host, load_policy::current_wired_limit(), total_weight_bytes.saturating_sub(ple_bytes.resident),
-            ));
             if stream_at_load {
                 self.streamed_table_bytes = ple_bytes.resident;
                 engine.activate();
@@ -2751,6 +2755,7 @@ impl TextModel {
 
         let limits = crate::bench_memory::wired_limits();
         let host = host_memory_bytes().unwrap_or(0);
+        let wired = load_policy::current_wired_limit();
         if let Some((metadata, mut shards)) = read_text_checkpoint_index(path, loading.index(), &accepts, needs_index)? {
             let masks = take_oqh_masks(quant, &mut shards, &accepts, pinned)?;
             let layouts = quant
@@ -2783,14 +2788,25 @@ impl TextModel {
             let ple_streamable = engram_standby.as_ref().map_or(0, |(_, _, b)| b.resident);
             let table_bytes = glm_standby.as_ref().map_or(0, |(_, b)| b.resident) + ple_streamable;
             let expected = load_policy::resident_after_streaming(
-                total_bytes, table_bytes, model.stream_mode, model.streams, limits, load_policy::current_wired_limit(),
+                total_bytes, table_bytes, model.stream_mode, model.streams, limits, wired,
             );
             let stream_at_load = expected < total_bytes;
             model.ple_table_meta = record_ple_load(
                 model.stream_mode, ple_bytes, ple_bytes, ple_streamable, total_bytes,
                 stream_at_load, "SafeTensors",
             );
-            check_resident_fits_host(expected, host, limits)?;
+            if let Some((engine, _, _)) = &engram_standby {
+                engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
+                    host, wired, total_bytes.saturating_sub(ple_streamable),
+                ));
+            }
+            let cache_limit = if stream_at_load {
+                glm_standby.as_ref().map_or(0, |(table, _)| table.cache_limit() as u64)
+                    .saturating_add(engram_standby.as_ref().map_or(0, |(engine, _, _)| engine.cache_limit() as u64))
+            } else {
+                0
+            };
+            check_startup_weights(expected, cache_limit, host, limits)?;
             if stream_at_load {
                 model.streamed_table_bytes = table_bytes;
             }
@@ -2811,9 +2827,6 @@ impl TextModel {
             if let Some((engine, engram_prefixes, _)) = engram_standby
                 && model.stream_mode != StreamMode::Never
             {
-                engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
-                    host, load_policy::current_wired_limit(), total_bytes.saturating_sub(ple_streamable),
-                ));
                 if stream_at_load {
                     engine.activate();
                     for (_, names) in &mut shards {
@@ -2876,21 +2889,24 @@ impl TextModel {
                 .map_err(|err| file_error(&shard, err))?;
             let streamable = standby.as_ref().map_or(0, |(_, _, _, bytes)| bytes.resident);
             let expected = load_policy::resident_after_streaming(
-                single_total_bytes, streamable, model.stream_mode, model.streams, limits, load_policy::current_wired_limit(),
+                single_total_bytes, streamable, model.stream_mode, model.streams, limits, wired,
             );
             let stream_at_load = expected < single_total_bytes;
             model.ple_table_meta = record_ple_load(
                 model.stream_mode, ple_bytes, ple_bytes, streamable, single_total_bytes,
                 stream_at_load, "SafeTensors",
             );
-            check_resident_fits_host(expected, host, limits)?;
+            if let Some((engine, _, _, ple_bytes)) = &standby {
+                engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
+                    host, wired, single_total_bytes.saturating_sub(ple_bytes.resident),
+                ));
+            }
+            let cache_limit = standby.as_ref().map_or(0, |(engine, _, _, _)| engine.cache_limit() as u64);
+            check_startup_weights(expected, if stream_at_load { cache_limit } else { 0 }, host, limits)?;
             if let Some((engine, engram_prefixes, file_keys, ple_bytes)) = standby
                 && model.stream_mode != StreamMode::Never
             {
                 let table_bytes = ple_bytes.resident;
-                engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
-                    host, load_policy::current_wired_limit(), single_total_bytes.saturating_sub(table_bytes),
-                ));
                 if stream_at_load {
                     model.streamed_table_bytes = table_bytes;
                     engine.activate();
@@ -3206,31 +3222,46 @@ impl TextModel {
         if let Some(guard) = self.stream_guard() {
             guard.verify_all().map_err(|err| TextError::other(err.to_string()))?;
         }
+        let cache_limit = self.ple_tables.as_deref().map_or(0, EngramStreamEngine::cache_limit)
+            .saturating_add(self.glm_embedding.as_deref().map_or(0, GlmStreamEmbed::cache_limit));
+        if cache_limit > 0 {
+            let evictable_bytes = self.ple_table_meta.as_ref().map_or_else(
+                || self.ple_tables.as_deref().map_or(0, EngramStreamEngine::table_bytes),
+                |meta| meta.streamable_repacked_bytes,
+            ).saturating_add(self.glm_embedding.as_deref().map_or(0, GlmStreamEmbed::table_bytes));
+            let available = crate::bench_memory::live_memory_pressure().map(|(reclaimable, _)| reclaimable);
+            check_standby_stream_cache_fits_host(
+                self.loaded_weight_bytes, evictable_bytes, cache_limit as u64,
+                host_memory_bytes().unwrap_or(0), available,
+            )?;
+        }
         if self.resident_tables_evicted.swap(true, Ordering::AcqRel) {
             return Ok(0);
-        }
-        if let Some(ref ple) = self.ple_tables {
-            ple.activate();
-        }
-        if let Some(ref glm) = self.glm_embedding {
-            glm.activate();
         }
         let mut evicted = 0u64;
         let result = native_call(|err, cap| unsafe {
             vf_text_evict_resident_tables(self.native.as_ptr(), &mut evicted, err, cap)
         });
         self.evicted_table_bytes.fetch_add(evicted, Ordering::Release);
+        if let Err(err) = result {
+            self.resident_tables_evicted.store(false, Ordering::Release);
+            return Err(err);
+        }
+        // Native eviction releases the resident tables before the host cache allocates.
+        if let Some(ref ple) = self.ple_tables {
+            ple.activate();
+        }
+        if let Some(ref glm) = self.glm_embedding {
+            glm.activate();
+        }
         #[cfg(not(test))]
-        if result.is_ok() && evicted > 0 && !quant_convert::is_quiet() {
+        if evicted > 0 && !quant_convert::is_quiet() {
             eprintln!(
                 "vesperforge: note: evicted resident embedding tables ({:.1} GiB) to stream from disk",
                 evicted as f64 / (1u64 << 30) as f64
             );
         }
-        if result.is_err() {
-            self.resident_tables_evicted.store(false, Ordering::Release);
-        }
-        result.map(|()| evicted)
+        Ok(evicted)
     }
 
     /// Each model streams through one reader at most, so it has one change flag.
@@ -6494,21 +6525,30 @@ fn read_indexed_shards(
 }
 
 pub(crate) fn weight_stream_plan(
-    path: &Path, load: load_policy::ModelLoad,
+    path: &Path, load: load_policy::ModelLoad, target: quant_convert::Target, host: u64,
 ) -> Result<(u64, u64, StreamMode), TextError> {
+    let mode = StreamMode::from_env();
     if gguf::is_gguf(path) {
         let checkpoint = gguf::Checkpoint::open(path)?;
         let mtp = resolves_mtp(path, &checkpoint.config()?, load, Some(&checkpoint));
         return Ok((
             checkpoint.resident_bytes_for(mtp)?,
             checkpoint.streamable_table_bytes().resident,
-            StreamMode::from_env(),
+            mode,
         ));
     }
     let raw: serde_json::Value = read_json(&path.join("config.json"))?;
     let mtp = resolves_mtp(path, &raw, load, None);
-    let total = safetensors_checkpoint_bytes(path, &raw, &*checkpoint_accepts(&raw, mtp))?;
-    Ok((total, streamable_table_bytes(path), StreamMode::from_env()))
+    let accepts = checkpoint_accepts(&raw, mtp);
+    if let Some(total) = quant_convert::estimated_resident_bytes(path, &raw, &*accepts, target, host)
+        .map_err(|err| file_error(path, err))?
+    {
+        // Direct conversion keeps its output resident. A converted cache can only stream
+        // tables once the loader has inspected their output layout.
+        return Ok((total, 0, mode));
+    }
+    let total = safetensors_checkpoint_bytes(path, &raw, &*accepts)?;
+    Ok((total, streamable_table_bytes_with_mode(path, mode), mode))
 }
 
 fn record_ple_load(
@@ -6534,6 +6574,44 @@ fn record_ple_load(
         );
     }
     Some(PleTableMeta { disk_bytes, repacked_bytes, streamable_repacked_bytes: streamable })
+}
+
+fn check_startup_weights(
+    resident: u64, cache: u64, host: u64, limits: Option<[u64; 4]>,
+) -> Result<(), TextError> {
+    check_resident_fits_host(resident, host, limits)?;
+    let available = limits.map(|sample| sample[1].saturating_sub(resident));
+    check_stream_cache_fits_host(resident, cache, host, available)
+}
+
+fn check_standby_stream_cache_fits_host(
+    resident: u64, evictable: u64, cache: u64, host: u64, available: Option<u64>,
+) -> Result<(), TextError> {
+    let evictable = evictable.min(resident);
+    check_stream_cache_fits_host(
+        resident - evictable, cache, host,
+        available.map(|bytes| bytes.saturating_add(evictable)),
+    )
+}
+
+fn check_stream_cache_fits_host(
+    resident: u64, cache: u64, host: u64, available: Option<u64>,
+) -> Result<(), TextError> {
+    let hard_room = if host == 0 {
+        u64::MAX
+    } else {
+        (host.saturating_mul(19) / 20).saturating_sub(resident)
+    };
+    let room = hard_room.min(available.unwrap_or(u64::MAX));
+    if cache > room {
+        let gib = (1u64 << 30) as f64;
+        return Err(TextError::other(format!(
+            "The stream cache needs {:.2} GiB with {:.2} GiB of resident weights, for a {:.2} GiB host peak. Only {:.2} GiB is available for the cache. Reduce VESPERFORGE_STREAM_CACHE_MIB or free host memory",
+            cache as f64 / gib, resident as f64 / gib, resident.saturating_add(cache) as f64 / gib,
+            room as f64 / gib,
+        )));
+    }
+    Ok(())
 }
 
 fn check_resident_fits_host(
@@ -9344,6 +9422,38 @@ mod tests {
         assert!(check_resident_fits_host(96 * gib, host, limits).is_ok());
         assert!(check_resident_fits_host(96 * gib + 1, host, limits).is_err());
         assert!(check_resident_fits_host(122 * gib, host, None).is_err());
+    }
+
+    #[test]
+    fn startup_preflight_checks_stream_cache_against_host_memory() {
+        let gib = 1u64 << 30;
+        let host = 128 * gib;
+        let trunk = 82 * gib + 7 * gib / 100;
+        let limits = Some([120 * gib, 110 * gib, 1, 0]);
+        let err = check_startup_weights(trunk, 48 * gib, host, limits).unwrap_err().to_string();
+        assert!(err.contains("130.07 GiB host peak"), "{err}");
+        assert!(check_startup_weights(trunk, 48 * gib, host, None).is_err());
+        assert!(check_startup_weights(trunk, 30 * gib, host, limits).is_err());
+        assert!(check_startup_weights(trunk, gib, host, limits).is_ok());
+
+        let limits = Some([64 * gib, host, 1, 0]);
+        assert!(check_startup_weights(trunk, 30 * gib, host, limits).is_ok());
+    }
+
+    #[test]
+    fn standby_stream_cache_accounts_for_memory_freed_by_eviction() {
+        let gib = 1u64 << 30;
+        let resident = 110 * gib;
+        let evictable = 28 * gib;
+        let host = 128 * gib;
+        let available = Some(600 << 20);
+        for cache in [gib, 16 * gib] {
+            assert!(check_standby_stream_cache_fits_host(resident, evictable, cache, host, available).is_ok());
+        }
+        let err = check_standby_stream_cache_fits_host(resident, evictable, 48 * gib, host, None)
+            .unwrap_err().to_string();
+        assert!(err.contains("130.00 GiB host peak"), "{err}");
+        assert!(check_standby_stream_cache_fits_host(resident, evictable, 48 * gib, host, available).is_err());
     }
 
     #[test]

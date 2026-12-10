@@ -114,6 +114,9 @@ text models. Automatic sizing accounts
 for resident weights after streaming and keeps the family defaults when
 they fit. The smaller-host fallback caps the wired pool at 13/16 of
 physical RAM and leaves a host reserve based on the Metal working set.
+When live host memory is available, the CLI requires the automatic pool to
+cover the resident weights. For Hugging Face conversions, the CLI uses
+`--convert-target` to estimate the converted weight size.
 Flash-Next batch prefill defaults to a 4 GiB MLX cache below 192 GiB of RAM
 and 8 GiB otherwise. `VESPERFORGE_FLASH_PREFILL_CACHE_GIB` overrides it.
 Hosts with at least 192 GiB of RAM use 8192-token Flash-Next prefill chunks
@@ -122,8 +125,11 @@ for one lane and 4096-token chunks for multiple lanes.
 `VESPERFORGE_STREAM_CACHE_MIB` overrides the hot-row cache budget. PLE uses
 256 MiB by default and 1024 MiB when the host has at least 96 GiB of RAM
 and at least 24 GiB outside both the wired budget and resident trunk.
-The cache allocates on stream activation. GLM embedding streaming keeps
-its separate 64 MiB default.
+The loader checks the cache against host memory before stream activation.
+Startup checks resident weights plus the new cache. A switch from resident
+tables checks the expected headroom after eviction and releases the tables
+before allocating the cache. GLM embedding streaming keeps its separate
+64 MiB default.
 
 Prompt `--json` and the final batch summary include `ple_stream` when
 the model has PLE tables. `mode` is the selected policy and `active`
