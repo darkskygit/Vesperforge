@@ -396,38 +396,38 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge (SafeTensors) | 4.3 | 4.3 | 5.6 | 93.2 | 92.8 | 34.9 |
-| 8K | 1 | Vesperforge (GGUF) | 4.1 | 4.1 | 6.4 | 57.0 | 56.9 | 35.2 |
+| 8K | 1 | Vesperforge (SafeTensors) | 4.5 | 4.5 | 5.9 | 94.1 | 93.0 | 35.6 |
+| 8K | 1 | Vesperforge (GGUF) | 4.0 | 4.0 | 6.3 | 54.8 | 54.6 | 35.7 |
 | 8K | 1 | oMLX | 5.8 | 5.8 | 7.5 | 73.7 | 73.7 | 36.9 |
 | 8K | 1 | oMLX Lightning | 4.7 | 4.7 | 6.5 | 68.1 | 68.1 | 37.8 |
 | 8K | 1 | llama.cpp (GGUF) | 10.4 | 10.4 | 12.7 | n/a | 54.2 | 21.8 |
-| 32K | 1 | Vesperforge (SafeTensors) | 14.6 | 14.6 | 16.0 | 91.0 | 90.3 | 36.7 |
-| 32K | 1 | Vesperforge (GGUF) | 15.6 | 15.6 | 17.9 | 56.1 | 55.8 | 36.8 |
+| 32K | 1 | Vesperforge (SafeTensors) | 14.2 | 14.2 | 15.6 | 91.5 | 88.0 | 37.3 |
+| 32K | 1 | Vesperforge (GGUF) | 14.8 | 14.8 | 17.1 | 54.6 | 54.2 | 37.2 |
 | 32K | 1 | oMLX | 16.8 | 16.8 | 18.6 | 70.7 | 70.7 | 37.9 |
 | 32K | 1 | oMLX Lightning | 17.6 | 17.6 | 19.2 | 75.7 | 75.7 | 38.8 |
 | 32K | 1 | llama.cpp (GGUF) | 38.2 | 38.2 | 40.7 | n/a | 52.4 | 24.6 |
-| 128K | 1 | Vesperforge (SafeTensors) | 62.6 | 62.6 | 64.2 | 84.8 | 83.7 | 41.8 |
-| 128K | 1 | Vesperforge (GGUF) | 64.6 | 64.6 | 67.0 | 53.8 | 53.7 | 41.7 |
+| 128K | 1 | Vesperforge (SafeTensors) | 65.4 | 65.4 | 66.9 | 87.6 | 86.1 | 32.4 |
+| 128K | 1 | Vesperforge (GGUF) | 63.6 | 63.6 | 66.0 | 53.4 | 52.7 | 38.7 |
 | 128K | 1 | oMLX | 69.1 | 69.1 | 71.0 | 64.1 | 64.1 | 41.1 |
 | 128K | 1 | oMLX Lightning | 72.2 | 72.2 | 74.0 | 68.9 | 68.9 | 42.2 |
 | 128K | 1 | llama.cpp (GGUF) | 156.8 | 156.8 | 159.6 | n/a | 46.3 | 30.6 |
 | 256K | 1 | Vesperforge (SafeTensors) | 147.4 | 147.4 | 148.9 | 82.9 | 80.9 | 38.4 |
-| 256K | 1 | Vesperforge (GGUF) | 142.4 | 142.4 | 144.8 | 54.1 | 53.9 | 44.9 |
+| 256K | 1 | Vesperforge (GGUF) | 139.8 | 139.8 | 142.3 | 51.9 | 51.0 | 38.4 |
 | 256K | 1 | oMLX | 158.2 | 158.2 | 160.6 | 54.3 | 54.3 | 47.6 |
 | 256K | 1 | oMLX Lightning | 171.6 | 171.6 | 174.1 | 50.0 | 50.0 | 48.4 |
 | 256K | 1 | llama.cpp (GGUF) | 367.4 | 367.4 | 370.7 | n/a | 39.1 | 36.7 |
-| 8K | 4 | Vesperforge (SafeTensors) | 14.1 | 14.1 | 18.4 | 118.3 | 117.6 | 36.2 |
-| 8K | 4 | Vesperforge (GGUF) | 13.9 | 13.9 | 18.2 | 117.8 | 117.5 | 36.6 |
+| 8K | 4 | Vesperforge (SafeTensors) | 17.0 | 17.0 | 21.5 | 113.0 | 112.0 | 28.1 |
+| 8K | 4 | Vesperforge (GGUF) | 15.7 | 15.7 | 20.1 | 118.1 | 116.2 | 29.3 |
 | 8K | 4 | oMLX | 8.1 | 20.0 | 22.1 | 103.4 | 36.3 | 37.2 |
 | 8K | 4 | oMLX Lightning | 7.7 | 21.9 | 24.0 | 96.3 | 31.2 | 39.9 |
 | 8K | 4 | llama.cpp (GGUF) | 17.1 | 35.6 | 39.6 | n/a | 22.6 | 25.0 |
-| 32K | 4 | Vesperforge (SafeTensors) | 60.0 | 60.0 | 64.6 | 111.3 | 110.6 | 40.8 |
-| 32K | 4 | Vesperforge (GGUF) | 55.9 | 55.9 | 60.4 | 113.7 | 113.3 | 41.0 |
+| 32K | 4 | Vesperforge (SafeTensors) | 64.1 | 64.1 | 68.8 | 109.1 | 107.9 | 31.6 |
+| 32K | 4 | Vesperforge (GGUF) | 60.3 | 60.3 | 64.6 | 117.0 | 116.3 | 30.6 |
 | 32K | 4 | oMLX | 55.9 | 67.7 | 70.2 | 93.6 | 35.5 | 42.2 |
 | 32K | 4 | oMLX Lightning | 59.0 | 73.2 | 75.5 | 91.4 | 30.8 | 43.2 |
 | 32K | 4 | llama.cpp (GGUF) | 44.8 | 146.4 | 150.4 | n/a | 4.8 | 31.1 |
 | 128K | 4 | Vesperforge (SafeTensors) | 266.5 | 268.0 | 272.9 | 106.2 | 80.2 | 42.2 |
-| 128K | 4 | Vesperforge (GGUF) | 261.0 | 261.0 | 265.7 | 109.6 | 108.0 | 42.6 |
+| 128K | 4 | Vesperforge (GGUF) | 262.2 | 263.7 | 268.4 | 110.4 | 81.4 | 42.7 |
 | 128K | 4 | oMLX | n/a | n/a | n/a | n/a | n/a | >52 (aborted) |
 | 128K | 4 | oMLX Lightning | n/a | n/a | n/a | n/a | n/a | >52 (aborted) |
 | 128K | 4 | llama.cpp (GGUF) | 184.7 | 721.6 | 725.2 | n/a | 0.9 | 43.7 |
@@ -436,18 +436,18 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge (SafeTensors) | 21.7 | 21.7 | 29.0 | 17.5 | 17.5 | 17.3 |
+| 8K | 1 | Vesperforge (SafeTensors) | 21.9 | 21.9 | 29.2 | 17.3 | 17.3 | 17.1 |
 | 8K | 1 | Vesperforge (GGUF) | 21.9 | 21.9 | 27.7 | 22.1 | 22.1 | 20.0 |
 | 8K | 1 | oMLX | 24.3 | 24.3 | 31.9 | 16.9 | 16.9 | 19.2 |
 | 8K | 1 | llama.cpp (GGUF) | 32.3 | 32.3 | 40.4 | n/a | 15.5 | 16.0 |
-| 64K | 1 | Vesperforge (SafeTensors) | 192.5 | 192.5 | 201.7 | 13.9 | 13.9 | 23.1 |
+| 64K | 1 | Vesperforge (SafeTensors) | 193.0 | 193.0 | 202.1 | 13.9 | 13.9 | 20.5 |
 | 64K | 1 | Vesperforge (GGUF) | 188.0 | 188.0 | 195.1 | 17.9 | 17.9 | 23.2 |
 | 64K | 1 | oMLX | 198.5 | 198.5 | 207.8 | 13.6 | 13.6 | 22.6 |
 | 64K | 1 | llama.cpp (GGUF) | 293.6 | 293.6 | 307.5 | n/a | 9.1 | 20.1 |
-| 200K | 1 | Vesperforge (SafeTensors) | 1,060.3 | 1,060.3 | 1,074.8 | 8.7 | 8.7 | 32.6 |
+| 200K | 1 | Vesperforge (SafeTensors) | 1,098.5 | 1,098.5 | 1,113.1 | 8.7 | 8.7 | 29.7 |
 | 200K | 1 | Vesperforge (GGUF) | 1,040.5 | 1,040.5 | 1,051.5 | 11.5 | 11.5 | 32.3 |
 | 200K | 1 | oMLX | 1,057.7 | 1,057.7 | 1,072.4 | 8.5 | 8.5 | 32.2 |
-| 8K | 4 | Vesperforge (SafeTensors) | 78.5 | 78.5 | 88.1 | 52.9 | 52.9 | 21.3 |
+| 8K | 4 | Vesperforge (SafeTensors) | 78.4 | 78.4 | 88.0 | 52.7 | 52.7 | 21.0 |
 | 8K | 4 | Vesperforge (GGUF) | 77.6 | 77.6 | 98.8 | 24.0 | 24.0 | 24.3 |
 | 8K | 4 | oMLX | 71.0 | 92.4 | 102.0 | 33.0 | 16.4 | 22.7 |
 | 8K | 4 | llama.cpp (GGUF) | 45.9 | 110.0 | 124.4 | n/a | 6.5 | 19.2 |
@@ -1917,8 +1917,8 @@ All rows verified on Apple M5 Ultra (`256 GiB`), Apple M5 Max (`64 GiB`) and App
 ## `0.0.27` Verification (`ERNIE-5.5` Prefill & Decode Kernels, `vesperforge-serve` Batched Sampling, `--draft-model` DFlash2 and M5 Pro Refresh)
 
 - **`ERNIE-5.5-Flash-Preview` (`154.54 GiB` native `FP8` + `MXFP4`, Apple M5 Ultra, `0.0 MiB` swap, `tools/bench_guard.py` verified):** Single-launch `1024`-thread 3-pass Radix Top-2048 indexer, 4-SG Split-D Metal 4 NAX Flash-HCA and absorbed Sparse-MLA prefill (`15.31 KiB` TG-SRAM), multi-stream Split-K `0-ULP` decode, and `mHC`/MoE spine fusion lift `200K W=1` (`DSpark`) from `272.9 PP / 11.1 TG` to `951.0 PP (+248.5%) / 19.8 TG (+78.7%)` at `163.75 GiB` (`TTFT 210.0 s`, `E2E 216.4 s`), and `200K W=4` from `273.0 PP / 12.4 TG` to `953.6 PP (+249.3%) / 46.8 TG (+277.1%)` at `158.52 GiB` (`TTFT 837.8 s`, `E2E 848.7 s`), keeping `7/7` bit-exact parity in `--precision exact`.
-- **`vesperforge-serve` batched GPU sampling, quickstart and cooperative upscaling (`0.0 MiB` swap on M5 Ultra `Qwen4-35B-A3B`):** Batched `[W, V]` GPU fused sampling and grammar masking across all seven text families reaches `296.43 tok/s` at `W=4 temp=0.7` (`1.96x` vs `151.36 tok/s` `W=1`, `+21.1%` vs `244.74 tok/s` `W=4` greedy) and `180.19 tok/s` under strict `json_schema + temp=0.7` (`4/4` valid JSON) at `35.14 GiB`, alongside single-flag `--model` quickstart, automatic MLX RPATH linking, `GET`/`DELETE /v1/responses/{id}`, CORS, signed asset URLs, per-tile cooperative upscaling, and CLI sampling/thinking/cache GC improvements.
-- **Opt-in external DFlash2 speculative drafting (`--draft-model`) and `64 GiB` M5 Pro tuning (`0.0 MiB` swap across all `16/19` clean-host cells):** Host-scaled PLE headroom, `0-ULP` Metal tile tuning for `16`-core and `40`-core GPUs, sub-4 cohort batching, and cross-chunk async PLE prefetch lift M5 Pro `Qwen4-35B-A3B` SafeTensors `8K W=4` prefill by `+20.4%` (`1,970.5 -> 2,372.4 tok/s`, `TTFT 17.0 -> 14.1 s`, `TG 117.6 tok/s`), `32K W=4` prefill by `+6.9%` (`2,013.4 -> 2,152.9 tok/s`), `Q4_K_M` GGUF `128K W=4` union TG by `+32.7%` (`81.4 -> 108.0 tok/s`, `TTFT 261.0 s`), `256K W=1` TG by `+5.7%` (`51.0 -> 53.9 tok/s`), and `Qwen3.8-27B` SafeTensors `200K W=1` E2E from `1,113.1 s` to `1,074.8 s` (`-38.3 s`). The three M5 Pro cells that experienced background host load spikes during measurement (`Qwen4-35B-A3B` SafeTensors `256K W=1`, `128K W=4`, and `Qwen3.8-27B` SafeTensors `64K W=4`) keep their prior clean-host baselines with explicit per-cell Vesperforge version labels on `vesperforge.dev`.
+- **`vesperforge-serve` batched GPU sampling, quickstart and cooperative upscaling (`0.0 MiB` swap on M5 Ultra `Qwen4-35B-A3B`, 4 requests per `W=4` microbench cell):** Batched `[W, V]` GPU fused sampling and grammar masking across all seven text families reaches `296.43 tok/s` at `W=4 temp=0.7` (`1.96x` vs `151.36 tok/s` `W=1`, `+21.1%` vs `244.74 tok/s` `W=4` greedy) and `180.19 tok/s` under strict `json_schema + temp=0.7` (`4/4` valid JSON) at `35.14 GiB`, alongside single-flag `--model` quickstart, automatic MLX RPATH linking, `GET`/`DELETE /v1/responses/{id}`, CORS, signed asset URLs, per-tile cooperative upscaling, and CLI sampling/thinking/cache GC improvements.
+- **Opt-in external DFlash2 speculative drafting (`--draft-model`) and `64 GiB` M5 Pro tuning (pre-release commit `45ada06a` candidate check, `0.0 MiB` swap across `16/19` clean-host cells):** Host-scaled PLE headroom, `0-ULP` Metal tile tuning for `16`-core and `40`-core GPUs, sub-4 cohort batching, and cross-chunk async PLE prefetch lifted M5 Pro `Qwen4-35B-A3B` SafeTensors `8K W=4` prefill by `+20.4%` (`1,970.5 -> 2,372.4 tok/s`, `TTFT 17.0 -> 14.1 s`, `TG 117.6 tok/s`), `32K W=4` prefill by `+6.9%` (`2,013.4 -> 2,152.9 tok/s`), `Q4_K_M` GGUF `128K W=4` union TG by `+32.7%` (`81.4 -> 108.0 tok/s`, `TTFT 261.0 s`), `256K W=1` TG by `+5.7%` (`51.0 -> 53.9 tok/s`), and `Qwen3.8-27B` SafeTensors `200K W=1` E2E from `1,113.1 s` to `1,074.8 s` (`-38.3 s`). Because those `16/19` measurements ran on the pre-release candidate binary rather than the published release tarball, the M5 Pro benchmark tables above and `vesperforge.dev` retain the verified `0.0.24` and `0.0.19` release binaries until a full clean-host release-binary rerun completes.
 
 ## Third-party attribution
 

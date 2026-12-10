@@ -748,19 +748,19 @@ const ANIMA_BASE_M5MAX_SCALING = {
 
 const QWEN4_M5PRO_SCALING = {
   stops: STOPS_M5MAX_QWEN4,
-  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head on Vesperforge (0.0.27 with 0.0.24 retained on the two per-cell labeled points) and oMLX 0.8.6rc1 (default and Lightning). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head) on Vesperforge 0.0.27 and llama.cpp b13132 (-kvu unified KV). On a GGUF checkpoint with a native speculative head (Unsloth UD-Q4_K_XL), Vesperforge reaches 68.0 tok/s at one 256K session (41.8 GiB) and 73.7 tok/s across four 128K sessions (47.9 GiB vs 0.9 tok/s on llama.cpp). Both oMLX and oMLX Lightning hit the 52 GiB host memory guard at four 128K sessions. 256K was measured on one session only.",
+  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head on Vesperforge 0.0.24 and oMLX 0.8.6rc1 (default and Lightning). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head) on Vesperforge (0.0.24 with 0.0.19 on 8K and 32K W=4) and llama.cpp b13132 (-kvu unified KV). On a GGUF checkpoint with a native speculative head (Unsloth UD-Q4_K_XL), Vesperforge reaches 68.0 tok/s at one 256K session (41.8 GiB) and 73.7 tok/s across four 128K sessions (47.9 GiB vs 0.9 tok/s on llama.cpp). Both oMLX and oMLX Lightning hit the 52 GiB host memory guard at four 128K sessions. 256K was measured on one session only.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 2335.5, decode: 92.8, memory: 34.9, tg_active: 93.2, e2e: 5.6, ttft_min: 4.3, ttft_max: 4.3 },
-      { ctx: "32K", prefill: 2388.0, decode: 90.3, memory: 36.7, tg_active: 91.0, e2e: 16.0, ttft_min: 14.6, ttft_max: 14.6 },
-      { ctx: "128K", prefill: 2050.0, decode: 83.7, memory: 41.8, tg_active: 84.8, e2e: 64.2, ttft_min: 62.6, ttft_max: 62.6 },
-      { ctx: "256K", prefill: 1892.0, decode: 80.9, memory: 38.4, tg_active: 82.9, e2e: 148.9, ttft_min: 147.4, ttft_max: 147.4, vfVersion: "0.0.24" },
+      { ctx: "8K", prefill: 2191.1, decode: 93.0, memory: 35.6, tg_active: 94.1, e2e: 5.9, ttft_min: 4.5, ttft_max: 4.5 },
+      { ctx: "32K", prefill: 2465.2, decode: 88.0, memory: 37.3, tg_active: 91.5, e2e: 15.6, ttft_min: 14.2, ttft_max: 14.2 },
+      { ctx: "128K", prefill: 1962.7, decode: 86.1, memory: 32.4, tg_active: 87.6, e2e: 66.9, ttft_min: 65.4, ttft_max: 65.4 },
+      { ctx: "256K", prefill: 1892.0, decode: 80.9, memory: 38.4, tg_active: 82.9, e2e: 148.9, ttft_min: 147.4, ttft_max: 147.4 },
     ],
     vf_gguf: [
-      { ctx: "8K", prefill: 2407.9, decode: 56.9, memory: 35.2, tg_active: 57.0, e2e: 6.4, ttft_min: 4.1, ttft_max: 4.1 },
-      { ctx: "32K", prefill: 2233.4, decode: 55.8, memory: 36.8, tg_active: 56.1, e2e: 17.9, ttft_min: 15.6, ttft_max: 15.6 },
-      { ctx: "128K", prefill: 1986.0, decode: 53.7, memory: 41.7, tg_active: 53.8, e2e: 67.0, ttft_min: 64.6, ttft_max: 64.6 },
-      { ctx: "256K", prefill: 1957.3, decode: 53.9, memory: 44.9, tg_active: 54.1, e2e: 144.8, ttft_min: 142.4, ttft_max: 142.4 },
+      { ctx: "8K", prefill: 2472.4, decode: 54.6, memory: 35.7, tg_active: 54.8, e2e: 6.3, ttft_min: 4.0, ttft_max: 4.0 },
+      { ctx: "32K", prefill: 2357.7, decode: 54.2, memory: 37.2, tg_active: 54.6, e2e: 17.1, ttft_min: 14.8, ttft_max: 14.8 },
+      { ctx: "128K", prefill: 2018.9, decode: 52.7, memory: 38.7, tg_active: 53.4, e2e: 66.0, ttft_min: 63.6, ttft_max: 63.6 },
+      { ctx: "256K", prefill: 1994.3, decode: 51.0, memory: 38.4, tg_active: 51.9, e2e: 142.3, ttft_min: 139.8, ttft_max: 139.8 },
     ],
     omlx: [
       { ctx: "8K", prefill: 1723.2, decode: 73.7, memory: 36.9, tg_active: 73.7, e2e: 7.5, ttft_min: 5.8, ttft_max: 5.8 },
@@ -783,15 +783,15 @@ const QWEN4_M5PRO_SCALING = {
   },
   4: {
     vf: [
-      { ctx: "8K", prefill: 2372.4, decode: 117.6, memory: 36.2, tg_active: 118.3, e2e: 18.4, ttft_min: 14.1, ttft_max: 14.1 },
-      { ctx: "32K", prefill: 2152.9, decode: 110.6, memory: 40.8, tg_active: 111.3, e2e: 64.6, ttft_min: 60.0, ttft_max: 60.0 },
-      { ctx: "128K", prefill: 2098.3, decode: 80.2, memory: 42.2, tg_active: 106.2, e2e: 272.9, ttft_min: 266.5, ttft_max: 268.0, vfVersion: "0.0.24" },
+      { ctx: "8K", prefill: 1970.5, decode: 112.0, memory: 28.1, tg_active: 113.0, e2e: 21.5, ttft_min: 17.0, ttft_max: 17.0 },
+      { ctx: "32K", prefill: 2013.4, decode: 107.9, memory: 31.6, tg_active: 109.1, e2e: 68.8, ttft_min: 64.1, ttft_max: 64.1 },
+      { ctx: "128K", prefill: 2098.3, decode: 80.2, memory: 42.2, tg_active: 106.2, e2e: 272.9, ttft_min: 266.5, ttft_max: 268.0 },
       null,
     ],
     vf_gguf: [
-      { ctx: "8K", prefill: 2406.4, decode: 117.5, memory: 36.6, tg_active: 117.8, e2e: 18.2, ttft_min: 13.9, ttft_max: 13.9 },
-      { ctx: "32K", prefill: 2307.0, decode: 113.3, memory: 41.0, tg_active: 113.7, e2e: 60.4, ttft_min: 55.9, ttft_max: 55.9 },
-      { ctx: "128K", prefill: 2154.3, decode: 108.0, memory: 42.6, tg_active: 109.6, e2e: 265.7, ttft_min: 261.0, ttft_max: 261.0 },
+      { ctx: "8K", prefill: 2125.8, decode: 116.2, memory: 29.3, tg_active: 118.1, e2e: 20.1, ttft_min: 15.7, ttft_max: 15.7, vfVersion: "0.0.19" },
+      { ctx: "32K", prefill: 2141.7, decode: 116.3, memory: 30.6, tg_active: 117.0, e2e: 64.6, ttft_min: 60.3, ttft_max: 60.3, vfVersion: "0.0.19" },
+      { ctx: "128K", prefill: 2132.2, decode: 81.4, memory: 42.7, tg_active: 110.4, e2e: 268.4, ttft_min: 262.2, ttft_max: 263.7 },
       null,
     ],
     omlx: [
@@ -820,9 +820,9 @@ const Q27_M5PRO_SCALING = {
   note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth on public long-context source prompts (60.8K to 83.3K tokens across the four 64K sessions). Vesperforge SafeTensors and oMLX 0.8.5 run the 4-bit SafeTensors checkpoint. Vesperforge GGUF and llama.cpp b13132 (-kvu unified KV) run the exact same Unsloth Q4_0 GGUF checkpoint (Vesperforge automatically activates its embedded speculative head at 82.6% to 87.4% acceptance, while llama.cpp exceeded the 1200 s wall cap at 200K W=1 and returned HTTP 400 at four 64K sessions). 200K was measured on one session only.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 457.0, decode: 17.5, memory: 17.3, tg_active: 17.5, e2e: 29.0, ttft_min: 21.7, ttft_max: 21.7 },
-      { ctx: "64K", prefill: 334.2, decode: 13.9, memory: 23.1, tg_active: 13.9, e2e: 201.7, ttft_min: 192.5, ttft_max: 192.5 },
-      { ctx: "200K", prefill: 207.0, decode: 8.7, memory: 32.6, tg_active: 8.7, e2e: 1074.8, ttft_min: 1060.3, ttft_max: 1060.3 },
+      { ctx: "8K", prefill: 453.3, decode: 17.3, memory: 17.1, tg_active: 17.3, e2e: 29.2, ttft_min: 21.9, ttft_max: 21.9 },
+      { ctx: "64K", prefill: 333.4, decode: 13.9, memory: 20.5, tg_active: 13.9, e2e: 202.1, ttft_min: 193.0, ttft_max: 193.0 },
+      { ctx: "200K", prefill: 199.8, decode: 8.7, memory: 29.7, tg_active: 8.7, e2e: 1113.1, ttft_min: 1098.5, ttft_max: 1098.5 },
     ],
     vf_gguf: [
       { ctx: "8K", prefill: 452.7, decode: 22.1, memory: 20.0, tg_active: 22.1, e2e: 27.7, ttft_min: 21.9, ttft_max: 21.9 },
@@ -842,8 +842,8 @@ const Q27_M5PRO_SCALING = {
   },
   4: {
     vf: [
-      { ctx: "8K", prefill: 425.0, decode: 52.9, memory: 21.3, tg_active: 52.9, e2e: 88.1, ttft_min: 78.5, ttft_max: 78.5 },
-      { ctx: "64K", prefill: 314.9, decode: 16.6, memory: 35.4, tg_active: 16.6, e2e: 895.6, ttft_min: 865.0, ttft_max: 865.0, vfVersion: "0.0.19" },
+      { ctx: "8K", prefill: 425.6, decode: 52.7, memory: 21.0, tg_active: 52.7, e2e: 88.0, ttft_min: 78.4, ttft_max: 78.4 },
+      { ctx: "64K", prefill: 314.9, decode: 16.6, memory: 35.4, tg_active: 16.6, e2e: 895.6, ttft_min: 865.0, ttft_max: 865.0 },
       null,
     ],
     vf_gguf: [
@@ -1286,7 +1286,7 @@ export const machines = [
           omlx_spec: "SafeTensors",
           llama: "GGUF",
         },
-        seriesVersion: { vf: "0.0.27", vf_gguf: "0.0.27" },
+        seriesVersion: { vf: "0.0.24", vf_gguf: "0.0.24" },
         scaling: QWEN4_M5PRO_SCALING,
         runs: headlineRuns(QWEN4_M5PRO_SCALING),
       },
@@ -1304,7 +1304,7 @@ export const machines = [
           omlx: "SafeTensors",
           llama: "GGUF",
         },
-        seriesVersion: { vf: "0.0.27", vf_gguf: "0.0.20" },
+        seriesVersion: { vf: "0.0.19", vf_gguf: "0.0.20" },
         scaling: Q27_M5PRO_SCALING,
         runs: headlineRuns(Q27_M5PRO_SCALING),
       },

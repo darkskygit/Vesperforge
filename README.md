@@ -247,11 +247,11 @@ oMLX Lightning).
 | Qwen4-35B-A3B | SafeTensors | 128K | 4 | Vesperforge | 2,098.3 | 80.2 (106.2) | 272.9 | 266.5 / 268.0 | 42.2 |
 | Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX `0.8.6rc1` | n/a | n/a | n/a | n/a | >52 (aborted) |
 | Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX Lightning `0.8.6rc1` | n/a | n/a | n/a | n/a | >52 (aborted) |
-| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 256K | 1 | Vesperforge | 1,957.3 | 53.9 (54.1) | 144.8 | 142.4 | 44.9 |
+| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 256K | 1 | Vesperforge | 1,994.3 | 51.0 (51.9) | 142.3 | 139.8 | 38.4 |
 | Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 256K | 1 | `llama.cpp b13132` (`-kvu`) | 758.7 | 39.1 | 370.7 | 367.4 | 36.7 |
-| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 128K | 4 | Vesperforge | 2,154.3 | 108.0 (109.6) | 265.7 | 261.0 / 261.0 | 42.6 |
+| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 128K | 4 | Vesperforge | 2,132.2 | 81.4 (110.4) | 268.4 | 262.2 / 263.7 | 42.7 |
 | Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 128K | 4 | `llama.cpp b13132` (`-kvu`) | 779.2 | 0.9 | 725.2 | 184.7 / 721.6 | 43.7 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 207.0 | 8.7 | 1,074.8 | 1,060.3 | 32.6 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 199.8 | 8.7 | 1,113.1 | 1,098.5 | 29.7 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX `0.8.5` | 207.5 | 8.5 | 1,072.4 | 1,057.7 | 32.2 |
 | Qwen3.8-27B | GGUF (`Q4_0`) | 200K | 1 | Vesperforge | 205.8 | 11.5 | 1,051.5 | 1,040.5 | 32.3 |
 | Qwen3.8-27B | SafeTensors | 64K | 4 | Vesperforge | 314.9 | 16.6 (16.6) | 895.6 | 865.0 / 865.0 | 35.4 |
