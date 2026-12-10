@@ -101,6 +101,23 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
     return full_gate_output(mx::squeeze(attended, 0), inputs.qg);
 }
 
+inline Array full_state_rows_attend(const Array& q, const Array& qg, const Cache& cache, int past) {
+    const int rows = q.shape(0);
+    std::vector<Array> attended;
+    attended.reserve(rows);
+    for (int row = 0; row < rows; ++row) {
+        const int end = past + row + 1;
+        auto query = mx::slice(q, {row, 0, 0}, {row + 1, query_heads, head_dim});
+        auto keys = mx::slice(*cache.keys, {0, 0, 0}, {kv_heads, end, head_dim});
+        auto values = mx::slice(*cache.values, {0, 0, 0}, {kv_heads, end, head_dim});
+        auto out = mx::fast::scaled_dot_product_attention(
+            mx::expand_dims(mx::transpose(query, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
+            mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
+        attended.push_back(mx::squeeze(out, 0));
+    }
+    return full_gate_output(mx::concatenate(std::move(attended), 1), qg);
+}
+
 // Two consecutive rows of one session, as the MTP verification feeds them.
 // Both K/V rows enter the cache with one slice_update per buffer. When
 // `causal` is true, two-pass lengths with matching partition plans use the
@@ -125,19 +142,7 @@ inline Array full_state_pair_attend(const Array& q, const Array& qg, const Cache
             return full_gate_output(mx::squeeze(out, 0), qg);
         }
     }
-    std::vector<Array> attended;
-    attended.reserve(rows);
-    for (int row = 0; row < rows; ++row) {
-        const int end = past + row + 1;
-        auto query = mx::slice(q, {row, 0, 0}, {row + 1, query_heads, head_dim});
-        auto keys = mx::slice(*cache.keys, {0, 0, 0}, {kv_heads, end, head_dim});
-        auto values = mx::slice(*cache.values, {0, 0, 0}, {kv_heads, end, head_dim});
-        auto out = mx::fast::scaled_dot_product_attention(
-            mx::expand_dims(mx::transpose(query, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
-            mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
-        attended.push_back(mx::squeeze(out, 0));
-    }
-    return full_gate_output(mx::concatenate(std::move(attended), 1), qg);
+    return full_state_rows_attend(q, qg, cache, past);
 }
 
 inline Array full_state_pair(const Weights& weights, const std::string& name,
@@ -223,6 +228,58 @@ inline Array full_state_pair_batch(const Weights& weights, const std::string& na
                                                 pasts[n], lanes[n].causal));
     }
     return mx::concatenate(std::move(states), 0);
+}
+
+// Append the candidate rows. The caller publishes the accepted cache length.
+inline Array full_state_rows_batch(const Weights& weights, const std::string& name,
+                                   const FullInputs& inputs, const Array& positions,
+                                   std::span<Cache* const> lanes, int rows_per_lane,
+                                   const attention_detail::RotaryEmbedding& rotary) {
+    if (lanes.empty() || lanes.size() > qwen27_pair_sdpa::max_lanes ||
+        rows_per_lane < 2 || rows_per_lane > 8) {
+        throw std::invalid_argument("batched attention needs 1 to 4 lanes of 2 to 8 rows");
+    }
+    const int width = static_cast<int>(lanes.size());
+    const int total_rows = width * rows_per_lane;
+    if (inputs.qg.shape(0) != total_rows || positions.shape(0) != total_rows) {
+        throw std::invalid_argument("batched attention row count differs from lane layout");
+    }
+    auto qg = mx::reshape(inputs.qg, {total_rows, query_heads, 2 * head_dim});
+    auto q = attention_detail::rope(norm(weights,
+        mx::slice(qg, {0, 0, 0}, {total_rows, query_heads, head_dim}), name + ".q_norm.weight"),
+        positions, rotary);
+    auto k = attention_detail::rope(norm(weights, mx::reshape(inputs.k, {total_rows, kv_heads, head_dim}),
+        name + ".k_norm.weight"), positions, rotary);
+    auto k_hm = mx::transpose(k, {1, 0, 2});
+    auto v_hm = mx::transpose(mx::reshape(inputs.v, {total_rows, kv_heads, head_dim}), {1, 0, 2});
+
+    std::array<int, qwen27_pair_sdpa::max_lanes> pasts{};
+    std::array<const Array*, qwen27_pair_sdpa::max_lanes> ks{}, vs{};
+    for (int n = 0; n < width; ++n) {
+        auto& cache = *lanes[n];
+        const int first = n * rows_per_lane, end = first + rows_per_lane;
+        pasts[n] = cache.length;
+        append_kv(cache.keys, mx::slice(k_hm, {0, first, 0}, {kv_heads, end, head_dim}),
+                  cache.length, cache.max_capacity);
+        append_kv(cache.values, mx::slice(v_hm, {0, first, 0}, {kv_heads, end, head_dim}),
+                  cache.length, cache.max_capacity);
+        ks[n] = &*cache.keys;
+        vs[n] = &*cache.values;
+    }
+    if (auto out = qwen27_pair_sdpa::attend_gated_rows_batch(
+            q, inputs.qg, {ks.data(), lanes.size()}, {vs.data(), lanes.size()},
+            {pasts.data(), lanes.size()}, rows_per_lane)) {
+        return *out;
+    }
+    std::vector<Array> out;
+    out.reserve(width);
+    for (int n = 0; n < width; ++n) {
+        const int first = n * rows_per_lane, end = first + rows_per_lane;
+        out.push_back(full_state_rows_attend(
+            mx::slice(q, {first, 0, 0}, {end, query_heads, head_dim}),
+            inputs.lane(n, rows_per_lane).qg, *lanes[n], pasts[n]));
+    }
+    return mx::concatenate(std::move(out), 0);
 }
 
 inline Array full_attention(const Weights& weights, const std::string& name, const Array& x,

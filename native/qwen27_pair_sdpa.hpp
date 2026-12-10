@@ -288,7 +288,11 @@ inline constexpr auto reduce_gated_source = R"metal(
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
     const size_t q_offset = threadgroup_position_in_grid.x;
+#ifdef VF_SDPA_FP32_PARTIALS
+    const device float* pp =
+#else
     const device bfloat16_t* pp =
+#endif
         partials + q_offset * size_t(BLOCKS) * 256u + size_t(simd_gid) * 256u + size_t(simd_lid) * EPT;
     const device float* sp = sums + q_offset * size_t(BLOCKS);
     const device float* mp = maxs + q_offset * size_t(BLOCKS);
@@ -305,6 +309,12 @@ inline constexpr auto reduce_gated_source = R"metal(
     }
     sum_exp = simd_sum(sum_exp);
 
+#ifdef VF_SDPA_FP32_PARTIALS
+    for (int i = 0; i < EPT; ++i) {
+        o[i] = pp[i];
+    }
+    const float factor = fast::exp(mp[simd_lid] - max_score);
+#else
     for (int b = 0; b < BLOCKS / BN; ++b) {
         const float factor = fast::exp(mp[simd_gid] - max_score);
         const Bf16x8 pl = *(const device Bf16x8*)pp;
@@ -318,10 +328,15 @@ inline constexpr auto reduce_gated_source = R"metal(
         pp += size_t(BN) * 256u;
     }
 
+#endif
     for (int i = 0; i < EPT; ++i) {
         outputs[simd_lid * BD + simd_gid] = o[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef VF_SDPA_FP32_PARTIALS
+        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
+#else
         o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
+#endif
         o[i] = sum_exp == 0.f ? o[i] : (o[i] / sum_exp);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -549,6 +564,257 @@ inline std::optional<Array> attend_gated_batch(const Array& q, const Array& qg,
     }
     counts.lanes += static_cast<uint64_t>(width);
     return launch_gated(q, qg, ks, vs, pasts, blocks);
+}
+
+inline constexpr auto rows_partials_source = R"metal(
+    const int block = int(threadgroup_position_in_grid.x);
+    const int z = int(threadgroup_position_in_grid.z);
+    constexpr int row_tiles = (ROWS + TILE_R - 1) / TILE_R;
+    const int stream = z / (4 * row_tiles);
+    const int kv_head = (z / row_tiles) % 4;
+    const int first_row = (z % row_tiles) * TILE_R;
+    const int active = min(TILE_R, ROWS - first_row);
+    const int head = kv_head * 6 + int(simdgroup_index_in_threadgroup);
+    const int lane = int(thread_index_in_simdgroup);
+    const int col = lane * 8;
+    const int past = int(params[stream]);
+    const size_t first_q = size_t(stream * ROWS + first_row) * 24u + size_t(head);
+
+    const device bfloat16_t* keys = k0;
+    const device bfloat16_t* values = v0;
+    auto ks = k0_strides;
+    auto vs = v0_strides;
+    if (LANES > 1 && stream == 1) {
+        keys = k1; values = v1; ks = k1_strides; vs = v1_strides;
+    } else if (LANES > 2 && stream == 2) {
+        keys = k2; values = v2; ks = k2_strides; vs = v2_strides;
+    } else if (LANES > 3 && stream == 3) {
+        keys = k3; values = v3; ks = k3_strides; vs = v3_strides;
+    }
+    keys += size_t(kv_head) * size_t(ks[0]) + size_t(col);
+    values += size_t(kv_head) * size_t(vs[0]) + size_t(col);
+
+    // One packed query vector per row keeps the per-thread query footprint at 16 bytes per row.
+    uint4 query_tile[TILE_R];
+    float out_acc[TILE_R][8] = {};
+    float maxima[TILE_R];
+    float totals[TILE_R] = {};
+    #pragma unroll
+    for (int r = 0; r < TILE_R; ++r) {
+        if (r < active) {
+            const size_t q_offset = (first_q + size_t(r) * 24u) * 256u + size_t(col);
+            query_tile[r] = *(const device uint4*)(queries + q_offset);
+            maxima[r] = Limits<float>::finite_min;
+        }
+    }
+
+    for (int slot = block; slot < past + first_row + active; slot += BLOCKS) {
+        const Bf16x8 k = *(const device Bf16x8*)(keys + size_t(slot) * size_t(ks[1]));
+        const Bf16x8 v = *(const device Bf16x8*)(values + size_t(slot) * size_t(vs[1]));
+        const bfloat16_t k_values[8] = {k.a[0], k.a[1], k.a[2], k.a[3], k.b[0], k.b[1], k.b[2], k.b[3]};
+        #pragma unroll
+        for (int r = 0; r < TILE_R; ++r) {
+            if (r < active && slot < past + first_row + r + 1) {
+                const uint4 packed = query_tile[r];
+                float score = 0.f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const auto q = as_type<vec<bfloat16_t, 2>>(packed[j]);
+                    score += (0.0625f * float(q[0])) * float(k_values[2 * j]);
+                    score += (0.0625f * float(q[1])) * float(k_values[2 * j + 1]);
+                }
+                score = simd_sum(score);
+                const float next = max(maxima[r], score);
+                const float keep = fast::exp(maxima[r] - next);
+                const float add = fast::exp(score - next);
+                maxima[r] = next;
+                totals[r] = totals[r] * keep + add;
+                for (int j = 0; j < 4; ++j) {
+                    out_acc[r][j] = out_acc[r][j] * keep + add * float(v.a[j]);
+                }
+                for (int j = 0; j < 4; ++j) {
+                    out_acc[r][j + 4] = out_acc[r][j + 4] * keep + add * float(v.b[j]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < TILE_R; ++r) {
+        if (r < active) {
+            const size_t part = (first_q + size_t(r) * 24u) * size_t(BLOCKS) + size_t(block);
+            if (lane == 0) {
+                sums[part] = totals[r];
+                maxs[part] = maxima[r];
+            }
+            auto dest = partials + part * 256u + size_t(col);
+            *(device vec<PARTIAL_T, 4>*)dest =
+                vec<PARTIAL_T, 4>(PARTIAL_T(out_acc[r][0]), PARTIAL_T(out_acc[r][1]),
+                                  PARTIAL_T(out_acc[r][2]), PARTIAL_T(out_acc[r][3]));
+            *(device vec<PARTIAL_T, 4>*)(dest + 4) =
+                vec<PARTIAL_T, 4>(PARTIAL_T(out_acc[r][4]), PARTIAL_T(out_acc[r][5]),
+                                  PARTIAL_T(out_acc[r][6]), PARTIAL_T(out_acc[r][7]));
+        }
+    }
+)metal";
+
+inline Array launch_gated_rows(const Array& q, const Array& qg,
+                              std::span<const Array* const> ks, std::span<const Array* const> vs,
+                              std::span<const int> pasts, int rows_per_lane, int blocks,
+                              mx::StreamOrDevice stream = {}) {
+    const bool single_pass = blocks == 32;
+    // Four-row tiles leave room for more resident SIMD groups.
+    const int tile = std::min(4, rows_per_lane);
+    const int tiles = (rows_per_lane + tile - 1) / tile;
+    if (rows_per_lane == 2 && !single_pass) {
+        return launch_gated(q, qg, ks, vs, pasts, blocks, stream);
+    }
+    static const auto pass1 = vf::metal_kernel(
+        "vf_qwen27_rows_sdpa_partials",
+        {"queries", "k0", "v0", "k1", "v1", "k2", "v2", "k3", "v3", "params"},
+        {"partials", "sums", "maxs"}, rows_partials_source, kernel_header, false);
+    static const auto pass2 = vf::metal_kernel(
+        "vf_qwen27_pair_sdpa_reduce_gated",
+        {"partials", "sums", "maxs", "qg"},
+        {"out"}, reduce_gated_source, kernel_header, true);
+
+    static const auto pass2_fp32 = vf::metal_kernel(
+        "vf_qwen27_rows_sdpa_reduce_gated_fp32",
+        {"partials", "sums", "maxs", "qg"},
+        {"out"}, reduce_gated_source, std::string(kernel_header) + "\n#define VF_SDPA_FP32_PARTIALS\n", true);
+
+    const int width = static_cast<int>(ks.size());
+    const int total_rows = width * rows_per_lane;
+    const int total_q = total_rows * query_heads;
+    std::array<int32_t, max_lanes> past_buf{};
+    std::copy(pasts.begin(), pasts.end(), past_buf.begin());
+    std::vector<Array> inputs{mx::contiguous(q, false, stream)};
+    for (int n = 0; n < max_lanes; ++n) {
+        const int index = n < width ? n : 0;
+        inputs.push_back(*ks[index]);
+        inputs.push_back(*vs[index]);
+    }
+    inputs.emplace_back(past_buf.data(), mx::Shape{max_lanes}, mx::int32);
+    const auto partial_dtype = single_pass ? mx::float32 : mx::bfloat16;
+    auto partial = pass1(
+        inputs, {{total_q, blocks, head_dim}, {total_q, blocks}, {total_q, blocks}},
+        {partial_dtype, mx::float32, mx::float32},
+        {32 * blocks, gqa_factor, width * kv_heads * tiles}, {32, gqa_factor, 1},
+        {{"BLOCKS", blocks}, {"LANES", width}, {"ROWS", rows_per_lane}, {"TILE_R", tile},
+         {"PARTIAL_T", partial_dtype}}, std::nullopt, false, stream);
+
+    const auto& reduce = single_pass ? pass2_fp32 : pass2;
+    return reduce(
+        {partial[0], partial[1], partial[2], mx::contiguous(qg, false, stream)},
+        {{total_rows, query_width}}, {mx::bfloat16},
+        {1024 * total_q, 1, 1}, {1024, 1, 1},
+        {{"BLOCKS", blocks}}, std::nullopt, false, stream)[0];
+}
+
+// The stock single dispatch reduces 32 FP32 accumulators. Larger GPUs
+// switch to BF16 partials at 1024 tokens. Base and Pro GPUs switch at 4096.
+inline int rows_two_pass_threshold(char arch) {
+    return arch == 's' || arch == 'd' ? two_pass_min_len : 4096;
+}
+
+inline int rows_plan_blocks(int length, char arch = gpu_arch_tail()) {
+    return length < rows_two_pass_threshold(arch) ? 32 : stock_plan_blocks(length, arch);
+}
+
+inline bool rows_probe_case(int past, int rows, int blocks, mx::Stream stream) {
+    uint32_t seed = 0x71323772u + static_cast<uint32_t>(past);
+    const auto input = [&](const mx::Shape& shape, float scale) {
+        return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
+                                             mx::random::key(seed++), stream), mx::bfloat16, stream);
+    };
+    auto k = input({kv_heads, past + rows, head_dim}, 1.f);
+    auto v = input({kv_heads, past + rows, head_dim}, 1.f);
+    auto q = input({rows, query_heads, head_dim}, 1.f);
+    auto qg = input({rows, 2 * query_width}, 2.5f);
+    const std::array<const Array*, 1> ks{&k}, vs{&v};
+    const std::array<int, 1> pasts{past};
+    auto actual = launch_gated_rows(q, qg, ks, vs, pasts, rows, blocks, stream);
+
+    std::vector<Array> attended;
+    attended.reserve(rows);
+    for (int row = 0; row < rows; ++row) {
+        const int end = past + row + 1;
+        auto qr = mx::slice(q, {row, 0, 0}, {row + 1, query_heads, head_dim}, stream);
+        auto kr = mx::slice(k, {0, 0, 0}, {kv_heads, end, head_dim}, stream);
+        auto vr = mx::slice(v, {0, 0, 0}, {kv_heads, end, head_dim}, stream);
+        auto out = mx::fast::scaled_dot_product_attention(
+            mx::expand_dims(mx::transpose(qr, {1, 0, 2}, stream), 0, stream),
+            mx::expand_dims(kr, 0, stream), mx::expand_dims(vr, 0, stream),
+            1.f / 16.f, -1, "", {}, {}, false, stream);
+        attended.push_back(mx::transpose(mx::squeeze(out, 0, stream), {1, 0, 2}, stream));
+    }
+    auto gate = mx::slice(mx::reshape(qg, {rows, query_heads, 2 * head_dim}, stream),
+                         {0, 0, head_dim}, {rows, query_heads, 2 * head_dim}, stream);
+    auto expected = mx::reshape(mx::concatenate(std::move(attended), 0, stream) *
+                                mx::sigmoid(gate, stream), {rows, query_width}, stream);
+    return mx::array_equal(mx::view(actual, mx::uint16, stream),
+                          mx::view(expected, mx::uint16, stream), stream).item<bool>();
+}
+
+inline bool rows_available() {
+    static std::atomic<bool> done{false};
+    static bool passed = false;
+    if (done.load(std::memory_order_acquire)) {
+        return passed;
+    }
+    static std::mutex mutex;
+    const std::lock_guard lock(mutex);
+    if (!done.load(std::memory_order_relaxed)) {
+        try {
+            static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+            const mx::StreamContext context(probe_stream);
+            const int threshold = rows_two_pass_threshold(gpu_arch_tail());
+            // Stop the boundary block one row before the partition plan changes.
+            passed = rows_probe_case(64, 5, 32, probe_stream) &&
+                     rows_probe_case(threshold - 8, 7, 32, probe_stream) &&
+                     rows_probe_case(threshold, 8, rows_plan_blocks(threshold + 1), probe_stream);
+        } catch (...) {
+            passed = false;
+        }
+        done.store(true, std::memory_order_release);
+    }
+    return passed;
+}
+
+inline std::optional<Array> attend_gated_rows_batch(
+    const Array& q, const Array& qg, std::span<const Array* const> ks,
+    std::span<const Array* const> vs, std::span<const int> pasts, int rows_per_lane) {
+    const int width = static_cast<int>(ks.size());
+    if (rows_per_lane < 2 || rows_per_lane > 8 || width < 1 || width > max_lanes ||
+        ks.size() != vs.size() || ks.size() != pasts.size()) {
+        return std::nullopt;
+    }
+    const int total_rows = width * rows_per_lane;
+    if (q.dtype() != mx::bfloat16 || qg.dtype() != mx::bfloat16 ||
+        q.shape() != mx::Shape{total_rows, query_heads, head_dim} ||
+        qg.shape() != mx::Shape{total_rows, 2 * query_width} || !env_enabled() ||
+        mx::default_device() != mx::Device::gpu || std::getenv("MLX_SDPA_BLOCKS")) {
+        return std::nullopt;
+    }
+    if (pasts[0] < 0 || pasts[0] > INT32_MAX - rows_per_lane) {
+        return std::nullopt;
+    }
+    const int blocks = rows_plan_blocks(pasts[0] + 1);
+    for (int n = 0; n < width; ++n) {
+        const int past = pasts[n];
+        if (past < 0 || past > INT32_MAX - rows_per_lane || !ks[n] || !vs[n] ||
+            !supports_kv(*ks[n], *vs[n], past + rows_per_lane - 2) ||
+            rows_plan_blocks(past + 1) != blocks || rows_plan_blocks(past + rows_per_lane) != blocks) {
+            return std::nullopt;
+        }
+    }
+    if (!rows_available()) {
+        return std::nullopt;
+    }
+    ++counts.calls;
+    counts.batch_calls += width > 1;
+    counts.lanes += static_cast<uint64_t>(width);
+    return launch_gated_rows(q, qg, ks, vs, pasts, rows_per_lane, blocks);
 }
 
 inline std::optional<Array> attend_gated(const Array& q, const Array& qg,

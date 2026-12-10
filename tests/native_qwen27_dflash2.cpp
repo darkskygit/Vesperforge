@@ -1,0 +1,477 @@
+// clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_qwen27_dflash2.cpp \
+//   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_qwen27_dflash2
+
+#include "qwen27_dflash2.hpp"
+
+#include <chrono>
+#include <cstdio>
+
+namespace {
+
+using namespace vf;
+namespace sdpa = vf::qwen27_pair_sdpa;
+
+void require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+void same_bits(const Array& actual, const Array& expected, const std::string& label) {
+    require(actual.shape() == expected.shape() && actual.dtype() == expected.dtype(), label + " shape/dtype");
+    const auto view = actual.dtype() == mx::float32 ? mx::uint32 : mx::uint16;
+    auto bad = mx::sum(mx::not_equal(mx::view(actual, view), mx::view(expected, view)), false).item<int>();
+    require(bad == 0, label + " bit differences " + std::to_string(bad));
+}
+
+Array random_bf16(const mx::Shape& shape, uint64_t seed, float scale = 1.0f) {
+    return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale, mx::random::key(seed)), mx::bfloat16);
+}
+
+template<class Fn>
+double median_ms(Fn&& run) {
+    std::array<double, 9> times{};
+    auto eval = [&] {
+        mx::eval(run());
+        mx::synchronize();
+    };
+    eval();
+    eval();
+    for (auto& elapsed : times) {
+        const auto begin = std::chrono::steady_clock::now();
+        eval();
+        elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+    }
+    std::sort(times.begin(), times.end());
+    return times[times.size() / 2];
+}
+
+Array serial_qmv(const Array& x, const std::vector<Array>& w, int group, int bits) {
+    std::vector<Array> out;
+    for (int r = 0; r < x.shape(0); ++r) {
+        out.push_back(mx::quantized_matmul(mx::slice(x, {r, 0}, {r + 1, x.shape(1)}),
+                                     w[0], w[1], w[2], true, group, bits));
+    }
+    return mx::concatenate(std::move(out), 0);
+}
+
+void qmv_cases() {
+    constexpr int k = 1024, n = 768;
+    int cases = 0;
+    for (int group : {32, 64, 128}) {
+        for (int bits : {4, 6, 8}) {
+            auto w = mx::quantize(random_bf16({n, k}, 10), group, bits);
+            mx::eval(w);
+            for (int rows : {1, 2, 3, 5, 7, 8, 15, 16, 24, 31, 32}) {
+                auto x = random_bf16({rows, k}, 12);
+                auto actual = row_exact_qmv::project(x, w[0], w[1], w[2], group, bits);
+                const auto tag = "QMV M=" + std::to_string(rows) + " group=" + std::to_string(group)
+                    + " bits=" + std::to_string(bits);
+                if (rows == 1) {
+                    require(!actual.has_value(), tag + " single row uses stock MLX");
+                    continue;
+                }
+                require(actual.has_value(), tag + " route");
+                same_bits(*actual, serial_qmv(x, w, group, bits), tag);
+                ++cases;
+            }
+        }
+    }
+    std::printf("QMV %d layouts, 0 bit differences\n", cases);
+    constexpr int hidden = 5120, out = 17408, group = 64, bits = 4;
+    auto w = mx::quantize(random_bf16({out, hidden}, 15), group, bits);
+    mx::eval(w);
+    for (int rows : {8, 16, 32}) {
+        auto x = random_bf16({rows, hidden}, 19);
+        mx::eval(x);
+        same_bits(*row_exact_qmv::project(x, w[0], w[1], w[2], group, bits),
+                  serial_qmv(x, w, group, bits), "model-size QMV " + std::to_string(rows));
+        const auto shared = median_ms([&] { return *row_exact_qmv::project(x, w[0], w[1], w[2], group, bits); });
+        const auto serial = median_ms([&] { return serial_qmv(x, w, group, bits); });
+        const auto stock = median_ms([&] { return mx::quantized_matmul(x, w[0], w[1], w[2], true, group, bits); });
+        std::printf("QMV M=%d shared %.3f ms, serial %.3f ms, %.2fx, stock batch %.3f ms\n",
+                    rows, shared, serial, serial / shared, stock);
+    }
+}
+
+Array serial_sdpa(const Array& q, const Array& qg, std::span<const qwen35::Cache> caches, int rows) {
+    std::vector<Array> out;
+    for (size_t n = 0; n < caches.size(); ++n) {
+        const int first = static_cast<int>(n) * rows;
+        out.push_back(qwen35::full_state_rows_attend(
+            mx::slice(q, {first, 0, 0}, {first + rows, sdpa::query_heads, sdpa::head_dim}),
+            mx::slice(qg, {first, 0}, {first + rows, sdpa::query_width * 2}), caches[n], caches[n].length));
+    }
+    return mx::concatenate(std::move(out), 0);
+}
+
+void sdpa_cases() {
+    int cases = 0;
+    for (const auto& layout : std::array{std::array{0, 64, 127, 13},
+                                         std::array{1024, 1536, 2048, 1287},
+                                         std::array{4096, 4608, 5120, 4359}}) {
+        for (int width : {1, 2, 4}) {
+            std::vector<qwen35::Cache> caches(width);
+            std::vector<const Array*> k(width), v(width);
+            std::vector<int> past(layout.begin(), layout.begin() + width);
+            for (int n = 0; n < width; ++n) {
+                const mx::Shape shape{sdpa::kv_heads, past[n] + 8, sdpa::head_dim};
+                caches[n].length = past[n];
+                caches[n].keys = random_bf16(shape, 21 + n);
+                caches[n].values = random_bf16(shape, 31 + n);
+                k[n] = &*caches[n].keys;
+                v[n] = &*caches[n].values;
+                mx::eval(*k[n], *v[n]);
+            }
+            for (int rows = 2; rows <= 8; ++rows) {
+                auto q = random_bf16({width * rows, sdpa::query_heads, sdpa::head_dim}, 41 + rows);
+                auto qg = random_bf16({width * rows, 2 * sdpa::query_width}, 51 + rows, 2.5f);
+                auto actual = sdpa::attend_gated_rows_batch(q, qg, k, v, past, rows);
+                const auto tag = "SDPA R=" + std::to_string(rows) + " W=" + std::to_string(width) +
+                    " past=" + std::to_string(past[0]);
+                require(actual.has_value(), tag + " route");
+                same_bits(*actual, serial_sdpa(q, qg, caches, rows), tag);
+                ++cases;
+            }
+        }
+    }
+    std::printf("SDPA %d layouts, 0 bit differences\n", cases);
+
+    constexpr int rows = 8, past = 16384;
+    std::array<qwen35::Cache, 1> cache{};
+    const mx::Shape shape{sdpa::kv_heads, past + rows, sdpa::head_dim};
+    cache[0].keys = random_bf16(shape, 104);
+    cache[0].values = random_bf16(shape, 105);
+    cache[0].length = past;
+    const std::array<const Array*, 1> k{&*cache[0].keys}, v{&*cache[0].values};
+    const std::array<int, 1> pasts{past}, second{past + 4};
+    auto q = random_bf16({rows, sdpa::query_heads, sdpa::head_dim}, 106);
+    auto qg = random_bf16({rows, 2 * sdpa::query_width}, 107);
+    mx::eval(*k[0], *v[0], q, qg);
+    auto four_twice = [&] {
+        std::vector<Array> out;
+        for (int first : {0, 4}) {
+            out.push_back(*sdpa::attend_gated_rows_batch(
+                mx::slice(q, {first, 0, 0}, {first + 4, sdpa::query_heads, sdpa::head_dim}),
+                mx::slice(qg, {first, 0}, {first + 4, 2 * sdpa::query_width}),
+                k, v, first == 0 ? pasts : second, 4));
+        }
+        return mx::concatenate(std::move(out), 0);
+    };
+    auto tiled = [&] { return *sdpa::attend_gated_rows_batch(q, qg, k, v, pasts, rows); };
+    same_bits(tiled(), four_twice(), "single dispatch vs 2 x R4");
+    const auto once = median_ms(tiled);
+    const auto twice = median_ms(four_twice);
+    const auto serial = median_ms([&] { return serial_sdpa(q, qg, cache, rows); });
+    std::printf("SDPA past=%d R8 tiled %.3f ms, twice R4 %.3f ms, serial %.3f ms, %.2fx\n",
+                past, once, twice, serial, serial / once);
+}
+
+constexpr int hidden = 512, vocab = 64, steps = 8;
+constexpr auto embed_name = "language_model.model.embed_tokens";
+constexpr auto head_name = "language_model.lm_head";
+using Driver = Qwen27DFlash2Driver;
+
+struct Fixture {
+    Weights weights;
+    const std::array<Driver::Layer, 2> layers{{{"layers.0", true}, {"layers.1", false}}};
+    attention_detail::RotaryEmbedding rotary;
+    uint64_t seed = 200;
+
+    void add(const std::string& key, const mx::Shape& shape, float scale = 0.015f, bool norm = false) {
+        auto value = random_bf16(shape, seed++, scale);
+        if (norm) value = value + Array(1.0f, mx::bfloat16);
+        weights.tensors.emplace(key, value);
+    }
+
+    void proj(const std::string& key, int out, int in) {
+        auto q = mx::quantize(random_bf16({out, in}, seed++, 0.02f), 64, 4);
+        weights.tensors.emplace(key + ".weight", q[0]);
+        weights.tensors.emplace(key + ".scales", q[1]);
+        weights.tensors.emplace(key + ".biases", q[2]);
+        weights.overrides.emplace(key, Quant{64, 4});
+    }
+
+    Fixture() {
+        auto embeddings = random_bf16({vocab, hidden}, seed++, 0.12f);
+        embeddings = mx::slice_update(embeddings, mx::full({1, hidden}, NAN, mx::bfloat16),
+                                      {vocab - 1, 0}, {vocab, hidden});
+        weights.tensors.emplace(std::string(embed_name) + ".weight", embeddings);
+        proj(head_name, vocab, hidden);
+        add(qwen35::norm_name, {hidden}, 0.1f, true);
+        for (const auto& layer : layers) {
+            const auto& p = layer.prefix;
+            add(p + ".input_layernorm.weight", {hidden}, 0.1f, true);
+            add(p + ".post_attention_layernorm.weight", {hidden}, 0.1f, true);
+            proj(p + ".mlp.gate_proj", hidden, hidden);
+            proj(p + ".mlp.up_proj", hidden, hidden);
+            proj(p + ".mlp.down_proj", hidden, hidden);
+        }
+        const auto linear = layers[0].prefix + ".linear_attn";
+        proj(linear + ".in_proj_qkv", gdn::channels, hidden);
+        proj(linear + ".in_proj_z", gdn::value_heads * gdn::dim, hidden);
+        proj(linear + ".in_proj_a", gdn::value_heads, hidden);
+        proj(linear + ".in_proj_b", gdn::value_heads, hidden);
+        proj(linear + ".out_proj", hidden, gdn::value_heads * gdn::dim);
+        add(linear + ".conv1d.weight", {gdn::channels, 4, 1}, 0.3f);
+        add(linear + ".norm.weight", {gdn::dim}, 0.1f, true);
+        add(linear + ".A_log", {gdn::value_heads}, 0.2f);
+        add(linear + ".dt_bias", {gdn::value_heads}, 0.2f);
+        const auto full = layers[1].prefix + ".self_attn";
+        proj(full + ".q_proj", 2 * qwen35::query_width, hidden);
+        proj(full + ".k_proj", qwen35::kv_heads * qwen35::head_dim, hidden);
+        proj(full + ".v_proj", qwen35::kv_heads * qwen35::head_dim, hidden);
+        proj(full + ".o_proj", hidden, qwen35::query_width);
+        add(full + ".q_norm.weight", {qwen35::head_dim}, 0.1f, true);
+        add(full + ".k_norm.weight", {qwen35::head_dim}, 0.1f, true);
+        std::vector<Array> materialize;
+        for (const auto& [key, value] : weights.tensors) materialize.push_back(value);
+        mx::eval(materialize);
+    }
+
+    dflash2::DFlash2Model draft_model() {
+        dflash2::DFlash2Config cfg;
+        cfg.num_hidden_layers = 1;
+        cfg.hidden_size = hidden;
+        cfg.intermediate_size = hidden;
+        cfg.num_attention_heads = 2;
+        cfg.num_key_value_heads = 1;
+        cfg.head_dim = 32;
+        cfg.vocab_size = vocab;
+        cfg.valid_vocab_size = vocab - 1;
+        cfg.mask_token_id = vocab - 2;
+        cfg.sliding_window = 32;
+        cfg.target_layer_ids = {1, 0};
+        cfg.selector_rank = 16;
+        dflash2::DFlash2Weights w;
+        auto proj = [&](int out, int in) {
+            return dflash2::LinearProj::from_bf16(random_bf16({out, in}, seed++, 0.02f),
+                                                   dflash2::DraftQuant::Bf16);
+        };
+        auto gamma = [](int dim) { return mx::ones({dim}, mx::bfloat16); };
+        auto base = [&](int dim) { return random_bf16({2, 2, dim}, seed++, 0.4f); };
+        w.fc = proj(hidden, cfg.tap_in_dim());
+        w.hidden_norm = gamma(hidden);
+        w.norm = gamma(hidden);
+        w.selector_hidden_proj = random_bf16({cfg.selector_rank, hidden}, seed++, 0.05f);
+        w.predecessor_codebook = random_bf16({vocab, cfg.selector_rank}, seed++, 0.05f);
+        w.successor_codebook = random_bf16({vocab, cfg.selector_rank}, seed++, 0.05f);
+        auto& l = w.layers.emplace_back();
+        l.input_layernorm = gamma(hidden);
+        l.attn_conv_base = base(hidden);
+        l.attn_conv_kproj = random_bf16({cfg.conv_proj_dim(), hidden}, seed++, 0.02f);
+        l.q_proj = proj(cfg.q_dim(), hidden);
+        l.k_proj = proj(cfg.kv_dim(), hidden);
+        l.v_proj = proj(cfg.kv_dim(), hidden);
+        l.o_proj = proj(hidden, cfg.q_dim());
+        l.q_norm = gamma(cfg.head_dim);
+        l.k_norm = gamma(cfg.head_dim);
+        l.post_attention_layernorm = gamma(hidden);
+        l.mlp_conv_base = base(hidden);
+        l.mlp_conv_kproj = random_bf16({cfg.conv_proj_dim(), hidden}, seed++, 0.02f);
+        l.gate_proj = proj(hidden, hidden);
+        l.up_proj = proj(hidden, hidden);
+        l.down_proj = proj(hidden, hidden);
+        mx::eval(w.predecessor_codebook, w.successor_codebook);
+        return {cfg, w};
+    }
+
+    using Caches = std::array<qwen35::Cache, 2>;
+
+    std::pair<uint32_t, Array> serial(Caches& caches, uint32_t input, int position) const {
+        const int32_t pos[] = {position, position, position};
+        const Array positions(pos, {1, 3}, mx::int32);
+        auto x = weights.embedding(Array(&input, {1}, mx::uint32), embed_name);
+        auto first = qwen35::block(weights, layers[0].prefix, true, x, positions, caches[0], rotary);
+        auto last = qwen35::block(weights, layers[1].prefix, false, first, positions, caches[1], rotary);
+        auto logits = weights.linear(qwen35::norm(weights, last, qwen35::norm_name), head_name);
+        auto id = mx::argmax(logits, -1);
+        mx::eval(id, first, last, *caches[0].delta.conv_tail, *caches[0].delta.recurrent,
+                 *caches[1].keys, *caches[1].values);
+        return {id.item<uint32_t>(), mx::concatenate({last, first}, 1)};
+    }
+};
+
+void compare_cache(const Fixture::Caches& actual, const Fixture::Caches& expected, const std::string& tag) {
+    same_bits(*actual[0].delta.conv_tail, *expected[0].delta.conv_tail, tag + " conv");
+    same_bits(*actual[0].delta.recurrent, *expected[0].delta.recurrent, tag + " recurrent");
+    const int len = expected[1].length;
+    require(actual[1].length == len, tag + " KV length");
+    auto prefix = [len](const Array& x) { return mx::slice(x, {0, 0, 0}, {x.shape(0), len, x.shape(2)}); };
+    same_bits(prefix(*actual[1].keys), prefix(*expected[1].keys), tag + " keys");
+    same_bits(prefix(*actual[1].values), prefix(*expected[1].values), tag + " values");
+}
+
+void compare_draft(const dflash2::DFlash2State& actual, const dflash2::DFlash2State& expected,
+                   const std::string& tag) {
+    require(actual.next_pos == expected.next_pos && actual.valid_count == expected.valid_count &&
+            actual.write_cursor == expected.write_cursor && actual.ring_positions == expected.ring_positions,
+            tag + " draft ring metadata");
+    for (size_t l = 0; l < actual.ring_k.size(); ++l) {
+        same_bits(actual.ring_k[l], expected.ring_k[l], tag + " draft keys");
+        same_bits(actual.ring_v[l], expected.ring_v[l], tag + " draft values");
+    }
+}
+
+void padded_anchor_case(const Fixture& fixture, dflash2::DFlash2Model draft, const Array& embeds) {
+    const std::vector<Driver::Layer> layers(9, fixture.layers[1]);
+    draft.config.target_layer_ids = {7, 8};
+    draft.config.mask_token_id = 0;
+
+    const int32_t zero_pos[3]{};
+    const Array positions(zero_pos, {1, 3}, mx::int32);
+    const uint32_t input = 8;
+    auto x = fixture.weights.embedding(Array(&input, {1}, mx::uint32), embed_name);
+    std::vector<qwen35::Cache> reference(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        x = qwen35::block(fixture.weights, layers[i].prefix, false, x, positions, reference[i], fixture.rotary);
+    }
+    auto logits = fixture.weights.linear(qwen35::norm(fixture.weights, x, qwen35::norm_name), head_name);
+    const uint32_t anchor = mx::argmax(logits, -1).item<uint32_t>();
+    require(anchor > 0, "padded anchor fixture needs an anchor after the mask row");
+
+    std::vector<qwen35::Cache> caches(layers.size());
+    auto state = draft.create_state();
+    dflash2::DFlash2Proposal proposal;
+    proposal.draft_tokens.push_back((anchor + 1) % (vocab - 1));
+    const std::array<Driver::Lane, 1> lane{{{caches, input, proposal, 0, {}, state}}};
+    Driver driver(fixture.weights, layers, fixture.rotary, draft,
+                  mx::slice(embeds, {0, 0}, {static_cast<int>(anchor), hidden}));
+    const auto result = driver.verify(lane, 2);
+    require(result[0].tokens == std::vector<uint32_t>{anchor} && !result[0].next_draft && !result[0].nonfinite,
+            "padded anchor keeps the verified token and ends drafting");
+    require(state.committed_length() == 1 && driver.stats().committed == 1, "padded anchor commits the step");
+    for (size_t i = 0; i < layers.size(); ++i) {
+        require(caches[i].length == 1 && caches[i].keys && caches[i].keys->is_available() &&
+                caches[i].values && caches[i].values->is_available(), "grouped evaluation commits each KV root");
+        const auto live = [](const Array& kv) { return mx::slice(kv, {0, 0, 0}, {sdpa::kv_heads, 1, sdpa::head_dim}); };
+        same_bits(live(*caches[i].keys), live(*reference[i].keys), "grouped evaluation keys");
+        same_bits(live(*caches[i].values), live(*reference[i].values), "grouped evaluation values");
+    }
+    std::printf("Driver 9-layer grouped readout and padded anchor, 0 bit differences\n");
+}
+
+void driver_cases() {
+    Fixture fixture;
+    const auto draft = fixture.draft_model();
+    const auto& embeds = fixture.weights.get(std::string(embed_name) + ".weight");
+    Driver driver(fixture.weights, fixture.layers, fixture.rotary, draft, embeds);
+    uint64_t total_steps = 0, rollbacks = 0, total_accepted = 0, total_committed = 0;
+    for (int width : {1, 4}) {
+        for (const int mode : {0, 1, 2, 3, 4, 5}) {
+            const int position = mode == 2 || mode == 4 ? 4092 : (width == 1 ? 1024 : 4100);
+            const int base_count = std::array{steps, 1, 4, 2, 0, 4}[mode];
+            std::vector<int> counts(width, base_count);
+            if (mode == 4 && width > 1) counts.back() = steps;
+            std::vector<Fixture::Caches> caches(width), reference(width);
+            std::vector<std::vector<uint32_t>> tokens(width);
+            std::vector<dflash2::DFlash2State> states(width), expected_states(width);
+            std::vector<dflash2::DFlash2Proposal> proposals(width);
+            std::vector<std::mt19937_64> rngs(width, std::mt19937_64(4242));
+            std::vector<Driver::Lane> lanes;
+            for (int n = 0; n < width; ++n) {
+                const int count = counts[n];
+                auto& kv = caches[n][1];
+                kv.length = position - 1;
+                const mx::Shape shape{sdpa::kv_heads, position + steps + 4, sdpa::head_dim};
+                kv.keys = random_bf16(shape, 120 + n, 0.2f);
+                kv.values = random_bf16(shape, 140 + n, 0.2f);
+                auto [anchor, tap] = fixture.serial(caches[n], 8 + n, position - 1);
+                states[n] = draft.create_state();
+                draft.commit_context(states[n], tap, position - 1);
+                expected_states[n] = states[n];
+                reference[n] = caches[n];
+                const auto first = anchor;
+                for (int r = 0; r < count; ++r) {
+                    auto [token, tap_row] = fixture.serial(reference[n], anchor, position + r);
+                    tokens[n].push_back(token);
+                    draft.commit_context(expected_states[n], tap_row, position + r);
+                    anchor = token;
+                }
+                auto& proposal = proposals[n];
+                const uint32_t bad = (anchor + 1) % (vocab - 1);
+                proposal.draft_tokens.assign(steps - 1, bad);
+                std::copy_n(tokens[n].begin(), count > 0 ? count - 1 : 0, proposal.draft_tokens.begin());
+                if (count == 0) {
+                    // Poison the last candidate, past the first likely mismatch.
+                    proposal.draft_tokens.back() = vocab - 1;
+                }
+                if (mode == 5) {
+                    for (auto token : proposal.draft_tokens) {
+                        proposal.candidate_ids.push_back({static_cast<int32_t>(token)});
+                        proposal.candidate_probs.push_back({1.0f});
+                    }
+                }
+                if (mode == 3) require(tokens[n][0] != tokens[n][1], "EOS fixture needs a distinct second token");
+                std::function<bool(uint32_t)> stop;
+                if (mode == 3) {
+                    proposal.draft_tokens[1] = tokens[n][1];
+                    stop = [eos = tokens[n][1]](uint32_t token) { return token == eos; };
+                }
+                lanes.push_back({caches[n], first, proposal, position, stop, states[n],
+                                 mode == 5 && n % 2 == 0 ? 1e-9f : 0.0f, &rngs[n]});
+            }
+
+            const auto tag = "Driver W=" + std::to_string(width) + " mode=" + std::to_string(mode);
+            const auto result = driver.verify(lanes, steps);
+            for (int n = 0; n < width; ++n) {
+                const int count = counts[n];
+                require(result[n].tokens == tokens[n], tag + " token trajectory");
+                require(result[n].nonfinite == (count == 0) && result[n].stopped == (mode == 3),
+                        tag + " outcome");
+                if (count > 0 && count < steps) {
+                    const auto& recurrent = caches[n][0].delta.recurrent;
+                    require(recurrent && recurrent->is_available(), tag + " rollback checkpoint is materialized");
+                }
+                compare_cache(caches[n], reference[n], tag);
+                compare_draft(states[n], expected_states[n], tag);
+                const bool propose = count != 0 && mode != 3;
+                require(result[n].next_draft.has_value() == propose, tag + " next proposal presence");
+                if (propose) {
+                    require(result[n].next_draft->draft_tokens.size() == steps - 1, tag + " next proposal shape");
+                    if (lanes[n].temperature == 0.0f) {
+                        auto proposal = draft.propose_block(expected_states[n], tokens[n].back(), embeds,
+                            [&](const Array& hidden) { return fixture.weights.linear(hidden, head_name, true); });
+                        require(result[n].next_draft->draft_tokens == proposal.draft_tokens,
+                                tag + " next proposal tokens");
+                    }
+                }
+                total_steps += count != 0;
+                rollbacks += count == 0;
+                total_committed += count;
+                total_accepted += count == 0 ? 0 : count - (mode == 3 ? 0 : 1);
+            }
+        }
+    }
+    Fixture::Caches empty;
+    auto empty_draft = draft.create_state();
+    dflash2::DFlash2Proposal poison;
+    poison.draft_tokens.assign(steps - 1, vocab - 1);
+    const std::array<Driver::Lane, 1> first_step{{{empty, 2, poison, 0, {}, empty_draft}}};
+    const auto outcome = driver.verify(first_step, steps);
+    require(outcome[0].nonfinite && outcome[0].tokens.empty() && !empty[0].delta.conv_tail &&
+            !empty[0].delta.recurrent && !empty[1].keys && !empty[1].values &&
+            empty[1].length == 0 && empty_draft.committed_length() == 0, "empty state rollback");
+    ++rollbacks;
+    const auto stats = driver.stats();
+    require(stats.verify_steps == total_steps && stats.draft_tokens == total_steps * (steps - 1) &&
+            stats.committed == total_committed && stats.accepted == total_accepted, "driver counters");
+    std::printf("Driver %llu verified blocks, %llu nonfinite rollbacks, %llu committed rows, 0 bit differences\n",
+                static_cast<unsigned long long>(total_steps), static_cast<unsigned long long>(rollbacks),
+                static_cast<unsigned long long>(total_committed));
+    padded_anchor_case(fixture, draft, embeds);
+}
+
+} // namespace
+
+int main() {
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        qmv_cases();
+        sdpa_cases();
+        driver_cases();
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+}

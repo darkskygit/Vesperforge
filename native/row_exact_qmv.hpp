@@ -5,6 +5,7 @@
 #include "vendor/omlx_row_exact_qmv/source.hpp"
 
 #include <mlx/mlx.h>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -16,7 +17,7 @@ namespace vf::row_exact_qmv {
 namespace mx = mlx::core;
 using mx::array;
 
-inline thread_local std::array<uint64_t, 9> calls{};
+inline thread_local std::array<uint64_t, 33> calls{};
 inline thread_local uint64_t paired_four_calls = 0;
 
 // `VESPERFORGE_BATCH_ROW_EXACT_QMV` is parsed by Rust into the call's routing.
@@ -24,9 +25,9 @@ inline bool enabled() {
     return precision::current().row_exact_qmv();
 }
 
-inline bool supports(const array& x, const array& w, const array& scales, const array& biases,
+inline bool supported(const array& x, const array& w, const array& scales, const array& biases,
                      int group, int bits) {
-    if (x.ndim() != 2 || x.shape(0) < 2 || x.shape(0) > 8 || x.shape(0) == 7 ||
+    if (x.ndim() != 2 || x.shape(0) < 2 || x.shape(0) > 32 ||
         (x.dtype() != mx::bfloat16 && x.dtype() != mx::float16) ||
         w.ndim() != 2 || w.dtype() != mx::uint32 || w.shape(0) <= 0 || w.shape(0) % 2 != 0 ||
         scales.dtype() != x.dtype() || biases.dtype() != x.dtype() ||
@@ -35,6 +36,10 @@ inline bool supports(const array& x, const array& w, const array& scales, const 
         return false;
     }
 
+    if ((x.shape(0) > 8 || x.shape(0) == 7) &&
+        (x.dtype() != mx::bfloat16 || (bits != 4 && bits != 6 && bits != 8))) {
+        return false;
+    }
     const int k = x.shape(1);
     const int pack = bits == 3 || bits == 5 ? 8 : (bits == 6 ? 4 : 32 / bits);
     const int lane_k = pack * (bits == 2 ? 1 : 2);
@@ -43,6 +48,76 @@ inline bool supports(const array& x, const array& w, const array& scales, const 
     return k > 0 && k % (32 * lane_k) == 0 && k % group == 0 &&
            group % lane_k == 0 && w.shape(1) == static_cast<int64_t>(k) * bits / 32 &&
            scales.shape() == affine && biases.shape() == affine;
+}
+
+inline bool supports(const array& x, const array& w, const array& scales, const array& biases,
+                     int group, int bits) {
+    return supported(x, w, scales, biases, group, bits);
+}
+
+inline constexpr auto rows_source = R"metal(
+    #pragma clang fp contract(off)
+    const int lane = int(thread_index_in_simdgroup);
+    const int n = int(thread_position_in_grid.y);
+    const int first = int(threadgroup_position_in_grid.z) * TILE_R;
+    const int active = min(TILE_R, ROWS - first);
+    constexpr int weight_stride = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+    constexpr int affine_stride = K_SIZE / GS;
+    auto ws = (const device uint8_t*)w + size_t(n) * weight_stride
+        + lane * PACKS_PER_THREAD * BYTES_PER_PACK;
+    auto sc = scales + size_t(n) * affine_stride + lane / SCALE_STEP_PER_THREAD;
+    auto bs = biases + size_t(n) * affine_stride + lane / SCALE_STEP_PER_THREAD;
+    const auto xp = x + size_t(first) * K_SIZE + lane * VALUES_PER_THREAD;
+    float accum[TILE_R] = {};
+    for (int k = 0; k < K_SIZE; k += BLOCK_SIZE) {
+        float packed[W_TERMS];
+        decode_w(ws, packed);
+        const float scale = *sc;
+        const float bias = *bs;
+        #pragma unroll
+        for (int r = 0; r < TILE_R; ++r) {
+            if (r < active) {
+                float values[VALUES_PER_THREAD];
+                const float sum = load_vector(xp + size_t(r) * K_SIZE + k, values);
+                // Match the stock affine FMA, then add its rounded result to the accumulator.
+                accum[r] += fma(scale, wdot(packed, values), sum * bias);
+            }
+        }
+        ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+        sc += BLOCK_SIZE / GS;
+        bs += BLOCK_SIZE / GS;
+    }
+    #pragma unroll
+    for (int r = 0; r < TILE_R; ++r) {
+        if (r < active) {
+            const float value = simd_sum(accum[r]);
+            if (lane == 0) {
+                y[size_t(first + r) * N_SIZE + n] = T(value);
+            }
+        }
+    }
+)metal";
+
+template<int Group, int Bits>
+array launch_rows(const array& x, const array& w, const array& scales, const array& biases) {
+    static const auto kernel = [] {
+        auto code = std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
+        const auto set = [&code](std::string_view key, int value) {
+            code.replace(code.find(key), key.size(), std::to_string(value));
+        };
+        set("__BITS__", Bits);
+        set("__GS__", Group);
+        set("__FAST__", 1);
+        return vf::metal_kernel("vf_row_exact_qmv_rows_b" + std::to_string(Bits) + "_g" +
+            std::to_string(Group), {"x", "w", "scales", "biases"}, {"y"}, rows_source, code, true);
+    }();
+    const int rows = x.shape(0), n = w.shape(0);
+    const int tile = std::min(8, rows);
+    const int groups = n % 4 == 0 ? 4 : 2;
+    return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
+        {32, n, (rows + tile - 1) / tile}, {32, groups, 1},
+        {{"T", x.dtype()}, {"K_SIZE", x.shape(1)}, {"N_SIZE", n}, {"TILE_R", tile}, {"ROWS", rows}},
+        std::nullopt, false, {})[0];
 }
 
 inline constexpr auto tg_wide_footer = R"metal(
@@ -166,6 +241,11 @@ array launch_tg_wide(const array& x, const array& w, const array& scales, const 
 template<int Group, int Bits>
 array launch(const array& x, const array& w, const array& scales, const array& biases,
              int rows_per_tile) {
+    if constexpr (Bits == 4 || Bits == 6 || Bits == 8) {
+        if (x.shape(0) > 8 || x.shape(0) == 7) {
+            return launch_rows<Group, Bits>(x, w, scales, biases);
+        }
+    }
     if (rows_per_tile == x.shape(0) &&
         (rows_per_tile == 4 || rows_per_tile == 5 || rows_per_tile == 8) &&
         w.shape(0) >= 512 && w.shape(0) % 8 == 0) {
@@ -210,7 +290,7 @@ array dispatch(const array& x, const array& w, const array& scales, const array&
 inline std::optional<array> project(const array& x, const array& w, const array& scales,
                                      const array& biases, int group, int bits,
                                      bool pair_four = false) {
-    if (!supports(x, w, scales, biases, group, bits)) {
+    if (!supported(x, w, scales, biases, group, bits)) {
         return std::nullopt;
     }
     const int rows = x.shape(0);
