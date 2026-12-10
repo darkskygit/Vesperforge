@@ -11,6 +11,7 @@ use serde_json::json;
 use vesperforge::text::TextModel;
 
 const MAX_OUTPUT_TOKENS: usize = 1408;
+const WIRED_USAGE: &str = "Use --wired-gib N to set the Metal wired budget in GiB. --glm-wired-gib is an alias.";
 
 unsafe extern "C" {
     fn vf_bench_set_cache_limit(bytes: u64) -> bool;
@@ -81,10 +82,10 @@ fn run() -> Result<(), &'static str> {
                 Some(parse_cache(decode, 131_072)? << 20), None,
             )
         }
-        [mode, model, limit, flag, value] if flag == "--glm-wired-gib" => {
+        [mode, model, limit, flag, value] if flag == "--wired-gib" || flag == "--glm-wired-gib" => {
             let gib = value.to_str()
                 .and_then(|s| s.parse::<u64>().ok())
-                .filter(|n| *n > 0)
+                .filter(|n| *n > 0 && n.checked_mul(1 << 30).is_some())
                 .ok_or("wired_gib")?;
             (mode, model, limit, 4 << 30, None, Some(gib))
         }
@@ -114,9 +115,11 @@ fn run() -> Result<(), &'static str> {
         return Err("cache_limit");
     }
     let session_limit = ids.len().checked_add(limit).ok_or("context_limit")?;
-    let wired = wired_gib
+    let checkpoint = vesperforge::load_policy::Checkpoint::probe(model);
+    let family_wired = checkpoint.manages_wired_budget();
+    let wired = wired_gib.filter(|_| !family_wired)
         .map(|gib| {
-            glm_wired::Budget::for_checkpoint(gib, model).and_then(|budget| {
+            glm_wired::Budget::for_checkpoint(gib, model, vesperforge::load_policy::ModelLoad::Plain, 1).and_then(|budget| {
                 budget.enter_observed(|admission| {
                     eprintln!("glm_wired_limits {}", json!(admission));
                 })
@@ -124,11 +127,13 @@ fn run() -> Result<(), &'static str> {
         })
         .transpose()
         .map_err(|error| {
-            eprintln!("GLM wired admission: {error}");
+            eprintln!("Wired admission: {error}");
             "glm_wired"
         })?;
     let weights = if glm_sparse_nax {
         TextModel::load_glm_sparse_nax(model)
+    } else if let Some(gib) = wired_gib.filter(|_| family_wired) {
+        checkpoint.load_with_family_wired_budget(model, gib << 30)
     } else {
         TextModel::load(model)
     }
@@ -297,7 +302,7 @@ fn run() -> Result<(), &'static str> {
     let mut first_eos = None;
     let mut decode_calls = 0;
     let mut tg_255_steps_seconds = None;
-    let closing_think = (normal_answer && wired_gib.is_some())
+    let closing_think = (normal_answer && wired_gib.is_some() && weights.is_glm())
         .then(|| chat.tokenizer.token_to_id("</think>")).flatten();
     let mut awaiting_visible = false;
     let mut visible_start = None;
@@ -548,6 +553,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
             eprintln!("{code}");
+            if code == "usage" {
+                eprintln!("{WIRED_USAGE}");
+            }
             ExitCode::FAILURE
         }
     }

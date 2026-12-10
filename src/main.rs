@@ -51,8 +51,7 @@ Options:
       --hide-thinking    Hide reasoning tokens on stdout in --prompt runs
   -q, --quiet            Suppress non-error status and note lines on stderr
       --glm-sparse-nax   Enable GLM long indexed NAX prefill (default for GLM under --precision auto)
-      --glm-wired-gib N  GLM-only process-local Metal wired limit in GiB (auto runs pick a
-                         default budget that this host admits)
+      --wired-gib N      Process-local Metal wired limit in GiB (--glm-wired-gib is an alias)
       --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
       --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
       --thinking         Enable the checkpoint's reasoning mode
@@ -108,7 +107,7 @@ struct Options {
     raw: bool,
     hide_thinking: bool,
     quiet: bool,
-    glm_wired_gib: Option<u64>,
+    wired_gib: Option<u64>,
     glm_sparse_nax: bool,
     thinking: bool,
     json: bool,
@@ -325,7 +324,7 @@ fn parse_args_with_env(
     let mut raw = false;
     let mut hide_thinking = false;
     let mut quiet = false;
-    let mut glm_wired_gib = None;
+    let mut wired_gib = None;
     let mut glm_sparse_nax = false;
     let mut thinking = false;
     let mut json = false;
@@ -469,13 +468,13 @@ fn parse_args_with_env(
                 reject_inline(inline)?;
                 glm_sparse_nax = true;
             }
-            "--glm-wired-gib" => {
-                glm_wired_gib = Some(
+            "--wired-gib" | "--glm-wired-gib" => {
+                wired_gib = Some(
                     text()?
                         .parse::<u64>()
                         .ok()
                         .filter(|&size| size > 0 && size.checked_mul(1 << 30).is_some())
-                        .ok_or("--glm-wired-gib requires a positive integer number of GiB")?,
+                        .ok_or("--wired-gib requires a positive integer number of GiB")?,
                 );
             }
             "--precision" => precision = text()?.parse::<PrecisionMode>()?,
@@ -566,7 +565,7 @@ fn parse_args_with_env(
             max_tokens: max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             context_length,
             quiet,
-            glm_wired_gib,
+            wired_gib,
             glm_sparse_nax,
             mtp: draft_model.is_none() && mtp == Some(MtpMode::Draft),
             no_mtp: mtp == Some(MtpMode::Off) || draft_model.is_some(),
@@ -644,7 +643,7 @@ fn parse_args_with_env(
         raw,
         hide_thinking,
         quiet,
-        glm_wired_gib,
+        wired_gib,
         glm_sparse_nax,
         thinking,
         json,
@@ -1270,9 +1269,6 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         &checkpoint,
         options.quiet,
     );
-    let wired = options.glm_wired_gib.filter(|_| !checkpoint.inkling2 && !checkpoint.ernie55)
-        .map(|gib| glm_wired::Budget::for_checkpoint(gib, &model_path))
-        .transpose()?;
     let chat = match &gguf {
         Some(checkpoint) => Chat::from_gguf_with_raw(&model_path, checkpoint, options.raw)?,
         None => Chat::load_with_raw(&model_path, options.raw)?,
@@ -1291,8 +1287,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
                 "token_ids": token_ids,
                 "eos_token_ids": chat.eos_token_ids,
             });
-            if let Some(budget) = &wired {
-                result["glm_wired_requested_bytes"] = json!(budget.requested_bytes());
+            if let Some(gib) = options.wired_gib {
+                result["glm_wired_requested_bytes"] = json!(gib << 30);
             }
             writeln!(output, "{result}")?;
         } else {
@@ -1381,15 +1377,15 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         &checkpoint,
         &EnvKnobs::from_env(),
     );
-    let wired = match wired {
-        Some(budget) => Some(budget),
+    let wired = match options.wired_gib.filter(|_| !checkpoint.manages_wired_budget()) {
+        Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &model_path, policy.load, 1)?),
         None if !policy.wired_candidates_gib.is_empty() => {
-            glm_wired::Budget::default_for_indexed_checkpoint(&model_path, policy.wired_candidates_gib)?
+            glm_wired::Budget::default_for_checkpoint(&model_path, policy.wired_candidates_gib, policy.load, 1)?
         }
         None => None,
     };
     let wired = wired.map(glm_wired::Budget::enter).transpose()?;
-    if checkpoint.deepseek41 {
+    if checkpoint.deepseek41 && options.wired_gib.is_none() {
         load_policy::configure_deepseek41_wired_with_mtp(&model_path, 1, effective_mtp_override)?;
     }
     if let Some(bytes) = policy.cache_limit_bytes {
@@ -1439,17 +1435,17 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         } else if checkpoint.ernie55 {
             vesperforge::text::TextModel::load_ernie55_for_context(
                 &model_path, 1, !effective_no_mtp && matches!(policy.load, load_policy::ModelLoad::Mtp),
-                requested_context, options.glm_wired_gib.map(|gib| gib << 30),
+                requested_context, options.wired_gib.map(|gib| gib << 30),
             )?
         } else if checkpoint.inkling2 {
             vesperforge::text::TextModel::load_inkling2_for_context(
                 &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
-                requested_context, options.glm_wired_gib.map(|gib| gib << 30),
+                requested_context, options.wired_gib.map(|gib| gib << 30),
             )?
         } else if checkpoint.bailing {
             vesperforge::text::TextModel::load_bailing_for_context(
                 &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
-                requested_context, None,
+                requested_context, options.wired_gib.map(|gib| gib << 30),
             )?
         } else {
             policy.load.load_single_with_options(&model_path, &options.convert)?
@@ -1688,6 +1684,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             "prefill_seconds": prefill_seconds,
             "generation_seconds": generation_seconds,
         });
+        if let Some(summary) = model.ple_stream_summary() {
+            result["ple_stream"] = json!(summary);
+        }
         if let Some(receipt) = wired_receipt {
             result["glm_wired"] = json!(receipt);
         }
@@ -1826,7 +1825,11 @@ mod batch_cli_tests {
         ]).unwrap() else {
             panic!("expected GLM batch options");
         };
-        assert_eq!(glm.glm_wired_gib, Some(184));
+        let Command::Batch(generic) = parse(&["--requests", "-", "--streams", "2", "--wired-gib", "184"]).unwrap() else {
+            panic!("expected batch options");
+        };
+        assert_eq!(generic.wired_gib, glm.wired_gib);
+        assert_eq!(glm.wired_gib, Some(184));
         assert!(glm.glm_sparse_nax);
         assert!(!options.glm_sparse_nax);
         assert!(parse(&["--requests", "-", "--glm-wired-gib", "0"]).is_err());
@@ -1890,7 +1893,7 @@ mod batch_cli_tests {
         };
         assert_eq!(glm_mtp.mtp, MtpMode::Draft);
         assert!(glm_mtp.glm_sparse_nax);
-        assert_eq!(glm_mtp.glm_wired_gib, Some(192));
+        assert_eq!(glm_mtp.wired_gib, Some(192));
         let Command::Batch(glm_batch_mtp) = parse(&[
             "--requests", "-", "--streams", "4", "--glm-wired-gib", "192",
             "--glm-sparse-nax", "--mtp",
@@ -1899,7 +1902,7 @@ mod batch_cli_tests {
         };
         assert!(glm_batch_mtp.mtp);
         assert!(glm_batch_mtp.glm_sparse_nax);
-        assert_eq!(glm_batch_mtp.glm_wired_gib, Some(192));
+        assert_eq!(glm_batch_mtp.wired_gib, Some(192));
         assert_eq!(MtpMode::from_env(None).unwrap(), MtpMode::Off);
         assert_eq!(MtpMode::from_env(Some("0".into())).unwrap(), MtpMode::Off);
         assert_eq!(MtpMode::from_env(Some("1".into())).unwrap(), MtpMode::Draft);

@@ -99,6 +99,7 @@ fn main() {
             "_vf_text_session_new",
             "_vf_glm_set_mmap_embedding",
             "_vf_text_wired_exchange",
+            "_vf_text_wired_limit",
             "_vf_ernie55_model_new",
             "_vf_ernie55_load_tensor",
             "_vf_ernie55_load_expert_bank",

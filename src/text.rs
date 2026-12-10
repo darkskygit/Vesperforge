@@ -26,7 +26,7 @@ use crate::{
     deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, PinnedShard, RowTableReader},
     engram_stream::{self, EngramStreamEngine, GlmStreamEmbed, StreamGuard, StreamMode},
     gguf,
-    glm_embed,
+    glm_embed, load_policy,
     mapped_safetensors::{Entry as StEntry, Header as StHeader},
     oqh,
     ple,
@@ -841,6 +841,25 @@ unsafe extern "C" fn deepseek_engram_start_deferred(reader: *const c_void) -> bo
     }
 }
 
+struct PleTableMeta {
+    disk_bytes: u64,
+    repacked_bytes: u64,
+    streamable_repacked_bytes: u64,
+}
+
+#[derive(Serialize)]
+pub struct PleStreamSummary {
+    active: bool,
+    mode: &'static str,
+    disk_table_bytes: u64,
+    streamed_table_bytes: u64,
+    resident_table_bytes: u64,
+    cache_limit_bytes: usize,
+    cache_allocated_bytes: usize,
+    hits: u64,
+    misses: u64,
+}
+
 pub struct TextModel {
     native: NonNull<c_void>,
     routing: KernelRouting,
@@ -849,6 +868,7 @@ pub struct TextModel {
     spatial_merge_size: usize,
     kind: ModelKind,
     ple_tables: Option<Box<EngramStreamEngine>>,
+    ple_table_meta: Option<PleTableMeta>,
     glm_embedding: Option<Box<GlmStreamEmbed>>,
     deepseek_engram: Option<Box<DeepSeekEngram>>,
     stream_mode: StreamMode,
@@ -1825,6 +1845,7 @@ impl TextModel {
             max_context: text.max_position_embeddings,
             kind: family.kind(),
             ple_tables: None,
+            ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()),
@@ -2156,6 +2177,7 @@ impl TextModel {
             spatial_merge_size: 2,
             kind: ModelKind::DeepSeek41,
             ple_tables: None,
+            ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: Some(engram),
             stream_mode: StreamMode::Always,
@@ -2402,6 +2424,7 @@ impl TextModel {
             spatial_merge_size: 2,
             kind: ModelKind::Glm53,
             ple_tables: None,
+            ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::from_env(env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref()),
@@ -2508,23 +2531,28 @@ impl TextModel {
     ) -> Result<Self, TextError> {
         let model = self.native.as_ptr();
         unsafe { vf_text_model_set_routing(model, &self.routing) };
-        let standby = if self.stream_mode == StreamMode::Never {
-            None
-        } else {
-            checkpoint.prepare_ple_stream()?
-        };
         let total_weight_bytes = checkpoint.resident_bytes_for(self.mtp)?;
-        let stream_at_load = standby.as_ref().is_some_and(|(_, ple_bytes)| {
-            let table_bytes = ple_bytes.resident;
-            let backbone = total_weight_bytes.saturating_sub(table_bytes);
-            engram_stream::should_stream_at_load(
-                self.stream_mode,
-                backbone,
-                table_bytes,
-                self.streams,
-                crate::bench_memory::wired_limits(),
-            )
-        });
+        let table = checkpoint.ple_tensor();
+        let streamable = checkpoint.streamable_ple()?.map(|ple| ple.bytes()).unwrap_or_default();
+        let limits = crate::bench_memory::wired_limits();
+        let host = host_memory_bytes().unwrap_or(0);
+        let expected = load_policy::resident_after_streaming(
+            total_weight_bytes, streamable.resident, self.stream_mode, self.streams, limits, load_policy::current_wired_limit(),
+        );
+        let stream_at_load = expected < total_weight_bytes;
+        if let Some(tensor) = table {
+            let repacked = tensor.ple_resident_bytes();
+            self.ple_table_meta = record_ple_load(
+                self.stream_mode, repacked, tensor.bytes, streamable.resident, total_weight_bytes,
+                stream_at_load, tensor.encoding.name(),
+            );
+        }
+        check_resident_fits_host(expected, host, limits)?;
+        let standby = if streamable.resident > 0 && self.stream_mode != StreamMode::Never {
+            checkpoint.prepare_ple_stream()?
+        } else {
+            None
+        };
 
         let full_cache = match dir {
             Some(dir) => Some(checkpoint.cache_path_steps(dir, self.mtp).await?),
@@ -2568,6 +2596,9 @@ impl TextModel {
         }
         self.loaded_weight_bytes = total_weight_bytes;
         if let Some((engine, ple_bytes)) = standby {
+            engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
+                host, load_policy::current_wired_limit(), total_weight_bytes.saturating_sub(ple_bytes.resident),
+            ));
             if stream_at_load {
                 self.streamed_table_bytes = ple_bytes.resident;
                 engine.activate();
@@ -2659,17 +2690,26 @@ impl TextModel {
         let (loading, quant) = if hf_convert {
             let host = host_memory_bytes().unwrap_or(0);
             let Some(cache) = convert.cache.as_deref() else {
+                let mut ple_table_meta = None;
                 let (layouts, picked, loaded_bytes) = quant_convert::stream_steps(
                     &source,
                     quant,
                     &accepts,
                     convert.target,
                     host,
+                    |expected, ple_bytes| {
+                        ple_table_meta = record_ple_load(
+                            model.stream_mode, ple_bytes, ple_bytes, 0, expected, false, "SafeTensors",
+                        );
+                        check_resident_fits_host(expected, host, crate::bench_memory::wired_limits())
+                            .map_err(|err| err.message)
+                    },
                     &mut |batch| model.adopt(batch).map_err(|err| err.message),
                 )
                 .await
                 .map_err(|err| file_error(&root, err))?;
                 model.loaded_weight_bytes = loaded_bytes;
+                model.ple_table_meta = ple_table_meta;
                 model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
                     Some(picked.name()),
                     defaults,
@@ -2709,6 +2749,8 @@ impl TextModel {
             .map(|(plan, head_width)| ple::eligible_layers(plan, head_width, quant))
             .unwrap_or_default();
 
+        let limits = crate::bench_memory::wired_limits();
+        let host = host_memory_bytes().unwrap_or(0);
         if let Some((metadata, mut shards)) = read_text_checkpoint_index(path, loading.index(), &accepts, needs_index)? {
             let masks = take_oqh_masks(quant, &mut shards, &accepts, pinned)?;
             let layouts = quant
@@ -2735,27 +2777,28 @@ impl TextModel {
             };
             let engram_standby = ple::load_indexed(&ple_layers, &shards, ple::default_cache_bytes(), pinned)
                 .map_err(|(shard, err)| file_error(&shard, err))?;
-            let total_bytes = accepted_checkpoint_bytes(&shards, pinned)?;
+            let mut ple_bytes = 0;
+            let total_bytes = accepted_checkpoint_bytes(&shards, pinned, &mut ple_bytes)?;
             model.loaded_weight_bytes = total_bytes;
-            let table_bytes = glm_standby.as_ref().map_or(0, |(_, b)| b.resident)
-                + engram_standby.as_ref().map_or(0, |(_, _, b)| b.resident);
-            let stream_at_load = if table_bytes > 0 {
-                let backbone_bytes = total_bytes.saturating_sub(table_bytes);
-                engram_stream::should_stream_at_load(
-                    model.stream_mode,
-                    backbone_bytes,
-                    table_bytes,
-                    model.streams,
-                    crate::bench_memory::wired_limits(),
-                )
-            } else {
-                false
-            };
+            let ple_streamable = engram_standby.as_ref().map_or(0, |(_, _, b)| b.resident);
+            let table_bytes = glm_standby.as_ref().map_or(0, |(_, b)| b.resident) + ple_streamable;
+            let expected = load_policy::resident_after_streaming(
+                total_bytes, table_bytes, model.stream_mode, model.streams, limits, load_policy::current_wired_limit(),
+            );
+            let stream_at_load = expected < total_bytes;
+            model.ple_table_meta = record_ple_load(
+                model.stream_mode, ple_bytes, ple_bytes, ple_streamable, total_bytes,
+                stream_at_load, "SafeTensors",
+            );
+            check_resident_fits_host(expected, host, limits)?;
             if stream_at_load {
                 model.streamed_table_bytes = table_bytes;
             }
             if let Some((table, _)) = glm_standby {
                 if stream_at_load {
+                    if model.stream_mode == StreamMode::Auto && !quant_convert::is_quiet() {
+                        eprintln!("vesperforge: note: streaming GLM embedding table from disk");
+                    }
                     table.activate();
                     for (_, names) in &mut shards {
                         names.retain(|name| !glm_embed::is_tensor(name));
@@ -2765,7 +2808,12 @@ impl TextModel {
                 }
                 model.set_glm_stream(table, stream_at_load);
             }
-            if let Some((engine, engram_prefixes, _)) = engram_standby {
+            if let Some((engine, engram_prefixes, _)) = engram_standby
+                && model.stream_mode != StreamMode::Never
+            {
+                engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
+                    host, load_policy::current_wired_limit(), total_bytes.saturating_sub(ple_streamable),
+                ));
                 if stream_at_load {
                     engine.activate();
                     for (_, names) in &mut shards {
@@ -2816,26 +2864,33 @@ impl TextModel {
             );
             model.send_layouts(&layouts, defaults)?;
             model.send_oqh(quant, &masks)?;
-            let single_total_bytes = shard_accepted_bytes(&file.file, &shard, &[], Some(&accepts))?;
+            let mut ple_bytes = 0;
+            let single_total_bytes = shard_accepted_bytes(&file.file, &shard, &[], Some(&accepts), &mut ple_bytes)?;
             model.loaded_weight_bytes = single_total_bytes;
             let mut names = if quant.oqh.is_some() {
                 std::mem::take(&mut rotated[0].1)
             } else {
                 Vec::new()
             };
-            if let Some((engine, engram_prefixes, file_keys, ple_bytes)) =
-                ple::load_single(&ple_layers, &file, ple::default_cache_bytes())
-                    .map_err(|err| file_error(&shard, err))?
+            let standby = ple::load_single(&ple_layers, &file, ple::default_cache_bytes())
+                .map_err(|err| file_error(&shard, err))?;
+            let streamable = standby.as_ref().map_or(0, |(_, _, _, bytes)| bytes.resident);
+            let expected = load_policy::resident_after_streaming(
+                single_total_bytes, streamable, model.stream_mode, model.streams, limits, load_policy::current_wired_limit(),
+            );
+            let stream_at_load = expected < single_total_bytes;
+            model.ple_table_meta = record_ple_load(
+                model.stream_mode, ple_bytes, ple_bytes, streamable, single_total_bytes,
+                stream_at_load, "SafeTensors",
+            );
+            check_resident_fits_host(expected, host, limits)?;
+            if let Some((engine, engram_prefixes, file_keys, ple_bytes)) = standby
+                && model.stream_mode != StreamMode::Never
             {
                 let table_bytes = ple_bytes.resident;
-                let backbone_bytes = single_total_bytes.saturating_sub(table_bytes);
-                let stream_at_load = engram_stream::should_stream_at_load(
-                    model.stream_mode,
-                    backbone_bytes,
-                    table_bytes,
-                    model.streams,
-                    crate::bench_memory::wired_limits(),
-                );
+                engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
+                    host, load_policy::current_wired_limit(), single_total_bytes.saturating_sub(table_bytes),
+                ));
                 if stream_at_load {
                     model.streamed_table_bytes = table_bytes;
                     engine.activate();
@@ -2947,6 +3002,32 @@ impl TextModel {
             );
         }
         self.glm_embedding = Some(table);
+    }
+
+    pub fn ple_stream_summary(&self) -> Option<PleStreamSummary> {
+        let meta = self.ple_table_meta.as_ref()?;
+        let engine = self.ple_tables.as_deref();
+        let active = engine.is_some() && self.resident_tables_evicted.load(Ordering::Acquire);
+        let (hits, misses) = engine.map_or((0, 0), EngramStreamEngine::cache_counts);
+        Some(PleStreamSummary {
+            active,
+            mode: match self.stream_mode {
+                StreamMode::Auto => "auto",
+                StreamMode::Always => "always",
+                StreamMode::Never => "never",
+            },
+            disk_table_bytes: meta.disk_bytes,
+            streamed_table_bytes: engine.filter(|_| active).map_or(0, EngramStreamEngine::table_bytes),
+            resident_table_bytes: if active {
+                meta.repacked_bytes.saturating_sub(meta.streamable_repacked_bytes)
+            } else {
+                meta.repacked_bytes
+            },
+            cache_limit_bytes: engine.map_or(0, EngramStreamEngine::cache_limit),
+            cache_allocated_bytes: engine.map_or(0, EngramStreamEngine::cache_allocated_bytes),
+            hits,
+            misses,
+        })
     }
 
     fn set_engram_stream(&mut self, engine: Box<EngramStreamEngine>, active: bool) {
@@ -3207,7 +3288,16 @@ impl TextModel {
     }
 
     pub fn host_cache_memory(&self) -> Option<(u64, u64)> {
-        self.deepseek_engram.as_ref().map(|engram| engram.rows.cache_memory())
+        if let Some(engram) = &self.deepseek_engram {
+            return Some(engram.rows.cache_memory());
+        }
+        self.ple_tables.as_ref().map(|ple| {
+            if self.resident_tables_evicted.load(Ordering::Acquire) {
+                (ple.cache_limit() as u64, ple.cache_allocated_bytes() as u64)
+            } else {
+                (0, 0)
+            }
+        })
     }
 
     /// Shrink the DeepSeek host table cache to at most `target_bytes`, returning bytes freed.
@@ -6367,11 +6457,11 @@ pub fn safetensors_checkpoint_bytes(
         Err(err) => return Err(file_error(&index_path, err)),
     };
     match read_text_checkpoint_index(path, index.as_deref(), accepts, needs_index)? {
-        Some((_, shards)) => accepted_checkpoint_bytes(&shards, PinnedShard::open),
+        Some((_, shards)) => accepted_checkpoint_bytes(&shards, PinnedShard::open, &mut 0),
         None => {
             let shard = path.join("model.safetensors");
             let file = fs::File::open(&shard).map_err(|err| file_error(&shard, err))?;
-            shard_accepted_bytes(&file, &shard, &[], Some(accepts))
+            shard_accepted_bytes(&file, &shard, &[], Some(accepts), &mut 0)
         }
     }
 }
@@ -6401,6 +6491,79 @@ fn read_indexed_shards(
         .map(|(filename, names)| Ok((path.join(checkpoint_shard(&filename)?), names)))
         .collect::<Result<Vec<_>, TextError>>()?;
     Ok((index.metadata, shards))
+}
+
+pub(crate) fn weight_stream_plan(
+    path: &Path, load: load_policy::ModelLoad,
+) -> Result<(u64, u64, StreamMode), TextError> {
+    if gguf::is_gguf(path) {
+        let checkpoint = gguf::Checkpoint::open(path)?;
+        let mtp = resolves_mtp(path, &checkpoint.config()?, load, Some(&checkpoint));
+        let mode = embedding_stream_mode(checkpoint.is_glm());
+        return Ok((checkpoint.resident_bytes_for(mtp)?, checkpoint.streamable_table_bytes().resident, mode));
+    }
+    let raw: serde_json::Value = read_json(&path.join("config.json"))?;
+    let mtp = resolves_mtp(path, &raw, load, None);
+    let mode = embedding_stream_mode(raw["model_type"] == "glm5_next");
+    let total = safetensors_checkpoint_bytes(path, &raw, &*checkpoint_accepts(&raw, mtp))?;
+    Ok((total, streamable_table_bytes(path), mode))
+}
+
+pub(crate) fn embedding_stream_mode(glm: bool) -> StreamMode {
+    StreamMode::from_env(env::var_os(if glm {
+        "VESPERFORGE_GLM_MMAP_EMBED"
+    } else {
+        "VESPERFORGE_FLASH_PLE_MMAP"
+    }).as_deref())
+}
+
+fn record_ple_load(
+    mode: StreamMode, repacked_bytes: u64, disk_bytes: u64, streamable: u64,
+    total: u64, active: bool, encoding: &str,
+) -> Option<PleTableMeta> {
+    if disk_bytes == 0 {
+        return None;
+    }
+    if !quant_convert::is_quiet() {
+        let (decision, reason) = match (mode, active, streamable) {
+            (_, _, 0) => ("resident", "streaming unsupported"),
+            (StreamMode::Always, true, _) => ("streaming", "mode always"),
+            (StreamMode::Never, _, _) => ("resident", "mode never"),
+            (_, true, _) => ("streaming", "insufficient memory headroom"),
+            _ => ("resident", "sufficient memory headroom"),
+        };
+        let gib = (1u64 << 30) as f64;
+        eprintln!(
+            "vesperforge: PLE {decision} ({reason}, {encoding}, table {:.2} GiB, backbone {:.2} GiB)",
+            disk_bytes as f64 / gib,
+            total.saturating_sub(repacked_bytes) as f64 / gib,
+        );
+    }
+    Some(PleTableMeta { disk_bytes, repacked_bytes, streamable_repacked_bytes: streamable })
+}
+
+fn check_resident_fits_host(
+    expected: u64, host: u64, limits: Option<[u64; 4]>,
+) -> Result<(), TextError> {
+    let metal = limits.map_or(0, |sample| sample[0]);
+    let host_cap = host.saturating_mul(19) / 20;
+    let block_limit = if metal > 0 { host_cap.min(metal.saturating_mul(3) / 2) } else { host_cap };
+    let gib = (1u64 << 30) as f64;
+    if host > 0 && expected > block_limit {
+        return Err(TextError::other(format!(
+            "Checkpoint needs {:.2} GiB of resident weights, above the {:.2} GiB allocation limit. Use a checkpoint with streamable or smaller weights, enable streaming, or use a host with more memory",
+            expected as f64 / gib, block_limit as f64 / gib,
+        )));
+    }
+    if let Some([_, reclaimable, _, _]) = limits
+        && expected > reclaimable && !quant_convert::is_quiet()
+    {
+        eprintln!(
+            "vesperforge: warning: {:.2} GiB of resident weights exceed {:.2} GiB of reclaimable memory. The host may compress or swap memory",
+            expected as f64 / gib, reclaimable as f64 / gib,
+        );
+    }
+    Ok(())
 }
 
 /// Bytes of checkpoint tables that may stream from disk instead of staying resident in RAM.
@@ -6611,11 +6774,11 @@ pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
         if checkpoint.is_glm() {
             return checkpoint.file_bytes();
         }
-        return Err(TextError::other("The --glm-wired-gib option requires a GLM-5.3 checkpoint".into()));
+        return Err(TextError::other("Expected a GLM-5.3 checkpoint".into()));
     }
     let cfg: serde_json::Value = read_json(&path.join("config.json"))?;
     if cfg.get("model_type").and_then(serde_json::Value::as_str) != Some("glm5_next") {
-        return Err(TextError::other("The --glm-wired-gib option requires a GLM-5.3 checkpoint".into()));
+        return Err(TextError::other("Expected a GLM-5.3 checkpoint".into()));
     }
     indexed_checkpoint_bytes(path)
 }
@@ -6685,15 +6848,19 @@ fn shard_accepted_bytes(
     shard: &Path,
     names: &[String],
     filter: Option<&dyn Fn(&str) -> bool>,
+    ple_bytes: &mut u64,
 ) -> Result<u64, TextError> {
     let header = StHeader::read(file).map_err(|err| file_error(shard, err))?;
     let mut total = 0u64;
-    let sum_entry = |name: &str, value: &serde_json::Value| -> Result<u64, TextError> {
+    let mut sum_entry = |name: &str, value: &serde_json::Value| -> Result<u64, TextError> {
         let entry: StEntry =
             Deserialize::deserialize(value).map_err(|err| file_error(shard, err))?;
-        header
-            .span_bytes(&entry)
-            .ok_or_else(|| file_error(shard, format!("invalid data_offsets for {name}")))
+        let bytes = header.span_bytes(&entry)
+            .ok_or_else(|| file_error(shard, format!("invalid data_offsets for {name}")))?;
+        if ple::is_table_tensor(name) {
+            *ple_bytes = ple_bytes.saturating_add(bytes);
+        }
+        Ok(bytes)
     };
     if let Some(accepts) = filter {
         for (name, value) in &header.entries {
@@ -6715,12 +6882,13 @@ fn shard_accepted_bytes(
 fn accepted_checkpoint_bytes(
     shards: &[(std::path::PathBuf, Vec<String>)],
     open: impl Fn(&Path) -> std::io::Result<PinnedShard>,
+    ple_bytes: &mut u64,
 ) -> Result<u64, TextError> {
     let mut total = 0u64;
     for (shard, names) in shards {
         if !names.is_empty() {
             let file = open(shard).map_err(|err| file_error(shard, err))?;
-            total = total.saturating_add(shard_accepted_bytes(&file.file, shard, names, None)?);
+            total = total.saturating_add(shard_accepted_bytes(&file.file, shard, names, None, ple_bytes)?);
         }
     }
     Ok(total)
@@ -8630,6 +8798,7 @@ mod tests {
             spatial_merge_size: 2,
             kind: ModelKind::Qwen4Moe35B,
             ple_tables: None,
+            ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::Auto,
@@ -9110,6 +9279,7 @@ mod tests {
                 spatial_merge_size: 2,
                 kind: ModelKind::Qwen4Moe35B,
                 ple_tables: None,
+                ple_table_meta: None,
                 glm_embedding: None,
                 deepseek_engram: None,
                 stream_mode: StreamMode::Auto,
@@ -9173,6 +9343,21 @@ mod tests {
         drop(scope);
         std::sync::Arc::into_inner(reopened).unwrap().finish().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resident_preflight_uses_the_smaller_allocator_cap() {
+        let gib = 1u64 << 30;
+        let host = 128 * gib;
+        let limits = Some([120 * gib, 98 * gib, 1, 120 * gib]);
+        assert!(check_resident_fits_host(98 * gib, host, limits).is_ok());
+        assert!(check_resident_fits_host(109 * gib, host, limits).is_ok());
+        let err = check_resident_fits_host(165 * gib, host, limits).unwrap_err();
+        assert!(err.to_string().contains("121.60 GiB allocation limit"));
+        let limits = Some([64 * gib, 50 * gib, 1, 0]);
+        assert!(check_resident_fits_host(96 * gib, host, limits).is_ok());
+        assert!(check_resident_fits_host(96 * gib + 1, host, limits).is_err());
+        assert!(check_resident_fits_host(122 * gib, host, None).is_err());
     }
 
     #[test]
@@ -9262,7 +9447,8 @@ mod tests {
             let pad = (32 - (body.len() % 32)) % 32;
             body.resize(body.len() + pad, 0);
             let row_bytes = match encoding {
-                1 => width as usize * 2,           // F16
+                0 => width as usize * 4,
+                1 | 30 => width as usize * 2,
                 20 => (width as usize / 32) * 18,  // IQ4_NL
                 _ => unreachable!(),
             };
@@ -9471,7 +9657,7 @@ mod tests {
         assert!(glm_embed::load_indexed(&glm_quant, &glm_shards, PinnedShard::open).is_err());
         assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Always), 0);
 
-        // 4. GGUF: IQ4_NL streamable vs valid F16 PLE (must report 0) vs bad geometry (0 estimate, Err loader).
+        // 4. GGUF: supported encodings, unsupported encoding and invalid geometry.
         let gguf_dir = TempDir::new("gguf");
         let iq4_path = gguf_dir.0.join("iq4.gguf");
         let iq4_bytes = write_gguf_ple(&iq4_path, "qwen4exp", 128, 2048, 20, 256);
@@ -9485,17 +9671,20 @@ mod tests {
             iq4_cp.resident_bytes().saturating_sub(iq4_desc.resident),
         );
 
-        let f16_path = gguf_dir.0.join("f16.gguf");
-        let f16_bytes = write_gguf_ple(&f16_path, "qwen4exp", 128, 2048, 1, 256);
-        let f16_cp = gguf::Checkpoint::open(&f16_path).unwrap();
-        assert_eq!(f16_cp.resident_bytes(), f16_bytes);
-        assert!(f16_cp.prepare_ple_stream().unwrap().is_none());
-        assert_eq!(streamable_table_bytes_with_mode(&f16_path, StreamMode::Auto, StreamMode::Auto), 0);
-        assert_eq!(streamable_table_bytes_with_mode(&f16_path, StreamMode::Always, StreamMode::Auto), 0);
-        assert_eq!(
-            f16_cp.resident_bytes().saturating_sub(streamable_table_bytes_with_mode(&f16_path, StreamMode::Always, StreamMode::Auto)),
-            f16_cp.resident_bytes(),
-        );
+        for (name, encoding) in [("f16.gguf", 1), ("bf16.gguf", 30)] {
+            let path = gguf_dir.0.join(name);
+            let bytes = write_gguf_ple(&path, "qwen4exp", 128, 2048, encoding, 256);
+            let cp = gguf::Checkpoint::open(&path).unwrap();
+            let (_, desc) = cp.prepare_ple_stream().unwrap().unwrap();
+            assert_eq!(desc.disk, 256 * 128 * 2);
+            assert_eq!(desc.resident, bytes);
+            assert_eq!(streamable_table_bytes_with_mode(&path, StreamMode::Auto, StreamMode::Auto), bytes);
+            assert_eq!(streamable_table_bytes_with_mode(&path, StreamMode::Never, StreamMode::Auto), 0);
+        }
+        let unsupported = gguf_dir.0.join("f32.gguf");
+        write_gguf_ple(&unsupported, "qwen4exp", 128, 2048, 0, 256);
+        assert!(gguf::Checkpoint::open(&unsupported).unwrap().prepare_ple_stream().unwrap().is_none());
+        assert_eq!(streamable_table_bytes_with_mode(&unsupported, StreamMode::Always, StreamMode::Auto), 0);
 
         let bad_gguf = gguf_dir.0.join("bad.gguf");
         write_gguf_ple(&bad_gguf, "qwen4exp", 128, 2048, 20, 255);
@@ -9514,6 +9703,7 @@ mod tests {
             spatial_merge_size: 2,
             kind: ModelKind::Qwen4Moe35B,
             ple_tables: None,
+            ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::Auto,
@@ -10435,6 +10625,7 @@ mod tests {
                 spatial_merge_size: 2,
                 kind: ModelKind::Qwen4Moe35B,
                 ple_tables: None,
+                ple_table_meta: None,
                 glm_embedding: None,
                 deepseek_engram: None,
                 stream_mode,
@@ -10534,6 +10725,13 @@ mod tests {
         assert!(full_weight_bytes > PLE_BYTES);
         assert!(full_peak_delta >= PLE_BYTES, "full load peak {full_peak_delta} < PLE {PLE_BYTES}");
         assert_eq!(count_ple_shards(&full_cache), 128);
+        let summary = full_model.ple_stream_summary().unwrap();
+        assert!(!summary.active);
+        assert_eq!(summary.mode, "never");
+        assert_eq!(summary.disk_table_bytes, PLE_BYTES);
+        assert_eq!(summary.resident_table_bytes, PLE_BYTES);
+        assert_eq!(summary.streamed_table_bytes, 0);
+        assert_eq!(summary.cache_allocated_bytes, 0);
         drop(full_model);
 
         // 2. Direct streaming import baseline without any cache directory.
@@ -10556,6 +10754,12 @@ mod tests {
             (model, peak)
         };
         let check_streamed = |model: &TextModel, peak| {
+            let summary = model.ple_stream_summary().unwrap();
+            assert!(summary.active);
+            assert_eq!(summary.mode, "always");
+            assert_eq!(summary.streamed_table_bytes, PLE_BYTES);
+            assert_eq!(summary.resident_table_bytes, 0);
+            assert!(summary.cache_allocated_bytes <= summary.cache_limit_bytes);
             assert!(peak < PLE_BYTES / 2, "stream load peak {peak} vs PLE {PLE_BYTES}");
             assert_eq!(unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) }, direct_weight_bytes);
             assert_eq!(model.streamed_table_bytes, PLE_BYTES);
@@ -10687,6 +10891,7 @@ mod tests {
             spatial_merge_size: 2,
             kind: ModelKind::Qwen27,
             ple_tables: None,
+            ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::Never,
@@ -10883,6 +11088,7 @@ mod tests {
                 spatial_merge_size: 2,
                 kind: ModelKind::Glm53,
                 ple_tables: None,
+                ple_table_meta: None,
                 glm_embedding: None,
                 deepseek_engram: None,
                 stream_mode: StreamMode::Never,
@@ -11039,6 +11245,7 @@ mod tests {
                 spatial_merge_size: 2,
                 kind: ModelKind::Qwen27,
                 ple_tables: None,
+                ple_table_meta: None,
                 glm_embedding: None,
                 deepseek_engram: None,
                 stream_mode: StreamMode::Never,

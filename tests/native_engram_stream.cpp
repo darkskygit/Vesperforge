@@ -324,24 +324,38 @@ void test_iq4_nl_streamed_embeddings() {
     }
 }
 
-void test_affine_gguf_streamed_embeddings() {
+void test_gguf_streamed_embeddings() {
     using namespace vf::ple_detail;
     using vf::gguf::Encoding;
     constexpr int width = 160;
     constexpr int rows = 16;
-    const std::array<uint32_t, 5> tokens{17, 89, eos_token, 42, 11};
+    const std::array<uint32_t, 5> tokens{0, 89, eos_token, 42, 11};
     HashTables hash{{{1000003, -2000029, 3000017}, {}, {}}, rows};
     for (int h = 0; h < heads; ++h) {
         hash.sizes[h] = 127;
         hash.offsets[h] = h * 127;
     }
     for (const auto encoding : {Encoding::q4_0, Encoding::q4_1, Encoding::q5_0,
-                                Encoding::q5_1, Encoding::q8_0}) {
+                                Encoding::q5_1, Encoding::q8_0, Encoding::bf16, Encoding::f16}) {
         const auto layout = vf::gguf::layout(encoding);
         const int row_bytes = width / layout.columns * layout.bytes;
         std::vector<uint8_t> bytes(shards * rows * row_bytes);
         std::mt19937 rng(2026);
+        const bool dense_encoding = layout.columns == 1;
         for (size_t i = 0; i < bytes.size(); i += layout.bytes) {
+            if (encoding == Encoding::bf16) {
+                const auto bits = static_cast<uint16_t>(i / 2);
+                std::memcpy(bytes.data() + i, &bits, sizeof(bits));
+                continue;
+            }
+            if (encoding == Encoding::f16) {
+                const std::array<uint16_t, 8> values{
+                    0, 0x8000, 1, 0x8001, 0x7c00, 0xfc00, 0x7e00,
+                    uint16_t(0x3500 | (rng() & 0x800f)),
+                };
+                std::memcpy(bytes.data() + i, &values[(i / 2) % values.size()], sizeof(uint16_t));
+                continue;
+            }
             for (int j = 0; j < layout.bytes; ++j) {
                 bytes[i + j] = static_cast<uint8_t>(rng());
             }
@@ -363,22 +377,53 @@ void test_affine_gguf_streamed_embeddings() {
 
         const mx::Shape shape{shards * rows, width};
         auto resident = vf::gguf::repack(backing.fd, offset, shape, shape, encoding, false);
-        auto values = mx::dequantize(resident.weight, *resident.scales, *resident.biases,
-                                     resident.group, resident.bits);
-        auto expected_history = std::array<uint32_t, 2>{eos_token, eos_token};
-        auto history = expected_history;
-        std::vector<int32_t> ids;
-        for (const auto token : tokens) {
-            hash_token(token, eos_token, hash, expected_history, [&](int32_t shard, int32_t row) {
-                ids.push_back(shard * rows + row);
-            });
-        }
-        auto expected = mx::reshape(mx::take(values, Array(ids.begin(), {int(ids.size())}), 0),
-                                    {int(tokens.size()), heads * width});
+        auto values = dense_encoding ? resident.weight
+            : mx::dequantize(resident.weight, *resident.scales, *resident.biases, resident.group, resident.bits);
         const MappedSource source{&table, rows, nocache_ple_pack, width, 0, 0, nullptr, encoding};
-        const auto actual = mapped_embeddings(source, tokens, eos_token, hash, history);
-        CHECK(mismatches(expected, actual) == 0 && history == expected_history,
-              "GGUF type %d streamed PLE differs", static_cast<int>(encoding));
+        if (encoding == Encoding::bf16) {
+            constexpr int rows_per_head = shards * rows / heads;
+            HashTables sequential{{{1, 0, 0}, {}, {}}, rows};
+            for (int head = 0; head < heads; ++head) {
+                sequential.sizes[head] = rows_per_head;
+                sequential.offsets[head] = head * rows_per_head;
+            }
+            std::array<uint32_t, rows_per_head> each_row{};
+            for (int row = 0; row < rows_per_head; ++row) {
+                each_row[row] = static_cast<uint32_t>(row);
+            }
+            auto history = std::array<uint32_t, 2>{eos_token, eos_token};
+            auto actual = mapped_embeddings(source, each_row, eos_token, sequential, history);
+            mx::eval(values, actual);
+            CHECK(std::memcmp(values.data<uint8_t>(), bytes.data(), bytes.size()) == 0,
+                  "resident BF16 GGUF changed source bits");
+            const auto* mapped = actual.data<uint8_t>();
+            bool identical = true;
+            for (int row = 0; row < rows_per_head; ++row) {
+                for (int head = 0; head < heads; ++head) {
+                    const auto expected = (head * rows_per_head + row) * row_bytes;
+                    const auto offset = (row * heads + head) * row_bytes;
+                    identical &= std::memcmp(mapped + offset, bytes.data() + expected, row_bytes) == 0;
+                }
+            }
+            CHECK(identical, "streamed BF16 GGUF changed source bits");
+        }
+        for (size_t count : {1u, 2u, 4u}) {
+            const auto input = std::span(tokens).first(count);
+            auto expected_history = std::array<uint32_t, 2>{eos_token, eos_token};
+            auto history = expected_history;
+            std::vector<int32_t> ids;
+            for (const auto token : input) {
+                hash_token(token, eos_token, hash, expected_history, [&](int32_t shard, int32_t row) {
+                    ids.push_back(shard * rows + row);
+                });
+            }
+            const auto indices = Array(ids.begin(), {int(ids.size())});
+            const auto expected = mx::reshape(mx::take(mx::view(values, mx::uint16), indices, 0),
+                                              {int(count), heads * width});
+            const auto actual = mapped_embeddings(source, input, eos_token, hash, history);
+            CHECK(mismatches(expected, mx::view(actual, mx::uint16)) == 0 && history == expected_history,
+                  "GGUF type %d streamed PLE differs for %zu tokens", static_cast<int>(encoding), count);
+        }
     }
 }
 
@@ -863,7 +908,7 @@ int main() {
     const std::array<int, 1> single_ple{1};
     const std::array<int, 2> multi_ple{1, 2};
     test_iq4_nl_streamed_embeddings();
-    test_affine_gguf_streamed_embeddings();
+    test_gguf_streamed_embeddings();
     test_mid_run_ple_eviction(32, single_ple, "Q4_g32 single PLE");
     test_mid_run_ple_eviction(64, multi_ple, "Q4_g64 multi-layer Engram");
     test_partial_ple_streaming(false);

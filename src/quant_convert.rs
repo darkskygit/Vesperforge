@@ -872,7 +872,7 @@ pub(crate) fn stream(
     adopt: &mut dyn FnMut(*mut c_void) -> Result<(), String>,
 ) -> Result<(Layouts, Target, u64), String> {
     crate::text::finish_steps(stream_steps(
-        source, quant, accepts, target, host_bytes, adopt,
+        source, quant, accepts, target, host_bytes, |_, _| Ok(()), adopt,
     ))
 }
 
@@ -882,6 +882,7 @@ pub(crate) async fn stream_steps(
     accepts: &dyn Fn(&str) -> bool,
     target: Target,
     host_bytes: u64,
+    before_weights: impl FnOnce(u64, u64) -> Result<(), String>,
     adopt: &mut dyn FnMut(*mut c_void) -> Result<(), String>,
 ) -> Result<(Layouts, Target, u64), String> {
     let mut loaded_bytes = 0u64;
@@ -896,6 +897,12 @@ pub(crate) async fn stream_steps(
     let reader = Reader::pinned(source)?;
     let plan = plan(quant, &reader, accepts)?;
     let picked = target.pick(&plan.sizes, host_bytes);
+    let ple_bytes = reader.shards.iter().flat_map(|shard| &shard.header().tensors)
+        .filter(|(name, _)| name.contains(".ple.ple_embedding.ngram_embedding.")
+            && canonical(name, accepts).is_some_and(|output| crate::ple::is_table_tensor(&output)))
+        .map(|(_, meta)| meta.file_offset_end - meta.file_offset_start)
+        .fold(0u64, u64::saturating_add);
+    before_weights(picked.minimum_bytes(&plan.sizes), ple_bytes)?;
     note_auto_target(target, picked, host_bytes);
     let layouts = run(&reader, quant, plan, picked, &mut sink).await?;
     Ok((layouts, picked, loaded_bytes))

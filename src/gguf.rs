@@ -142,6 +142,25 @@ impl Encoding {
         })
     }
 
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "F32",
+            Self::F16 => "F16",
+            Self::Q4_0 => "Q4_0",
+            Self::Q4_1 => "Q4_1",
+            Self::Q5_0 => "Q5_0",
+            Self::Q5_1 => "Q5_1",
+            Self::Q8_0 => "Q8_0",
+            Self::Q4K => "Q4_K",
+            Self::Q5K => "Q5_K",
+            Self::Q6K => "Q6_K",
+            Self::Iq4Nl => "IQ4_NL",
+            Self::I32 => "I32",
+            Self::Bf16 => "BF16",
+            Self::Mxfp4 => "MXFP4",
+        }
+    }
+
     pub(crate) fn block(self) -> (u64, u64) {
         match self {
             Self::F32 | Self::I32 => (1, 4),
@@ -444,7 +463,7 @@ impl Checkpoint {
     }
 
     pub fn is_flash_next(&self) -> bool {
-        matches!(self.architecture(), "qwen4exp" | "qwen4_exp")
+        is_qwen4_architecture(self.architecture())
             && self.arch("embedding_length").as_u64() == Some(2560)
     }
 
@@ -859,6 +878,13 @@ impl Checkpoint {
         Ok(total)
     }
 
+    pub(crate) fn ple_tensor(&self) -> Option<&Tensor> {
+        if !is_qwen4_architecture(self.architecture()) {
+            return None;
+        }
+        self.shards.iter().flat_map(|shard| &shard.tensors).find(|tensor| tensor.name == PLE_TENSOR)
+    }
+
     pub(crate) fn streamable_ple(&self) -> Result<Option<StreamablePle<'_>>, TextError> {
         if !is_qwen4_architecture(self.architecture()) {
             return Ok(None);
@@ -958,6 +984,11 @@ fn repacked_bytes(kind: RepackedKind, elements: u64) -> u64 {
 }
 
 impl Tensor {
+    pub(crate) fn ple_resident_bytes(&self) -> u64 {
+        let (elements, bytes) = self.encoding.block();
+        repacked_bytes(repacked_kind(self.encoding, false, false), (self.bytes / bytes) * elements)
+    }
+
     fn resident_bytes(&self) -> u64 {
         let (elements, bytes) = self.encoding.block();
         let output_block_bytes = match self.encoding {
@@ -2160,9 +2191,9 @@ mod tests {
     }
 
     #[test]
-    fn streamable_ple_rejects_f16_and_wrong_arch_and_tracks_disk_vs_resident() {
+    fn streamable_ple_checks_layout_and_tracks_disk_vs_resident() {
         let path = std::env::temp_dir().join(format!("vf-gguf-ple-policy-{}", std::process::id()));
-        let max_bytes = 256 * 144usize;
+        let max_bytes = 256 * 320usize;
         std::fs::write(&path, vec![0; 96 + max_bytes]).unwrap();
         let template_file = File::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -2194,6 +2225,8 @@ mod tests {
             ("qwen4_exp", 128, 2048, Encoding::Q4_0, 72, 80),
             ("qwen4exp", 128, 2048, Encoding::Q8_0, 136, 144),
             ("qwen4exp", 160, 2560, Encoding::Iq4Nl, 90, 90),
+            ("qwen4exp", 160, 2560, Encoding::Bf16, 320, 320),
+            ("qwen4exp", 128, 2048, Encoding::F16, 256, 256),
             ("qwen4moe", 128, 2048, Encoding::Iq4Nl, 72, 72),
             ("qwen4_moe", 128, 2048, Encoding::Iq4Nl, 72, 72),
             ("qwen4", 128, 2048, Encoding::Iq4Nl, 72, 72),
@@ -2209,10 +2242,9 @@ mod tests {
             assert_eq!(engine.table_bytes(), want.disk);
         }
 
-        // Valid resident F16 PLE or non-Qwen4 architecture: never streamable (0 bytes, Ok(None)).
+        // Unsupported encodings and other architectures keep their tables resident.
         for (arch, encoding) in [
-            ("qwen4exp", Encoding::F16),
-            ("qwen4exp", Encoding::Bf16),
+            ("qwen4exp", Encoding::F32),
             ("glm5-next", Encoding::Iq4Nl),
             ("qwen35", Encoding::Iq4Nl),
         ] {

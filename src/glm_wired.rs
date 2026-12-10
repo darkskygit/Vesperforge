@@ -2,10 +2,8 @@ use crate::chat::CliResult;
 use serde::Serialize;
 use std::path::Path;
 use vesperforge::load_policy;
-use vesperforge::text::glm_checkpoint_bytes;
 
 const GIB: u64 = 1 << 30;
-const HOST_RESERVE_BYTES: u64 = 16 * GIB;
 
 unsafe extern "C" {
     fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
@@ -17,14 +15,15 @@ pub struct Budget {
 }
 
 impl Budget {
-    pub fn for_checkpoint(gib: u64, path: &Path) -> CliResult<Self> {
+    pub fn for_checkpoint(gib: u64, path: &Path, load: load_policy::ModelLoad, streams: usize) -> CliResult<Self> {
         let requested = gib
             .checked_mul(GIB)
-            .ok_or("The GLM wired budget is too large")?;
-        let checkpoint = glm_checkpoint_bytes(path)?;
+            .ok_or("The wired budget is too large")?;
+        let limits = vesperforge::bench_memory::wired_limits();
+        let checkpoint = load_policy::planned_resident_weight_bytes(path, load, streams, limits, requested)?;
         if requested < checkpoint {
             return Err(format!(
-                "The GLM wired budget must cover {:.2} GiB of indexed checkpoint files",
+                "The wired budget must cover {:.2} GiB of resident checkpoint weights",
                 checkpoint as f64 / GIB as f64,
             )
             .into());
@@ -35,27 +34,11 @@ impl Budget {
         })
     }
 
-    #[allow(dead_code)]
-    pub fn default_for_checkpoint(path: &Path, gib: u64) -> CliResult<Option<Self>> {
-        Self::default_for_indexed_checkpoint(path, &[gib])
-    }
-
-    #[allow(dead_code)]
-    pub fn default_for_indexed_checkpoint(
-        path: &Path,
-        candidates_gib: &[u64],
+    pub fn default_for_checkpoint(
+        path: &Path, candidates_gib: &[u64], load: load_policy::ModelLoad, streams: usize,
     ) -> CliResult<Option<Self>> {
-        Ok(
-            load_policy::default_wired_for_checkpoint(path, candidates_gib)?
-                .map(|(requested, checkpoint)| Self {
-                    requested,
-                    checkpoint,
-                }),
-        )
-    }
-
-    pub fn requested_bytes(&self) -> u64 {
-        self.requested
+        Ok(load_policy::default_wired_for_load(path, candidates_gib, load, streams)?
+            .map(|(requested, checkpoint)| Self { requested, checkpoint }))
     }
 
     pub fn enter(self) -> CliResult<Scope> {
@@ -63,16 +46,16 @@ impl Budget {
     }
 
     pub fn enter_observed(self, observe: impl FnOnce(Admission)) -> CliResult<Scope> {
-        let needed = self.requested.saturating_add(HOST_RESERVE_BYTES);
         let mut limits = vesperforge::bench_memory::wired_limits()
-            .ok_or("Could not read Metal or host memory limits for GLM")?;
+            .ok_or("Could not read Metal or host memory limits for the wired budget")?;
         let [recommended, _, _, wired_override] = limits;
+        let needed = self.requested.saturating_add(load_policy::scaled_host_reserve(recommended));
         if self.requested >= recommended || (wired_override > 0 && self.requested >= wired_override) {
             admit(self.requested, limits)?;
         }
         if vesperforge::text::host_memory_bytes().is_some_and(|total| needed > total) {
             return Err(format!(
-                "The GLM wired budget needs {} GiB including the 16 GiB reserve, exceeding total host memory",
+                "The wired budget needs {} GiB including the host reserve, exceeding total host memory",
                 needed / GIB,
             )
             .into());
@@ -107,7 +90,7 @@ impl Budget {
         admit(self.requested, limits)?;
         let mut previous = 0;
         if !unsafe { vf_glm_wired_exchange(self.requested, &mut previous) } {
-            return Err("Could not apply the GLM wired budget".into());
+            return Err("Could not apply the wired budget".into());
         }
         Ok(Scope {
             previous: Some(previous),
@@ -129,25 +112,25 @@ fn gib(bytes: u64) -> f64 {
 
 /// Admission rule for a wired budget, given `[recommended, reclaimable, pressure, override]`.
 /// MLX refuses a wired limit at or above Metal's `recommendedMaxWorkingSetSize`, which macOS
-/// raises only through `iogpu.wired_limit_mb`; a 256 GiB host therefore admits 192 GiB once
+/// raises through `iogpu.wired_limit_mb`. A 256 GiB host admits 192 GiB once
 /// that sysctl sits above 192 GiB and 208 GiB (budget plus the 16 GiB reserve) are reclaimable.
 fn admit(requested: u64, limits: [u64; 4]) -> Result<(), String> {
     let [recommended, reclaimable, pressure, wired_override] = limits;
     if requested >= recommended || (wired_override > 0 && requested >= wired_override) {
         return Err(format!(
-            "Choose a GLM wired budget below the Metal and system wired limits: requested {:.2} GiB, Metal recommended {:.2} GiB, iogpu.wired_limit_mb {:.2} GiB (raise it above the budget to admit it)",
+            "Choose a wired budget below the Metal and system wired limits: requested {:.2} GiB, Metal recommended {:.2} GiB, iogpu.wired_limit_mb {:.2} GiB (raise it above the budget to admit it)",
             gib(requested),
             gib(recommended),
             gib(wired_override),
         ));
     }
     if pressure != 1 {
-        return Err("The GLM wired option requires normal system memory pressure".into());
+        return Err("The wired option requires normal system memory pressure".into());
     }
-    if requested.saturating_add(HOST_RESERVE_BYTES) > reclaimable {
+    if requested.saturating_add(load_policy::scaled_host_reserve(recommended)) > reclaimable {
         return Err(format!(
-            "The GLM wired budget needs {} GiB of estimated reclaimable memory including the 16 GiB reserve. The system reports {:.2} GiB",
-            requested / GIB + 16,
+            "The wired budget needs {} GiB of estimated reclaimable memory including the host reserve. The system reports {:.2} GiB",
+            requested.saturating_add(load_policy::scaled_host_reserve(recommended)) / GIB,
             gib(reclaimable),
         ));
     }
@@ -175,7 +158,7 @@ mod tests {
         let raised = 240_000 << 20;
         assert!(admit(BUDGET, [raised, 200 * GIB, 1, raised]).is_err());
         assert!(admit(BUDGET, [raised, 230 * GIB, 2, raised]).is_err());
-        assert!(admit(BUDGET, [raised, BUDGET + HOST_RESERVE_BYTES, 1, raised]).is_ok());
+        assert!(admit(BUDGET, [raised, BUDGET + 16 * GIB, 1, raised]).is_ok());
     }
 }
 
@@ -213,7 +196,7 @@ impl Scope {
             }
             self.previous = None;
             if applied != self.receipt.requested_bytes {
-                return Err("The active Metal wired limit changed during GLM inference".into());
+                return Err("The active Metal wired limit changed during inference".into());
             }
         }
         Ok(())

@@ -42,7 +42,7 @@ pub struct Options {
     pub max_tokens: usize,
     pub context_length: Option<usize>,
     pub quiet: bool,
-    pub glm_wired_gib: Option<u64>,
+    pub wired_gib: Option<u64>,
     pub glm_sparse_nax: bool,
     pub mtp: bool,
     pub no_mtp: bool,
@@ -2429,10 +2429,11 @@ fn fast_decode_keeps_its_half_prefill_time_budget() {
 
 const GIB: u64 = 1 << 30;
 
-/// MLX buffer-cache limit during Flash prefill: 8 GiB by default (paired with wide
-/// cohort prefill across 1-4 streams), or `VESPERFORGE_FLASH_PREFILL_CACHE_GIB` (1-64).
+/// Flash prefill cache defaults to 4 GiB below 192 GiB of RAM and 8 GiB otherwise.
+/// `VESPERFORGE_FLASH_PREFILL_CACHE_GIB` overrides the limit (1 to 64 GiB).
 fn flash_prefill_cache_bytes() -> u64 {
-    let default_gib = 8;
+    let small = vesperforge::text::host_memory_bytes().is_some_and(|host| host < 192 * GIB);
+    let default_gib = if small { 4 } else { 8 };
     std::env::var("VESPERFORGE_FLASH_PREFILL_CACHE_GIB")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -2607,10 +2608,10 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         }
         Ok(())
     };
-    let wired_budget = match options.glm_wired_gib.filter(|_| !checkpoint.inkling2 && !checkpoint.ernie55) {
-        Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &path)?),
+    let wired_budget = match options.wired_gib.filter(|_| !checkpoint.manages_wired_budget()) {
+        Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &path, policy.load, options.streams)?),
         None if !policy.wired_candidates_gib.is_empty() => {
-            glm_wired::Budget::default_for_indexed_checkpoint(&path, policy.wired_candidates_gib)?
+            glm_wired::Budget::default_for_checkpoint(&path, policy.wired_candidates_gib, policy.load, options.streams)?
         }
         None => None,
     };
@@ -2630,7 +2631,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     } else {
         None
     };
-    if checkpoint.deepseek41 {
+    if checkpoint.deepseek41 && options.wired_gib.is_none() {
         load_policy::configure_deepseek41_wired_with_mtp(&path, options.streams, want_mtp)?;
     }
     let load = policy.load;
@@ -2659,12 +2660,13 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             let mtp = matches!(load, load_policy::ModelLoad::Mtp);
             if checkpoint.ernie55 {
                 TextModel::load_ernie55_for_context(&path, options.streams, mtp, max_requested,
-                    options.glm_wired_gib.map(|gib| gib << 30))?
+                    options.wired_gib.map(|gib| gib << 30))?
             } else if checkpoint.inkling2 {
                 TextModel::load_inkling2_for_context(&path, options.streams, mtp, max_requested,
-                    options.glm_wired_gib.map(|gib| gib << 30))?
+                    options.wired_gib.map(|gib| gib << 30))?
             } else {
-                TextModel::load_bailing_for_context(&path, options.streams, mtp, max_requested, None)?
+                TextModel::load_bailing_for_context(&path, options.streams, mtp, max_requested,
+                    options.wired_gib.map(|gib| gib << 30))?
             }
         } else {
             load.load_batch_with_options(&path, options.streams, &options.convert, configure_cache)?
@@ -3196,6 +3198,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             stats.dflash2_sampling_active,
             stats.dflash2_verify_plan,
         ));
+    }
+    if let Some(ple_stream) = model.ple_stream_summary() {
+        summary["ple_stream"] = json!(ple_stream);
     }
     // No session may outlive the model.
     let output = run.into_output();

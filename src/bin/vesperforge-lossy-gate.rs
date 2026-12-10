@@ -1,6 +1,6 @@
 //! Same-process exact/candidate probes for `tools/lossy_gate.py`.
 //!
-//! usage: vesperforge-lossy-gate --model PATH --plan BITS [--glm-sparse-nax] [--mlx-cache-gib N]
+//! usage: vesperforge-lossy-gate --model PATH --plan BITS [--glm-sparse-nax] [--mlx-cache-gib N] [--wired-gib N]
 //!
 //! Reads one JSON probe per stdin line and writes one JSON result per stdout line:
 //! - `rollback`: Stage-0. Decode N steps with the candidate plan, roll back, decode again;
@@ -145,7 +145,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Gate {
     model_path: PathBuf,
     sparse_nax: bool,
-    wired_explicit: bool,
+    wired_limit: Option<u64>,
     model: OnceCell<TextModel>,
     chat: Option<chat::Chat>,
     plan: Plan,
@@ -159,11 +159,14 @@ impl Gate {
         if let Some(m) = self.model.get() {
             return Ok(m);
         }
-        if !self.wired_explicit && load_policy::Checkpoint::probe(&self.model_path).deepseek41 {
+        let checkpoint = load_policy::Checkpoint::probe(&self.model_path);
+        if self.wired_limit.is_none() && checkpoint.deepseek41 {
             load_policy::configure_deepseek41_wired(&self.model_path, 1)?;
         }
         let mut loaded = if self.sparse_nax {
             TextModel::load_glm_sparse_nax(&self.model_path)?
+        } else if let Some(limit) = self.wired_limit.filter(|_| checkpoint.manages_wired_budget()) {
+            checkpoint.load_with_family_wired_budget(&self.model_path, limit)?
         } else {
             TextModel::load(&self.model_path)?
         };
@@ -1031,8 +1034,8 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             "--draft-quant" => quant = iter.next().ok_or("--draft-quant requires a value")?.parse()?,
             "--dflash-block-rows" => rows = Some(iter.next().ok_or("--dflash-block-rows requires a value")?.parse()?),
             "--glm-sparse-nax" => sparse_nax = true,
-            "--glm-wired-gib" => {
-                glm_wired_gib = Some(iter.next().ok_or("--glm-wired-gib requires a value")?.parse()?);
+            "--wired-gib" | "--glm-wired-gib" => {
+                glm_wired_gib = Some(iter.next().ok_or("--wired-gib requires a value")?.parse()?);
             }
             "--mlx-cache-gib" => cache_gib = iter.next().ok_or("--mlx-cache-gib requires a value")?.parse()?,
             _ => return Err(format!("unknown option {flag}").into()),
@@ -1061,11 +1064,15 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     } else {
         None
     };
-    let _wired = if let Some(gib) = glm_wired_gib {
-        let requested = gib.checked_shl(30).ok_or("--glm-wired-gib is too large")?;
+    let wired_limit = glm_wired_gib.map(|gib| {
+        gib.checked_mul(1 << 30).filter(|&bytes| bytes > 0)
+            .ok_or("--wired-gib requires a positive number of GiB")
+    }).transpose()?;
+    let checkpoint = load_policy::Checkpoint::probe(&model);
+    let _wired = if let Some(requested) = wired_limit.filter(|_| !checkpoint.manages_wired_budget()) {
         let mut previous = 0;
         if !unsafe { vf_glm_wired_exchange(requested, &mut previous) } {
-            return Err("could not apply --glm-wired-gib".into());
+            return Err("could not apply --wired-gib".into());
         }
         WiredGuard(Some(previous))
     } else {
@@ -1078,7 +1085,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let gate = Gate {
         model_path: model,
         sparse_nax,
-        wired_explicit: glm_wired_gib.is_some(),
+        wired_limit,
         model: OnceCell::new(),
         chat: chat_opt,
         plan,

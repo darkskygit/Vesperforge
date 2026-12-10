@@ -641,12 +641,10 @@ impl NativeText {
                 .ok()?;
                 Dialect::new(kind, ids).ok()
             });
+        let kind = gguf.as_ref().map_or_else(|| Checkpoint::probe(&checkpoint), Checkpoint::from_gguf);
         let policy = load_policy::resolve(
             &LoadPolicyInput::serve_with_precision(config.precision),
-            &match &gguf {
-                Some(gguf) => Checkpoint::from_gguf(gguf),
-                None => Checkpoint::probe(&checkpoint),
-            },
+            &kind,
             &EnvKnobs::from_env(),
         );
         if ernie55.is_some() && dialect.as_ref().is_none_or(|dialect| dialect.kind != DialectKind::Ernie55) {
@@ -785,14 +783,34 @@ impl NativeText {
             load_policy::inkling2_lane_memory(manifest, false)
                 .map_err(|err| Fault::new("invalid_config", &err.to_string()))
         }).transpose()?;
-        let host_cache_bytes = deepseek.as_ref().map_or(0, load_policy::deepseek41_engram_cache_bytes);
+        let streams = lanes.clamp(1, text_engine::MAX_BATCH);
+        let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
+        let limits = hardware_limits();
+        let planned_wired = limits.and_then(|limits| {
+            load_policy::plan_text_wired_bytes(
+                policy.wired_candidates_gib, limits, host, checkpoint_bytes,
+                streamable_table_bytes, kind.glm, streams,
+            )
+        }).unwrap_or(0);
+        let startup_weights = load_policy::startup_resident_weight_bytes(
+            checkpoint_bytes, streamable_table_bytes, kind.glm, streams, limits, planned_wired,
+        );
+        let host_cache_bytes = if let Some(manifest) = &deepseek {
+            load_policy::deepseek41_engram_cache_bytes(manifest)
+        } else if streamable_table_bytes > 0 && !kind.glm {
+            load_policy::ple_cache_limit_bytes(
+                host, planned_wired, checkpoint_bytes - streamable_table_bytes,
+            ) as u64
+        } else {
+            0
+        };
         let startup_memory = if let Some(budget) = inkling2_budget {
             Memory { wired: budget.resident_bytes, peak: budget.peak_bytes }
         } else if let Some(manifest) = &bailing {
             Memory { wired: checkpoint_bytes, peak: manifest.load_peak_bytes() }
         } else {
-            let wired = checkpoint_bytes - streamable_table_bytes;
-            Memory { wired, peak: wired.saturating_add(host_cache_bytes) }
+            let cache = if startup_weights < checkpoint_bytes || deepseek.is_some() { host_cache_bytes } else { 0 };
+            Memory { wired: startup_weights, peak: startup_weights.saturating_add(cache) }
         };
         Ok(Self {
             config: config.clone(),
@@ -834,8 +852,8 @@ impl NativeText {
         spec.full_peak_bytes = full.peak;
         spec.min_wired_bytes = min.wired;
         spec.min_peak_bytes = min.peak;
-        spec.load_peak_wired_bytes = load_peak.wired.max(full.wired);
-        spec.load_peak_bytes = load_peak.peak.max(full.peak);
+        spec.load_peak_wired_bytes = load_peak.wired;
+        spec.load_peak_bytes = load_peak.peak;
         spec.l1_reclaimable_bytes = self.streamable_table_bytes();
         spec.lane_base_bytes = self.lane_base_bytes();
         spec.lane_bytes_per_token = self.lane_bytes_per_token();
@@ -941,8 +959,9 @@ impl NativeText {
         );
         let streams = lanes.clamp(1, text_engine::MAX_BATCH);
         let deepseek41 = self.deepseek41_lane_memory.is_some();
+        let pre_load_limits = vesperforge::bench_memory::wired_limits();
         let planned_wired = if checkpoint.ernie55 {
-            let limits = vesperforge::bench_memory::wired_limits().ok_or_else(unavailable)?;
+            let limits = pre_load_limits.ok_or_else(unavailable)?;
             let with_dspark = matches!(policy.load, load_policy::ModelLoad::Mtp)
                 && load_policy::ernie55_mtp_enabled();
             let wired = load_policy::plan_ernie55_wired(
@@ -955,7 +974,7 @@ impl NativeText {
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
             Some(wired)
         } else if checkpoint.inkling2 {
-            let limits = vesperforge::bench_memory::wired_limits().ok_or_else(unavailable)?;
+            let limits = pre_load_limits.ok_or_else(unavailable)?;
             let manifest = vesperforge::inkling2_loader::Inkling2Manifest::inspect(&self.checkpoint)
                 .map_err(|err| Fault::new("invalid_config", &err))?;
             let (wired, _) = load_policy::plan_inkling2_wired(
@@ -969,7 +988,7 @@ impl NativeText {
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
             Some(wired)
         } else if checkpoint.bailing {
-            let limits = vesperforge::bench_memory::wired_limits().ok_or_else(unavailable)?;
+            let limits = pre_load_limits.ok_or_else(unavailable)?;
             let mut manifest = vesperforge::bailing_loader::BailingManifest::inspect(
                 &self.checkpoint,
                 matches!(policy.load, load_policy::ModelLoad::Mtp),
@@ -992,7 +1011,7 @@ impl NativeText {
             match wired_limit {
                 Some(limit) => Some(limit),
                 None => {
-                    let limits = vesperforge::bench_memory::wired_limits().ok_or_else(unavailable)?;
+                    let limits = pre_load_limits.ok_or_else(unavailable)?;
                     let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(
                         &self.checkpoint,
                         self.deepseek41_dspark,
@@ -1005,7 +1024,12 @@ impl NativeText {
             }
         } else {
             wired_limit.or_else(|| {
-                load_policy::default_wired_bytes_no_wait(&self.checkpoint, policy.wired_candidates_gib)
+                let limits = pre_load_limits?;
+                let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
+                load_policy::plan_text_wired_bytes(
+                    policy.wired_candidates_gib, limits, host, self.checkpoint_bytes,
+                    self.streamable_table_bytes, checkpoint.glm, streams,
+                )
             })
         };
         let cache_limit = load_policy::resolve_serve_cache_limit(&checkpoint, cache_limit, &policy);
@@ -1107,7 +1131,6 @@ impl NativeText {
             Err(error) => eprintln!("Flash MoE route summary unavailable ({error})"),
         }
         let resident = model.resident_weight_bytes();
-        let wired_resident = resident.saturating_sub(model.streamed_table_bytes());
         let actual_wired = if loaded_tier != policy.load
             && wired_limit.is_none()
             && !checkpoint.ernie55
@@ -1125,7 +1148,15 @@ impl NativeText {
                 _ if checkpoint.flash_next => load_policy::FLASH_NEXT_WIRED_GIB,
                 _ => &[],
             };
-            load_policy::default_wired_bytes_no_wait(&self.checkpoint, candidates)
+            let limits = pre_load_limits.or_else(|| {
+                let mut limits = vesperforge::bench_memory::wired_limits()?;
+                limits[1] = limits[1].saturating_add(resident);
+                Some(limits)
+            });
+            limits.and_then(|limits| {
+                let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
+                load_policy::plan_wired_bytes(candidates, limits, host, resident)
+            })
         } else {
             planned_wired
         };
@@ -1153,7 +1184,7 @@ impl NativeText {
             .update_slot(
                 slot.0.unwrap(),
                 vesperforge::governor::WiredDemand {
-                    resident_wired_bytes: wired_resident,
+                    resident_wired_bytes: resident,
                     target_wired_bytes: actual_wired,
                     cache_limit_bytes: cache_limit,
                 },
@@ -1171,6 +1202,7 @@ impl NativeText {
                 return Err(unavailable());
             }
         }
+        let host_cache = model.host_cache_memory().map_or(0, |(limit, _)| limit);
         let generation = {
             let mut guard = self.loaded.write().unwrap();
             guard.0 = guard.0.saturating_add(1);
@@ -1178,7 +1210,7 @@ impl NativeText {
             guard.1 = Some(LoadedMeta {
                 resident: Memory {
                     wired: resident,
-                    peak: resident.saturating_add(self.host_cache_bytes),
+                    peak: resident.saturating_add(host_cache),
                 },
                 layout: model.layout(),
                 width: streams,

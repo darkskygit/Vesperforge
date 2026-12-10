@@ -197,6 +197,51 @@ Array reference_pair_embeddings(const Weights& w, const std::string& ple_prefix,
     return mx::concatenate({s0.embedded, s1.embedded}, 0);
 }
 
+void test_dense_host_rows() {
+    using namespace vf::ple_detail;
+    constexpr int rows = 8;
+    constexpr int width = 160;
+    constexpr uint32_t eos = 248044;
+    const std::array<uint32_t, 2> tokens{0, 63};
+    const std::string prefix = "dense.shards.";
+    HashTables table{{{1, 1, 1}, {}, {}}, rows};
+    for (int head = 0; head < heads; ++head) {
+        table.sizes[head] = shards * rows / heads;
+        table.offsets[head] = head * table.sizes[head];
+    }
+    for (const auto dtype : {mx::bfloat16, mx::float16}) {
+        Weights weights;
+        std::vector<Array> reference;
+        for (int shard = 0; shard < shards; ++shard) {
+            Array raw(mx::allocator::malloc(rows * width * sizeof(uint16_t)), {rows, width}, dtype);
+            auto* values = raw.data<uint16_t>();
+            for (int i = 0; i < rows * width; ++i) {
+                values[i] = static_cast<uint16_t>(0x3000 + shard * rows + i / width + i % width);
+            }
+            reference.push_back(mx::astype(raw, mx::bfloat16));
+            weights.tensors.insert_or_assign(prefix + std::to_string(shard) + ".weight", std::move(raw));
+        }
+        const auto all = mx::concatenate(reference, 0);
+        std::optional<HostShardCache> cached;
+        for (size_t count : {1u, 2u}) {
+            const auto input = std::span(tokens).first(count);
+            auto history = std::array<uint32_t, 2>{0, 0};
+            auto expected_history = history;
+            std::vector<int32_t> ids;
+            for (auto token : input) {
+                hash_token(token, eos, table, expected_history, [&](int32_t shard, int32_t row) {
+                    ids.push_back(shard * rows + row);
+                });
+            }
+            auto expected = mx::reshape(mx::take(all, Array(ids.begin(), {int(ids.size())}), 0),
+                                        {int(count), heads * width});
+            auto actual = host_packed_rows(weights, prefix, input, eos, table, history, cached);
+            check(actual && same_bits(*actual, expected) && expected_history == history,
+                  "dense host packed rows match the GPU cast");
+        }
+    }
+}
+
 void test_quant_spec_and_parity(const char* label, const PleLayerConfig& cfg, uint64_t seed) {
     Weights w;
     const std::string layer = "language_model.model.layers.0";
@@ -908,6 +953,7 @@ int main(int argc, char** argv) {
                                PleLayerConfig{4, 32, 16, mx::bfloat16, false, 0}, 404);
     test_quant_spec_and_parity("Q4_g32 BF16 sliced shards (non-zero offset)",
                                PleLayerConfig{4, 32, 16, mx::bfloat16, true, 5}, 505);
+    test_dense_host_rows();
     test_fallbacks();
     test_verify_flash_mtp2_simulation();
     test_f16_to_bf16_matches_gpu_cast();

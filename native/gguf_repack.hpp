@@ -120,6 +120,9 @@ inline std::vector<Array> affine(const Array& raw, int groups, Encoding encoding
 
 inline Array dense(const Array& raw, int rows, int columns, Encoding encoding, bool centered,
                    mx::Dtype dtype) {
+    if (encoding == Encoding::bf16 && !centered && dtype == mx::bfloat16) {
+        return mx::reshape(mx::view(raw, dtype), {rows, columns});
+    }
     static const auto kernel = vf::metal_kernel(
         "vf_gguf_dense", {"raw", "elements"}, {"out"}, R"metal(
         const uint i = thread_position_in_grid.x;

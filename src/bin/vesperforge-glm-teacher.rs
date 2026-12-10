@@ -66,16 +66,21 @@ fn run() -> Result<(), &'static str> {
     if !unsafe { vf_bench_set_cache_limit(4 << 30) } {
         return Err("cache_limit");
     }
-    let wired = glm_wired::Budget::for_checkpoint(wired_gib, model)
-        .and_then(|budget| {
-            budget.enter_observed(|admission| {
-                eprintln!("glm_wired_limits {}", json!(admission));
-            })
+    let wired = glm_wired::Budget::for_checkpoint(
+        wired_gib,
+        model,
+        vesperforge::load_policy::ModelLoad::Plain,
+        1,
+    )
+    .and_then(|budget| {
+        budget.enter_observed(|admission| {
+            eprintln!("glm_wired_limits {}", json!(admission));
         })
-        .map_err(|error| {
-            eprintln!("GLM wired admission: {error}");
-            "glm_wired"
-        })?;
+    })
+    .map_err(|error| {
+        eprintln!("GLM wired admission: {error}");
+        "glm_wired"
+    })?;
     let weights = TextModel::load(model).map_err(|_| "model_load")?;
     let context = input
         .prompt

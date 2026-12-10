@@ -210,6 +210,7 @@ impl TextModel {
             spatial_merge_size: 2,
             kind: ModelKind::Ernie55,
             ple_tables: None,
+            ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::Always,

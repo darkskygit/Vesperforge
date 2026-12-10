@@ -86,10 +86,7 @@ converted shards for the next start. Full-shard SHA-256 weight digests cache in
 keyed by `(dev, ino, size, start, end, mtime_ns, ctime_ns)`. Set
 `VESPERFORGE_VERIFY_WEIGHT_DIGEST=1` to bypass the sidecar and rehash every
 shard on filesystems with weaker metadata semantics such as exFAT or network
-mounts. GGUF IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables stream
-the original blocks under memory pressure or when `VESPERFORGE_ENGRAM_STREAM`
-is set to `always` or `1` (accepted values: `auto`, `always`, `never`, `1` or
-`0`).
+mounts.
 Ling-3.2 text checkpoints keep FP8 weights in their native layout.
 Requests beyond the native context activate the checkpoint's extended YaRN
 in single-prompt runs and JSONL request files, up to the declared checkpoint
@@ -103,13 +100,39 @@ NextN when the checkpoint includes it. Set `VESPERFORGE_MTP=0` to skip
 NextN weights, or use `--no-mtp` for the CLI. The CLI uses `--mtp` to enable
 NextN in a single prompt run.
 
-A conversion cache built in streaming mode holds the other weights and still
-requires the original GGUF files. Set `VESPERFORGE_ENGRAM_STREAM=0` to keep
-the tables resident. In automatic mode, a four-lane server streams the tables
-if keeping them resident would leave less than 72 GiB of reclaimable host
-memory at load time. On hosts with at least 192 GiB of RAM, Flash-Next uses
-8192-token prefill chunks for one lane and 4096-token chunks when loaded for
-multiple lanes.
+### Table streaming and memory
+
+GGUF BF16, F16, IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables
+can stream their original rows. `VESPERFORGE_ENGRAM_STREAM=auto` chooses
+placement using host memory, Metal limits and lane count. `always` (or `1`)
+streams supported tables at load time and `never` (or `0`) keeps them
+resident. A GGUF conversion cache built in streaming mode holds the trunk
+and still needs the original GGUF files for table reads.
+
+Use `--wired-gib N` to set a process-local Metal wired budget in GiB for
+text models. `--glm-wired-gib` remains an alias. Automatic sizing accounts
+for resident weights after streaming and keeps the family defaults when
+they fit. The smaller-host fallback caps the wired pool at 13/16 of
+physical RAM and leaves a host reserve based on the Metal working set.
+Flash-Next batch prefill defaults to a 4 GiB MLX cache below 192 GiB of RAM
+and 8 GiB otherwise. `VESPERFORGE_FLASH_PREFILL_CACHE_GIB` overrides it.
+Hosts with at least 192 GiB of RAM use 8192-token Flash-Next prefill chunks
+for one lane and 4096-token chunks for multiple lanes.
+
+`VESPERFORGE_STREAM_CACHE_MIB` overrides the hot-row cache budget. PLE uses
+256 MiB by default and 1024 MiB when the host has at least 96 GiB of RAM
+and at least 24 GiB outside both the wired budget and resident trunk.
+The cache allocates on stream activation. GLM embedding streaming keeps
+its separate 64 MiB default.
+
+Prompt `--json` and the final batch summary include `ple_stream` when
+the model has PLE tables. `mode` is the selected policy and `active`
+reports whether a stream serves rows. `disk_table_bytes` counts all
+source table bytes, `streamed_table_bytes` counts source bytes currently
+served through the stream and `resident_table_bytes` counts repacked table
+bytes retained in Metal. `cache_limit_bytes`, `cache_allocated_bytes`,
+`hits` and `misses` describe the hot-row cache.
+
 Measure lane costs through prefill and decode at the deployment’s context sizes.
 A lane reserves its prompt and up to `lane_reserve_tokens` (default 4096) more.
 The native KV capacity follows that reservation on every growth step. This

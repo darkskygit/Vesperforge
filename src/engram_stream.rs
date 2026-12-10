@@ -139,19 +139,10 @@ pub(crate) fn should_stream_at_load(
             let ws_margin = (6u64 << 30)
                 .saturating_add((streams.saturating_sub(1) as u64).saturating_mul(2 << 30))
                 .min(headroom);
-            let stream = reclaimable_bytes < weights.saturating_add(headroom)
+            reclaimable_bytes < weights.saturating_add(headroom)
                 || ((1..(192 << 30)).contains(&recommended)
                     && weights.saturating_add(ws_margin) > recommended)
-                || pressure > 1;
-            #[cfg(not(test))]
-            if stream && !crate::quant_convert::is_quiet() {
-                eprintln!(
-                    "vesperforge: note: streaming embedding tables from disk (table {:.1} GiB, backbone {:.1} GiB)",
-                    table_bytes as f64 / (1u64 << 30) as f64,
-                    backbone_bytes as f64 / (1u64 << 30) as f64
-                );
-            }
-            stream
+                || pressure > 1
         }
     }
 }
@@ -993,7 +984,7 @@ impl HotRowCache {
 }
 
 struct LazyHotCache {
-    max_bytes: usize,
+    max_bytes: std::sync::atomic::AtomicUsize,
     row_bytes: usize,
     changed: Arc<AtomicBool>,
     inner: OnceLock<Option<HotRowCache>>,
@@ -1010,7 +1001,7 @@ impl HotRows for LazyHotCache {
 impl LazyHotCache {
     fn new(max_bytes: usize, row_bytes: usize) -> Self {
         Self {
-            max_bytes,
+            max_bytes: max_bytes.into(),
             row_bytes,
             changed: Arc::default(),
             inner: OnceLock::new(),
@@ -1019,7 +1010,7 @@ impl LazyHotCache {
 
     fn activate(&self) -> Option<&HotRowCache> {
         self.inner
-            .get_or_init(|| HotRowCache::new(self.max_bytes, self.row_bytes, self.changed.clone()))
+            .get_or_init(|| HotRowCache::new(self.max_bytes.load(Ordering::Relaxed), self.row_bytes, self.changed.clone()))
             .as_ref()
     }
 
@@ -1028,8 +1019,10 @@ impl LazyHotCache {
         self.inner.get().is_some_and(Option::is_some)
     }
 
-    #[cfg(test)]
     fn allocated_bytes(&self) -> usize {
+        if self.changed.load(Ordering::Acquire) {
+            return 0;
+        }
         self.inner
             .get()
             .and_then(Option::as_ref)
@@ -1835,9 +1828,22 @@ impl EngramStreamEngine {
         self.cache.is_allocated()
     }
 
-    #[cfg(test)]
     pub(crate) fn cache_allocated_bytes(&self) -> usize {
         self.cache.allocated_bytes()
+    }
+
+    pub(crate) fn set_cache_limit(&self, bytes: usize) {
+        debug_assert!(self.cache.inner.get().is_none());
+        self.cache.max_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn cache_limit(&self) -> usize {
+        self.cache.max_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn cache_counts(&self) -> (u64, u64) {
+        (self.counters.cache_hits.load(Ordering::Relaxed),
+            self.counters.cache_misses.load(Ordering::Relaxed))
     }
 
     pub(crate) fn table_bytes(&self) -> u64 {

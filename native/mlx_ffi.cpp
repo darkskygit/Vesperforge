@@ -10,6 +10,7 @@
 #include <os/signpost.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -219,6 +220,12 @@ extern "C" void vf_bench_flash_phase(bool decode, bool begin) noexcept {
     }
 }
 
+static std::atomic<uint64_t> text_wired_limit{0};
+
+extern "C" uint64_t vf_text_wired_limit() noexcept {
+    return text_wired_limit.load(std::memory_order_relaxed);
+}
+
 extern "C" bool vf_text_wired_exchange(uint64_t requested, uint64_t* previous) noexcept {
     if (!previous) {
         return false;
@@ -226,6 +233,7 @@ extern "C" bool vf_text_wired_exchange(uint64_t requested, uint64_t* previous) n
     try {
         mlx::core::synchronize(mlx::core::default_stream(mlx::core::Device::gpu));
         *previous = mlx::core::set_wired_limit(requested);
+        text_wired_limit.store(requested, std::memory_order_relaxed);
         return true;
     } catch (...) {
         return false;

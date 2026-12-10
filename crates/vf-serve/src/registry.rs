@@ -1018,8 +1018,13 @@ impl ModelRegistry {
                 pinned_ids.push(spec.id.clone());
             }
             if spec.preload && !staged {
-                preload_wired = preload_wired.saturating_add(spec.load_peak_wired_bytes.max(spec.full_wired_bytes));
-                preload_peak = preload_peak.saturating_add(spec.load_peak_bytes.max(spec.full_peak_bytes));
+                let resident = if spec.l1_reclaimable_bytes > 0 {
+                    spec.min_memory()
+                } else {
+                    spec.full_memory()
+                };
+                preload_wired = preload_wired.saturating_add(spec.load_peak_wired_bytes.max(resident.wired));
+                preload_peak = preload_peak.saturating_add(spec.load_peak_bytes.max(resident.peak));
                 preload_ids.push(spec.id.clone());
             }
         }
@@ -1144,6 +1149,34 @@ mod tests {
         file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
         file.write_all(header.as_bytes()).unwrap();
         file.set_len(size).unwrap();
+    }
+
+    #[test]
+    fn streaming_preload_uses_its_startup_envelope_on_a_128_gib_host() {
+        let gib = 1u64 << 30;
+        let temp = tempfile::tempdir().unwrap();
+        let entry = ModelEntryConfig {
+            path: Some(temp.path().join("checkpoint")),
+            kind: ModelKindConfig::Text,
+            preload: Some(true),
+            ..Default::default()
+        };
+        let mut spec = ModelSpec::from_config_entry("text", &entry, &Config::default()).unwrap();
+        spec.full_wired_bytes = 165 * gib;
+        spec.full_peak_bytes = 169 * gib;
+        spec.l1_reclaimable_bytes = 95 * gib;
+        spec.min_wired_bytes = 70 * gib;
+        spec.min_peak_bytes = 74 * gib;
+        spec.load_peak_wired_bytes = 70 * gib;
+        spec.load_peak_bytes = 75 * gib;
+        let budget = DualGateBudget::for_host_memory(128 * gib);
+
+        let validate = |spec| ModelRegistry::new(vec![spec]).unwrap().validate_static_budgets(&budget);
+        assert!(validate(spec.clone()).is_ok());
+        let unstreamable = ModelSpec { l1_reclaimable_bytes: 0, ..spec.clone() };
+        assert!(validate(unstreamable).is_err());
+        let larger_load = ModelSpec { load_peak_bytes: budget.policy_cap_bytes + 1, ..spec };
+        assert!(validate(larger_load).is_err());
     }
 
     #[test]

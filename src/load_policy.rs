@@ -172,7 +172,28 @@ impl Checkpoint {
                 .iter()
                 .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
             });
-        Self { glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41, bailing, inkling2: false, ernie55: false }
+        Self {
+            glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41, bailing,
+            inkling2: false, ernie55: false,
+        }
+    }
+
+    /// Families that apply their own wired budget from context and lane geometry.
+    pub fn manages_wired_budget(&self) -> bool {
+        self.bailing || self.inkling2 || self.ernie55
+    }
+
+    /// Load a family with its own wired budget for a single-session probe.
+    pub fn load_with_family_wired_budget(&self, path: &Path, limit: u64) -> Result<TextModel, TextError> {
+        if self.bailing {
+            TextModel::load_bailing_for_context(path, 1, false, 0, Some(limit))
+        } else if self.inkling2 {
+            TextModel::load_inkling2_for_context(path, 1, false, 0, Some(limit))
+        } else if self.ernie55 {
+            TextModel::load_ernie55_for_context(path, 1, false, 0, Some(limit))
+        } else {
+            Err(TextError::other("The checkpoint does not manage its own wired budget".into()))
+        }
     }
 
     pub fn from_gguf(checkpoint: &crate::gguf::Checkpoint) -> Self {
@@ -551,10 +572,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
     } else {
         ModelLoad::Plain
     };
-    // Batch runs always size the wired pool; prompt runs under `auto`; the server when its
-    // configuration leaves the limit open (the caller decides that).
-    let wired_defaults = matches!(input.entry, Entry::Batch { .. } | Entry::Serve) || defaults;
-    let wired_candidates_gib: &'static [u64] = if !wired_defaults {
+    let wired_candidates_gib: &'static [u64] = if checkpoint.glm && matches!(input.entry, Entry::Prompt) && !defaults {
         &[]
     } else if checkpoint.glm && load_mtp && checkpoint.glm_nextn {
         GLM_NEXTN_WIRED_GIB
@@ -568,7 +586,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
     let family_cache = if checkpoint.glm { GLM_CACHE_LIMIT_BYTES } else { TEXT_CACHE_LIMIT_BYTES };
     let cache_limit_bytes = match input.entry {
         Entry::Batch { .. } | Entry::Serve => Some(family_cache),
-        // Prompt runs keep the MLX default outside GLM.
+        Entry::Prompt if checkpoint.flash_next => Some(TEXT_CACHE_LIMIT_BYTES),
         Entry::Prompt => (defaults && checkpoint.glm).then_some(GLM_CACHE_LIMIT_BYTES),
     };
     ResolvedLoadPolicy {
@@ -591,13 +609,13 @@ pub fn prefers_lossless_mtp(kind: ModelKind, mtp_loaded: bool, mode: PrecisionMo
 /// Whether Metal admits a wired budget of `requested` bytes, given
 /// `[recommended, reclaimable, pressure, iogpu override]` from
 /// [`crate::bench_memory::wired_limits`]: below Metal's recommended working set and the
-/// system override, normal pressure, and the budget plus a 16 GiB reserve reclaimable.
+/// system override, normal pressure, and enough reclaimable memory for the budget and host reserve.
 pub fn wired_admits(requested: u64, limits: [u64; 4]) -> bool {
     let [recommended, reclaimable, pressure, wired_override] = limits;
     requested < recommended
         && (wired_override == 0 || requested < wired_override)
         && pressure == 1
-        && requested.saturating_add(HOST_RESERVE_BYTES) <= reclaimable
+        && requested.saturating_add(scaled_host_reserve(recommended)) <= reclaimable
 }
 
 /// The first candidate (GiB) that covers the checkpoint and that Metal admits, in bytes.
@@ -759,8 +777,12 @@ fn static_wired_cap(limits: [u64; 4]) -> u64 {
     if override_limit == 0 { recommended } else { recommended.min(override_limit) }
 }
 
-fn deepseek41_host_reserve(recommended: u64) -> u64 {
-    HOST_RESERVE_BYTES.min(recommended / 4)
+/// Keep space for host memory while scaling the reserve on smaller devices.
+pub fn scaled_host_reserve(recommended_bytes: u64) -> u64 {
+    if recommended_bytes == 0 {
+        return HOST_RESERVE_BYTES;
+    }
+    (recommended_bytes / 12).clamp(8 * GIB, HOST_RESERVE_BYTES).min(recommended_bytes / 4)
 }
 
 /// Set `VESPERFORGE_DSV41_DSPARK=0` or `VESPERFORGE_MTP=0` to skip mapping `mtp.*` tensors.
@@ -790,7 +812,7 @@ pub fn deepseek41_dspark_admitted(trunk_bytes: u64, mtp_bytes: u64, working_set:
     if working_set == 0 {
         return true;
     }
-    let reserve = deepseek41_host_reserve(working_set);
+    let reserve = scaled_host_reserve(working_set);
     let overhead = if trunk_bytes >= GIB { DEEPSEEK41_DSPARK_OVERHEAD_BYTES } else { 0 };
     let total = trunk_bytes.saturating_add(mtp_bytes).saturating_add(overhead);
     working_set.saturating_sub(total) >= reserve
@@ -847,7 +869,7 @@ pub fn deepseek41_wired_limit(
 
 fn wired_limit_for_floor(floor: u64, limits: [u64; 4]) -> Option<u64> {
     let [recommended, reclaimable, pressure, _] = limits;
-    let reserve = deepseek41_host_reserve(recommended);
+    let reserve = scaled_host_reserve(recommended);
     let available = static_wired_cap(limits).saturating_sub(1)
         .min(reclaimable.saturating_sub(reserve));
     (pressure == 1 && available >= floor).then_some(available)
@@ -926,7 +948,7 @@ pub(crate) fn configure_deepseek41_wired_manifest(
         && deepseek41_dspark_admitted(manifest.trunk_bytes(), manifest.mtp_bytes(), static_cap)
         && full_floor < static_cap;
     let floor = if allow_drop_mtp && !try_mtp { trunk_floor } else { full_floor };
-    let reserve = deepseek41_host_reserve(limits[0]);
+    let reserve = scaled_host_reserve(limits[0]);
     let effective_floor = if allow_drop_mtp
         && try_mtp
         && crate::text::host_memory_bytes().is_some_and(|total| total.saturating_sub(reserve) < full_floor)
@@ -1219,7 +1241,7 @@ pub fn plan_bailing_wired(
         return Err(unavailable());
     }
     let load_peak = manifest.load_peak_bytes();
-    let host_reserve = HOST_RESERVE_BYTES.min(limits[0] / 4);
+    let host_reserve = scaled_host_reserve(limits[0]);
     if crate::text::host_memory_bytes().is_some_and(|total| load_peak > total.saturating_sub(host_reserve)) {
         return Err(unavailable());
     }
@@ -1247,7 +1269,7 @@ pub(crate) fn configure_bailing_wired_bytes(
         return Err(unavailable());
     }
     let load_peak = manifest.load_peak_bytes();
-    let host_reserve = HOST_RESERVE_BYTES.min(limits[0] / 4);
+    let host_reserve = scaled_host_reserve(limits[0]);
     let needed = floor.max(load_peak).saturating_add(host_reserve);
     if crate::text::host_memory_bytes().is_some_and(|total| needed > total) {
         return Err(unavailable());
@@ -1317,83 +1339,162 @@ pub(crate) fn bailing_mtp_draft_head_admitted(
     let (lane, _) = bailing_lane_memory(&manifest.config, true, q8);
     let scratch = 64 * 1024 * 1024;
     let projected = resident.saturating_add(lane).saturating_add(draft).saturating_add(scratch);
-    let host_reserve = HOST_RESERVE_BYTES.min(limits[0] / 4);
+    let host_reserve = scaled_host_reserve(limits[0]);
     projected <= static_wired_cap(limits).saturating_sub(metal_used)
         && manifest.load_peak_bytes() <= limits[1].saturating_sub(host_reserve)
         && bailing_wired_bytes(projected, limits, options.policy_cap_bytes).is_some()
 }
 
-/// Non-blocking wired budget selection for `path` using a single live headroom sample.
-pub fn default_wired_for_checkpoint_no_wait(
-    path: &Path,
-    candidates_gib: &[u64],
+/// Expected resident weight bytes for the selected load tier and stream count.
+pub fn planned_resident_weight_bytes(
+    path: &Path, load: ModelLoad, streams: usize, limits: Option<[u64; 4]>, wired: u64,
+) -> Result<u64, TextError> {
+    let (total, table, mode) = crate::text::weight_stream_plan(path, load)?;
+    Ok(resident_after_streaming(total, table, mode, streams, limits, wired))
+}
+
+pub(crate) fn resident_after_streaming(
+    total: u64, table: u64, mode: crate::engram_stream::StreamMode,
+    streams: usize, limits: Option<[u64; 4]>, wired: u64,
+) -> u64 {
+    let backbone = total.saturating_sub(table);
+    if table > 0
+        && (crate::engram_stream::should_stream_at_load(mode, backbone, table, streams, limits)
+            || (mode == crate::engram_stream::StreamMode::Auto && wired > 0 && total > wired))
+    {
+        backbone
+    } else {
+        total
+    }
+}
+
+/// Preserve the family ladder and size a smaller pool when no rung fits.
+pub fn plan_wired_bytes(
+    candidates_gib: &[u64], limits: [u64; 4], host_total: u64, floor: u64,
+) -> Option<u64> {
+    let mut static_limits = limits;
+    if host_total > 0 {
+        static_limits[1] = static_limits[1].min(host_total);
+    }
+    if let Some(bytes) = select_wired_bytes(candidates_gib, static_limits, floor) {
+        return Some(bytes);
+    }
+    let ceiling = dynamic_wired_ceiling(candidates_gib, limits, host_total)?;
+    let available = ceiling.min(limits[1].saturating_sub(scaled_host_reserve(limits[0])));
+    (limits[2] == 1 && available >= floor && available > 0).then_some(available)
+}
+
+fn dynamic_wired_ceiling(candidates_gib: &[u64], limits: [u64; 4], host_total: u64) -> Option<u64> {
+    let top = candidates_gib.first()?.checked_mul(GIB)?;
+    let ceiling = top.min(static_wired_cap(limits).saturating_sub(1));
+    let ceiling = if host_total > 0 {
+        ceiling.min(host_total.saturating_mul(13) / 16)
+    } else {
+        ceiling
+    };
+    (ceiling > 0).then_some(ceiling)
+}
+
+fn planning_wired_ceiling(candidates: &[u64], limits: [u64; 4], host: u64) -> u64 {
+    candidates.iter().filter_map(|gib| gib.checked_mul(GIB))
+        .filter(|&bytes| bytes < static_wired_cap(limits)
+            && (host == 0 || bytes.saturating_add(scaled_host_reserve(limits[0])) <= host))
+        .max()
+        .unwrap_or_else(|| dynamic_wired_ceiling(candidates, limits, host).unwrap_or(0))
+}
+
+/// Estimate the startup placement for a known streamable table size.
+pub fn startup_resident_weight_bytes(
+    total: u64, table: u64, glm: bool, streams: usize, limits: Option<[u64; 4]>, wired: u64,
+) -> u64 {
+    resident_after_streaming(total, table, crate::text::embedding_stream_mode(glm), streams, limits, wired)
+}
+
+/// Select a wired pool from already inspected model weights and a live host sample.
+pub fn plan_text_wired_bytes(
+    candidates: &[u64], limits: [u64; 4], host: u64, total: u64, table: u64,
+    glm: bool, streams: usize,
+) -> Option<u64> {
+    let floor = startup_resident_weight_bytes(
+        total, table, glm, streams, Some(limits), planning_wired_ceiling(candidates, limits, host),
+    );
+    plan_wired_bytes(candidates, limits, host, floor)
+}
+
+/// Select a budget with one live snapshot and no waiting.
+pub fn default_wired_bytes_for_load_no_wait(
+    path: &Path, candidates: &[u64], load: ModelLoad, streams: usize,
+) -> Option<u64> {
+    default_wired_for_load_no_wait(path, candidates, load, streams).ok().flatten()
+        .map(|(wired, _)| wired)
+}
+
+fn default_wired_for_load_no_wait(
+    path: &Path, candidates: &[u64], load: ModelLoad, streams: usize,
 ) -> Result<Option<(u64, u64)>, TextError> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
     let Some(limits) = crate::bench_memory::wired_limits() else {
         return Ok(None);
     };
-    let top = candidates_gib
-        .iter()
-        .filter_map(|gib| gib.checked_mul(GIB))
-        .find(|&req| req < limits[0] && (limits[3] == 0 || req < limits[3]));
-    if top.is_none() {
-        return Ok(None);
-    }
-    let checkpoint = if crate::gguf::is_gguf(path) {
-        let checkpoint = crate::gguf::Checkpoint::open(path)?;
-        checkpoint.file_bytes()?.max(checkpoint.resident_bytes())
-    } else {
-        crate::text::indexed_checkpoint_bytes(path)?
-    };
-    Ok(select_wired_bytes(candidates_gib, limits, checkpoint).map(|req| (req, checkpoint)))
+    let host = crate::text::host_memory_bytes().unwrap_or(0);
+    let floor = planned_resident_weight_bytes(path, load, streams, Some(limits),
+        planning_wired_ceiling(candidates, limits, host))?;
+    Ok(plan_wired_bytes(candidates, limits, host, floor).map(|wired| (wired, floor)))
 }
 
-/// Non-blocking default wired budget for `path` in bytes.
-pub fn default_wired_bytes_no_wait(path: &Path, candidates_gib: &[u64]) -> Option<u64> {
-    default_wired_for_checkpoint_no_wait(path, candidates_gib)
-        .ok()
-        .flatten()
-        .map(|(requested, _)| requested)
+/// Select the default wired budget for a single stream without an explicit draft head.
+pub fn default_wired_for_checkpoint_no_wait(
+    path: &Path, candidates: &[u64],
+) -> Result<Option<(u64, u64)>, TextError> {
+    default_wired_for_load_no_wait(path, candidates, ModelLoad::Plain, 1)
 }
 
-/// Default wired budget for `path` in bytes, or `None` when no candidate fits this host.
-/// Filters against Metal/system static caps first so smaller hosts return immediately, then
-/// waits up to 30 s for the GPU driver to unpin a previous large process's pool.
+pub fn default_wired_bytes_no_wait(path: &Path, candidates: &[u64]) -> Option<u64> {
+    default_wired_bytes_for_load_no_wait(path, candidates, ModelLoad::Plain, 1)
+}
+
 pub fn default_wired_for_checkpoint(
-    path: &Path,
-    candidates_gib: &[u64],
+    path: &Path, candidates: &[u64],
+) -> Result<Option<(u64, u64)>, TextError> {
+    default_wired_for_load(path, candidates, ModelLoad::Plain, 1)
+}
+
+pub fn default_wired_bytes(path: &Path, candidates: &[u64]) -> Option<u64> {
+    default_wired_for_checkpoint(path, candidates).ok().flatten().map(|(wired, _)| wired)
+}
+
+/// Wait for the driver to unpin a previous process's pool when a candidate can fit.
+pub fn default_wired_for_load(
+    path: &Path, candidates: &[u64], load: ModelLoad, streams: usize,
 ) -> Result<Option<(u64, u64)>, TextError> {
     let Some(mut limits) = crate::bench_memory::wired_limits() else {
         return Ok(None);
     };
-    let static_check = candidates_gib
-        .iter()
-        .filter_map(|gib| gib.checked_mul(GIB))
-        .find(|&req| req < limits[0] && (limits[3] == 0 || req < limits[3]));
-    if static_check.is_none() {
+    let host = crate::text::host_memory_bytes().unwrap_or(0);
+    if candidates.is_empty() {
         return Ok(None);
     }
-    let checkpoint = if crate::gguf::is_gguf(path) {
-        let checkpoint = crate::gguf::Checkpoint::open(path)?;
-        checkpoint.file_bytes()?.max(checkpoint.resident_bytes())
-    } else {
-        crate::text::indexed_checkpoint_bytes(path)?
-    };
-    let host_total = crate::text::host_memory_bytes();
-    let top = candidates_gib
-        .iter()
-        .filter_map(|gib| gib.checked_mul(GIB))
-        .find(|&req| {
-            checkpoint <= req
-                && req < limits[0]
-                && (limits[3] == 0 || req < limits[3])
-                && host_total.is_none_or(|total| req.saturating_add(HOST_RESERVE_BYTES) <= total)
-        });
-    let Some(top) = top else {
+    let top = dynamic_wired_ceiling(candidates, limits, host).unwrap_or(0);
+    let (total, table, mode) = crate::text::weight_stream_plan(path, load)?;
+    let resident = |limits| resident_after_streaming(
+        total, table, mode, streams, Some(limits), planning_wired_ceiling(candidates, limits, host),
+    );
+    let reserve = scaled_host_reserve(limits[0]);
+    let target = candidates.iter().filter_map(|gib| gib.checked_mul(GIB))
+        .find(|&bytes| bytes < static_wired_cap(limits)
+            && (host == 0 || bytes.saturating_add(reserve) <= host)
+            && bytes >= resident(limits));
+    let minimum = if let Some(bytes) = target { bytes } else { resident(limits) };
+    if target.is_none() && minimum > top {
         return Ok(None);
-    };
-    let top_needed = top.saturating_add(HOST_RESERVE_BYTES);
+    }
+    let needed = minimum.saturating_add(reserve);
     for step in 0..120 {
-        if limits[1] >= top_needed && limits[2] == 1 {
+        if (target.is_none() && plan_wired_bytes(candidates, limits, host, resident(limits)).is_some())
+            || (limits[1] >= needed && limits[2] == 1)
+        {
             break;
         }
         if crate::signal::interrupted() {
@@ -1402,7 +1503,7 @@ pub fn default_wired_for_checkpoint(
         if step == 4 {
             eprintln!(
                 "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
-                top_needed as f64 / GIB as f64,
+                needed as f64 / GIB as f64,
                 limits[1] as f64 / GIB as f64,
             );
         }
@@ -1411,20 +1512,31 @@ pub fn default_wired_for_checkpoint(
             limits = updated;
         }
     }
-    Ok(select_wired_bytes(candidates_gib, limits, checkpoint).map(|req| (req, checkpoint)))
-}
-
-/// Default wired budget for `path` in bytes, or `None` when no candidate fits this host.
-pub fn default_wired_bytes(path: &Path, candidates_gib: &[u64]) -> Option<u64> {
-    default_wired_for_checkpoint(path, candidates_gib)
-        .ok()
-        .flatten()
-        .map(|(requested, _)| requested)
+    let floor = resident(limits);
+    Ok(plan_wired_bytes(candidates, limits, host, floor).map(|bytes| (bytes, floor)))
 }
 
 unsafe extern "C" {
+    fn vf_text_wired_limit() -> u64;
     fn vf_text_wired_exchange(requested: u64, previous: *mut u64) -> bool;
     fn vf_bench_exchange_cache_limit(bytes: u64, previous: *mut u64) -> bool;
+}
+
+pub(crate) fn current_wired_limit() -> u64 {
+    unsafe { vf_text_wired_limit() }
+}
+
+/// Size the PLE hot-row cache from the host memory left outside the wired pool.
+pub fn ple_cache_limit_bytes(host: u64, planned_wired: u64, backbone: u64) -> usize {
+    crate::engram_stream::cache_limit_bytes(default_ple_cache_mib(host, planned_wired, backbone))
+}
+
+fn default_ple_cache_mib(host: u64, wired: u64, backbone: u64) -> usize {
+    if host >= 96 * GIB && host.saturating_sub(wired.max(backbone)) >= 24 * GIB {
+        1024
+    } else {
+        crate::engram_stream::DEFAULT_PLE_CACHE_MIB
+    }
 }
 
 /// Set the MLX buffer-cache limit and return the previous one.
@@ -1446,8 +1558,8 @@ mod tests {
         let gib = 1 << 30;
         let limits = [64 * gib, 48 * gib, 1, 0];
         let floor = 16 * gib;
-        assert_eq!(bailing_wired_bytes(floor, limits, Some(64 * gib)), Some(32 * gib));
-        assert_eq!(bailing_wired_bytes(floor, limits, Some(40 * gib)), Some(32 * gib));
+        assert_eq!(bailing_wired_bytes(floor, limits, Some(64 * gib)), Some(40 * gib));
+        assert_eq!(bailing_wired_bytes(floor, limits, Some(48 * gib)), Some(40 * gib));
         assert_eq!(bailing_wired_bytes(floor, limits, Some(24 * gib)), Some(24 * gib));
         assert_eq!(bailing_wired_bytes(floor, limits, Some(12 * gib)), None);
     }
@@ -1577,13 +1689,28 @@ mod tests {
         assert_eq!(exact.cache_limit_bytes, None);
         let exact_nax = LoadPolicyInput { precision: PrecisionMode::Exact, glm_sparse_nax: true, ..input(Entry::Prompt) };
         assert_eq!(resolve(&exact_nax, &GLM, &env).load, ModelLoad::GlmSparseNax { mtp: false });
-        // Other families keep their prompt loaders and the MLX cache default.
+        // Flash also caps the MLX cache for prompt runs.
         let flash = resolve(&input(Entry::Prompt), &FLASH, &env);
         assert_eq!(flash.load, ModelLoad::Plain);
-        assert_eq!(flash.cache_limit_bytes, None);
+        assert_eq!(flash.cache_limit_bytes, Some(TEXT_CACHE_LIMIT_BYTES));
         assert_eq!(flash.wired_candidates_gib, FLASH_NEXT_WIRED_GIB);
+        let exact_flash = resolve(&LoadPolicyInput { precision: PrecisionMode::Exact, ..input(Entry::Prompt) }, &FLASH, &env);
+        assert_eq!(exact_flash.wired_candidates_gib, FLASH_NEXT_WIRED_GIB);
         let mtp = resolve(&LoadPolicyInput { mtp: true, ..input(Entry::Prompt) }, &DENSE, &env);
         assert_eq!(mtp.load, ModelLoad::Mtp);
+    }
+
+    #[test]
+    fn qwen4_moe_keeps_opt_in_wired_budget() {
+        let dir = std::env::temp_dir().join(format!("vf-wired-qwen4-moe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe"}"#).unwrap();
+        let checkpoint = Checkpoint::probe(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        for entry in [Entry::Prompt, Entry::Batch { streams: 4 }, Entry::Serve] {
+            let policy = resolve(&input(entry), &checkpoint, &EnvKnobs::default());
+            assert!(policy.wired_candidates_gib.is_empty());
+        }
     }
 
     #[test]
@@ -1701,10 +1828,10 @@ mod tests {
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), tokens.min(1024) * 579_584);
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), prod.forward_workspace_peak_bytes(tokens));
         }
-        assert_eq!(deepseek41_host_reserve(240 * GIB), HOST_RESERVE_BYTES);
-        assert_eq!(deepseek41_host_reserve(64 * GIB), HOST_RESERVE_BYTES);
-        assert_eq!(deepseek41_host_reserve(48 * GIB), 12 * GIB);
-        assert_eq!(deepseek41_host_reserve(8 * GIB), 2 * GIB);
+        assert_eq!(scaled_host_reserve(240 * GIB), HOST_RESERVE_BYTES);
+        assert_eq!(scaled_host_reserve(64 * GIB), 8 * GIB);
+        assert_eq!(scaled_host_reserve(48 * GIB), 8 * GIB);
+        assert_eq!(scaled_host_reserve(8 * GIB), 2 * GIB);
         let no_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, false);
         let with_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, true);
         assert_eq!(no_copy.base, with_copy.base);
@@ -1713,15 +1840,70 @@ mod tests {
     }
 
     #[test]
-    fn no_wait_wired_budget_returns_immediately_when_candidates_exceed_host() {
-        let dir = std::env::temp_dir().join(format!("vf-no-wait-wired-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
-        let start = std::time::Instant::now();
-        let result = default_wired_for_checkpoint_no_wait(&dir, &[1024 * 1024]).unwrap();
-        assert_eq!(result, None);
-        assert!(start.elapsed() < Duration::from_secs(2));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn ple_cache_default_leaves_room_outside_the_wired_pool_and_backbone() {
+        for (host, wired, backbone, expected) in [
+            (64, 38, 32, 256),
+            (96, 72, 68, 1024),
+            (128, 104, 82, 1024),
+            (128, 105, 82, 256),
+            (128, 95, 105, 256),
+            (256, 188, 160, 1024),
+        ] {
+            assert_eq!(default_ple_cache_mib(host * GIB, wired * GIB, backbone * GIB), expected);
+        }
+    }
+
+    #[test]
+    fn flash_wired_ladder_streams_a_checkpoint_above_the_top_rung() {
+        let limits = [224 * GIB, 232 * GIB, 1, 0];
+        let host = 256 * GIB;
+        let ceiling = planning_wired_ceiling(FLASH_NEXT_WIRED_GIB, limits, host);
+        assert_eq!(ceiling, 188 * GIB);
+        for (total, expected) in [(188, 188), (195, 165)] {
+            let floor = resident_after_streaming(
+                total * GIB, 30 * GIB, crate::engram_stream::StreamMode::Auto,
+                1, Some(limits), ceiling,
+            );
+            assert_eq!(floor, expected * GIB);
+            assert_eq!(plan_wired_bytes(FLASH_NEXT_WIRED_GIB, limits, host, floor), Some(188 * GIB));
+        }
+    }
+
+    #[test]
+    fn wired_budget_preserves_the_large_host_ladder_and_scales_smaller_hosts() {
+        let cases = [
+            (64, 48, 58, 36, 8, 48 * GIB - 1),
+            (128, 96, 102, 82, 8, 94 * GIB),
+            (128, 120, 103, 82, 10, 93 * GIB),
+            (128, 120, 118, 82, 10, 104 * GIB),
+            (256, 224, 232, 165, 16, 188 * GIB),
+            (256, 224, 195, 165, 16, 176 * GIB),
+        ];
+        for (host, recommended, reclaimable, floor, reserve, wired) in cases {
+            let limits = [recommended * GIB, reclaimable * GIB, 1, 0];
+            assert_eq!(scaled_host_reserve(limits[0]), reserve * GIB);
+            assert_eq!(plan_wired_bytes(FLASH_NEXT_WIRED_GIB, limits, host * GIB, floor * GIB), Some(wired));
+        }
+        let unknown_host = [120 * GIB, 113 * GIB, 1, 120 * GIB];
+        assert_eq!(plan_wired_bytes(FLASH_NEXT_WIRED_GIB, unknown_host, 0, 82 * GIB), Some(103 * GIB));
+        let roomy = [224 * GIB, 235 * GIB, 1, 0];
+        assert_eq!(plan_wired_bytes(GLM_NEXTN_WIRED_GIB, roomy, 256 * GIB, 165 * GIB), Some(192 * GIB));
+        let tight = [224 * GIB, 201 * GIB, 1, 0];
+        assert_eq!(plan_wired_bytes(GLM_NEXTN_WIRED_GIB, tight, 256 * GIB, 165 * GIB), Some(184 * GIB));
+        assert_eq!(scaled_host_reserve(0), 16 * GIB);
+        assert_eq!(scaled_host_reserve(21 * GIB), 21 * GIB / 4);
+        assert_eq!(scaled_host_reserve(24 * GIB), 6 * GIB);
+        let limits = [120 * GIB, 103 * GIB, 1, 120 * GIB];
+        for (mode, expected) in [
+            (crate::engram_stream::StreamMode::Auto, 70),
+            (crate::engram_stream::StreamMode::Always, 70),
+            (crate::engram_stream::StreamMode::Never, 165),
+        ] {
+            let floor = resident_after_streaming(165 * GIB, 95 * GIB, mode, 1, Some(limits), 0);
+            assert_eq!(floor, expected * GIB);
+            assert_eq!(plan_wired_bytes(FLASH_NEXT_WIRED_GIB, limits, 128 * GIB, floor),
+                (expected == 70).then_some(93 * GIB));
+        }
     }
 
     #[test]

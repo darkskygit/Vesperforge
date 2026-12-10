@@ -43,7 +43,8 @@ impl Layout {
     pub(crate) fn from_gguf(width: usize, encoding: Encoding) -> Option<Self> {
         if matches!(width, 128 | 160)
             && matches!(encoding, Encoding::Iq4Nl | Encoding::Q4_0 | Encoding::Q4_1 |
-                                  Encoding::Q5_0 | Encoding::Q5_1 | Encoding::Q8_0)
+                                  Encoding::Q5_0 | Encoding::Q5_1 | Encoding::Q8_0 |
+                                  Encoding::Bf16 | Encoding::F16)
         {
             Some(Self::Gguf { width, encoding })
         } else {
@@ -150,6 +151,10 @@ pub(crate) fn indexed_names<'a>(prefix: &str, names: &'a [String]) -> Candidates
 
 pub(crate) fn is_tensor(prefix: &str, name: &str) -> bool {
     key(prefix, name).is_some()
+}
+
+pub(crate) fn is_table_tensor(name: &str) -> bool {
+    name.contains(".ple.ple_embedding.ngram_embedding.shards.")
 }
 
 pub(crate) fn is_any_tensor(prefixes: &[String], name: &str) -> bool {

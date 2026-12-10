@@ -127,6 +127,7 @@ struct HostShardCache {
     uint64_t epoch = 0;
     bool valid = false;
     bool iq4_nl = false;
+    std::optional<mx::Dtype> dense_dtype;
     int head_width = ple_detail::head_width;
     int bits = 0;
     int group_size = 0;
@@ -166,6 +167,8 @@ inline bool packed_row_enabled() {
     return enabled;
 }
 
+inline uint16_t f16_to_bf16_rne(uint16_t half);
+
 inline const HostShardCache* ensure_host_shards(const Weights& weights,
                                                 const std::string& shard_prefix,
                                                 std::optional<HostShardCache>& slot) {
@@ -200,16 +203,28 @@ inline const HostShardCache* ensure_host_shards(const Weights& weights,
             return nullptr;
         }
         const auto& w = weights.get(key + ".weight");
-        if (shard_iq4) {
+        const bool dense = w.dtype() == mx::bfloat16 || w.dtype() == mx::float16;
+        if (shard == 0 && dense) {
+            cache.dense_dtype = w.dtype();
+        }
+        if (dense != cache.dense_dtype.has_value() ||
+            (dense && w.dtype() != *cache.dense_dtype)) {
+            slot = std::move(cache);
+            return nullptr;
+        }
+        if (shard_iq4 || dense) {
             if (weights.has(key + ".scales") || weights.has(key + ".biases") ||
-                w.ndim() != 2 || w.dtype() != mx::uint8 ||
-                w.shape(0) <= 0 || w.shape(1) <= 0 ||
-                w.shape(1) % iq4_nl::block_bytes != 0 ||
-                !supported_head_width((w.shape(1) / iq4_nl::block_bytes) * iq4_nl::block_elements)) {
+                w.ndim() != 2 || w.shape(0) <= 0 || w.shape(1) <= 0 ||
+                (shard_iq4 && (w.dtype() != mx::uint8 || w.shape(1) % iq4_nl::block_bytes != 0))) {
                 slot = std::move(cache);
                 return nullptr;
             }
-            const int width = (w.shape(1) / iq4_nl::block_bytes) * iq4_nl::block_elements;
+            const int width = dense ? w.shape(1) :
+                (w.shape(1) / iq4_nl::block_bytes) * iq4_nl::block_elements;
+            if (!supported_head_width(width)) {
+                slot = std::move(cache);
+                return nullptr;
+            }
             if (shard == 0) {
                 cache.head_width = width;
                 cache.packed_cols = w.shape(1);
@@ -293,7 +308,7 @@ inline const HostShardCache* ensure_host_shards(const Weights& weights,
         auto& entry = cache.entries[shard];
         entry.rows = w_ptrs[shard]->shape(0);
         entry.weight = extract(*w_ptrs[shard], entry.weight_row_bytes);
-        if (cache.iq4_nl) {
+        if (cache.iq4_nl || cache.dense_dtype) {
             if (!entry.weight) {
                 slot = std::move(cache);
                 return nullptr;
@@ -348,17 +363,25 @@ inline std::optional<Array> host_packed_rows(const Weights& weights, const std::
     }
 
     const int count = pos;
-    if (cache->iq4_nl) {
+    if (cache->iq4_nl || cache->dense_dtype) {
         const size_t total_values = static_cast<size_t>(count) * static_cast<size_t>(cache->head_width);
         Array out(mx::allocator::malloc(total_values * sizeof(mx::bfloat16_t)),
                   {static_cast<int>(tokens.size()), heads * cache->head_width}, mx::bfloat16);
-        auto* dst = out.data<mx::bfloat16_t>();
+        auto* dst = out.data<uint16_t>();
         for (int i = 0; i < count; ++i) {
             const auto& entry = cache->entries[locs[i].shard];
             const size_t row = static_cast<size_t>(locs[i].row);
-            iq4_nl::dequantize_row_cpu(entry.weight + row * entry.weight_row_bytes,
-                                       cache->head_width,
-                                       dst + static_cast<size_t>(i) * static_cast<size_t>(cache->head_width));
+            const auto* src = entry.weight + row * entry.weight_row_bytes;
+            auto* target = dst + size_t(i) * cache->head_width;
+            if (cache->iq4_nl) {
+                iq4_nl::dequantize_row_cpu(src, cache->head_width,
+                                           out.data<mx::bfloat16_t>() + size_t(i) * cache->head_width);
+            } else {
+                std::memcpy(target, src, size_t(cache->head_width) * sizeof(uint16_t));
+                if (*cache->dense_dtype == mx::float16) {
+                    std::transform(target, target + cache->head_width, target, f16_to_bf16_rne);
+                }
+            }
         }
         history = next_history;
         return out;
@@ -553,6 +576,20 @@ inline Array mapped_embeddings(const MappedSource& source, std::span<const uint3
 
     if (source.gguf_encoding) {
         const auto encoding = *source.gguf_encoding;
+        if (encoding == gguf::Encoding::bf16 || encoding == gguf::Encoding::f16) {
+            const bool f16 = encoding == gguf::Encoding::f16;
+            const bool cpu_convert = f16 && tokens.size() <= 2;
+            const size_t elements = size_t(positions) * head_width;
+            Array out(mx::allocator::malloc(elements * sizeof(uint16_t)),
+                      {static_cast<int>(tokens.size()), heads * head_width},
+                      f16 && !cpu_convert ? mx::float16 : mx::bfloat16);
+            auto* values = out.data<uint16_t>();
+            pack(reinterpret_cast<uint8_t*>(values), nullptr, nullptr);
+            if (cpu_convert) {
+                std::transform(values, values + elements, values, f16_to_bf16_rne);
+            }
+            return f16 && !cpu_convert ? mx::astype(out, mx::bfloat16) : out;
+        }
         const auto format = gguf::layout(encoding);
         const bool nonlinear = encoding == gguf::Encoding::iq4_nl;
         if (format.columns != 32 || (!nonlinear && format.bits == 0) ||
