@@ -248,13 +248,13 @@ void test_grouped_dynamic_causal_conv_parity() {
         for (int d = 0; d < D; ++d) {
             const int g = d / CGS;
             auto apply_ref = [&](int branch, const std::vector<double>& inp) {
-                const double w1 = base_f64[(branch * 2 + 1) * D + d] +
-                                  delta_ref[((t * 2 + branch) * 2 + 1) * G + g];
-                double acc = w1 * inp[static_cast<size_t>(t) * D + d];
+                const double w0 = base_f64[(branch * 2 + 0) * D + d] +
+                                  delta_ref[((t * 2 + branch) * 2 + 0) * G + g];
+                double acc = w0 * inp[static_cast<size_t>(t) * D + d];
                 if (t > 0) {
-                    const double w0 = base_f64[(branch * 2 + 0) * D + d] +
-                                      delta_ref[((t * 2 + branch) * 2 + 0) * G + g];
-                    acc += w0 * inp[static_cast<size_t>(t - 1) * D + d];
+                    const double w1 = base_f64[(branch * 2 + 1) * D + d] +
+                                      delta_ref[((t * 2 + branch) * 2 + 1) * G + g];
+                    acc += w1 * inp[static_cast<size_t>(t - 1) * D + d];
                 }
                 return acc;
             };
@@ -266,6 +266,42 @@ void test_grouped_dynamic_causal_conv_parity() {
     }
     check(max_err_prep < 1e-3, "prepare grouped dynamic causal conv error >= 1e-3");
     check(max_err_fin < 1e-3, "finish grouped dynamic causal conv error >= 1e-3");
+
+    // Verify asymmetric lag orientation explicitly on both GPU and CPU:
+    // tap 0 acts on the current token x[t] (identity), tap 1 acts on lagged x[t - 1].
+    std::vector<float> id_base(static_cast<size_t>(4 * D), 0.0f);
+    std::vector<float> lag_base(static_cast<size_t>(4 * D), 0.0f);
+    for (int b = 0; b < 2; ++b) {
+        for (int d = 0; d < D; ++d) {
+            id_base[static_cast<size_t>((b * 2 + 0) * D + d)] = 1.0f;
+            lag_base[static_cast<size_t>((b * 2 + 1) * D + d)] = 1.0f;
+        }
+    }
+    Array id_k = mx::astype(Array(id_base.data(), {2, 2, D}, mx::float32), mx::bfloat16);
+    Array lag_k = mx::astype(Array(lag_base.data(), {2, 2, D}, mx::float32), mx::bfloat16);
+    Array zero_delta = mx::zeros({B, 2, 2, G}, mx::float32);
+    auto check_lag_orientation = [&]() {
+        auto got_id = to_f64_vec(grouped_conv_apply(u, id_k, zero_delta, 0, cfg));
+        auto got_lag = to_f64_vec(grouped_conv_apply(u, lag_k, zero_delta, 1, cfg));
+        for (int t = 0; t < B; ++t) {
+            for (int d = 0; d < D; ++d) {
+                const size_t idx = static_cast<size_t>(t) * D + d;
+                check(std::abs(got_id[idx] - u_f64[idx]) < 1e-6, "tap 0 must select current token x[t]");
+                const double expect_lag = (t > 0) ? u_f64[static_cast<size_t>(t - 1) * D + d] : 0.0;
+                check(std::abs(got_lag[idx] - expect_lag) < 1e-6, "tap 1 must select lagged token x[t - 1]");
+            }
+        }
+    };
+    check_lag_orientation();
+    mx::Device prev_dev = mx::default_device();
+    try {
+        mx::set_default_device(mx::Device::cpu);
+        check_lag_orientation();
+        mx::set_default_device(prev_dev);
+    } catch (...) {
+        mx::set_default_device(prev_dev);
+        throw;
+    }
     std::cout << "[PASS] test_grouped_dynamic_causal_conv_parity (prep=" << max_err_prep
               << ", fin=" << max_err_fin << ")\n";
 }
@@ -534,9 +570,9 @@ void test_causal_vs_bidirectional_and_qdim_mismatch() {
             d_a[r] = matvec(u_a[r], ak_f, cfg1.conv_proj_dim(), D);
             u_t[r].assign(D, 0.0);
             for (int d = 0; d < D; ++d) {
-                double w1 = ab_f[D + d] + d_a[r][G + d / cfg1.conv_group_size];
-                double acc = w1 * u_a[r][d];
-                if (r > 0) acc += (ab_f[d] + d_a[r][d / cfg1.conv_group_size]) * u_a[r - 1][d];
+                double w0 = ab_f[d] + d_a[r][d / cfg1.conv_group_size];
+                double acc = w0 * u_a[r][d];
+                if (r > 0) acc += (ab_f[D + d] + d_a[r][G + d / cfg1.conv_group_size]) * u_a[r - 1][d];
                 u_t[r][d] = acc;
             }
         }
@@ -594,8 +630,8 @@ void test_causal_vs_bidirectional_and_qdim_mismatch() {
         }
         for (int r = 0; r < B; ++r) {
             for (int d = 0; d < D; ++d) {
-                double acc = (ab_f[3 * D + d] + d_a[r][3 * G + d / cfg1.conv_group_size]) * y_a[r][d];
-                if (r > 0) acc += (ab_f[2 * D + d] + d_a[r][2 * G + d / cfg1.conv_group_size]) * y_a[r - 1][d];
+                double acc = (ab_f[2 * D + d] + d_a[r][2 * G + d / cfg1.conv_group_size]) * y_a[r][d];
+                if (r > 0) acc += (ab_f[3 * D + d] + d_a[r][3 * G + d / cfg1.conv_group_size]) * y_a[r - 1][d];
                 x[r][d] += acc;
             }
         }
@@ -611,8 +647,8 @@ void test_causal_vs_bidirectional_and_qdim_mismatch() {
             d_m[r] = matvec(u_m[r], mk_f, cfg1.conv_proj_dim(), D);
             std::vector<double> m_in(D, 0.0);
             for (int d = 0; d < D; ++d) {
-                double acc = (mb_f[D + d] + d_m[r][G + d / cfg1.conv_group_size]) * u_m[r][d];
-                if (r > 0) acc += (mb_f[d] + d_m[r][d / cfg1.conv_group_size]) * u_m[r - 1][d];
+                double acc = (mb_f[d] + d_m[r][d / cfg1.conv_group_size]) * u_m[r][d];
+                if (r > 0) acc += (mb_f[D + d] + d_m[r][G + d / cfg1.conv_group_size]) * u_m[r - 1][d];
                 m_in[d] = acc;
             }
             auto gv = matvec(m_in, gp_f, I, D), uv = matvec(m_in, up_f, I, D);
@@ -622,8 +658,8 @@ void test_causal_vs_bidirectional_and_qdim_mismatch() {
         }
         for (int r = 0; r < B; ++r) {
             for (int d = 0; d < D; ++d) {
-                double acc = (mb_f[3 * D + d] + d_m[r][3 * G + d / cfg1.conv_group_size]) * y_m[r][d];
-                if (r > 0) acc += (mb_f[2 * D + d] + d_m[r][2 * G + d / cfg1.conv_group_size]) * y_m[r - 1][d];
+                double acc = (mb_f[2 * D + d] + d_m[r][2 * G + d / cfg1.conv_group_size]) * y_m[r][d];
+                if (r > 0) acc += (mb_f[3 * D + d] + d_m[r][3 * G + d / cfg1.conv_group_size]) * y_m[r - 1][d];
                 x[r][d] += acc;
             }
         }

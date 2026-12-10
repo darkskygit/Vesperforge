@@ -190,8 +190,8 @@ inline Array grouped_conv_apply(const Array& x, const Array& base_kernel, const 
             if (t >= B || d >= D) return;
             const size_t idx = size_t(t) * size_t(D) + size_t(d), kb = size_t(branch * 2) * size_t(D) + size_t(d);
             const size_t db = size_t(t * 2 + branch) * 2u * size_t(G) + size_t(d / CGS);
-            float acc = (float(base[kb + size_t(D)]) + float(delta[db + size_t(G)])) * float(x[idx]);
-            if (t > 0) acc += (float(base[kb]) + float(delta[db])) * float(x[size_t(t - 1) * size_t(D) + size_t(d)]);
+            float acc = (float(base[kb]) + float(delta[db])) * float(x[idx]);
+            if (t > 0) acc += (float(base[kb + size_t(D)]) + float(delta[db + size_t(G)])) * float(x[size_t(t - 1) * size_t(D) + size_t(d)]);
             if (has_res) acc += float(res[idx]);
             out[idx] = T(acc);
             )metal");
@@ -206,10 +206,10 @@ inline Array grouped_conv_apply(const Array& x, const Array& base_kernel, const 
         Array ds = mx::slice(df, {0, branch, tap, 0}, {B, branch + 1, tap + 1, G});
         return mx::add(bs, mx::reshape(mx::broadcast_to(mx::reshape(ds, {B, G, 1}), {B, G, cfg.conv_group_size}), {B, D}));
     };
-    Array out = mx::multiply(tap_w(1), xf);
+    Array out = mx::multiply(tap_w(0), xf);
     if (B > 1) {
         Array prev = mx::concatenate({mx::zeros({1, D}, mx::float32), mx::slice(xf, {0, 0}, {B - 1, D})}, 0);
-        out = mx::add(out, mx::multiply(tap_w(0), prev));
+        out = mx::add(out, mx::multiply(tap_w(1), prev));
     }
     if (residual) out = mx::add(out, mx::astype(*residual, mx::float32));
     return mx::astype(out, x.dtype());
