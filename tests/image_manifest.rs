@@ -351,7 +351,7 @@ fn detects_and_resolves_krea2_diffusers_layouts() {
     assert_eq!(turbo.variant, Krea2Variant::Turbo);
 
     // Explicit --transformer <diffusers/transformer> resolves sibling Diffusers components
-    // even when --model-root is omitted (missing path or an unrelated model directory).
+    // even when --model is omitted (missing path or an unrelated model directory).
     let missing_root = raw.path().join("does-not-exist");
     let unrelated_root = TempDir::new("unrelated-moss-root");
     fs::create_dir_all(unrelated_root.path().join("DiffusionModels")).unwrap();
@@ -455,7 +455,7 @@ fn detects_and_resolves_krea2_single_file_and_split_dirs() {
     assert_eq!(resolved_split.tokenizer, split_tok);
 
     // Explicit --transformer <split_files/diffusion_models/*.safetensors> resolves sibling
-    // components via krea2_search_roots even when --model-root is missing or unrelated.
+    // components via krea2_search_roots even when --model is missing or unrelated.
     let missing_root = split.path().join("does-not-exist");
     let unrelated_root = TempDir::new("krea2-unrelated-single-root");
     fs::create_dir_all(unrelated_root.path().join("DiffusionModels")).unwrap();
@@ -477,7 +477,7 @@ fn detects_and_resolves_krea2_single_file_and_split_dirs() {
         assert_eq!(from_tf.tokenizer, split_tok);
     }
 
-    // Directory-only --model-root must prefer its own checkpoint over a sibling checkpoint in
+    // Directory-only --model must prefer its own checkpoint over a sibling checkpoint in
     // its parent directory (for example, models/turbo/ inside models/ containing Raw weights).
     let nested = TempDir::new("krea2-nested-parent-child");
     let parent_raw = nested.path().join("krea2_raw_bf16.safetensors");
@@ -590,7 +590,7 @@ fn anima_split_files_and_explicit_overrides_ignore_unrelated_root() {
     fs::write(&qtok, "{}").unwrap();
     fs::write(&t5tok, "{}").unwrap();
 
-    // Passing the file inside split_files/diffusion_models/ directly as --model-root must
+    // Passing the file inside split_files/diffusion_models/ directly as --model must
     // peel both diffusion_models and split_files to locate sibling tokenizers and components.
     let resolved = resolve_anima_paths(&tf, None, None, None, None, None).unwrap();
     assert!(!resolved.is_diffusers_layout);
@@ -610,7 +610,7 @@ fn anima_split_files_and_explicit_overrides_ignore_unrelated_root() {
     assert_eq!(via_tf.qwen_tokenizer, qtok);
     assert_eq!(via_tf.t5_tokenizer, t5tok);
 
-    // Passing an explicit Diffusers transformer dir with a non-existent --model-root must still
+    // Passing an explicit Diffusers transformer dir with a non-existent --model must still
     // take the Diffusers layout using the transformer parent as diffusers_root.
     let diff = TempDir::new("anima-diffusers-override");
     for sub in ["transformer", "text_encoder", "text_conditioner", "vae", "tokenizer", "t5_tokenizer"] {

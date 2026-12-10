@@ -43,9 +43,9 @@ const HELP: &str =
     "Usage: vesperforge-image (-p TEXT | --prompt-file PATH) (-o IMAGE.png | --queue FILE) [OPTIONS]
 
 Auto-detects MOSS-Image, MiniMax-H3-Image, Anima and Krea 2 checkpoints from
---model / --model-root or component paths. Reads non-empty stdin when piped without --prompt.
+--model or component paths. Reads non-empty stdin when piped without --prompt.
 
-  -m, --model, --model-root PATH  Model root directory or single-file checkpoint (default: ~/models/MOSS-Image)
+  -m, --model PATH         Model root directory or single-file checkpoint (default: ~/models/MOSS-Image)
   --transformer PATH       Denoiser file (MOSS, Anima, Krea 2) or Diffusers transformer dir (H3, Anima, Krea 2)
   --text-encoder PATH      Text encoder file (MOSS, Anima, Krea 2) or Diffusers text_encoder dir (H3, Anima, Krea 2)
   --vae PATH               VAE weights file (MOSS, Anima, Krea 2) or Diffusers vae dir (H3, Anima, Krea 2)
@@ -80,7 +80,6 @@ Auto-detects MOSS-Image, MiniMax-H3-Image, Anima and Krea 2 checkpoints from
   -f, --overwrite          Overwrite an existing --output file
   --no-metadata            Omit PNG iTXt generation metadata chunk
   --dry-run                Validate options and return token IDs plus the sigma schedule
-  --json                   Emit JSON output (enabled by default for compatibility)
   -q, --quiet              Suppress non-fatal warnings on stderr
   -h, --help               Print this help
   -V, --version            Print version
@@ -498,7 +497,7 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
                 no_value()?;
                 return Ok(Command::Version);
             }
-            "-m" | "--model" | "--model-root" => options.root = Some(PathBuf::from(value()?)),
+            "-m" | "--model" => options.root = Some(PathBuf::from(value()?)),
             "--transformer" => options.transformer = Some(PathBuf::from(value()?)),
             "--text-encoder" => options.text_encoder = Some(PathBuf::from(value()?)),
             "--tokenizer" => options.tokenizer = Some(PathBuf::from(value()?)),
@@ -582,9 +581,6 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
             "--dry-run" => {
                 no_value()?;
                 options.dry_run = true;
-            }
-            "--json" => {
-                no_value()?;
             }
             "-q" | "--quiet" => {
                 no_value()?;
@@ -1705,7 +1701,7 @@ fn resolve_model_root(explicit: Option<&Path>) -> Result<PathBuf> {
             Ok(root.to_path_buf())
         }
         None => Ok(
-            PathBuf::from(env::var_os("HOME").ok_or("Set HOME or pass --model-root")?)
+            PathBuf::from(env::var_os("HOME").ok_or("Set HOME or pass --model")?)
                 .join("models/MOSS-Image"),
         ),
     }
@@ -1865,7 +1861,7 @@ mod tests {
     fn parses_h3_noise_and_dump_stages_and_rejects_cross_model_flags() {
         let opts = parse(
             [
-                "--model-root",
+                "--model",
                 "/tmp/MiniMax-H3-Image",
                 "--prompt",
                 "test",
@@ -2010,7 +2006,7 @@ mod tests {
     fn parses_anima_flags_and_rejects_cross_model_flags() {
         let opts = parse(
             [
-                "--model-root",
+                "--model",
                 "/tmp/Anima-Base-v1.0-Diffusers",
                 "--t5-tokenizer",
                 "/tmp/t5_tokenizer/tokenizer.json",
@@ -2086,7 +2082,7 @@ mod tests {
     fn parses_krea2_flags_and_rejects_cross_model_flags() {
         let opts = parse(
             [
-                "--model-root",
+                "--model",
                 "/tmp/Krea-2",
                 "--variant",
                 "turbo",
@@ -2334,7 +2330,6 @@ mod tests {
                 "--prompt=a glowing lantern",
                 "--output=/tmp/out.png",
                 "--seed=random",
-                "--json",
                 "--no-metadata",
                 "-q",
             ]
@@ -2355,11 +2350,13 @@ mod tests {
         assert_eq!(default_opts.root.as_deref(), Some(Path::new("/tmp/short")));
         assert_eq!(default_opts.seed, None);
 
-        // Prompt conflict and boolean =value rejection.
+        // Prompt conflict, boolean =value rejection and removed aliases.
         assert!(
             parse(["--prompt=hi", "--prompt-file=p.txt"].map(OsString::from)).is_err()
         );
-        assert!(parse(["--json=true", "-p", "hi"].map(OsString::from)).is_err());
+        assert!(parse(["--no-metadata=true", "-p", "hi"].map(OsString::from)).is_err());
+        assert!(parse(["--model-root", "/tmp/model", "-p", "hi"].map(OsString::from)).is_err());
+        assert!(parse(["--json", "-p", "hi"].map(OsString::from)).is_err());
 
         // Non-TTY stdin reads prompt automatically when --prompt is absent.
         let bare = parse(["-o", "out.png"].map(OsString::from)).unwrap().unwrap();

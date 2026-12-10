@@ -71,8 +71,7 @@ fn io_pool_threads_from_env() -> usize {
 }
 
 /// Streaming policy selected by `VESPERFORGE_ENGRAM_STREAM=auto|always|never`
-/// (default `auto`). When unset, explicit legacy `VESPERFORGE_FLASH_PLE_MMAP`
-/// or `VESPERFORGE_GLM_MMAP_EMBED` (`1` or `0`) overrides the default.
+/// (default `auto`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamMode {
     Auto,
@@ -81,15 +80,12 @@ pub(crate) enum StreamMode {
 }
 
 impl StreamMode {
-    pub(crate) fn from_env(legacy_env: Option<&OsStr>) -> Self {
-        Self::parse(
-            std::env::var_os("VESPERFORGE_ENGRAM_STREAM").as_deref(),
-            legacy_env,
-        )
+    pub(crate) fn from_env() -> Self {
+        Self::parse(std::env::var_os("VESPERFORGE_ENGRAM_STREAM").as_deref())
     }
 
-    pub(crate) fn parse(primary: Option<&OsStr>, legacy: Option<&OsStr>) -> Self {
-        if let Some(value) = primary.and_then(OsStr::to_str) {
+    pub(crate) fn parse(value: Option<&OsStr>) -> Self {
+        if let Some(value) = value.and_then(OsStr::to_str) {
             if value.eq_ignore_ascii_case("always") || value == "1" {
                 return Self::Always;
             }
@@ -99,15 +95,6 @@ impl StreamMode {
             if value.eq_ignore_ascii_case("auto") {
                 return Self::Auto;
             }
-        }
-        if let Some(value) = legacy {
-            return if value == "1" {
-                Self::Always
-            } else if value == "0" {
-                Self::Never
-            } else {
-                Self::Auto
-            };
         }
         Self::Auto
     }
@@ -3053,24 +3040,13 @@ mod tests {
     }
 
     #[test]
-    fn env_parsing_handles_primary_and_legacy_overrides() {
-        assert_eq!(StreamMode::parse(None, None), StreamMode::Auto);
-        assert_eq!(
-            StreamMode::parse(Some(OsStr::new("always")), Some(OsStr::new("0"))),
-            StreamMode::Always
-        );
-        assert_eq!(
-            StreamMode::parse(Some(OsStr::new("never")), Some(OsStr::new("1"))),
-            StreamMode::Never
-        );
-        assert_eq!(
-            StreamMode::parse(None, Some(OsStr::new("1"))),
-            StreamMode::Always
-        );
-        assert_eq!(
-            StreamMode::parse(None, Some(OsStr::new("0"))),
-            StreamMode::Never
-        );
+    fn env_parsing_handles_stream_modes() {
+        assert_eq!(StreamMode::parse(None), StreamMode::Auto);
+        assert_eq!(StreamMode::parse(Some(OsStr::new("auto"))), StreamMode::Auto);
+        assert_eq!(StreamMode::parse(Some(OsStr::new("always"))), StreamMode::Always);
+        assert_eq!(StreamMode::parse(Some(OsStr::new("1"))), StreamMode::Always);
+        assert_eq!(StreamMode::parse(Some(OsStr::new("never"))), StreamMode::Never);
+        assert_eq!(StreamMode::parse(Some(OsStr::new("0"))), StreamMode::Never);
         assert_eq!(parse_cache_limit_bytes(None, 256), 256 << 20);
         assert_eq!(parse_cache_limit_bytes(Some(OsStr::new("12")), 256), 12 << 20);
         assert_eq!(parse_cache_limit_bytes(Some(OsStr::new("0")), 256), 0);

@@ -346,7 +346,6 @@ pub struct DraftMemoryBudget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExternalDraftReceipt {
     pub enabled: bool,
-    #[serde(default = "default_external_draft_kind")]
     pub kind: String,
     pub architecture: String,
     pub repo_or_path: String,
@@ -357,37 +356,19 @@ pub struct ExternalDraftReceipt {
     pub resident_bytes: u64,
     pub block_size: usize,
     pub verify_steps: u64,
-    #[serde(default)]
     pub draft_tokens: u64,
-    #[serde(default)]
     pub accepted: u64,
     pub committed_tokens: u64,
     pub mean_acceptance_length: f64,
-    #[serde(default)]
     pub sentinel_disabled_steps: u64,
     pub lossless_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_plan: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verify_plan_bits: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output_hash_version: Option<u32>,
+    pub verify_plan_bits: u32,
+    pub output_hash_version: u32,
     pub output_tokens_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_output_tokens_sha256: Option<String>,
-}
-
-fn default_external_draft_kind() -> String {
-    "dflash2".to_string()
-}
-
-/// Hash a flat token sequence in the legacy receipt format.
-pub fn hash_output_tokens_sha256(tokens: &[u32]) -> String {
-    let mut hasher = Sha256::new();
-    for &token in tokens {
-        hasher.update(&token.to_le_bytes());
-    }
-    hex_sha256(&hasher.finalize())
 }
 
 /// Hash output streams in admission order, including each stream's sequence and token count.
@@ -440,7 +421,7 @@ impl ExternalDraftReceipt {
         };
         Self {
             enabled: true,
-            kind: default_external_draft_kind(),
+            kind: "dflash2".to_string(),
             architecture: manifest.config.architecture.clone(),
             repo_or_path: manifest.dir.display().to_string(),
             safetensors_sha256: manifest.safetensors_sha256.clone().unwrap_or_default(),
@@ -458,8 +439,8 @@ impl ExternalDraftReceipt {
             lossless_mode: lossless_mode.into(),
             verify_plan: (!decode_plan.is_exact())
                 .then(|| format!("{:#x} ({})", decode_plan.bits(), decode_plan.names().join("|"))),
-            verify_plan_bits: Some(decode_plan.bits()),
-            output_hash_version: Some(2),
+            verify_plan_bits: decode_plan.bits(),
+            output_hash_version: 2,
             output_tokens_sha256: output_streams_sha256(output_streams),
             baseline_output_tokens_sha256: None,
         }
@@ -1428,33 +1409,14 @@ mod tests {
             sentinel_disabled_steps: 0,
             lossless_mode: "greedy_0ulp_certified".into(),
             verify_plan: None,
-            verify_plan_bits: Some(0),
-            output_hash_version: Some(2),
+            verify_plan_bits: 0,
+            output_hash_version: 2,
             output_tokens_sha256: output_streams_sha256(&[(0, &[10, 20, 30])]),
             baseline_output_tokens_sha256: Some(output_streams_sha256(&[(0, &[10, 20, 30])])),
         };
         let encoded = serde_json::to_string(&receipt).unwrap();
         let decoded: ExternalDraftReceipt = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, receipt);
-
-        let mut old_val = serde_json::to_value(&receipt).unwrap();
-        let obj = old_val.as_object_mut().unwrap();
-        obj.remove("verify_plan_bits");
-        obj.remove("output_hash_version");
-        obj.insert("output_tokens_sha256".into(), json!(hash_output_tokens_sha256(&[10, 20, 30])));
-        obj.remove("baseline_output_tokens_sha256");
-        obj.remove("kind");
-        obj.remove("draft_tokens");
-        obj.remove("accepted");
-        obj.remove("sentinel_disabled_steps");
-        let compat: ExternalDraftReceipt = serde_json::from_value(old_val).unwrap();
-        assert_eq!(compat.verify_plan_bits, None);
-        assert_eq!(compat.output_hash_version, None);
-        assert_eq!(compat.baseline_output_tokens_sha256, None);
-        assert_eq!(compat.kind, "dflash2");
-        assert_eq!(compat.draft_tokens, 0);
-        assert_eq!(compat.accepted, 0);
-        assert_eq!(compat.sentinel_disabled_steps, 0);
     }
 
     #[test]

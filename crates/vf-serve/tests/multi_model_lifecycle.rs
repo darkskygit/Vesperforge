@@ -992,7 +992,7 @@ fn scenario_5_random_cancel_grow_race_and_external_os_pressure() {
 
 // ---------------------------------------------------------------------------
 // Scenario 6: End-to-end HTTP + WS + SQLite + disk RegionKey refresh + control
-// plane (/v1/models, /load, /unload, 409 model_busy) + legacy config error +
+// plane (/v1/models, /load, /unload, 409 model_busy) + unknown config key rejection +
 // gen->upscale bounded handoff_bytes pool.
 
 struct MultiTextBackend {
@@ -1158,10 +1158,10 @@ impl ModelLoader for MockMultiLoader {
 
 #[tokio::test]
 async fn scenario_6_disk_region_refresh_control_plane_ws_switch_and_handoff() {
-    // 1. Verify legacy TOML keys produce a clear migration error.
+    // 1. Verify removed top-level TOML keys are rejected as unknown fields.
     let err = Config::parse_toml("[text_model]\nid = \"old\"\n").unwrap_err();
     assert_eq!(err.code, "invalid_config");
-    assert!(err.message.contains("[models.<id>]"));
+    assert!(err.message.contains("text_model"), "{}", err.message);
 
     // 2. Verify bounded gen -> upscale HandoffPool backpressure with zero deadlock.
     let mut handoff = HandoffPool::new(24 * MIB);

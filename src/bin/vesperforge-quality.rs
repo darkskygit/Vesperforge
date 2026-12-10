@@ -11,7 +11,7 @@ use serde_json::json;
 use vesperforge::text::TextModel;
 
 const MAX_OUTPUT_TOKENS: usize = 1408;
-const WIRED_USAGE: &str = "Use --wired-gib N to set the Metal wired budget in GiB. --glm-wired-gib is an alias.";
+const WIRED_USAGE: &str = "Use --wired-gib N to set the Metal wired budget in GiB.";
 
 unsafe extern "C" {
     fn vf_bench_set_cache_limit(bytes: u64) -> bool;
@@ -82,7 +82,7 @@ fn run() -> Result<(), &'static str> {
                 Some(parse_cache(decode, 131_072)? << 20), None,
             )
         }
-        [mode, model, limit, flag, value] if flag == "--wired-gib" || flag == "--glm-wired-gib" => {
+        [mode, model, limit, flag, value] if flag == "--wired-gib" => {
             let gib = value.to_str()
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n > 0 && n.checked_mul(1 << 30).is_some())

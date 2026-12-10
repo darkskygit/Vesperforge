@@ -49,7 +49,7 @@ requires the previous readers to reach their completion fences.
 
 The implementation is AGPL-3.0-only. Checkpoint and adapter weights retain
 their own distribution terms. The standalone `vesperforge-image` CLI accepts
-`-m` / `--model` / `--model-root`, `-p` / `--prompt-file` / piped stdin, `-o`,
+`-m` / `--model`, `-p` / `--prompt-file` / piped stdin, `-o`,
 `--flag=value`, `--seed N|random` (default `42`), `--no-metadata` (disabling the
 embedded PNG `iTXt` chunk under keyword `vesperforge`), `-q` / `--quiet`, warns
 when Anima (`512` tokens) or Krea 2 (`473` user tokens) truncates a prompt or

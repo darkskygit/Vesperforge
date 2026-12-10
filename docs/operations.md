@@ -110,7 +110,7 @@ resident. A GGUF conversion cache built in streaming mode holds the trunk
 and still needs the original GGUF files for table reads.
 
 Use `--wired-gib N` to set a process-local Metal wired budget in GiB for
-text models. `--glm-wired-gib` remains an alias. Automatic sizing accounts
+text models. Automatic sizing accounts
 for resident weights after streaming and keeps the family defaults when
 they fit. The smaller-host fallback caps the wired pool at 13/16 of
 physical RAM and leaves a host reserve based on the Metal working set.

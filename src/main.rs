@@ -51,7 +51,7 @@ Options:
       --hide-thinking    Hide reasoning tokens on stdout in --prompt runs
   -q, --quiet            Suppress non-error status and note lines on stderr
       --glm-sparse-nax   Enable GLM long indexed NAX prefill (default for GLM under --precision auto)
-      --wired-gib N      Process-local Metal wired limit in GiB (--glm-wired-gib is an alias)
+      --wired-gib N      Process-local Metal wired limit in GiB
       --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
       --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
       --thinking         Enable the checkpoint's reasoning mode
@@ -468,7 +468,7 @@ fn parse_args_with_env(
                 reject_inline(inline)?;
                 glm_sparse_nax = true;
             }
-            "--wired-gib" | "--glm-wired-gib" => {
+            "--wired-gib" => {
                 wired_gib = Some(
                     text()?
                         .parse::<u64>()
@@ -1821,18 +1821,15 @@ mod batch_cli_tests {
         assert!(parse(&["--prompt", "hello", "--streams", "2"]).is_err());
         assert!(parse(&["--requests", "-", "--image", "photo.png"]).is_err());
         let Command::Batch(glm) = parse(&[
-            "--requests", "-", "--streams", "2", "--glm-wired-gib", "184", "--glm-sparse-nax",
+            "--requests", "-", "--streams", "2", "--wired-gib", "184", "--glm-sparse-nax",
         ]).unwrap() else {
             panic!("expected GLM batch options");
         };
-        let Command::Batch(generic) = parse(&["--requests", "-", "--streams", "2", "--wired-gib", "184"]).unwrap() else {
-            panic!("expected batch options");
-        };
-        assert_eq!(generic.wired_gib, glm.wired_gib);
         assert_eq!(glm.wired_gib, Some(184));
         assert!(glm.glm_sparse_nax);
         assert!(!options.glm_sparse_nax);
-        assert!(parse(&["--requests", "-", "--glm-wired-gib", "0"]).is_err());
+        assert!(parse(&["--requests", "-", "--wired-gib", "0"]).is_err());
+        assert!(parse(&["--requests", "-", "--glm-wired-gib", "184"]).is_err());
         assert_eq!(options.precision, PrecisionMode::Auto);
         let Command::Batch(exact) = parse(&["--requests", "-", "--precision", "exact"]).unwrap() else {
             panic!("expected batch mode");
@@ -1887,7 +1884,7 @@ mod batch_cli_tests {
         assert!(parse(&["--requests", "-", "--mtp-probe"]).is_err());
         assert!(parse(&["--prompt", "hello", "--image", "photo.png", "--mtp"]).is_err());
         let Command::Run(glm_mtp) = parse(&[
-            "--prompt", "hello", "--glm-wired-gib", "192", "--glm-sparse-nax", "--mtp",
+            "--prompt", "hello", "--wired-gib", "192", "--glm-sparse-nax", "--mtp",
         ]).unwrap() else {
             panic!("expected GLM single chat with MTP");
         };
@@ -1895,7 +1892,7 @@ mod batch_cli_tests {
         assert!(glm_mtp.glm_sparse_nax);
         assert_eq!(glm_mtp.wired_gib, Some(192));
         let Command::Batch(glm_batch_mtp) = parse(&[
-            "--requests", "-", "--streams", "4", "--glm-wired-gib", "192",
+            "--requests", "-", "--streams", "4", "--wired-gib", "192",
             "--glm-sparse-nax", "--mtp",
         ]).unwrap() else {
             panic!("expected GLM batch with MTP");

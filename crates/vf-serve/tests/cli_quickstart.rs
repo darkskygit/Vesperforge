@@ -32,9 +32,19 @@ fn startup_errors_report_usage_config_and_token_failures() {
         (&["--config=missing.toml"][..], 1, "missing.toml"),
         (&["--config=invalid.toml"][..], 1, "invalid.toml"),
         (
-            &["--model=x", "--api-key-env=VF_QUICKSTART_MISSING_TOKEN"][..],
+            &["--model=x", "--bearer-token-env=VF_QUICKSTART_MISSING_TOKEN"][..],
             1,
             "VF_QUICKSTART_MISSING_TOKEN",
+        ),
+        (
+            &["--model=x", "--api-key-env=VF_QUICKSTART_MISSING_TOKEN"][..],
+            2,
+            "Unknown option --api-key-env",
+        ),
+        (
+            &["--model=x", "--context-store-dir=cache"][..],
+            2,
+            "Unknown option --context-store-dir",
         ),
         (
             &["-m=x", "--host", "0.0.0.0"][..],

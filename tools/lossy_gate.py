@@ -501,7 +501,7 @@ def main(argv=None):
     run.add_argument("--draft-quant", choices=("q4", "q8", "bf16"), default="q4")
     run.add_argument("--dflash-block-rows", type=int, choices=range(2, 9))
     run.add_argument("--glm-sparse-nax", action="store_true")
-    run.add_argument("--glm-wired-gib", type=int)
+    run.add_argument("--wired-gib", type=int)
     run.add_argument("--mlx-cache-gib", type=int)
     args = parser.parse_args(argv)
 
@@ -515,8 +515,8 @@ def main(argv=None):
         suite_bytes = Path(args.suite).read_bytes()
         probes = probes_from_suite(json.loads(suite_bytes))
         extra = ["--glm-sparse-nax"] if args.glm_sparse_nax else []
-        if args.glm_wired_gib is not None:
-            extra.extend(["--glm-wired-gib", str(args.glm_wired_gib)])
+        if args.wired_gib is not None:
+            extra.extend(["--wired-gib", str(args.wired_gib)])
         if args.mlx_cache_gib is not None:
             extra.extend(["--mlx-cache-gib", str(args.mlx_cache_gib)])
         if args.draft_model is not None:

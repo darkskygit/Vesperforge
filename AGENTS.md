@@ -74,6 +74,8 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   default reaches. Do not keep dead code for later.
 - Fix the structure, not the symptom. Prefer a smaller design over a new layer. Do not stack fallbacks or workarounds.
 - Do not add reserved fields, unused interfaces or fallback branches that hide an error.
+- Make a clean breaking change when renaming or refactoring a CLI flag, environment variable or internal interface, and
+  delete the old name instead of keeping an alias or compatibility shim.
 
 ### Concurrency and unified memory
 

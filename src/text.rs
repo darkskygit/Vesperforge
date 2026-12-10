@@ -1848,7 +1848,7 @@ impl TextModel {
             ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
-            stream_mode: StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()),
+            stream_mode: StreamMode::from_env(),
             low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
@@ -2427,7 +2427,7 @@ impl TextModel {
             ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
-            stream_mode: StreamMode::from_env(env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref()),
+            stream_mode: StreamMode::from_env(),
             low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
@@ -6499,22 +6499,16 @@ pub(crate) fn weight_stream_plan(
     if gguf::is_gguf(path) {
         let checkpoint = gguf::Checkpoint::open(path)?;
         let mtp = resolves_mtp(path, &checkpoint.config()?, load, Some(&checkpoint));
-        let mode = embedding_stream_mode(checkpoint.is_glm());
-        return Ok((checkpoint.resident_bytes_for(mtp)?, checkpoint.streamable_table_bytes().resident, mode));
+        return Ok((
+            checkpoint.resident_bytes_for(mtp)?,
+            checkpoint.streamable_table_bytes().resident,
+            StreamMode::from_env(),
+        ));
     }
     let raw: serde_json::Value = read_json(&path.join("config.json"))?;
     let mtp = resolves_mtp(path, &raw, load, None);
-    let mode = embedding_stream_mode(raw["model_type"] == "glm5_next");
     let total = safetensors_checkpoint_bytes(path, &raw, &*checkpoint_accepts(&raw, mtp))?;
-    Ok((total, streamable_table_bytes(path), mode))
-}
-
-pub(crate) fn embedding_stream_mode(glm: bool) -> StreamMode {
-    StreamMode::from_env(env::var_os(if glm {
-        "VESPERFORGE_GLM_MMAP_EMBED"
-    } else {
-        "VESPERFORGE_FLASH_PLE_MMAP"
-    }).as_deref())
+    Ok((total, streamable_table_bytes(path), StreamMode::from_env()))
 }
 
 fn record_ple_load(
@@ -6569,20 +6563,15 @@ fn check_resident_fits_host(
 /// Bytes of checkpoint tables that may stream from disk instead of staying resident in RAM.
 /// Used to bound pre-load startup admission without falsely rejecting streaming hosts.
 pub fn streamable_table_bytes(path: &Path) -> u64 {
-    streamable_table_bytes_with_mode(
-        path,
-        StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()),
-        StreamMode::from_env(env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref()),
-    )
+    streamable_table_bytes_with_mode(path, StreamMode::from_env())
 }
 
 fn streamable_table_bytes_with_mode(
     path: &Path,
-    ple_mode: StreamMode,
-    glm_mode: StreamMode,
+    mode: StreamMode,
 ) -> u64 {
     if gguf::is_gguf(path) {
-        if ple_mode == StreamMode::Never {
+        if mode == StreamMode::Never {
             return 0;
         }
         return gguf::Checkpoint::open(path)
@@ -6597,10 +6586,10 @@ fn streamable_table_bytes_with_mode(
     if quant.source.needs_conversion() {
         return 0;
     }
+    if mode == StreamMode::Never {
+        return 0;
+    }
     if raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next") {
-        if glm_mode == StreamMode::Never {
-            return 0;
-        }
         let Ok((_, shards)) = read_index_file(path, glm_embed::is_tensor) else {
             return 0;
         };
@@ -6608,9 +6597,6 @@ fn streamable_table_bytes_with_mode(
             .ok()
             .flatten()
             .map_or(0, |(_, bytes)| bytes.resident);
-    }
-    if ple_mode == StreamMode::Never {
-        return 0;
     }
     let Ok(cfg) = serde_json::from_value::<Config>(raw) else {
         return 0;
@@ -9501,13 +9487,13 @@ mod tests {
         let (_, q4_shards) = read_index_file(&q4_idx_dir.0, is_text_tensor).unwrap();
         let (_, _, q4_loader_bytes) = ple::load_indexed(&q4_ple, &q4_shards, 0, PinnedShard::open).unwrap().unwrap();
         assert_eq!(q4_loader_bytes.resident, q4_data_bytes);
-        assert_eq!(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Auto, StreamMode::Auto), q4_data_bytes);
-        assert_eq!(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Always, StreamMode::Always), q4_data_bytes);
-        assert_eq!(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Never, StreamMode::Never), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Auto), q4_data_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Always), q4_data_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Never), 0);
         // vf-serve native.rs:363,399,466 reconciliation
         let q4_file_bytes = fs::metadata(q4_idx_dir.0.join("part.safetensors")).unwrap().len();
         assert_eq!(
-            q4_file_bytes.saturating_sub(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Always, StreamMode::Always)),
+            q4_file_bytes.saturating_sub(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Always)),
             q4_file_bytes.saturating_sub(q4_loader_bytes.resident),
         );
 
@@ -9518,20 +9504,20 @@ mod tests {
         write_safetensors_sparse(&single_shard, &q4_refs);
         let (_, _, _, single_bytes) = ple::load_single(&q4_ple, &PinnedShard::open(&single_shard).unwrap(), 0).unwrap().unwrap();
         assert_eq!(single_bytes.resident, q4_data_bytes);
-        assert_eq!(streamable_table_bytes_with_mode(&q4_single_dir.0, StreamMode::Auto, StreamMode::Auto), q4_data_bytes);
-        assert_eq!(streamable_table_bytes_with_mode(&q4_single_dir.0, StreamMode::Never, StreamMode::Never), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_single_dir.0, StreamMode::Auto), q4_data_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_single_dir.0, StreamMode::Never), 0);
         // Truncated shard: loader errors while estimator returns 0.
         let shard_len = fs::metadata(&single_shard).unwrap().len();
         fs::OpenOptions::new().write(true).open(&single_shard).unwrap().set_len(shard_len - 1).unwrap();
         assert!(ple::load_single(&q4_ple, &PinnedShard::open(&single_shard).unwrap(), 0).is_err());
-        assert_eq!(streamable_table_bytes_with_mode(&q4_single_dir.0, StreamMode::Auto, StreamMode::Auto), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_single_dir.0, StreamMode::Auto), 0);
 
         // 1c. Conversion source (fp8) -> 0.
         let fp8_dir = TempDir::new("fp8");
         let mut fp8_raw = q4_uniform.clone();
         fp8_raw["quantization_config"] = serde_json::json!({"quant_method": "fp8"});
         fs::write(fp8_dir.0.join("config.json"), serde_json::to_vec(&fp8_raw).unwrap()).unwrap();
-        assert_eq!(streamable_table_bytes_with_mode(&fp8_dir.0, StreamMode::Always, StreamMode::Always), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&fp8_dir.0, StreamMode::Always), 0);
 
         // 1d. Dense27B -> 0.
         let dense_dir = TempDir::new("dense27");
@@ -9553,7 +9539,7 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         fs::write(dense_dir.0.join("config.json"), serde_json::to_vec(&dense_raw).unwrap()).unwrap();
-        assert_eq!(streamable_table_bytes_with_mode(&dense_dir.0, StreamMode::Always, StreamMode::Always), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&dense_dir.0, StreamMode::Always), 0);
 
         // 2. Flash-Next indexed SafeTensors (width 160).
         let fn_dir = TempDir::new("flash-next");
@@ -9597,7 +9583,7 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({"weight_map": fn_wmap})).unwrap(),
         )
         .unwrap();
-        assert_eq!(streamable_table_bytes_with_mode(&fn_dir.0, StreamMode::Auto, StreamMode::Auto), fn_data_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&fn_dir.0, StreamMode::Auto), fn_data_bytes);
 
         // 3. GLM-5.3 3-component affine64 Q8 + missing component + wrong quant + bad offset.
         let glm_dir = TempDir::new("glm53");
@@ -9626,9 +9612,9 @@ mod tests {
         let (_, glm_shards) = read_index_file(&glm_dir.0, glm_embed::is_tensor).unwrap();
         let (_, glm_loader_bytes) = glm_embed::load_indexed(&glm_quant, &glm_shards, PinnedShard::open).unwrap().unwrap();
         assert_eq!(glm_loader_bytes.resident, glm_bytes);
-        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Auto), glm_bytes);
-        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Never), 0);
-        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Never, StreamMode::Always), glm_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto), glm_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Never), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Always), glm_bytes);
         // Wrong quant (Q4 instead of Q8) -> 0.
         fs::write(
             glm_dir.0.join("config.json"),
@@ -9637,7 +9623,7 @@ mod tests {
                 "quantization": {"group_size": 64, "bits": 4, "mode": "affine"}
             })).unwrap(),
         ).unwrap();
-        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Always), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Always), 0);
         // Missing 1 of 3 components -> 0.
         fs::write(glm_dir.0.join("config.json"), serde_json::to_vec(&glm_cfg).unwrap()).unwrap();
         fs::write(
@@ -9649,13 +9635,13 @@ mod tests {
                 }
             })).unwrap(),
         ).unwrap();
-        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Always), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Always), 0);
         // Restored index + truncated shard -> estimator 0, loader Err.
         fs::write(glm_dir.0.join("model.safetensors.index.json"), serde_json::to_vec(&glm_wmap).unwrap()).unwrap();
         let glm_len = fs::metadata(glm_dir.0.join("glm.safetensors")).unwrap().len();
         fs::OpenOptions::new().write(true).open(glm_dir.0.join("glm.safetensors")).unwrap().set_len(glm_len - 1).unwrap();
         assert!(glm_embed::load_indexed(&glm_quant, &glm_shards, PinnedShard::open).is_err());
-        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Always), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Always), 0);
 
         // 4. GGUF: supported encodings, unsupported encoding and invalid geometry.
         let gguf_dir = TempDir::new("gguf");
@@ -9664,10 +9650,10 @@ mod tests {
         let iq4_cp = gguf::Checkpoint::open(&iq4_path).unwrap();
         let (_, iq4_desc) = iq4_cp.prepare_ple_stream().unwrap().unwrap();
         assert_eq!(iq4_desc.resident, iq4_bytes);
-        assert_eq!(streamable_table_bytes_with_mode(&iq4_path, StreamMode::Auto, StreamMode::Auto), iq4_bytes);
-        assert_eq!(streamable_table_bytes_with_mode(&iq4_path, StreamMode::Never, StreamMode::Auto), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&iq4_path, StreamMode::Auto), iq4_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&iq4_path, StreamMode::Never), 0);
         assert_eq!(
-            iq4_cp.resident_bytes().saturating_sub(streamable_table_bytes_with_mode(&iq4_path, StreamMode::Always, StreamMode::Auto)),
+            iq4_cp.resident_bytes().saturating_sub(streamable_table_bytes_with_mode(&iq4_path, StreamMode::Always)),
             iq4_cp.resident_bytes().saturating_sub(iq4_desc.resident),
         );
 
@@ -9678,18 +9664,18 @@ mod tests {
             let (_, desc) = cp.prepare_ple_stream().unwrap().unwrap();
             assert_eq!(desc.disk, 256 * 128 * 2);
             assert_eq!(desc.resident, bytes);
-            assert_eq!(streamable_table_bytes_with_mode(&path, StreamMode::Auto, StreamMode::Auto), bytes);
-            assert_eq!(streamable_table_bytes_with_mode(&path, StreamMode::Never, StreamMode::Auto), 0);
+            assert_eq!(streamable_table_bytes_with_mode(&path, StreamMode::Auto), bytes);
+            assert_eq!(streamable_table_bytes_with_mode(&path, StreamMode::Never), 0);
         }
         let unsupported = gguf_dir.0.join("f32.gguf");
         write_gguf_ple(&unsupported, "qwen4exp", 128, 2048, 0, 256);
         assert!(gguf::Checkpoint::open(&unsupported).unwrap().prepare_ple_stream().unwrap().is_none());
-        assert_eq!(streamable_table_bytes_with_mode(&unsupported, StreamMode::Always, StreamMode::Auto), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&unsupported, StreamMode::Always), 0);
 
         let bad_gguf = gguf_dir.0.join("bad.gguf");
         write_gguf_ple(&bad_gguf, "qwen4exp", 128, 2048, 20, 255);
         assert!(gguf::Checkpoint::open(&bad_gguf).unwrap().prepare_ple_stream().is_err());
-        assert_eq!(streamable_table_bytes_with_mode(&bad_gguf, StreamMode::Auto, StreamMode::Auto), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&bad_gguf, StreamMode::Auto), 0);
     }
 
     #[test]

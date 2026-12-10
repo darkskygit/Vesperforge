@@ -350,28 +350,8 @@ pub(crate) fn valid_authority(raw: &str) -> bool {
     })
 }
 
-const LEGACY_KEYS: &[&str] = &["text_model", "image_model", "upscale_models"];
-
 impl Config {
     pub fn parse_toml(raw: &str) -> Result<Self> {
-        let value: toml::Value = toml::from_str(raw)
-            .map_err(|err| Fault::new("invalid_config", format!("Invalid TOML configuration: {err}")))?;
-        if let Some(table) = value.as_table() {
-            let legacy: Vec<&str> = LEGACY_KEYS
-                .iter()
-                .copied()
-                .filter(|key| table.contains_key(*key))
-                .collect();
-            if !legacy.is_empty() {
-                return Err(Fault::new(
-                    "invalid_config",
-                    format!(
-                        "Removed legacy config key(s): {}. Migrate entries to [models.<id>] and [defaults].",
-                        legacy.join(", ")
-                    ),
-                ));
-            }
-        }
         toml::from_str(raw)
             .map_err(|err| Fault::new("invalid_config", format!("Invalid configuration: {err}")))
     }
@@ -650,15 +630,15 @@ kind = "moss-image""#,
     }
 
     #[test]
-    fn legacy_keys_produce_migration_error() {
-        for legacy in [
-            "[text_model]\nid = \"a\"\ncheckpoint = \"/tmp\"\nlane_base_bytes = 1\nlane_bytes_per_token = 1\n",
-            "[image_model]\nid = \"b\"\ntransformer = \"/t\"\ntext_encoder = \"/e\"\nvae = \"/v\"\ntokenizer = \"/k\"\n",
-            "[upscale_models]\nx4 = \"/tmp/u.safetensors\"\n",
+    fn unknown_config_keys_are_rejected() {
+        for (key, removed) in [
+            ("text_model", "[text_model]\nid = \"a\"\ncheckpoint = \"/tmp\"\nlane_base_bytes = 1\nlane_bytes_per_token = 1\n"),
+            ("image_model", "[image_model]\nid = \"b\"\ntransformer = \"/t\"\ntext_encoder = \"/e\"\nvae = \"/v\"\ntokenizer = \"/k\"\n"),
+            ("upscale_models", "[upscale_models]\nx4 = \"/tmp/u.safetensors\"\n"),
         ] {
-            let err = Config::parse_toml(legacy).unwrap_err();
+            let err = Config::parse_toml(removed).unwrap_err();
             assert_eq!(err.code, "invalid_config");
-            assert!(err.message.contains("[models.<id>]"));
+            assert!(err.message.contains(key), "{}", err.message);
         }
     }
 

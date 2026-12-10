@@ -32,10 +32,10 @@ const USAGE: &str = "Usage: vesperforge-serve [--config PATH | --model PATH] [OP
       --listen ADDR                    Set the listening IP and port
       --host IP                        Override the listening IP
       --port PORT                      Override the listening port
-      --bearer-token-env ENV           Read the token from ENV (--api-key-env)
+      --bearer-token-env ENV           Read the token from ENV
       --precision MODE                 auto or exact
       --database PATH                  Set the SQLite path in model mode
-      --context-cache DIR              Set the cache directory (--context-store-dir)
+      --context-cache DIR              Set the cache directory
       --context-cache-max-gib N        Enable cache collection above N GiB
   -h, --help                           Print help
   -V, --version                        Print the version";
@@ -103,8 +103,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
             "--port" => {
                 opts.port = Some(text()?.parse().map_err(|_| "--port requires a number from 0 to 65535")?);
             }
-            "--bearer-token-env" | "--api-key-env" => opts.token_env = Some(text()?),
-            "--context-cache" | "--context-store-dir" => opts.context_dir = Some(value()?.into()),
+            "--bearer-token-env" => opts.token_env = Some(text()?),
+            "--context-cache" => opts.context_dir = Some(value()?.into()),
             "--context-cache-max-gib" => {
                 opts.context_max_bytes = Some(text()?.parse::<u64>().ok()
                     .and_then(|gib| gib.checked_mul(1 << 30))

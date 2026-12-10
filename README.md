@@ -378,8 +378,7 @@ qwen27=/path/to/models/Qwen3.8-27B
 
 `--prompt` (or `-p`, plus piped stdin when non-interactive, or `--prompt-file -`) generates until EOS (up to the model's `max_position_embeddings`) unless `--max-tokens` / `-n` sets a cap or `--context-length` overrides the runtime KV budget. `--model` accepts `-m` and `--flag=value` syntax. `--image` may be repeated in order, `--system` sets a system message, `--thinking` enables the checkpoint's reasoning mode, `--hide-thinking` hides `<think>...</think>` blocks on stdout, `--raw` skips chat-template formatting for base-model continuation, `--quiet` (`-q`) suppresses non-fatal stderr diagnostics and `--dry-run` renders and tokenizes without loading weights. Text runs support stateless sampling via `--temperature`, `--top-p`, `--top-k`, `--seed` (`u64` or `random`, which samples from the OS CSPRNG when `temperature > 0`) and repeatable `--stop` sequences (`1..=4` strings). `--json` prints one result object with `text`, `prompt_tokens`, `cached_tokens`, `generated_tokens`, `stop_reason`, `prefill_seconds` and `generation_seconds`, plus `reasoning` when reasoning events are emitted, `seed` when sampling, and `glm_wired`, `mtp` and `dspark` when applicable. Flash route counters print to stderr on single-prompt runs, while process memory and route counters are reported in the final summary record of `--requests` batch mode. `--context-cache DIR` is text-only (rejected with `--image`) and restores the longest cached prefix of a text prompt from `DIR` before storing the new prefix, so a repeated or extended prompt skips the prefill of its cached part with the same output bits. Pass `--context-cache-max-gib N` alongside `--context-cache DIR` to collect old segments above `N` GiB at the end of the run. If another process already holds the lock on `DIR`, the CLI prints a note on stderr and continues without disk caching. It is not supported on `Ling-3.2-air`, `Inkling-2-Mini` or `ERNIE-5.5-Flash-Preview`. Use `-V` / `--version` to print the build version and `--glm-sparse-nax` to force the GLM sparse NAX route. Replace a checkpoint file with an atomic rename while a model runs. Writing into a file that the model streams makes every later request fail until a restart.
 
-Use `--wired-gib N` to override the text model's Metal wired budget in GiB.
-`--glm-wired-gib` remains an alias. Set
+Use `--wired-gib N` to override the text model's Metal wired budget in GiB. Set
 `VESPERFORGE_ENGRAM_STREAM=auto|always|never` to control table placement.
 `VESPERFORGE_STREAM_CACHE_MIB` overrides the PLE hot-row cache limit, which
 defaults to 256 MiB and can grow to 1024 MiB on hosts with sufficient memory
@@ -428,29 +427,29 @@ reads them and in [`docs/`](docs).
 ### Images (`vesperforge-image`)
 
 ```sh
-./target/release/vesperforge-image --model-root /path/to/models/MOSS-Image \
+./target/release/vesperforge-image --model /path/to/models/MOSS-Image \
   --prompt 'A red sphere to the left of a blue cube on a matte gray surface.' \
   --width 1024 --height 1024 --steps 50 --cfg 3 --shift 5 --seed 42 \
   --output sphere.png
 
-./target/release/vesperforge-image --model-root /path/to/models/MiniMax-H3-Image \
+./target/release/vesperforge-image --model /path/to/models/MiniMax-H3-Image \
   --prompt 'A red sphere to the left of a blue cube on a matte gray surface.' \
   --width 1024 --height 1024 --seed 42 --output h3_sphere.png
 
-./target/release/vesperforge-image --model-root /path/to/models/Anima-Base-v1.0-Diffusers \
+./target/release/vesperforge-image --model /path/to/models/Anima-Base-v1.0-Diffusers \
   --prompt 'A serene sunlit anime courtyard with cherry blossoms.' \
   --width 1024 --height 1024 --steps 30 --cfg 4 --shift 3 --sampler er_sde \
   --seed 42 --output anima_courtyard.png
 
-./target/release/vesperforge-image --model-root /path/to/models/Krea-2 \
+./target/release/vesperforge-image --model /path/to/models/Krea-2 \
   --variant turbo --prompt 'A stone lighthouse overlooking calm turquoise cliffs at sunrise.' \
   --width 1024 --height 1024 --steps 8 --cfg 1.0 --seed 42 --output krea2_lighthouse.png
 ```
 
 `vesperforge-image` detects `MOSS-Image`, `MiniMax-H3-Image`, `Anima` and `Krea 2`
-automatically from `-m` / `--model` / `--model-root` or explicit component paths,
+automatically from `-m` / `--model` or explicit component paths,
 accepts `--flag=value` syntax, `-p` / `--prompt-file`, `-o` / `--output`, piped stdin prompts,
-`--seed random` (defaulting to `42` when omitted), `-q` / `--quiet`, `--json`, and
+`--seed random` (defaulting to `42` when omitted), `-q` / `--quiet`, and
 writes a UTF-8 `vesperforge` JSON metadata `iTXt` chunk into each PNG before `IEND`
 unless `--no-metadata` is set. Prompt truncation (above `512` tokens on Anima or
 `473` user tokens on Krea 2) and `--negative` ignored at `cfg <= 1.0` emit stderr

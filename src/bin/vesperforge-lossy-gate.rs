@@ -1046,7 +1046,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let mut rows = None;
     let mut sparse_nax = false;
     let mut cache_gib = 4_u64;
-    let mut glm_wired_gib: Option<u64> = None;
+    let mut wired_gib: Option<u64> = None;
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         match flag.as_str() {
@@ -1063,8 +1063,8 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             "--draft-quant" => quant = iter.next().ok_or("--draft-quant requires a value")?.parse()?,
             "--dflash-block-rows" => rows = Some(iter.next().ok_or("--dflash-block-rows requires a value")?.parse()?),
             "--glm-sparse-nax" => sparse_nax = true,
-            "--wired-gib" | "--glm-wired-gib" => {
-                glm_wired_gib = Some(iter.next().ok_or("--wired-gib requires a value")?.parse()?);
+            "--wired-gib" => {
+                wired_gib = Some(iter.next().ok_or("--wired-gib requires a value")?.parse()?);
             }
             "--mlx-cache-gib" => cache_gib = iter.next().ok_or("--mlx-cache-gib requires a value")?.parse()?,
             _ => return Err(format!("unknown option {flag}").into()),
@@ -1093,7 +1093,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     } else {
         None
     };
-    let wired_limit = glm_wired_gib.map(|gib| {
+    let wired_limit = wired_gib.map(|gib| {
         gib.checked_mul(1 << 30).filter(|&bytes| bytes > 0)
             .ok_or("--wired-gib requires a positive number of GiB")
     }).transpose()?;
@@ -1218,5 +1218,14 @@ mod tests {
     fn dflash_qmm_requires_draft_before_model_load() {
         let error = run(["--model", "missing-checkpoint", "--plan", "0x80"].map(String::from)).unwrap_err();
         assert_eq!(error.to_string(), "the DFlash2 QMM plan requires --draft-model");
+    }
+
+    #[test]
+    fn rejects_removed_glm_wired_gib_alias() {
+        let error = run(
+            ["--model", "missing-checkpoint", "--plan", "0", "--glm-wired-gib", "184"].map(String::from),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "unknown option --glm-wired-gib");
     }
 }

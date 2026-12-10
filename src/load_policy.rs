@@ -1405,18 +1405,18 @@ fn planning_wired_ceiling(candidates: &[u64], limits: [u64; 4], host: u64) -> u6
 
 /// Estimate the startup placement for a known streamable table size.
 pub fn startup_resident_weight_bytes(
-    total: u64, table: u64, glm: bool, streams: usize, limits: Option<[u64; 4]>, wired: u64,
+    total: u64, table: u64, streams: usize, limits: Option<[u64; 4]>, wired: u64,
 ) -> u64 {
-    resident_after_streaming(total, table, crate::text::embedding_stream_mode(glm), streams, limits, wired)
+    resident_after_streaming(total, table, crate::engram_stream::StreamMode::from_env(), streams, limits, wired)
 }
 
 /// Select a wired pool from already inspected model weights and a live host sample.
 pub fn plan_text_wired_bytes(
     candidates: &[u64], limits: [u64; 4], host: u64, total: u64, table: u64,
-    glm: bool, streams: usize,
+    streams: usize,
 ) -> Option<u64> {
     let floor = startup_resident_weight_bytes(
-        total, table, glm, streams, Some(limits), planning_wired_ceiling(candidates, limits, host),
+        total, table, streams, Some(limits), planning_wired_ceiling(candidates, limits, host),
     );
     plan_wired_bytes(candidates, limits, host, floor)
 }

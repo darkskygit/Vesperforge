@@ -561,7 +561,7 @@ Single image (`1024x1024`, 50 steps):
 
 ```sh
 ./target/release/vesperforge-image \
-  --model-root /path/to/MOSS-Image \
+  --model /path/to/MOSS-Image \
   --prompt "A detailed studio photograph of two ceramic vases on warm oak." \
   --width 1024 --height 1024 --steps 50 --cfg 3 --shift 5 --seed 42 \
   --output image_01.png
@@ -571,7 +571,7 @@ Four-image hot-weight queue (`--queue jobs.json`):
 
 ```sh
 ./target/release/vesperforge-image \
-  --model-root /path/to/MOSS-Image \
+  --model /path/to/MOSS-Image \
   --prompt "A detailed studio photograph of two ceramic vases on warm oak." \
   --width 1024 --height 1024 --steps 50 --cfg 3 --shift 5 \
   --queue jobs.json
