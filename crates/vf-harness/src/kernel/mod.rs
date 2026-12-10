@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -210,6 +211,9 @@ pub struct PathSnapshot {
     pub steer: Vec<SteerView>,
     /// Latest workspace plugin registrations for this branch.
     pub plugins: Vec<Value>,
+    /// Sequence of the latest durable event of the branch, read with the state above.
+    /// `Cursor::After(last_seq)` continues from this snapshot without replaying it.
+    pub last_seq: u64,
 }
 
 /// Database facts shown on the recovery page.
@@ -249,6 +253,11 @@ pub(crate) struct ActiveRun {
     pub tail: Option<i64>,
     pub epoch: i64,
 }
+
+/// How often a subscription reads its branch log for events of other processes. Writes of this
+/// process arrive at once through its broadcast. A process that shares the database cannot reach
+/// that broadcast, so an indexed read of the branch log after the cursor catches its commits up.
+const LOG_POLL: Duration = Duration::from_millis(500);
 
 /// Runs that own their branch. At most one per branch, enforced by a partial unique index.
 const ACTIVE: &str = "status IN ('running', 'parked')";
@@ -387,6 +396,13 @@ fn canonical(value: &Value) -> String {
         ),
         other => other.to_string(),
     }
+}
+
+/// Fingerprint of one command request under its op id: the command kind and its fields without
+/// the op id. A retry carries the same fingerprint. A different request does not.
+fn op_fingerprint(kind: &str, fields: Value) -> String {
+    let digest = Sha256::digest(format!("{kind}:{}", canonical(&fields)).as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Approval fingerprint over `(principal, final_frozen_args, tool, run_id, epoch, policy_rev)`.
@@ -832,9 +848,18 @@ impl SessionKernel {
             return Err(KernelError::Invalid("prompt content is empty".to_owned()));
         }
         let text = content_text(&content);
+        let request = op_fingerprint(
+            "prompt",
+            json!({
+                "addr": addr,
+                "content": content,
+                "expected_head": expected_head,
+                "turn_key": turn_key
+            }),
+        );
         let (ack, envs, start) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
-            if let Some(env) = tree::logged(tx, s.id, &op.0)? {
+            if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
                 return Ok((duplicate_ack(&env), Vec::new(), None));
             }
             let b = tree::branch(tx, s.id, &addr)?;
@@ -1010,9 +1035,13 @@ impl SessionKernel {
         key: &str,
         value: Value,
     ) -> Result<Ack, KernelError> {
+        let request = op_fingerprint(
+            "set_config",
+            json!({ "addr": addr, "key": key, "value": value }),
+        );
         let (ack, envs) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
-            if let Some(env) = tree::logged(tx, s.id, &op.0)? {
+            if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
                 return Ok((duplicate_ack(&env), Vec::new()));
             }
             if active_run(tx, s.id, &addr.branch)?.is_some() {
@@ -1123,9 +1152,10 @@ impl SessionKernel {
         if name.trim().is_empty() {
             return Err(KernelError::Invalid("branch name is empty".to_owned()));
         }
+        let request = op_fingerprint("fork", json!({ "addr": addr, "at": at, "name": name }));
         let (ack, envs) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
-            if let Some(env) = tree::logged(tx, s.id, &op.0)? {
+            if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
                 return Ok((duplicate_ack(&env), Vec::new()));
             }
             tree::node(tx, &addr.session, at)?;
@@ -1166,9 +1196,13 @@ impl SessionKernel {
         to: i64,
         expected_rev: u64,
     ) -> Result<Ack, KernelError> {
+        let request = op_fingerprint(
+            "move_head",
+            json!({ "addr": addr, "to": to, "expected_rev": expected_rev }),
+        );
         let (ack, envs, stopped, fenced) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
-            if let Some(env) = tree::logged(tx, s.id, &op.0)? {
+            if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
                 return Ok((duplicate_ack(&env), Vec::new(), None, None));
             }
             tree::node(tx, &addr.session, to)?;
@@ -1218,14 +1252,19 @@ impl SessionKernel {
             let s = tree::session(conn, &addr.session)?;
             tree::branch(conn, s.id, addr)?;
             match from {
-                Cursor::Live => Ok((s.id, Vec::new(), tree::max_seq(conn, s.id)?)),
-                Cursor::After(after) => Ok((s.id, tree::replay(conn, s.id, after)?, after)),
+                Cursor::Live => Ok((s.id, Vec::new(), tree::last_seq(conn, s.id, &addr.branch)?)),
+                Cursor::After(after) => {
+                    Ok((s.id, tree::replay(conn, s.id, &addr.branch, after)?, after))
+                }
             }
         })?;
         let (tx, rx) = mpsc::channel(256);
         let kernel = self.clone();
         let addr = addr.clone();
         tokio::spawn(async move {
+            let mut poll =
+                tokio::time::interval_at(tokio::time::Instant::now() + LOG_POLL, LOG_POLL);
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last = start;
             let mut pending = backlog;
             loop {
@@ -1244,24 +1283,30 @@ impl SessionKernel {
                         }
                     }
                 }
-                let catch_up = match live.recv().await {
-                    Ok(env) => match env.seq {
-                        // Volatile drafts may be dropped under backpressure. They never block the kernel.
-                        None => {
-                            if env.addr == addr && tx.try_send(env).is_err() && tx.is_closed() {
-                                return;
+                let catch_up = tokio::select! {
+                    // A dropped stream ends the task at once, so an idle branch holds no kernel.
+                    () = tx.closed() => return,
+                    _ = poll.tick() => true,
+                    recv = live.recv() => match recv {
+                        Ok(env) => match env.seq {
+                            // Volatile drafts may be dropped under backpressure. They never block the kernel.
+                            None => {
+                                if env.addr == addr && tx.try_send(env).is_err() && tx.is_closed() {
+                                    return;
+                                }
+                                false
                             }
-                            false
-                        }
-                        Some(seq) => seq > last,
+                            Some(seq) => env.addr == addr && seq > last,
+                        },
+                        Err(broadcast::error::RecvError::Lagged(_)) => true,
+                        Err(broadcast::error::RecvError::Closed) => return,
                     },
-                    Err(broadcast::error::RecvError::Lagged(_)) => true,
-                    Err(broadcast::error::RecvError::Closed) => return,
                 };
                 if catch_up {
                     // Writers broadcast after commit, so live order may differ from commit order.
                     // The change log is the authority. Every sequence up to the one seen is committed.
-                    match kernel.with_db(|conn| tree::replay(conn, session_id, last)) {
+                    match kernel.with_db(|conn| tree::replay(conn, session_id, &addr.branch, last))
+                    {
                         Ok(envs) => pending = envs,
                         Err(err) => {
                             eprintln!("vf-harness: event replay failed: {err}");
@@ -1277,6 +1322,9 @@ impl SessionKernel {
     /// Reads the committed state of one branch.
     pub fn snapshot(&self, addr: &SessionAddr) -> Result<PathSnapshot, KernelError> {
         let mut snapshot = self.with_db(|conn| {
+            // One read transaction, so the nodes, the run and `last_seq` come from one commit.
+            let tx = conn.transaction()?;
+            let conn: &Connection = &tx;
             let s = tree::session(conn, &addr.session)?;
             let b = tree::branch(conn, s.id, addr)?;
             let nodes = tree::path(conn, &addr.session, b.head)?;
@@ -1335,7 +1383,8 @@ impl SessionKernel {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let plugins = actions::plugin_registrations(conn, s.id, &addr.branch)?;
-            Ok(PathSnapshot { addr: addr.clone(), head: b.head, rev: b.rev, nodes, run, approvals, steer, plugins })
+            let last_seq = tree::last_seq(conn, s.id, &addr.branch)?;
+            Ok(PathSnapshot { addr: addr.clone(), head: b.head, rev: b.rev, nodes, run, approvals, steer, plugins, last_seq })
         })?;
         for node in &mut snapshot.nodes {
             self.clear_expired_grant(node);
@@ -1505,5 +1554,60 @@ impl Blobs {
     /// Reads bytes and MIME type by content hash.
     pub fn get(&self, hash: &str) -> Result<Option<(Vec<u8>, String)>, KernelError> {
         self.kernel.with_db(|conn| blob::get(conn, hash))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model::{Delta, ModelError, ModelRequest, ModelTurn};
+    use super::*;
+    use crate::ext::BoxFuture;
+
+    /// A model that is never asked: the test runs no turn.
+    struct NoModel;
+
+    impl Model for NoModel {
+        fn family(&self) -> &str {
+            "none"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _req: ModelRequest,
+            _sink: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_idle_stream_ends_its_task_and_releases_the_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: dir.path().to_path_buf(),
+            model: Arc::new(NoModel),
+            registry: Arc::new(Registry::new(Vec::new())),
+        })
+        .unwrap();
+        let addr = kernel
+            .open(dir.path().to_path_buf(), HostInjection::default())
+            .await
+            .unwrap();
+        let idle = Arc::strong_count(&kernel.inner);
+        let stream = kernel.subscribe(&addr, Cursor::Live).unwrap();
+        assert!(Arc::strong_count(&kernel.inner) > idle);
+        drop(stream);
+        // The branch stays idle, so only the closed stream can wake the task. On this
+        // current-thread runtime the task runs whenever the test yields.
+        let released = tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&kernel.inner) > idle {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "the subscription task kept the kernel after its stream was dropped"
+        );
     }
 }

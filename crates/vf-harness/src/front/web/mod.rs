@@ -1,26 +1,30 @@
 //! Thin HTTP front end: POST commands, Server-Sent Events, blobs and the zero-Wasm recovery page.
-//! It keeps no state. Everything it shows comes from the kernel.
+//! It keeps no state. Everything it shows comes from the kernel. A loopback listener is open to
+//! local clients. Any other listener requires a bearer token on every route.
 
 mod assets;
 mod recovery;
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use vf_harness_proto::events::{ActionResponse, KernelCommand};
 use vf_harness_proto::tree::SessionAddr;
 
-use crate::kernel::{Cursor, HostInjection, KernelError, SessionKernel};
+use crate::kernel::{Cursor, HostInjection, KernelError, Secret, SessionKernel};
 
 /// Largest accepted upload.
 const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
@@ -34,6 +38,62 @@ struct AppState {
     kernel: SessionKernel,
     started: Instant,
     web_dir: Option<PathBuf>,
+}
+
+/// Bearer token that a listener asks of every request. It keeps only the SHA-256 of the token,
+/// so neither a log line nor a memory dump of the server shows the token itself.
+#[derive(Clone)]
+pub struct AccessToken([u8; 32]);
+
+impl AccessToken {
+    /// Refuses an empty token.
+    pub fn new(token: Secret) -> Result<Self, String> {
+        if token.expose().is_empty() {
+            return Err("the access token is empty".to_owned());
+        }
+        Ok(Self(Sha256::digest(token.expose().as_bytes()).into()))
+    }
+
+    /// Compares in time that depends on neither the token nor the presented value.
+    fn admits(&self, presented: &[u8]) -> bool {
+        let digest = Sha256::digest(presented);
+        let diff = self
+            .0
+            .iter()
+            .zip(digest.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        std::hint::black_box(diff) == 0
+    }
+}
+
+/// Puts the access policy of a listener bound to `addr` on `app`. With a token every route asks
+/// for `Authorization: Bearer <token>`. Without one only a loopback address may serve, because
+/// the routes run prompts, settle approvals and read the workspace.
+pub fn guard(app: Router, addr: SocketAddr, token: Option<AccessToken>) -> Result<Router, String> {
+    match token {
+        Some(token) => Ok(app.layer(middleware::from_fn_with_state(token, require_token))),
+        None if addr.ip().is_loopback() => Ok(app),
+        None => Err(format!(
+            "{addr} is not a loopback address. Set VF_HARNESS_TOKEN to serve on it"
+        )),
+    }
+}
+
+async fn require_token(State(token): State<AccessToken>, request: Request, next: Next) -> Response {
+    let admitted = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+        .is_some_and(|presented| token.admits(presented));
+    if admitted {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(json!({ "code": "unauthorized", "message": "missing or wrong bearer token" })),
+    )
+        .into_response()
 }
 
 /// Builds the router without static web shell assets.

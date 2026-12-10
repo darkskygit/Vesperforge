@@ -1196,3 +1196,150 @@ async fn move_head_fences_a_running_turn_and_keeps_its_late_result_off_the_branc
     );
     assert_eq!(h.gate.runs(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reused_op_id_with_another_request_conflicts_and_a_retry_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), ToolDecision::Allow);
+    let main = h
+        .kernel
+        .open(dir.path().to_path_buf(), HostInjection::default())
+        .await
+        .unwrap();
+    let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
+    let first = h
+        .kernel
+        .dispatch(prompt(&main, "op-1", "first", None))
+        .await
+        .unwrap();
+    until(&mut events, |e| is_phase(e, RunPhase::Done)).await;
+
+    // A second client that reuses the op id with its own message must not get the old receipt.
+    let other = h
+        .kernel
+        .dispatch(prompt(&main, "op-1", "second", None))
+        .await;
+    assert!(matches!(other, Err(KernelError::Conflict(_))), "{other:?}");
+    // The first client retries its own request and gets its receipt back.
+    let retry = h
+        .kernel
+        .dispatch(prompt(&main, "op-1", "first", None))
+        .await
+        .unwrap();
+    assert!(retry.duplicate);
+    assert_eq!((retry.seq, retry.node), (first.seq, first.node));
+    assert_eq!(h.model.count(), 1);
+    assert_eq!(
+        sql_count(dir.path(), "SELECT COUNT(*) FROM node WHERE kind = 'user'"),
+        1
+    );
+    assert_eq!(sql_count(dir.path(), "SELECT COUNT(*) FROM run"), 1);
+
+    let set = |value: i64| KernelCommand::SetConfig {
+        addr: main.clone(),
+        op: OpId("op-2".to_owned()),
+        key: "k".to_owned(),
+        value: json!(value),
+    };
+    let applied = h.kernel.dispatch(set(1)).await.unwrap();
+    assert!(matches!(
+        h.kernel.dispatch(set(2)).await,
+        Err(KernelError::Conflict(_))
+    ));
+    let again = h.kernel.dispatch(set(1)).await.unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.seq, applied.seq);
+    assert_eq!(
+        sql_count(
+            dir.path(),
+            "SELECT COUNT(*) FROM node WHERE kind = 'config'"
+        ),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_last_seq_resumes_the_stream_without_replaying_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), ToolDecision::Allow);
+    let main = h
+        .kernel
+        .open(dir.path().to_path_buf(), HostInjection::default())
+        .await
+        .unwrap();
+    let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
+    h.kernel
+        .dispatch(prompt(&main, "p1", "hello", None))
+        .await
+        .unwrap();
+    until(&mut events, |e| is_phase(e, RunPhase::Done)).await;
+
+    let snap = h.kernel.snapshot(&main).unwrap();
+    let logged = sql_count(
+        dir.path(),
+        "SELECT MAX(seq) FROM change_log WHERE json_extract(payload_json, '$.addr.branch') = 'main'",
+    );
+    assert!(snap.last_seq > 0);
+    assert_eq!(snap.last_seq, u64::try_from(logged).unwrap());
+    assert_eq!(
+        serde_json::to_value(&snap).unwrap()["last_seq"],
+        json!(snap.last_seq)
+    );
+
+    let mut resumed = h
+        .kernel
+        .subscribe(&main, Cursor::After(snap.last_seq))
+        .unwrap();
+    let ack = h
+        .kernel
+        .dispatch(KernelCommand::SetConfig {
+            addr: main.clone(),
+            op: OpId("c1".to_owned()),
+            key: "k".to_owned(),
+            value: json!(1),
+        })
+        .await
+        .unwrap();
+    let next = until(&mut resumed, |_| true).await;
+    assert_eq!(next.seq, ack.seq, "the first resumed event is the new one");
+    assert!(next.seq.unwrap() > snap.last_seq);
+
+    let mut full = h.kernel.subscribe(&main, Cursor::After(0)).unwrap();
+    let oldest = sql_count(
+        dir.path(),
+        "SELECT MIN(seq) FROM change_log WHERE json_extract(payload_json, '$.addr.branch') = 'main'",
+    );
+    let first = until(&mut full, |_| true).await;
+    assert_eq!(first.seq, Some(u64::try_from(oldest).unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscription_receives_commits_of_another_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let reader = start(dir.path(), ToolDecision::Allow);
+    let writer = start(dir.path(), ToolDecision::Allow);
+    let main = reader
+        .kernel
+        .open(dir.path().to_path_buf(), HostInjection::default())
+        .await
+        .unwrap();
+    let mut events = reader.kernel.subscribe(&main, Cursor::Live).unwrap();
+    // The writer has its own broadcast, so only the shared log can tell the reader.
+    let ack = writer
+        .kernel
+        .dispatch(KernelCommand::SetConfig {
+            addr: main.clone(),
+            op: OpId("c1".to_owned()),
+            key: "k".to_owned(),
+            value: json!(1),
+        })
+        .await
+        .unwrap();
+    let env = until(&mut events, |e| e.seq == ack.seq).await;
+    assert_eq!(
+        committed(&env, NodeKind::Config, "k"),
+        ack.node,
+        "{:?}",
+        env.ev
+    );
+}

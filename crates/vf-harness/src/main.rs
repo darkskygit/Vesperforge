@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vf_harness::builtin::{self, guard::PermissionMode, llm::AdapterModel};
 use vf_harness::ext::Registry;
+use vf_harness::front::web::AccessToken;
 use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
 
 const USAGE: &str = "usage: vesperforge-harness <serve | acp | js-worker> [options]
@@ -28,7 +29,9 @@ serve options:
   --web-dir DIR             web shell directory (default ./web when web/index.html exists)
 
 acp speaks the Agent Client Protocol on stdin and stdout.
-The model API key is read from VF_HARNESS_API_KEY.";
+The model API key is read from VF_HARNESS_API_KEY.
+serve reads a bearer token from VF_HARNESS_TOKEN. With it every request must send
+Authorization: Bearer <token>. Without it serve listens only on a loopback address.";
 
 /// Buffer between the stdio threads and the `acp` front end.
 const PIPE_BYTES: usize = 64 * 1024;
@@ -238,7 +241,27 @@ fn acp(args: Args) -> ExitCode {
     code
 }
 
+/// The inbound bearer token from `VF_HARNESS_TOKEN`, if set. Errors name the variable only.
+fn access_token() -> Result<Option<AccessToken>, String> {
+    match std::env::var("VF_HARNESS_TOKEN") {
+        Ok(token) => AccessToken::new(Secret::new(token))
+            .map(Some)
+            .map_err(|err| format!("VF_HARNESS_TOKEN: {err}")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("VF_HARNESS_TOKEN is not valid UTF-8".to_owned())
+        }
+    }
+}
+
 fn serve(args: Args) -> ExitCode {
+    let token = match access_token() {
+        Ok(token) => token,
+        Err(msg) => {
+            eprintln!("vesperforge-harness serve: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     let Some(runtime) = runtime("serve") else {
         return ExitCode::FAILURE;
     };
@@ -258,12 +281,28 @@ fn serve(args: Args) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        eprintln!("vesperforge-harness: listening on http://{}", listen);
+        // The policy checks the address the socket really got, after name resolution. A refused
+        // listener is dropped before it accepts a connection.
+        let app = listener
+            .local_addr()
+            .map_err(|err| format!("bind {listen}: {err}"))
+            .and_then(|addr| {
+                let app = vf_harness::front::web::router_with_web_dir(kernel, web_dir);
+                vf_harness::front::web::guard(app, addr, token).map(|app| (addr, app))
+            });
+        let (addr, app) = match app {
+            Ok(bound) => bound,
+            Err(msg) => {
+                eprintln!("vesperforge-harness serve: {msg}");
+                return ExitCode::FAILURE;
+            }
+        };
+        eprintln!("vesperforge-harness: listening on http://{addr}");
         let shutdown = async {
             // A failed signal hook leaves only process termination as the way out, which is safe.
             let _ = tokio::signal::ctrl_c().await;
         };
-        match axum::serve(listener, vf_harness::front::web::router_with_web_dir(kernel, web_dir))
+        match axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)
             .await
         {

@@ -1,10 +1,12 @@
 //! Built-in `read`, `edit`, `write` and `bash`.
 
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use vf_harness_proto::tree::ExecClass;
 
 use crate::ext::{BoxFuture, Tool, ToolCtx, ToolOutput, ToolSpec};
@@ -15,7 +17,108 @@ use crate::sandbox::{
 };
 
 /// Environment variables that carry harness credentials. `bash` never passes them on.
-pub const CREDENTIAL_ENV: [&str; 3] = ["VF_HARNESS_API_KEY", "VF_SERVE_TOKEN", "VF_SERVE_API_KEY"];
+pub const CREDENTIAL_ENV: [&str; 4] = [
+    "VF_HARNESS_API_KEY",
+    "VF_HARNESS_TOKEN",
+    "VF_SERVE_TOKEN",
+    "VF_SERVE_API_KEY",
+];
+
+/// Bytes kept from each output stream of a child process: half from the start and half from the
+/// end. The rest is read and dropped, so a chatty child never fills its pipe and never grows the
+/// harness memory.
+const STREAM_LIMIT: usize = 256 * 1024;
+
+/// Largest file a confined file operation reads. A bigger file fails instead of being cut,
+/// because `edit` writes back what it read.
+const FILE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Output of one child stream, bounded to `limit` bytes.
+struct Capture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: u64,
+    limit: usize,
+}
+
+impl Capture {
+    fn push(&mut self, bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        let half = self.limit / 2;
+        let take = half.saturating_sub(self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..take]);
+        self.tail.extend(&bytes[take..]);
+        let excess = self.tail.len().saturating_sub(self.limit - half);
+        self.tail.drain(..excess);
+    }
+
+    /// Bytes read but not kept.
+    fn dropped(&self) -> u64 {
+        self.total - (self.head.len() + self.tail.len()) as u64
+    }
+
+    /// The whole output, or its start and end around a `[truncated N bytes]` line.
+    fn text(mut self) -> String {
+        let dropped = self.dropped();
+        if dropped == 0 {
+            // Uncut output decodes as one piece, so no character splits at the half mark.
+            self.head.extend(self.tail);
+            return String::from_utf8_lossy(&self.head).into_owned();
+        }
+        let mut text = String::from_utf8_lossy(&self.head).into_owned();
+        text.push_str(&format!("\n[truncated {dropped} bytes]\n"));
+        let tail: Vec<u8> = self.tail.into();
+        text.push_str(&String::from_utf8_lossy(&tail));
+        text
+    }
+}
+
+/// Reads `stream` to its end and keeps at most `limit` bytes of it.
+async fn drain(stream: Option<impl AsyncRead + Unpin>, limit: usize) -> std::io::Result<Capture> {
+    let mut capture = Capture {
+        head: Vec::new(),
+        tail: VecDeque::new(),
+        total: 0,
+        limit,
+    };
+    let Some(mut stream) = stream else {
+        return Ok(capture);
+    };
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(capture);
+        }
+        capture.push(&buf[..n]);
+    }
+}
+
+/// Exit status and bounded output of a child whose stdout and stderr are piped.
+struct Finished {
+    status: std::process::ExitStatus,
+    stdout: Capture,
+    stderr: Capture,
+}
+
+/// Waits for `child` while both pipes drain at once, so neither can fill up and stall it.
+async fn finish(
+    child: &mut tokio::process::Child,
+    stdout_limit: usize,
+) -> std::io::Result<Finished> {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (stdout, stderr, status) = tokio::join!(
+        drain(stdout, stdout_limit),
+        drain(stderr, STREAM_LIMIT),
+        child.wait()
+    );
+    Ok(Finished {
+        status: status?,
+        stdout: stdout?,
+        stderr: stderr?,
+    })
+}
 
 pub fn core_tools() -> Vec<Arc<dyn Tool>> {
     core_tools_with_sandbox_policy(None)
@@ -474,18 +577,26 @@ async fn confined_file(
         }
         Ok::<(), std::io::Error>(())
     };
-    let (sent, output) = tokio::join!(send, child.wait_with_output());
+    // One byte over the limit is enough to tell an oversized file apart.
+    let (sent, output) = tokio::join!(send, finish(&mut child, FILE_LIMIT + 1));
     let output =
         output.map_err(|err| runner_failure(format!("wait for confined file tool: {err}")))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output.stderr.text();
         if backend.kind() == SandboxKind::Seatbelt && stderr.starts_with("sandbox-exec:") {
-            return Err(runner_failure(stderr.into_owned()));
+            return Err(runner_failure(stderr));
         }
-        return Err(ToolOutput::error(stderr.into_owned()));
+        return Err(ToolOutput::error(stderr));
     }
     sent.map_err(|err| runner_failure(format!("send confined file tool input: {err}")))?;
-    String::from_utf8(output.stdout).map_err(|err| ToolOutput::error(err.to_string()))
+    if output.stdout.total > FILE_LIMIT as u64 {
+        return Err(ToolOutput::error(format!(
+            "file is larger than {FILE_LIMIT} bytes"
+        )));
+    }
+    let mut stdout = output.stdout.head;
+    stdout.extend(output.stdout.tail);
+    String::from_utf8(stdout).map_err(|err| ToolOutput::error(err.to_string()))
 }
 
 struct BashTool {
@@ -546,7 +657,7 @@ impl Tool for BashTool {
                 Ok(cmd) => cmd,
                 Err(err) => return policy_error(err),
             };
-            let child = match cmd.spawn() {
+            let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(err) if policy.mode != SandboxMode::DangerFullAccess => {
                     return sandbox_failure(
@@ -563,19 +674,22 @@ impl Tool for BashTool {
             let _group = ProcessGroup(child.id());
             let waited = match args.get("timeout_ms").and_then(Value::as_u64) {
                 Some(ms) => {
-                    match tokio::time::timeout(Duration::from_millis(ms), child.wait_with_output())
-                        .await
+                    match tokio::time::timeout(
+                        Duration::from_millis(ms),
+                        finish(&mut child, STREAM_LIMIT),
+                    )
+                    .await
                     {
                         Ok(waited) => waited,
                         Err(_) => return ToolOutput::error(format!("timed out after {ms} ms")),
                     }
                 }
-                None => child.wait_with_output().await,
+                None => finish(&mut child, STREAM_LIMIT).await,
             };
             match waited {
                 Ok(output) => {
-                    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let mut text = output.stdout.text();
+                    let stderr = output.stderr.text();
                     if !stderr.is_empty() {
                         text.push_str("\n[stderr]\n");
                         text.push_str(&stderr);
@@ -663,6 +777,81 @@ mod tests {
             .call(json!({ "command": "exit 3" }), &ctx)
             .await;
         assert!(out.is_error);
+    }
+
+    #[test]
+    fn capture_keeps_start_and_end_and_counts_what_it_drops() {
+        let cases: [(&[&str], usize, &str); 5] = [
+            (&["abc"], 8, "abc"),
+            // The half mark falls inside the three bytes of the middle character.
+            (&["a\u{4e2d}b"], 6, "a\u{4e2d}b"),
+            (&["abcd", "efgh"], 8, "abcdefgh"),
+            (&["abcdefghij"], 4, "ab\n[truncated 6 bytes]\nij"),
+            (&["ab", "cdef", "ghij"], 5, "ab\n[truncated 5 bytes]\nhij"),
+        ];
+        for (chunks, limit, want) in cases {
+            let mut capture = Capture {
+                head: Vec::new(),
+                tail: VecDeque::new(),
+                total: 0,
+                limit,
+            };
+            for chunk in chunks {
+                capture.push(chunk.as_bytes());
+            }
+            assert!(capture.head.len() + capture.tail.len() <= limit);
+            assert_eq!(capture.text(), want, "{chunks:?} limit {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_drains_and_truncates_output_far_over_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            workspace: dir.path().to_path_buf(),
+        };
+        // 8 MiB on each stream. Without concurrent draining the child blocks on a full pipe.
+        let out = tool("bash")
+            .call(
+                json!({
+                    "command": "yes o | head -c 8388608; yes e | head -c 8388608 >&2",
+                    "timeout_ms": 60000
+                }),
+                &ctx,
+            )
+            .await;
+        let start: String = out.content.chars().take(200).collect();
+        assert!(!out.is_error, "{start}");
+        assert!(out.content.ends_with("[exit 0]"));
+        let dropped = 8 * 1024 * 1024 - STREAM_LIMIT;
+        let marker = format!("\n[truncated {dropped} bytes]\n");
+        assert_eq!(out.content.matches(&marker).count(), 2);
+        assert!(out.content.len() <= 2 * STREAM_LIMIT + 2 * marker.len() + 64);
+        let (stdout, stderr) = out.content.split_once("\n[stderr]\n").unwrap();
+        assert!(stdout.starts_with("o\no\n") && stdout.ends_with("o\n"));
+        assert!(stderr.starts_with("e\ne\n"));
+    }
+
+    #[tokio::test]
+    async fn confined_read_refuses_a_file_over_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let policy =
+            with_default_denials(&SandboxPolicy::workspace_write(workspace.to_str().unwrap()))
+                .unwrap();
+        let fits = workspace.join("fits.txt");
+        let large = workspace.join("large.txt");
+        std::fs::write(&fits, vec![b'a'; 1024]).unwrap();
+        std::fs::write(&large, vec![b'a'; FILE_LIMIT + 1]).unwrap();
+        let out = run_file_once("read", &json!({}), &workspace, &policy, &fits, false).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content.len(), 1024);
+        let out = run_file_once("read", &json!({}), &workspace, &policy, &large, false).await;
+        assert!(out.is_error);
+        assert_eq!(
+            out.content,
+            format!("file is larger than {FILE_LIMIT} bytes")
+        );
     }
 
     #[cfg(unix)]

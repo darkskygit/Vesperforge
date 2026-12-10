@@ -154,6 +154,15 @@ CREATE TABLE IF NOT EXISTS change_log (
     payload_json    TEXT NOT NULL,
     UNIQUE (session_id, op_id)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_change_log_branch
+    ON change_log(session_id, json_extract(payload_json, '$.addr.branch'), seq);
+
+CREATE TABLE IF NOT EXISTS op_receipt (
+    session_id      INTEGER NOT NULL,
+    op_id           TEXT NOT NULL,
+    fingerprint     TEXT NOT NULL,
+    PRIMARY KEY (session_id, op_id)
+) STRICT, WITHOUT ROWID;
 "#;
 
 /// Opens one connection to the shared database with the multi-process settings every connection

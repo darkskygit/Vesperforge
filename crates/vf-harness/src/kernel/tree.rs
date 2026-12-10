@@ -214,28 +214,46 @@ pub(crate) fn dangling_calls(
     Ok(out)
 }
 
-/// True when `op_id` is already recorded for the session. Returns the stored envelope.
-pub(crate) fn logged(
-    conn: &Connection,
+/// Claims `op_id` for one command request in `tx`. A retry of the same request returns the
+/// first event it logged. Another request under a used op id is a conflict, so it never gets the
+/// old receipt in place of running. The claim rolls back with `tx` when the command fails.
+pub(crate) fn claim_op(
+    tx: &Transaction<'_>,
     session_id: i64,
     op_id: &str,
+    fingerprint: &str,
 ) -> Result<Option<Envelope>, KernelError> {
-    let row: Option<(i64, String)> = conn
+    let row: Option<(i64, String, Option<String>)> = tx
         .query_row(
-            "SELECT seq, payload_json FROM change_log WHERE session_id = ?1 AND op_id = ?2",
+            "SELECT c.seq, c.payload_json, r.fingerprint FROM change_log c
+             LEFT JOIN op_receipt r ON r.session_id = c.session_id AND r.op_id = c.op_id
+             WHERE c.session_id = ?1 AND c.op_id = ?2",
             params![session_id, op_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    Ok(match row {
-        Some((seq, payload)) => {
-            let mut env: Envelope =
-                serde_json::from_str(&payload).map_err(|e| KernelError::Invalid(e.to_string()))?;
-            env.seq = Some(seq.max(0) as u64);
-            Some(env)
+    match row {
+        Some((seq, payload, stored)) if stored.as_deref() == Some(fingerprint) => {
+            envelope(seq, &payload).map(Some)
         }
-        None => None,
-    })
+        Some(_) => Err(KernelError::Conflict(format!(
+            "op {op_id} was used with a different request"
+        ))),
+        None => {
+            tx.execute(
+                "INSERT OR REPLACE INTO op_receipt (session_id, op_id, fingerprint) VALUES (?1, ?2, ?3)",
+                params![session_id, op_id, fingerprint],
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+fn envelope(seq: i64, payload: &str) -> Result<Envelope, KernelError> {
+    let mut env: Envelope =
+        serde_json::from_str(payload).map_err(|e| KernelError::Invalid(e.to_string()))?;
+    env.seq = Some(seq.max(0) as u64);
+    Ok(env)
 }
 
 /// Appends a durable event. `op_id` is the command key for the first event of a command and a
@@ -267,36 +285,43 @@ pub(crate) fn log(
     Ok(env)
 }
 
-/// Durable events of a session after `after`, oldest first.
+const REPLAY: &str = "SELECT seq, payload_json FROM change_log
+     WHERE session_id = ?1 AND json_extract(payload_json, '$.addr.branch') = ?2 AND seq > ?3
+     ORDER BY seq";
+
+/// A bare `MAX` lets SQLite read one index entry instead of the whole branch.
+const LAST_SEQ: &str = "SELECT MAX(seq) FROM change_log
+     WHERE session_id = ?1 AND json_extract(payload_json, '$.addr.branch') = ?2";
+
+/// Durable events of one branch after `after`, oldest first. The filter runs in SQL on
+/// `idx_change_log_branch`, so a branch never reads the log of its siblings or its own history.
 pub(crate) fn replay(
     conn: &Connection,
     session_id: i64,
+    branch: &str,
     after: u64,
 ) -> Result<Vec<Envelope>, KernelError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT seq, payload_json FROM change_log WHERE session_id = ?1 AND seq > ?2 ORDER BY seq",
-    )?;
+    let mut stmt = conn.prepare_cached(REPLAY)?;
     let rows = stmt.query_map(
-        params![session_id, i64::try_from(after).unwrap_or(i64::MAX)],
+        params![session_id, branch, i64::try_from(after).unwrap_or(i64::MAX)],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
     )?;
     let mut out = Vec::new();
     for row in rows {
         let (seq, payload) = row?;
-        let mut env: Envelope =
-            serde_json::from_str(&payload).map_err(|e| KernelError::Invalid(e.to_string()))?;
-        env.seq = Some(seq.max(0) as u64);
-        out.push(env);
+        out.push(envelope(seq, &payload)?);
     }
     Ok(out)
 }
 
-pub(crate) fn max_seq(conn: &Connection, session_id: i64) -> Result<u64, KernelError> {
-    let seq: Option<i64> = conn.query_row(
-        "SELECT MAX(seq) FROM change_log WHERE session_id = ?1",
-        [session_id],
-        |row| row.get(0),
-    )?;
+/// Sequence of the latest durable event of one branch, or 0.
+pub(crate) fn last_seq(
+    conn: &Connection,
+    session_id: i64,
+    branch: &str,
+) -> Result<u64, KernelError> {
+    let seq: Option<i64> =
+        conn.query_row(LAST_SEQ, params![session_id, branch], |row| row.get(0))?;
     Ok(seq.unwrap_or(0).max(0) as u64)
 }
 
@@ -305,5 +330,30 @@ pub(crate) fn node_event(addr: &SessionAddr, node: Node) -> ServerEvent {
         session_uid: addr.session.clone(),
         branch_id: addr.branch.clone(),
         node,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_replay_and_last_seq_read_the_branch_index_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::SCHEMA).unwrap();
+        for sql in [REPLAY, LAST_SEQ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let unbound = std::iter::repeat_n(0, stmt.parameter_count());
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(unbound), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let plan = plan.join("\n");
+            assert!(plan.contains("idx_change_log_branch"), "{sql}\n{plan}");
+            assert!(!plan.contains("SCAN"), "{sql}\n{plan}");
+        }
     }
 }
