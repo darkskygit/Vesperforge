@@ -4,25 +4,34 @@
 //! Stdout belongs to the protocol of the mode. Logs go to stderr.
 
 use std::ffi::OsString;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vf_harness::builtin::{self, guard::PermissionMode, llm::AdapterModel};
 use vf_harness::ext::Registry;
 use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
 
 const USAGE: &str = "usage: vesperforge-harness <serve | acp | js-worker> [options]
 
-serve options:
-  --listen ADDR             listen address (default 127.0.0.1:7878)
+serve and acp options:
   --data-dir DIR            database and lock directory (default ~/.vf)
   --base-url URL            model endpoint, such as a local vesperforge-serve (required)
   --model NAME              model id sent to the endpoint (required)
   --protocol NAME           responses, chat, anthropic or gemini (default responses)
   --permission-mode MODE    ask or full-access (default ask)
 
+serve options:
+  --listen ADDR             listen address (default 127.0.0.1:7878)
+  --web-dir DIR             web shell directory (default ./web when web/index.html exists)
+
+acp speaks the Agent Client Protocol on stdin and stdout.
 The model API key is read from VF_HARNESS_API_KEY.";
+
+/// Buffer between the stdio threads and the `acp` front end.
+const PIPE_BYTES: usize = 64 * 1024;
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -32,14 +41,14 @@ fn main() -> ExitCode {
     };
     let rest: Vec<OsString> = args.collect();
     match mode.to_str() {
-        Some("serve") => match ServeArgs::parse(rest) {
-            Ok(args) => serve(args),
+        Some(name @ ("serve" | "acp")) => match Args::parse(rest, name == "serve") {
+            Ok(args) if name == "serve" => serve(args),
+            Ok(args) => acp(args),
             Err(msg) => {
-                eprintln!("vesperforge-harness serve: {msg}\n\n{USAGE}");
+                eprintln!("vesperforge-harness {name}: {msg}\n\n{USAGE}");
                 ExitCode::from(2)
             }
         },
-        Some("acp") => vf_harness::front::acp::run(),
         Some("js-worker") => {
             eprintln!(
                 "vesperforge-harness js-worker: this build does not include the plugin worker"
@@ -57,8 +66,9 @@ fn main() -> ExitCode {
     }
 }
 
-struct ServeArgs {
+struct Args {
     listen: String,
+    web_dir: Option<PathBuf>,
     data_dir: PathBuf,
     base_url: String,
     model: String,
@@ -66,9 +76,10 @@ struct ServeArgs {
     permission: PermissionMode,
 }
 
-impl ServeArgs {
-    fn parse(args: Vec<OsString>) -> Result<Self, String> {
+impl Args {
+    fn parse(args: Vec<OsString>, serve: bool) -> Result<Self, String> {
         let mut listen = "127.0.0.1:7878".to_owned();
+        let mut web_dir = None;
         let mut data_dir = None;
         let mut base_url = None;
         let mut model = None;
@@ -86,7 +97,8 @@ impl ServeArgs {
                     .map_err(|v| format!("invalid value {v:?} for {flag}"))
             };
             match flag.as_str() {
-                "--listen" => listen = value()?,
+                "--listen" if serve => listen = value()?,
+                "--web-dir" if serve => web_dir = Some(PathBuf::from(value()?)),
                 "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
                 "--base-url" => base_url = Some(value()?),
                 "--model" => model = Some(value()?),
@@ -110,6 +122,11 @@ impl ServeArgs {
         };
         Ok(Self {
             listen,
+            web_dir: web_dir.or_else(|| {
+                std::path::Path::new("web/index.html")
+                    .is_file()
+                    .then(|| PathBuf::from("web"))
+            }),
             data_dir,
             base_url: base_url.ok_or("--base-url is required")?,
             model: model.ok_or("--model is required")?,
@@ -117,60 +134,136 @@ impl ServeArgs {
             permission,
         })
     }
-}
 
-fn serve(args: ServeArgs) -> ExitCode {
-    let Some(protocol) = AdapterModel::protocol(&args.protocol) else {
-        eprintln!(
-            "vesperforge-harness serve: unknown protocol {}",
-            args.protocol
-        );
-        return ExitCode::from(2);
-    };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("vesperforge-harness serve: runtime: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    runtime.block_on(async move {
+    /// Starts the kernel with the built-in tools and the model endpoint.
+    fn kernel(self) -> Result<(SessionKernel, String), String> {
+        let protocol = AdapterModel::protocol(&self.protocol)
+            .ok_or_else(|| format!("unknown protocol {}", self.protocol))?;
         let api_key = Secret::new(std::env::var("VF_HARNESS_API_KEY").unwrap_or_default());
         let model = AdapterModel {
             protocol,
-            base_url: args.base_url,
-            model: args.model,
+            base_url: self.base_url,
+            model: self.model,
             api_key,
             client: reqwest::Client::new(),
         };
-        let registry = Arc::new(Registry::new(builtin::core_contributions(args.permission)));
-        let kernel = match SessionKernel::start(KernelConfig {
-            data_dir: args.data_dir,
+        let registry = Arc::new(Registry::new(builtin::core_contributions(self.permission)));
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: self.data_dir,
             model: Arc::new(model),
             registry,
-        }) {
-            Ok(kernel) => kernel,
-            Err(err) => {
-                eprintln!("vesperforge-harness serve: {err}");
+        })
+        .map_err(|err| err.to_string())?;
+        Ok((kernel, self.listen))
+    }
+}
+
+fn runtime(mode: &str) -> Option<tokio::runtime::Runtime> {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => Some(rt),
+        Err(err) => {
+            eprintln!("vesperforge-harness {mode}: runtime: {err}");
+            None
+        }
+    }
+}
+
+/// Runs the ACP front end on stdin and stdout. Two threads move the bytes because blocking
+/// stdio reads must not hold a runtime worker. Stdout carries protocol frames only.
+fn acp(args: Args) -> ExitCode {
+    let Some(runtime) = runtime("acp") else {
+        return ExitCode::FAILURE;
+    };
+    let (input, mut feed) = tokio::io::duplex(PIPE_BYTES);
+    let (output, mut drain) = tokio::io::duplex(PIPE_BYTES);
+    let handle = runtime.handle().clone();
+    // The reader thread may stay blocked in `read` after the front end ends. Process exit ends it.
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; PIPE_BYTES];
+        loop {
+            let n = match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    eprintln!("vesperforge-harness acp: stdin: {err}");
+                    break;
+                }
+            };
+            if handle.block_on(feed.write_all(&buf[..n])).is_err() {
+                break;
+            }
+        }
+    });
+    let handle = runtime.handle().clone();
+    let writer = std::thread::spawn(move || {
+        let mut stdout = std::io::stdout().lock();
+        let mut buf = vec![0u8; PIPE_BYTES];
+        loop {
+            let n = match handle.block_on(drain.read(&mut buf)) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            if let Err(err) = stdout.write_all(&buf[..n]).and_then(|()| stdout.flush()) {
+                eprintln!("vesperforge-harness acp: stdout: {err}");
+                break;
+            }
+        }
+    });
+    let code = runtime.block_on(async move {
+        let kernel = match args.kernel() {
+            Ok((kernel, _)) => kernel,
+            Err(msg) => {
+                eprintln!("vesperforge-harness acp: {msg}");
                 return ExitCode::FAILURE;
             }
         };
-        let listener = match tokio::net::TcpListener::bind(&args.listen).await {
+        let reader = tokio::io::BufReader::new(input);
+        match vf_harness::front::acp::serve(kernel, reader, output).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("vesperforge-harness acp: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    });
+    // The front end dropped its output, so the writer thread drains what is left and ends.
+    if writer.join().is_err() {
+        eprintln!("vesperforge-harness acp: stdout thread panicked");
+    }
+    code
+}
+
+fn serve(args: Args) -> ExitCode {
+    let Some(runtime) = runtime("serve") else {
+        return ExitCode::FAILURE;
+    };
+    runtime.block_on(async move {
+        let web_dir = args.web_dir.clone();
+        let (kernel, listen) = match args.kernel() {
+            Ok(started) => started,
+            Err(msg) => {
+                eprintln!("vesperforge-harness serve: {msg}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let listener = match tokio::net::TcpListener::bind(&listen).await {
             Ok(listener) => listener,
             Err(err) => {
-                eprintln!("vesperforge-harness serve: bind {}: {err}", args.listen);
+                eprintln!("vesperforge-harness serve: bind {}: {err}", listen);
                 return ExitCode::FAILURE;
             }
         };
-        eprintln!("vesperforge-harness: listening on http://{}", args.listen);
+        eprintln!("vesperforge-harness: listening on http://{}", listen);
         let shutdown = async {
             // A failed signal hook leaves only process termination as the way out, which is safe.
             let _ = tokio::signal::ctrl_c().await;
         };
-        match axum::serve(listener, vf_harness::front::web::router(kernel))
+        match axum::serve(listener, vf_harness::front::web::router_with_web_dir(kernel, web_dir))
             .with_graceful_shutdown(shutdown)
             .await
         {
