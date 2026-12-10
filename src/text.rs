@@ -4461,6 +4461,50 @@ impl TextSession<'_> {
         }
     }
 
+    pub fn set_preserve_dflash_on_savepoint(&mut self, preserve: bool) {
+        unsafe { vf_text_session_set_preserve_dflash_on_savepoint(self.native.as_ptr(), preserve) }
+    }
+
+    pub fn qwen27_dflash2_bypass_backoff(&mut self) {
+        unsafe { vf_text_session_qwen27_dflash2_bypass_backoff(self.native.as_ptr()) }
+    }
+
+    pub fn qwen27_dflash2_pending_inputs(&self, anchor: u32, rows: usize) -> Option<Vec<u32>> {
+        if !(2..=8).contains(&rows) {
+            return None;
+        }
+        let mut ids = vec![0; rows];
+        unsafe {
+            vf_text_session_qwen27_dflash2_pending_inputs(
+                self.native.as_ptr(), anchor, self.next_position, rows, ids.as_mut_ptr(),
+            )
+        }.then_some(ids)
+    }
+
+    /// Compare full verify blocks from one frontier and advance only the exact prefix.
+    pub fn qwen27_dflash2_dual_block(
+        &mut self, ids: &[u32], targets: &[u32], commit_rows: usize, candidate: Plan,
+    ) -> Result<(Vec<u32>, Vec<DualStats>), TextError> {
+        if !self.ready || !(2..=8).contains(&ids.len()) || commit_rows == 0
+            || commit_rows > ids.len() || targets.len() != commit_rows
+        {
+            return Err(TextError::other("invalid Qwen27 DFlash2 dual block".into()));
+        }
+        self.check_ids(ids, self.consumed)?;
+        self.probe_kv_growth(self.consumed, self.consumed + ids.len())?;
+        let mut stats = vec![DualStats::default(); commit_rows];
+        let mut tokens = vec![0; commit_rows];
+        native_call(|err, cap| unsafe {
+            vf_text_session_qwen27_dflash2_dual_block(
+                self.native.as_ptr(), ids.as_ptr(), targets.as_ptr(), ids.len(), commit_rows, self.next_position,
+                candidate.for_decode().bits(), stats.as_mut_ptr(), tokens.as_mut_ptr(), err, cap,
+            )
+        })?;
+        self.consumed += commit_rows;
+        self.next_position += commit_rows as i32;
+        Ok((tokens, stats))
+    }
+
     /// Decode `token` once with `candidate` and once with the exact plan from the same state,
     /// compare both readouts on the device and keep the exact state. Returns the exact greedy
     /// token. `target`, when given, scores the next token's likelihood under both plans.
@@ -4550,6 +4594,15 @@ impl TextSession<'_> {
         Ok(distance)
     }
 
+    pub fn state_probe_equal(&mut self, slot: u32) -> Result<bool, TextError> {
+        let mut equal = 0.0;
+        native_call(|err, cap| unsafe {
+            vf_text_session_state_probe(self.native.as_ptr(), 3, slot, &mut equal, err, cap)
+        })?;
+        Ok(equal == 1.0)
+    }
+
+    /// Release all recurrent-state probe handles.
     pub fn state_probe_clear(&mut self) -> Result<(), TextError> {
         let mut unused = 0.0;
         native_call(|err, cap| unsafe {
@@ -6877,6 +6930,16 @@ unsafe extern "C" {
         out_resident_bytes: *mut u64,
         error: *mut c_char,
         capacity: usize,
+    ) -> i32;
+    fn vf_text_session_set_preserve_dflash_on_savepoint(handle: *mut c_void, preserve: bool);
+    fn vf_text_session_qwen27_dflash2_bypass_backoff(handle: *mut c_void);
+    fn vf_text_session_qwen27_dflash2_pending_inputs(
+        handle: *const c_void, anchor: u32, position: i32, rows: usize, ids: *mut u32,
+    ) -> bool;
+    fn vf_text_session_qwen27_dflash2_dual_block(
+        handle: *mut c_void, ids: *const u32, targets: *const u32, rows: usize, commit_rows: usize,
+        position: i32, candidate_plan: u32, stats: *mut DualStats, exact_tokens: *mut u32,
+        error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_session_dflash2_enable(handle: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_session_dflash2_set_expected_prompt_tokens(

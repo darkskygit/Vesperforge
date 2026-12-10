@@ -197,6 +197,7 @@ struct Fixture {
     const std::array<Driver::Layer, 2> layers{{{"layers.0", true}, {"layers.1", false}}};
     attention_detail::RotaryEmbedding rotary;
     uint64_t seed = 200;
+    int target_vocab;
 
     void add(const std::string& key, const mx::Shape& shape, float scale = 0.015f, bool norm = false) {
         auto value = random_bf16(shape, seed++, scale);
@@ -212,7 +213,8 @@ struct Fixture {
         weights.overrides.emplace(key, Quant{64, 4});
     }
 
-    Fixture() {
+    explicit Fixture(int vocab_size = vocab) : target_vocab(vocab_size) {
+        const int vocab = target_vocab;
         auto embeddings = random_bf16({vocab, hidden}, seed++, 0.12f);
         embeddings = mx::slice_update(embeddings, mx::full({1, hidden}, NAN, mx::bfloat16),
                                       {vocab - 1, 0}, {vocab, hidden});
@@ -250,6 +252,7 @@ struct Fixture {
     }
 
     dflash2::DFlash2Model draft_model() {
+        const int vocab = target_vocab;
         dflash2::DFlash2Config cfg;
         cfg.num_hidden_layers = 1;
         cfg.hidden_size = hidden;
@@ -590,6 +593,72 @@ void iq4_nl_embed_zero_copy_and_stop_first_draft_cases() {
     std::printf("Driver IQ4_NL embed_tokens zero-copy and stop-at-draft[0] guards, 0 bit differences\n");
 }
 
+void dual_block_and_savepoint_case() {
+    Fixture fixture(192);
+    fixture.weights.pair_exact_four = true;
+    const auto draft = fixture.draft_model();
+    Driver driver(fixture.weights, fixture.layers, fixture.rotary, draft);
+    Fixture::Caches initial;
+    const auto [anchor, tap] = fixture.serial(initial, 2, 0);
+    auto initial_draft = draft.create_state();
+    draft.commit_context(initial_draft, tap, 0);
+    const std::array<uint32_t, 8> ids{anchor, 2, 3, 4, 5, 6, 7, 8}, targets{2, 3, 4, 5, 6, 7, 8, 9};
+    auto expected = initial;
+    for (size_t row = 0; row < ids.size(); ++row) fixture.serial(expected, ids[row], row + 1);
+    for (const int committed : {1, 3, 8}) {
+        auto cache = initial;
+        auto state = initial_draft;
+        const dflash2::DFlash2Proposal proposal;
+        const Driver::Lane lane{cache, anchor, proposal, 1, {}, state};
+        std::array<plan_compare::DualStats, 8> stats{};
+        std::array<uint32_t, 8> tokens{};
+        precision::Context ctx;
+        ctx.plan = committed == 3 ? precision::c_qwen_dflash_qmm : precision::exact;
+        const auto stock_calls = dense_stock_m4_projection_calls;
+        driver.dual_block(lane, std::span(ids).first(committed == 3 ? 4 : 8),
+                          std::span(targets).first(committed), ctx,
+                          std::span(stats).first(committed), std::span(tokens).first(committed));
+        require(dense_stock_m4_projection_calls - stock_calls == (committed == 3 ? 16 : 0), "dual block route");
+        for (int r = 0; r < committed; ++r) {
+            require(stats[r].finite && stats[r].exact_top1 == tokens[r], "dual block stats");
+            if (ctx.plan == precision::exact) require(stats[r].kl_full == 0, "exact dual block KL");
+        }
+        auto prefix = initial;
+        for (int r = 0; r < committed; ++r) fixture.serial(prefix, ids[r], r + 1);
+        compare_cache(cache, committed == 8 ? expected : prefix, "exact dual block frontier");
+    }
+
+    Qwen27DFlash2Session session(std::make_shared<const dflash2::DFlash2Model>(draft), fixture.layers.size());
+    session.state = initial_draft;
+    flash_dflash2::FlashDFlash2Sentinel production;
+    session.sentinel.bypass = true;
+    session.sentinel.reset();
+    for (int i = 0; i < 32; ++i) {
+        production.observe_step(1);
+        session.sentinel.observe_step(1);
+    }
+    require(!production.should_use_draft() && session.sentinel.should_use_draft() &&
+            !session.sentinel.disabled, "only probe sessions bypass acceptance backoff");
+    require(!session.capture(false), "default savepoint leaves draft state unpinned");
+    const auto mark = session.capture(true);
+    auto cache = initial;
+    dflash2::DFlash2Proposal proposal;
+    proposal.draft_tokens.assign(steps - 1, 2);
+    const std::array<Driver::Lane, 1> lane{{{cache, anchor, proposal, 1, {}, session.state}}};
+    const auto first = driver.verify(lane, steps);
+    const auto first_state = session.state;
+    session.invalidate();
+    require(!session.valid, "default rollback invalidates drafting");
+    session.restore(*mark);
+    require(session.valid && session.sentinel.bypass && session.pending_position == -1, "opt-in rollback restores draft frontier");
+    cache = initial;
+    const auto second = driver.verify(lane, steps);
+    require(first[0].tokens == second[0].tokens && first[0].next_draft && second[0].next_draft &&
+            first[0].next_draft->draft_tokens == second[0].next_draft->draft_tokens, "draft replay tokens");
+    compare_draft(session.state, first_state, "draft replay state");
+    std::printf("Dual block KL, exact partial commits and draft replay passed\n");
+}
+
 void verify_projection_plan_case() {
     Fixture fixture;
     fixture.weights.pair_exact_four = true;
@@ -773,6 +842,7 @@ int main() {
         sdpa_cases();
         driver_cases();
         verify_projection_plan_case();
+        dual_block_and_savepoint_case();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

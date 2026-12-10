@@ -1,5 +1,6 @@
 #pragma once
 
+#include "plan_compare.hpp"
 #include "dflash2.hpp"
 #include "flash_dflash2.hpp"
 #include "qwen35_decode_eval.hpp"
@@ -181,6 +182,13 @@ struct Qwen27DFlash2TapBuffer {
     }
 };
 
+struct Qwen27DFlash2Mark {
+    dflash2::DFlash2State state;
+    flash_dflash2::FlashDFlash2Sentinel sentinel;
+    int expected_prompt_tokens;
+    bool valid;
+};
+
 struct Qwen27DFlash2Session {
     using Stats = flash_dflash2::FlashDFlash2Session::Stats;
 
@@ -213,6 +221,21 @@ struct Qwen27DFlash2Session {
         pending_draft.candidate_ids.clear();
         pending_draft.candidate_probs.clear();
         pending_position = -1;
+    }
+
+    std::optional<Qwen27DFlash2Mark> capture(bool preserve) {
+        if (!preserve) return std::nullopt;
+        tap_buffer.flush_to_state(*model, state);
+        return Qwen27DFlash2Mark{state, sentinel, expected_prompt_tokens, valid};
+    }
+
+    void restore(const Qwen27DFlash2Mark& mark) {
+        state = mark.state;
+        sentinel = mark.sentinel;
+        expected_prompt_tokens = mark.expected_prompt_tokens;
+        valid = mark.valid;
+        tap_buffer.clear();
+        clear_pending();
     }
 
     void reset() {
@@ -424,7 +447,9 @@ private:
             caches[n] = &lanes[n].caches[layer].delta;
         }
         const auto save = [&](int lane, int row, const AttentionCache& cache) {
-            saved[static_cast<size_t>(lane) * (rows - 1) + row] = {cache.conv_tail, cache.recurrent};
+            if (!saved.empty()) {
+                saved[static_cast<size_t>(lane) * (rows - 1) + row] = {cache.conv_tail, cache.recurrent};
+            }
         };
         constexpr auto variant = attention_detail::DeltaVariant::DenseQwen;
         const bool fused = gdn::decode_enabled();
@@ -519,6 +544,116 @@ private:
         return result;
     }
 
+    template<class Finish>
+    auto forward_trunk_scores(std::span<const Lane> lanes, int rows, const Array& ids,
+                              const Array& positions, std::span<DeltaMark> saved,
+                              std::span<std::optional<Array>> taps, Finish&& finish) {
+        const size_t marks_per_layer = lanes.size() * (rows - 1);
+        const bool exact_lanes = !precision::current().has(precision::c_qwen_dflash_qmm);
+        auto context = precision::current();
+        context.default_row_exact_qmv = exact_lanes;
+        const precision::Scope scope(context);
+
+        auto x = weights_.embedding(ids, embedding_name_);
+        if (x.dtype() != mx::bfloat16 || x.ndim() != 2 || x.shape(1) != draft_.config.hidden_size) {
+            throw std::invalid_argument("Qwen27 DFlash2 target embeddings must match the BF16 trunk");
+        }
+        constexpr int eval_group = 8;
+        qwen35::DecodeEvaluation pending(eval_group, layers_.size(), lanes.size());
+        for (size_t layer = 0; layer < layers_.size(); ++layer) {
+            const auto& [prefix, linear] = layers_[layer];
+            x = qwen35::block_with_attention(weights_, prefix, x, [&](const Array& input) {
+                if (linear) {
+                    const auto name = prefix + ".linear_attn";
+                    auto out = delta_rows(name, input, lanes, layer, rows,
+                        saved.empty() ? saved : saved.subspan(layer * marks_per_layer, marks_per_layer), exact_lanes);
+                    return weights_.linear(out, name + ".out_proj", exact_lanes);
+                }
+                const auto name = prefix + ".self_attn";
+                std::array<qwen35::Cache*, qwen27_pair_sdpa::max_lanes> caches{};
+                for (size_t n = 0; n < lanes.size(); ++n) {
+                    caches[n] = &lanes[n].caches[layer];
+                }
+                auto inputs = qwen35::full_inputs(weights_, name, input, exact_lanes);
+                auto state = rows == 1
+                    ? qwen35::full_state(weights_, name, inputs, positions, *caches[0], rotary_)
+                    : qwen35::full_state_rows_batch(weights_, name, inputs, positions,
+                                                   {caches.data(), lanes.size()}, rows, rotary_);
+                return weights_.linear(state, name + ".o_proj", exact_lanes);
+            }, exact_lanes);
+            for (size_t n = 0; n < taps.size(); ++n) {
+                if (draft_.config.target_layer_ids[n] == static_cast<int>(layer)) {
+                    taps[n] = x;
+                    pending.keep(x);
+                }
+            }
+            for (const auto& lane : lanes) pending.keep(lane.caches[layer]);
+            if (layers_.size() > eval_group) pending.submit(layer + 1, x);
+        }
+        auto scores = weights_.linear(qwen35::norm(weights_, x, qwen35::norm_name), head_name_, exact_lanes);
+        return finish(pending, scores);
+    }
+
+public:
+    void dual_block(const Lane& lane, std::span<const uint32_t> ids, std::span<const uint32_t> targets,
+                    precision::Context candidate, std::span<plan_compare::DualStats> stats,
+                    std::span<uint32_t> exact_tokens) {
+        if (ids.size() < 2 || ids.size() > 8 || stats.empty() || stats.size() > ids.size() ||
+            targets.size() < stats.size() || exact_tokens.size() < stats.size() || lane.caches.size() != layers_.size()) {
+            throw std::invalid_argument("invalid Qwen27 DFlash2 dual block dimensions");
+        }
+        std::vector<transaction::DenseMark> before;
+        before.reserve(lane.caches.size());
+        for (const auto& cache : lane.caches) before.push_back(transaction::capture(cache));
+        const auto restore = [&] {
+            for (size_t i = 0; i < before.size(); ++i) transaction::restore(lane.caches[i], before[i]);
+        };
+        const auto forward = [&](int rows, precision::Context context) {
+            const precision::Scope scope(context);
+            std::array<int32_t, 24> positions{};
+            for (int i = 0; i < rows; ++i) std::fill_n(positions.data() + i * 3, 3, lane.position + i);
+            auto scores = forward_trunk_scores({&lane, 1}, rows, Array(ids.data(), {rows}, mx::uint32),
+                Array(positions.data(), {rows, 3}, mx::int32), {}, {},
+                [](auto& pending, const Array& scores) {
+                    pending.finish(scores);
+                    return scores;
+                });
+            for (size_t i = 0; i < layers_.size(); ++i) {
+                if (rows > 1 && !layers_[i].linear) lane.caches[i].length += rows;
+            }
+            return scores;
+        };
+        auto exact = candidate;
+        exact.plan = precision::exact;
+        const int rows = static_cast<int>(ids.size());
+        const int committed = static_cast<int>(stats.size());
+        try {
+            auto cand_scores = forward(rows, candidate);
+            restore();
+            auto exact_scores = forward(rows, exact);
+            std::array<size_t, 9> offsets{};
+            std::vector<Array> outputs;
+            for (int r = 0; r < committed; ++r) {
+                plan_compare::compare_graph(take_rows(exact_scores, r, 1), take_rows(cand_scores, r, 1),
+                                            targets[r], outputs);
+                offsets[r + 1] = outputs.size();
+            }
+            mx::eval(outputs);
+            for (int r = 0; r < committed; ++r) {
+                stats[r] = plan_compare::read_comparison(std::span(outputs).subspan(offsets[r], offsets[r+1] - offsets[r]));
+                exact_tokens[r] = stats[r].exact_top1;
+            }
+            if (committed < rows) {
+                restore();
+                forward(committed, exact);
+            }
+        } catch (...) {
+            restore();
+            throw;
+        }
+    }
+
+private:
     template<class Restore>
     std::vector<Result> run(std::span<const Lane> lanes, int rows, const Array& ids,
                             const Array& positions, Restore&& restore) {
@@ -528,58 +663,17 @@ private:
         const int vocab = draft_.config.vocab_size;
         const bool greedy = std::all_of(lanes.begin(), lanes.end(),
                                         [](const Lane& lane) { return lane.temperature == 0.0f; });
-        const std::pair<Array, Array> trunk = [&] {
-            const bool exact_lanes = !precision::current().has(precision::c_qwen_dflash_qmm);
-            auto context = precision::current();
-            context.default_row_exact_qmv = exact_lanes;
-            const precision::Scope scope(context);
+        const std::pair<Array, Array> trunk = forward_trunk_scores(lanes, rows, ids, positions, saved, taps,
+            [&](auto& pending, const Array& scores) {
+                auto readout = greedy ? verify_readout(scores) : mx::contiguous(mx::astype(scores, mx::float32));
+                std::vector<Array> features;
+                for (const auto& tap : taps) features.push_back(*tap);
+                auto tap_concat = mx::concatenate(std::move(features), 1);
+                pending.finish(readout, tap_concat);
+                return std::pair{std::move(readout), std::move(tap_concat)};
+            });
 
-            auto x = weights_.embedding(ids, embedding_name_);
-            if (x.dtype() != mx::bfloat16 || x.ndim() != 2 || x.shape(1) != draft_.config.hidden_size) {
-                throw std::invalid_argument("Qwen27 DFlash2 target embeddings must match the BF16 trunk");
-            }
-            constexpr int eval_group = 8;
-            qwen35::DecodeEvaluation pending(eval_group, layers_.size(), lanes.size());
-            for (size_t layer = 0; layer < layers_.size(); ++layer) {
-                const auto& [prefix, linear] = layers_[layer];
-                x = qwen35::block_with_attention(weights_, prefix, x, [&](const Array& input) {
-                    if (linear) {
-                        const auto name = prefix + ".linear_attn";
-                        auto out = delta_rows(name, input, lanes, layer, rows,
-                            std::span(saved).subspan(layer * marks_per_layer, marks_per_layer), exact_lanes);
-                        return weights_.linear(out, name + ".out_proj", exact_lanes);
-                    }
-                    const auto name = prefix + ".self_attn";
-                    std::array<qwen35::Cache*, qwen27_pair_sdpa::max_lanes> caches{};
-                    for (size_t n = 0; n < lanes.size(); ++n) {
-                        caches[n] = &lanes[n].caches[layer];
-                    }
-                    auto state = qwen35::full_state_rows_batch(weights_, name,
-                        qwen35::full_inputs(weights_, name, input, exact_lanes), positions,
-                        {caches.data(), lanes.size()}, rows, rotary_);
-                    return weights_.linear(state, name + ".o_proj", exact_lanes);
-                }, exact_lanes);
-                for (size_t n = 0; n < taps.size(); ++n) {
-                    if (draft_.config.target_layer_ids[n] == static_cast<int>(layer)) {
-                        taps[n] = x;
-                        pending.keep(x);
-                    }
-                }
-                for (const auto& lane : lanes) pending.keep(lane.caches[layer]);
-                if (layers_.size() > eval_group) pending.submit(layer + 1, x);
-            }
-            Array readout = [&] {
-                auto scores = weights_.linear(qwen35::norm(weights_, x, qwen35::norm_name), head_name_, exact_lanes);
-                return greedy ? verify_readout(scores) : mx::contiguous(mx::astype(scores, mx::float32));
-            }();
-            std::vector<Array> features;
-            for (const auto& tap : taps) features.push_back(*tap);
-            auto tap_concat = mx::concatenate(std::move(features), 1);
-            pending.finish(readout, tap_concat);
-            return std::pair{std::move(readout), std::move(tap_concat)};
-        }();
         const auto& [readout, tap_concat] = trunk;
-
         std::vector<Result> results;
         results.reserve(lanes.size());
         std::vector<std::optional<dflash2::DFlash2State>> drafts(lanes.size());

@@ -34,6 +34,7 @@ struct FlashDFlash2Sentinel {
     int low_streak = 0;
     int cooldown_tokens = 0;
     bool disabled = false;
+    bool bypass = false;
 
     void reset() noexcept {
         ema_accept_len = 2.0;
@@ -44,7 +45,7 @@ struct FlashDFlash2Sentinel {
     }
 
     bool should_use_draft() const noexcept {
-        return !disabled || cooldown_tokens >= probe_cooldown_tokens;
+        return bypass || !disabled || cooldown_tokens >= probe_cooldown_tokens;
     }
 
     void observe_plain_decode(int tokens = 1) noexcept {
@@ -68,7 +69,7 @@ struct FlashDFlash2Sentinel {
         }
         if (steps_observed >= min_warmup_steps && ema_accept_len < disable_threshold) {
             ++low_streak;
-            if (low_streak >= low_streak_limit) {
+            if (!bypass && low_streak >= low_streak_limit) {
                 disabled = true;
                 cooldown_tokens = 0;
             }

@@ -17,7 +17,7 @@
 mod chat;
 
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     env,
     io::{self, BufRead, Write},
     path::PathBuf,
@@ -28,8 +28,9 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vesperforge::{
+    dflash2::{self, DFlash2Manifest, DraftQuant, TargetArchSpec},
     load_policy,
-    precision::{Plan, VfHealth},
+    precision::{ModelKind, Plan, VfHealth},
     text::{TextModel, TextSession},
 };
 
@@ -148,6 +149,9 @@ struct Gate {
     model: OnceCell<TextModel>,
     chat: Option<chat::Chat>,
     plan: Plan,
+    draft: Option<(DFlash2Manifest, DraftQuant, TargetArchSpec)>,
+    rows: usize,
+    verify_steps: Cell<u64>,
 }
 
 impl Gate {
@@ -158,19 +162,98 @@ impl Gate {
         if !self.wired_explicit && load_policy::Checkpoint::probe(&self.model_path).deepseek41 {
             load_policy::configure_deepseek41_wired(&self.model_path, 1)?;
         }
-        let loaded = if self.sparse_nax {
+        let mut loaded = if self.sparse_nax {
             TextModel::load_glm_sparse_nax(&self.model_path)?
         } else {
             TextModel::load(&self.model_path)?
         };
+        if let Some((manifest, quant, target)) = &self.draft {
+            loaded.load_dflash2(manifest.clone(), *quant, target)?;
+        }
         let _ = self.model.set(loaded);
         Ok(self.model.get().expect("model initialized"))
     }
 
     fn session(&self, context: usize, plan: Plan) -> Result<TextSession<'_>> {
-        let mut session = self.model()?.session(context)?;
+        let mut session = self.model()?.session(context + self.rows.saturating_sub(1))?;
         session.set_plan(plan)?;
+        if self.draft.is_some() {
+            session.set_preserve_dflash_on_savepoint(true);
+            session.enable_dflash2()?;
+            session.qwen27_dflash2_bypass_backoff();
+        }
         Ok(session)
+    }
+
+    fn draft_steps(
+        &self, lanes: &mut [(&mut TextSession<'_>, u32, usize)],
+    ) -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+        let mut blocks = Vec::with_capacity(lanes.len());
+        let mut before = Vec::with_capacity(lanes.len());
+        for (session, anchor, _) in lanes.iter_mut() {
+            if !session.dflash2_has_draft() && !session.dflash2_propose(*anchor)? {
+                return Err("DFlash2 proposal could not arm a full verify block".into());
+            }
+            blocks.push(session.qwen27_dflash2_pending_inputs(*anchor, self.rows)
+                .ok_or("DFlash2 proposal did not supply a full verify block")?);
+            before.push(session.dflash2_stats());
+        }
+        let steps = if let [lane] = lanes {
+            vec![lane.0.dflash2_verify_step(lane.1, self.rows)?]
+        } else {
+            self.model()?.dflash2_verify_qwen27_batch(lanes)?
+        };
+        for ((session, _, _), previous) in lanes.iter().zip(before) {
+            let after = session.dflash2_stats();
+            if after.verify_steps - previous.verify_steps != 1
+                || after.draft_tokens - previous.draft_tokens != (self.rows - 1) as u64
+            {
+                return Err("DFlash2 did not verify the requested number of rows".into());
+            }
+        }
+        self.verify_steps.set(self.verify_steps.get() + steps.len() as u64);
+        Ok(blocks.into_iter().zip(steps).map(|(ids, step)| (ids, step.committed().to_vec())).collect())
+    }
+
+    fn draft_generate(
+        &self, lanes: &mut [(&mut TextSession<'_>, u32, usize)], max_tokens: usize, eos: &[u32],
+    ) -> Result<Vec<Vec<u32>>> {
+        let mut outputs = vec![Vec::new(); lanes.len()];
+        let mut active: Vec<_> = lanes.iter_mut().enumerate().filter_map(|(i, (s, seed, _))| {
+            if eos.contains(seed) || max_tokens == 0 { return None; }
+            outputs[i].push(*seed);
+            (max_tokens > 1).then_some((i, (&mut **s, *seed, self.rows)))
+        }).collect();
+        while !active.is_empty() {
+            let mut batch: Vec<_> = active.iter_mut().map(|(_, (s, seed, rows))| (&mut **s, *seed, *rows)).collect();
+            let blocks = self.draft_steps(&mut batch)?;
+            for ((i, (_, seed, _)), (_, committed)) in active.iter_mut().zip(blocks) {
+                for token in committed {
+                    *seed = token;
+                    if eos.contains(&token) || outputs[*i].len() == max_tokens { break; }
+                    outputs[*i].push(token);
+                }
+            }
+            active.retain(|(i, (_, seed, _))| outputs[*i].len() < max_tokens && !eos.contains(seed));
+        }
+        Ok(outputs)
+    }
+
+    fn draft_trajectory(
+        &self, session: &mut TextSession<'_>, seed: u32, steps: usize, mut at_boundary: impl FnMut(
+            &mut TextSession<'_>, usize,
+        ) -> Result<()>,
+    ) -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+        let mut blocks = Vec::new();
+        let (mut token, mut total) = (seed, 0);
+        while total < steps {
+            let block = self.draft_steps(&mut [(session, token, self.rows)])?.pop().expect("one block");
+            token = *block.1.last().ok_or("DFlash2 did not commit any rows")?;
+            total += block.1.len();
+            at_boundary(session, total)?;
+            blocks.push(block);
+        }
+        Ok(blocks)
     }
 
     fn observed_run(session: &mut TextSession<'_>, seed: u32, steps: usize) -> Result<Vec<(u32, VfHealth)>> {
@@ -189,6 +272,15 @@ impl Gate {
         let mut session = self.session(prompt.len() + steps + 1, self.plan)?;
         let seed = session.prefill(prompt)?.token_id;
         let frontier = session.savepoint()?;
+        if self.draft.is_some() {
+            let first = self.draft_trajectory(&mut session, seed, steps, |_, _| Ok(()))?;
+            session.state_probe_capture(0)?;
+            session.rollback(frontier)?;
+            let second = self.draft_trajectory(&mut session, seed, steps, |_, _| Ok(()))?;
+            let mismatches = usize::from(first != second) + usize::from(!session.state_probe_equal(0)?);
+            session.commit(frontier)?;
+            return Ok(json!({"id": id, "op": "rollback", "steps": steps, "bit_mismatches": mismatches}));
+        }
         let first = Self::observed_run(&mut session, seed, steps)?;
         session.rollback(frontier)?;
         let second = Self::observed_run(&mut session, seed, steps)?;
@@ -205,7 +297,9 @@ impl Gate {
     }
 
     fn teacher(&self, id: &str, prompt: &[u32], targets: &[u32]) -> Result<Value> {
-        if targets.len() < 2 {
+        if self.draft.is_some() && targets.len() <= self.rows {
+            return Err("teacher needs at least dflash block rows + 1 target tokens".into());
+        } else if targets.len() < 2 {
             return Err("teacher needs at least two target tokens".into());
         }
         let ctx = prompt.len() + targets.len() + 1;
@@ -228,6 +322,20 @@ impl Gate {
         }
         let mut session = self.session(ctx, Plan::EXACT)?;
         session.prefill(prompt)?;
+        if self.draft.is_some() {
+            let mut steps = Vec::new();
+            for (block, ids) in targets[..targets.len() - 1].chunks_exact(self.rows).enumerate() {
+                let offset = block * self.rows;
+                let (_, stats) = session.qwen27_dflash2_dual_block(
+                    ids, &targets[offset + 1..offset + 1 + self.rows], self.rows, self.plan,
+                )?;
+                self.verify_steps.set(self.verify_steps.get() + 1);
+                for (row_idx, stats) in stats.into_iter().enumerate() {
+                    steps.push(json!({"depth": prompt.len() + offset + row_idx, "row_idx": row_idx, "stats": stats}));
+                }
+            }
+            return Ok(json!({"id": id, "op": "teacher", "steps": steps}));
+        }
         let mut steps = Vec::with_capacity(targets.len() - 1);
         for (index, pair) in targets.windows(2).enumerate() {
             let depth = prompt.len() + index;
@@ -280,6 +388,38 @@ impl Gate {
         let mut session = self.session(ctx, self.plan)?;
         let seed = session.prefill(prompt)?.token_id;
         let frontier = session.savepoint()?;
+        if self.draft.is_some() {
+            let (mut next, mut boundaries) = (every, Vec::new());
+            let blocks = self.draft_trajectory(&mut session, seed, steps, |session, total| {
+                if track_state && next <= steps.min(total) {
+                    session.state_probe_capture(boundaries.len() as u32)?;
+                    boundaries.push(total);
+                    next = (total / every + 1) * every;
+                }
+                Ok(())
+            })?;
+            session.rollback(frontier)?;
+            session.set_plan(Plan::EXACT)?;
+            let (mut records, mut distances, mut trajectory) = (Vec::new(), Vec::new(), vec![seed]);
+            for (ids, committed) in &blocks {
+                let (_, stats) = session.qwen27_dflash2_dual_block(ids, committed, committed.len(), self.plan)?;
+                for (row_idx, stats) in stats.into_iter().enumerate() {
+                    let mut row = serde_json::to_value(stats)?;
+                    row["row_idx"] = json!(row_idx);
+                    records.push(row);
+                }
+                trajectory.extend(committed);
+                if boundaries.get(distances.len()) == Some(&records.len()) {
+                    let distance = session.state_probe_distance(distances.len() as u32)?;
+                    distances.push(json!({"step": records.len(), "relative_frobenius": distance}));
+                }
+            }
+            session.commit(frontier)?;
+            return Ok(json!({"id": id, "op": "fr256", "has_recurrent_state": track_state,
+                "steps": records, "states": distances, "trajectory": trajectory,
+                "block_inputs": blocks.iter().map(|b| &b.0).collect::<Vec<_>>(),
+                "committed": blocks.iter().map(|b| b.1.len()).collect::<Vec<_>>() }));
+        }
         // Candidate free run y_L with state probes.
         let mut trajectory = vec![seed];
         for step in 0..steps {
@@ -320,6 +460,34 @@ impl Gate {
         let context = prompt.len() + steps + 1;
         let mut single = self.session(context, self.plan)?;
         let seed = single.prefill(prompt)?.token_id;
+        if self.draft.is_some() {
+            let alone = self.draft_trajectory(&mut single, seed, steps, |_, _| Ok(()))?;
+            drop(single);
+            let batch_context = prompt.len() + alone.len() * self.rows + 1;
+            let (mut a, mut b) = (self.session(batch_context, self.plan)?, self.session(batch_context, self.plan)?);
+            let (mut ta, mut tb) = (a.prefill(prompt)?.token_id, b.prefill(prompt)?.token_id);
+            let seeds_equal = seed == ta && seed == tb;
+            let mut divergence = [None; 2];
+            let mut offset = 0;
+            for (i, expected) in alone.iter().enumerate() {
+                let mut blocks = if i % 2 == 0 {
+                    self.draft_steps(&mut [(&mut a, ta, self.rows), (&mut b, tb, self.rows)])?
+                } else {
+                    let mut blocks = self.draft_steps(&mut [(&mut b, tb, self.rows), (&mut a, ta, self.rows)])?;
+                    blocks.swap(0, 1);
+                    blocks
+                };
+                for (lane, actual) in blocks.iter_mut().enumerate() {
+                    if actual != expected { divergence[lane].get_or_insert(offset); }
+                }
+                if divergence.iter().all(Option::is_some) { break; }
+                ta = *blocks[0].1.last().ok_or("empty DFlash2 verification")?;
+                tb = *blocks[1].1.last().ok_or("empty DFlash2 verification")?;
+                offset += expected.1.len();
+            }
+            return Ok(json!({"id": id, "op": "width", "steps": steps,
+                "seeds_equal": seeds_equal, "first_divergence": divergence}));
+        }
         let alone = Self::observed_run(&mut single, seed, steps)?.into_iter().map(|(t, _)| t).collect::<Vec<_>>();
         drop(single);
         let mut a = self.session(context, self.plan)?;
@@ -357,7 +525,11 @@ impl Gate {
         for question in questions {
             let mut token = session.extend_greedy(&question.ids)?;
             let mut generated = vec![token];
-            while generated.len() < question.answer.len() {
+            if self.draft.is_some() {
+                generated = self.draft_generate(&mut [(&mut session, token, self.rows)], question.answer.len(), &[])?
+                    .pop().expect("one lane");
+            }
+            while self.draft.is_none() && generated.len() < question.answer.len() {
                 token = session.decode_greedy(token)?;
                 generated.push(token);
             }
@@ -404,7 +576,11 @@ impl Gate {
             lcp = 1;
         }
         let shared = &full_prompts[0][..lcp];
-        let decode_until_eos = |sess: &mut TextSession<'_>, seed: u32| -> Result<String> {
+        let decode_until_eos = |sess: &mut TextSession<'_>, seed: u32, candidate: bool| -> Result<String> {
+            if candidate && self.draft.is_some() {
+                let ids = self.draft_generate(&mut [(sess, seed, self.rows)], max_tokens, &chat.eos_token_ids)?;
+                return chat.tokenizer.decode(&ids[0], true).map_err(|e| e.to_string().into());
+            }
             let mut ids = Vec::with_capacity(max_tokens);
             ids.push(seed);
             if !chat.eos_token_ids.contains(&seed) {
@@ -423,7 +599,7 @@ impl Gate {
         };
 
         if self.prefill_differs() {
-            let run_pass = |plan: Plan| -> Result<Vec<String>> {
+            let run_pass = |plan: Plan, candidate: bool| -> Result<Vec<String>> {
                 let mut session = self.session(max_len + max_tokens + 4, plan)?;
                 session.prefill(shared)?;
                 let prefix_frontier = session.savepoint()?;
@@ -431,14 +607,14 @@ impl Gate {
                 for full in &full_prompts {
                     let suffix = &full[lcp..];
                     let seed = session.extend_greedy(suffix)?;
-                    outs.push(decode_until_eos(&mut session, seed)?);
+                    outs.push(decode_until_eos(&mut session, seed, candidate)?);
                     session.rollback(prefix_frontier)?;
                 }
                 session.commit(prefix_frontier)?;
                 Ok(outs)
             };
-            let exact_outs = run_pass(Plan::EXACT)?;
-            let cand_outs = run_pass(self.plan)?;
+            let exact_outs = run_pass(Plan::EXACT, false)?;
+            let cand_outs = run_pass(self.plan, true)?;
             let results: Vec<_> = questions
                 .iter()
                 .zip(exact_outs)
@@ -464,10 +640,10 @@ impl Gate {
             session.set_plan(Plan::EXACT)?;
             let seed = session.extend_greedy(suffix)?;
             let q_frontier = session.savepoint()?;
-            let exact_text = decode_until_eos(&mut session, seed)?;
+            let exact_text = decode_until_eos(&mut session, seed, false)?;
             session.rollback(q_frontier)?;
             session.set_plan(self.plan)?;
-            let cand_text = decode_until_eos(&mut session, seed)?;
+            let cand_text = decode_until_eos(&mut session, seed, true)?;
             session.rollback(prefix_frontier)?;
             session.set_plan(Plan::EXACT)?;
             results.push(json!({
@@ -497,9 +673,15 @@ impl Gate {
             prompt_ids.push(ids);
         }
 
-        let run_lanes = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan| -> Result<Vec<String>> {
+        let run_lanes = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<String>> {
             for s in sessions.iter_mut() {
                 s.set_plan(plan)?;
+            }
+            if candidate && self.draft.is_some() {
+                let mut lanes: Vec<_> = sessions.iter_mut().zip(seeds).map(|(s, &seed)| (s, seed, self.rows)).collect();
+                return self.draft_generate(&mut lanes, max_tokens, &chat.eos_token_ids)?.iter()
+                    .map(|ids| chat.tokenizer.decode(ids, true).map_err(|e| e.to_string().into()))
+                    .collect();
             }
             let n = sessions.len();
             let mut cur = seeds.to_vec();
@@ -562,7 +744,7 @@ impl Gate {
         };
 
         let (exact_texts, cand_texts) = if self.prefill_differs() {
-            let run_pass = |plan: Plan| -> Result<Vec<String>> {
+            let run_pass = |plan: Plan, candidate: bool| -> Result<Vec<String>> {
                 let mut sessions = Vec::with_capacity(prompt_ids.len());
                 let mut seeds = Vec::with_capacity(prompt_ids.len());
                 for ids in &prompt_ids {
@@ -571,9 +753,9 @@ impl Gate {
                     sessions.push(session);
                     seeds.push(seed);
                 }
-                run_lanes(&mut sessions, &seeds, plan)
+                run_lanes(&mut sessions, &seeds, plan, candidate)
             };
-            (run_pass(Plan::EXACT)?, run_pass(self.plan)?)
+            (run_pass(Plan::EXACT, false)?, run_pass(self.plan, true)?)
         } else {
             let mut sessions = Vec::with_capacity(prompt_ids.len());
             let mut seeds = Vec::with_capacity(prompt_ids.len());
@@ -586,11 +768,11 @@ impl Gate {
                 seeds.push(seed);
                 frontiers.push(frontier);
             }
-            let exact_texts = run_lanes(&mut sessions, &seeds, Plan::EXACT)?;
+            let exact_texts = run_lanes(&mut sessions, &seeds, Plan::EXACT, false)?;
             for (s, &f) in sessions.iter_mut().zip(&frontiers) {
                 s.rollback(f)?;
             }
-            let cand_texts = run_lanes(&mut sessions, &seeds, self.plan)?;
+            let cand_texts = run_lanes(&mut sessions, &seeds, self.plan, true)?;
             for (s, &f) in sessions.iter_mut().zip(&frontiers) {
                 s.commit(f)?;
             }
@@ -655,9 +837,15 @@ impl Gate {
             max_rounds = max_rounds.max(lane.questions.len());
         }
 
-        let decode_wide = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan| -> Result<Vec<String>> {
+        let decode_wide = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<String>> {
             for s in sessions.iter_mut() {
                 s.set_plan(plan)?;
+            }
+            if candidate && self.draft.is_some() {
+                let mut lanes: Vec<_> = sessions.iter_mut().zip(seeds).map(|(s, &seed)| (s, seed, self.rows)).collect();
+                return self.draft_generate(&mut lanes, max_tokens, &chat.eos_token_ids)?.iter()
+                    .map(|ids| chat.tokenizer.decode(ids, true).map_err(|e| e.to_string().into()))
+                    .collect();
             }
             let mut cur = seeds.to_vec();
             let mut eos_seen = vec![false; n];
@@ -705,7 +893,7 @@ impl Gate {
         };
 
         if self.prefill_differs() {
-            let run_pass = |plan: Plan| -> Result<Vec<Vec<String>>> {
+            let run_pass = |plan: Plan, candidate: bool| -> Result<Vec<Vec<String>>> {
                 let mut sessions = Vec::with_capacity(n);
                 let mut prefix_frontiers = Vec::with_capacity(n);
                 for i in 0..n {
@@ -721,7 +909,7 @@ impl Gate {
                         let q_idx = round % suffixes[i].len();
                         seeds.push(sessions[i].extend_greedy(&suffixes[i][q_idx])?);
                     }
-                    rounds_out.push(decode_wide(&mut sessions, &seeds, plan)?);
+                    rounds_out.push(decode_wide(&mut sessions, &seeds, plan, candidate)?);
                     for i in 0..n {
                         sessions[i].rollback(prefix_frontiers[i])?;
                     }
@@ -731,8 +919,8 @@ impl Gate {
                 }
                 Ok(rounds_out)
             };
-            let exact_rounds = run_pass(Plan::EXACT)?;
-            let cand_rounds = run_pass(self.plan)?;
+            let exact_rounds = run_pass(Plan::EXACT, false)?;
+            let cand_rounds = run_pass(self.plan, true)?;
             let mut results = Vec::new();
             for round in 0..max_rounds {
                 for i in 0..n {
@@ -769,11 +957,11 @@ impl Gate {
                 seeds.push(seed);
                 q_frontiers.push(qf);
             }
-            let exact_texts = decode_wide(&mut sessions, &seeds, Plan::EXACT)?;
+            let exact_texts = decode_wide(&mut sessions, &seeds, Plan::EXACT, false)?;
             for i in 0..n {
                 sessions[i].rollback(q_frontiers[i])?;
             }
-            let cand_texts = decode_wide(&mut sessions, &seeds, self.plan)?;
+            let cand_texts = decode_wide(&mut sessions, &seeds, self.plan, true)?;
             for i in 0..n {
                 sessions[i].rollback(prefix_frontiers[i])?;
                 sessions[i].set_plan(Plan::EXACT)?;
@@ -817,10 +1005,13 @@ fn session_model<'a>(session: &TextSession<'a>) -> &'a TextModel {
     session.model()
 }
 
-fn run() -> Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
+fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
+    let args: Vec<String> = args.into_iter().collect();
     let mut model = None;
     let mut plan = None;
+    let mut draft_path = None;
+    let mut quant = DraftQuant::Q4;
+    let mut rows = None;
     let mut sparse_nax = false;
     let mut cache_gib = 4_u64;
     let mut glm_wired_gib: Option<u64> = None;
@@ -836,6 +1027,9 @@ fn run() -> Result<()> {
                 };
                 plan = Some(Plan(bits).validate()?);
             }
+            "--draft-model" => draft_path = Some(PathBuf::from(iter.next().ok_or("--draft-model requires a path")?)),
+            "--draft-quant" => quant = iter.next().ok_or("--draft-quant requires a value")?.parse()?,
+            "--dflash-block-rows" => rows = Some(iter.next().ok_or("--dflash-block-rows requires a value")?.parse()?),
             "--glm-sparse-nax" => sparse_nax = true,
             "--glm-wired-gib" => {
                 glm_wired_gib = Some(iter.next().ok_or("--glm-wired-gib requires a value")?.parse()?);
@@ -846,6 +1040,26 @@ fn run() -> Result<()> {
     }
     let (Some(model), Some(plan)) = (model, plan) else {
         return Err("usage: vesperforge-lossy-gate --model PATH --plan BITS".into());
+    };
+    if plan.contains(Plan::C_QWEN_DFLASH_QMM) && draft_path.is_none() {
+        return Err("the DFlash2 QMM plan requires --draft-model".into());
+    }
+    let draft = if let Some(path) = draft_path {
+        let (kind, target) = TextModel::probe_dflash2_target(&model)?;
+        if kind != ModelKind::Qwen27 || !plan.allows_dflash2(kind) {
+            return Err("DFlash2 probes require Qwen27 and a compatible precision plan".into());
+        }
+        let manifest = dflash2::load_and_validate_manifest(&path, true)?;
+        dflash2::check_target_compatibility(&manifest.config, &target)?;
+        let rows = *rows.get_or_insert(manifest.config.block_size);
+        if !(2..=8).contains(&rows) || rows > manifest.config.block_size {
+            return Err("DFlash2 block rows must be 2 to 8 and fit the draft block size".into());
+        }
+        Some((manifest, quant, target))
+    } else if rows.is_some() {
+        return Err("--dflash-block-rows requires --draft-model".into());
+    } else {
+        None
     };
     let _wired = if let Some(gib) = glm_wired_gib {
         let requested = gib.checked_shl(30).ok_or("--glm-wired-gib is too large")?;
@@ -868,6 +1082,9 @@ fn run() -> Result<()> {
         model: OnceCell::new(),
         chat: chat_opt,
         plan,
+        draft,
+        rows: rows.unwrap_or(0),
+        verify_steps: Cell::new(0),
     };
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
@@ -878,6 +1095,7 @@ fn run() -> Result<()> {
         let row = match serde_json::from_str::<Probe>(&line) {
             Err(error) => json!({"error": format!("probe: {error}")}),
             Ok(probe) => {
+                gate.verify_steps.set(0);
                 let started = Instant::now();
                 let log_progress = !matches!(probe, Probe::Encode { teacher_steps: 0, .. });
                 let (id, result) = match &probe {
@@ -904,7 +1122,15 @@ fn run() -> Result<()> {
                 if log_progress {
                     eprintln!("lossy-gate probe {id} wall={:.2}s", started.elapsed().as_secs_f64());
                 }
-                result.unwrap_or_else(|error| json!({"id": id, "error": error.to_string()}))
+                result.and_then(|mut row| {
+                    if gate.draft.is_some() && !matches!(probe, Probe::Encode { .. }) {
+                        let steps = gate.verify_steps.get();
+                        if steps == 0 { return Err("probe did not exercise DFlash2 verification".into()); }
+                        row["dflash_verify_rows"] = json!(gate.rows);
+                        row["dflash_verify_steps"] = json!(steps);
+                    }
+                    Ok(row)
+                }).unwrap_or_else(|error| json!({"id": id, "error": error.to_string()}))
             }
         };
         writeln!(output, "{row}")?;
@@ -914,11 +1140,22 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match run(env::args().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("vesperforge-lossy-gate: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dflash_qmm_requires_draft_before_model_load() {
+        let error = run(["--model", "missing-checkpoint", "--plan", "0x80"].map(String::from)).unwrap_err();
+        assert_eq!(error.to_string(), "the DFlash2 QMM plan requires --draft-model");
     }
 }

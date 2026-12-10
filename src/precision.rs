@@ -233,6 +233,7 @@ pub struct Certification {
     pub buckets: (usize, usize),
     /// Inclusive range of batch widths.
     pub widths: (usize, usize),
+    pub external_draft: bool,
     pub plan: Plan,
     /// SHA-256 of the all-green gate receipt that promoted this entry.
     pub receipt_sha256: &'static str,
@@ -247,6 +248,7 @@ pub const AUTO_CERTIFIED: &[Certification] = &[Certification {
     model: ModelKind::Qwen27,
     buckets: (0, 2),
     widths: (4, 4),
+    external_draft: false,
     plan: Plan::C_QWEN_WIDE_M4,
     receipt_sha256: "03dbc2051bfc2275dfb124013792c9471e52674a570c870ca80119a9eb2f6241",
 }];
@@ -254,12 +256,13 @@ pub const AUTO_CERTIFIED: &[Certification] = &[Certification {
 /// Knobs `fast` may add on top of `auto` once blind-holdout certification passes.
 pub const FAST_CERTIFIED: &[Certification] = &[];
 
-fn lookup(table: &[Certification], model: ModelKind, context_len: usize, max_width: usize) -> Plan {
+fn lookup(table: &[Certification], model: ModelKind, context_len: usize, max_width: usize, external_draft: bool) -> Plan {
     let bucket = context_bucket(context_len);
     table
         .iter()
         .filter(|entry| {
-            entry.model == model
+            entry.external_draft == external_draft
+                && entry.model == model
                 && (entry.buckets.0..=entry.buckets.1).contains(&bucket)
                 && (entry.widths.0..=entry.widths.1).contains(&max_width)
         })
@@ -268,14 +271,18 @@ fn lookup(table: &[Certification], model: ModelKind, context_len: usize, max_wid
 
 /// Look up the certified `auto` plan.
 pub fn auto_plan_for(model: ModelKind, context_len: usize, max_width: usize) -> Plan {
-    if model == ModelKind::Bailing {
+    auto_plan_for_draft(model, context_len, max_width, false)
+}
+
+pub fn auto_plan_for_draft(model: ModelKind, context_len: usize, max_width: usize, external_draft: bool) -> Plan {
+    if !external_draft && model == ModelKind::Bailing {
         // Ling prefill kernels have a tolerance-qualified Auto exception.
         Plan::C_BAILING_PREFILL
-    } else if model == ModelKind::Ernie55 {
+    } else if !external_draft && model == ModelKind::Ernie55 {
         // Preserve the existing wide prefill route.
         Plan::C_ERNIE55_PREFILL
     } else {
-        lookup(AUTO_CERTIFIED, model, context_len, max_width)
+        lookup(AUTO_CERTIFIED, model, context_len, max_width, external_draft)
     }
 }
 
@@ -336,16 +343,35 @@ pub fn try_resolve(
     context_len: usize,
     max_width: usize,
 ) -> Result<Plan, String> {
-    match mode {
-        PrecisionMode::Exact => Ok(Plan::EXACT),
-        PrecisionMode::Auto => {
-            Ok(candidate_plan_override()?.unwrap_or_else(|| auto_plan_for(model, context_len, max_width)))
-        }
-        PrecisionMode::Fast => Ok(candidate_plan_override()?.unwrap_or_else(|| {
-            auto_plan_for(model, context_len, max_width)
-                | lookup(FAST_CERTIFIED, model, context_len, max_width)
-        })),
+    try_resolve_for_draft(mode, model, context_len, max_width, false)
+}
+
+pub fn try_resolve_for_draft(
+    mode: PrecisionMode,
+    model: ModelKind,
+    context_len: usize,
+    max_width: usize,
+    external_draft: bool,
+) -> Result<Plan, String> {
+    let candidate = if mode == PrecisionMode::Exact { None } else { candidate_plan_override()? };
+    Ok(resolve_with_candidate(mode, model, context_len, max_width, external_draft, candidate))
+}
+
+fn resolve_with_candidate(
+    mode: PrecisionMode, model: ModelKind, context_len: usize, max_width: usize, external_draft: bool,
+    candidate: Option<Plan>,
+) -> Plan {
+    if mode == PrecisionMode::Exact {
+        return Plan::EXACT;
     }
+    candidate.unwrap_or_else(|| {
+        let auto = auto_plan_for_draft(model, context_len, max_width, external_draft);
+        if mode == PrecisionMode::Fast {
+            auto | lookup(FAST_CERTIFIED, model, context_len, max_width, external_draft)
+        } else {
+            auto
+        }
+    })
 }
 
 /// Resolve a request's mode to a plan.
@@ -357,7 +383,7 @@ pub fn resolve(mode: PrecisionMode, model: ModelKind, context_len: usize, max_wi
         PrecisionMode::Auto => auto_plan_for(model, context_len, max_width),
         PrecisionMode::Fast => {
             auto_plan_for(model, context_len, max_width)
-                | lookup(FAST_CERTIFIED, model, context_len, max_width)
+                | lookup(FAST_CERTIFIED, model, context_len, max_width, false)
         }
     })
 }
@@ -496,6 +522,24 @@ impl VfHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen27_certification_is_partitioned_by_draft_and_width() {
+        let qmm = parse_candidate_plan_override(Some("0x80")).unwrap();
+        for width in [1, 2, 4] {
+            for draft in [false, true] {
+                let auto = if width == 4 && !draft { Plan::C_QWEN_WIDE_M4 } else { Plan::EXACT };
+                for (mode, candidate, expected) in [
+                    (PrecisionMode::Auto, None, auto),
+                    (PrecisionMode::Auto, qmm, Plan::C_QWEN_DFLASH_QMM),
+                    (PrecisionMode::Exact, None, Plan::EXACT),
+                    (PrecisionMode::Exact, qmm, Plan::EXACT),
+                ] {
+                    assert_eq!(resolve_with_candidate(mode, ModelKind::Qwen27, 8192, width, draft, candidate), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn dflash2_qmm_is_decode_only_and_limited_to_qwen27() {
@@ -654,15 +698,16 @@ mod tests {
             model: ModelKind::Qwen27,
             buckets: (1, 2),
             widths: (2, 4),
+            external_draft: false,
             plan: Plan::K_QWEN_KV_Q8,
             receipt_sha256: "test",
         }];
-        assert_eq!(lookup(&table, ModelKind::Qwen27, 8192, 4), Plan::EXACT);
-        assert_eq!(lookup(&table, ModelKind::Qwen27, 8193, 4), Plan::K_QWEN_KV_Q8);
-        assert_eq!(lookup(&table, ModelKind::Qwen27, 65_536, 2), Plan::K_QWEN_KV_Q8);
-        assert_eq!(lookup(&table, ModelKind::Qwen27, 65_537, 2), Plan::EXACT);
-        assert_eq!(lookup(&table, ModelKind::Qwen27, 16_384, 1), Plan::EXACT);
-        assert_eq!(lookup(&table, ModelKind::FlashNext, 16_384, 2), Plan::EXACT);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 8192, 4, false), Plan::EXACT);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 8193, 4, false), Plan::K_QWEN_KV_Q8);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 65_536, 2, false), Plan::K_QWEN_KV_Q8);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 65_537, 2, false), Plan::EXACT);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 16_384, 1, false), Plan::EXACT);
+        assert_eq!(lookup(&table, ModelKind::FlashNext, 16_384, 2, false), Plan::EXACT);
     }
 
     #[test]

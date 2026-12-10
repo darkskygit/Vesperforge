@@ -26,7 +26,7 @@ use vesperforge::{
     sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, Visibility},
     sampling::StopRules,
     stream_parser::{EventEmitter, ParserConfig, Step, StreamParser},
-    text::{SavepointId, TextModel, TextSession},
+    text::{DFlash2Stats, SavepointId, TextModel, TextSession},
     text_engine::{self, Retired},
 };
 
@@ -549,6 +549,7 @@ struct Lane<'model> {
     /// Mode it runs with after the admission merge.
     mode: PrecisionMode,
     plan: Plan,
+    external_draft_enabled: bool,
     guard: Guard,
     session: TextSession<'model>,
     input_tokens: usize,
@@ -670,6 +671,21 @@ fn plan_for_batch_lane(plan: Plan, use_external_draft: bool) -> Plan {
     }
 }
 
+fn external_draft_plan(
+    mode: PrecisionMode, kind: precision::ModelKind, context: usize, width: usize, override_set: bool, plan: Plan,
+) -> Result<(Plan, bool), (&'static str, String)> {
+    if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast) && plan.is_exact() && !override_set {
+        let wide = precision::try_resolve(mode, kind, context, width).map_err(|err| ("precision_plan", err))?;
+        if !wide.for_decode().is_exact() {
+            return Ok((wide, false));
+        }
+    }
+    if !plan.allows_dflash2(kind) {
+        return Err(("precision_plan", format!("--draft-model does not support precision plan {plan:?} for {kind:?}")));
+    }
+    Ok((plan, true))
+}
+
 fn admit<'model>(
     model: &'model TextModel,
     chat: &Chat,
@@ -779,25 +795,13 @@ fn admit<'model>(
     let mut session = model
         .session(context)
         .map_err(|err| ("context_limit", err.to_string()))?;
-    let use_external_draft = model.dflash2_loaded() && !special;
-    let plan = if use_external_draft {
-        let plan = precision::try_resolve(mode, model.kind(), context, 1)
-            .map_err(|err| ("precision_plan", err))?;
-        if !plan.allows_dflash2(model.kind()) {
-            return Err((
-                "precision_plan",
-                format!("--draft-model does not support precision plan {plan:?} for {:?}", model.kind()),
-            ));
-        }
-        plan
+    let (plan, use_external_draft) = if model.dflash2_loaded() && !special {
+        external_draft_plan(mode, model.kind(), context, max_width,
+                            precision::candidate_plan_override().map_err(|err| ("precision_plan", err))?.is_some(),
+                            precision::try_resolve_for_draft(mode, model.kind(), context, max_width, true)
+                                .map_err(|err| ("precision_plan", err))?)?
     } else {
-        text_engine::lane_plan(
-            model.kind(),
-            model.mtp_loaded() || model.dflash2_loaded(),
-            mode,
-            context,
-            max_width,
-        )
+        (text_engine::lane_plan(model.kind(), model.mtp_loaded() || model.dflash2_loaded(), mode, context, max_width), false)
     };
     let plan = plan_for_batch_lane(plan, use_external_draft);
     session.set_precision_mode(mode);
@@ -828,6 +832,7 @@ fn admit<'model>(
         requested,
         mode,
         plan,
+        external_draft_enabled: use_external_draft,
         guard: Guard {
             contract: request.contract,
             visibility: Visibility::new(think.0, think.1, prompt_opens_think),
@@ -923,6 +928,22 @@ impl Stats {
         self.timed_decoded += usize::from(!warmup);
     }
 
+    fn record_dflash2(&mut self, df: Option<DFlash2Stats>, seq: u64, ids: &[u32], sampled: bool) {
+        let Some(df) = df else { return; };
+        self.dflash2_verify_steps += df.verify_steps;
+        self.dflash2_draft_tokens += df.draft_tokens;
+        self.dflash2_accepted += df.accepted;
+        self.dflash2_committed += df.committed;
+        self.dflash2_sentinel_disabled_steps += df.sentinel_disabled_steps;
+        self.dflash2_sampling_active |= df.verify_steps > 0 && sampled;
+        self.dflash2_output_streams.push((seq, ids.to_vec()));
+    }
+
+    fn dflash2_output_tokens(&self) -> Option<Vec<u32>> {
+        (!self.dflash2_output_streams.is_empty())
+            .then(|| self.dflash2_output_streams.iter().flat_map(|(_, ids)| ids.iter().copied()).collect())
+    }
+
     fn timed_rate(&self) -> Option<f64> {
         token_rate(self.timed_decoded, self.timed_decode_seconds_by_width.iter().sum())
     }
@@ -1008,6 +1029,7 @@ struct Run<'a, 'model> {
     /// Sessions of finished lanes that wait for their release while others decode.
     retired: Retired<TextSession<'model>>,
     noted_lane_draft_disabled: bool,
+    noted_wide_draft: bool,
 }
 
 impl<'a, 'model> Run<'a, 'model> {
@@ -1091,6 +1113,7 @@ impl<'a, 'model> Run<'a, 'model> {
             requested,
             mode,
             plan,
+            external_draft_enabled,
             guard,
             session,
             input_tokens,
@@ -1127,16 +1150,8 @@ impl<'a, 'model> Run<'a, 'model> {
             self.stats.deepseek_dspark_accepted += dsv_dspark.accepted;
             self.stats.deepseek_dspark_committed += dsv_dspark.committed;
             self.stats.deepseek_dspark_copy_short_circuits += dsv_dspark.copy_short_circuits;
-            if session.model().dflash2_loaded() {
-                let df = session.dflash2_stats();
-                self.stats.dflash2_verify_steps += df.verify_steps;
-                self.stats.dflash2_draft_tokens += df.draft_tokens;
-                self.stats.dflash2_accepted += df.accepted;
-                self.stats.dflash2_committed += df.committed;
-                self.stats.dflash2_sentinel_disabled_steps += df.sentinel_disabled_steps;
-                self.stats.dflash2_sampling_active |= df.verify_steps > 0 && core.spec.temperature > 0.0;
-                self.stats.dflash2_output_streams.push((admit_seq, generation.ids.clone()));
-            }
+            self.stats.record_dflash2(external_draft_enabled.then(|| session.dflash2_stats()),
+                                      admit_seq, &generation.ids, core.spec.temperature > 0.0);
         }
         self.retire(session);
         let (first_token_s, last_token_s) = if let Some((first, last)) = token_window {
@@ -1246,6 +1261,19 @@ impl<'a, 'model> Run<'a, 'model> {
         })
     }
 
+    fn accept_committed(
+        &mut self, slots: &mut [Option<Lane<'model>>], slot: usize, tokens: &[u32],
+        warmup: bool, ready_at: Duration,
+    ) -> CliResult<()> {
+        for &token in tokens {
+            self.stats.record_token(warmup);
+            if !self.accept(slots, slot, token, None, ready_at)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn accept(
         &mut self,
         slots: &mut [Option<Lane<'model>>],
@@ -1253,7 +1281,7 @@ impl<'a, 'model> Run<'a, 'model> {
         token: u32,
         margin: Option<f32>,
         ready_at: Duration,
-    ) -> CliResult<()> {
+    ) -> CliResult<bool> {
         let lane = slots[slot].as_mut().expect("active slot");
         if lane.generation.ids.is_empty()
             && self.observe_seeds
@@ -1275,7 +1303,8 @@ impl<'a, 'model> Run<'a, 'model> {
                 Err((reason, detail)) => {
                     let lane = slots[slot].take().expect("active slot");
                     let line_no = lane.line_no;
-                    return self.fail_lane(lane, reason, format!("line {line_no}: {detail}"));
+                    self.fail_lane(lane, reason, format!("line {line_no}: {detail}"))?;
+                    return Ok(false);
                 }
             }
             if let Some(parser) = &mut lane.core.parser {
@@ -1329,7 +1358,7 @@ impl<'a, 'model> Run<'a, 'model> {
             {
                 lane.guard.repetition_seen = true;
                 if self.trigger(slots, slot, Trigger::Repetition, ready_at)? {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             let lane = slots[slot].as_mut().expect("active slot");
@@ -1340,7 +1369,7 @@ impl<'a, 'model> Run<'a, 'model> {
                 if !sentinel::contract_holds(contract, &text)
                     && self.trigger(slots, slot, Trigger::Contract, ready_at)?
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -1352,8 +1381,9 @@ impl<'a, 'model> Run<'a, 'model> {
         }
         if let Some(reason) = stop {
             self.finish(slot, slots[slot].take().expect("terminal slot"), reason, ready_at)?;
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Queue `events` through the lane's credit-bounded emitter and drain it to the output
@@ -1442,6 +1472,7 @@ impl<'a, 'model> Run<'a, 'model> {
             return self.fail_lane(lane, "rewind", format!("line {line_no}: {err}"));
         }
         lane.plan = Plan::EXACT;
+        lane.mtp_draft = None;
         lane.generation.ids.truncate(frontier.ids);
         lane.generation.margins.truncate(frontier.margins);
         lane.generation.first_eos = frontier.first_eos;
@@ -1678,13 +1709,7 @@ fn decode_dflash2_qwen27_batch<'model>(
                 if !warmup {
                     run.stats.dflash2_verify_plan = run.stats.dflash2_verify_plan | plan;
                 }
-                for &token in step.committed() {
-                    run.stats.record_token(warmup);
-                    run.accept(slots, slot, token, None, ready_at)?;
-                    if slots[slot].is_none() {
-                        break;
-                    }
-                }
+                run.accept_committed(slots, slot, step.committed(), warmup, ready_at)?;
             }
         }
         Err(err) => {
@@ -1722,13 +1747,7 @@ fn decode_dflash2_step<'model>(
                 run.stats.dflash2_verify_plan = run.stats.dflash2_verify_plan | lane.plan;
             }
             run.stats.record_decode(1, elapsed, !warmup);
-            for &token in step.committed() {
-                run.stats.record_token(warmup);
-                run.accept(slots, slot, token, None, ready_at)?;
-                if slots[slot].is_none() {
-                    break;
-                }
-            }
+            run.accept_committed(slots, slot, step.committed(), warmup, ready_at)?;
         }
         Err(err) => {
             if !lane.plan.is_exact() && err.is_dflash2_nonfinite()
@@ -1791,13 +1810,7 @@ fn decode_mtp_batch<'model>(
                 lane.mtp_draft = step.proposal();
                 lane.record_decode(width, elapsed);
                 let warmup = lane.warmup;
-                for &token in step.committed() {
-                    run.stats.record_token(warmup);
-                    run.accept(slots, slot, token, None, finished - run.started)?;
-                    if slots[slot].is_none() {
-                        break;
-                    }
-                }
+                run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started)?;
             }
         }
         Err(err) => {
@@ -1831,13 +1844,7 @@ fn decode_mtp_greedy<'model>(
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
             run.stats.record_decode(1, elapsed, !warmup);
-            for &token in step.committed() {
-                run.stats.record_token(warmup);
-                run.accept(slots, slot, token, None, finished - run.started)?;
-                if slots[slot].is_none() {
-                    break;
-                }
-            }
+            run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started)?;
         }
         Err(err) => {
             let lane = slots[slot].take().expect("ready slot");
@@ -1865,13 +1872,7 @@ fn decode_copy<'model>(
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
             run.stats.record_decode(1, elapsed, !warmup);
-            for &tok in step.committed() {
-                run.stats.record_token(warmup);
-                run.accept(slots, slot, tok, None, finished - run.started)?;
-                if slots[slot].is_none() {
-                    break;
-                }
-            }
+            run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started)?;
         }
         Err(err) => {
             let lane = slots[slot].take().expect("ready slot");
@@ -1895,7 +1896,7 @@ fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: 
             lane.record_decode(1, elapsed);
             run.stats.record_decode(1, elapsed, !lane.warmup);
             run.stats.record_token(lane.warmup);
-            run.accept(slots, slot, next, None, finished - run.started)
+            run.accept(slots, slot, next, None, finished - run.started).map(|_| ())
         }
         Err(err) => {
             let lane = slots[slot].take().expect("ready slot");
@@ -2570,11 +2571,11 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         &EnvKnobs::from_env(),
     );
     let draft_setup = if let Some(draft_dir) = &options.draft_model {
-        if options.precision == PrecisionMode::Fast {
-            return Err("--draft-model requires --precision exact or --precision auto".into());
+        let (target_kind, target_spec) = TextModel::probe_dflash2_target(&path)?;
+        if options.precision == PrecisionMode::Fast && target_kind != precision::ModelKind::Qwen27 {
+            return Err("--draft-model requires --precision exact or --precision auto for this model".into());
         }
         let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
-        let (target_kind, target_spec) = TextModel::probe_dflash2_target(&path)?;
         if matches!(
             target_kind,
             precision::ModelKind::FlashNext | precision::ModelKind::Qwen4Moe35B
@@ -2707,6 +2708,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         rotation: Rotation::default(),
         retired: Retired::default(),
         noted_lane_draft_disabled: false,
+        noted_wide_draft: false,
     };
     let think = if checkpoint.ernie55 {
         let (open, close) = (vesperforge::ernie55_chat::Control::ThinkOpen, vesperforge::ernie55_chat::Control::ThinkClose);
@@ -2781,11 +2783,14 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                             run.next_admit_seq, (requested, mode), options.streams, think,
                             options.context_length) {
                     Ok(lane) => {
+                        let draft_yielded = model.dflash2_loaded() && !lane.session.dflash2_active() && !lane.core.special;
+                        if !options.quiet && draft_yielded && !run.noted_wide_draft {
+                            eprintln!("vesperforge: note: using certified wide decode instead of --draft-model");
+                            run.noted_wide_draft = true;
+                        }
                         if !options.quiet && !run.noted_lane_draft_disabled {
-                            if model.dflash2_loaded() && !lane.session.dflash2_active() {
-                                eprintln!(
-                                    "vesperforge: note: disabled greedy DFlash2 drafting for sampled or constrained batch lane"
-                                );
+                            if model.dflash2_loaded() && lane.core.special {
+                                eprintln!("vesperforge: note: disabled greedy DFlash2 drafting for sampled or constrained batch lane");
                                 run.noted_lane_draft_disabled = true;
                             } else if model.mtp_loaded()
                                 && ((matches!(
@@ -3177,12 +3182,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if let Some(memory) = glm_post_load_memory {
         summary["glm_post_load_memory"] = json!(memory);
     }
-    if let Some(loaded) = &loaded_dflash2 {
-        let dflash2_output_tokens: Vec<u32> = stats
-            .dflash2_output_streams
-            .iter()
-            .flat_map(|(_, ids)| ids.iter().copied())
-            .collect();
+    if let (Some(loaded), Some(dflash2_output_tokens)) = (&loaded_dflash2, stats.dflash2_output_tokens()) {
         summary["external_draft"] = json!(vesperforge::dflash2::ExternalDraftReceipt::from_run(
             &loaded.manifest,
             loaded.quant,
@@ -3219,8 +3219,85 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/bailing.rs"]
+mod bailing_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_block_stops_immediately_at_sentinel_rewind() {
+        let fixture = bailing_fixture::session_fixture("batch-rewind", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let chat = Chat::load(fixture.root()).unwrap();
+        let mut output = Vec::new();
+        let mut run = Run {
+            chat: &chat,
+            core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
+            output: &mut output, comparison: None, token_sink: None,
+            observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
+            started: Instant::now(), next_admit_seq: 0, stats: Stats::default(),
+            sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
+            retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
+        };
+        let request = serde_json::from_value(json!({"id": "rewind", "prompt_ids": [1, 3, 7]})).unwrap();
+        let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
+                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None).unwrap();
+        assert!(lane.session.prefill_step_greedy().unwrap().is_some());
+        lane.plan = Plan::C_QWEN_DFLASH_QMM;
+        lane.session.set_plan(lane.plan).unwrap();
+        lane.guard.visibility = Visibility::new(None, None, true);
+        let mut slots = [Some(lane)];
+        assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
+        run.accept_committed(&mut slots, 0, &[3; 30], false, Duration::ZERO).unwrap();
+        slots[0].as_mut().unwrap().mtp_draft = Some(9);
+        run.accept_committed(&mut slots, 0, &[3, 21, 22], false, Duration::ZERO).unwrap();
+        let lane = slots[0].as_ref().unwrap();
+        assert_eq!(lane.guard.rewound_for, Some(Trigger::Repetition));
+        assert_eq!(lane.session.consumed(), 3);
+        assert_eq!(lane.plan, Plan::EXACT);
+        assert_eq!(lane.generation.ids, [3]);
+        assert_eq!(lane.mtp_draft, None);
+        assert_eq!(run.stats.decoded, 31);
+    }
+
+    #[test]
+    fn dflash2_receipt_excludes_lanes_that_yielded_to_wide_decode() {
+        let mut stats = Stats::default();
+        stats.record_dflash2(None, 1, &[7], false);
+        assert!(stats.dflash2_output_streams.is_empty());
+        assert_eq!(stats.dflash2_output_tokens(), None);
+        stats.record_dflash2(Some(DFlash2Stats::default()), 2, &[9, 10], false);
+        stats.record_dflash2(None, 3, &[11], false);
+        assert_eq!(stats.dflash2_output_streams, [(2, vec![9, 10])]);
+        assert_eq!(stats.dflash2_output_tokens(), Some(vec![9, 10]));
+    }
+
+    #[test]
+    fn qwen27_draft_yields_to_certified_width_without_an_override() {
+        let kind = precision::ModelKind::Qwen27;
+        let qmm = Plan::C_QWEN_DFLASH_QMM;
+        for width in [1, 2, 4] {
+            let expected = if width == 4 { (Plan::C_QWEN_WIDE_M4, false) } else { (Plan::EXACT, true) };
+            for (mode, raw, plan, expected) in [
+                (PrecisionMode::Auto, None, Plan::EXACT, expected),
+                (PrecisionMode::Auto, Some(""), Plan::EXACT, expected),
+                (PrecisionMode::Fast, Some("   "), Plan::EXACT, expected),
+                (PrecisionMode::Auto, Some("0x80"), qmm, (qmm, true)),
+                (PrecisionMode::Fast, Some("0x80"), qmm, (qmm, true)),
+                (PrecisionMode::Exact, None, Plan::EXACT, (Plan::EXACT, true)),
+                (PrecisionMode::Exact, Some("0x80"), Plan::EXACT, (Plan::EXACT, true)),
+            ] {
+                let override_set = precision::parse_candidate_plan_override(raw).unwrap().is_some();
+                assert_eq!(external_draft_plan(mode, kind, 8192, width, override_set, plan).unwrap(), expected);
+                let bare = plan_for_batch_lane(plan, false);
+                assert_eq!(bare, Plan::EXACT);
+                if width <= 2 { assert!(text_engine::lane_mtp(true, bare, true)); }
+            }
+        }
+    }
 
     #[test]
     fn idle_runs_and_admissions_free_retired_sessions_before_the_prefill_cache_grows() {

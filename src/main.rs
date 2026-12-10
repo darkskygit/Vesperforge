@@ -1358,11 +1358,11 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let draft_setup = if sampling_active {
         None
     } else if let Some(draft_dir) = &options.draft_model {
-        if options.precision == PrecisionMode::Fast {
-            return Err("--draft-model requires --precision exact or --precision auto".into());
+        let (target_kind, target_spec) = vesperforge::text::TextModel::probe_dflash2_target(&model_path)?;
+        if options.precision == PrecisionMode::Fast && target_kind != precision::ModelKind::Qwen27 {
+            return Err("--draft-model requires --precision exact or --precision auto for this model".into());
         }
         let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
-        let (_, target_spec) = vesperforge::text::TextModel::probe_dflash2_target(&model_path)?;
         vesperforge::dflash2::check_target_compatibility(&manifest.config, &target_spec)?;
         let quant = options.draft_quant.unwrap_or(vesperforge::dflash2::DraftQuant::Q4);
         Some((manifest, quant, target_spec))
@@ -1511,8 +1511,10 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             (model.session_unbounded()?, remaining, prompt_tokens.max(1))
         }
     };
-    let plan = precision::try_resolve(options.precision, model.kind(), plan_context, 1)?;
-    if loaded_dflash2.is_some() && !plan.allows_dflash2(model.kind()) {
+    let mut plan = precision::try_resolve_for_draft(options.precision, model.kind(), plan_context, 1, loaded_dflash2.is_some())?;
+    if loaded_dflash2.is_none() {
+        plan = plan.without(Plan::C_QWEN_DFLASH_QMM);
+    } else if !plan.allows_dflash2(model.kind()) {
         return Err(format!(
             "--draft-model does not support precision plan {plan:?} for {:?}",
             model.kind()

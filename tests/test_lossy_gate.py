@@ -66,6 +66,32 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(summary["flip_rate"], 1 / 3)
         self.assertAlmostEqual(summary["delta_nll"], 0.2 / 8.0)
 
+    def test_dflash_row_metrics(self):
+        record = teacher([1e-5, 4e-5, 1e-5, 2e-5])
+        for i, step in enumerate(record["steps"]):
+            step["row_idx"] = i % 2
+        record["steps"][1]["stats"]["cand_top1"] = 99
+        summary = gate.summarize_teacher([record])
+        self.assertEqual(summary["top1_agree"], 0.75)
+        self.assertEqual(summary["by_block_row"]["r0"]["steps"], 2)
+        self.assertAlmostEqual(summary["r1_mean_kl"], 3e-5)
+        self.assertAlmostEqual(summary["r1_to_r0_kl_ratio"], 3)
+        self.assertEqual(summary["r1_top1_agree"], 0.5)
+
+    def test_dflash_rejects_unexercised_probes(self):
+        records = suite_records()
+        self.assertTrue(gate.receipt(1, "C", records)["pass"])
+        self.assertFalse(gate.receipt(0x80, "C", records)["pass"])
+        records.append({"op": "session_prefix_batch", "id": "prefix_batch"})
+        for record in records:
+            record.update(dflash_verify_rows=8, dflash_verify_steps=3)
+        self.assertTrue(gate.receipt(0x80, "C", records)["pass"])
+        for rows, steps in [(1, 3), (8, 0), (None, 3), (8, None)]:
+            records[-1].update(dflash_verify_rows=rows, dflash_verify_steps=steps)
+            receipt = gate.receipt(0x80, "C", records)
+            self.assertFalse(receipt["pass"])
+            self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["prefix_batch"])
+
     def test_depth_buckets_take_their_own_p99(self):
         shallow = teacher([1e-5] * 100, depth=100)
         deep = teacher([1e-5] * 99 + [0.5], depth=70_000)
@@ -216,6 +242,27 @@ class SuiteAndCliTest(unittest.TestCase):
         self.assertEqual(probes[0], {"op": "rollback", "id": "rollback-0", "prompt_ids": [1, 2], "steps": 4})
         with self.assertRaises(ValueError):
             gate.probes_from_suite({"stage2": []})
+
+    def test_run_forwards_dflash_options_and_records_effective_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            suite = tmp / "suite.json"
+            suite.write_text(json.dumps({"teacher": [{}], "session_prefix_batch": [{}]}))
+            rows = [teacher([0.0]), {"op": "session_prefix_batch", "id": "pb"}]
+            for row in rows:
+                row.update(dflash_verify_rows=8, dflash_verify_steps=1)
+            out = tmp / "receipt.json"
+            from unittest.mock import patch
+            with patch.object(gate, "run_probes", return_value=rows) as run:
+                self.assertEqual(gate.main(["run", "--binary", "B", "--model", "M", "--plan", "0x80",
+                                            "--suite", str(suite), "--stages", "teacher", "--out", str(out),
+                                            "--draft-model", "draft", "--draft-quant", "q8", "--dflash-block-rows", "8"]), 0)
+                self.assertEqual([p["op"] for p in run.call_args.args[3]], ["teacher", "session_prefix_batch"])
+                self.assertEqual(run.call_args.args[4], ["--draft-model", "draft", "--draft-quant", "q8",
+                                                        "--dflash-block-rows", "8"])
+            result = json.loads(out.read_text())
+            self.assertEqual((result["draft_model"], result["draft_quant"], result["dflash_block_rows"]),
+                             ("draft", "q8", 8))
 
     def test_evaluate_and_run_with_a_fake_binary(self):
         records = suite_records()

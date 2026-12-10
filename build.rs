@@ -83,6 +83,10 @@ fn main() {
         ("vesperforge", "_vf_gguf_load_tensor"),
         ("vesperforge-bench", "_vf_bench_memory"),
         ("vesperforge-check", "_vf_vision_encode"),
+        ("vesperforge-lossy-gate", "_vf_text_session_set_preserve_dflash_on_savepoint"),
+        ("vesperforge-lossy-gate", "_vf_text_session_qwen27_dflash2_dual_block"),
+        ("vesperforge-lossy-gate", "_vf_text_session_qwen27_dflash2_pending_inputs"),
+        ("vesperforge-lossy-gate", "_vf_text_session_qwen27_dflash2_bypass_backoff"),
         ("vesperforge-lossy-gate", "_vf_text_sessions_compare"),
         ("vesperforge-lossy-gate", "_vf_text_sessions_state_distance"),
     ] {

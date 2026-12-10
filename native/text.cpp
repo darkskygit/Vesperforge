@@ -231,6 +231,7 @@ struct SessionMark {
     std::vector<Layer> layers;
     std::vector<transaction::GlmMark> glm;
     std::optional<glm_mtp::Mark> glm_mtp;
+    std::optional<Qwen27DFlash2Mark> qwen27_dflash2;
 };
 
 struct DeepSeekCopyStats {
@@ -347,6 +348,7 @@ struct Session {
     const Model& model;
     int context_len;
     bool limit_snapshot_capacity = false;
+    bool preserve_dflash_on_savepoint = false;
     std::vector<Cache> layers;
     std::vector<glm53::Cache> glm;
     std::optional<dsv41::Session> deepseek;
@@ -384,7 +386,7 @@ struct Session {
     }
 
     // A trunk step outside the single-session MTP timeline ends drafting.
-    void leave_mtp() {
+    void leave_mtp(bool keep_qwen_dflash = false) {
         if (mtp) {
             mtp->invalidate();
         }
@@ -394,7 +396,7 @@ struct Session {
         if (flash_dflash2) {
             flash_dflash2->invalidate();
         }
-        if (qwen27_dflash2) {
+        if (qwen27_dflash2 && !keep_qwen_dflash) {
             qwen27_dflash2->invalidate();
         }
         if (glm_mtp_state) {
@@ -550,7 +552,7 @@ struct Session {
         }
     }
 
-    SessionMark capture_trunk() const {
+    SessionMark capture_trunk() {
         SessionMark mark;
         mark.layers.reserve(layers.size());
         for (const auto& cache : layers) {
@@ -563,6 +565,9 @@ struct Session {
         }
         if (glm_mtp_state) {
             mark.glm_mtp = glm_mtp::capture(*glm_mtp_state);
+        }
+        if (qwen27_dflash2) {
+            mark.qwen27_dflash2 = qwen27_dflash2->capture(preserve_dflash_on_savepoint);
         }
         return mark;
     }
@@ -598,8 +603,9 @@ struct Session {
             }
             return;
         }
-        restore_trunk(id);
-        leave_mtp();
+        const auto& mark = savepoints.rollback_to(id);
+        restore_trunk(mark);
+        leave_mtp(preserve_dflash_on_savepoint && mark.qwen27_dflash2.has_value());
     }
 
     void restore_trunk(const SessionMark& mark) {
@@ -615,6 +621,9 @@ struct Session {
         }
         if (glm_mtp_state && mark.glm_mtp) {
             glm_mtp::restore(*glm_mtp_state, *mark.glm_mtp);
+        }
+        if (preserve_dflash_on_savepoint && qwen27_dflash2 && mark.qwen27_dflash2) {
+            qwen27_dflash2->restore(*mark.qwen27_dflash2);
         }
     }
 
@@ -6566,13 +6575,13 @@ int vf_text_sessions_state_distance(void* exact_handle, void* cand_handle, float
 
 // Recurrent-state probes: op 0 keeps the current states in `slot` (handles, no copy), op 1
 // writes the relative Frobenius distance ||S_slot - S|| / ||S|| of the current states, op 2
-// releases every slot.
+// releases every slot, op 3 checks bit equality against the saved states.
 int vf_text_session_state_probe(void* handle, uint32_t op, uint32_t slot, float* out, char* error,
                                 size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         constexpr uint32_t max_slots = 64;
         auto& session = *static_cast<vf::Session*>(handle);
-        if (op > 2 || slot >= max_slots) {
+        if (op > 3 || slot >= max_slots) {
             throw std::invalid_argument("invalid state probe");
         }
         if (op == 2) {
@@ -6590,6 +6599,21 @@ int vf_text_session_state_probe(void* handle, uint32_t op, uint32_t slot, float*
         }
         if (!out || session.probes.size() <= slot || session.probes[slot].empty()) {
             throw std::invalid_argument("state probe slot is empty");
+        }
+        if (op == 3) {
+            const auto& saved = session.probes[slot];
+            size_t index = 0;
+            auto equal = vf::Array(true);
+            vf::visit_recurrent(session, [&](const vf::Array& state) {
+                if (index >= saved.size() || saved[index].dtype() != state.dtype() ||
+                    saved[index].shape() != state.shape()) {
+                    throw std::invalid_argument("state probe layout changed");
+                }
+                equal = equal && vf::mx::array_equal(vf::mx::view(saved[index++], vf::mx::uint8),
+                                                     vf::mx::view(state, vf::mx::uint8));
+            });
+            *out = index == saved.size() && equal.item<bool>() ? 1.0f : 0.0f;
+            return;
         }
         *out = vf::relative_frobenius_distance(session.probes[slot], session);
     });
@@ -8127,6 +8151,60 @@ extern "C" int vf_text_model_load_dflash2(
         if (out_resident_bytes) {
             *out_resident_bytes = static_cast<uint64_t>(model.dflash2_model->weights.resident_bytes());
         }
+    });
+}
+
+extern "C" void vf_text_session_set_preserve_dflash_on_savepoint(void* handle, bool preserve) noexcept {
+    static_cast<vf::Session*>(handle)->preserve_dflash_on_savepoint = preserve;
+}
+
+extern "C" void vf_text_session_qwen27_dflash2_bypass_backoff(void* handle) noexcept {
+    if (auto& df = static_cast<vf::Session*>(handle)->qwen27_dflash2) df->sentinel.bypass = true;
+}
+
+extern "C" bool vf_text_session_qwen27_dflash2_pending_inputs(
+    const void* handle, uint32_t anchor, int32_t position, size_t rows, uint32_t* ids) noexcept {
+    const auto& df = static_cast<const vf::Session*>(handle)->qwen27_dflash2;
+    if (!df || !df->has_pending_draft(position) || !df->sentinel.should_use_draft() ||
+        rows < 2 || rows > static_cast<size_t>(df->model->config.block_size) ||
+        df->pending_draft.draft_tokens.size() < rows - 1) return false;
+    ids[0] = anchor;
+    std::copy_n(df->pending_draft.draft_tokens.begin(), rows - 1, ids + 1);
+    return true;
+}
+
+extern "C" int vf_text_session_qwen27_dflash2_dual_block(
+    void* handle, const uint32_t* ids, const uint32_t* targets, size_t rows, size_t commit_rows,
+    int32_t position, uint32_t candidate_plan, vf::plan_compare::DualStats* out_stats,
+    uint32_t* out_exact_tokens, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !ids || !targets || !out_stats || !out_exact_tokens ||
+            rows < 2 || rows > 8 || !commit_rows || commit_rows > rows ||
+            position < 0 || position > std::numeric_limits<int32_t>::max() - static_cast<int32_t>(rows)) {
+            throw std::invalid_argument("invalid Qwen27 DFlash2 dual block arguments");
+        }
+        if (candidate_plan != vf::precision::exact && candidate_plan != vf::precision::c_qwen_dflash_qmm) {
+            throw std::invalid_argument("unsupported precision plan for Qwen27 DFlash2 dual block");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        const auto& model = session.model;
+        if (!model.dense_27b || !session.qwen27_dflash2 || !model.dflash2_model) {
+            throw std::invalid_argument("dual block requires Qwen27 with a DFlash2 draft");
+        }
+        struct Caches {
+            vf::Session& session;
+            std::vector<vf::qwen35::Cache> dense;
+            ~Caches() {
+                for (size_t i = 0; i < dense.size(); ++i) session.layers[i].dense = std::move(dense[i]);
+            }
+        } caches{session, std::vector<vf::qwen35::Cache>(session.layers.size())};
+        for (size_t i = 0; i < caches.dense.size(); ++i) caches.dense[i] = std::move(session.layers[i].dense);
+        auto& df = *session.qwen27_dflash2;
+        vf::Qwen27DFlash2Driver driver(model.weights, model.dflash2_qwen27_layers, model.rotary, *df.model);
+        const vf::Qwen27DFlash2Driver::Lane lane{caches.dense, ids[0], df.pending_draft, position, {}, df.state};
+        driver.dual_block(lane, {ids, rows}, {targets, commit_rows},
+            vf::call_context(&model, candidate_plan, vf::precision::Phase::decode, nullptr, 0),
+            {out_stats, commit_rows}, {out_exact_tokens, commit_rows});
     });
 }
 

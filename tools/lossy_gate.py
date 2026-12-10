@@ -33,6 +33,7 @@ import threading
 C_MASK = 0x0000_00FF
 K_MASK = 0x0000_0F00
 W_MASK = 0x000F_F000
+DFLASH_QMM = 0x80
 FAST_MASK = 0x7F00_0000
 
 THRESHOLDS = {
@@ -47,6 +48,7 @@ SLOPE_T_SIGNIFICANT = 2.0
 DEPTH_BUCKETS = (4096, 16384, 65536)
 NEEDLES_REQUIRED = 64
 STAGES = ("rollback", "teacher", "fr256", "width", "needles")
+PROBES = STAGES + ("session_prefix", "session_batch", "session_prefix_batch")
 
 
 def parse_plan(value):
@@ -88,10 +90,10 @@ def finite(value):
 
 
 def summarize_teacher(records):
-    kls, buckets = [], {}
+    kls, buckets, rows = [], {}, {}
     high, flips, nonfinite = 0, 0, 0
     nll_exact = nll_cand = 0.0
-    steps = 0
+    steps = agreements = 0
     for record in records:
         for step in record["steps"]:
             stats = step["stats"]
@@ -101,6 +103,10 @@ def summarize_teacher(records):
                 continue
             kl = max(0.0, float(stats["kl_full"]))
             kls.append(kl)
+            agree = stats["exact_top1"] == stats["cand_top1"]
+            agreements += agree
+            if "row_idx" in step:
+                rows.setdefault(step["row_idx"], []).append((kl, agree))
             buckets.setdefault(depth_bucket(step["depth"]), []).append(kl)
             if stats["exact_margin"] >= HIGH_MARGIN:
                 high += 1
@@ -109,8 +115,9 @@ def summarize_teacher(records):
                 nll_exact += stats["nll_exact"]
                 nll_cand += stats["nll_cand"]
     p99 = {bucket: percentile(values, 99) for bucket, values in sorted(buckets.items())}
-    return {
+    summary = {
         "steps": steps,
+        "top1_agree": agreements / steps if steps else 0.0,
         "nonfinite": nonfinite,
         "mean_kl": sum(kls) / len(kls) if kls else math.nan,
         "p99_kl_by_depth": p99,
@@ -120,6 +127,21 @@ def summarize_teacher(records):
         "flip_rate": flips / high if high else 0.0,
         "delta_nll": (nll_cand - nll_exact) / nll_exact if nll_exact > 0 else 0.0,
     }
+
+    if rows:
+        by_row = {
+            f"r{idx}": {"steps": len(samples), "mean_kl": sum(k for k, _ in samples) / len(samples),
+                       "p99_kl": percentile([k for k, _ in samples], 99),
+                       "top1_agree": sum(a for _, a in samples) / len(samples)}
+            for idx, samples in sorted(rows.items())
+        }
+        summary["by_block_row"] = by_row
+        if "r1" in by_row:
+            r0 = by_row.get("r0", {}).get("mean_kl", 0)
+            r1 = by_row["r1"]["mean_kl"]
+            summary.update(r1_mean_kl=r1, r1_to_r0_kl_ratio=r1 / r0 if r0 else (math.inf if r1 else 1.0),
+                           r1_top1_agree=by_row["r1"]["top1_agree"])
+    return summary
 
 
 def linear_slope(xs, ys):
@@ -196,10 +218,19 @@ def summarize_rollback(records):
     return {"probes": len(records), "bit_mismatches": sum(r["bit_mismatches"] for r in records)}
 
 
-def summarize(records):
+def summarize(records, plan=0):
     errors = [r for r in records if "error" in r]
     by_op = {stage: [r for r in records if r.get("op") == stage] for stage in STAGES}
     summary = {"errors": [r.get("id") or r["error"] for r in errors]}
+    if plan & DFLASH_QMM:
+        probes = [r for r in records if r.get("op") != "encode"]
+        summary["dflash_verify_exercised"] = {
+            "probes": len(probes),
+            "missing": [r.get("id") for r in probes if not (
+                type(r.get("dflash_verify_rows")) is int and 2 <= r["dflash_verify_rows"] <= 8
+                and type(r.get("dflash_verify_steps")) is int and r["dflash_verify_steps"] > 0
+            )],
+        }
     if by_op["rollback"]:
         summary["rollback"] = summarize_rollback(by_op["rollback"])
     if by_op["teacher"]:
@@ -217,10 +248,14 @@ def check(name, value, limit, passed):
     return {"name": name, "value": value, "limit": limit, "pass": bool(passed)}
 
 
-def verdict(lossy_class, summary, required=STAGES):
+def verdict(lossy_class, summary, required=STAGES, plan=0):
     """Every required stage must be present and pass. Missing stages fail."""
     limits = THRESHOLDS[lossy_class]
     checks = [check("probe_errors", len(summary["errors"]), 0, not summary["errors"])]
+    if plan & DFLASH_QMM:
+        exercise = summary.get("dflash_verify_exercised", {"probes": 0, "missing": []})
+        checks.append(check("dflash_verify_exercised", exercise, {"min_rows": 2, "min_steps": 1},
+                            exercise["probes"] > 0 and not exercise["missing"]))
     if "rollback" in required:
         rollback = summary.get("rollback")
         checks.append(check("stage0_rollback_bit_mismatches",
@@ -269,11 +304,11 @@ def verdict(lossy_class, summary, required=STAGES):
 
 def probes_from_suite(suite):
     """Turn a suite {stage: [probe, ...]} into probe lines with stable ids."""
-    unknown = set(suite) - set(STAGES)
+    unknown = set(suite) - set(PROBES)
     if unknown:
         raise ValueError(f"unknown suite stages {sorted(unknown)}")
     lines = []
-    for stage in STAGES:
+    for stage in PROBES:
         for index, probe in enumerate(suite.get(stage, [])):
             lines.append({"op": stage, "id": probe.get("id", f"{stage}-{index}"),
                           **{k: v for k, v in probe.items() if k != "id"}})
@@ -285,8 +320,8 @@ def sha256(data):
 
 
 def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES):
-    summary = summarize(records)
-    checks, passed = verdict(lossy_class, summary, required)
+    summary = summarize(records, plan)
+    checks, passed = verdict(lossy_class, summary, required, plan)
     records_bytes = "\n".join(json.dumps(r, sort_keys=True) for r in records).encode()
     return {
         "plan": plan,
@@ -364,6 +399,9 @@ def main(argv=None):
         command.add_argument("--stages", default=",".join(STAGES),
                              help="comma-separated required stages (default: all)")
         command.add_argument("--out")
+    run.add_argument("--draft-model")
+    run.add_argument("--draft-quant", choices=("q4", "q8", "bf16"), default="q4")
+    run.add_argument("--dflash-block-rows", type=int, choices=range(2, 9))
     run.add_argument("--glm-sparse-nax", action="store_true")
     run.add_argument("--glm-wired-gib", type=int)
     run.add_argument("--mlx-cache-gib", type=int)
@@ -383,12 +421,20 @@ def main(argv=None):
             extra.extend(["--glm-wired-gib", str(args.glm_wired_gib)])
         if args.mlx_cache_gib is not None:
             extra.extend(["--mlx-cache-gib", str(args.mlx_cache_gib)])
+        if args.draft_model is not None:
+            extra.extend(["--draft-model", args.draft_model, "--draft-quant", args.draft_quant])
+        if args.dflash_block_rows is not None:
+            extra.extend(["--dflash-block-rows", str(args.dflash_block_rows)])
         records = run_probes(args.binary, args.model, plan, probes, extra)
         if args.records:
             Path(args.records).write_text("".join(json.dumps(r) + "\n" for r in records))
     else:
         records = [json.loads(line) for line in Path(args.records).read_text().splitlines() if line.strip()]
     result = receipt(plan, lossy_class, records, suite_bytes, required)
+    if args.command == "run" and args.draft_model is not None:
+        result.update(draft_model=args.draft_model, draft_quant=args.draft_quant,
+                      dflash_block_rows=args.dflash_block_rows or next(
+                          (r["dflash_verify_rows"] for r in records if "dflash_verify_rows" in r), None))
     write_json(args.out, result)
     return 0 if result["pass"] else 1
 
