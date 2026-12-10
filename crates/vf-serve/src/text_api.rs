@@ -492,6 +492,12 @@ impl TextBatch {
                         self.apply(lane, step);
                     }
                 }
+                text_engine::Event::SnapshotMiss { lane } => {
+                    if let Some(host) = self.hosts.get_mut(&lane) {
+                        host.opened = Opened::default();
+                        host.run.snapshot_miss();
+                    }
+                }
                 text_engine::Event::Captured { lane, tip } => {
                     if let Some(host) = self.hosts.get_mut(&lane) {
                         host.run.captured(tip);
@@ -704,7 +710,7 @@ impl TextBatch {
 fn text_fault(error: vesperforge::text::TextError) -> Fault {
     match error.kind() {
         vesperforge::text::TextErrorKind::ContextLimit => Fault::new("context_length_exceeded", error.to_string()),
-        vesperforge::text::TextErrorKind::Other => unavailable(),
+        vesperforge::text::TextErrorKind::SnapshotFault | vesperforge::text::TextErrorKind::Other => unavailable(),
     }
 }
 

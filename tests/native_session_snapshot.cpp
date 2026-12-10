@@ -29,14 +29,6 @@
 
 #include <string_view>
 
-extern "C" int vf_text_session_snapshot_export(
-    void* handle, uint64_t length, const uint64_t* ends, size_t count, bool anchor,
-    bool (*sink)(void* user, uint32_t kind, uint64_t end, const uint8_t* data, size_t size), void* user,
-    char* error, size_t capacity) noexcept;
-extern "C" int vf_text_session_snapshot_import(
-    void* handle, uint64_t length, const uint8_t* const* blocks, const size_t* sizes, size_t count,
-    const uint8_t* anchor, size_t anchor_size, const uint32_t* tokens, char* error, size_t capacity) noexcept;
-
 namespace snapshot_test {
 
 using vf::Array;
@@ -55,18 +47,20 @@ void check(int status, const std::string& what) {
 struct Snapshot {
     uint64_t length = 0;
     std::vector<std::vector<uint8_t>> blocks;
+    std::vector<uint32_t> cells;
     std::vector<uint8_t> anchor;
 
     bool operator==(const Snapshot&) const = default;
 };
 
-bool collect(void* user, uint32_t kind, uint64_t end, const uint8_t* data, size_t size) {
+bool collect(void* user, uint32_t kind, uint64_t end, const uint8_t* data, size_t size, uint32_t cells) {
     auto& snapshot = *static_cast<Snapshot*>(user);
     if (kind == 1) {
         snapshot.length = end;
         snapshot.anchor.assign(data, data + size);
     } else {
         snapshot.blocks.emplace_back(data, data + size);
+        snapshot.cells.push_back(cells);
     }
     return true;
 }
@@ -91,7 +85,43 @@ int restore(void* session, const Snapshot& snapshot) {
         sizes.push_back(block.size());
     }
     return vf_text_session_snapshot_import(session, snapshot.length, blocks.data(), sizes.data(), blocks.size(),
-                                           snapshot.anchor.data(), snapshot.anchor.size(), nullptr, error, sizeof error);
+                                           snapshot.anchor.data(), snapshot.anchor.size(), nullptr, 0, nullptr, nullptr, nullptr,
+                                           error, sizeof error);
+}
+
+struct ColdSnapshot {
+    const Snapshot& snapshot;
+    bool readable;
+
+    static bool fault(void* context, const vf::qsa_paged::CellRequest* requests, size_t count,
+                      uint8_t* const* outputs) {
+        const auto& source = *static_cast<const ColdSnapshot*>(context);
+        if (!source.readable) return false;
+        constexpr size_t bytes = vf::qsa_paged::cell_bytes;
+        for (size_t i = 0; i < count; ++i) {
+            const auto [block, cell] = requests[i];
+            if (block >= source.snapshot.blocks.size() || cell >= source.snapshot.cells[block]) return false;
+            const auto& record = source.snapshot.blocks[block];
+            const size_t offset = record.size() - (source.snapshot.cells[block] - cell) * bytes;
+            std::memcpy(outputs[i], record.data() + offset, bytes);
+        }
+        return true;
+    }
+
+    static void drop(void* context) { delete static_cast<ColdSnapshot*>(context); }
+};
+
+int restore_paged(void* session, const Snapshot& snapshot, bool readable = true) {
+    std::vector<const uint8_t*> blocks;
+    std::vector<size_t> sizes;
+    for (size_t i = 0; i < snapshot.blocks.size(); ++i) {
+        blocks.push_back(snapshot.blocks[i].data());
+        sizes.push_back(snapshot.blocks[i].size() - snapshot.cells[i] * vf::qsa_paged::cell_bytes);
+    }
+    return vf_text_session_snapshot_import(session, snapshot.length, blocks.data(), sizes.data(), blocks.size(),
+                                           snapshot.anchor.data(), snapshot.anchor.size(), nullptr, 3,
+                                           ColdSnapshot::fault, new ColdSnapshot{snapshot, readable},
+                                           ColdSnapshot::drop, error, sizeof error);
 }
 
 std::vector<int32_t> positions(int first, int count) {
@@ -212,6 +242,24 @@ void test(const Graph& g, const Graph* other) {
         require(capture(restored, anchor) == snapshot, label + ": the re-exported snapshot differs");
         const auto actual = run(g, restored, anchor, -1, nullptr, mtp);
         same(actual, expected, label);
+
+        if (snapshot.cells.front() != 0) {
+            void* paged = g.session();
+            enable_mtp(paged, mtp);
+            check(restore_paged(paged, snapshot), label + " paged import");
+            require(capture(paged, anchor) == snapshot, label + ": paged export differs");
+            same(run(g, paged, anchor, -1, nullptr, mtp), expected, label + " paged");
+
+            check(restore_paged(paged, snapshot, false), label + " failed-read import");
+            const auto pos = positions(anchor, 1);
+            const int status = vf_text_forward(paged, g.prompt.data() + anchor, pos.data(), 1, nullptr, 0,
+                                               nullptr, g.vocab, nullptr, error, sizeof error);
+            require(status == -3 && std::string_view(error) == "QSA cold cell read failed",
+                    label + ": a failed cold read did not reach the caller");
+            check(vf_text_session_reset(paged, error, sizeof error), label + " reset after failed read");
+            same(run(g, paged, 0, -1, nullptr, mtp), expected, label + " after a failed read");
+            vf_text_session_free(paged);
+        }
 
         void* leased = nullptr;
         check(vf_text_session_new_bounded(g.model, n + 1, &leased, error, sizeof error), label + " leased session");

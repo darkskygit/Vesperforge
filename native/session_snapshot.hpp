@@ -788,13 +788,13 @@ inline void stage_block(Reader& in, int64_t end, int64_t length,
 
 struct Paging {
     qsa_paged::FaultCellsFn fault = nullptr;
-    void* context = nullptr;
+    std::shared_ptr<void> context;
     int physical_pages = 0;
     int paged_threshold = 16384;
 };
 
 // Rebuild a reset session from ordered blocks and its anchor. Paged imports accept hot-only
-// blocks. The caller keeps the provider context and its snapshot leases alive while in use.
+// blocks. Each pool shares ownership of the provider and its snapshot leases.
 template<class S>
 void import_session(S& session, int64_t length, std::span<const std::span<const uint8_t>> blocks,
                     std::span<const uint8_t> anchor, int context_limit = 0, Paging paging = {}) {

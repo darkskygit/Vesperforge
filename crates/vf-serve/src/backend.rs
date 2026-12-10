@@ -354,6 +354,9 @@ pub trait TextRun: Send {
     fn start(&mut self, opened: Opened, token: u32) -> Result<TextStep>;
     /// The next committed output token.
     fn accept(&mut self, token: u32) -> Result<TextStep>;
+    /// Prefill restarted after reading a damaged snapshot.
+    fn snapshot_miss(&mut self) {}
+
     /// A complete prompt snapshot is stored or queued under `tip`.
     fn captured(&mut self, _tip: [u8; 32]) {}
     /// Tokens the output grammar allows next.

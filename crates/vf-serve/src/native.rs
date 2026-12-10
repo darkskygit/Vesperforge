@@ -1923,6 +1923,9 @@ impl Device for OwnedDevice {
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
         self.with_dependent_mut(|_, device| device.copy_step(slot, token, max_rows))
     }
+    fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
+        self.with_dependent_mut(|_, device| device.restart_snapshot_prefill(slot))
+    }
     fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
         self.with_dependent_mut(|_, device| device.capture(slot, ragged))
     }
@@ -2038,6 +2041,9 @@ impl Device for ArbiterDevice {
     }
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
         self.inner_mut().copy_step(slot, token, max_rows)
+    }
+    fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
+        self.inner_mut().restart_snapshot_prefill(slot)
     }
     fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
         self.inner_mut().capture(slot, ragged)
@@ -2179,6 +2185,10 @@ impl TextRun for NativeRun {
 
     fn checkpoint_revision(&self) -> Option<u64> {
         Some(self.revision)
+    }
+
+    fn snapshot_miss(&mut self) {
+        self.tip = None;
     }
 
     fn start(&mut self, opened: Opened, token: u32) -> Result<TextStep> {

@@ -13,6 +13,7 @@
 //! snapshot: a decode step runs other kernels than the prefill chunk a later prompt runs.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -22,17 +23,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::context_store::ring::{CaptureStatus, CaptureTicket, Enqueue, WriteBehindRing};
 use crate::context_store::segment::{MAX_PAYLOAD_BYTES, Payload};
 use crate::context_store::{
-    BlockKey, BlockLease, ContextStore, EphemeralStore, KeyDomain, RecordId,
+    BlockKey, BlockLease, CELL_BYTES, CellReadRequest, ContextStore, EphemeralStore, KeyDomain, RecordId,
 };
 use crate::deepseek41_loader::{PinnedShard, RegionDigest};
 use crate::moss_lora::Sha256;
 use crate::quant_config::{QuantSpec, Source};
-use crate::text::{SNAPSHOT_BLOCK, SnapshotRecord, TextError, TextSession};
+use crate::text::{SNAPSHOT_BLOCK, SnapshotCell, SnapshotRecord, TextError, TextSession};
 
-const DIALECT: &[u8] = b"vesperforge/session-snapshot/v2-nax";
-const NAX_FP32_DIALECT: &[u8] = b"vesperforge/session-snapshot/v2-nax-fp32";
-const NON_NAX_DIALECT: &[u8] = b"vesperforge/session-snapshot/v2-non-nax";
+const DIALECT: &[u8] = b"vesperforge/session-snapshot/v3-nax";
+const NAX_FP32_DIALECT: &[u8] = b"vesperforge/session-snapshot/v3-nax-fp32";
+const NON_NAX_DIALECT: &[u8] = b"vesperforge/session-snapshot/v3-non-nax";
 const ANCHOR_HEADER: usize = 8;
+const QSA_CELLS_PER_LAYER: usize = 8;
 
 unsafe extern "C" {
     fn vf_mlx_is_nax_available() -> bool;
@@ -188,11 +190,12 @@ pub struct Restored {
     /// Leading tokens whose attention blocks live under the canonical domain.
     pub canonical_prefix: usize,
     blocks: Vec<Arc<Payload>>,
+    paging: Option<PagedFaultContext>,
     anchor: Vec<u8>,
 }
 
 impl Restored {
-    /// Block records in token order.
+    /// Block records in token order. Paged blocks expose only their hot region.
     pub fn blocks(&self) -> Vec<&[u8]> {
         self.blocks.iter().map(|block| (**block).as_ref()).collect()
     }
@@ -203,8 +206,71 @@ impl Restored {
 
     /// Restore the snapshot and start a prefill of the rest of `tokens`.
     pub fn start(&self, session: &mut TextSession<'_>, tokens: Vec<u32>) -> Result<(), TextError> {
-        session.start_text_prefill_restored(tokens, self.end, &self.blocks(), &self.anchor)
+        session.start_text_prefill_snapshot(tokens, self.end, &self.blocks(), &self.anchor, self.paging.clone())
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct PagedFaultContext {
+    scope: CacheScope,
+    leases: Vec<BlockLease>,
+    cells_per_block: usize,
+}
+
+impl PagedFaultContext {
+    pub(crate) fn layers(&self) -> usize {
+        self.cells_per_block / QSA_CELLS_PER_LAYER
+    }
+
+    fn read(&self, cells: &[SnapshotCell]) -> Option<Vec<io::Result<Payload>>> {
+        let requests = cells.iter().map(|cell| {
+            let lease = self.leases.get(cell.block_index as usize)?;
+            let index = cell.cell_index as usize;
+            (index < self.cells_per_block).then_some(CellReadRequest { lease, index })
+        }).collect::<Option<Vec<_>>>()?;
+        Some(self.scope.read_cells_batch(&requests))
+    }
+}
+
+pub(crate) unsafe extern "C" fn fault_snapshot_cells(
+    context: *mut c_void,
+    cells: *const SnapshotCell,
+    count: usize,
+    outputs: *const *mut u8,
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if context.is_null() || cells.is_null() || outputs.is_null() {
+        return false;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: The native owner keeps the provider alive. Pool supplies count
+        // requests and distinct writable CELL_BYTES buffers for this call.
+        let provider = unsafe { &*context.cast::<PagedFaultContext>() };
+        let requests = unsafe { std::slice::from_raw_parts(cells, count) };
+        let outputs = unsafe { std::slice::from_raw_parts(outputs, count) };
+        let Some(results) = provider.read(requests) else { return false };
+        for (result, &output) in results.into_iter().zip(outputs) {
+            let Ok(payload) = result else { return false };
+            let bytes: &[u8] = payload.as_ref();
+            if output.is_null() || bytes.len() != CELL_BYTES {
+                return false;
+            }
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, CELL_BYTES) };
+        }
+        true
+    }).unwrap_or(false)
+}
+
+pub(crate) unsafe extern "C" fn drop_snapshot_context(context: *mut c_void) {
+    if context.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Native invokes this once for the Box transferred on import.
+        drop(unsafe { Box::from_raw(context.cast::<PagedFaultContext>()) });
+    });
 }
 
 impl CacheScope {
@@ -226,6 +292,28 @@ impl CacheScope {
             .as_ref()
             .and_then(|store| store.lease(key))
             .or_else(|| self.cache.store.lease(key))
+    }
+
+    /// Invalidate the exact record behind a durable or connection-scoped lease.
+    pub fn invalidate(&self, lease: &BlockLease) {
+        if let Some(store) = &self.ephemeral {
+            store.invalidate(lease);
+        }
+        self.cache.store.invalidate(lease);
+    }
+
+    fn read_cells_batch(&self, requests: &[CellReadRequest<'_>]) -> Vec<io::Result<Payload>> {
+        let cells = BlockLease::read_cells_batch(requests);
+        for (request, result) in requests.iter().zip(&cells) {
+            if result.as_ref().is_err_and(|error| Self::damaged(error)) {
+                self.invalidate(request.lease);
+            }
+        }
+        cells
+    }
+
+    fn damaged(error: &io::Error) -> bool {
+        matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof)
     }
 
     /// Queue a hot region followed by contiguous cells in this request's scope.
@@ -363,17 +451,56 @@ impl CacheScope {
     /// Read the blocks and anchor of a snapshot previously located with [`probe`] or
     /// [`probe_ragged`].
     pub fn load(&self, plan: &SnapshotPlan) -> Option<Restored> {
+        // Set VESPERFORGE_QSA_PAGED=0 or 1 to force resident or paged restore.
+        let paged = match std::env::var("VESPERFORGE_QSA_PAGED").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        };
+        self.load_with_paging(plan, paged)
+    }
+
+    fn load_with_paging(&self, plan: &SnapshotPlan, paged: Option<bool>) -> Option<Restored> {
         let anchor = self.read_anchor(&plan.domain, plan.parent, plan.end)?;
-        let blocks = plan
-            .blocks
-            .iter()
-            .map(|&key| self.read(key))
-            .collect::<Option<Vec<_>>>()?;
+        let paging = if paged != Some(false) {
+            let leases = plan.blocks.iter().map(|&key| self.lease(key)).collect::<Option<Vec<_>>>()?;
+            let cells_per_block = leases.first()?.cell_count().ok()?;
+            if cells_per_block > 0
+                && cells_per_block.is_multiple_of(QSA_CELLS_PER_LAYER)
+                && leases.iter().all(|lease| lease.cell_count().ok() == Some(cells_per_block))
+                && paged.unwrap_or_else(|| {
+                    let cold_kv_bytes = plan.blocks.len() as u64 * cells_per_block as u64 * CELL_BYTES as u64;
+                    crate::bench_memory::live_memory_pressure().map_or(plan.end >= 65_536, |(available, _)| {
+                        cold_kv_bytes > available / 16 || cold_kv_bytes > 8 * 1024 * 1024 * 1024
+                    })
+                })
+            {
+                Some(PagedFaultContext { scope: self.clone(), leases, cells_per_block })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let blocks = if let Some(provider) = &paging {
+            provider.leases.iter().map(|lease| match lease.read_hot() {
+                Ok(payload) => Some(Arc::new(payload)),
+                Err(error) => {
+                    if Self::damaged(&error) {
+                        self.invalidate(lease);
+                    }
+                    None
+                }
+            }).collect::<Option<Vec<_>>>()?
+        } else {
+            plan.blocks.iter().map(|&key| self.read(key)).collect::<Option<Vec<_>>>()?
+        };
         Some(Restored {
             end: plan.end,
             tip: plan.tip,
             canonical_prefix: plan.canonical_prefix,
             blocks,
+            paging,
             anchor,
         })
     }
@@ -437,12 +564,21 @@ impl CacheScope {
         let Some(_capture) = self.cache.store.try_capture() else {
             return Ok(None);
         };
+        let mut fault = None;
         let tip = self.store_parts(domain, canonical, tokens, end, write_anchor, |ends, sink| {
-            session.export_snapshot(end, ends, write_anchor, sink).is_ok()
+            match session.export_snapshot(end, ends, write_anchor, sink) {
+                Ok(()) => true,
+                Err(error) => {
+                    if error.is_snapshot_fault() {
+                        fault = Some(error);
+                    }
+                    false
+                }
+            }
         });
         // The change flag stays set, so this also reports a change that stopped the export.
         model.verify_streaming_weights()?;
-        Ok(tip)
+        fault.map_or(Ok(tip), Err)
     }
 
     /// Queue any missing attention blocks of `tokens[..end]` without an anchor, allowing long
@@ -541,9 +677,9 @@ impl CacheScope {
             }
             let mut queued_blocks = 0_usize;
             let exported = export(&missing, &mut |record| match record {
-                SnapshotRecord::Block { end, bytes } => {
+                SnapshotRecord::Block { end, bytes, cells } => {
                     let id = chain[end / SNAPSHOT_BLOCK - 1];
-                    let ok = self.enqueue(&mut queued, target, id, bytes);
+                    let ok = self.enqueue(&mut queued, target, id, bytes, cells);
                     if ok {
                         queued_blocks += 1;
                     }
@@ -559,9 +695,9 @@ impl CacheScope {
         }
         let mut complete = false;
         let exported = export(&missing, &mut |record| match record {
-            SnapshotRecord::Block { end, bytes } => {
+            SnapshotRecord::Block { end, bytes, cells } => {
                 let id = chain[end / SNAPSHOT_BLOCK - 1];
-                self.enqueue(&mut queued, target, id, bytes)
+                self.enqueue(&mut queued, target, id, bytes, cells)
             }
             SnapshotRecord::Anchor { bytes, .. } => {
                 let head = bytes.len().min(MAX_PAYLOAD_BYTES - ANCHOR_HEADER);
@@ -571,15 +707,15 @@ impl CacheScope {
                 first.extend_from_slice(&bytes[..head]);
                 let meta_ok = match meta_id {
                     Some(id) if shared_prefix > 0 => {
-                        self.enqueue(&mut queued, target, id, &(shared_prefix as u64).to_le_bytes())
+                        self.enqueue(&mut queued, target, id, &(shared_prefix as u64).to_le_bytes(), 0)
                     }
                     _ => true,
                 };
                 complete = meta_ok
-                    && self.enqueue(&mut queued, target, tip, &first)
+                    && self.enqueue(&mut queued, target, tip, &first, 0)
                     && bytes[head..].chunks(MAX_PAYLOAD_BYTES).enumerate().all(|(index, part)| {
                         let id = domain.anchor(parent, end, index as u64 + 1);
-                        self.enqueue(&mut queued, target, id, part)
+                        self.enqueue(&mut queued, target, id, part, 0)
                     });
                 complete
             }
@@ -593,12 +729,13 @@ impl CacheScope {
         target: usize,
         id: RecordId,
         bytes: &[u8],
+        cells: usize,
     ) -> bool {
         let ticket = CaptureTicket::default();
         // A busy queue is the writer popping records, which holds the lock for a few
         // instructions. Only a full ring, a closed scope or an invalid size skips the capture.
         let outcome = loop {
-            let outcome = self.try_enqueue_paged(id, bytes, 0, &ticket);
+            let outcome = self.try_enqueue_paged(id, bytes, cells, &ticket);
             if !matches!(outcome, Enqueue::SkippedBusy) {
                 break outcome;
             }
@@ -1025,6 +1162,188 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paged_restore_reads_hot_regions_and_invalidates_failed_cells() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let dir = std::env::temp_dir().join(format!("vf-paged-restore-{}", std::process::id()));
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let domain = Domain::new([13; 32], vec![1]);
+        let tokens = vec![2; 512];
+        let cells = QSA_CELLS_PER_LAYER;
+        let make_record = |start: u8| {
+            let mut record = vec![0; PAGE_BYTES];
+            for cell in 0..cells {
+                record.resize(record.len() + CELL_BYTES, start + cell as u8);
+            }
+            record
+        };
+        let records = [make_record(10), make_record(20)];
+        scope.store(&domain, &tokens, 512, |ends, sink| {
+            ends.iter().zip(&records).all(|(&end, bytes)| {
+                sink(SnapshotRecord::Block { end: end as usize, bytes, cells })
+            }) && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
+        }).unwrap();
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let plan = scope.probe(&domain, &tokens, &[512]).unwrap();
+        let before = cache.store().io_counters().read_bytes;
+        let paged = scope.load_with_paging(&plan, Some(true)).unwrap();
+        let after = cache.store().io_counters().read_bytes;
+        assert_eq!(after - before, 3 * PAGE_BYTES as u64);
+        assert_eq!(paged.blocks(), vec![&records[0][..PAGE_BYTES], &records[1][..PAGE_BYTES]]);
+        assert_eq!(paged.anchor(), b"anchor");
+        let resident = scope.load_with_paging(&plan, Some(false)).unwrap();
+        assert_eq!(resident.blocks(), vec![records[0].as_slice(), records[1].as_slice()]);
+
+        let provider = paged.paging.as_ref().unwrap();
+        let requests = [
+            SnapshotCell { block_index: 1, cell_index: 4 },
+            SnapshotCell { block_index: 0, cell_index: 0 },
+            SnapshotCell { block_index: 0, cell_index: 6 },
+        ];
+        let mut output = vec![vec![0; CELL_BYTES]; requests.len()];
+        let outputs: Vec<_> = output.iter_mut().map(Vec::as_mut_ptr).collect();
+        let context = (provider as *const PagedFaultContext).cast_mut().cast();
+        let fault = || unsafe {
+            fault_snapshot_cells(context, requests.as_ptr(), requests.len(), outputs.as_ptr())
+        };
+        assert!(fault());
+        assert_eq!(output, vec![vec![24; CELL_BYTES], vec![10; CELL_BYTES], vec![16; CELL_BYTES]]);
+
+        let segment = fs::read_dir(&dir).unwrap().map(|item| item.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "seg")).unwrap();
+        // The first cell follows the segment header, record directory and hot region.
+        fs::OpenOptions::new().write(true).open(segment).unwrap()
+            .write_all_at(&[255], 3 * PAGE_BYTES as u64).unwrap();
+        assert!(!fault());
+        assert!(scope.lease(plan.blocks[0]).is_none());
+        assert!(scope.lease(plan.blocks[1]).is_some());
+        assert_eq!(provider.leases[0].read_hot().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(scope.load_with_paging(&plan, Some(true)).is_none());
+
+        // An invalidated lease must not remove the replacement under the same key.
+        scope.store(&domain, &tokens, 512, |ends, sink| {
+            assert_eq!(ends, [256]);
+            sink(SnapshotRecord::Block { end: 256, bytes: &records[0], cells })
+                && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
+        }).unwrap();
+        scope.invalidate(&provider.leases[0]);
+        drop(paged);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        let reopened = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(reopened.clone());
+        let loaded = scope.load_with_paging(&plan, Some(false)).unwrap();
+        assert_eq!(loaded.blocks(), vec![records[0].as_slice(), records[1].as_slice()]);
+        drop(scope);
+        Arc::into_inner(reopened).unwrap().finish().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Flash-Next or Qwen4 checkpoint and Metal"]
+    fn paged_qsa_snapshot_matches_resident_continuation_and_rollback() {
+        use crate::context_store::segment::PAGE_BYTES;
+        use crate::precision::{ModelKind, Plan, PrecisionMode};
+        use crate::text::TextModel;
+
+        let checkpoint = std::env::var_os("VESPERFORGE_TEST_QSA_CHECKPOINT")
+            .expect("set VESPERFORGE_TEST_QSA_CHECKPOINT to the checkpoint directory");
+        let model = TextModel::load(PathBuf::from(checkpoint)).unwrap();
+        assert!(matches!(model.kind(), ModelKind::FlashNext | ModelKind::Qwen4Moe35B));
+        let boundaries = model.layout().prefill_boundaries(32769);
+        let first = boundaries[0];
+        let second = boundaries[1];
+        let tokens: Vec<u32> = (0..second + 1).map(|i| (i % 97 + 1) as u32).collect();
+        let new_session = || {
+            let mut session = model.session(second + 64).unwrap();
+            session.set_precision_mode(PrecisionMode::Exact);
+            session.set_plan(Plan::EXACT).unwrap();
+            session
+        };
+        let dir = std::env::temp_dir().join(format!("vf-qsa-snapshot-{}", std::process::id()));
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let mut session = new_session();
+        let domain = model.session_cache_domain([8; 32], &session);
+        session.start_text_prefill(tokens[..first + 1].to_vec()).unwrap();
+        assert_eq!(session.prefill_step_greedy().unwrap(), None);
+        assert_eq!(session.snapshot_boundary(), Some((first, true)));
+        scope.capture(&domain, &mut session, &tokens).unwrap().unwrap();
+        drop(session);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let plan = scope.probe(&domain, &tokens, &[first]).unwrap();
+        let resident = scope.load_with_paging(&plan, Some(false)).unwrap();
+        let paged = scope.load_with_paging(&plan, Some(true)).unwrap();
+        assert!(paged.paging.is_some());
+        let mut resident_session = new_session();
+        let mut paged_session = new_session();
+        resident.start(&mut resident_session, tokens.clone()).unwrap();
+        paged.start(&mut paged_session, tokens.clone()).unwrap();
+        assert_eq!(resident_session.prefill_step_greedy().unwrap(), None);
+        assert_eq!(paged_session.prefill_step_greedy().unwrap(), None);
+        let mut appended = Vec::new();
+        resident_session.export_snapshot(second, &[second as u64], false, |record| {
+            if let SnapshotRecord::Block { bytes, cells, .. } = record {
+                assert!(cells > 0);
+                appended.extend_from_slice(bytes);
+            }
+            true
+        }).unwrap();
+        paged_session.export_snapshot(second, &[second as u64], false, |record| {
+            if let SnapshotRecord::Block { bytes, .. } = record {
+                assert_eq!(bytes, appended);
+            }
+            true
+        }).unwrap();
+
+        let mut seed = resident_session.prefill_step_greedy().unwrap().unwrap();
+        assert_eq!(paged_session.prefill_step_greedy().unwrap(), Some(seed));
+        for _ in 0..3 {
+            let resident_savepoint = resident_session.savepoint().unwrap();
+            let paged_savepoint = paged_session.savepoint().unwrap();
+            let baseline = resident_session.decode(seed).unwrap();
+            let candidate = paged_session.decode(seed).unwrap();
+            assert_eq!(candidate.token_id, baseline.token_id);
+            assert!(candidate.logits.iter().map(|x| x.to_bits()).eq(baseline.logits.iter().map(|x| x.to_bits())));
+            resident_session.rollback(resident_savepoint).unwrap();
+            paged_session.rollback(paged_savepoint).unwrap();
+            assert_eq!(resident_session.decode(seed).unwrap().token_id, baseline.token_id);
+            assert_eq!(paged_session.decode(seed).unwrap().token_id, baseline.token_id);
+            resident_session.commit(resident_savepoint).unwrap();
+            paged_session.commit(paged_savepoint).unwrap();
+            seed = baseline.token_id;
+        }
+
+        // Reimport discards resident cells from the live page pools.
+        paged.start(&mut paged_session, tokens.clone()).unwrap();
+        let first_segment = dir.join("context-0000000000000000.seg");
+        let first_cell = 2 * PAGE_BYTES + paged.blocks()[0].len();
+        let file = fs::OpenOptions::new().read(true).write(true).open(first_segment).unwrap();
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, first_cell as u64).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], first_cell as u64).unwrap();
+        assert!(paged_session.prefill_step_greedy().unwrap_err().is_snapshot_fault());
+        paged_session.start_text_prefill(tokens).unwrap();
+        assert_eq!(paged_session.prefill_step_greedy().unwrap(), None);
+        assert!(scope.lease(plan.blocks[0]).is_none());
+
+        drop(paged_session);
+        drop(paged);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn mixed_writer_keeps_a_complete_pure_ragged_snapshot() {
         let dir = std::env::temp_dir().join(format!("vf-ragged-pure-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1035,7 +1354,7 @@ mod tests {
         let tokens: Vec<u32> = (0..512).collect();
         let export = |blocks: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
             blocks.iter().all(|&end| sink(SnapshotRecord::Block {
-                end: end as usize, bytes: b"block",
+                end: end as usize, bytes: b"block", cells: 0,
             })) && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
         };
         scope.store(&canonical, &tokens, 512, export).unwrap();
@@ -1071,7 +1390,7 @@ mod tests {
             exported_canon = missing.to_vec();
             missing.iter().all(|&end| {
                 let b = vec![(end / 256) as u8; 16];
-                sink(SnapshotRecord::Block { end: end as usize, bytes: &b })
+                sink(SnapshotRecord::Block { end: end as usize, bytes: &b, cells: 0 })
             }) && sink(SnapshotRecord::Anchor { end: 1024, bytes: b"canon-1024" })
         }).is_some());
         assert_eq!(exported_canon, [256, 512, 768, 1024]);
@@ -1082,7 +1401,7 @@ mod tests {
             exported_rag1 = missing.to_vec();
             missing.iter().all(|&end| {
                 let b = vec![100 + (end / 256) as u8; 16];
-                sink(SnapshotRecord::Block { end: end as usize, bytes: &b })
+                sink(SnapshotRecord::Block { end: end as usize, bytes: &b, cells: 0 })
             }) && sink(SnapshotRecord::Anchor { end: 1536, bytes: b"rag-1536" })
         }).is_some());
         assert_eq!(exported_rag1, [1280, 1536]);
@@ -1116,7 +1435,7 @@ mod tests {
             exported_rag2 = missing.to_vec();
             missing.iter().all(|&end| {
                 let b = vec![100 + (end / 256) as u8; 16];
-                sink(SnapshotRecord::Block { end: end as usize, bytes: &b })
+                sink(SnapshotRecord::Block { end: end as usize, bytes: &b, cells: 0 })
             }) && sink(SnapshotRecord::Anchor { end: 2048, bytes: b"rag-2048" })
         }).is_some());
         assert_eq!(exported_rag2, [1792, 2048]);
@@ -1279,8 +1598,8 @@ mod tests {
             .anchor(Some(v1_block.key), SNAPSHOT_BLOCK as u64, &[], &[anchor_feature])
             .unwrap();
         let mut queued = HashMap::new();
-        assert!(scope.enqueue(&mut queued, 0, v1_block, b"legacy-v1-block"));
-        assert!(scope.enqueue(&mut queued, 0, v1_anchor, b"legacy-v1-anchor"));
+        assert!(scope.enqueue(&mut queued, 0, v1_block, b"legacy-v1-block", 0));
+        assert!(scope.enqueue(&mut queued, 0, v1_anchor, b"legacy-v1-anchor", 0));
         drop(queued);
         drop(scope);
         Arc::into_inner(cache).unwrap().finish().unwrap();

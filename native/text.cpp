@@ -659,15 +659,18 @@ bool decode_room(const Session& session, int rows) {
         return false;
     }
     const auto fits = [&](const AttentionCache& cache) {
-        if (cache.paged || cache.kv_length < settled_rows || !cache.keys || !cache.values || !cache.index_keys ||
-            !cache.index_bank_rows) {
+        if (cache.kv_length < settled_rows || !cache.index_keys || !cache.index_bank_rows) {
             return false;
         }
         const int wanted = cache.kv_length + rows;
         const int end = session.context_len > 0 ? std::min(wanted, session.context_len) : wanted;
         const int blocks = end / attention_detail::block_size;
-        return cache.keys->shape(1) >= end && cache.values->shape(1) >= end &&
-               cache.index_keys->shape(0) >= blocks &&
+        // Each row selects at most block_budget cold pages. The unfinished
+        // block is in the appended region because the cold prefix is aligned.
+        const bool kv_room = cache.paged
+            ? cache.paged->decode_room(end, rows * attention_detail::block_budget)
+            : cache.keys && cache.values && cache.keys->shape(1) >= end && cache.values->shape(1) >= end;
+        return kv_room && cache.index_keys->shape(0) >= blocks &&
                (!cache.index_keys_f32 ? (blocks <= qsa_block_keys::decode_max_blocks)
                                       : (cache.index_keys_f32->shape(0) >= blocks));
     };
@@ -5281,6 +5284,9 @@ int call(char* error, size_t capacity, Operation&& operation) noexcept {
     try {
         operation();
         return 0;
+    } catch (const qsa_paged::CellReadError& failure) {
+        std::snprintf(error, capacity, "%s", failure.what());
+        return -3;
     } catch (const std::exception& failure) {
         std::snprintf(error, capacity, "%s", failure.what());
     } catch (...) {
@@ -8436,7 +8442,8 @@ extern "C" void vf_fused_kernel_counts(uint64_t* out) noexcept {
 // the anchor (kind 1) when asked. A sink that returns false stops the export.
 extern "C" int vf_text_session_snapshot_export(
     void* handle, uint64_t length, const uint64_t* ends, size_t count, bool anchor,
-    bool (*sink)(void* user, uint32_t kind, uint64_t end, const uint8_t* data, size_t size), void* user,
+    bool (*sink)(void* user, uint32_t kind, uint64_t end, const uint8_t* data, size_t size, uint32_t cells),
+    void* user,
     char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!handle || !sink || (count && !ends)) {
@@ -8445,8 +8452,8 @@ extern "C" int vf_text_session_snapshot_export(
         auto& session = *static_cast<vf::Session*>(handle);
         if (session.inkling2 || session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
         if (session.bailing) throw std::invalid_argument("Bailing sessions do not support disk snapshots");
-        const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record, uint32_t) {
-            return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size());
+        const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record, uint32_t cells) {
+            return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size(), cells);
         };
         if (session.deepseek) {
             vf::snapshot::export_deepseek(*session.deepseek, *session.model.deepseek,
@@ -8462,8 +8469,17 @@ extern "C" int vf_text_session_snapshot_export(
 // that follows the trunk takes them as its copy history. A failed import leaves a reset session.
 extern "C" int vf_text_session_snapshot_import(
     void* handle, uint64_t length, const uint8_t* const* blocks, const size_t* sizes, size_t count,
-    const uint8_t* anchor, size_t anchor_size, const uint32_t* tokens, char* error, size_t capacity) noexcept {
+    const uint8_t* anchor, size_t anchor_size, const uint32_t* tokens,
+    int physical_pages, vf::qsa_paged::FaultCellsFn fault, void* context, void (*drop_context)(void*),
+    char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
+        // Claim the provider before any fallible work. On a partial import, the reset
+        // releases the pools before this local owner drops the last reference.
+        std::shared_ptr<void> owner;
+        if (drop_context) owner = std::shared_ptr<void>(context, drop_context);
+        if ((context && !drop_context) || bool(fault) != bool(owner) || (fault && physical_pages <= 0)) {
+            throw std::invalid_argument("invalid snapshot paging arguments");
+        }
         if (!handle || !anchor || (count && (!blocks || !sizes))) {
             throw std::invalid_argument("invalid snapshot import arguments");
         }
@@ -8476,6 +8492,7 @@ extern "C" int vf_text_session_snapshot_import(
             records.emplace_back(blocks[i], sizes[i]);
         }
         if (session.deepseek) {
+            if (fault) throw std::invalid_argument("DeepSeek snapshots have no QSA cells");
             vf::snapshot::import_deepseek(*session.deepseek, session.model.deepseek_identity,
                                          length, records, {anchor, anchor_size});
             if (session.deepseek_copy) {
@@ -8493,7 +8510,8 @@ extern "C" int vf_text_session_snapshot_import(
         session.reset();
         try {
             const int limit = session.limit_snapshot_capacity ? session.context_len : 0;
-            vf::snapshot::import_session(session, static_cast<int64_t>(length), records, {anchor, anchor_size}, limit);
+            vf::snapshot::import_session(session, static_cast<int64_t>(length), records, {anchor, anchor_size},
+                                         limit, {fault, owner, physical_pages, 0});
             if (tokens && session.flash_mtp && session.flash_mtp->valid) {
                 session.flash_mtp->copy.append({tokens, static_cast<size_t>(length)});
             }

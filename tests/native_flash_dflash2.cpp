@@ -1049,7 +1049,7 @@ void test_qwen4_e2e_verify_and_bit_exact_parity(vf::Model& model,
             std::vector<std::vector<uint8_t>> blocks;
             std::vector<uint8_t> anchor;
         } snap;
-        auto sink = [](void* user, uint32_t kind, uint64_t, const uint8_t* data, size_t size) -> bool {
+        auto sink = [](void* user, uint32_t kind, uint64_t, const uint8_t* data, size_t size, uint32_t) -> bool {
             auto* b = static_cast<SnapBuf*>(user);
             if (kind == 0) {
                 b->blocks.emplace_back(data, data + size);
@@ -1072,7 +1072,7 @@ void test_qwen4_e2e_verify_and_bit_exact_parity(vf::Model& model,
         vf::Session snap_dst(model, 512);
         snap_dst.attach_flash_dflash2(dflash_model);
         CHECK(vf_text_session_snapshot_import(&snap_dst, 256, ptrs.data(), sizes.data(), ptrs.size(),
-                                              snap.anchor.data(), snap.anchor.size(), nullptr,
+                                              snap.anchor.data(), snap.anchor.size(), nullptr, 0, nullptr, nullptr, nullptr,
                                               snap_err, sizeof(snap_err)) == 0,
               "snapshot import failed: %s", snap_err);
         CHECK(snap_dst.flash_dflash2->valid &&

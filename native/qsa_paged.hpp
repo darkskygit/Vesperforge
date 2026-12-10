@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -31,6 +32,11 @@ struct CellRequest {
 
 // Requests use zero-based block and cell indices. The provider fills one cell per output.
 using FaultCellsFn = bool (*)(void*, const CellRequest*, size_t, uint8_t* const*);
+
+class CellReadError : public std::runtime_error {
+public:
+    CellReadError() : std::runtime_error("QSA cold cell read failed") {}
+};
 
 inline array storage(int rows) {
     const mx::Shape shape{heads, rows, dim};
@@ -71,9 +77,9 @@ class Pool {
     }
 
 public:
-    Pool(int pages, int length, uint32_t layer, FaultCellsFn fault, void* context)
+    Pool(int pages, int length, uint32_t layer, FaultCellsFn fault, std::shared_ptr<void> context)
         : keys(storage(capacity_rows(pages))), values(storage(capacity_rows(pages))),
-          cold_pages_(std::max(length, 0) / page_rows), layer_(layer), fault_(fault), context_(context),
+          cold_pages_(std::max(length, 0) / page_rows), layer_(layer), fault_(fault), context_(std::move(context)),
           table_(cold_pages_, -1), slots_(pages) {
         if (!fault || length <= 0 || length % page_rows != 0) {
             throw std::invalid_argument("invalid QSA cold prefix");
@@ -90,6 +96,12 @@ public:
         const auto cold = std::lower_bound(sorted_pages.begin(), sorted_pages.end(), cold_pages_) - sorted_pages.begin();
         const auto dirty = static_cast<int>(table_.size()) - cold_pages_;
         return cold <= slot_capacity() - dirty;
+    }
+
+    bool decode_room(int end, int max_selected_cold_pages) const {
+        const int pages = end / page_rows + (end % page_rows != 0);
+        const int dirty = std::max(pages - cold_pages_, 0);
+        return dirty + std::min(cold_pages_, max_selected_cold_pages) <= slot_capacity();
     }
 
     int physical_row(int token) const {
@@ -206,8 +218,8 @@ private:
             std::vector<uint8_t*> outputs;
             outputs.reserve(requests.size());
             for (size_t i = 0; i < requests.size(); ++i) outputs.push_back(cells.data() + i * cell_bytes);
-            if (!fault_(context_, requests.data(), requests.size(), outputs.data())) {
-                throw std::runtime_error("QSA cold cell read failed");
+            if (!fault_(context_.get(), requests.data(), requests.size(), outputs.data())) {
+                throw CellReadError();
             }
         }
 
@@ -271,7 +283,7 @@ private:
     const int cold_pages_;
     const uint32_t layer_;
     const FaultCellsFn fault_;
-    void* const context_;
+    const std::shared_ptr<void> context_;
     std::vector<int> table_;
     std::vector<Slot> slots_;
     size_t clock_ = 0;

@@ -114,7 +114,7 @@ struct Store {
                                  record.bytes.size() - (hot_only ? record.cells * paged::cell_bytes : 0));
         }
         session.flash_mtp.emplace(session.context_len);
-        const snapshot::Paging paging{pages ? fault : nullptr, this, pages, threshold};
+        const snapshot::Paging paging{pages ? fault : nullptr, std::shared_ptr<void>(std::shared_ptr<void>{}, this), pages, threshold};
         snapshot::import_session(session, length, records, anchor, session.context_len, paging);
     }
 };
@@ -168,6 +168,69 @@ void check_snapshot(const vf::Model& model, vf::Session& source, Store& store) {
     expect(store.largest_batch == 3, "paged export did not batch to its slot capacity");
 }
 
+void check_snapshot_abi(const vf::Model& model, vf::Session& source, Store& store) {
+    struct Provider {
+        Store& store;
+        int& drops;
+        ~Provider() { ++drops; }
+    };
+    const auto fault = [](void* context, const paged::CellRequest* requests, size_t count,
+                          uint8_t* const* outputs) {
+        return Store::fault(&static_cast<Provider*>(context)->store, requests, count, outputs);
+    };
+    const auto release = [](void* context) { delete static_cast<Provider*>(context); };
+    const auto sink = [](void* context, uint32_t kind, uint64_t end, const uint8_t* data,
+                         size_t size, uint32_t cells) {
+        const auto& expected = *static_cast<const Store*>(context);
+        if (kind == 1) {
+            return end == length && cells == 0 && size == expected.anchor.size() &&
+                std::memcmp(data, expected.anchor.data(), size) == 0;
+        }
+        const auto& block = expected.blocks.at(end / 256 - 1);
+        return cells == block.cells && size == block.bytes.size() &&
+            std::memcmp(data, block.bytes.data(), size) == 0;
+    };
+    std::vector<uint64_t> ends;
+    std::vector<const uint8_t*> blocks;
+    std::vector<size_t> sizes;
+    for (const auto& block : store.blocks) {
+        blocks.push_back(block.bytes.data());
+        sizes.push_back(block.bytes.size() - block.cells * paged::cell_bytes);
+        ends.push_back(ends.size() * 256 + 256);
+    }
+    char error[1024]{};
+    expect(vf_text_session_snapshot_export(&source, length, ends.data(), ends.size(), true,
+                                           sink, &store, error, sizeof(error)) == 0, error);
+
+    int drops = 0;
+    auto import = [&](vf::Session& session, const std::vector<uint8_t>& anchor) {
+        return vf_text_session_snapshot_import(&session, length, blocks.data(), sizes.data(), blocks.size(),
+                                               anchor.data(), anchor.size(), nullptr, 3, fault,
+                                               new Provider{store, drops}, release, error, sizeof(error));
+    };
+    {
+        vf::Session restored(model, 4096);
+        restored.flash_mtp.emplace(restored.context_len);
+        const auto calls = store.calls;
+        expect(import(restored, store.anchor) == 0, error);
+        expect(store.calls == calls && drops == 0, "import faulted a cell or freed the provider");
+        expect(vf_text_session_snapshot_export(&restored, length, ends.data(), ends.size(), true,
+                                               sink, &store, error, sizeof(error)) == 0, error);
+        expect(store.calls > calls && drops == 0, "export failed to use the live provider");
+
+        auto invalid = store.anchor;
+        invalid.push_back(0);
+        expect(import(restored, invalid) != 0, "import accepted an invalid anchor");
+        expect(drops == 2 && !restored.layers[0].attention.paged,
+               "failed replacement did not release both providers");
+        expect(import(restored, store.anchor) == 0, error);
+        restored.reset();
+        expect(drops == 3, "reset did not release the provider");
+        expect(import(restored, store.anchor) == 0, error);
+    }
+    expect(drops == 4, "session destruction did not release the provider");
+}
+
 void check_clock_and_rollback(const vf::Model& model, Store& store, const Array& source) {
     vf::Session cold(model, 4096);
     store.restore(cold, 3, true);
@@ -215,7 +278,7 @@ void check_clock_and_rollback(const vf::Model& model, Store& store, const Array&
 }
 
 void check_growth(Store& store, const vf::AttentionCache& source) {
-    paged::Pool pool(2, length, 0, Store::fault, &store);
+    paged::Pool pool(2, length, 0, Store::fault, std::shared_ptr<void>(std::shared_ptr<void>{}, &store));
     const auto k = noise({2, 160, 256}, 85);
     const auto v = noise({2, 160, 256}, 86);
     pool.append(rows(k, 0, 64), rows(v, 0, 64), length);
@@ -339,7 +402,7 @@ void check_prefill(const vf::Model& model, Store& store, const vf::AttentionCach
 }
 
 void check_prefill_batch_split(Store& store, const vf::AttentionCache& source, vf::qsa_native::Route route) {
-    paged::Pool pool(65, length, 0, Store::fault, &store);
+    paged::Pool pool(65, length, 0, Store::fault, std::shared_ptr<void>(std::shared_ptr<void>{}, &store));
     poison(pool);
     const auto k = noise({2, 2, 256}, 75);
     const auto v = noise({2, 2, 256}, 76);
@@ -426,6 +489,7 @@ int main(int argc, char** argv) {
         fill(source.flash_mtp->attention, length - 1, 40);
         Store store;
         check_snapshot(model, source, store);
+        check_snapshot_abi(model, source, store);
         check_clock_and_rollback(model, store, *source.layers[0].attention.keys);
         check_growth(store, source.layers[0].attention);
         if (!cpu) {

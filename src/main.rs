@@ -552,7 +552,7 @@ fn parse_args_with_env(
             return Err("--requests already emits JSONL and cannot be combined with --json".into());
         }
         if prompt.is_some() || prompt_file.is_some() || system.is_some() || !images.is_empty()
-            || thinking || dry_run || context_cache.is_some() || context_cache_max_gib.is_some()
+            || thinking || dry_run
             || temperature.is_some() || top_p.is_some() || top_k.is_some() || seed.is_some()
             || !stops.is_empty() || raw || hide_thinking
         {
@@ -576,6 +576,8 @@ fn parse_args_with_env(
             sentinel: sentinel.unwrap_or_default(),
             convert,
             quant_cache_from_cli,
+            context_cache,
+            context_cache_max_gib,
         }));
     }
     if stream {
@@ -1670,14 +1672,11 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     });
     let generation_seconds = start.elapsed().as_secs_f64();
     let generated_tokens = generated.len();
+    let mtp_report = (mtp != MtpMode::Off && (options.json || !options.quiet))
+        .then(|| decoder.report(&session));
+    drop(session);
     let wired_receipt = wired.map(glm_wired::Scope::finish).transpose()?;
-    if let Some(cache) = cache.and_then(Arc::into_inner) {
-        let store = options.context_cache_max_gib.map(|_| cache.store().clone());
-        cache.finish().map_err(|error| format!("Write the context cache: {error}"))?;
-        if let (Some(max_gib), Some(store)) = (options.context_cache_max_gib, store) {
-            let _ = collect_context_cache(&store, max_gib, options.quiet);
-        }
-    }
+    finish_context_cache(cache, options.context_cache_max_gib, options.quiet)?;
     if options.json {
         let mut result = json!({
             "text": sink.content,
@@ -1700,8 +1699,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         if sampling_active {
             result["seed"] = json!(seed);
         }
-        if mtp != MtpMode::Off {
-            result["mtp"] = decoder.report(&session);
+        if let Some(report) = mtp_report {
+            result["mtp"] = report;
         }
         if dspark.dspark_loaded {
             result["dspark"] = json!(dspark);
@@ -1714,8 +1713,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         eprintln!(
             "{prompt_tokens} prompt tokens ({cached_tokens} cached), {generated_tokens} generated tokens ({stop_reason}), prefill {prefill_seconds:.3}s, generation {generation_seconds:.3}s"
         );
-        if mtp != MtpMode::Off {
-            eprintln!("mtp {}", decoder.report(&session));
+        if let Some(report) = mtp_report {
+            eprintln!("mtp {report}");
         }
         if dspark.dspark_loaded {
             eprintln!("dspark {}", json!(dspark));
@@ -1725,6 +1724,20 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
     }
 
+    Ok(())
+}
+
+pub(crate) fn finish_context_cache(
+    cache: Option<Arc<SessionCache>>, max_gib: Option<u64>, quiet: bool,
+) -> CliResult<()> {
+    if let Some(cache) = cache {
+        let cache = Arc::into_inner(cache).ok_or("Context cache still has open scopes")?;
+        let store = max_gib.map(|_| cache.store().clone());
+        cache.finish().map_err(|error| format!("Write the context cache: {error}"))?;
+        if let (Some(max_gib), Some(store)) = (max_gib, store) {
+            let _ = collect_context_cache(&store, max_gib, quiet);
+        }
+    }
     Ok(())
 }
 
@@ -1744,18 +1757,28 @@ fn cached_prefill(
     let mut restored = 0;
     session.model().verify_streaming_weights()?;
     if let Some(snapshot) = scope.find(&domain, tokens, &boundaries) {
-        snapshot.start(session, tokens.to_vec())?;
-        restored = snapshot.end;
-    } else {
+        if snapshot.start(session, tokens.to_vec()).is_ok() {
+            restored = snapshot.end;
+        } else {
+            session.model().verify_streaming_weights()?;
+        }
+    }
+    if restored == 0 {
         session.start_text_prefill(tokens.to_vec())?;
     }
     loop {
         vesperforge::signal::check()?;
-        if session.snapshot_boundary().is_some() {
-            scope.capture(&domain, session, tokens)?;
-        }
-        if let Some(token) = session.prefill_step_sampled(sampling, None)? {
-            return Ok((token, restored));
+        let step = scope.capture(&domain, session, tokens)
+            .and_then(|_| session.prefill_step_sampled(sampling, None));
+        match step {
+            Ok(Some(token)) => return Ok((token, restored)),
+            Ok(None) => {}
+            Err(error) if restored > 0 && error.is_snapshot_fault() => {
+                session.model().verify_streaming_weights()?;
+                session.start_text_prefill(tokens.to_vec())?;
+                restored = 0;
+            }
+            Err(error) => return Err(error.into()),
         }
     }
 }

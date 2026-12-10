@@ -23,11 +23,12 @@ use vesperforge::{
     precision::{self, Plan, PrecisionMode, VfHealth},
     protocol::{EventCreditBudget, OutputContract, SamplingSpec, SemanticEvent, StopReason},
     scheduler::{self, Rotation},
+    session_cache::CacheScope,
     sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, Visibility},
     sampling::StopRules,
     stream_parser::{EventEmitter, ParserConfig, Step, StreamParser},
-    text::{DFlash2Stats, SavepointId, TextModel, TextSession},
-    text_engine::{self, Retired},
+    text::{DFlash2Stats, SavepointId, TextError, TextModel, TextSession},
+    text_engine::{self, Capture, Retired},
 };
 
 use crate::{
@@ -53,6 +54,8 @@ pub struct Options {
     pub sentinel: SentinelMode,
     pub convert: crate::quant_convert::Options,
     pub quant_cache_from_cli: bool,
+    pub context_cache: Option<PathBuf>,
+    pub context_cache_max_gib: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -552,6 +555,7 @@ struct Lane<'model> {
     external_draft_enabled: bool,
     guard: Guard,
     session: TextSession<'model>,
+    snapshot: Option<BatchSnapshot>,
     input_tokens: usize,
     admitted_at: Duration,
     generation: Generation,
@@ -564,7 +568,33 @@ struct Lane<'model> {
     core: LaneCore,
 }
 
+struct BatchSnapshot {
+    capture: Capture,
+    prompt: Vec<u32>,
+    cached_tokens: usize,
+    ragged: bool,
+}
+
 impl Lane<'_> {
+    fn capture_snapshot(&mut self) -> Result<(), TextError> {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.capture.write_boundary(&mut self.session, &snapshot.prompt, snapshot.ragged)?;
+        }
+        Ok(())
+    }
+
+    fn restart_prefill(&mut self) -> Result<(), TextError> {
+        let snapshot = self.snapshot.as_mut().expect("a paged lane has a snapshot scope");
+        self.session.model().verify_streaming_weights()?;
+        self.session.start_text_prefill(snapshot.prompt.clone())?;
+        self.session.hold_snapshot_point();
+        snapshot.capture.restart();
+        snapshot.cached_tokens = 0;
+        snapshot.ragged = false;
+        self.prefill_chunks.clear();
+        Ok(())
+    }
+
     fn record_decode(&mut self, width: usize, elapsed: f64) {
         self.decode_seconds += elapsed;
         self.decode_share.record(width, elapsed);
@@ -698,6 +728,7 @@ fn admit<'model>(
     max_width: usize,
     think: (Option<u32>, Option<u32>),
     context_length: Option<usize>,
+    cache: Option<(&CacheScope, [u8; 32])>,
 ) -> Result<Lane<'model>, (&'static str, String)> {
     let line_no = request.line_no;
     let tools = dialect::canonical_tools(&request.tools)
@@ -814,16 +845,51 @@ fn admit<'model>(
         session
             .enable_dflash2()
             .map_err(|err| ("dflash2", err.to_string()))?;
-    } else if !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
-        && text_engine::lane_mtp(model.mtp_loaded(), plan, !special)
-    {
-        session
-            .enable_mtp()
-            .map_err(|err| ("mtp", err.to_string()))?;
     }
-    session
-        .start_text_prefill(tokens)
-        .map_err(|err| ("prompt_tokens", err.to_string()))?;
+    let mtp = !use_external_draft
+        && !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
+        && text_engine::lane_mtp(model.mtp_loaded(), plan, !special);
+    if mtp {
+        session.enable_mtp().map_err(|err| ("mtp", err.to_string()))?;
+    }
+    let snapshot = if let Some((scope, weights)) = cache {
+        model.verify_streaming_weights().map_err(|err| ("prompt_tokens", err.to_string()))?;
+        let layout = model.layout();
+        let canonical = layout.session_cache_domain(weights, plan, mtp, false);
+        let ragged = layout.session_cache_domain(weights, plan, mtp, true);
+        let boundaries = layout.prefill_boundaries(tokens.len());
+        let picked = text_engine::pick_snapshot(
+            mode,
+            scope.probe(&canonical, &tokens, &boundaries),
+            || scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries),
+            |plan| plan.end,
+        );
+        let mut restored = (0, 0, false);
+        if let Some((plan, from_ragged)) = picked
+            && let Some(snapshot) = scope.load(&plan)
+        {
+            if snapshot.start(&mut session, tokens.clone()).is_ok() {
+                restored = (snapshot.end, snapshot.canonical_prefix, from_ragged);
+            } else {
+                model.verify_streaming_weights().map_err(|err| ("prompt_tokens", err.to_string()))?;
+            }
+        }
+        if restored.0 == 0 {
+            session.start_text_prefill(tokens.clone()).map_err(|err| ("prompt_tokens", err.to_string()))?;
+        }
+        session.hold_snapshot_point();
+        Some(BatchSnapshot {
+            capture: Capture::from_opened(
+                scope.clone(), canonical, ragged, layout.snapshot_point(tokens.len()), restored.0, restored.1,
+            ),
+            prompt: tokens,
+            cached_tokens: restored.0,
+            ragged: restored.2,
+        })
+    } else {
+        session.start_text_prefill(tokens).map_err(|err| ("prompt_tokens", err.to_string()))?;
+        None
+    };
     Ok(Lane {
         id: request.id,
         line_no,
@@ -845,6 +911,7 @@ fn admit<'model>(
             fallback_suppressed: false,
         },
         session,
+        snapshot,
         input_tokens,
         admitted_at,
         generation: Generation {
@@ -1082,6 +1149,22 @@ impl<'a, 'model> Run<'a, 'model> {
         Ok(())
     }
 
+    /// Restart a failed snapshot from zero or close just the failed lane.
+    fn recover_prefill(&mut self, slot: &mut Option<Lane<'model>>, error: TextError) -> CliResult<()> {
+        let lane = slot.as_mut().expect("prefilling slot");
+        let error = if error.is_snapshot_fault() && lane.snapshot.is_some() {
+            match lane.restart_prefill() {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            }
+        } else {
+            error
+        };
+        let line_no = lane.line_no;
+        let lane = slot.take().expect("prefilling slot");
+        self.fail_lane(lane, "prefill", format!("line {line_no}: {error}"))
+    }
+
     /// Keep the session of a lane that finished its prefill until [`Self::release_due`] or the
     /// next admission, prefill step or idle run frees it. A session that shares deferred
     /// prefill state is freed at once.
@@ -1122,6 +1205,7 @@ impl<'a, 'model> Run<'a, 'model> {
             external_draft_enabled,
             guard,
             session,
+            snapshot,
             input_tokens,
             admitted_at,
             generation,
@@ -1185,6 +1269,9 @@ impl<'a, 'model> Run<'a, 'model> {
         // Default auto/exact rows keep their qualified receipt shape.
         if requested != PrecisionMode::Auto {
             row["precision"] = json!(requested);
+        }
+        if let Some(snapshot) = snapshot {
+            row["cached_tokens"] = json!(snapshot.cached_tokens);
         }
         if mode != requested {
             row["admitted_precision"] = json!(mode);
@@ -2007,7 +2094,7 @@ fn prefill_tick<'model>(
     let chunk = lane.session.next_prefill_chunk_tokens().expect("pending prefill");
     let hc_before = observe_glm_hc.then(|| unsafe { vf_glm_hc_mix_count() });
     let start = Instant::now();
-    let result = if lane.core.special {
+    let result = lane.capture_snapshot().and_then(|()| if lane.core.special {
         let mask = lane.core.mask();
         lane.session
             .prefill_step_sampled(&lane.core.spec, mask.as_ref().map(|m| m.words.as_slice()))
@@ -2020,7 +2107,7 @@ fn prefill_tick<'model>(
         lane.session
             .prefill_step_greedy()
             .map(|item| item.map(|id| (id, None)))
-    };
+    });
     let finished = Instant::now();
     if let Some(before) = hc_before {
         run.stats.glm_hc_mix_prefill_calls += unsafe { vf_glm_hc_mix_count() } - before;
@@ -2034,11 +2121,7 @@ fn prefill_tick<'model>(
                 arm_dflash2_after_prefill(slots, slot, token, run)?;
             }
         }
-        Err(err) => {
-            let lane = slots[slot].take().expect("prefilling slot");
-            let line_no = lane.line_no;
-            run.fail_lane(lane, "prefill", format!("line {line_no}: {err}"))?;
-        }
+        Err(error) => run.recover_prefill(&mut slots[slot], error)?,
     }
     Ok(true)
 }
@@ -2051,23 +2134,36 @@ fn prefill_cohort<'model>(
 ) -> CliResult<bool> {
     let width = slots.len();
     let mut selected = Vec::with_capacity(width);
-    let mut inputs = Vec::with_capacity(width);
     let mut plan = None;
-    let (before, after) = slots.split_at_mut(*cursor);
-    for (i, slot) in after.iter_mut().chain(before).enumerate() {
+    for offset in 0..width {
+        let slot = (*cursor + offset) % width;
         // Sampled seeds come from the one-lane sampling readout (prefill_tick).
-        if let Some(lane) = slot
+        if let Some(lane) = &mut slots[slot]
             && lane.generation.ids.is_empty()
             && !lane.core.special
-            && *plan.get_or_insert(lane.plan.for_prefill()) == lane.plan.for_prefill()
+            && plan.is_none_or(|plan| plan == lane.plan.for_prefill())
         {
-            inputs.push(&mut lane.session);
-            selected.push((*cursor + i) % width);
+            let lane_plan = lane.plan.for_prefill();
+            if let Err(error) = lane.capture_snapshot() {
+                run.recover_prefill(&mut slots[slot], error)?;
+                if slots[slot].is_none() {
+                    continue;
+                }
+            }
+            plan = Some(lane_plan);
+            selected.push(slot);
         }
     }
-    if inputs.is_empty() {
+    if selected.is_empty() {
         return Ok(false);
     }
+    let (before, after) = slots.split_at_mut(*cursor);
+    let mut inputs: Vec<_> = after.iter_mut().chain(before)
+        .enumerate()
+        .filter(|(offset, _)| selected.contains(&((*cursor + offset) % width)))
+        .map(|(_, lane)| &mut lane.as_mut().expect("prefilling slot").session)
+        .collect();
+    let shared = inputs.iter().filter(|session| session.precision_mode() != PrecisionMode::Exact).count() > 1;
     let hc_before = model.is_glm().then(|| unsafe { vf_glm_hc_mix_count() });
     let start = Instant::now();
     let result = model.prefill_cohort(&mut inputs);
@@ -2085,6 +2181,9 @@ fn prefill_cohort<'model>(
             for (slot, outcome) in selected.into_iter().zip(outcomes) {
                 if !outcome.chunks.is_empty() {
                     let lane = slots[slot].as_mut().expect("prefilling slot");
+                    if shared && lane.mode != PrecisionMode::Exact && let Some(snapshot) = &mut lane.snapshot {
+                        snapshot.ragged = true;
+                    }
                     lane.prefill_chunks.extend(outcome.chunks);
                     lane.prefill_seconds += elapsed;
                 }
@@ -2094,12 +2193,13 @@ fn prefill_cohort<'model>(
                 }
             }
         }
-        Err(err) => {
-            let msg = err.to_string();
+        Err(error) => {
             for slot in selected {
-                let lane = slots[slot].take().expect("prefilling slot");
-                let line_no = lane.line_no;
-                run.fail_lane(lane, "prefill", format!("line {line_no}: {msg}"))?;
+                let lane = slots[slot].as_ref().expect("prefilling slot");
+                // A mixed cohort can leave the other precision mode waiting.
+                if !error.is_snapshot_fault() || lane.session.next_prefill_chunk().is_none() {
+                    run.recover_prefill(&mut slots[slot], error.clone())?;
+                }
             }
         }
     }
@@ -2553,6 +2653,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
     let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&path), Checkpoint::from_gguf);
+    if options.context_cache.is_some() && (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55) {
+        return Err("This checkpoint does not support disk snapshots".into());
+    }
     crate::warn_unused_convert_options(
         &options.convert,
         options.quant_cache_from_cli,
@@ -2689,6 +2792,12 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let loaded_dflash2 = draft_setup
         .map(|(manifest, quant, target_spec)| model.load_dflash2(manifest, quant, &target_spec))
         .transpose()?;
+    let context_cache = options.context_cache.as_deref()
+        .map(|dir| crate::open_context_cache(dir, options.quiet)).transpose()?.flatten();
+    let snapshot_scope = context_cache.as_ref().map(|cache| -> CliResult<_> {
+        let weights = model.fingerprint_source_weights(options.convert.cache.as_deref())?;
+        Ok((CacheScope::durable(cache.clone()), weights))
+    }).transpose()?;
     let moe_routes = model.flash_moe_routes()?;
     if !options.quiet && let Some(routes) = &moe_routes {
         eprintln!("Flash MoE {routes}");
@@ -2793,7 +2902,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 let mode = scheduler::admitted_mode(requested, slots.iter().flatten().map(|lane| lane.mode));
                 match admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
                             run.next_admit_seq, (requested, mode), options.streams, think,
-                            options.context_length) {
+                            options.context_length, snapshot_scope.as_ref().map(|(scope, weights)| (scope, *weights))) {
                     Ok(lane) => {
                         let draft_yielded = model.dflash2_loaded() && !lane.session.dflash2_active() && !lane.core.special;
                         if !options.quiet && draft_yielded && !run.noted_wide_draft {
@@ -2906,6 +3015,11 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         }
     }
     let wall = started.elapsed().as_secs_f64();
+    if context_cache.is_some() {
+        run.retired.release("idle");
+        drop(snapshot_scope);
+        crate::finish_context_cache(context_cache, options.context_cache_max_gib, options.quiet)?;
+    }
     let m = memory();
     let m1_cache_restored = cache.restore()?;
     let mut native = [0u64; 15];
@@ -3258,7 +3372,7 @@ mod tests {
         };
         let request = serde_json::from_value(json!({"id": "rewind", "prompt_ids": [1, 3, 7]})).unwrap();
         let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None).unwrap();
+                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None).unwrap();
         assert!(lane.session.prefill_step_greedy().unwrap().is_some());
         lane.plan = Plan::C_QWEN_DFLASH_QMM;
         lane.session.set_plan(lane.plan).unwrap();

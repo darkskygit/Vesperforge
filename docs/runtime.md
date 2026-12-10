@@ -90,9 +90,9 @@ until the session is destroyed.
 ## Prompt snapshots
 
 A snapshot key holds the session identity and a `ragged` mark. NAX hosts with
-TF32 enabled (`v2-nax`), NAX hosts with `MLX_ENABLE_TF32=0` (`v2-nax-fp32`),
-and non-NAX hosts (`v2-non-nax`) use separate snapshot dialect epochs so their
-cache keys stay isolated from each other and from legacy `v1` snapshots. Canonical state
+TF32 enabled (`v3-nax`), NAX hosts with `MLX_ENABLE_TF32=0` (`v3-nax-fp32`),
+and non-NAX hosts (`v3-non-nax`) use separate snapshot dialect epochs so their
+cache keys stay isolated from each other and from earlier snapshot formats. Canonical state
 comes only from chunks that ran alone on the model's grid. A lane that shared a
 cohort step writes ragged keys while reusing already-stored canonical prefix
 blocks instead of re-exporting them. An `exact` lane reads and writes canonical
@@ -140,5 +140,19 @@ optional durable or connection-scoped cache tips and hands the checkpoint
 adapter the session snapshots of a request's scope. When `context_store_dir` is
 configured, the checkpoint adapter runs every lane through the text scheduler
 and restores prompt prefixes from snapshots on disk (`docs/context-store.md`).
+
+Flash-Next and Qwen4 load only the hot region of paged snapshots at restore.
+Three shared reader threads fetch requested 64 KiB cells during inference.
+By default, restore uses paging when the cold K/V exceeds either one sixteenth
+of reclaimable memory or 8 GiB. Without a memory sample, paging starts at
+65,536 cached tokens. Set `VESPERFORGE_QSA_PAGED=0` to force resident restore
+or `VESPERFORGE_QSA_PAGED=1` to force paging for snapshots with cold cells.
+Set `VESPERFORGE_QSA_PAGED_SLOTS` to compare initial page counts per QSA layer.
+The default initial pools share one sixteenth of reclaimable memory, capped
+at 8,192 slots per layer, and grow on demand. Without a memory sample, the
+default is 2,048 slots per layer.
+A failed cold read during prefill restarts the prompt. A failed read after
+generation starts fails the affected inference step.
+
 Multimodal execution and persistent GPU prefix reuse require backends that
 implement those capabilities.

@@ -40,6 +40,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 
 ## 4. Transactional State, Precision Plans, and Memory Residency
 
+- **Paged QSA snapshot restore**: Flash-Next and Qwen4 load the anchor and index banks from disk, then fetch verified 64 KiB trunk K/V cells on demand. Each QSA layer starts with a small physical page pool and grows it as attention and appended rows require. Savepoints keep logical cache lengths and drop appended pages on rollback.
 - **`SessionTransaction`**: Maintains two zero-copy savepoint levels (`turn` and `step`) over logical cache lengths, `conv_tail` arrays, and `FP32` recurrent states. In-place mutations check `array::is_donatable()` first so retained snapshots remain bitwise immutable.
 - **`Plan(u32)` and `VfHealth` Sentinel**: Every lossy approximation is an explicit bit in `Plan(u32)` stripped during prefill (`Plan::for_prefill`). `VfHealth` computes `top1_logit`, `margin`, `lse`, `finite`, and lowest-index `argmax` on GPU in one 32-threadgroup two-stage reduction; only plans passing both offline `lossy_gate.py` and paired real-session `session_bench_eval.py` non-inferiority gates enter `AUTO_CERTIFIED`.
 - **Unified Memory Residency**:

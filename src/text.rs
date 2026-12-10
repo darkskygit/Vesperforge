@@ -22,6 +22,7 @@ mod ernie55_runtime;
 mod inkling2_runtime;
 
 use crate::{
+    context_store::segment::CELL_BYTES,
     deepseek41_engram::DeepSeek41EngramHasher,
     deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, PinnedShard, RowTableReader},
     engram_stream::{self, EngramStreamEngine, GlmStreamEmbed, StreamGuard, StreamMode},
@@ -32,7 +33,7 @@ use crate::{
     ple,
     quant_config::{QuantSpec, Quantization},
     quant_convert,
-    session_cache::PinnedSource,
+    session_cache::{PagedFaultContext, PinnedSource, fault_snapshot_cells, drop_snapshot_context},
     precision::{KernelRouting, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
     sampling::{FLAG_MASK, SampleParams},
@@ -444,6 +445,7 @@ pub struct TextError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextErrorKind {
     ContextLimit,
+    SnapshotFault,
     Other,
 }
 
@@ -462,6 +464,14 @@ impl TextError {
             self.message.as_str(),
             "non-finite MTP verification logits" | "non-finite text logits"
         )
+    }
+
+    pub fn is_snapshot_fault(&self) -> bool {
+        self.kind == TextErrorKind::SnapshotFault
+    }
+
+    pub(crate) fn snapshot_fault(message: String) -> Self {
+        Self { kind: TextErrorKind::SnapshotFault, message, interrupted: false }
     }
 
     pub(crate) fn other(message: String) -> Self {
@@ -4072,10 +4082,20 @@ pub const SNAPSHOT_BLOCK: usize = 256;
 #[derive(Clone, Copy, Debug)]
 pub enum SnapshotRecord<'a> {
     /// Rows of the 256 tokens that end at `end`.
-    Block { end: usize, bytes: &'a [u8] },
+    Block { end: usize, bytes: &'a [u8], cells: usize },
     /// Every other part of the state at `end` tokens.
     Anchor { end: usize, bytes: &'a [u8] },
 }
+
+#[repr(C)]
+pub(crate) struct SnapshotCell {
+    pub block_index: u32,
+    pub cell_index: u32,
+}
+
+type SnapshotFault = unsafe extern "C" fn(
+    *mut c_void, *const SnapshotCell, usize, *const *mut u8,
+) -> bool;
 
 /// Opaque handle of a session savepoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -4890,13 +4910,13 @@ impl TextSession<'_> {
         };
         type Sink<'s> = &'s mut dyn FnMut(SnapshotRecord<'_>) -> bool;
         unsafe extern "C" fn trampoline(
-            user: *mut c_void, kind: u32, end: u64, data: *const u8, size: usize,
+            user: *mut c_void, kind: u32, end: u64, data: *const u8, size: usize, cells: u32,
         ) -> bool {
             // SAFETY: `user` is the sink below and `data` holds `size` bytes for this call.
             let sink = unsafe { &mut *user.cast::<Sink<'_>>() };
             let bytes = unsafe { std::slice::from_raw_parts(data, size) };
             let end = end as usize;
-            sink(if kind == 1 { SnapshotRecord::Anchor { end, bytes } } else { SnapshotRecord::Block { end, bytes } })
+            sink(if kind == 1 { SnapshotRecord::Anchor { end, bytes } } else { SnapshotRecord::Block { end, bytes, cells: cells as usize } })
         }
         let mut sink: Sink<'_> = &mut sink;
         let user = (&mut sink as *mut Sink<'_>).cast::<c_void>();
@@ -4919,6 +4939,17 @@ impl TextSession<'_> {
         blocks: &[&[u8]],
         anchor: &[u8],
     ) -> Result<(), TextError> {
+        self.start_text_prefill_snapshot(tokens, restored, blocks, anchor, None)
+    }
+
+    pub(crate) fn start_text_prefill_snapshot(
+        &mut self,
+        tokens: Vec<u32>,
+        restored: usize,
+        blocks: &[&[u8]],
+        anchor: &[u8],
+        paging: Option<PagedFaultContext>,
+    ) -> Result<(), TextError> {
         self.check_ids(&tokens, 0)?;
         if !self.prefill_boundaries(tokens.len()).contains(&restored) {
             return Err(TextError::other("a restored prefix must end at a chunk boundary".into()));
@@ -4927,13 +4958,34 @@ impl TextSession<'_> {
         let (positions, next_position, _) =
             prompt_positions(tokens.len(), &[], self.model.spatial_merge_size)?;
         self.reset_prefill()?;
-        self.probe_kv_growth(0, restored)?;
+        let pages = if let Some(provider) = &paging {
+            let layers = provider.layers() as u64;
+            let pages = qsa_snapshot_slots(restored, layers);
+            let growth = (layers * pages as u64 * CELL_BYTES as u64)
+                .saturating_add(self.projected_kv_growth(0, restored).saturating_sub(
+                    layers * restored as u64 * (CELL_BYTES as u64 / 32),
+                ));
+            self.model.maybe_evict_resident_tables(false, restored, growth)?;
+            pages
+        } else {
+            self.probe_kv_growth(0, restored)?;
+            0
+        };
         let pointers: Vec<*const u8> = blocks.iter().map(|block| block.as_ptr()).collect();
         let sizes: Vec<usize> = blocks.iter().map(|block| block.len()).collect();
         native_call(|err, cap| unsafe {
+            // Native takes ownership on entry, including when import fails.
+            let (fault, context, drop_context) = match paging {
+                Some(provider) if pages > 0 => (
+                    Some(fault_snapshot_cells as SnapshotFault),
+                    Box::into_raw(Box::new(provider)).cast(),
+                    Some(drop_snapshot_context as unsafe extern "C" fn(*mut c_void)),
+                ),
+                _ => (None, std::ptr::null_mut(), None),
+            };
             vf_text_session_snapshot_import(
                 self.native.as_ptr(), restored as u64, pointers.as_ptr(), sizes.as_ptr(), blocks.len(),
-                anchor.as_ptr(), anchor.len(), tokens.as_ptr(), err, cap,
+                anchor.as_ptr(), anchor.len(), tokens.as_ptr(), pages, fault, context, drop_context, err, cap,
             )
         })?;
         if self.dflash2_active() {
@@ -6854,6 +6906,18 @@ pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
     indexed_checkpoint_bytes(path)
 }
 
+fn qsa_snapshot_slots(restored: usize, layers: u64) -> i32 {
+    // Set VESPERFORGE_QSA_PAGED_SLOTS to compare initial slots per layer. The pools grow on demand.
+    let configured = env::var("VESPERFORGE_QSA_PAGED_SLOTS")
+        .ok()
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .filter(|&pages| pages > 0);
+    let default = crate::bench_memory::live_memory_pressure().map_or(2048, |(available, _)| {
+        (available / 16 / (layers * CELL_BYTES as u64)).clamp(1, 8192) as usize
+    });
+    configured.unwrap_or(default).min(restored / 32).min(i32::MAX as usize / 32) as i32
+}
+
 fn recommended_working_set() -> u64 {
     crate::bench_memory::wired_limits().map_or(0, |limits| limits[0])
 }
@@ -6981,16 +7045,21 @@ fn cstring(bytes: &[u8]) -> Result<CString, TextError> {
 
 pub(crate) fn native_call(call: impl FnOnce(*mut c_char, usize) -> i32) -> Result<(), TextError> {
     let mut error = [0u8; 2048];
-    if call(error.as_mut_ptr().cast(), error.len()) == 0 {
+    let status = call(error.as_mut_ptr().cast(), error.len());
+    if status == 0 {
         return Ok(());
     }
     let end = error
         .iter()
         .position(|&byte| byte == 0)
         .unwrap_or(error.len());
-    Err(TextError::other(
-        String::from_utf8_lossy(&error[..end]).into_owned(),
-    ))
+    let message = String::from_utf8_lossy(&error[..end]).into_owned();
+    // A cold QSA read failed in the native text call.
+    if status == -3 {
+        Err(TextError::snapshot_fault(message))
+    } else {
+        Err(TextError::other(message))
+    }
 }
 
 /// Greedy decode reads only the device argmax unless the setting is `0`. Paths that
@@ -7530,12 +7599,14 @@ unsafe extern "C" {
     fn vf_text_session_prefill_cohort_id(session: *const c_void) -> u64;
     fn vf_text_session_snapshot_export(
         session: *mut c_void, length: u64, ends: *const u64, count: usize, anchor: bool,
-        sink: unsafe extern "C" fn(*mut c_void, u32, u64, *const u8, usize) -> bool, user: *mut c_void,
+        sink: unsafe extern "C" fn(*mut c_void, u32, u64, *const u8, usize, u32) -> bool, user: *mut c_void,
         error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_session_snapshot_import(
         session: *mut c_void, length: u64, blocks: *const *const u8, sizes: *const usize, count: usize,
-        anchor: *const u8, anchor_size: usize, tokens: *const u32, error: *mut c_char, capacity: usize,
+        anchor: *const u8, anchor_size: usize, tokens: *const u32, physical_pages: i32,
+        fault: Option<SnapshotFault>, context: *mut c_void,
+        drop_context: Option<unsafe extern "C" fn(*mut c_void)>, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_session_savepoint(
         session: *mut c_void, id: *mut u64, error: *mut c_char, capacity: usize,
@@ -9520,7 +9591,7 @@ mod tests {
         let block = vec![1u8; 4096];
         let anchor = vec![2u8; 4096];
         assert!(scope.store(&bf16_domain, &prompt, 256, |ends, sink| {
-            ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: &block }))
+            ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: &block, cells: 0 }))
                 && sink(SnapshotRecord::Anchor { end: 256, bytes: &anchor })
         }).is_some());
         drop(scope);

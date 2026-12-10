@@ -51,7 +51,7 @@ fn store(scope: &CacheScope, domain: &Domain, tokens: &[u32], end: usize) -> (bo
         asked = ends.to_vec();
         ends.iter().all(|&stop| {
             let stop = stop as usize;
-            sink(SnapshotRecord::Block { end: stop, bytes: &block_bytes(stop) })
+            sink(SnapshotRecord::Block { end: stop, bytes: &block_bytes(stop), cells: 0 })
         }) && sink(SnapshotRecord::Anchor { end, bytes: &anchor_bytes(end) })
     });
     (tip.is_some(), asked)
@@ -135,7 +135,7 @@ fn chunked_block_streaming_persists_snapshots_larger_than_ring_capacity() {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !scope.store_blocks(&domain, &prompt, at, |ends, sink| {
             ends.iter().all(|&stop| {
-                sink(SnapshotRecord::Block { end: stop as usize, bytes: &big_block(stop as usize) })
+                sink(SnapshotRecord::Block { end: stop as usize, bytes: &big_block(stop as usize), cells: 0 })
             })
         }) {
             assert!(Instant::now() < deadline, "ring did not drain before block {at}");
@@ -148,7 +148,7 @@ fn chunked_block_streaming_persists_snapshots_larger_than_ring_capacity() {
         let res = scope.store(&domain, &prompt, 1024, |ends, sink| {
             asked = ends.to_vec();
             ends.iter().all(|&stop| {
-                sink(SnapshotRecord::Block { end: stop as usize, bytes: &big_block(stop as usize) })
+                sink(SnapshotRecord::Block { end: stop as usize, bytes: &big_block(stop as usize), cells: 0 })
             }) && sink(SnapshotRecord::Anchor { end: 1024, bytes: &small_anchor(1024) })
         });
         if res.is_some() {

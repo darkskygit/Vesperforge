@@ -16,7 +16,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
 use std::time::Instant;
 
 pub const PAGE_BYTES: usize = 16 * 1024;
@@ -33,7 +33,7 @@ const VERSION: u64 = 2;
 const CELL_COUNT_OFFSET: usize = 96;
 const CELL_DIGESTS_OFFSET: usize = CELL_COUNT_OFFSET + size_of::<u64>();
 const DIGEST_BYTES: usize = 32;
-const MAX_BATCH_READERS: usize = 4;
+const CELL_READ_WORKERS: usize = 3;
 const MAX_CELLS: usize = (PAGE_BYTES - CELL_DIGESTS_OFFSET) / DIGEST_BYTES;
 
 fn hot_length(length: usize, cell_count: usize) -> Option<usize> {
@@ -475,6 +475,7 @@ pub(super) struct IndexedBlock {
     pub segment: Arc<SegmentFile>,
     entry: DirectoryEntry,
     pub last_use: AtomicU64,
+    invalidated: AtomicBool,
 }
 
 impl IndexedBlock {
@@ -549,8 +550,18 @@ impl BlockLease {
     }
 
     fn with_entry<T>(&self, read: impl FnOnce(&IndexedBlock) -> io::Result<T>) -> io::Result<T> {
+        let read_live = |entry: &IndexedBlock| {
+            if entry.invalidated.load(Acquire) {
+                return Err(corrupt("context record invalidated"));
+            }
+            let result = read(entry);
+            if entry.invalidated.load(Acquire) {
+                return Err(corrupt("context record invalidated"));
+            }
+            result
+        };
         match &self.0 {
-            LeaseSource::Durable(pin) => read(&pin.0),
+            LeaseSource::Durable(pin) => read_live(&pin.0),
             LeaseSource::Ephemeral { target, entry, .. } => {
                 // Disconnect takes the write lock before dropping the keys.
                 let _live = target.set.read().unwrap();
@@ -562,7 +573,7 @@ impl BlockLease {
                 let entry = entry
                     .upgrade()
                     .ok_or_else(|| corrupt("ephemeral record invalidated"))?;
-                let result = read(&entry);
+                let result = read_live(&entry);
                 if target.closed.load(Acquire) {
                     return Err(disconnected());
                 }
@@ -585,45 +596,27 @@ impl BlockLease {
         self.with_entry(IndexedBlock::read)
     }
 
-    /// Return one result per request in input order, with up to four readers
-    /// per batch. Failed requests leave results for the other cells intact.
+    /// Return one verified result per request in input order. Failed reads
+    /// leave the results for other cells intact.
     pub fn read_cells_batch(requests: &[CellReadRequest<'_>]) -> Vec<io::Result<Payload>> {
-        fn read_chunk(requests: &[CellReadRequest<'_>]) -> Vec<io::Result<Payload>> {
-            requests
-                .iter()
-                .map(|request| {
-                    request
-                        .lease
-                        .with_entry(|entry| entry.segment.read_cell(&entry.entry, request.index))
-                })
-                .collect()
-        }
+        use rayon::prelude::*;
 
-        if requests.len() < MAX_BATCH_READERS {
-            return read_chunk(requests);
+        static READERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+        let read = |request: &CellReadRequest<'_>| {
+            request
+                .lease
+                .with_entry(|entry| entry.segment.read_cell(&entry.entry, request.index))
+        };
+        if requests.len() <= 1 {
+            return requests.iter().map(read).collect();
         }
-        std::thread::scope(|scope| {
-            let mut chunks = requests.chunks(requests.len().div_ceil(MAX_BATCH_READERS));
-            let first = chunks.next().unwrap();
-            let readers: Vec<_> = chunks
-                .map(|chunk| {
-                    let worker = std::thread::Builder::new()
-                        .spawn_scoped(scope, move || read_chunk(chunk))
-                        .ok();
-                    (chunk, worker)
-                })
-                .collect();
-            let mut results = Vec::with_capacity(requests.len());
-            results.extend(read_chunk(first));
-            for (chunk, worker) in readers {
-                let cells = match worker {
-                    Some(worker) => worker.join().unwrap(),
-                    None => read_chunk(chunk),
-                };
-                results.extend(cells);
-            }
-            results
-        })
+        let readers = READERS.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new().num_threads(CELL_READ_WORKERS).build().ok()
+        });
+        match readers {
+            Some(pool) => pool.install(|| requests.par_iter().map(read).collect()),
+            None => requests.iter().map(read).collect(),
+        }
     }
 }
 
@@ -672,6 +665,7 @@ impl SegmentSet {
                 segment: Arc::clone(segment),
                 entry,
                 last_use: AtomicU64::new(self.generation),
+                invalidated: AtomicBool::new(false),
             }),
         );
     }
@@ -877,6 +871,15 @@ impl SegmentSet {
         Ok(())
     }
 
+    fn invalidate(&mut self, key: BlockKey, leased: *const IndexedBlock) {
+        if let std::collections::hash_map::Entry::Occupied(entry) = self.index.entry(key)
+            && Arc::as_ptr(entry.get()) == leased
+        {
+            entry.get().invalidated.store(true, Release);
+            entry.remove();
+        }
+    }
+
     pub(super) fn remove_segment(&mut self, id: u64) -> io::Result<()> {
         fs::remove_file(&self.segments[&id].path)?;
         self.segments.remove(&id);
@@ -1034,19 +1037,17 @@ impl ContextStore {
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                let mut set = self.set.lock().unwrap();
-                if set
-                    .index
-                    .get(&key)
-                    .is_some_and(|entry| {
-                        matches!(&lease.0, LeaseSource::Durable(pin) if Arc::ptr_eq(entry, &pin.0))
-                    })
-                {
-                    set.index.remove(&key);
-                }
+                self.invalidate(&lease);
                 Ok(None)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Retire exactly the indexed record that this lease read.
+    pub fn invalidate(&self, lease: &BlockLease) {
+        if let LeaseSource::Durable(pin) = &lease.0 {
+            self.set.lock().unwrap().invalidate(pin.0.id().key, Arc::as_ptr(&pin.0));
         }
     }
 
@@ -1164,17 +1165,20 @@ impl EphemeralStore {
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                let mut live = self.target.set.write().unwrap();
-                if let Some(set) = live.as_mut()
-                    && let Some(entry) = set.index.get(&key)
-                    && matches!(&lease.0, LeaseSource::Ephemeral { entry: pinned, .. }
-                        if pinned.as_ptr() == Arc::as_ptr(entry))
-                {
-                    set.index.remove(&key);
-                }
+                self.invalidate(&lease);
                 Ok(None)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Retire the leased record if it still belongs to this connection.
+    pub fn invalidate(&self, lease: &BlockLease) {
+        if let LeaseSource::Ephemeral { id, target, entry } = &lease.0
+            && Arc::ptr_eq(&self.target, target)
+            && let Some(set) = self.target.set.write().unwrap().as_mut()
+        {
+            set.invalidate(id.key, entry.as_ptr());
         }
     }
 
@@ -1206,6 +1210,41 @@ impl Drop for EphemeralStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_batch_preserves_order_and_individual_errors() {
+        let nonce = crypto::random::<8>().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "context-cell-batch-{:016x}", u64::from_ne_bytes(nonce)
+        ));
+        let store = ContextStore::open(&path).unwrap();
+        let id = RecordId {
+            key: BlockKey([3; 32]),
+            kind: super::super::PayloadKind::Attention,
+            end: 256,
+        };
+        let mut record = AlignedPages::new(PAGE_BYTES + 3 * CELL_BYTES);
+        for (index, cell) in record.bytes_mut()[PAGE_BYTES..].chunks_exact_mut(CELL_BYTES).enumerate() {
+            cell.fill((index + 1) as u8);
+        }
+        store.capture(&[WriteRecord {
+            id, length: record.bytes().len(), cell_count: 3, pages: record.bytes(),
+        }]).unwrap();
+
+        let lease = store.lease(id.key).unwrap();
+        let requests = [2, 3, 0, 1].map(|index| CellReadRequest { lease: &lease, index });
+        for _ in 0..2 {
+            let results = BlockLease::read_cells_batch(&requests);
+            assert_eq!(results[1].as_ref().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            for (position, expected) in [(0, 3), (2, 1), (3, 2)] {
+                let actual: &[u8] = results[position].as_ref().unwrap().as_ref();
+                assert_eq!(actual, vec![expected; CELL_BYTES]);
+            }
+        }
+        drop(lease);
+        drop(store);
+        fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn cell_digest_binds_identical_bytes_to_key_and_index() {

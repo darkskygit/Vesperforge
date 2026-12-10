@@ -26,7 +26,7 @@ binding and decrypt from the cell's file offset with AES-256-CTR.
 
 A lease reads the hot region without loading cold cells. Cell reads use one
 uncached positional read per request, and batches return results in request
-order with up to four readers per batch. Full reads verify the hot region
+order with up to three readers per batch. Full reads verify the hot region
 and every cell. Startup verifies the hot region of the last committed record
 and defers its cold reads until requested. A durable lease protects the
 segment from collection. Disconnect revokes ephemeral leases and removes
@@ -67,12 +67,18 @@ recurrent states, convolution tails, unfinished blocks, PLE token history,
 logical lengths, buffer capacities and the MTP head inputs. An anchor larger
 than one payload splits into parts keyed by part index. The key domain covers
 the source checkpoint fingerprint, the effective post-load weight and
-conversion layout fingerprint, the host snapshot dialect epoch (`v2-nax` on
-NAX GPUs with TF32 enabled, `v2-nax-fp32` on NAX GPUs with
-`MLX_ENABLE_TF32=0`, and `v2-non-nax` on non-NAX GPUs), the prefill precision plan, the prefill chunk
+conversion layout fingerprint, the host snapshot dialect epoch (`v3-nax` on
+NAX GPUs with TF32 enabled, `v3-nax-fp32` on NAX GPUs with
+`MLX_ENABLE_TF32=0`, and `v3-non-nax` on non-NAX GPUs), the prefill precision plan, the prefill chunk
 schedule, whether the MTP head runs and whether a multi-lane cohort shaped the
 state (`ragged`). DeepSeek-V4.1 keys also cover a prefill version, so snapshots
 from releases that shared `exact` prefill chunks between lanes are never read.
+
+For Flash-Next and Qwen4, each attention record stores the hot region before
+16 KiB-aligned, 64 KiB trunk K/V cells. Restore chooses between resident
+and paged K/V based on the cold region size and available memory. Paged restore
+reads the hot region and holds leases for the cold cells. Attention fetches and
+verifies only the cells it selects. Both `--prompt` and `--requests` accept `--context-cache`.
 
 The loader opens every checkpoint file once and reads the configuration, the
 backbone, the conversion input and the streamed tables through those

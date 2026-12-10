@@ -281,6 +281,11 @@ pub trait Device {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>>;
     /// Run one lossless single-lane n-gram copy-draft step for a lane reporting `copy_ready`.
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError>;
+    /// Discard partial prefill state after a cold read failed.
+    fn restart_snapshot_prefill(&mut self, _slot: usize) -> Result<(), TextError> {
+        Err(TextError::other("this device cannot restart snapshot prefill".into()))
+    }
+
     /// Export the snapshot records due at the lane's prefill boundary, under the ragged keys
     /// when `ragged`. Returns the anchor key once a complete snapshot is stored or queued. A
     /// full write ring skips the export. A lane whose model weights changed on disk fails.
@@ -332,6 +337,8 @@ pub enum Event {
     Tokens { lane: LaneId, tokens: Vec<u32> },
     /// A complete prompt snapshot is stored or queued under this anchor key.
     Captured { lane: LaneId, tip: [u8; 32] },
+    /// A cold read failed and the lane restarted prefill from zero.
+    SnapshotMiss { lane: LaneId },
     /// The lane failed and is closed.
     Failed { lane: LaneId, error: TextError },
 }
@@ -666,7 +673,7 @@ impl TextEngine {
         match self.device.capture(slot, ragged) {
             Ok(Some(tip)) => events.push(Event::Captured { lane: self.id(slot), tip }),
             Ok(None) => {}
-            Err(error) => self.fail(slot, error, events),
+            Err(error) => self.prefill_error(slot, error, events),
         }
     }
 
@@ -682,6 +689,20 @@ impl TextEngine {
         lane.produced += tokens.len() as u64;
         lane.phase = Phase::Decode(*tokens.last().expect("committed token"));
         events.push(Event::Tokens { lane: self.id(slot), tokens: tokens.to_vec() });
+    }
+
+    fn prefill_error(&mut self, slot: usize, error: TextError, events: &mut Vec<Event>) {
+        if error.is_snapshot_fault() {
+            match self.device.restart_snapshot_prefill(slot) {
+                Ok(()) => {
+                    self.slot(slot).ragged = false;
+                    events.push(Event::SnapshotMiss { lane: self.id(slot) });
+                }
+                Err(error) => self.fail(slot, error, events),
+            }
+        } else {
+            self.fail(slot, error, events);
+        }
     }
 
     fn prefill_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
@@ -752,7 +773,7 @@ impl TextEngine {
             match self.device.prefill(slot, &readout) {
                 Ok(Some(token)) => self.start(slot, token, events),
                 Ok(None) => {}
-                Err(error) => self.fail(slot, error, events),
+                Err(error) => self.prefill_error(slot, error, events),
             }
         } else {
             let outcomes = self.device.prefill_cohort(&group);
@@ -772,7 +793,7 @@ impl TextEngine {
                             self.start(slot, token, events);
                         }
                     }
-                    Err(error) => self.fail(slot, error, events),
+                    Err(error) => self.prefill_error(slot, error, events),
                 }
             }
         }
@@ -927,7 +948,7 @@ fn lanes_with<T>(slots: &[usize], outcomes: Vec<Result<T, TextError>>) -> Vec<(u
 }
 
 /// Snapshot state of an open model lane.
-struct Capture {
+pub struct Capture {
     scope: CacheScope,
     canonical: Domain,
     ragged: Domain,
@@ -940,7 +961,7 @@ struct Capture {
 }
 
 impl Capture {
-    fn from_opened(
+    pub fn from_opened(
         scope: CacheScope,
         canonical: Domain,
         ragged: Domain,
@@ -961,12 +982,64 @@ impl Capture {
     fn due(&self, boundary: Option<(usize, bool)>) -> bool {
         boundary.is_some_and(|(at, _)| self.exported != Some(at))
     }
+
+    pub fn restart(&mut self) {
+        self.canonical_prefix = 0;
+        self.exported = None;
+    }
+
+    pub fn write_boundary(
+        &mut self, session: &mut TextSession<'_>, prompt: &[u32], ragged: bool,
+    ) -> Result<Option<[u8; 32]>, TextError> {
+        let Some((at, _)) = session.snapshot_boundary() else { return Ok(None) };
+        if self.exported == Some(at) {
+            return Ok(None);
+        }
+        self.exported = Some(at);
+        // Only write an anchor at the canonical snapshot point, never at an intermediate
+        // cohort segment inside the final chunk.
+        let write_anchor = Some(at) == self.anchor_at;
+        let tip = if ragged {
+            self.scope.capture_at(
+                &self.ragged,
+                Some((&self.canonical, self.canonical_prefix)),
+                session,
+                prompt,
+                write_anchor,
+            )?
+        } else {
+            let stored = self.scope.capture_at(
+                &self.canonical,
+                None,
+                session,
+                prompt,
+                write_anchor,
+            )?;
+            if stored.is_some() {
+                self.canonical_prefix = self.canonical_prefix.max(at);
+            }
+            stored
+        };
+        Ok(tip.filter(|_| write_anchor).map(|key| key.0))
+    }
 }
 
 struct ModelLane<'m> {
     session: TextSession<'m>,
     prompt: Vec<u32>,
     capture: Option<Capture>,
+}
+
+impl ModelLane<'_> {
+    fn restart_prefill(&mut self) -> Result<(), TextError> {
+        self.session.model().verify_streaming_weights()?;
+        self.session.start_text_prefill(self.prompt.clone())?;
+        if let Some(capture) = &mut self.capture {
+            capture.restart();
+            self.session.hold_snapshot_point();
+        }
+        Ok(())
+    }
 }
 
 /// [`Device`] over the sessions of one loaded model.
@@ -1103,6 +1176,10 @@ impl Device for ModelDevice<'_> {
         }
     }
 
+    fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> {
+        self.lane_mut(slot).restart_prefill()
+    }
+
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
         let model = self.model;
         let mut outcomes = Vec::with_capacity(lanes.len());
@@ -1174,33 +1251,7 @@ impl Device for ModelDevice<'_> {
     fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
         let lane = self.lane_mut(slot);
         let Some(capture) = lane.capture.as_mut() else { return Ok(None) };
-        let Some((at, _)) = lane.session.snapshot_boundary() else { return Ok(None) };
-        capture.exported = Some(at);
-        // Only write an anchor at the canonical snapshot point, never at an intermediate
-        // cohort segment inside the final chunk.
-        let write_anchor = Some(at) == capture.anchor_at;
-        let tip = if ragged {
-            capture.scope.capture_at(
-                &capture.ragged,
-                Some((&capture.canonical, capture.canonical_prefix)),
-                &mut lane.session,
-                &lane.prompt,
-                write_anchor,
-            )?
-        } else {
-            let stored = capture.scope.capture_at(
-                &capture.canonical,
-                None,
-                &mut lane.session,
-                &lane.prompt,
-                write_anchor,
-            )?;
-            if stored.is_some() {
-                capture.canonical_prefix = capture.canonical_prefix.max(at);
-            }
-            stored
-        };
-        Ok(tip.filter(|_| write_anchor).map(|key| key.0))
+        capture.write_boundary(&mut lane.session, &lane.prompt, ragged)
     }
 
     fn host_cache_memory(&self) -> Option<(u64, u64)> {
@@ -1259,6 +1310,13 @@ mod tests {
         Evict,
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum SnapshotFaultAt {
+        Prefill,
+        Cohort,
+        Capture,
+    }
+
     struct FakeLane {
         mode: PrecisionMode,
         prompt: usize,
@@ -1307,6 +1365,8 @@ mod tests {
         wide_m4_fast_kv: bool,
         /// The slot whose snapshot export finds changed weights.
         fail_capture: Option<usize>,
+        snapshot_fault_at: Option<SnapshotFaultAt>,
+        fail_snapshot_restart: bool,
         /// The slot whose cohort chunk fails once it reaches the cursor.
         fail_cohort: Option<(usize, usize)>,
         /// Whether lanes report `copy_ready`.
@@ -1320,6 +1380,14 @@ mod tests {
     impl Fake {
         fn lane(&mut self, slot: usize) -> &mut FakeLane {
             self.lanes[slot].as_mut().unwrap()
+        }
+
+        fn check_snapshot(&mut self, slot: usize, at: SnapshotFaultAt) -> Result<(), TextError> {
+            if slot == 0 && self.snapshot_fault_at == Some(at) {
+                self.snapshot_fault_at = None;
+                return Err(TextError::snapshot_fault("cold cell read failed".into()));
+            }
+            Ok(())
         }
 
         fn chunk(&mut self, slot: usize) -> Option<u32> {
@@ -1456,6 +1524,7 @@ mod tests {
             self.calls.borrow_mut().push(Call::Prefill(slot));
             self.clock += Duration::from_millis(50);
             self.flush(slot);
+            self.check_snapshot(slot, SnapshotFaultAt::Prefill)?;
             Ok(self.chunk(slot))
         }
         fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
@@ -1471,6 +1540,7 @@ mod tests {
             let seeds = self.cohort_chunk(active);
             active.iter().zip(seeds).zip(rows)
                 .map(|((&slot, seed), remaining)| {
+                    self.check_snapshot(slot, SnapshotFaultAt::Cohort)?;
                     if self.fail_cohort == Some((slot, self.lanes[slot].as_ref().unwrap().cursor)) {
                         Err(TextError::other("non-finite".into()))
                     } else {
@@ -1533,11 +1603,22 @@ mod tests {
             }
             Ok(CopyStep { tokens, count })
         }
+        fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> {
+            if self.fail_snapshot_restart {
+                return Err(TextError::other("snapshot restart failed".into()));
+            }
+            self.flush(slot);
+            let lane = self.lane(slot);
+            lane.cursor = 0;
+            lane.exported = None;
+            Ok(())
+        }
         fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
             self.calls.borrow_mut().push(Call::Capture(slot, ragged));
             if self.cohorts.as_ref().is_some_and(|cohorts| cohorts.capture_replays) {
                 self.flush(slot);
             }
+            self.check_snapshot(slot, SnapshotFaultAt::Capture)?;
             let lane = self.lane(slot);
             lane.exported = lane.boundary;
             if self.fail_capture == Some(slot) {
@@ -1935,6 +2016,57 @@ mod tests {
         let events = run(&mut engine);
         assert!(matches!(&events[..], [Event::Failed { lane: id, error }]
             if *id == lane && error.to_string() == "changed weights"));
+    }
+
+    #[test]
+    fn snapshot_faults_restart_prefill_or_fail_the_lane() {
+        use SnapshotFaultAt::{Capture, Cohort, Prefill};
+
+        for at in [Prefill, Cohort, Capture] {
+            for fail_snapshot_restart in [false, true] {
+                let (mut engine, _) = engine_with(Fake {
+                    snapshot_fault_at: Some(at),
+                    fail_snapshot_restart,
+                    ..Fake::default()
+                });
+                let mode = if at == Cohort { PrecisionMode::Auto } else { PrecisionMode::Exact };
+                let mut request = spec(300, 1, mode, true, false);
+                if at == Capture {
+                    request.open.context = Some(400);
+                }
+                let lane = engine.admit(request).unwrap().0;
+                let peer = (at == Cohort)
+                    .then(|| engine.admit(spec(300, 1, mode, true, false)).unwrap().0);
+
+                let mut events = Vec::new();
+                for _ in 0..8 {
+                    if !engine.has_work() {
+                        break;
+                    }
+                    events.extend(engine.tick());
+                }
+                assert!(!engine.has_work(), "{at:?}");
+
+                let recovery: Vec<_> = events.iter().filter(|event| match event {
+                    Event::SnapshotMiss { lane: id } | Event::Failed { lane: id, .. } => *id == lane,
+                    _ => false,
+                }).collect();
+                if fail_snapshot_restart {
+                    assert!(matches!(
+                        recovery.as_slice(),
+                        [Event::Failed { error, .. }] if error.to_string() == "snapshot restart failed"
+                    ), "{at:?}: {recovery:?}");
+                    assert!(tokens_of(&events, lane).is_empty(), "{at:?}");
+                } else {
+                    assert!(matches!(recovery.as_slice(), [Event::SnapshotMiss { .. }]),
+                        "{at:?}: {recovery:?}");
+                    assert_eq!(tokens_of(&events, lane), [1], "{at:?}");
+                }
+                if let Some(peer) = peer {
+                    assert_eq!(tokens_of(&events, peer), [1001], "{at:?}");
+                }
+            }
+        }
     }
 
     #[test]

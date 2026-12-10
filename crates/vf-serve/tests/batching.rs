@@ -980,7 +980,7 @@ async fn snapshot_restore_drains_retired_state_before_disk_read() {
             .store(&canonical, &tokens, 256, |missing, sink| {
                 missing.iter().all(|&end| {
                     let block = vec![(end / 256) as u8; 16];
-                    sink(SnapshotRecord::Block { end: end as usize, bytes: &block })
+                    sink(SnapshotRecord::Block { end: end as usize, bytes: &block, cells: 0 })
                 }) && sink(SnapshotRecord::Anchor { end: 256, bytes: b"anchor-256" })
             })
             .is_some()
@@ -1048,7 +1048,7 @@ async fn cancelling_during_drain_retired_releases_lease_without_disk_read() {
             .store(&canonical, &tokens, 256, |missing, sink| {
                 missing.iter().all(|&end| {
                     let block = vec![(end / 256) as u8; 16];
-                    sink(SnapshotRecord::Block { end: end as usize, bytes: &block })
+                    sink(SnapshotRecord::Block { end: end as usize, bytes: &block, cells: 0 })
                 }) && sink(SnapshotRecord::Anchor { end: 256, bytes: b"anchor-256" })
             })
             .is_some()
