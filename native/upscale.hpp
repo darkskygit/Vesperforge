@@ -130,6 +130,7 @@ typedef struct VfUpscaleStats {
 
 typedef struct VfFrame VfFrame;
 typedef struct VfUpscaler VfUpscaler;
+typedef struct VfUpscaleRunHandle VfUpscaleRunHandle;
 typedef void (*VfYield)(void* user);
 
 // Host element types for frame transfers.
@@ -140,6 +141,14 @@ int vf_upscale_noop_probe(char* error, size_t capacity) noexcept;
 VfUpscaler* vf_upscaler_new(const VfUpscaleDesc* desc, const VfTensor* tensors, size_t count, char* error,
                             size_t capacity) noexcept;
 void vf_upscaler_free(VfUpscaler* model) noexcept;
+// Create, step, take and free on the same device thread. A step returns 1
+// after a tile, 2 when take can return the output, or 0 on error.
+VfUpscaleRunHandle* vf_upscaler_run_new(const VfUpscaler* model, const VfFrame* input, const VfUpscaleRun* options,
+                                        char* error, size_t capacity) noexcept;
+int32_t vf_upscaler_run_step(VfUpscaleRunHandle* handle, char* error, size_t capacity) noexcept;
+VfFrame* vf_upscaler_run_take(VfUpscaleRunHandle* handle, char* error, size_t capacity) noexcept;
+void vf_upscaler_run_free(VfUpscaleRunHandle* handle) noexcept;
+
 VfFrame* vf_upscaler_run(const VfUpscaler* model, const VfFrame* input, const VfUpscaleRun* options,
                          VfYield yield, void* user, VfUpscaleStats* stats, char* error,
                          size_t capacity) noexcept;

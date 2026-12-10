@@ -1,10 +1,20 @@
-use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    future::Future,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 
 use vf_serve::{
     App,
     admission::AdmissionConfig,
     backend::{Fault, ImageEngineBackend, TextEngineBackend},
-    config::Config,
+    config::{Config, ModelEntryConfig, ModelKindConfig},
     coordinator::Coordinator,
     governor::DualGateBudget,
     native::{
@@ -14,28 +24,249 @@ use vf_serve::{
     registry::{ModelKind, ModelRegistry},
 };
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let path = match args.as_slice() {
-        [] => Path::new("vesperforge.toml"),
-        [flag, path] if flag == "--config" => Path::new(path),
-        [flag] if flag == "--version" || flag == "-V" => {
-            println!("vesperforge-serve {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
+const USAGE: &str = "Usage: vesperforge-serve [--config PATH | --model PATH] [OPTIONS]
+
+  -m, --model PATH                     Serve one checkpoint without a config file
+      --kind KIND                      text, moss-image, anima, krea2, h3-image or upscale
+      --model-id ID                    Override the name derived from the model path
+      --listen ADDR                    Set the listening IP and port
+      --host IP                        Override the listening IP
+      --port PORT                      Override the listening port
+      --bearer-token-env ENV           Read the token from ENV (--api-key-env)
+      --precision MODE                 auto or exact
+      --database PATH                  Set the SQLite path in model mode
+      --context-cache DIR              Set the cache directory (--context-store-dir)
+      --context-cache-max-gib N        Enable cache collection above N GiB
+  -h, --help                           Print help
+  -V, --version                        Print the version";
+
+type StartupResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Default)]
+struct Options {
+    config: Option<PathBuf>,
+    model: Option<PathBuf>,
+    model_id: Option<String>,
+    model_entry: ModelEntryConfig,
+    listen: Option<SocketAddr>,
+    host: Option<IpAddr>,
+    port: Option<u16>,
+    token_env: Option<String>,
+    database: Option<PathBuf>,
+    context_dir: Option<PathBuf>,
+    context_max_bytes: Option<u64>,
+    model_only_option: Option<String>,
+}
+
+enum Command {
+    Serve(Box<Options>),
+    Help,
+    Version,
+}
+
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let mut opts = Options::default();
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_bytes();
+        let (name, inline) = match bytes.iter().position(|&byte| byte == b'=') {
+            Some(index) => (&bytes[..index], Some(OsStr::from_bytes(&bytes[index + 1..]))),
+            None => (bytes, None),
+        };
+        let flag = std::str::from_utf8(name).map_err(|_| "Option names must be UTF-8")?;
+        let mut value = || {
+            inline
+                .map(OsStr::to_owned)
+                .or_else(|| args.next().filter(|value| !value.as_bytes().starts_with(b"-")))
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        let mut text = || {
+            value()?.into_string().map_err(|_| format!("{flag} requires UTF-8 text"))
+        };
+        match flag {
+            "-h" | "--help" if inline.is_none() => return Ok(Command::Help),
+            "-V" | "--version" if inline.is_none() => return Ok(Command::Version),
+            "--config" => opts.config = Some(value()?.into()),
+            "-m" | "--model" => opts.model = Some(value()?.into()),
+            "--listen" => {
+                opts.listen = Some(text()?.parse().map_err(|_| "--listen requires an IP address and port")?);
+            }
+            "--host" => {
+                let host = text()?;
+                opts.host = Some(if host.eq_ignore_ascii_case("localhost") {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    host.parse().map_err(|_| "--host requires an IP address or localhost")?
+                });
+            }
+            "--port" => {
+                opts.port = Some(text()?.parse().map_err(|_| "--port requires a number from 0 to 65535")?);
+            }
+            "--bearer-token-env" | "--api-key-env" => opts.token_env = Some(text()?),
+            "--context-cache" | "--context-store-dir" => opts.context_dir = Some(value()?.into()),
+            "--context-cache-max-gib" => {
+                opts.context_max_bytes = Some(text()?.parse::<u64>().ok()
+                    .and_then(|gib| gib.checked_mul(1 << 30))
+                    .ok_or("--context-cache-max-gib requires a whole number of GiB that fits in u64 bytes")?);
+            }
+            "--model-id" => {
+                opts.model_only_option = Some(flag.into());
+                opts.model_id = Some(text()?);
+            }
+            "--kind" => {
+                opts.model_only_option = Some(flag.into());
+                opts.model_entry.kind = match text()?.as_str() {
+                    "text" => ModelKindConfig::Text,
+                    "moss-image" => ModelKindConfig::MossImage,
+                    "anima" => ModelKindConfig::Anima,
+                    "krea2" => ModelKindConfig::Krea2,
+                    "h3-image" => ModelKindConfig::H3Image,
+                    "upscale" => ModelKindConfig::Upscale,
+                    _ => return Err("--kind must be text, moss-image, anima, krea2, h3-image or upscale".into()),
+                };
+            }
+            "--precision" => {
+                opts.model_only_option = Some(flag.into());
+                let precision = text()?;
+                if !matches!(precision.as_str(), "auto" | "exact") {
+                    return Err("--precision must be auto or exact".into());
+                }
+                opts.model_entry.precision = precision.parse()?;
+            }
+            "--database" => {
+                opts.model_only_option = Some(flag.into());
+                opts.database = Some(value()?.into());
+            }
+            _ => return Err(format!("Unknown option {flag}. See --help.")),
         }
-        [flag] if flag == "--help" || flag == "-h" => {
-            println!("Usage: vesperforge-serve [--config PATH]");
-            return Ok(());
+    }
+    if opts.model.is_some() && opts.config.is_some() {
+        return Err("--model and --config are mutually exclusive".into());
+    }
+    if opts.model.is_none() && let Some(flag) = &opts.model_only_option {
+        return Err(format!("{flag} requires --model"));
+    }
+    Ok(Command::Serve(Box::new(opts)))
+}
+
+impl Options {
+    fn into_config(self) -> StartupResult<(Config, bool)> {
+        let mut create_state_dir = false;
+        let mut config = if let Some(path) = self.model {
+            let id = match self.model_id {
+                Some(id) => id,
+                None => {
+                    let name = if path.is_dir() {
+                        path.file_name().map(OsStr::to_owned).or_else(|| {
+                            path.canonicalize().ok()?.file_name().map(OsStr::to_owned)
+                        })
+                    } else {
+                        path.file_stem().map(OsStr::to_owned)
+                    };
+                    name.and_then(|name| name.into_string().ok()).ok_or_else(|| {
+                        format!("Cannot derive a model id from {}. Set --model-id.", path.display())
+                    })?
+                }
+            };
+            let database = match self.database {
+                Some(path) => path,
+                None => {
+                    create_state_dir = true;
+                    default_database()?
+                }
+            };
+            let mut entry = self.model_entry;
+            entry.path = Some(path);
+            Config { database, models: BTreeMap::from([(id, entry)]), ..Config::default() }
+        } else {
+            Config::load(self.config.as_deref().unwrap_or_else(|| Path::new("vesperforge.toml")))?
+        };
+        if let Some(listen) = self.listen {
+            config.listen = listen;
         }
-        _ => return Err("Usage: vesperforge-serve [--config PATH]".into()),
+        if let Some(ip) = self.host {
+            config.listen.set_ip(ip);
+        }
+        if let Some(port) = self.port {
+            config.listen.set_port(port);
+        }
+        if self.token_env.is_some() {
+            config.bearer_token_env = self.token_env;
+        }
+        if self.context_dir.is_some() {
+            config.context_store_dir = self.context_dir;
+        }
+        if self.context_max_bytes.is_some() {
+            config.context_store_max_bytes = self.context_max_bytes;
+        }
+        Ok((config, create_state_dir))
+    }
+}
+
+fn default_database() -> StartupResult<PathBuf> {
+    let dir = match std::env::var_os("VESPERFORGE_STATE_DIR").filter(|path| !path.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let base = std::env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| {
+                    let home = PathBuf::from(std::env::var_os("HOME")?);
+                    if !home.is_absolute() {
+                        return None;
+                    }
+                    Some(if cfg!(target_os = "macos") {
+                        home.join("Library").join("Application Support")
+                    } else {
+                        home.join(".local").join("state")
+                    })
+                })
+                .ok_or("Cannot find the application state directory. Set --database or VESPERFORGE_STATE_DIR.")?;
+            base.join("vesperforge")
+        }
     };
-    let config = Config::load(path)?;
+    Ok(dir.join("serve.sqlite"))
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let command = match parse_args(std::env::args_os().skip(1)) {
+        Ok(command) => command,
+        Err(err) => {
+            eprintln!("vesperforge-serve: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = match command {
+        Command::Help => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Command::Version => {
+            println!("vesperforge-serve {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Command::Serve(opts) => serve(*opts).await,
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("vesperforge-serve: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(opts: Options) -> StartupResult<()> {
+    let (config, create_state_dir) = opts.into_config()?;
     let token = config
         .bearer_token_env
         .as_deref()
-        .map(std::env::var)
+        .map(|name| std::env::var(name).map_err(|err| format!("Cannot read {name}: {err}")))
         .transpose()?;
+    config.validate(token.as_deref()).map_err(fault)?;
+
     let mut budget = DualGateBudget::for_host_memory(host_total_bytes()?);
     budget.max_active_lanes = config.max_active_lanes;
     if let Some(bytes) = config.metal_cap_bytes {
@@ -48,7 +279,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         budget.os_reserve_bytes = bytes;
     }
 
-    config.validate(token.as_deref()).map_err(fault)?;
     let mut registry = ModelRegistry::from_config(&config).map_err(fault)?;
 
     let context_store = open_context_store(
@@ -158,6 +388,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listen = config.listen;
     let drain = Duration::from_secs(config.drain_seconds);
+    if create_state_dir && let Some(parent) = config.database.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("Cannot create state directory {}: {err}", parent.display()))?;
+    }
     let app = App::with_context_and_registry(
         config,
         token.as_deref(),
@@ -172,7 +406,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let listener = tokio::net::TcpListener::bind(listen).await
+        .map_err(|err| format!("Cannot listen on {listen}: {err}"))?;
     eprintln!("Listening on {}", listener.local_addr()?);
     let maintenance = {
         let app = app.clone();
@@ -212,7 +447,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Drain::Finished(result) => result,
         Drain::Deadline => {
             abort.cancel();
-            eprintln!("Graceful shutdown timed out");
+            eprintln!("vesperforge-serve: Graceful shutdown timed out");
             std::process::exit(1);
         }
         Drain::SecondSignal(signal) => {

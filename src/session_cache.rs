@@ -404,6 +404,9 @@ impl CacheScope {
         let model = session.model();
         let Some((end, _)) = session.snapshot_boundary() else { return Ok(None) };
         model.verify_streaming_weights()?;
+        let Some(_capture) = self.cache.store.try_capture() else {
+            return Ok(None);
+        };
         let tip = self.store_parts(domain, canonical, tokens, end, write_anchor, |ends, sink| {
             session.export_snapshot(end, ends, write_anchor, sink).is_ok()
         });

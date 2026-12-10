@@ -31,7 +31,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use admission::HandoffPool;
@@ -194,12 +194,35 @@ impl App {
 
     pub async fn maintenance(&self) {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                biased;
                 _ = self.draining.cancelled() => break,
                 _ = tick.tick() => {
                     if let Err(err) = self.store.purge().await { eprintln!("{}", err.code); }
+                    if let Some(max_bytes) = self.config.context_store_max_bytes {
+                        let store = Arc::clone(&self.context_store);
+                        match tokio::task::spawn_blocking(move || store.collect_gc(max_bytes)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => eprintln!("vesperforge-serve: {}", err.message),
+                            Err(err) => eprintln!("vesperforge-serve: Context store maintenance failed: {err}"),
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+    pub(crate) async fn acquire_preparation(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Fault::new("request_cancelled", "The request was cancelled")),
+            permit = self.preparations.clone().acquire_owned() => {
+                permit.map_err(|_| Fault::new("device_unavailable", "The server is draining"))
             }
         }
     }
@@ -352,7 +375,7 @@ async fn cors(State(app): State<Arc<App>>, req: Request, next: Next) -> Response
             headers.append(header::VARY, HeaderValue::from_static("Access-Control-Request-Headers"));
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                requested_headers.unwrap_or_else(|| HeaderValue::from_static("Authorization, Content-Type, Accept")),
+                requested_headers.unwrap_or_else(|| HeaderValue::from_static("Authorization, Content-Type, Accept, X-API-Key")),
             );
         } else {
             headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS,
@@ -382,23 +405,29 @@ fn asset_capability(req: &Request) -> Option<(String, [u8; 32])> {
 
 async fn authorize(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     if let Some(expected) = app.auth {
-        let actual = req
+        let bearer = req
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split_once(' '))
+            .and_then(|value| value.trim().split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, token)| hash(token));
-        let valid_bearer = actual.is_some_and(|actual| bool::from(expected.ct_eq(&actual)));
-        let capability = (!valid_bearer && !req.headers().contains_key(header::AUTHORIZATION))
+            .map(|(_, token)| token.trim());
+        let api_key = req.headers().get("x-api-key")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim);
+        let valid_token = |token: &str| bool::from(expected.ct_eq(&hash(token)));
+        let valid_key = bearer.is_some_and(valid_token) | api_key.is_some_and(valid_token);
+        let capability = (!valid_key
+            && !req.headers().contains_key(header::AUTHORIZATION)
+            && !req.headers().contains_key("x-api-key"))
             .then(|| asset_capability(&req)).flatten();
         let valid_capability = match capability {
             Some((id, hash)) => app.store.authorizes_asset(id, hash).await.unwrap_or(false),
             None => false,
         };
-        if !valid_bearer && !valid_capability {
+        if !valid_key && !valid_capability {
             let mut response =
-                Fault::new("invalid_api_key", "A valid bearer token is required").into_response();
+                Fault::new("invalid_api_key", "A valid bearer token or API key is required").into_response();
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
@@ -688,6 +717,77 @@ pub(crate) fn json_rejection(error: JsonRejection) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preparation_waits_for_capacity_and_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = Coordinator::new(
+            governor::DualGateBudget::for_host_memory(64 << 30),
+            Duration::from_secs(1),
+            || 64 << 30,
+        ).unwrap();
+        let config = Config { database: dir.path().join("preparation.db"), ..Config::default() };
+        let app = App::new(config, None, Arc::new(native::NoText), Arc::new(native::NoImages), device)
+            .await.unwrap();
+        let cancel = CancellationToken::new();
+        let mut occupied = Vec::new();
+        for _ in 0..app.config.max_preparations {
+            occupied.push(app.acquire_preparation(&cancel).await.unwrap());
+        }
+        let waiting_cancel = CancellationToken::new();
+        let mut waiting = std::pin::pin!(app.acquire_preparation(&waiting_cancel));
+        let mut next = std::pin::pin!(app.acquire_preparation(&cancel));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        waiting_cancel.cancel();
+        assert_eq!(waiting.await.unwrap_err().code, "request_cancelled");
+        drop(occupied.pop());
+        assert!(next.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn maintenance_passes_the_context_limit_to_a_blocking_worker() {
+        struct Probe(Mutex<Option<tokio::sync::oneshot::Sender<(u64, std::thread::ThreadId)>>>);
+        impl ContextStoreBackend for Probe {
+            fn contains_tip(&self, _: &ContextScope, _: &[u8; 32]) -> bool {
+                false
+            }
+            fn release_scope(&self, _: &ContextScope) {}
+            fn collect_gc(&self, bytes: u64) -> Result<()> {
+                if let Some(tx) = self.0.lock().unwrap().take() {
+                    let _ = tx.send((bytes, std::thread::current().id()));
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let device = Coordinator::new(
+            governor::DualGateBudget::for_host_memory(64 << 30),
+            Duration::from_secs(1),
+            || 64 << 30,
+        ).unwrap();
+        let limit = 1 << 30;
+        let config = Config {
+            database: dir.path().join("maintenance.db"),
+            context_store_max_bytes: Some(limit),
+            ..Config::default()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = App::with_context(
+            config, None, Arc::new(native::NoText), Arc::new(native::NoImages),
+            device, Arc::new(Probe(Mutex::new(Some(tx)))),
+        ).await.unwrap();
+        let task = {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move { app.maintenance().await })
+        };
+        let (bytes, worker) = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+        assert_eq!(bytes, limit);
+        assert_ne!(worker, std::thread::current().id());
+        app.begin_shutdown();
+        task.await.unwrap();
+    }
 
     #[test]
     fn unauthenticated_cors_recognizes_only_loopback_web_origins() {

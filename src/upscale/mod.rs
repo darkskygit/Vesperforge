@@ -79,6 +79,11 @@ pub(crate) mod ffi {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    pub struct VfUpscaleRunHandle {
+        _private: [u8; 0],
+    }
+
     pub const HOST_U8: i32 = 0;
     pub const HOST_F16: i32 = 1;
     pub const HOST_F32: i32 = 2;
@@ -104,6 +109,25 @@ pub(crate) mod ffi {
             error: *mut c_char,
             capacity: usize,
         ) -> *mut VfFrame;
+
+        pub fn vf_upscaler_run_new(
+            model: *const VfUpscaler,
+            input: *const VfFrame,
+            options: *const VfUpscaleRun,
+            error: *mut c_char,
+            capacity: usize,
+        ) -> *mut VfUpscaleRunHandle;
+        pub fn vf_upscaler_run_step(
+            handle: *mut VfUpscaleRunHandle,
+            error: *mut c_char,
+            capacity: usize,
+        ) -> i32;
+        pub fn vf_upscaler_run_take(
+            handle: *mut VfUpscaleRunHandle,
+            error: *mut c_char,
+            capacity: usize,
+        ) -> *mut VfFrame;
+        pub fn vf_upscaler_run_free(handle: *mut VfUpscaleRunHandle);
 
         pub fn vf_frame_from_host(
             data: *const c_void,
@@ -407,6 +431,64 @@ pub struct RunStats {
     pub halo: u64,
 }
 
+impl From<&RunOptions> for ffi::VfUpscaleRun {
+    fn from(options: &RunOptions) -> Self {
+        let (tiling, halo) = match options.tiling {
+            Tiling::Whole => (0, 0),
+            Tiling::Exact => (1, 0),
+            Tiling::Halo(h) => (2, h as i32),
+        };
+        Self {
+            tiling,
+            tile: options.tile.clamp(1, i32::MAX as u32) as i32,
+            halo,
+            clamp: i32::from(options.clamp),
+        }
+    }
+}
+
+pub type UpscaleOutput = ImageFrame;
+
+/// A device-thread run. Dropping it between steps releases the current image
+/// and intermediates without evaluating any remaining tiles.
+pub struct UpscaleRunHandle {
+    raw: NonNull<ffi::VfUpscaleRunHandle>,
+    alpha: Option<DeviceFrame>,
+}
+
+impl UpscaleRunHandle {
+    pub fn step(&mut self) -> Result<bool, UpscaleError> {
+        let mut error = ffi::ErrorBuf::new();
+        // SAFETY: the handle is live and restricted to the creating thread.
+        match unsafe { ffi::vf_upscaler_run_step(self.raw.as_ptr(), error.ptr(), 1024) } {
+            1 => Ok(false),
+            2 => Ok(true),
+            _ => Err(UpscaleError::Native(error.message("upscale step failed"))),
+        }
+    }
+
+    pub fn finish(self) -> Result<UpscaleOutput, UpscaleError> {
+        let mut error = ffi::ErrorBuf::new();
+        // SAFETY: the handle is live. Native code rejects taking the result early.
+        let raw = unsafe { ffi::vf_upscaler_run_take(self.raw.as_ptr(), error.ptr(), 1024) };
+        let rgb = DeviceFrame::from_raw(raw)
+            .ok_or_else(|| UpscaleError::Native(error.message("upscale finish failed")))?;
+        let frame = if let Some(alpha) = &self.alpha {
+            rgb.merge_alpha(&alpha.resize(rgb.width(), rgb.height())?)?
+        } else {
+            rgb
+        };
+        Ok(ImageFrame::from_device(frame))
+    }
+}
+
+impl Drop for UpscaleRunHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle was allocated by run_new and is uniquely owned.
+        unsafe { ffi::vf_upscaler_run_free(self.raw.as_ptr()) };
+    }
+}
+
 /// A loaded super-resolution network resident on the GPU.
 pub struct Upscaler {
     raw: NonNull<ffi::VfUpscaler>,
@@ -505,6 +587,29 @@ impl Upscaler {
         self.precision
     }
 
+    /// Start a run on the device thread. A run retains its own model and input.
+    pub fn start_run(&self, frame: ImageFrame, options: &RunOptions) -> Result<UpscaleRunHandle, UpscaleError> {
+        let device = frame.into_device()?;
+        let (rgb, alpha) = match device.channels() {
+            3 => (device, None),
+            4 => {
+                let (rgb, alpha) = device.split_alpha()?;
+                (rgb, Some(alpha))
+            }
+            channels => {
+                return Err(UpscaleError::Image(format!("unsupported channel count {channels}")));
+            }
+        };
+        let options = ffi::VfUpscaleRun::from(options);
+        let mut error = ffi::ErrorBuf::new();
+        // SAFETY: the native run retains the model and frame data before returning.
+        let raw = unsafe {
+            ffi::vf_upscaler_run_new(self.raw.as_ptr(), rgb.raw(), &options, error.ptr(), 1024)
+        };
+        let raw = NonNull::new(raw).ok_or_else(|| UpscaleError::Native(error.message("upscale start failed")))?;
+        Ok(UpscaleRunHandle { raw, alpha })
+    }
+
     /// Upscales an RGB device frame. `yield_fence` runs after every GPU tile
     /// fence so a device coordinator can interleave other work.
     pub fn run_device(
@@ -516,17 +621,7 @@ impl Upscaler {
         if input.channels() != 3 {
             return Err(UpscaleError::Image(format!("upscaler expects RGB, got {} channels", input.channels())));
         }
-        let (tiling, halo) = match options.tiling {
-            Tiling::Whole => (0, 0),
-            Tiling::Exact => (1, 0),
-            Tiling::Halo(h) => (2, h as i32),
-        };
-        let run = ffi::VfUpscaleRun {
-            tiling,
-            tile: options.tile.clamp(1, i32::MAX as u32) as i32,
-            halo,
-            clamp: i32::from(options.clamp),
-        };
+        let run = ffi::VfUpscaleRun::from(options);
         struct Hook<'a> {
             f: &'a mut dyn FnMut(),
             panicked: bool,

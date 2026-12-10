@@ -75,6 +75,11 @@ pub trait ContextStoreBackend: Send + Sync + 'static {
         None
     }
 
+    /// Collect durable snapshots on a blocking maintenance worker.
+    fn collect_gc(&self, _max_bytes: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Enqueue eviction of an ephemeral scope. This must not block the transport.
     fn release_scope(&self, scope: &ContextScope);
 }
@@ -366,4 +371,7 @@ pub trait ImageRun {
         Ok(self.advance()?.map(ImageStageOutput::Asset))
     }
     fn cancel(&mut self) {}
+    fn abort(&mut self) {
+        self.cancel();
+    }
 }

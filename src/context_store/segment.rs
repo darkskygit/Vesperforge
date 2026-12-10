@@ -16,7 +16,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 pub const PAGE_BYTES: usize = 16 * 1024;
@@ -698,6 +698,7 @@ fn record_extent(record: &WriteRecord<'_>) -> u64 {
 pub struct ContextStore {
     pub(super) set: Arc<Mutex<SegmentSet>>,
     flights: Arc<Singleflight<Payload>>,
+    maintenance: Arc<RwLock<()>>,
 }
 
 impl ContextStore {
@@ -714,7 +715,14 @@ impl ContextStore {
             .open(path.join(".context-store.lock"))?;
         // SAFETY: the descriptor is live for the lifetime of StoreRoot.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("context store directory {} is locked by another process", path.display()),
+                ));
+            }
+            return Err(error);
         }
         let dir = File::open(&path)?;
         let root = Arc::new(StoreRoot {
@@ -754,7 +762,25 @@ impl ContextStore {
         Ok(Self {
             set: Arc::new(Mutex::new(set)),
             flights: Arc::default(),
+            maintenance: Arc::default(),
         })
+    }
+
+    /// Run periodic collection away from the device owner. An in-progress
+    /// capture can finish before collection takes the segment lock.
+    pub fn collect_maintenance(&self, watermarks: super::gc::Watermarks) -> io::Result<()> {
+        let _maintenance = self.maintenance.write().unwrap();
+        self.advance_generation();
+        self.collect(watermarks).map(|_| ())
+    }
+
+    /// A device capture is optional. Skip it while maintenance or the writer
+    /// owns the segment index. Keep the guard for the whole capture so
+    /// maintenance cannot start a disk operation between index probes.
+    pub(crate) fn try_capture(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let maintenance = self.maintenance.try_read().ok()?;
+        drop(self.set.try_lock().ok()?);
+        Some(maintenance)
     }
 
     pub fn lease(&self, key: BlockKey) -> Option<BlockLease> {
@@ -923,5 +949,58 @@ impl EphemeralStore {
 impl Drop for EphemeralStore {
     fn drop(&mut self) {
         let _ = self.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_capture_skips_a_busy_segment_index_or_collection() {
+        let nonce = super::super::crypto::random::<8>().unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("context-capture-{:016x}", u64::from_ne_bytes(nonce)));
+        let store = ContextStore::open(&path).unwrap();
+        let attempt = || {
+            let worker = store.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || tx.send(worker.try_capture().is_some()));
+            let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+            (result, thread)
+        };
+        let held_index = store.set.lock().unwrap();
+        let (index_result, index_thread) = attempt();
+        drop(held_index);
+        let _ = index_thread.join().unwrap();
+
+        let held_gc = store.maintenance.write().unwrap();
+        let (gc_result, gc_thread) = attempt();
+        drop(held_gc);
+        let _ = gc_thread.join().unwrap();
+
+        assert!(store.try_capture().is_some());
+        drop(store);
+        fs::remove_dir_all(path).unwrap();
+        assert_eq!(index_result, Ok(false));
+        assert_eq!(gc_result, Ok(false));
+    }
+
+    #[test]
+    fn opening_a_locked_directory_reports_its_path() {
+        let nonce = super::super::crypto::random::<8>().unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("context-lock-{:016x}", u64::from_ne_bytes(nonce)));
+        let first = ContextStore::open(&path).unwrap();
+        let error = ContextStore::open(&path).err().expect("second open should fail");
+        let expected = format!(
+            "context store directory {} is locked by another process",
+            path.canonicalize().unwrap().display()
+        );
+        drop(first);
+        drop(ContextStore::open(&path).unwrap());
+        fs::remove_dir_all(path).unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(error.to_string(), expected);
     }
 }

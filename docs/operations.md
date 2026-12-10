@@ -1,11 +1,28 @@
 # Operations
 
-Build on Apple silicon with MLX headers and its dynamic library. Use
-`cargo build --release -p vf-serve` and run `vesperforge-serve --config
-vesperforge.toml` (when `--config` is omitted, the daemon reads
-`./vesperforge.toml`). Set `MLX_ROOT` to the MLX distribution. The build adds
-its library directory to the daemon’s loader search path. Use
-`vesperforge-serve --version` or `-V` to print the installed version.
+Build on Apple silicon with `cargo build --release -p vf-serve`. The build
+uses the MLX bundled with an installed oMLX app unless you set `MLX_ROOT`
+to another MLX distribution. It adds the MLX library directory to the
+daemon's loader search path.
+
+To serve one checkpoint, run:
+
+```sh
+vesperforge-serve --model /models/checkpoint
+```
+
+The daemon listens on `127.0.0.1:8080` and detects the model kind from the
+checkpoint. Use `--kind` to override detection and `--model-id` to override
+the name derived from the path. Quickstart stores its SQLite database in
+`$VESPERFORGE_STATE_DIR/serve.sqlite`, then
+`$XDG_STATE_HOME/vesperforge/serve.sqlite` if the first variable is unset, or
+`~/Library/Application Support/vesperforge/serve.sqlite` on macOS when both
+are unset. Use `--database PATH` to select another file.
+
+For a TOML deployment, use `vesperforge-serve --config vesperforge.toml` or
+run without flags to read `./vesperforge.toml`. In either mode, `--listen`
+sets the address and `--host` and `--port` override its individual parts.
+Use `--help` for all options or `--version` to print the installed version.
 
 ## Configuration
 
@@ -29,8 +46,10 @@ lane_bytes_per_token = 139264
 ```
 
 Set `bearer_token_env` to the name of an environment variable containing the
-API token. A listener exposed beyond loopback requires a token. For remote
-access, terminate TLS before forwarding to the listener. A deployment shares
+API token, or pass the variable name with `--bearer-token-env`. Clients
+can send the same token as `Authorization: Bearer <token>` or
+`x-api-key: <token>`. A listener exposed beyond loopback requires a token.
+For remote access, terminate TLS before forwarding to the listener. A deployment shares
 one API namespace and should use one database per trust boundary.
 
 Set `public_base_url`, for example `https://api.example.com/inference`, to
@@ -105,7 +124,12 @@ Transport and queue limits include `max_request_bytes` (`32 MiB`),
 `max_connections` (`128`), `max_queued` (`128`), `max_queue_bytes` (`64 MiB`)
 and `handoff_max_bytes` (`256 MiB`). Disk prompt snapshots and encrypted cold
 spill require `context_store_dir` (unset by default, with
-`ephemeral_cold_encrypted = true` by default). The `[defaults]` table sets
+`ephemeral_cold_encrypted = true` by default). Set `context_store_max_bytes`
+to enable durable cache collection (minimum 512 MiB). Once the cache exceeds
+that size, maintenance tries to bring it down to 80 percent, retaining recent
+blocks and honoring active read leases. In the CLI, use `--context-cache DIR`
+and `--context-cache-max-gib N` to configure the directory and high watermark.
+The `[defaults]` table sets
 per-model residency defaults: `preload` (`false`), `pin` (`false`),
 `idle_ttl_seconds` (`0`), `switch_aging_ms` (`15000`), `queue_wait_timeout_ms`
 (`60000`), `load_timeout_ms` (`180000`) and optional `min_residency_ms`. Each
@@ -159,7 +183,7 @@ for separate components. Anima also accepts `t5_tokenizer`. The server
 uses staged residency for these three families and estimates each run from
 the largest checkpoint component plus workspace headroom.
 
-Anima and Krea 2 accept dimensions from 16 through 4096 in multiples of 16,
+The image API maps `size: "auto"` to `1024x1024`. Anima and Krea 2 accept dimensions from 16 through 4096 in multiples of 16,
 `steps` from 1 through 1000, `sampler` set to `"euler"` or `"er_sde"`, and
 finite `cfg` (at least 0 for Anima and 1 for Krea 2). For LoRA, configure a
 server-side `lora_dir` and submit adapter paths within it. MiniMax-H3-Image

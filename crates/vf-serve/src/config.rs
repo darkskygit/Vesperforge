@@ -40,6 +40,7 @@ pub struct Config {
     pub policy_cap_bytes: Option<u64>,
     pub os_reserve_bytes: Option<u64>,
     pub context_store_dir: Option<PathBuf>,
+    pub context_store_max_bytes: Option<u64>,
     pub ephemeral_cold_encrypted: bool,
     pub defaults: ModelDefaults,
     pub models: BTreeMap<String, ModelEntryConfig>,
@@ -314,6 +315,7 @@ impl Default for Config {
             policy_cap_bytes: None,
             os_reserve_bytes: None,
             context_store_dir: None,
+            context_store_max_bytes: None,
             ephemeral_cold_encrypted: true,
             defaults: ModelDefaults::default(),
             models: BTreeMap::new(),
@@ -375,8 +377,11 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
-        let raw = std::fs::read_to_string(path)?;
-        Self::parse_toml(&raw).map_err(|fault| format!("{}: {}", fault.code, fault.message).into())
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            std::io::Error::new(err.kind(), format!("Cannot read configuration {}: {err}", path.display()))
+        })?;
+        Self::parse_toml(&raw)
+            .map_err(|fault| format!("{}: {}: {}", path.display(), fault.code, fault.message).into())
     }
 
     pub(crate) fn normalized_public_base(&self) -> Result<Option<String>> {
@@ -443,6 +448,13 @@ impl Config {
                 "A valid bearer token is required for a non-loopback listener",
             ));
         }
+        let min_context_bytes = 2 * vesperforge::context_store::segment::SEGMENT_BYTES;
+        if self.context_store_max_bytes.is_some_and(|bytes| bytes < min_context_bytes) {
+            return Err(Fault::new(
+                "invalid_config",
+                format!("context_store_max_bytes must be at least {min_context_bytes} bytes"),
+            ));
+        }
         let mut claimed_defaults = BTreeSet::new();
         for (id, entry) in &self.models {
             if id.is_empty() {
@@ -500,6 +512,18 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_collection_threshold_requires_two_segments() {
+        let config = Config::default();
+        assert_eq!(config.context_store_max_bytes, None);
+        assert!(config.validate(None).is_ok());
+        let minimum = 2 * vesperforge::context_store::segment::SEGMENT_BYTES;
+        for (bytes, valid) in [(0, false), (minimum - 1, false), (minimum, true), (u64::MAX, true)] {
+            let config = Config { context_store_max_bytes: Some(bytes), ..Config::default() };
+            assert_eq!(config.validate(None).is_ok(), valid, "{bytes}");
+        }
+    }
 
     #[test]
     fn public_image_base_requires_a_safe_absolute_http_url() {

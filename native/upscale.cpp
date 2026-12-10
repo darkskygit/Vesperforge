@@ -7,14 +7,17 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <coroutine>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 namespace vf::upscale {
 namespace {
@@ -101,17 +104,53 @@ Array index_array(const std::vector<int32_t>& v) {
     return Array(v.begin(), {static_cast<int>(v.size())}, mx::int32);
 }
 
-struct Runner {
-    const Yield& yield;
-    RunStats stats;
+// Each suspension follows a completed tile. Resuming and destroying the
+// coroutine both run on the calling thread.
+class TileRun {
+public:
+    struct promise_type {
+        std::optional<Array> output;
+        std::exception_ptr error;
 
-    void tile_done() {
-        ++stats.tiles;
-        if (yield) {
-            yield();
-            ++stats.yields;
+        TileRun get_return_object() { return TileRun(Handle::from_promise(*this)); }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        std::suspend_always yield_value(std::nullptr_t) noexcept { return {}; }
+        void return_value(Array value) { output.emplace(std::move(value)); }
+        void unhandled_exception() noexcept { error = std::current_exception(); }
+    };
+    using Handle = std::coroutine_handle<promise_type>;
+
+    TileRun(TileRun&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
+    ~TileRun() {
+        if (handle_) {
+            handle_.destroy();
         }
     }
+
+    bool step() {
+        if (!handle_.done()) {
+            handle_.resume();
+        }
+        if (handle_.promise().error) {
+            std::rethrow_exception(handle_.promise().error);
+        }
+        return handle_.done();
+    }
+
+    Array take() {
+        auto& output = handle_.promise().output;
+        if (!handle_.done() || !output) {
+            throw std::runtime_error("upscale output is unavailable");
+        }
+        auto value = std::move(*output);
+        output.reset();
+        return value;
+    }
+
+private:
+    explicit TileRun(Handle handle) : handle_(handle) {}
+    Handle handle_;
 };
 
 std::vector<int> starts(int n, int tile) {
@@ -127,7 +166,7 @@ std::vector<int> starts(int n, int tile) {
 // network's own zero padding applies) and returns its output at `scale`; only
 // the core of that output is kept. Exact whenever halo >= receptive radius.
 template <class F>
-Array tiled(Runner& run, const Array& in, int halo, int scale, int tile, F&& fn) {
+TileRun tiled(const Array& in, int halo, int scale, int tile, F fn) {
     const int h = rows(in);
     const int w = cols(in);
     tile = std::max(1, tile);
@@ -149,13 +188,13 @@ Array tiled(Runner& run, const Array& in, int halo, int scale, int tile, F&& fn)
                                               scale * (x0 - ex0), scale * (x1 - ex0)));
             mx::eval(core);
             out_cols.push_back(std::move(core));
-            run.tile_done();
+            co_yield nullptr;
         }
         out_rows.push_back(out_cols.size() == 1 ? out_cols[0] : mx::concatenate(out_cols, 2));
     }
     auto out = out_rows.size() == 1 ? out_rows[0] : mx::concatenate(out_rows, 1);
     mx::eval(out);
-    return out;
+    co_return out;
 }
 
 Array finite_guard(const Array& x) {
@@ -206,7 +245,7 @@ int rrdb_feature_halo(int blocks) {
     return 15 * blocks + 4;
 }
 
-Array run_rrdb(Runner& run, const Model& m, const Array& image, const RunOptions& o) {
+TileRun run_rrdb(RunStats& stats, const Model& m, Array image, RunOptions o) {
     const int u = m.desc.unshuffle;
     const int h = rows(image);
     const int w = cols(image);
@@ -218,31 +257,51 @@ Array run_rrdb(Runner& run, const Model& m, const Array& image, const RunOptions
     const int tile = o.tiling == Tiling::whole ? kWhole : std::max(1, o.tile / u);
     Array out = x;
     if (o.tiling == Tiling::whole) {
-        run.stats.halo = 0;
+        stats.halo = 0;
         out = rrdb_full(m, x);
         mx::eval(out);
-        run.tile_done();
+        co_yield nullptr;
     } else if (o.tiling == Tiling::halo) {
         const int halo = std::max(0, (o.halo + u - 1) / u);
-        run.stats.halo = int64_t{halo} * u;
-        out = tiled(run, x, halo, 4, tile, [&](const Array& c, int, int) { return rrdb_full(m, c); });
+        stats.halo = int64_t{halo} * u;
+        auto tiles = tiled(x, halo, 4, tile, [&](const Array& c, int, int) { return rrdb_full(m, c); });
+        while (!tiles.step()) {
+            co_yield nullptr;
+        }
+        out = tiles.take();
     } else {
         // Exact: synchronise the full feature map after every stage so each
         // stage only needs its own receptive radius (1, 15 per RRDB, 1, 2).
-        run.stats.halo = int64_t{rrdb_feature_halo(m.desc.blocks)} * u;
-        auto feat = tiled(run, x, 1, 1, tile, [&](const Array& c, int, int) { return conv(m, c, "conv_first", 1); });
+        stats.halo = int64_t{rrdb_feature_halo(m.desc.blocks)} * u;
+        auto first = tiled(x, 1, 1, tile, [&](const Array& c, int, int) { return conv(m, c, "conv_first", 1); });
+        while (!first.step()) {
+            co_yield nullptr;
+        }
+        auto feat = first.take();
         auto body = feat;
         for (int b = 0; b < m.desc.blocks; ++b) {
-            body = tiled(run, body, 15, 1, tile, [&](const Array& c, int, int) { return rrdb(m, c, b); });
+            auto block = tiled(body, 15, 1, tile, [&](const Array& c, int, int) { return rrdb(m, c, b); });
+            while (!block.step()) {
+                co_yield nullptr;
+            }
+            body = block.take();
         }
-        auto trunk = tiled(run, body, 1, 1, tile, [&](const Array& c, int y0, int x0) {
+        auto trunk_tiles = tiled(body, 1, 1, tile, [&](const Array& c, int y0, int x0) {
             auto skip = window(feat, y0, y0 + rows(c), x0, x0 + cols(c));
             return finite_guard(mx::add(skip, conv(m, c, "conv_body", 1)));
         });
-        out = tiled(run, trunk, 2, 4, tile, [&](const Array& c, int, int) { return rrdb_head(m, c); });
+        while (!trunk_tiles.step()) {
+            co_yield nullptr;
+        }
+        auto trunk = trunk_tiles.take();
+        auto head = tiled(trunk, 2, 4, tile, [&](const Array& c, int, int) { return rrdb_head(m, c); });
+        while (!head.step()) {
+            co_yield nullptr;
+        }
+        out = head.take();
     }
     out = window(mx::astype(out, mx::float32), 0, (4 / u) * h, 0, (4 / u) * w);
-    return out;
+    co_return out;
 }
 
 // ---------------------------------------------------------- SRVGGNetCompact
@@ -261,20 +320,24 @@ Array compact_full(const Model& m, const Array& x) {
     return mx::add(y, nearest(x, m.desc.scale));
 }
 
-Array run_compact(Runner& run, const Model& m, const Array& image, const RunOptions& o) {
+TileRun run_compact(RunStats& stats, const Model& m, Array image, RunOptions o) {
     auto x = mx::astype(image, m.dtype);
     const int s = m.desc.scale;
     Array out = x;
     if (o.tiling == Tiling::whole) {
         out = compact_full(m, x);
         mx::eval(out);
-        run.tile_done();
+        co_yield nullptr;
     } else {
         const int halo = o.tiling == Tiling::exact ? m.desc.blocks + 2 : std::max(0, o.halo);
-        run.stats.halo = halo;
-        out = tiled(run, x, halo, s, o.tile, [&](const Array& c, int, int) { return compact_full(m, c); });
+        stats.halo = halo;
+        auto tiles = tiled(x, halo, s, o.tile, [&](const Array& c, int, int) { return compact_full(m, c); });
+        while (!tiles.step()) {
+            co_yield nullptr;
+        }
+        out = tiles.take();
     }
-    return mx::astype(out, mx::float32);
+    co_return mx::astype(out, mx::float32);
 }
 
 // ------------------------------------------------------------- Real-CUGAN
@@ -391,7 +454,7 @@ int barrier_offset(int k, int t, int input) {
     }
 }
 
-Array run_cugan(Runner& run, const Model& m, const Array& image, const RunOptions& o) {
+TileRun run_cugan(RunStats& stats, const Model& m, Array image, RunOptions o) {
     const int s = m.desc.scale;
     const auto g = cugan_geometry(s);
     const int h = rows(image);
@@ -404,7 +467,7 @@ Array run_cugan(Runner& run, const Model& m, const Array& image, const RunOption
     const int qw = g.align * ((w + g.align - 1) / g.align);
     auto xp = mx::astype(reflect_pad(x, g.pad, g.pad, g.pad + qh - h, g.pad + qw - w), m.dtype);
     mx::eval(xp);
-    run.stats.halo = g.pad;
+    stats.halo = g.pad;
 
     auto finish = [&](Array y, int y0, int y1, int x0, int x1) {
         y = mx::astype(y, mx::float32);
@@ -437,8 +500,8 @@ Array run_cugan(Runner& run, const Model& m, const Array& image, const RunOption
         auto u1 = net.unet1(xp);
         auto y = finish(*net.tail(*u1), 0, qh, 0, qw);
         mx::eval(y);
-        run.tile_done();
-        return window(y, 0, s * h, 0, s * w);
+        co_yield nullptr;
+        co_return window(y, 0, s * h, 0, s * w);
     }
 
     // Four global SE barriers. Each tile owns the feature rectangle from its
@@ -491,7 +554,7 @@ Array run_cugan(Runner& run, const Model& m, const Array& image, const RunOption
                     sums[c] += p[c];
                 }
                 count += double(ly) * double(lx);
-                run.tile_done();
+                co_yield nullptr;
             }
         }
         std::vector<float> mean(sums.size());
@@ -499,7 +562,7 @@ Array run_cugan(Runner& run, const Model& m, const Array& image, const RunOption
             mean[c] = static_cast<float>(sums[c] / count);
         }
         net.means[k] = Array(mean.begin(), {static_cast<int>(mean.size())}, mx::float32);
-        ++run.stats.se_barriers;
+        ++stats.se_barriers;
     }
 
     net.stop = -1;
@@ -520,14 +583,14 @@ Array run_cugan(Runner& run, const Model& m, const Array& image, const RunOption
             mx::eval(y);
             u1_cache[id].reset();
             out_cols.push_back(std::move(y));
-            run.tile_done();
+            co_yield nullptr;
         }
         out_rows.push_back(out_cols.size() == 1 ? out_cols[0] : mx::concatenate(out_cols, 2));
     }
     auto out = out_rows.size() == 1 ? out_rows[0] : mx::concatenate(out_rows, 1);
     out = window(out, 0, s * h, 0, s * w);
     mx::eval(out);
-    return out;
+    co_return out;
 }
 
 // ------------------------------------------------------------------ loading
@@ -756,7 +819,9 @@ Model load(const ModelDesc& desc, const std::vector<TensorView>& tensors, mx::Dt
     return model;
 }
 
-Array run(const Model& model, const Array& image, const RunOptions& options, const Yield& yield, RunStats* stats) {
+namespace {
+
+TileRun start_tiles(RunStats& stats, const Model& model, const Array& image, const RunOptions& options) {
     auto x = image.ndim() == 3 ? mx::expand_dims(image, 0) : image;
     if (x.ndim() != 4 || x.shape(0) != 1 || chans(x) != 3 || rows(x) < 1 || cols(x) < 1) {
         throw std::runtime_error("upscale input must be a non-empty [H, W, 3] image");
@@ -764,26 +829,62 @@ Array run(const Model& model, const Array& image, const RunOptions& options, con
     if (options.tile < 1) {
         throw std::runtime_error("upscale tile must be positive");
     }
-    Runner runner{yield, {}};
-    Array out = x;
     switch (model.desc.arch) {
     case Arch::rrdb:
-        out = run_rrdb(runner, model, x, options);
-        break;
+        return run_rrdb(stats, model, std::move(x), options);
     case Arch::compact:
-        out = run_compact(runner, model, x, options);
-        break;
+        return run_compact(stats, model, std::move(x), options);
     case Arch::cugan:
-        out = run_cugan(runner, model, x, options);
-        break;
+        return run_cugan(stats, model, std::move(x), options);
     }
-    if (options.clamp) {
-        out = mx::clip(out, scalar(0.0f, mx::float32), scalar(1.0f, mx::float32));
+    throw std::runtime_error("unknown upscale architecture");
+}
+
+class UpscaleRunState {
+public:
+    UpscaleRunState(const Model& model, const Array& image, const RunOptions& options)
+        : tiles_(start_tiles(stats, model, image, options)), clamp_(options.clamp) {}
+    UpscaleRunState(const UpscaleRunState&) = delete;
+    UpscaleRunState& operator=(const UpscaleRunState&) = delete;
+
+    bool step() {
+        if (tiles_.step()) {
+            return true;
+        }
+        ++stats.tiles;
+        return false;
     }
-    out = mx::squeeze(out, 0);
-    mx::eval(out);
+
+    Array take() {
+        auto out = tiles_.take();
+        if (clamp_) {
+            out = mx::clip(out, scalar(0.0f, mx::float32), scalar(1.0f, mx::float32));
+        }
+        out = mx::squeeze(out, 0);
+        mx::eval(out);
+        return out;
+    }
+
+    RunStats stats;
+
+private:
+    TileRun tiles_;
+    bool clamp_;
+};
+
+}  // namespace
+
+Array run(const Model& model, const Array& image, const RunOptions& options, const Yield& yield, RunStats* stats) {
+    UpscaleRunState run(model, image, options);
+    while (!run.step()) {
+        if (yield) {
+            yield();
+            ++run.stats.yields;
+        }
+    }
+    auto out = run.take();
     if (stats) {
-        *stats = runner.stats;
+        *stats = run.stats;
     }
     return out;
 }
@@ -800,7 +901,15 @@ struct VfFrame {
 };
 
 struct VfUpscaler {
-    vf::upscale::Model model;
+    std::shared_ptr<const vf::upscale::Model> model;
+};
+
+struct VfUpscaleRunHandle {
+    std::shared_ptr<const vf::upscale::Model> model;
+    vf::upscale::UpscaleRunState run;
+
+    VfUpscaleRunHandle(const VfUpscaler& upscaler, const VfFrame& input, const vf::upscale::RunOptions& options)
+        : model(upscaler.model), run(*model, input.image, options) {}
 };
 
 namespace {
@@ -871,7 +980,7 @@ extern "C" VfUpscaler* vf_upscaler_new(const VfUpscaleDesc* desc, const VfTensor
             views.push_back({t.name, std::vector<int64_t>(t.shape, t.shape + t.ndim), t.data});
         }
         auto model = vf::upscale::load(d, views, desc->fp32 ? mx::float32 : mx::float16);
-        return new VfUpscaler{std::move(model)};
+        return new VfUpscaler{std::make_shared<vf::upscale::Model>(std::move(model))};
     });
 }
 
@@ -879,27 +988,62 @@ extern "C" void vf_upscaler_free(VfUpscaler* model) noexcept {
     delete model;
 }
 
+namespace {
+
+vf::upscale::RunOptions run_options(const VfUpscaler* model, const VfFrame* input, const VfUpscaleRun* options) {
+    if (!model || !input || !options) {
+        throw std::runtime_error("null upscale argument");
+    }
+    if (options->tiling < 0 || options->tiling > 2) {
+        throw std::runtime_error("unknown tiling mode");
+    }
+    return {static_cast<vf::upscale::Tiling>(options->tiling), options->tile, options->halo, options->clamp != 0};
+}
+
+}  // namespace
+
+extern "C" VfUpscaleRunHandle* vf_upscaler_run_new(const VfUpscaler* model, const VfFrame* input,
+                                                   const VfUpscaleRun* options, char* error,
+                                                   size_t capacity) noexcept {
+    return guarded(error, capacity, [&] {
+        const auto o = run_options(model, input, options);
+        return new VfUpscaleRunHandle(*model, *input, o);
+    });
+}
+
+extern "C" int32_t vf_upscaler_run_step(VfUpscaleRunHandle* handle, char* error, size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> int32_t {
+        if (!handle) {
+            throw std::runtime_error("null upscale run");
+        }
+        return handle->run.step() ? 2 : 1;
+    });
+}
+
+extern "C" VfFrame* vf_upscaler_run_take(VfUpscaleRunHandle* handle, char* error, size_t capacity) noexcept {
+    return guarded(error, capacity, [&] {
+        if (!handle) {
+            throw std::runtime_error("null upscale run");
+        }
+        return new VfFrame{handle->run.take()};
+    });
+}
+
+extern "C" void vf_upscaler_run_free(VfUpscaleRunHandle* handle) noexcept {
+    delete handle;
+}
+
 extern "C" VfFrame* vf_upscaler_run(const VfUpscaler* model, const VfFrame* input, const VfUpscaleRun* options,
                                     VfYield yield, void* user, VfUpscaleStats* stats, char* error,
                                     size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfFrame* {
-        if (!model || !input || !options) {
-            throw std::runtime_error("null upscale argument");
-        }
-        if (options->tiling < 0 || options->tiling > 2) {
-            throw std::runtime_error("unknown tiling mode");
-        }
-        vf::upscale::RunOptions o;
-        o.tiling = static_cast<vf::upscale::Tiling>(options->tiling);
-        o.tile = options->tile;
-        o.halo = options->halo;
-        o.clamp = options->clamp != 0;
+        const auto o = run_options(model, input, options);
         vf::upscale::Yield cb;
         if (yield) {
             cb = [yield, user] { yield(user); };
         }
         vf::upscale::RunStats s;
-        auto out = vf::upscale::run(model->model, input->image, o, cb, &s);
+        auto out = vf::upscale::run(*model->model, input->image, o, cb, &s);
         if (stats) {
             *stats = {s.tiles, s.yields, s.se_barriers, s.halo};
         }

@@ -55,7 +55,7 @@ impl Work for ImageWork {
     fn advance(&mut self) -> bool {
         let result = if self.token.is_cancelled() {
             if let Some(run) = self.run.as_mut() {
-                run.cancel();
+                run.abort();
             }
             Err(Fault::new(
                 "request_cancelled",
@@ -140,7 +140,7 @@ impl Work for DeviceImageWork {
     fn advance_with(&mut self, images: &mut std::collections::BTreeMap<String, Box<dyn ImageDevice>>) -> bool {
         let result = if self.token.is_cancelled() {
             if let Some(run) = self.run.as_mut() {
-                run.cancel();
+                run.abort();
             }
             self.run.take();
             Err(Fault::new(
@@ -370,11 +370,7 @@ async fn submit(
     let id = crate::id("img");
     let submitted_at_ms = app.device.elapsed_ms();
     let backend = app.images.clone();
-    let admission = app
-        .preparations
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Fault::new("lane_limit", "The preparation queue is full"))?;
+    let admission = app.acquire_preparation(&cancel).await?;
     if let ImageJob::Generate { model, .. } = &job
         && app.registry.as_ref().is_some_and(|registry| registry.get(model).is_some())
     {
@@ -730,11 +726,7 @@ fn normalize(app: &App, value: Value, route: Route) -> Result<ImageJob> {
         return Err(invalid("An edit or mask requires a base image"));
     }
     let size = match &value["size"] {
-        Value::Null => ImageSizeSpec::Exact {
-            width: 1024,
-            height: 1024,
-        },
-        Value::String(size) => {
+        Value::String(size) if size != "auto" => {
             let (width, height) = size
                 .split_once('x')
                 .ok_or_else(|| invalid("Size must be WIDTHxHEIGHT"))?;
@@ -743,6 +735,10 @@ fn normalize(app: &App, value: Value, route: Route) -> Result<ImageJob> {
                 height: height.parse().map_err(|_| invalid("Invalid height"))?,
             }
         }
+        Value::Null | Value::String(_) => ImageSizeSpec::Exact {
+            width: 1024,
+            height: 1024,
+        },
         value => {
             serde_json::from_value(value.clone()).map_err(|_| invalid("Invalid image size"))?
         }

@@ -266,6 +266,14 @@ impl ContextStoreBackend for NativeContextStore {
         }
     }
 
+    fn collect_gc(&self, max_bytes: u64) -> Result<()> {
+        self.durable().collect_maintenance(vesperforge::context_store::gc::Watermarks {
+            high_bytes: max_bytes,
+            low_bytes: ((u128::from(max_bytes) * 4) / 5) as u64,
+            keep_generations: 2,
+        }).map_err(|err| Fault::new("storage_unavailable", format!("Context store collection failed: {err}")))
+    }
+
     fn release_scope(&self, scope: &ContextScope) {
         if let ContextScope::Ephemeral(id) = scope
             && let Some(store) = self.ephemeral.lock().unwrap().remove(id)
@@ -2941,7 +2949,12 @@ fn open_upscale_resident_device(
         })
         .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
     let before_active = sample_mlx_active_bytes();
-    let upscaler = upscale::Upscaler::load(weights, kind, upscale::Precision::Fp16).map_err(|e| {
+    let precision = if spec.precision == PrecisionMode::Exact {
+        upscale::Precision::Fp32
+    } else {
+        upscale::Precision::Fp16
+    };
+    let upscaler = upscale::Upscaler::load(weights, kind, precision).map_err(|e| {
         let _ = arbiter.complete_unload_barrier(slot);
         Fault::new("device_unavailable", format!("Upscaler load failed: {e}"))
     })?;
@@ -3243,10 +3256,9 @@ fn start_upscale_run_on_device(
         )));
     }
     let pipeline = build_non_upscale_pipeline(&post_processors)?;
+    let handle = upscaler.start_run(frame, &options).map_err(upscale_fault)?;
     Ok(Box::new(UpscaleRun {
-        upscaler,
-        frame: Some(frame),
-        options,
+        handle: Some(handle),
         pipeline,
         handoff_only,
     }))
@@ -3931,10 +3943,12 @@ fn encode_moss_conditioning_with_cache(
     })
 }
 
+fn upscale_fault(error: upscale::UpscaleError) -> Fault {
+    Fault::new("device_unavailable", format!("Upscale failed: {error}"))
+}
+
 struct UpscaleRun {
-    upscaler: Arc<upscale::Upscaler>,
-    frame: Option<ImageFrame>,
-    options: RunOptions,
+    handle: Option<upscale::UpscaleRunHandle>,
     pipeline: ImagePipeline,
     handoff_only: bool,
 }
@@ -3949,11 +3963,11 @@ impl ImageRun for UpscaleRun {
     }
 
     fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
-        let frame = self.frame.take().ok_or_else(Fault::internal)?;
-        let (out, _) = self
-            .upscaler
-            .run(frame, &self.options, &mut || {})
-            .map_err(|e| Fault::new("device_unavailable", format!("Upscale failed: {e}")))?;
+        let handle = self.handle.as_mut().ok_or_else(Fault::internal)?;
+        if !handle.step().map_err(upscale_fault)? {
+            return Ok(None);
+        }
+        let out = self.handle.take().unwrap().finish().map_err(upscale_fault)?;
         let out = self
             .pipeline
             .run(out, &mut || {})
@@ -3968,6 +3982,58 @@ impl ImageRun for UpscaleRun {
             media_type: "image/png",
             bytes,
         })))
+    }
+
+    fn abort(&mut self) {
+        self.handle.take();
+    }
+}
+
+#[cfg(test)]
+mod upscale_tests {
+    use super::*;
+
+    #[test]
+    fn tiled_upscale_yields_and_aborts_on_the_calling_thread() {
+        let archs = [
+            upscale::Arch::Rrdb { blocks: 2, features: 8, growth: 4, unshuffle: 1 },
+            upscale::Arch::Compact { convs: 2, features: 8, scale: 2 },
+            upscale::Arch::Cugan { scale: 2, pro: false },
+        ];
+        let pixels: Vec<_> = (0..32 * 32 * 3).map(|i| (i % 127) as f32 / 127.0).collect();
+        let image = || ImageFrame::from_f32_rgb(32, 32, &pixels).unwrap();
+        let options = RunOptions { tile: 16, ..RunOptions::default() };
+        for arch in archs {
+            let checkpoint = upscale::synthetic_checkpoint(arch, 23, upscale::pth::DType::F32);
+            let model = upscale::Upscaler::from_checkpoint(&checkpoint, None, upscale::Precision::Fp32).unwrap();
+            let (expected, stats) = model.run(image(), &options, &mut || {}).unwrap();
+            let start = || UpscaleRun {
+                handle: Some(model.start_run(image(), &options).unwrap()),
+                pipeline: build_non_upscale_pipeline(&[]).unwrap(),
+                handoff_only: true,
+            };
+
+            let mut run = start();
+            for _ in 0..stats.tiles {
+                assert!(run.advance_stage().unwrap().is_none(), "{arch:?}");
+            }
+            let Some(ImageStageOutput::Handoff(frame)) = run.advance_stage().unwrap() else {
+                panic!("upscale output missing after {} tiles for {arch:?}", stats.tiles);
+            };
+            let HandoffPixels::RgbF32(actual) = frame.data else {
+                panic!("upscale handoff must retain full precision");
+            };
+            assert!(stats.tiles >= 4, "{arch:?}");
+            let expected = expected.to_f32().unwrap();
+            assert_eq!(actual.len(), expected.len());
+            assert!(actual.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()), "{arch:?}");
+
+            let mut cancelled = start();
+            assert!(cancelled.advance_stage().unwrap().is_none());
+            ImageRun::abort(&mut cancelled);
+            assert!(cancelled.handle.is_none());
+            assert!(cancelled.advance_stage().is_err());
+        }
     }
 }
 

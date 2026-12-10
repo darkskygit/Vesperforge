@@ -50,6 +50,7 @@ struct Mock {
     scopes: Mutex<Vec<ContextScope>>,
     sampling_requests: Mutex<Vec<(u64, Option<u32>, Value, Value)>>,
     image_seeds: Mutex<Vec<Option<u64>>>,
+    image_sizes: Mutex<Vec<vesperforge::protocol::ImageSizeSpec>>,
     terminal_fault: Mutex<Option<Fault>>,
     numeric_effort: AtomicBool,
 }
@@ -329,9 +330,10 @@ impl ImageEngineBackend for Backend {
     fn prepare(&self, request: ImageJob) -> Result<Prepared<dyn ImageRun>> {
         let groups = match request {
             ImageJob::Generate {
-                prompt, base, mask, seed, ..
+                prompt, base, mask, seed, size, ..
             } => {
                 self.0.image_seeds.lock().unwrap().push(seed);
+                self.0.image_sizes.lock().unwrap().push(size);
                 if prompt == "edit" {
                     assert_eq!(base.as_deref(), Some("data:image/png;base64,AAEC"));
                     assert_eq!(mask.as_deref(), Some("data:image/png;base64,AwQF"));
@@ -1574,4 +1576,51 @@ fn serve_version_flags_exit_without_configuration() {
         assert!(output.status.success());
         assert_eq!(output.stdout, concat!("vesperforge-serve ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
     }
+}
+
+#[tokio::test]
+async fn api_accepts_padded_bearer_tokens_and_api_keys() {
+    let h = Harness::start(true, 1000).await;
+    let url = format!("{}/v1/models", h.base);
+    for (name, value, status) in [
+        ("authorization", "Bearer   fixture-token  ", StatusCode::OK),
+        ("x-api-key", "  fixture-token  ", StatusCode::OK),
+        ("authorization", "Basic fixture-token", StatusCode::UNAUTHORIZED),
+        ("x-api-key", "fixture-token-extra", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = h.client.get(&url).header(name, value).send().await.unwrap();
+        assert_eq!(response.status(), status, "{name} {value}");
+    }
+}
+
+#[tokio::test]
+async fn image_auto_size_reaches_the_backend_as_1024_square() {
+    let h = Harness::start(true, 1000).await;
+    h.value("/v1/images/generations", json!({"model":"fixture","prompt":"test","size":"auto"})).await;
+    let sizes = h.mock.image_sizes.lock().unwrap();
+    assert!(matches!(&sizes[..], [vesperforge::protocol::ImageSizeSpec::Exact {
+        width: 1024, height: 1024,
+    }]));
+}
+
+#[tokio::test]
+async fn chat_rejects_null_content_for_non_assistant_roles() {
+    let h = Harness::start(true, 1000).await;
+    for role in ["system", "developer", "user", "tool"] {
+        let response = h.post("/v1/chat/completions").json(&json!({
+            "model": "fixture",
+            "messages": [{"role":role,"content":null}],
+        })).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = response.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["message"], format!("A {role} message requires non-null content"));
+    }
+    let response = h.post("/v1/chat/completions").json(&json!({
+        "model": "fixture",
+        "messages": [
+            {"role":"assistant","content":null},
+            {"role":"user","content":"test"}
+        ],
+    })).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }

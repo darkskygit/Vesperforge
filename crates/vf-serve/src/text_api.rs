@@ -806,23 +806,7 @@ pub(crate) async fn start(
     validate_reasoning_effort(&app, &model_id, &request.reasoning["effort"])?;
     request.model = Some(model_id.clone());
     let guard = CancelOnDrop(token.clone());
-    // Phase A: acquire a short-lived preparation permit asynchronously so requests wait
-    // instead of failing early, then release it before Phase B model loading/queueing.
-    let admission = if app.device.is_multi_model() {
-        tokio::select! {
-            _ = token.cancelled() => {
-                return Err(Fault::new("request_cancelled", "The request was cancelled"));
-            }
-            permit = app.preparations.clone().acquire_owned() => {
-                permit.map_err(|_| Fault::new("device_unavailable", "The server is draining"))?
-            }
-        }
-    } else {
-        app.preparations
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Fault::new("lane_limit", "The preparation queue is full"))?
-    };
+    let admission = app.acquire_preparation(&token).await?;
     let revision = app.text.checkpoint_revision(&model_id);
     if revision.is_some() {
         app.device
@@ -1716,6 +1700,9 @@ pub(crate) async fn chat(
             .as_str()
             .ok_or_else(|| invalid("A message is missing its role"))?;
         match role {
+            "system" | "developer" | "user" | "tool" if msg["content"].is_null() => {
+                return Err(invalid(format!("A {role} message requires non-null content")));
+            }
             "tool" => {
                 let content = &msg["content"];
                 let output = if let Some(text) = content.as_str() {
