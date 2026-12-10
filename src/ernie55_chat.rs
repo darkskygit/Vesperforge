@@ -2,7 +2,7 @@
 
 use crate::{
     dialect::{HistoryItem, ToolDef, canonical_json, template_json},
-    grammar::{Grammar, GrammarSpec, Vocabulary, byte_level_decode},
+    grammar::{Grammar, Vocabulary, byte_level_decode, resolve_schema_alias},
     stream_parser::Utf8Pending,
 };
 use serde_json::{Map, Value};
@@ -811,6 +811,13 @@ fn resolve_arguments(
             tool.canonical.get("parameters")
         }
     };
+    let properties = schema
+        .map(|root| {
+            resolve_schema_alias(root, root)
+                .map_err(|err| format!("unsupported ERNIE tool schema: {err}"))
+        })
+        .transpose()?
+        .and_then(|object| object.get("properties"));
     let mut possibilities = vec![Map::new()];
     for (key, raw) in raw {
         let mut candidates = vec![raw.clone()];
@@ -820,11 +827,10 @@ fn resolve_arguments(
         {
             candidates.push(other);
         }
-        if let Some(property) = schema
-            .and_then(|schema| schema.get("properties"))
-            .and_then(|props| props.get(&key))
+        if let Some(root) = schema
+            && let Some(property) = properties.and_then(|props| props.get(&key))
         {
-            let validator = compile_schema(property)?;
+            let validator = compile_schema_with_root(root, property)?;
             candidates.retain(|value| schema_accepts(&validator, value));
         }
         if possibilities.len() * candidates.len() > 256 {
@@ -845,7 +851,9 @@ fn resolve_arguments(
             .collect();
     }
 
-    let validator = schema.map(compile_schema).transpose()?;
+    let validator = schema
+        .map(|root| compile_schema_with_root(root, root))
+        .transpose()?;
     let mut valid = possibilities
         .into_iter()
         .map(Value::Object)
@@ -865,13 +873,11 @@ fn resolve_arguments(
     Ok(candidate.as_object().expect("argument object").clone())
 }
 
-fn compile_schema(schema: &Value) -> Result<Grammar, String> {
-    Grammar::compile(
-        &GrammarSpec::Json {
-            schema: Some(schema.clone()),
-            strict: false,
-        },
-        None,
+fn compile_schema_with_root(root: &Value, schema: &Value) -> Result<Grammar, String> {
+    Grammar::compile_schema_with_root(
+        root,
+        schema,
+        false,
         Arc::new(Vocabulary::new(Vec::new())),
         &STOP_IDS,
     )
@@ -886,4 +892,136 @@ fn schema_accepts(grammar: &Grammar, value: &Value) -> bool {
             grammar.step_byte(&state, byte)
         })
         .is_some_and(|state| grammar.accepting(&state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialect::{ControlIds, Dialect, DialectKind};
+    use crate::protocol::{SemanticEvent, StopReason};
+    use crate::stream_parser::{ParserConfig, Step, StreamParser};
+    use serde_json::json;
+
+    fn ernie_dialect() -> Dialect {
+        let ids = ControlIds::resolve(
+            DialectKind::Ernie55,
+            |token| {
+                Control::ALL
+                    .iter()
+                    .find(|control| control.spelling() == token)
+                    .map(|control| *control as u32)
+            },
+            &STOP_IDS,
+        )
+        .expect("ERNIE control IDs");
+        Dialect::new(DialectKind::Ernie55, ids).expect("ERNIE dialect")
+    }
+
+    fn nested_defs_tools() -> Vec<ToolDef> {
+        vec![
+            ToolDef::from_value(&json!({
+                "name": "count_items",
+                "parameters": {
+                    "$defs": {
+                        "Count": {"type": "integer"},
+                        "Bucket": {
+                            "type": "object",
+                            "properties": {"count": {"$ref": "#/$defs/Count"}},
+                            "required": ["count"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "type": "object",
+                    "properties": {
+                        "count": {"$ref": "#/$defs/Count"},
+                        "bucket": {"$ref": "#/$defs/Bucket"}
+                    },
+                    "required": ["count", "bucket"],
+                    "additionalProperties": false
+                }
+            }))
+            .unwrap(),
+            ToolDef::from_value(&json!({
+                "name": "aliased_root",
+                "parameters": {
+                    "$defs": {
+                        "Count": {"type": "integer"},
+                        "Params": {
+                            "type": "object",
+                            "properties": {"count": {"$ref": "#/$defs/Count"}},
+                            "required": ["count"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "$ref": "#/$defs/Params"
+                }
+            }))
+            .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn resolves_nested_defs_refs_in_streaming_and_non_streaming_tool_calls() {
+        let tools = nested_defs_tools();
+        let body = concat!(
+            "<invoke name=\"count_items\">",
+            "<parameter name=\"count\">3</parameter>",
+            "<parameter name=\"bucket\">{\"count\":7}</parameter>",
+            "</invoke>",
+            "<invoke name=\"aliased_root\">",
+            "<parameter name=\"count\">9</parameter>",
+            "</invoke>",
+        );
+
+        // Non-streaming path via single-chunk Ernie55StreamParser.
+        let mut batch_parser = Ernie55StreamParser::new(&[], ArgumentMode::Schema(&tools)).unwrap();
+        batch_parser.push(Control::CallOpen as u32, b"").unwrap();
+        batch_parser.push(1000, body.as_bytes()).unwrap();
+        let batch_events = batch_parser.push(Control::CallClose as u32, b"").unwrap();
+        assert_eq!(batch_events.len(), 2);
+        batch_parser.push(Control::End as u32, b"").unwrap();
+        let completion = batch_parser.finish(false).unwrap();
+        assert_eq!(completion.tool_calls[0].name, "count_items");
+        assert_eq!(completion.tool_calls[0].arguments["count"], json!(3));
+        assert_eq!(completion.tool_calls[0].arguments["bucket"], json!({"count": 7}));
+        assert_eq!(completion.tool_calls[1].name, "aliased_root");
+        assert_eq!(completion.tool_calls[1].arguments["count"], json!(9));
+
+        // Streaming path via StreamParser byte-by-byte through DialectKind::Ernie55.
+        let mut stream = StreamParser::new(ParserConfig {
+            dialect: ernie_dialect(),
+            tools,
+            starts_in_reasoning: false,
+            reasoning_prefix: Vec::new(),
+            parallel_tool_calls: true,
+            tools_enabled: true,
+            call_id_prefix: "call".into(),
+        });
+        assert_eq!(stream.push(Control::CallOpen as u32, b""), Step::Continue);
+        for &byte in body.as_bytes() {
+            assert_eq!(stream.push(1000, &[byte]), Step::Continue);
+        }
+        assert_eq!(stream.push(Control::CallClose as u32, b""), Step::Continue);
+        let events = stream.take_events();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                SemanticEvent::ToolCallDone { name, .. } if name == "count_items"
+            )),
+            "expected ToolCallDone for count_items, got {events:?}"
+        );
+        let outcome = stream.finish(Some(Control::End as u32), StopReason::EndTurn);
+        assert!(outcome.errors.is_empty(), "unexpected errors: {:?}", outcome.errors);
+        assert_eq!(outcome.tool_calls.len(), 2);
+        assert_eq!(outcome.tool_calls[0].name, "count_items");
+        assert_eq!(
+            serde_json::from_str::<Value>(&outcome.tool_calls[0].arguments_json).unwrap(),
+            json!({"bucket": {"count": 7}, "count": 3})
+        );
+        assert_eq!(outcome.tool_calls[1].name, "aliased_root");
+        assert_eq!(
+            serde_json::from_str::<Value>(&outcome.tool_calls[1].arguments_json).unwrap(),
+            json!({"count": 9})
+        );
+    }
 }

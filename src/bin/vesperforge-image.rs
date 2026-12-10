@@ -324,6 +324,47 @@ fn write_stdout_str(text: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn commit_without_overwrite_fallback(tmp: &Path, dst: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let src = CString::new(tmp.as_os_str().as_bytes())
+        .map_err(|_| format!("Write {}: path contains an interior NUL byte", dst.display()))?;
+    let target = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| format!("Write {}: path contains an interior NUL byte", dst.display()))?;
+    // SAFETY: `src` and `target` are NUL-terminated C strings valid for the call duration.
+    let rc = unsafe { libc::renamex_np(src.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::AlreadyExists {
+        return Err(format!(
+            "Output file already exists: {} (pass -f or --overwrite to replace)",
+            dst.display()
+        )
+        .into());
+    }
+    if err.kind() == io::ErrorKind::Unsupported {
+        return Err(format!(
+            "Write {}: filesystem does not support atomic non-overwriting publish (pass -f or --overwrite to replace)",
+            dst.display()
+        )
+        .into());
+    }
+    Err(format!("Write {}: {err}", dst.display()).into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn commit_without_overwrite_fallback(_tmp: &Path, dst: &Path) -> Result<()> {
+    Err(format!(
+        "Write {}: filesystem does not support atomic non-overwriting publish (pass -f or --overwrite to replace)",
+        dst.display()
+    )
+    .into())
+}
+
 fn commit_without_overwrite(tmp: &Path, dst: &Path, hard_link_result: io::Result<()>) -> Result<()> {
     match hard_link_result {
         Ok(()) => {
@@ -335,24 +376,7 @@ fn commit_without_overwrite(tmp: &Path, dst: &Path, hard_link_result: io::Result
             dst.display()
         )
         .into()),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            match fs::OpenOptions::new().write(true).create_new(true).open(dst) {
-                Ok(placeholder) => {
-                    drop(placeholder);
-                    if let Err(rename_err) = fs::rename(tmp, dst) {
-                        let _ = fs::remove_file(dst);
-                        return Err(format!("Write {}: {rename_err}", dst.display()).into());
-                    }
-                    Ok(())
-                }
-                Err(claim_err) if claim_err.kind() == io::ErrorKind::AlreadyExists => Err(format!(
-                    "Output file already exists: {} (pass -f or --overwrite to replace)",
-                    dst.display()
-                )
-                .into()),
-                Err(claim_err) => Err(format!("Write {}: {claim_err}", dst.display()).into()),
-            }
-        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => commit_without_overwrite_fallback(tmp, dst),
         Err(e) => Err(format!("Write {}: {e}", dst.display()).into()),
     }
 }
@@ -2197,31 +2221,60 @@ mod tests {
         replace.commit(true).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"third");
 
-        // When hard_link returns Unsupported (e.g., exFAT/SMB), exclusive placeholder + rename
-        // still writes cleanly when absent and refuses to overwrite when present.
+        // When hard_link returns Unsupported (e.g., exFAT/SMB), macOS uses atomic RENAME_EXCL
+        // without creating a zero-byte placeholder, and other platforms fail clearly instead.
         let unsupported_src = dir.join("unsupported-src.png");
         let unsupported_dst = dir.join("unsupported-dst.png");
         fs::write(&unsupported_src, b"fallback-bytes").unwrap();
-        commit_without_overwrite(
-            &unsupported_src,
-            &unsupported_dst,
-            Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")),
-        )
-        .unwrap();
-        assert_eq!(fs::read(&unsupported_dst).unwrap(), b"fallback-bytes");
-        assert!(!unsupported_src.exists());
+        #[cfg(target_os = "macos")]
+        {
+            commit_without_overwrite(
+                &unsupported_src,
+                &unsupported_dst,
+                Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")),
+            )
+            .unwrap();
+            assert_eq!(fs::read(&unsupported_dst).unwrap(), b"fallback-bytes");
+            assert!(!unsupported_src.exists());
 
-        let race_src = dir.join("race-src.png");
-        fs::write(&race_src, b"new-bytes").unwrap();
-        let err = commit_without_overwrite(
-            &race_src,
-            &unsupported_dst,
-            Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("Output file already exists"), "unexpected: {err}");
-        assert_eq!(fs::read(&unsupported_dst).unwrap(), b"fallback-bytes");
+            let race_src = dir.join("race-src.png");
+            fs::write(&race_src, b"new-bytes").unwrap();
+            let err = commit_without_overwrite(
+                &race_src,
+                &unsupported_dst,
+                Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Output file already exists"), "unexpected: {err}");
+            assert_eq!(fs::read(&unsupported_dst).unwrap(), b"fallback-bytes");
+            assert_eq!(fs::read(&race_src).unwrap(), b"new-bytes");
+
+            let missing_src = dir.join("missing-src.png");
+            let missing_dst = dir.join("missing-dst.png");
+            assert!(
+                commit_without_overwrite(
+                    &missing_src,
+                    &missing_dst,
+                    Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")),
+                )
+                .is_err()
+            );
+            assert!(!missing_dst.exists());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let err = commit_without_overwrite(
+                &unsupported_src,
+                &unsupported_dst,
+                Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("does not support atomic non-overwriting publish"), "unexpected: {err}");
+            assert!(!unsupported_dst.exists());
+            assert_eq!(fs::read(&unsupported_src).unwrap(), b"fallback-bytes");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

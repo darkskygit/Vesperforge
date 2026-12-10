@@ -318,8 +318,34 @@ CHERRY_PICK_AGGREGATIONS: frozenset[str] = frozenset(
     {"best_of_n", "min_only", "max_only", "fastest_only", "best_only", "cherry_pick"}
 )
 ALLOWED_EXTERNAL_DRAFT_LICENSES: frozenset[str] = frozenset({"Apache-2.0", "MIT"})
+ALLOWED_EXTERNAL_DRAFT_KINDS: frozenset[str] = frozenset({"dflash2"})
 ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES: frozenset[str] = frozenset(
     {"greedy_0ulp_certified", "stochastic_unbiased_certified", "lossy_plan_verify"}
+)
+_SUCCESS_REQUEST_STATUSES: frozenset[str] = frozenset({"completed", "ok", "succeeded"})
+KNOWN_PLAN_BITS: dict[str, int] = {
+    "C_TF32_PREFILL": 1 << 0,
+    "C_QWEN_WIDE_M4": 1 << 1,
+    "C_FLASH_WIDE_QMV": 1 << 2,
+    "C_GLM_INDEXED_NAX_LONG": 1 << 3,
+    "C_MOSS_D1C": 1 << 4,
+    "C_BAILING_PREFILL": 1 << 5,
+    "C_ERNIE55_PREFILL": 1 << 6,
+    "C_QWEN_DFLASH_QMM": 1 << 7,
+    "K_QWEN_KV_Q8": 1 << 8,
+    "W_HOT_HI6": 1 << 12,
+    "W_HOT_HI4": 1 << 13,
+    "W_HOT_HI5": 1 << 14,
+    "FAST_MOSS_NEWTON_SKIP": 1 << 24,
+}
+KNOWN_PLAN_MASK: int = sum(KNOWN_PLAN_BITS.values())
+W_HOT_PLAN_MASK: int = (
+    KNOWN_PLAN_BITS["W_HOT_HI6"] | KNOWN_PLAN_BITS["W_HOT_HI4"] | KNOWN_PLAN_BITS["W_HOT_HI5"]
+)
+DFLASH2_LOSSY_VERIFY_MASK: int = KNOWN_PLAN_BITS["C_QWEN_DFLASH_QMM"]
+_HEX_LITERAL_PAT: str = r"0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*"
+_NON_QWEN27_MODEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:qwen4|flash[-_]?next|glm|deepseek|ernie|ling|inkling|bailing)(?=$|[^a-z])"
 )
 _SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 
@@ -371,10 +397,8 @@ def _is_failed_request(req: Mapping[str, Any]) -> bool:
         return True
     status = req.get("status")
     if isinstance(status, str):
-        status = status.lower()
-        if status in {"failed", "error"}:
-            return True
-        if status == "incomplete":
+        norm_status = status.strip().lower()
+        if norm_status == "incomplete":
             details = req.get("incomplete_details")
             if details is not None and not isinstance(details, Mapping):
                 return True
@@ -393,6 +417,10 @@ def _is_failed_request(req: Mapping[str, Any]) -> bool:
                 normalized.append(norm)
             if len(normalized) == 2 and normalized[0] != normalized[1]:
                 return True
+        elif norm_status not in _SUCCESS_REQUEST_STATUSES:
+            return True
+    elif status is not None:
+        return True
     return req.get("error") is not None
 
 
@@ -1244,10 +1272,63 @@ def _declares_exact_precision(value: Any) -> bool:
     return any(isinstance(mode, str) and mode.strip().casefold() == "exact" for mode in modes)
 
 
-def _verify_plan_tags(value: Any) -> list[str]:
+def _parse_plan_names(names_str: str) -> int | None:
+    stripped = names_str.strip()
+    if not stripped:
+        return None
+    if stripped.upper() == "EXACT":
+        return 0
+    bits = 0
+    for part in stripped.split("|"):
+        name = part.strip().upper()
+        if not name or name == "EXACT" or name not in KNOWN_PLAN_BITS:
+            return None
+        bit = KNOWN_PLAN_BITS[name]
+        if bits & bit:
+            return None
+        bits |= bit
+    return bits
+
+
+def _parse_verify_plan(value: Any) -> tuple[bool, int | None, str | None]:
+    if value is None:
+        return (True, None, None)
     if not isinstance(value, str):
-        return []
-    return [tag for tag in re.findall(r"[a-z0-9_]+", value.casefold()) if tag != "plan"]
+        return (False, None, f"verify_plan={value!r} must be a string")
+    text = value.strip()
+    if not text:
+        return (True, None, None)
+
+    bits: int | None = None
+    lowered = text.lower()
+    if lowered in {"exact", "plan::exact"}:
+        bits = 0
+    elif m := re.fullmatch(rf"Plan\(\s*({_HEX_LITERAL_PAT})\s*(?::\s*([^)]+))?\s*\)", text, re.IGNORECASE):
+        hex_bits = int(m.group(1).replace("_", ""), 16)
+        if m.group(2) is not None:
+            name_bits = _parse_plan_names(m.group(2))
+            if name_bits is None or name_bits != hex_bits:
+                return (False, None, f"mismatched verify_plan {value!r}")
+        bits = hex_bits
+    elif m := re.fullmatch(rf"({_HEX_LITERAL_PAT})\s*\(\s*([^)]+)\s*\)", text):
+        hex_bits = int(m.group(1).replace("_", ""), 16)
+        name_bits = _parse_plan_names(m.group(2))
+        if name_bits is None or name_bits != hex_bits:
+            return (False, None, f"mismatched verify_plan {value!r}")
+        bits = hex_bits
+    elif re.fullmatch(rf"(?:{_HEX_LITERAL_PAT}|0(?:_?0)*)", text):
+        bits = int(text.replace("_", ""), 16) if lowered.startswith("0x") else 0
+    else:
+        bits = _parse_plan_names(text)
+
+    if bits is None:
+        return (False, None, f"unknown verify_plan {value!r}")
+    unknown = bits & ~KNOWN_PLAN_MASK
+    if unknown != 0:
+        return (False, None, f"verify_plan {value!r} has unknown bits {unknown:#x}")
+    if bin(bits & W_HOT_PLAN_MASK).count("1") > 1:
+        return (False, None, f"verify_plan {value!r} selects multiple W_HOT_HI* overlays")
+    return (True, bits, None)
 
 
 def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
@@ -1333,21 +1414,83 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
         )
 
     verify_plan = ext.get("verify_plan")
-    plan_tags = _verify_plan_tags(verify_plan)
-    exact_tags = [re.fullmatch(r"exact|(?:0[xob])?[0_]*0[0_]*", tag) is not None for tag in plan_tags]
-    if lossless_mode == "lossy_plan_verify":
-        if not plan_tags or any(exact_tags):
+    plan_ok, plan_bits, plan_err = _parse_verify_plan(verify_plan)
+    kind_val = ext.get("kind")
+    arch_str = ext.get("architecture")
+    if kind_val is not None:
+        if not isinstance(kind_val, str) or kind_val.strip().lower() not in ALLOWED_EXTERNAL_DRAFT_KINDS:
             violations.append(
-                "MISSING_EXTERNAL_DRAFT_VERIFY_PLAN: lossy_plan_verify requires a non-exact verify_plan"
+                f"INVALID_EXTERNAL_DRAFT_KIND: kind={kind_val!r} "
+                f"must be one of {sorted(ALLOWED_EXTERNAL_DRAFT_KINDS)}"
+            )
+    elif not isinstance(arch_str, str) or "dflash" not in arch_str.lower():
+        violations.append(
+            f"INVALID_EXTERNAL_DRAFT_KIND: missing kind requires a DFlash architecture, got {arch_str!r}"
+        )
+
+    verify_plan_bits = ext.get("verify_plan_bits")
+    if verify_plan_bits is not None:
+        if type(verify_plan_bits) is not int or verify_plan_bits < 0:
+            violations.append(
+                f"INVALID_EXTERNAL_DRAFT_VERIFY_PLAN_BITS: verify_plan_bits={verify_plan_bits!r} "
+                "must be a non-negative integer"
+            )
+        elif lossless_mode == "lossy_plan_verify":
+            if verify_plan_bits != DFLASH2_LOSSY_VERIFY_MASK or (
+                plan_ok and plan_bits is not None and verify_plan_bits != plan_bits
+            ):
+                violations.append(
+                    f"EXTERNAL_DRAFT_VERIFY_PLAN_MISMATCH: verify_plan_bits={verify_plan_bits:#x} "
+                    f"must match C_QWEN_DFLASH_QMM ({DFLASH2_LOSSY_VERIFY_MASK:#x})"
+                )
+        elif lossless_mode in ("greedy_0ulp_certified", "stochastic_unbiased_certified"):
+            if verify_plan_bits != 0:
+                violations.append(
+                    "LOSSY_EXTERNAL_DRAFT_VERIFY_PLAN_ON_CERTIFIED_MODE: "
+                    f"verify_plan_bits={verify_plan_bits:#x} must be 0"
+                )
+
+    if lossless_mode == "lossy_plan_verify":
+        if not plan_ok or plan_bits is None or plan_bits == 0:
+            detail = plan_err or "lossy_plan_verify requires a non-exact verify_plan"
+            violations.append(f"MISSING_EXTERNAL_DRAFT_VERIFY_PLAN: {detail}")
+        elif plan_bits != DFLASH2_LOSSY_VERIFY_MASK:
+            violations.append(
+                "MISSING_EXTERNAL_DRAFT_VERIFY_PLAN: "
+                f"DFlash2 lossy_plan_verify requires C_QWEN_DFLASH_QMM (0x80), got {verify_plan!r}"
             )
         if any(_declares_exact_precision(receipt.get(field)) for field in ("precision", "precision_mode")):
             violations.append(
                 "LOSSY_EXTERNAL_DRAFT_ON_EXACT_TRACK: exact precision requires lossless verification"
             )
+        for field in ("model", "target_repo", "model_id"):
+            model_val = receipt.get(field)
+            if isinstance(model_val, str):
+                lowered_model = model_val.lower()
+                if (
+                    "qwen27" not in lowered_model
+                    and "27b" not in lowered_model
+                    and _NON_QWEN27_MODEL_RE.search(lowered_model)
+                ):
+                    violations.append(
+                        f"INCOMPATIBLE_EXTERNAL_DRAFT_MODEL: {field}={model_val!r} "
+                        "does not support C_QWEN_DFLASH_QMM (0x80)"
+                    )
+        try:
+            reqs = _successful_requests(receipt)
+        except ValueError:
+            reqs = None
+        if reqs is not None:
+            for idx, req in enumerate(reqs):
+                for key in ("plan", "plan_bits"):
+                    req_plan = req.get(key)
+                    if type(req_plan) is int and (req_plan & DFLASH2_LOSSY_VERIFY_MASK) == 0:
+                        violations.append(
+                            f"EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH: request {idx} {key}={req_plan:#x} "
+                            "lacks C_QWEN_DFLASH_QMM (0x80)"
+                        )
     elif lossless_mode in ("greedy_0ulp_certified", "stochastic_unbiased_certified"):
-        if verify_plan is not None and (
-            not isinstance(verify_plan, str) or (verify_plan.strip() and not (plan_tags and all(exact_tags)))
-        ):
+        if verify_plan is not None and (not plan_ok or (plan_bits is not None and plan_bits != 0)):
             violations.append(
                 "LOSSY_EXTERNAL_DRAFT_VERIFY_PLAN_ON_CERTIFIED_MODE: certified verification requires an exact plan"
             )

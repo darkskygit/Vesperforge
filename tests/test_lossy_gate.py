@@ -39,6 +39,43 @@ def suite_records(kl=0.0, needle_hits=64, divergence=None, mismatches=0, fr_kls=
     ]
 
 
+def dflash_suite_records(rows=8, teacher_blocks=64, fr_committed=None):
+    if fr_committed is None:
+        fr_committed = [rows] * 32
+    records = suite_records()
+    t_steps = []
+    for block in range(teacher_blocks):
+        for row_idx in range(rows):
+            t_steps.append({"depth": 1000 + block * rows + row_idx, "row_idx": row_idx, "stats": stats()})
+    records[1] = {
+        "id": "t",
+        "op": "teacher",
+        "steps": t_steps,
+        "dflash_verify_rows": rows,
+        "dflash_verify_steps": teacher_blocks,
+    }
+    fr_steps = []
+    for count in fr_committed:
+        for row_idx in range(count):
+            step = stats()
+            step["row_idx"] = row_idx
+            fr_steps.append(step)
+    records[2] = {
+        "id": "f",
+        "op": "fr256",
+        "steps": fr_steps,
+        "committed": list(fr_committed),
+        "states": [{"step": 16 * (i + 1), "relative_frobenius": 1e-4} for i in range(16)],
+        "dflash_verify_rows": rows,
+        "dflash_verify_steps": len(fr_committed),
+    }
+    records.append({"op": "session_prefix_batch", "id": "prefix_batch"})
+    for record in records:
+        record.setdefault("dflash_verify_rows", rows)
+        record.setdefault("dflash_verify_steps", 3)
+    return records
+
+
 class PlanClassTest(unittest.TestCase):
     def test_loosest_class_decides(self):
         self.assertEqual(gate.plan_class(0x1), "C")
@@ -82,15 +119,74 @@ class SummaryTest(unittest.TestCase):
         records = suite_records()
         self.assertTrue(gate.receipt(1, "C", records)["pass"])
         self.assertFalse(gate.receipt(0x80, "C", records)["pass"])
-        records.append({"op": "session_prefix_batch", "id": "prefix_batch"})
-        for record in records:
-            record.update(dflash_verify_rows=8, dflash_verify_steps=3)
-        self.assertTrue(gate.receipt(0x80, "C", records)["pass"])
+        dflash_records = dflash_suite_records()
+        self.assertTrue(gate.receipt(0x80, "C", dflash_records)["pass"])
+        partial_fr = dflash_suite_records(fr_committed=[8] * 32 + [2])
+        self.assertTrue(gate.receipt(0x80, "C", partial_fr)["pass"])
         for rows, steps in [(1, 3), (8, 0), (None, 3), (8, None)]:
-            records[-1].update(dflash_verify_rows=rows, dflash_verify_steps=steps)
-            receipt = gate.receipt(0x80, "C", records)
+            dflash_records[-1].update(dflash_verify_rows=rows, dflash_verify_steps=steps)
+            receipt = gate.receipt(0x80, "C", dflash_records)
             self.assertFalse(receipt["pass"])
             self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["prefix_batch"])
+
+    def test_dflash_rejects_incomplete_or_duplicate_block_rows(self):
+        truncated = dflash_suite_records()
+        truncated[1]["dflash_verify_steps"] = 4
+        truncated[1]["steps"] = truncated[1]["steps"][:1]
+        receipt = gate.receipt(0x80, "C", truncated)
+        self.assertFalse(receipt["pass"])
+        self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["t"])
+        self.assertFalse(gate.verdict("C", gate.summarize(truncated), required=("teacher",))[1])
+
+        duplicate_row = dflash_suite_records()
+        duplicate_row[1]["steps"][1]["row_idx"] = 0
+        receipt = gate.receipt(0x80, "C", duplicate_row)
+        self.assertFalse(receipt["pass"])
+        self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["t"])
+        self.assertFalse(gate.verdict("C", gate.summarize(duplicate_row), required=("teacher",))[1])
+
+        bad_fr_len = dflash_suite_records(fr_committed=[8] * 31 + [3])
+        bad_fr_len[2]["steps"].pop()
+        receipt = gate.receipt(0x80, "C", bad_fr_len)
+        self.assertFalse(receipt["pass"])
+        self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["f"])
+
+        bad_fr_dup = dflash_suite_records(fr_committed=[8] * 31 + [3])
+        bad_fr_dup[2]["steps"][-1]["row_idx"] = 0
+        receipt = gate.receipt(0x80, "C", bad_fr_dup)
+        self.assertFalse(receipt["pass"])
+        self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["f"])
+        self.assertFalse(gate.verdict("C", gate.summarize(bad_fr_dup), required=("fr256",))[1])
+
+        reversed_teacher = dflash_suite_records()
+        for idx, val in enumerate(reversed(range(8))):
+            reversed_teacher[1]["steps"][idx]["row_idx"] = val
+        self.assertFalse(gate.receipt(0x80, "C", reversed_teacher)["pass"])
+        self.assertFalse(gate.verdict("C", gate.summarize(reversed_teacher), required=("teacher",))[1])
+
+        reversed_fr = dflash_suite_records()
+        for idx, val in enumerate(reversed(range(8))):
+            reversed_fr[2]["steps"][idx]["row_idx"] = val
+        self.assertFalse(gate.receipt(0x80, "C", reversed_fr)["pass"])
+        self.assertFalse(gate.verdict("C", gate.summarize(reversed_fr), required=("fr256",))[1])
+
+        for const_idx in (0, 5):
+            const_fr = dflash_suite_records()
+            del const_fr[2]["committed"]
+            for step in const_fr[2]["steps"]:
+                step["row_idx"] = const_idx
+            receipt = gate.receipt(0x80, "C", const_fr)
+            self.assertFalse(receipt["pass"])
+            self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["f"])
+            self.assertFalse(gate.verdict("C", gate.summarize(const_fr), required=("fr256",))[1])
+
+        bad_fr_oob = dflash_suite_records()
+        del bad_fr_oob[2]["committed"]
+        bad_fr_oob[2]["steps"][0]["row_idx"] = 8
+        receipt = gate.receipt(0x80, "C", bad_fr_oob)
+        self.assertFalse(receipt["pass"])
+        self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["f"])
+        self.assertFalse(gate.verdict("C", gate.summarize(bad_fr_oob), required=("fr256",))[1])
 
     def test_depth_buckets_take_their_own_p99(self):
         shallow = teacher([1e-5] * 100, depth=100)
@@ -248,7 +344,10 @@ class SuiteAndCliTest(unittest.TestCase):
             tmp = Path(directory)
             suite = tmp / "suite.json"
             suite.write_text(json.dumps({"teacher": [{}], "session_prefix_batch": [{}]}))
-            rows = [teacher([0.0]), {"op": "session_prefix_batch", "id": "pb"}]
+            t_row = teacher([0.0] * 8)
+            for idx, step in enumerate(t_row["steps"]):
+                step["row_idx"] = idx
+            rows = [t_row, {"op": "session_prefix_batch", "id": "pb"}]
             for row in rows:
                 row.update(dflash_verify_rows=8, dflash_verify_steps=1)
             out = tmp / "receipt.json"

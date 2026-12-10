@@ -410,6 +410,22 @@ class ReceiptGuardrailTest(unittest.TestCase):
                 if not valid:
                     self.assertTrue(any("SHALLOW_WAVE_DEPTH" in v for v in violations), violations)
 
+    def test_non_terminal_and_cancelled_request_statuses_are_rejected(self) -> None:
+        for bad_status in ("cancelled", "queued", "in_progress", "unknown_status", "", "   "):
+            with self.subTest(status=bad_status):
+                receipt = _valid_online_receipt()
+                receipt["requests"][0]["status"] = bad_status
+                ok, violations = bench_guard.validate_benchmark_receipt(receipt)
+                self.assertFalse(ok, violations)
+                self.assertTrue(any("SHALLOW_WAVE_DEPTH" in v for v in violations), violations)
+
+        for ok_status in ("completed", "ok", "succeeded"):
+            with self.subTest(status=ok_status):
+                receipt = _valid_online_receipt()
+                receipt["requests"][0]["status"] = ok_status
+                ok, violations = bench_guard.validate_benchmark_receipt(receipt)
+                self.assertTrue(ok, violations)
+
     def test_guardrail_1_offline_enforces_n_minus_1_and_metric_bounds(self) -> None:
         # 2 streams * 128 tokens over union [2.0, 4.5] (2.5s):
         # N-1 gives (127 + 127) / 2.5 = 101.6 tok/s, while N gives 256 / 2.5 = 102.4 (+0.79%).
@@ -973,9 +989,24 @@ class ReceiptGuardrailTest(unittest.TestCase):
             _valid_offline_receipt(external_draft=lossy, precision="auto")
         )
         self.assertTrue(ok, violations)
+        for good_plan in (
+            "0x80 (C_QWEN_DFLASH_QMM)",
+            "C_QWEN_DFLASH_QMM",
+            "0x80",
+            "Plan(0x80:C_QWEN_DFLASH_QMM)",
+        ):
+            with self.subTest(good_verify_plan=good_plan):
+                ok, violations = bench_guard.check_external_draft(
+                    {"external_draft": dict(lossy, verify_plan=good_plan)}
+                )
+                self.assertTrue(ok, violations)
+
         for bad_plan in (
             None, 0x80, "", "   ", "exact", "Plan::EXACT", "0x000 (EXACT)", "0",
             "Plan(0x0)", "Plan(0x0:EXACT)", "0x80 (EXACT)", "0x80 (0x0)", "Plan(0x00_00)",
+            "0x_", "Plan(0x_)", "0x_ (EXACT)", "0x80 (C_QWEN_DFLASH_QMM|C_QWEN_DFLASH_QMM)",
+            "unknown", "N/A", "0x80 (UNKNOWN_PLAN)", "0x80 (C_TF32_PREFILL)",
+            "0x200", "0x1 (C_TF32_PREFILL)", "0x81 (C_TF32_PREFILL|C_QWEN_DFLASH_QMM)",
         ):
             with self.subTest(verify_plan=bad_plan):
                 ok, violations = bench_guard.check_external_draft(
@@ -983,6 +1014,80 @@ class ReceiptGuardrailTest(unittest.TestCase):
                 )
                 self.assertFalse(ok)
                 self.assertTrue(any("MISSING_EXTERNAL_DRAFT_VERIFY_PLAN" in v for v in violations), violations)
+
+        # Validate kind whitelist, optional verify_plan_bits, and model/request plan consistency.
+        ok, violations = bench_guard.validate_benchmark_receipt(
+            _valid_offline_receipt(
+                model="mlx-community/Qwen3.8-27B-4bit",
+                external_draft=dict(lossy, kind="dflash2", verify_plan_bits=0x80),
+                requests=[
+                    {
+                        "input_tokens": 8192,
+                        "output_tokens": 128,
+                        "first_token_s": 2.0,
+                        "last_token_s": 4.0,
+                        "plan": 0x80,
+                    },
+                    {
+                        "input_tokens": 8192,
+                        "output_tokens": 128,
+                        "first_token_s": 2.5,
+                        "last_token_s": 4.5,
+                        "plan_bits": 0x80,
+                    },
+                ],
+            )
+        )
+        self.assertTrue(ok, violations)
+
+        for bad_kind in ("other_draft", "", 123):
+            ok, violations = bench_guard.check_external_draft(
+                {"external_draft": dict(base_ext, kind=bad_kind)}
+            )
+            self.assertFalse(ok, bad_kind)
+            self.assertTrue(any("INVALID_EXTERNAL_DRAFT_KIND" in v for v in violations), violations)
+
+        ok, violations = bench_guard.check_external_draft(
+            {"external_draft": dict(base_ext, architecture="Eagle-2")}
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("INVALID_EXTERNAL_DRAFT_KIND" in v for v in violations), violations)
+
+        ok, violations = bench_guard.check_external_draft(
+            {"external_draft": dict(lossy, verify_plan_bits=0x1)}
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("EXTERNAL_DRAFT_VERIFY_PLAN_MISMATCH" in v for v in violations), violations)
+
+        ok, violations = bench_guard.check_external_draft(
+            {"external_draft": dict(base_ext, verify_plan_bits=0x80)}
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("LOSSY_EXTERNAL_DRAFT_VERIFY_PLAN_ON_CERTIFIED_MODE" in v for v in violations), violations)
+
+        ok, violations = bench_guard.check_external_draft(
+            {"external_draft": dict(base_ext, verify_plan_bits=0)}
+        )
+        self.assertTrue(ok, violations)
+
+        for non_qwen27 in ("zai-org/GLM-5.3", "Qwen4-MoE-35B", "inclusionAI/Ling-3.2", "deepseek-v4"):
+            ok, violations = bench_guard.check_external_draft(
+                {"model": non_qwen27, "external_draft": lossy}
+            )
+            self.assertFalse(ok, non_qwen27)
+            self.assertTrue(any("INCOMPATIBLE_EXTERNAL_DRAFT_MODEL" in v for v in violations), violations)
+
+        bad_req_receipt = _valid_offline_receipt(
+            model="sampling-qwen27",
+            external_draft=lossy,
+            requests=[
+                {"input_tokens": 8192, "output_tokens": 128, "first_token_s": 2.0, "last_token_s": 4.0, "plan": 0},
+                {"input_tokens": 8192, "output_tokens": 128, "first_token_s": 2.5, "last_token_s": 4.5, "plan": 0x80},
+            ],
+        )
+        ok, violations = bench_guard.check_external_draft(bad_req_receipt)
+        self.assertFalse(ok)
+        self.assertTrue(any("EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH" in v for v in violations), violations)
         for precision in (
             {"precision": "exact"},
             {"precision_mode": " EXACT "},

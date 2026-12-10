@@ -347,7 +347,17 @@ impl Schemas {
     /// Compile a schema. `strict` follows the Responses strict contract: every object
     /// property is required and no additional properties are allowed.
     fn compile(&mut self, schema: &Value, strict: bool, depth: usize) -> Result<u32, GrammarError> {
-        self.compile_at(schema, strict, depth, &mut SchemaContext::new(schema))
+        self.compile_with_root(schema, schema, strict, depth)
+    }
+
+    fn compile_with_root(
+        &mut self,
+        root: &Value,
+        schema: &Value,
+        strict: bool,
+        depth: usize,
+    ) -> Result<u32, GrammarError> {
+        self.compile_at(schema, strict, depth, &mut SchemaContext::new(root))
     }
 
     fn compile_at(&mut self, schema: &Value, strict: bool, depth: usize, ctx: &mut SchemaContext<'_>) -> Result<u32, GrammarError> {
@@ -1050,16 +1060,11 @@ impl Grammar {
         Self::compile_with_reasoning(spec, dialect, vocab, stop, JsonReasoning::None)
     }
 
-    /// Compile a JSON response whose prompt may already be inside a reasoning block.
-    pub fn compile_with_reasoning(
-        spec: &GrammarSpec,
-        dialect: Option<&Dialect>,
-        vocab: Arc<Vocabulary>,
-        stop: &[u32],
-        json_reasoning: JsonReasoning,
-    ) -> Result<Self, GrammarError> {
-        let mut schemas = Schemas::new();
-        let mut grammar = Self {
+    fn empty(dialect: Option<&Dialect>, vocab: Arc<Vocabulary>, stop: &[u32]) -> Result<Self, GrammarError> {
+        if stop.is_empty() {
+            return Err(error("a grammar needs a stop token"));
+        }
+        Ok(Self {
             schemas: Schemas::new(),
             root: ANY_OBJECT,
             tool_mode: None,
@@ -1071,10 +1076,34 @@ impl Grammar {
             vocab,
             stop: stop.to_vec(),
             cache: Mutex::new(HashMap::new()),
-        };
-        if grammar.stop.is_empty() {
-            return Err(error("a grammar needs a stop token"));
-        }
+        })
+    }
+
+    /// Compile a JSON schema while resolving `$defs` and `definitions` against `root`.
+    pub fn compile_schema_with_root(
+        root: &Value,
+        schema: &Value,
+        strict: bool,
+        vocab: Arc<Vocabulary>,
+        stop: &[u32],
+    ) -> Result<Self, GrammarError> {
+        let mut schemas = Schemas::new();
+        let mut grammar = Self::empty(None, vocab, stop)?;
+        grammar.root = schemas.compile_with_root(root, schema, strict, 0)?;
+        grammar.schemas = schemas;
+        Ok(grammar)
+    }
+
+    /// Compile a JSON response whose prompt may already be inside a reasoning block.
+    pub fn compile_with_reasoning(
+        spec: &GrammarSpec,
+        dialect: Option<&Dialect>,
+        vocab: Arc<Vocabulary>,
+        stop: &[u32],
+        json_reasoning: JsonReasoning,
+    ) -> Result<Self, GrammarError> {
+        let mut schemas = Schemas::new();
+        let mut grammar = Self::empty(dialect, vocab, stop)?;
         match spec {
             GrammarSpec::Json { schema, strict } => {
                 grammar.json_reasoning = json_reasoning;
@@ -2140,6 +2169,35 @@ mod tests {
             assert_eq!(accepts(&grammar, "{}"), !strict);
             assert_eq!(accepts(&grammar, r#"{"item":{"id":7,"extra":true}}"#), !strict);
         }
+    }
+
+    #[test]
+    fn compile_schema_with_root_resolves_defs_for_subschema() {
+        let root = serde_json::json!({
+            "$defs": {
+                "Count": {"type": "integer"},
+                "Pair": {
+                    "type": "object",
+                    "properties": {"count": {"$ref": "#/$defs/Count"}},
+                    "required": ["count"],
+                    "additionalProperties": false
+                }
+            },
+            "type": "object",
+            "properties": {
+                "count": {"$ref": "#/$defs/Count"},
+                "pair": {"$ref": "#/$defs/Pair"}
+            }
+        });
+        let count_prop = &root["properties"]["count"];
+        let count_grammar = Grammar::compile_schema_with_root(&root, count_prop, false, byte_vocab(), &[300]).unwrap();
+        assert!(accepts(&count_grammar, "42"));
+        assert!(!accepts(&count_grammar, r#""42""#));
+
+        let pair_prop = &root["properties"]["pair"];
+        let pair_grammar = Grammar::compile_schema_with_root(&root, pair_prop, false, byte_vocab(), &[300]).unwrap();
+        assert!(accepts(&pair_grammar, r#"{"count":3}"#));
+        assert!(!accepts(&pair_grammar, r#"{"count":"3"}"#));
     }
 
     #[test]

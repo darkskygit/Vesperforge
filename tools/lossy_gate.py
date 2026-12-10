@@ -89,12 +89,82 @@ def finite(value):
     return value is not None and isinstance(value, (int, float)) and math.isfinite(value)
 
 
+def _valid_dflash_teacher_record(record, rows, verify_steps):
+    steps = record.get("steps")
+    if not isinstance(steps, list) or len(steps) != verify_steps * rows:
+        return False
+    expected = list(range(rows))
+    for start in range(0, len(steps), rows):
+        block = steps[start:start + rows]
+        row_idxs = [s.get("row_idx") if isinstance(s, dict) else None for s in block]
+        if not all(type(idx) is int for idx in row_idxs) or row_idxs != expected:
+            return False
+    return True
+
+
+def _valid_dflash_fr256_record(record, rows, verify_steps):
+    steps = record.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return False
+    committed = record.get("committed")
+    if committed is not None:
+        if not isinstance(committed, list) or len(committed) != verify_steps:
+            return False
+        if not all(type(count) is int and 1 <= count <= rows for count in committed):
+            return False
+        if sum(committed) != len(steps):
+            return False
+        offset = 0
+        for count in committed:
+            block = steps[offset:offset + count]
+            row_idxs = [s.get("row_idx") if isinstance(s, dict) else None for s in block]
+            if not all(type(idx) is int for idx in row_idxs) or row_idxs != list(range(count)):
+                return False
+            offset += count
+        return True
+    row_idxs = [s.get("row_idx") if isinstance(s, dict) else None for s in steps]
+    if not all(type(idx) is int for idx in row_idxs) or row_idxs[0] != 0:
+        return False
+    blocks = []
+    for idx in row_idxs:
+        if idx == 0:
+            blocks.append([0])
+        else:
+            blocks[-1].append(idx)
+    if len(blocks) != verify_steps:
+        return False
+    return all(1 <= len(block) <= rows and block == list(range(len(block))) for block in blocks)
+
+
+def _dflash_probe_exercised(record):
+    rows = record.get("dflash_verify_rows")
+    steps = record.get("dflash_verify_steps")
+    if not (type(rows) is int and 2 <= rows <= 8 and type(steps) is int and steps > 0):
+        return False
+    op = record.get("op")
+    if op == "teacher":
+        return _valid_dflash_teacher_record(record, rows, steps)
+    if op == "fr256":
+        return _valid_dflash_fr256_record(record, rows, steps)
+    return True
+
+
 def summarize_teacher(records):
     kls, buckets, rows = [], {}, {}
     high, flips, nonfinite = 0, 0, 0
     nll_exact = nll_cand = 0.0
     steps = agreements = 0
+    dflash_complete = True
     for record in records:
+        rows_val = record.get("dflash_verify_rows")
+        steps_val = record.get("dflash_verify_steps")
+        if rows_val is not None or steps_val is not None:
+            if not (
+                type(rows_val) is int and 2 <= rows_val <= 8
+                and type(steps_val) is int and steps_val > 0
+                and _valid_dflash_teacher_record(record, rows_val, steps_val)
+            ):
+                dflash_complete = False
         for step in record["steps"]:
             stats = step["stats"]
             steps += 1
@@ -126,6 +196,7 @@ def summarize_teacher(records):
         "high_margin_flips": flips,
         "flip_rate": flips / high if high else 0.0,
         "delta_nll": (nll_cand - nll_exact) / nll_exact if nll_exact > 0 else 0.0,
+        "dflash_complete": dflash_complete,
     }
 
     if rows:
@@ -186,6 +257,15 @@ def summarize_fr256(record):
     missing_state = bool(has_recurrent_state) and (
         len(valid_states) < 3 or len(valid_states) != len(states) or not finite(final_error)
     )
+    rows_val = record.get("dflash_verify_rows")
+    steps_val = record.get("dflash_verify_steps")
+    dflash_complete = True
+    if rows_val is not None or steps_val is not None:
+        dflash_complete = (
+            type(rows_val) is int and 2 <= rows_val <= 8
+            and type(steps_val) is int and steps_val > 0
+            and _valid_dflash_fr256_record(record, rows_val, steps_val)
+        )
     return {
         "id": record.get("id"),
         "has_recurrent_state": bool(has_recurrent_state),
@@ -200,6 +280,7 @@ def summarize_fr256(record):
         "state_slope_t": t,
         "state_growth_significant": slope > 0 and t > SLOPE_T_SIGNIFICANT,
         "final_state_error": final_error,
+        "dflash_complete": dflash_complete,
     }
 
 
@@ -226,10 +307,7 @@ def summarize(records, plan=0):
         probes = [r for r in records if r.get("op") != "encode"]
         summary["dflash_verify_exercised"] = {
             "probes": len(probes),
-            "missing": [r.get("id") for r in probes if not (
-                type(r.get("dflash_verify_rows")) is int and 2 <= r["dflash_verify_rows"] <= 8
-                and type(r.get("dflash_verify_steps")) is int and r["dflash_verify_steps"] > 0
-            )],
+            "missing": [r.get("id") for r in probes if not _dflash_probe_exercised(r)],
         }
     if by_op["rollback"]:
         summary["rollback"] = summarize_rollback(by_op["rollback"])
@@ -263,7 +341,7 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
                             rollback is not None and rollback["bit_mismatches"] == 0))
     if "teacher" in required:
         teacher = summary.get("teacher")
-        present = teacher is not None and teacher["steps"] > 0
+        present = teacher is not None and teacher["steps"] > 0 and teacher.get("dflash_complete", True)
         get = (lambda key: teacher[key]) if present else (lambda key: None)
         checks += [
             check("nonfinite_steps", get("nonfinite"), 0, present and teacher["nonfinite"] == 0),
@@ -278,16 +356,21 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
         ]
     if "fr256" in required:
         runs = summary.get("fr256") or []
+        incomplete_dflash = [r.get("id") for r in runs if not r.get("dflash_complete", True)]
         nonfinite = sum(r["kl_nonfinite"] for r in runs)
-        checks.append(check("fr256_nonfinite_steps", nonfinite, 0, bool(runs) and nonfinite == 0))
+        checks.append(check("fr256_nonfinite_steps", nonfinite, 0,
+                            bool(runs) and nonfinite == 0 and not incomplete_dflash))
         worst = max((r["kl_ratio"] for r in runs), default=None)
-        checks.append(check("fr256_kl_ratio", worst, FR_RATIO_MAX, runs and worst <= FR_RATIO_MAX))
+        checks.append(check("fr256_kl_ratio", worst, FR_RATIO_MAX,
+                            runs and worst <= FR_RATIO_MAX and not incomplete_dflash))
         growing = [r["id"] for r in runs if r["state_growth_significant"]]
         missing = [r["id"] for r in runs if r.get("state_missing")]
         if runs and all(not r.get("has_recurrent_state", True) for r in runs):
-            checks.append(check("fr256_state_growth", "N/A", "N/A", True))
+            checks.append(check("fr256_state_growth", "N/A", "N/A", not incomplete_dflash))
         else:
             bad = growing + [f"{rid}(missing_state)" for rid in missing]
+            if incomplete_dflash:
+                bad = bad + [f"{rid}(incomplete_dflash)" for rid in incomplete_dflash]
             checks.append(check("fr256_state_growth", bad, [], bool(runs) and not bad))
     if "width" in required:
         width = summary.get("width")
