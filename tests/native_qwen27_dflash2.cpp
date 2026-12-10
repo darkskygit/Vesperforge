@@ -425,9 +425,24 @@ void quantized_embed_zero_copy_case() {
     prop.draft_tokens.assign(steps - 1, (expected_tokens.back() + 1) % (vocab - 1));
     std::copy_n(expected_tokens.begin(), 3, prop.draft_tokens.begin());
 
+    auto guarded_cache = cache;
+    auto guarded_state = state;
     const std::array<Driver::Lane, 1> lane{{{cache, anchor, prop, position, {}, state}}};
     const auto result = driver.verify(lane, steps);
     require(result[0].tokens == expected_tokens, "quantized embed_tokens verify trajectory mismatch");
+
+    int predicted_count = 0;
+    const std::array<Driver::Lane, 1> guarded_lane{{{guarded_cache, anchor, prop, position, {}, guarded_state,
+        0.0f, nullptr, [&](int committed) { predicted_count = committed; return false; }}}};
+    const auto guarded = driver.verify(guarded_lane, steps);
+    require(predicted_count == static_cast<int>(expected_tokens.size()) &&
+            guarded[0].tokens == expected_tokens && !guarded[0].next_draft,
+            "draft guard must receive the verified count and suppress the next proposal");
+    require(guarded_cache[0].delta.recurrent->is_available() &&
+            guarded_state.ring_k[0].is_available() && guarded_state.ring_v[0].is_available(),
+            "draft guard must still materialize selected replay and ring roots");
+    compare_cache(guarded_cache, ref, "draft guard");
+    compare_draft(guarded_state, expected_state, "draft guard");
     compare_cache(cache, ref, "quantized embed_tokens");
     compare_draft(state, expected_state, "quantized embed_tokens");
     require(result[0].next_draft.has_value(), "quantized embed_tokens must propose next_draft");

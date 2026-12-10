@@ -72,13 +72,10 @@ struct LinearProj {
 
     size_t nbytes() const { return out_dim == 0 ? 0 : (bits == 16 ? weight.nbytes() : weight.nbytes() + scales.nbytes() + biases.nbytes()); }
 
-    Array project(const Array& x, bool exact_lanes) const {
+    Array project(const Array& x, bool exact_lanes = false) const {
         if (bits == 16) {
-            Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-            Array wf = weight.dtype() == mx::float32 ? weight : mx::astype(weight, mx::float32);
-            Array y = exact_lanes
-                ? mx::squeeze(mx::matmul(mx::expand_dims(xf, 1), mx::expand_dims(mx::transpose(wf), 0)), 1)
-                : mx::matmul(xf, mx::transpose(wf));
+            Array xb = x.dtype() == weight.dtype() ? x : mx::astype(x, weight.dtype());
+            Array y = mx::matmul(xb, mx::transpose(weight));
             return y.dtype() == x.dtype() ? y : mx::astype(y, x.dtype());
         }
         Array xi = x.dtype() == scales.dtype() ? x : mx::astype(x, scales.dtype());
@@ -119,25 +116,26 @@ struct DFlash2Weights {
         return total;
     }
 
-    static DFlash2Weights load(const DFlash2Config& cfg, const std::unordered_map<std::string, Array>& tensors,
+    static DFlash2Weights load(const DFlash2Config& cfg, std::unordered_map<std::string, Array> tensors,
                                DraftQuant quant = DraftQuant::Bf16) {
         cfg.validate();
         if (tensors.size() != 6u + 15u * static_cast<size_t>(cfg.num_hidden_layers))
             throw std::invalid_argument("DFlash2Weights: unexpected tensor count");
-        std::vector<Array> to_eval;
-        to_eval.reserve(6u + 15u * static_cast<size_t>(cfg.num_hidden_layers));
-        auto take = [&](const std::string& name, const mx::Shape& shape) -> Array {
+        auto take = [&](const std::string& name, const mx::Shape& shape, bool materialize = true) -> Array {
             auto it = tensors.find(name);
             if (it == tensors.end()) throw std::invalid_argument("DFlash2Weights: missing " + name);
-            const Array& a = it->second;
+            Array a = std::move(it->second);
+            tensors.erase(it);
             if (a.shape() != shape || (a.dtype() != mx::bfloat16 && a.dtype() != mx::float16 && a.dtype() != mx::float32))
                 throw std::invalid_argument("DFlash2Weights: invalid shape or dtype for " + name);
             Array out = (a.dtype() == mx::bfloat16) ? a : mx::astype(a, mx::bfloat16);
             if (!out.flags().row_contiguous) out = mx::contiguous(out);
-            to_eval.push_back(out);
+            if (materialize) mx::eval(out);
             return out;
         };
-        auto lin = [&](const std::string& name, const mx::Shape& shape) { return LinearProj::from_bf16(take(name, shape), quant); };
+        auto lin = [&](const std::string& name, const mx::Shape& shape) {
+            return LinearProj::from_bf16(take(name, shape, quant == DraftQuant::Bf16), quant);
+        };
         const int D = cfg.hidden_size, I = cfg.intermediate_size;
         DFlash2Weights w;
         w.fc = lin("fc.weight", {D, cfg.tap_in_dim()});
@@ -166,15 +164,14 @@ struct DFlash2Weights {
             lw.up_proj = lin(p + "mlp.up_proj.weight", {I, D});
             lw.down_proj = lin(p + "mlp.down_proj.weight", {D, I});
         }
-        mx::eval(to_eval);
         return w;
     }
 };
 
 inline Array grouped_conv_delta(const Array& u, const Array& kproj_bf16, const DFlash2Config& cfg) {
-    Array uf = u.dtype() == mx::float32 ? u : mx::astype(u, mx::float32);
-    Array wf = kproj_bf16.dtype() == mx::float32 ? kproj_bf16 : mx::astype(kproj_bf16, mx::float32);
-    return mx::reshape(mx::matmul(uf, mx::transpose(wf)), {u.shape(0), 2, cfg.conv_kernel_size, cfg.conv_groups()});
+    Array ub = u.dtype() == kproj_bf16.dtype() ? u : mx::astype(u, kproj_bf16.dtype());
+    return mx::reshape(mx::matmul(ub, mx::transpose(kproj_bf16)),
+                       {u.shape(0), 2, cfg.conv_kernel_size, cfg.conv_groups()});
 }
 
 inline Array grouped_conv_apply(const Array& x, const Array& base_kernel, const Array& delta,
@@ -215,18 +212,27 @@ inline Array grouped_conv_apply(const Array& x, const Array& base_kernel, const 
     return mx::astype(out, x.dtype());
 }
 
-inline Array apply_neox_rope_precise(const Array& x, const Array& positions_i32, float rope_theta, int head_dim) {
-    const int rows = x.shape(0), heads = x.shape(1), half = head_dim / 2;
-    std::vector<double> inv_d(static_cast<size_t>(half));
-    std::vector<float> inv_hi(static_cast<size_t>(half)), inv_lo(static_cast<size_t>(half));
-    for (int i = 0; i < half; ++i) {
-        const double v = 1.0 / std::pow(static_cast<double>(rope_theta), static_cast<double>(2 * i) / head_dim);
-        inv_d[static_cast<size_t>(i)] = v;
-        inv_hi[static_cast<size_t>(i)] = static_cast<float>(v);
-        inv_lo[static_cast<size_t>(i)] = static_cast<float>(v - static_cast<double>(inv_hi[static_cast<size_t>(i)]));
+struct NeoXRoPE {
+    std::vector<double> inv_d;
+    Array inv_hi{0.0f}, inv_lo{0.0f};
+
+    NeoXRoPE(float theta, int head_dim) : inv_d(static_cast<size_t>(head_dim / 2)) {
+        const int half = head_dim / 2;
+        std::vector<float> hi(half), lo(half);
+        for (int i = 0; i < half; ++i) {
+            const double v = 1.0 / std::pow(static_cast<double>(theta), static_cast<double>(2 * i) / head_dim);
+            inv_d[i] = v;
+            hi[i] = static_cast<float>(v);
+            lo[i] = static_cast<float>(v - static_cast<double>(hi[i]));
+        }
+        inv_hi = Array(hi.data(), {half}, mx::float32);
+        inv_lo = Array(lo.data(), {half}, mx::float32);
     }
+};
+
+inline Array apply_neox_rope_precise(const Array& x, const Array& positions_i32, const NeoXRoPE& rope) {
+    const int rows = x.shape(0), heads = x.shape(1), head_dim = x.shape(2), half = head_dim / 2;
     if (mx::default_device() == mx::Device::gpu) {
-        Array hi_arr(inv_hi.data(), {half}, mx::float32), lo_arr(inv_lo.data(), {half}, mx::float32);
         static const auto kernel = vf::metal_kernel(
             "vf_dflash2_neox_rope_precise", {"inp", "pos", "inv_hi", "inv_lo", "dims"}, {"out"},
             R"metal(
@@ -246,7 +252,7 @@ inline Array apply_neox_rope_precise(const Array& x, const Array& positions_i32,
             )metal");
         const int32_t dims_buf[3] = {heads, head_dim, half};
         const int tg_x = std::min(128, half), gx = ((half + tg_x - 1) / tg_x) * tg_x;
-        return kernel({x, positions_i32, hi_arr, lo_arr, Array(dims_buf, {3}, mx::int32)},
+        return kernel({x, positions_i32, rope.inv_hi, rope.inv_lo, Array(dims_buf, {3}, mx::int32)},
                       {x.shape()}, {x.dtype()}, {gx, heads, rows}, {tg_x, 1, 1},
                       {{"T", x.dtype()}}, std::nullopt, false, {})[0];
     }
@@ -257,7 +263,7 @@ inline Array apply_neox_rope_precise(const Array& x, const Array& positions_i32,
     for (int r = 0; r < rows; ++r) {
         const double p = static_cast<double>(p_ptr[r]);
         for (int i = 0; i < half; ++i) {
-            const double ang = p * inv_d[static_cast<size_t>(i)];
+            const double ang = p * rope.inv_d[static_cast<size_t>(i)];
             cv[static_cast<size_t>(r) * half + i] = static_cast<float>(std::cos(ang));
             sv[static_cast<size_t>(r) * half + i] = static_cast<float>(std::sin(ang));
         }
@@ -299,7 +305,7 @@ inline StochasticVerifyResult verify_stochastic_step(
 inline DFlash2Proposal select_candidates(
     const Array& h_prop, const Array& cand_ids, const Array& cand_logits,
     uint32_t anchor_id, const DFlash2Config& cfg, const DFlash2Weights& weights,
-    float temperature = 0.0f, uint64_t sample_seed = 0) {
+    float temperature = 0.0f, uint64_t sample_seed = 0, std::span<const Array> extra_eval = {}) {
     if (!std::isfinite(temperature) || temperature < 0.0f) throw std::invalid_argument("select_candidates: invalid temperature");
     const int steps = h_prop.shape(0), top_k = cand_ids.shape(1), rank = cfg.selector_rank,
               valid_vocab = cfg.effective_valid_vocab_size();
@@ -313,7 +319,9 @@ inline DFlash2Proposal select_candidates(
     Array safe_ids = mx::clip(ids_i32, Array(0, mx::int32), Array(cfg.vocab_size - 1, mx::int32));
     Array logits_f32 = mx::contiguous(cand_logits.dtype() == mx::float32 ? cand_logits : mx::astype(cand_logits, mx::float32));
     Array b_all = mx::contiguous(mx::take(weights.successor_codebook, mx::reshape(safe_ids, {steps * top_k}), 0));
-    mx::eval(g_arr, ids_i32, logits_f32, b_all);
+    std::vector<Array> roots{g_arr, ids_i32, logits_f32, b_all};
+    roots.insert(roots.end(), extra_eval.begin(), extra_eval.end());
+    mx::eval(std::move(roots));
     const float *g_ptr = g_arr.data<float>(), *u_ptr = logits_f32.data<float>(), cap = cfg.final_logit_softcapping;
     const int32_t* id_ptr = ids_i32.data<int32_t>();
     const mx::bfloat16_t *a_ptr = weights.predecessor_codebook.data<mx::bfloat16_t>(), *b_ptr = b_all.data<mx::bfloat16_t>();
@@ -423,15 +431,21 @@ struct DFlash2State {
 };
 
 class DFlash2Model {
+    NeoXRoPE rope_;
+
 public:
     DFlash2Config config;
     DFlash2Weights weights;
 
-    static DFlash2Model load(const DFlash2Config& cfg, const std::unordered_map<std::string, Array>& tensors,
-                             DraftQuant quant = DraftQuant::Bf16) { return {cfg, DFlash2Weights::load(cfg, tensors, quant)}; }
+    DFlash2Model(const DFlash2Config& cfg, DFlash2Weights w)
+        : rope_(cfg.rope_theta, cfg.head_dim), config(cfg), weights(std::move(w)) {}
+
+    static DFlash2Model load(const DFlash2Config& cfg, std::unordered_map<std::string, Array> tensors,
+                             DraftQuant quant = DraftQuant::Bf16) { return {cfg, DFlash2Weights::load(cfg, std::move(tensors), quant)}; }
     DFlash2State create_state() const { return DFlash2State(config); }
 
-    void commit_context(DFlash2State& state, const Array& tap_concat, const std::vector<int>& positions) const {
+    void commit_context(DFlash2State& state, const Array& tap_concat, const std::vector<int>& positions,
+                        std::vector<Array>* deferred_eval = nullptr) const {
         const int n_rows = tap_concat.shape(0);
         if (static_cast<int>(state.ring_k.size()) != config.num_hidden_layers || tap_concat.ndim() != 2 ||
             tap_concat.shape(1) != config.tap_in_dim() || n_rows != static_cast<int>(positions.size()))
@@ -452,16 +466,15 @@ public:
             state.ring_positions[static_cast<size_t>((state.write_cursor + i) % state.ring_capacity)] = pos_tail[static_cast<size_t>(i)];
         }
         Array pos_arr(pos_tail.data(), {keep}, mx::int32);
-        const bool exact = keep <= 8;
-        Array h_ctx = mx::fast::rms_norm(weights.fc.project(tail, exact), weights.hidden_norm, config.rms_norm_eps);
+        Array h_ctx = mx::fast::rms_norm(weights.fc.project(tail), weights.hidden_norm, config.rms_norm_eps);
         const int H_kv = config.num_key_value_heads, d_h = config.head_dim;
         std::vector<Array> ring_eval;
         ring_eval.reserve(static_cast<size_t>(config.num_hidden_layers) * 2u);
         for (int l = 0; l < config.num_hidden_layers; ++l) {
             const auto& lw = weights.layers[static_cast<size_t>(l)];
-            Array k = mx::fast::rms_norm(mx::reshape(lw.k_proj.project(h_ctx, exact), {keep, H_kv, d_h}), lw.k_norm, config.rms_norm_eps);
-            Array k_hm = mx::transpose(apply_neox_rope_precise(k, pos_arr, config.rope_theta, d_h), {1, 0, 2});
-            Array v_hm = mx::transpose(mx::reshape(lw.v_proj.project(h_ctx, exact), {keep, H_kv, d_h}), {1, 0, 2});
+            Array k = mx::fast::rms_norm(mx::reshape(lw.k_proj.project(h_ctx), {keep, H_kv, d_h}), lw.k_norm, config.rms_norm_eps);
+            Array k_hm = mx::transpose(apply_neox_rope_precise(k, pos_arr, rope_), {1, 0, 2});
+            Array v_hm = mx::transpose(mx::reshape(lw.v_proj.project(h_ctx), {keep, H_kv, d_h}), {1, 0, 2});
             for (int written = 0; written < keep;) {
                 const int slot = (state.write_cursor + written) % state.ring_capacity;
                 const int chunk = std::min(keep - written, state.ring_capacity - slot);
@@ -473,22 +486,27 @@ public:
             }
             ring_eval.push_back(state.ring_k[static_cast<size_t>(l)]); ring_eval.push_back(state.ring_v[static_cast<size_t>(l)]);
         }
-        mx::eval(ring_eval);
+        if (deferred_eval && keep <= config.block_size) {
+            deferred_eval->insert(deferred_eval->end(), ring_eval.begin(), ring_eval.end());
+        } else {
+            mx::eval(std::move(ring_eval));
+        }
         state.write_cursor = (state.write_cursor + keep) % state.ring_capacity;
         state.valid_count = std::min(state.valid_count + keep, state.ring_capacity);
         state.next_pos = positions.back() + 1;
     }
 
-    void commit_context(DFlash2State& state, const Array& tap_concat, int start_pos) const {
+    void commit_context(DFlash2State& state, const Array& tap_concat, int start_pos,
+                        std::vector<Array>* deferred_eval = nullptr) const {
         std::vector<int> pos(static_cast<size_t>(tap_concat.shape(0)));
         for (size_t i = 0; i < pos.size(); ++i) pos[i] = start_pos + static_cast<int>(i);
-        commit_context(state, tap_concat, pos);
+        commit_context(state, tap_concat, pos, deferred_eval);
     }
 
     template <class LmHeadFn>
     DFlash2Proposal propose_block_with_embeddings(const DFlash2State& state, uint32_t anchor_token_id, const Array& blk_embeds,
                                                   LmHeadFn&& lm_head_fn, float temperature = 0.0f, uint64_t sample_seed = 0,
-                                                  int query_pos_override = -1) const {
+                                                  int query_pos_override = -1, std::span<const Array> extra_eval = {}) const {
         const int B = config.block_size, D = config.hidden_size, P = (query_pos_override >= 0) ? query_pos_override : state.next_pos;
         if (anchor_token_id >= static_cast<uint32_t>(config.vocab_size) || P < 0 || P + B > config.max_position_embeddings)
             throw std::out_of_range("DFlash2Model::propose_block: token or position out of range");
@@ -516,30 +534,30 @@ public:
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(d_h));
         auto prep_qk = [&](const Array& proj, const Array& norm_w, int heads) {
             return apply_neox_rope_precise(mx::fast::rms_norm(mx::reshape(proj, {B, heads, d_h}), norm_w, config.rms_norm_eps),
-                                           blk_pos, config.rope_theta, d_h);
+                                           blk_pos, rope_);
         };
         for (int l = 0; l < config.num_hidden_layers; ++l) {
             const auto& lw = weights.layers[static_cast<size_t>(l)];
             Array u_attn = mx::fast::rms_norm(x, lw.input_layernorm, config.rms_norm_eps);
             Array d_attn = grouped_conv_delta(u_attn, lw.attn_conv_kproj, config);
             Array u_t = grouped_conv_apply(u_attn, lw.attn_conv_base, d_attn, 0, config);
-            Array q = prep_qk(lw.q_proj.project(u_t, true), lw.q_norm, H_q);
-            Array k_blk = mx::expand_dims(mx::transpose(prep_qk(lw.k_proj.project(u_t, true), lw.k_norm, H_kv), {1, 0, 2}), 0);
-            Array v_blk = mx::expand_dims(mx::transpose(mx::reshape(lw.v_proj.project(u_t, true), {B, H_kv, d_h}), {1, 0, 2}), 0);
+            Array q = prep_qk(lw.q_proj.project(u_t), lw.q_norm, H_q);
+            Array k_blk = mx::expand_dims(mx::transpose(prep_qk(lw.k_proj.project(u_t), lw.k_norm, H_kv), {1, 0, 2}), 0);
+            Array v_blk = mx::expand_dims(mx::transpose(mx::reshape(lw.v_proj.project(u_t), {B, H_kv, d_h}), {1, 0, 2}), 0);
             Array k_all = hist_len > 0 ? mx::concatenate({state.slice_ring(state.ring_k[static_cast<size_t>(l)], hist_len), k_blk}, 2) : k_blk;
             Array v_all = hist_len > 0 ? mx::concatenate({state.slice_ring(state.ring_v[static_cast<size_t>(l)], hist_len), v_blk}, 2) : v_blk;
             Array attn_out = mx::fast::scaled_dot_product_attention(
                 mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), k_all, v_all, attn_scale, -1, "", attn_mask);
             Array attn_flat = mx::reshape(mx::transpose(mx::squeeze(attn_out, 0), {1, 0, 2}), {B, config.q_dim()});
-            x = grouped_conv_apply(lw.o_proj.project(attn_flat, true), lw.attn_conv_base, d_attn, 1, config, x);
+            x = grouped_conv_apply(lw.o_proj.project(attn_flat), lw.attn_conv_base, d_attn, 1, config, x);
 
             Array u_mlp = mx::fast::rms_norm(x, lw.post_attention_layernorm, config.rms_norm_eps);
             Array d_mlp = grouped_conv_delta(u_mlp, lw.mlp_conv_kproj, config);
             Array m_in = grouped_conv_apply(u_mlp, lw.mlp_conv_base, d_mlp, 0, config);
-            Array gf = mx::astype(lw.gate_proj.project(m_in, true), mx::float32);
-            Array uf = mx::astype(lw.up_proj.project(m_in, true), mx::float32);
+            Array gf = mx::astype(lw.gate_proj.project(m_in), mx::float32);
+            Array uf = mx::astype(lw.up_proj.project(m_in), mx::float32);
             Array mlp_in = mx::astype(mx::multiply(mx::multiply(gf, mx::sigmoid(gf)), uf), mx::bfloat16);
-            x = grouped_conv_apply(lw.down_proj.project(mlp_in, true), lw.mlp_conv_base, d_mlp, 1, config, x);
+            x = grouped_conv_apply(lw.down_proj.project(mlp_in), lw.mlp_conv_base, d_mlp, 1, config, x);
         }
 
         Array h_prop = mx::fast::rms_norm(mx::slice(x, {1, 0}, {B, D}), weights.norm, config.rms_norm_eps);
@@ -555,7 +573,7 @@ public:
             ? mx::broadcast_to(mx::reshape(mx::arange(valid_vocab, mx::int32), {1, k}), {B - 1, k})
             : mx::slice(mx::argpartition(mx::negative(logits), k - 1, -1), {0, 0}, {B - 1, k});
         return select_candidates(h_prop, cand_ids, mx::take_along_axis(logits, cand_ids, -1),
-                                 anchor_token_id, config, weights, temperature, sample_seed);
+                                 anchor_token_id, config, weights, temperature, sample_seed, extra_eval);
     }
     template <class LmHeadFn>
     DFlash2Proposal propose_block(const DFlash2State& state, uint32_t anchor_token_id, const Array& embed_tokens,

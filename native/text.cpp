@@ -3639,7 +3639,8 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
     }
 }
 
-bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t position) {
+bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t position,
+                           std::span<const Array> extra_eval = {}) {
     if (!session.flash_dflash2 || !session.flash_dflash2->valid || !session.flash_dflash2->model) {
         return false;
     }
@@ -3660,8 +3661,8 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
         Array(blk_ids.data(), {block_size}, mx::uint32), embedding_name);
     auto proposal = dmodel.propose_block_with_embeddings(
         df.state, anchor_token, blk_embeds,
-        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, true); },
-        0.0f, 0, position);
+        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, false); },
+        0.0f, 0, position, extra_eval);
     df.pending_draft = std::move(proposal.draft_tokens);
     df.pending_position = position;
     return !df.pending_draft.empty();
@@ -3759,22 +3760,24 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
     for (int r = 0; r < count; ++r) {
         tap_positions[static_cast<size_t>(r)] = position + r;
     }
-    dmodel.commit_context(df.state, tap_concat, tap_positions);
+    std::vector<Array> deferred_eval;
+    dmodel.commit_context(df.state, tap_concat, tap_positions, &deferred_eval);
+
+    auto predicted = df.sentinel;
+    predicted.observe_step(count);
+    df.pending_draft.clear();
+    df.pending_position = -1;
+    const uint32_t next_anchor = trunk.verified[static_cast<size_t>(count - 1)];
+    const bool proposed = remaining_budget - count > 1 && predicted.should_use_draft() &&
+        propose_flash_dflash2(session, next_anchor, position + count, deferred_eval);
+    if (!proposed && !deferred_eval.empty()) mx::eval(std::move(deferred_eval));
 
     committed_out.assign(trunk.verified.begin(), trunk.verified.begin() + count);
     ++df.stats.verify_steps;
     df.stats.draft_tokens += static_cast<uint64_t>(rows - 1);
     df.stats.accepted += static_cast<uint64_t>(count - 1);
     df.stats.committed += static_cast<uint64_t>(count);
-    df.sentinel.observe_step(count);
-
-    df.pending_draft.clear();
-    df.pending_position = -1;
-    const uint32_t next_anchor = trunk.verified[static_cast<size_t>(count - 1)];
-    const int next_remaining = remaining_budget - count;
-    if (next_remaining > 1 && !session.stops(next_anchor) && df.sentinel.should_use_draft()) {
-        propose_flash_dflash2(session, next_anchor, position + count);
-    }
+    df.sentinel = predicted;
 }
 
 bool propose_qwen27_dflash2(Session& session, uint32_t anchor_token, int32_t position) {
@@ -3800,7 +3803,7 @@ bool propose_qwen27_dflash2(Session& session, uint32_t anchor_token, int32_t pos
         Array(blk_ids.data(), {block_size}, mx::uint32), embedding_name);
     df.pending_draft = dmodel.propose_block_with_embeddings(
         df.state, anchor_token, blk_embeds,
-        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, true); },
+        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, false); },
         0.0f, 0, position);
     df.pending_position = position;
     return !df.pending_draft.draft_tokens.empty();
@@ -3905,6 +3908,12 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
             df.state,
             0.0f,
             nullptr,
+            [&sentinel = df.sentinel, budget = lanes[n].remaining_budget](int committed) {
+                if (budget - static_cast<uint32_t>(committed) <= 1) return false;
+                auto predicted = sentinel;
+                predicted.observe_step(committed);
+                return predicted.should_use_draft();
+            },
         });
     }
 
@@ -8055,7 +8064,7 @@ extern "C" int vf_text_model_load_dflash2(
 
         auto [tensors, _meta] = vf::mx::load_safetensors(safetensors_path);
         auto dmodel = std::make_shared<const vf::dflash2::DFlash2Model>(
-            vf::dflash2::DFlash2Model::load(cfg, tensors, static_cast<vf::dflash2::DraftQuant>(quant)));
+            vf::dflash2::DFlash2Model::load(cfg, std::move(tensors), static_cast<vf::dflash2::DraftQuant>(quant)));
         if (model.dense_27b) {
             std::vector<vf::Qwen27DFlash2Driver::Layer> q27_layers;
             q27_layers.reserve(model.layers.size());

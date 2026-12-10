@@ -317,7 +317,8 @@ void test_rope_1m_precision() {
     const int32_t pos_vals[4] = {0, 2048, 1048500, 1048575};
     Array pos_arr(pos_vals, {rows}, mx::int32);
 
-    Array rot = apply_neox_rope_precise(x, pos_arr, theta, head_dim);
+    const NeoXRoPE rope(theta, head_dim);
+    Array rot = apply_neox_rope_precise(x, pos_arr, rope);
     auto check_rope = [&](const Array& got, double tol, const char* msg) {
         auto x_f64 = to_f64_vec(x);
         auto rot_f64 = to_f64_vec(got);
@@ -350,7 +351,7 @@ void test_rope_1m_precision() {
     double cpu_err = 0.0;
     try {
         mx::set_default_device(mx::Device::cpu);
-        Array rot_cpu = apply_neox_rope_precise(x, pos_arr, theta, head_dim);
+        Array rot_cpu = apply_neox_rope_precise(x, pos_arr, rope);
         cpu_err = check_rope(rot_cpu, 3e-3, "CPU fallback 1M NeoX RoPE BF16 error exceeded tolerance");
         mx::set_default_device(prev_dev);
     } catch (...) {
@@ -396,7 +397,9 @@ void test_swa_2048_eviction_and_zero_rollback() {
     auto s_full = model.create_state();
     auto s_win = model.create_state();
     Array tap_long = make_bf16({2060, cfg.tap_in_dim()}, 306, 0.2f);
-    model.commit_context(s_full, tap_long, 0);
+    std::vector<Array> deferred;
+    model.commit_context(s_full, tap_long, 0, &deferred);
+    check(deferred.empty(), "long prefill must evaluate its ring before returning");
 
     Array tap_tail = mx::slice(tap_long, {13, 0}, {2060, cfg.tap_in_dim()});
     model.commit_context(s_win, tap_tail, 13);

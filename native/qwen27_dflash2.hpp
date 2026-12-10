@@ -277,6 +277,7 @@ public:
         dflash2::DFlash2State& dflash_state;
         float temperature = 0.0f;
         std::mt19937_64* rng = nullptr;
+        std::function<bool(int committed)> propose_next_fn = {};
     };
 
     struct Result {
@@ -588,10 +589,9 @@ private:
             results.push_back(decide(lane, logits, words, vocab, rows, rngs[n], stats));
         }
 
-        // Materialize only the selected recurrent states before drafting. Drop the other
-        // marks so they do not retain the replay graph or its projected inputs.
+        // Keep only the selected recurrent states as evaluation roots.
         std::vector<DeltaMark> selected(layers_.size() * lanes.size());
-        std::vector<Array> replay_roots;
+        std::vector<Array> deferred_eval;
         for (size_t layer = 0; layer < layers_.size(); ++layer) {
             if (!layers_[layer].linear) continue;
             for (size_t n = 0; n < lanes.size(); ++n) {
@@ -599,12 +599,11 @@ private:
                 if (results[n].nonfinite || count == static_cast<size_t>(rows)) continue;
                 auto& mark = selected[layer * lanes.size() + n];
                 mark = std::move(saved[layer * marks_per_layer + n * (rows - 1) + count - 1]);
-                if (mark.conv_tail) replay_roots.push_back(*mark.conv_tail);
-                if (mark.recurrent) replay_roots.push_back(*mark.recurrent);
+                if (mark.conv_tail) deferred_eval.push_back(*mark.conv_tail);
+                if (mark.recurrent) deferred_eval.push_back(*mark.recurrent);
             }
         }
         saved.clear();
-        if (!replay_roots.empty()) mx::eval(std::move(replay_roots));
 
         for (size_t n = 0; n < lanes.size(); ++n) {
             auto& result = results[n];
@@ -612,11 +611,19 @@ private:
             const auto& lane = lanes[n];
             const int count = static_cast<int>(result.tokens.size());
             auto& draft_state = drafts[n].emplace(lane.dflash_state);
-            draft_.commit_context(draft_state, take_rows(tap_concat, static_cast<int>(n) * rows, count), lane.position);
+            draft_.commit_context(draft_state, take_rows(tap_concat, static_cast<int>(n) * rows, count),
+                                  lane.position, &deferred_eval);
+        }
+        for (size_t n = 0; n < lanes.size(); ++n) {
+            auto& result = results[n];
+            if (result.nonfinite) continue;
+            const auto& lane = lanes[n];
+            const auto& draft_state = *drafts[n];
             const uint32_t anchor = result.tokens.back();
             if (!result.stopped &&
                 draft_state.next_pos <= draft_.config.max_position_embeddings - draft_.config.block_size &&
-                anchor < static_cast<uint32_t>(draft_.config.vocab_size)) {
+                anchor < static_cast<uint32_t>(draft_.config.vocab_size) &&
+                (!lane.propose_next_fn || lane.propose_next_fn(static_cast<int>(result.tokens.size())))) {
                 const int B = draft_.config.block_size;
                 std::vector<uint32_t> blk_ids(static_cast<size_t>(B),
                                               static_cast<uint32_t>(draft_.config.mask_token_id));
@@ -624,10 +631,13 @@ private:
                 Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
                 result.next_draft = draft_.propose_block_with_embeddings(
                     draft_state, anchor, blk_embeds,
-                    [&](const Array& hidden) { return weights_.linear(hidden, head_name_, true); },
-                    lane.temperature, lane.temperature > 0.0f ? rngs[n]() : 0);
+                    [&](const Array& hidden) { return weights_.linear(hidden, head_name_, false); },
+                    lane.temperature, lane.temperature > 0.0f ? rngs[n]() : 0, -1, deferred_eval);
+                deferred_eval.clear();
             }
         }
+
+        if (!deferred_eval.empty()) mx::eval(std::move(deferred_eval));
 
         for (size_t n = 0; n < lanes.size(); ++n) {
             const auto& lane = lanes[n];
