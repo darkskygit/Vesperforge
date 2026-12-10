@@ -270,6 +270,10 @@ pub trait Device {
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>>;
     /// Decode one token through the lane's sampling readout.
     fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, TextError>;
+    /// Decode one token per lane with its own sampling readout.
+    fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<Result<u32, TextError>> {
+        lanes.iter().map(|(slot, token, readout)| self.decode_one(*slot, *token, readout)).collect()
+    }
     /// Draft the token after `token` with the MTP head.
     fn mtp_draft(&mut self, slot: usize, token: u32) -> Result<u32, TextError>;
     /// Verify one `(slot, token, draft, max_rows)` pair for each lane in one trunk pass.
@@ -812,11 +816,18 @@ impl TextEngine {
                 plain.push((slot, token));
             }
         }
-        for (slot, token) in sampled {
-            let readout = self.slot(slot).readout.clone();
-            match self.device.decode_one(slot, token, &readout) {
-                Ok(next) => self.commit(slot, &[next], events),
-                Err(error) => self.fail(slot, error, events),
+        if !sampled.is_empty() {
+            sampled.append(&mut plain);
+            let inputs: Vec<_> = sampled.iter().map(|&(slot, token)| {
+                (slot, token, self.slot(slot).readout.clone())
+            }).collect();
+            let outcomes = self.device.decode_sampled(&inputs);
+            let slots: Vec<_> = sampled.iter().map(|&(slot, _)| slot).collect();
+            for (slot, outcome) in lanes_with(&slots, outcomes) {
+                match outcome {
+                    Ok(next) => self.commit(slot, &[next], events),
+                    Err(error) => self.fail(slot, error, events),
+                }
             }
         }
         self.verify(verify, events);
@@ -1114,6 +1125,21 @@ impl Device for ModelDevice<'_> {
         outcomes
     }
 
+    fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<Result<u32, TextError>> {
+        if lanes.is_empty() {
+            return Vec::new();
+        }
+        let model = self.model;
+        let slots: Vec<_> = lanes.iter().map(|lane| lane.0).collect();
+        let mut group = self.group(&slots);
+        let mut inputs: Vec<_> = group.iter_mut().zip(lanes).map(|(lane, (_, token, _))| {
+            (&mut lane.session, *token)
+        }).collect();
+        let sampling: Vec<_> = lanes.iter().map(|(_, _, readout)| (&readout.spec, readout.mask_words())).collect();
+        model.decode_sampled_batch(&mut inputs, &sampling)
+            .unwrap_or_else(|error| lanes.iter().map(|_| Err(error.clone())).collect())
+    }
+
     fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, TextError> {
         self.lane_mut(slot).session.decode_sampled(token, &readout.spec, readout.mask_words(), None)
     }
@@ -1215,6 +1241,7 @@ mod tests {
         Cohort(Vec<usize>),
         Decode(Vec<usize>),
         Sampled(usize),
+        SampledBatch(Vec<usize>),
         Draft(usize),
         /// Slot and `max_rows` of each lane.
         Verify(Vec<(usize, usize)>),
@@ -1449,6 +1476,10 @@ mod tests {
                     Ok(self.token(slot))
                 }
             }).collect()
+        }
+        fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<Result<u32, TextError>> {
+            self.calls.borrow_mut().push(Call::SampledBatch(lanes.iter().map(|lane| lane.0).collect()));
+            lanes.iter().map(|(slot, token, readout)| self.decode_one(*slot, *token, readout)).collect()
         }
         fn decode_one(&mut self, slot: usize, _: u32, readout: &Readout) -> Result<u32, TextError> {
             self.calls.borrow_mut().push(Call::Sampled(slot));
@@ -2292,6 +2323,22 @@ mod tests {
         capture.exported = Some(8192);
         assert!(!capture.due(Some((8192, true))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sampled_and_plain_lanes_share_one_decode_call() {
+        let (mut engine, calls) = engine();
+        let mut events = Vec::new();
+        for slot in 0..3 {
+            let mut lane = spec(100, 6, PrecisionMode::Exact, slot != 1, false);
+            if slot == 2 {
+                lane.readout.mask = Some(Arc::new(TokenMask { words: vec![1] }));
+            }
+            engine.admit(lane).unwrap();
+            engine.start(slot, 1, &mut events);
+        }
+        engine.decode_step(&[0, 1, 2], &mut events);
+        assert!(calls.borrow().contains(&Call::SampledBatch(vec![1, 2, 0])));
     }
 
     #[test]

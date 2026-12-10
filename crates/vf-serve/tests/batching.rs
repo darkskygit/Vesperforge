@@ -33,14 +33,75 @@ use vf_serve::{
         ContextScope, ContextStoreBackend, Fault, LaneBudget, Memory, Model, PreparedText, Result,
         TextEngineBackend, TextRequest, TextRun, TextStep,
     },
-    config::Config,
+    config::{Config, TextModelConfig},
     coordinator::{Coordinator, TextOptions},
     governor::DualGateBudget,
-    native::NoImages,
+    native::{NativeText, NoImages},
 };
 
 mod support;
 use support::{CHUNK, Call, Hold, Mock, Probe};
+
+#[allow(dead_code)]
+#[path = "../../../tests/support/bailing.rs"]
+mod bailing_fixture;
+
+#[test]
+fn native_sampled_decode_batches_through_both_device_wrappers() {
+    let fixture = bailing_fixture::session_fixture("serve-batch-sampling", false, false);
+    let native = NativeText::load(TextModelConfig {
+        id: "test".into(),
+        checkpoint: fixture.root().into(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 16,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: None,
+    }).unwrap();
+    let mut device = native.start_device(None, None, 4).unwrap();
+    let base = Readout { spec: SamplingSpec::default(), mask: None };
+    let sampling = Readout { spec: SamplingSpec { seed: 7, temperature: 0.7, ..base.spec.clone() }, mask: None };
+    let grammar = Readout { mask: Some(Arc::new(TokenMask { words: vec![1 << 4] })), ..base.clone() };
+    let empty = Readout { mask: Some(Arc::new(TokenMask { words: vec![0] })), ..base.clone() };
+    let readouts = [base.clone(), sampling, grammar, empty];
+    let mut open = |slot, plan| {
+        device.open(slot, SessionOpen {
+            prompt: vec![1; 3 + slot % 4], context: Some(16), stop_ids: Vec::new(),
+            mode: PrecisionMode::Exact, plan, mtp: false, snapshots: None,
+        }).unwrap();
+        device.prefill(slot, &base).unwrap().unwrap()
+    };
+    let mut inputs: Vec<_> = readouts.into_iter().enumerate().map(|(slot, readout)| {
+        let seed = open(slot, Plan::EXACT);
+        assert_eq!(seed, open(slot + 4, Plan::EXACT));
+        (slot, seed, readout)
+    }).collect();
+    let incompatible = open(8, Plan::C_BAILING_PREFILL);
+    // An incompatible plan is rejected before the device advances either lane.
+    // The default serial method would decode both lanes successfully.
+    let rejected = device.decode_sampled(&[inputs[0].clone(), (8, incompatible, base)]);
+    assert!(rejected.into_iter().all(|result| result.unwrap_err().to_string().contains("share one precision plan")));
+
+    for width in [4, 3, 2] {
+        let results = device.decode_sampled(&inputs[..width]);
+        assert_eq!(results.len(), width);
+        for ((slot, seed, readout), result) in inputs[..width].iter_mut().zip(results) {
+            let single = device.decode_one(*slot + 4, *seed, readout);
+            if *slot == 3 {
+                assert!(result.unwrap_err().to_string().contains("no finite allowed token"));
+                assert!(single.is_err());
+            } else {
+                let token = result.unwrap();
+                assert_eq!(token, single.unwrap());
+                if *slot == 2 {
+                    assert_eq!(token, 4);
+                }
+                *seed = token;
+            }
+        }
+    }
+}
 
 /// Turns `tag=3 prompt=300 limit=9 stop=3002 mode=exact temp=0.7 mask snap` into a lane.
 struct Backend {

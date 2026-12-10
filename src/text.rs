@@ -3159,7 +3159,7 @@ impl TextModel {
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32)],
     ) -> Result<Vec<u32>, TextError> {
-        self.decode_batch_readout(lanes, None, None)
+        self.decode_batch_readout(lanes, None, None, None).map(|(tokens, _)| tokens)
     }
 
     /// Decode one tick and report a device-side health record per lane. A lane with
@@ -3174,7 +3174,7 @@ impl TextModel {
         if health.len() != lanes.len() {
             return Err(TextError::other("one health record per lane is required".into()));
         }
-        self.decode_batch_readout(lanes, margins, Some(health))
+        self.decode_batch_readout(lanes, margins, Some(health), None).map(|(tokens, _)| tokens)
     }
 
     /// Return one top-two margin per lane for exactness diagnostics.
@@ -3183,8 +3183,36 @@ impl TextModel {
         lanes: &mut [(&mut TextSession<'_>, u32)],
     ) -> Result<(Vec<u32>, Vec<f32>), TextError> {
         let mut margins = vec![0.0; lanes.len()];
-        let tokens = self.decode_batch_readout(lanes, Some(&mut margins), None)?;
+        let (tokens, _) = self.decode_batch_readout(lanes, Some(&mut margins), None, None)?;
         Ok((tokens, margins))
+    }
+
+    /// Decode one row per lane with independent sampling parameters and grammar masks.
+    /// A lane with no finite allowed token fails without discarding the other lanes.
+    pub fn decode_sampled_batch(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32)],
+        sampling: &[(&SamplingSpec, Option<&[u32]>)],
+    ) -> Result<Vec<Result<u32, TextError>>, TextError> {
+        if lanes.len() != sampling.len() || !(1..=4).contains(&lanes.len()) {
+            return Err(TextError::other("batch sampling needs one readout for each of one to four lanes".into()));
+        }
+        let exact_only = matches!(self.kind, ModelKind::Inkling2 | ModelKind::Ernie55 | ModelKind::Bailing);
+        if lanes.len() == 1 || (exact_only && !lanes[0].0.plan.for_decode().is_exact()) {
+            return Ok(lanes.iter_mut().zip(sampling).map(|((session, token), &(spec, mask))| {
+                session.decode_sampled(*token, spec, mask, None)
+            }).collect());
+        }
+        let (tokens, ok) = self.decode_batch_readout(lanes, None, None, Some(sampling))?;
+        Ok(tokens.into_iter().zip(ok).zip(sampling).map(|((token, ok), (_, mask))| {
+            if ok != 0 {
+                Ok(token)
+            } else if mask.is_some() {
+                Err(TextError::other("sampling found no finite allowed token".into()))
+            } else {
+                Err(TextError::other("non-finite text logits".into()))
+            }
+        }).collect())
     }
 
     fn decode_batch_readout(
@@ -3192,7 +3220,8 @@ impl TextModel {
         lanes: &mut [(&mut TextSession<'_>, u32)],
         margins: Option<&mut [f32]>,
         health: Option<&mut [VfHealth]>,
-    ) -> Result<Vec<u32>, TextError> {
+        sampling: Option<&[(&SamplingSpec, Option<&[u32]>)]>,
+    ) -> Result<(Vec<u32>, [u8; 4]), TextError> {
         if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55) || self.is_glm())
             || !(1..=4).contains(&lanes.len()) {
             return Err(TextError::other(
@@ -3231,10 +3260,21 @@ impl TextModel {
                 let mut result = session.output();
                 session.decode_with_readout(*token, Readout::Logits(&mut result), health)?;
                 margins[0] = top_two_margin(&result.logits);
-                Ok(vec![result.token_id])
+                Ok((vec![result.token_id], [1; 4]))
             } else {
-                session.decode_greedy_observed(*token, health).map(|id| vec![id])
+                session.decode_greedy_observed(*token, health).map(|id| (vec![id], [1; 4]))
             };
+        }
+        let mut params = Vec::new();
+        let mut masks = Vec::new();
+        let mut mask_words = Vec::new();
+        let mut ok = [1; 4];
+        if let Some(sampling) = sampling {
+            for ((session, _), &(spec, mask)) in lanes.iter().zip(sampling) {
+                params.push(session.sampling_params(spec, session.consumed as u64 + 1, mask)?);
+                masks.push(mask.map_or(std::ptr::null(), <[u32]>::as_ptr));
+                mask_words.push(mask.map_or(0, <[u32]>::len));
+            }
         }
         self.maybe_evict_resident_tables(false, max_projected, growth)?;
         let mut output = vec![0; lanes.len()];
@@ -3244,7 +3284,13 @@ impl TextModel {
         let margins = margins.map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr);
         let health = health.map_or(std::ptr::null_mut(), <[VfHealth]>::as_mut_ptr);
         native_call(|err, cap| unsafe {
-            if let Some(schedule) = glm_schedule {
+            if sampling.is_some() {
+                vf_text_decode_sampled_batch(
+                    inputs.as_ptr(), inputs.len(), params.as_ptr(), masks.as_ptr(), mask_words.as_ptr(),
+                    output.as_mut_ptr(), ok.as_mut_ptr(), glm_schedule.unwrap_or_default(),
+                    crate::glm53::decode_async_interval(), plan.bits(), err, cap,
+                )
+            } else if let Some(schedule) = glm_schedule {
                 vf_glm_decode_batch_p(
                     inputs.as_ptr(), inputs.len(), output.as_mut_ptr(), margins,
                     schedule, crate::glm53::decode_async_interval(), plan.bits(), health, err, cap,
@@ -3255,12 +3301,14 @@ impl TextModel {
                        health, err, cap)
             }
         })?;
-        for (session, _) in lanes.iter_mut() {
-            session.consumed += 1;
-            session.next_position += 1;
-            session.ready = true;
+        for ((session, _), ok) in lanes.iter_mut().zip(ok) {
+            if ok != 0 {
+                session.consumed += 1;
+                session.next_position += 1;
+                session.ready = true;
+            }
         }
-        Ok(output)
+        Ok((output, ok))
     }
 
     /// Verify one drafted pair `(token, draft, max_rows)` per lane in one trunk pass of two rows
@@ -4850,11 +4898,9 @@ impl TextSession<'_> {
         self.with_sampling(spec, abs_pos, mask, |session| session.prefill_step_readout(None))
     }
 
-    /// Run `step` with this thread's single-lane readouts routed through the sampling readout.
-    fn with_sampling<T>(
-        &mut self, spec: &SamplingSpec, abs_pos: u64, mask: Option<&[u32]>,
-        step: impl FnOnce(&mut Self) -> Result<T, TextError>,
-    ) -> Result<T, TextError> {
+    fn sampling_params(
+        &self, spec: &SamplingSpec, abs_pos: u64, mask: Option<&[u32]>,
+    ) -> Result<SampleParams, TextError> {
         let mut params = SampleParams::new(spec, abs_pos);
         if let Some(mask) = mask {
             let words = self.model.vocab_size.div_ceil(32);
@@ -4863,6 +4909,15 @@ impl TextSession<'_> {
             }
             params.flags |= FLAG_MASK;
         }
+        Ok(params)
+    }
+
+    /// Run `step` with this thread's single-lane readouts routed through the sampling readout.
+    fn with_sampling<T>(
+        &mut self, spec: &SamplingSpec, abs_pos: u64, mask: Option<&[u32]>,
+        step: impl FnOnce(&mut Self) -> Result<T, TextError>,
+    ) -> Result<T, TextError> {
+        let params = self.sampling_params(spec, abs_pos, mask)?;
         struct Scope;
         impl Drop for Scope {
             fn drop(&mut self) {
@@ -6636,6 +6691,11 @@ unsafe extern "C" {
     fn vf_text_decode_batch_p(
         lanes: *const NativeDecodeLane, count: usize, next: *mut u32, margins: *mut f32,
         plan: u32, health: *mut VfHealth, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_decode_sampled_batch(
+        lanes: *const NativeDecodeLane, count: usize, params: *const SampleParams,
+        masks: *const *const u32, mask_words: *const usize, next: *mut u32, ok: *mut u8,
+        schedule: u32, async_interval: u32, plan: u32, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_flash_decode_batch_p(
         lanes: *const NativeDecodeLane, count: usize, next: *mut u32, margins: *mut f32,

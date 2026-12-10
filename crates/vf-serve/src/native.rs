@@ -1868,6 +1868,9 @@ impl Device for OwnedDevice {
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
         self.with_dependent_mut(|_, device| device.decode(lanes))
     }
+    fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<std::result::Result<u32, TextError>> {
+        self.with_dependent_mut(|_, device| device.decode_sampled(lanes))
+    }
     fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> std::result::Result<u32, TextError> {
         self.with_dependent_mut(|_, device| device.decode_one(slot, token, readout))
     }
@@ -1980,6 +1983,9 @@ impl Device for ArbiterDevice {
     }
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
         self.inner_mut().decode(lanes)
+    }
+    fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<std::result::Result<u32, TextError>> {
+        self.inner_mut().decode_sampled(lanes)
     }
     fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> std::result::Result<u32, TextError> {
         self.inner_mut().decode_one(slot, token, readout)

@@ -55,9 +55,9 @@ without unbounded blocking.
 
 - Decode takes the ready lanes of one precision plan, at most four per tick from
   a rotating cursor, so every lane advances when more than four are ready.
-  Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass. Other
-  greedy lanes decode in one batched step that reads each weight once. Sampled
-  and constrained lanes read one row each through the sampling readout.
+  Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass.
+  Remaining greedy, sampled and constrained lanes can share a batched step that reads each
+  weight once. The GPU samples each row with its own parameters and mask.
 - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged
   cohort. `exact` lanes, sampled or constrained lanes and lone lanes run
   individually on every model. Every lane follows the model's chunk grid.

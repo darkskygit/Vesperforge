@@ -2,6 +2,7 @@
 //
 //   readout   device Philox + Gumbel-max readout == host FP32 reference (FP32 and BF16 rows,
 //             one and four lanes, masks, temperature / top-k / top-p, 64-bit positions)
+//             and the native batch readout callback across two to four lanes
 //   s1 [--layers L]
 //             an MTP verification whose row 0 is a request stop token commits only row 0:
 //             the next turn continued from that session matches a plain-decode session
@@ -60,6 +61,7 @@ std::vector<uint32_t> make_mask(int kind, int vocab, std::mt19937_64& rng, uint3
 
 int run_readout() {
     mx::set_default_device(mx::Device::gpu);
+    mx::set_cache_limit(size_t{64} << 20);
     const std::vector<Case> cases{
         {0.0f, 0, 1.0f, 0}, {0.0f, 0, 1.0f, 1}, {1.0f, 0, 1.0f, 0}, {0.7f, 0, 1.0f, 0},
         {0.7f, 40, 1.0f, 0}, {1.0f, 0, 0.9f, 0}, {0.6f, 20, 0.95f, 0}, {1.6f, 0, 0.5f, 1},
@@ -133,28 +135,63 @@ int run_readout() {
                               q20(lane == 3 ? 0.7f : 1.0f), lane == 1 ? 30u : 0u,
                               lane == 2 ? sampling::flag_mask : 0u});
         }
-        auto out = sampling::sample_readout(mx::array(rows.data(), {lanes, vocab}, mx::float32), params, masks);
-        mx::eval(out);
-        const int words = (vocab + 31) / 32;
+        const size_t words = (vocab + 31) / 32;
+        const std::array<const uint32_t*, lanes> lane_masks{nullptr, nullptr, masks.data() + 2 * words, masks.data() + 3 * words};
+        const std::array<size_t, lanes> lengths{0, 0, words, words};
+        std::array<uint32_t, lanes> expected{};
         for (int lane = 0; lane < lanes; ++lane) {
-            const auto want = sampling::reference_sample(
-                {rows.data() + static_cast<size_t>(lane) * vocab, static_cast<size_t>(vocab)}, params[lane],
-                lane == 2 ? std::span<const uint32_t>(masks).subspan(static_cast<size_t>(lane) * words, words)
-                          : std::span<const uint32_t>{});
-            const auto* w = out.data<uint32_t>() + 2 * lane;
-            CHECK(want && w[0] == 1u && w[1] == *want, "vocab %d lane %d of 4: device %u reference %d", vocab,
-                  lane, w[1], want ? static_cast<int>(*want) : -1);
-            ++checked;
+            const auto mask = lane == 2 ? std::span<const uint32_t>(lane_masks[lane], words)
+                                        : std::span<const uint32_t>{};
+            const auto row = std::span(rows).subspan(static_cast<size_t>(lane) * vocab, vocab);
+            auto scores = mx::array(row.data(), {1, vocab}, mx::float32);
+            const auto want = sampling::reference_sample(row, params[lane], mask);
+            expected[lane] = sampling::read_sampled(scores, params[lane], mask, {}, [](const auto&... out) { mx::eval(out...); });
+            ++device_rows;
+            CHECK(want == expected[lane], "vocab %d lane %d: singleton differs from reference", vocab, lane);
         }
+        for (int width : {2, 3, 4}) {
+            std::array<uint32_t, lanes> tokens{};
+            std::array<uint8_t, lanes> good{};
+            const vf::BatchSampling sample{params.data(), lane_masks.data(), lengths.data(), good.data()};
+            auto read = [&] {
+                const auto scores = mx::array(rows.data(), {width, vocab}, mx::float32);
+                int evals = 0;
+                vf::read_batch_scores(scores, std::span(tokens).first(width), {}, [&](const auto&... out) {
+                    ++evals;
+                    mx::eval(out...);
+                }, vocab, "test", &sample);
+                CHECK(evals == 1, "expected one readout evaluation");
+            };
+            read();
+            for (int lane = 0; lane < width; ++lane) {
+                CHECK(good[lane] && tokens[lane] == expected[lane],
+                      "vocab %d width %d lane %d differs from singleton", vocab, width, lane);
+                ++checked;
+                ++device_rows;
+            }
+            if (width == 4) {
+                params[3].flags = sampling::flag_mask; // All-zero mask.
+                rows[vocab] = std::numeric_limits<float>::quiet_NaN();
+                read();
+                CHECK(!good[1] && !good[3], "non-finite and empty-mask lanes must fail");
+                CHECK(good[0] && tokens[0] == expected[0] && good[2] && tokens[2] == expected[2],
+                      "a failed lane changed a healthy lane's token");
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
     }
     // Failure rows: a non-finite allowed logit and an empty mask both report ok = 0.
     {
         std::vector<float> row(4096, 0.5f);
         row[17] = std::numeric_limits<float>::quiet_NaN();
         sampling::Params p{1, 2, 1.0f, sampling::top_p_one, 0, 0};
-        auto out = sampling::sample_readout(mx::array(row.data(), {1, 4096}, mx::float32), {&p, 1}, {});
+        row.resize(8192, 0.5f);
+        const std::array params{p, p};
+        auto out = sampling::sample_readout(mx::array(row.data(), {2, 4096}, mx::float32), params, {});
         mx::eval(out);
         CHECK(out.data<uint32_t>()[0] == 0u, "a NaN logit was sampled");
+        CHECK(out.data<uint32_t>()[2] == 1u, "a NaN logit failed the healthy lane");
         std::vector<uint32_t> empty(128, 0);
         row[17] = 0.0f;
         p.flags = sampling::flag_mask;

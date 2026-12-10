@@ -1917,16 +1917,44 @@ struct BatchCounts {
 
 thread_local BatchCounts flash_batch_counts;
 
+struct BatchSampling {
+    const sampling::Params* params;
+    const uint32_t* const* masks;
+    const size_t* mask_words;
+    uint8_t* ok;
+};
+
 template<class Eval>
 void read_batch_scores(const Array& scores, std::span<uint32_t> next,
                        std::span<float> margins, Eval&& eval, int vocab = vocabulary,
-                       const char* family = "batch") {
+                       const char* family = "batch", const BatchSampling* sample = nullptr) {
     if (scores.shape() != mx::Shape{static_cast<int>(next.size()), vocab}) {
         throw std::runtime_error(std::string("invalid ") + family + " logits shape");
     }
     const auto& context = precision::current();
     if (context.scores) {
         *context.scores = scores;
+    }
+    if (sample) {
+        const size_t words = (static_cast<size_t>(vocab) + 31) / 32;
+        std::vector<uint32_t> masks;
+        for (size_t i = 0; i < next.size(); ++i) {
+            if (sample->params[i].flags & sampling::flag_mask) {
+                if (!sample->masks[i] || sample->mask_words[i] != words) {
+                    throw std::invalid_argument("invalid batch sampling mask length");
+                }
+                masks.resize(next.size() * words);
+                std::copy_n(sample->masks[i], words, masks.data() + i * words);
+            }
+        }
+        auto result = sampling::sample_readout(scores, {sample->params, next.size()}, masks);
+        eval(result);
+        const auto* rows = result.data<uint32_t>();
+        for (size_t i = 0; i < next.size(); ++i) {
+            sample->ok[i] = rows[2 * i] != 0;
+            next[i] = rows[2 * i + 1];
+        }
+        return;
     }
     // A health buffer reports each lane's finite flag and argmax in one reduction pass.
     const bool observe = context.health != nullptr;
@@ -2522,7 +2550,8 @@ void prefill_lanes(std::span<const PrefillLane> lanes, int rows, std::span<uint3
 }
 
 void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
-                          std::span<float> margins, const Model& model) {
+                          std::span<float> margins, const Model& model,
+                          const BatchSampling* sample = nullptr) {
     const auto plan = precision::current().effective();
     if (plan != precision::exact || lanes.empty() || lanes.size() > 4 || !next.data()) {
         throw std::invalid_argument("invalid Inkling 2 decode plan or width");
@@ -2542,11 +2571,12 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     }
     auto scores = inkling2::forward_decode_batch(*model.inkling2, sessions, {tokens.data(), lanes.size()}, plan);
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
-                      model.inkling2->config.unpadded_vocab_size, "Inkling 2");
+                      model.inkling2->config.unpadded_vocab_size, "Inkling 2", sample);
 }
 
 void decode_ernie55_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
-                          std::span<float> margins, const Model& model) {
+                          std::span<float> margins, const Model& model,
+                          const BatchSampling* sample = nullptr) {
     const auto plan = precision::current().effective();
     if (plan != precision::exact || lanes.empty() || lanes.size() > 4 || !next.data()) {
         throw std::invalid_argument("invalid ERNIE 5.5 decode plan or width");
@@ -2566,11 +2596,12 @@ void decode_ernie55_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t>
     }
     auto scores = ernie55::forward_decode_batch(*model.ernie55, sessions, {tokens.data(), lanes.size()}, plan);
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
-                      model.ernie55->config.vocab_size, "ERNIE 5.5");
+                      model.ernie55->config.vocab_size, "ERNIE 5.5", sample);
 }
 
 void decode_bailing_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
-                          std::span<float> margins, const Model& model) {
+                          std::span<float> margins, const Model& model,
+                          const BatchSampling* sample = nullptr) {
     const auto plan = precision::current().effective();
     if (plan != precision::exact || lanes.empty() || lanes.size() > 4 || !next.data()) {
         throw std::invalid_argument("invalid Bailing decode plan or width");
@@ -2590,11 +2621,12 @@ void decode_bailing_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t>
     }
     auto scores = bailing::forward_decode_batch(*model.bailing, sessions, {tokens.data(), lanes.size()}, plan);
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
-                      model.bailing->config.vocab_size, "Bailing");
+                      model.bailing->config.vocab_size, "Bailing", sample);
 }
 
 void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
-                           std::span<float> margins, const Model& model) {
+                           std::span<float> margins, const Model& model,
+                          const BatchSampling* sample = nullptr) {
     const auto plan = precision::current().effective();
     if (!deepseek_plan_supported(plan) || lanes.empty() || lanes.size() > 4) {
         throw std::invalid_argument("invalid DeepSeek decode plan or width");
@@ -2623,7 +2655,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
                                image_mask.empty() ? nullptr : &image_mask, &engram,
                                plan, scores, maintain_dspark);
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
-                      model.deepseek->config.vocab_size, "DeepSeek");
+                      model.deepseek->config.vocab_size, "DeepSeek", sample);
     for (const auto& lane : lanes) {
         if (lane.session->deepseek_copy) {
             lane.session->deepseek_copy->append({&lane.token, 1});
@@ -2633,7 +2665,8 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
 
 void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
                       std::span<float> margins, uint32_t flags,
-                      uint32_t async_interval, bool allow_fast_weights = true) {
+                      uint32_t async_interval, bool allow_fast_weights = true,
+                      const BatchSampling* sample = nullptr) {
     const auto width = lanes.size();
     if (width < 2 || width > glm53::max_batch_lanes || !lanes.front().session ||
         async_interval == 0) {
@@ -2675,11 +2708,11 @@ void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> nex
         } else {
             mx::eval(outputs...);
         }
-    }, glm53::vocabulary);
+    }, glm53::vocabulary, "batch", sample);
 }
 
 void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
-                  std::span<float> margins) {
+                  std::span<float> margins, const BatchSampling* sample = nullptr) {
     constexpr size_t max_lanes = 4;
     const auto width = lanes.size();
     if (width < 2 || width > max_lanes || !lanes.front().session) {
@@ -2753,7 +2786,7 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
     auto scores = w.linear(qwen35::norm(w, x, qwen35::norm_name), head_name, !stock_m4);
     read_batch_scores(scores, next, margins, [&](const auto&... outputs) {
         pending.finish(outputs...);
-    });
+    }, vocabulary, "batch", sample);
     ++flash_batch_counts.ticks_by_width[width];
 }
 
@@ -4411,7 +4444,8 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
 #endif
 
 void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
-                  std::span<float> margins, bool allow_fast_weights = true) {
+                  std::span<float> margins, bool allow_fast_weights = true,
+                  const BatchSampling* sample = nullptr) {
     constexpr size_t max_lanes = 4;
     const auto width = lanes.size();
     if (width < 2 || width > max_lanes || !lanes.front().session) {
@@ -4572,7 +4606,7 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
     auto scores = w.linear(mixed, head_name, exact_lanes);
     read_batch_scores(scores, next.first(width), margins, [&](const auto&... outputs) {
         pending.eval(outputs...);
-    }, vocabulary, "Flash batch");
+    }, vocabulary, "Flash batch", sample);
     ++flash_batch_counts.ticks_by_width[width];
 }
 
@@ -6697,27 +6731,53 @@ extern "C" int vf_flash_decode_batch(const vf::DecodeLane* lanes, size_t count, 
                                    error, capacity);
 }
 
+static void decode_text_lanes(std::span<const vf::DecodeLane> lanes, std::span<uint32_t> next,
+                              std::span<float> margins, const vf::Model* model,
+                              const vf::BatchSampling* sample) {
+    if (model && model->inkling2) {
+        vf::decode_inkling2_lanes(lanes, next, margins, *model, sample);
+    } else if (model && model->ernie55) {
+        vf::decode_ernie55_lanes(lanes, next, margins, *model, sample);
+    } else if (model && model->bailing) {
+        vf::decode_bailing_lanes(lanes, next, margins, *model, sample);
+    } else if (model && model->deepseek) {
+        if (!next.data()) {
+            throw std::invalid_argument("missing DeepSeek decode output");
+        }
+        vf::decode_deepseek_lanes(lanes, next, margins, *model, sample);
+    } else {
+        vf::decode_qwen27_lanes(lanes, next, margins, sample);
+    }
+}
+
 extern "C" int vf_text_decode_batch_p(const vf::DecodeLane* lanes, size_t count, uint32_t* next,
                                       float* margins, uint32_t plan, vf::precision::Health* health,
                                       char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        vf::precision::Scope scope(vf::call_context(vf::lane_model(lanes, count), plan,
-                                                    vf::precision::Phase::decode, health, count));
         const auto* model = vf::lane_model(lanes, count);
-        if (model && model->inkling2) {
-            vf::decode_inkling2_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0}, *model);
-        } else if (model && model->ernie55) {
-            vf::decode_ernie55_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0}, *model);
-        } else if (model && model->bailing) {
-            vf::decode_bailing_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0}, *model);
-        } else if (model && model->deepseek) {
-            if (!next) {
-                throw std::invalid_argument("missing DeepSeek decode output");
-            }
-            vf::decode_deepseek_lanes({lanes, count}, {next, count},
-                                     {margins, margins ? count : 0}, *model);
+        vf::precision::Scope scope(vf::call_context(model, plan, vf::precision::Phase::decode, health, count));
+        decode_text_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0}, model, nullptr);
+    });
+}
+
+extern "C" int vf_text_decode_sampled_batch(const vf::DecodeLane* lanes, size_t count,
+                                           const vf::sampling::Params* params, const uint32_t* const* masks,
+                                           const size_t* mask_words, uint32_t* next, uint8_t* ok,
+                                           uint32_t schedule, uint32_t async_interval, uint32_t plan,
+                                           char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto* model = vf::lane_model(lanes, count);
+        if (!model || count < 2 || count > 4 || !params || !masks || !mask_words || !next || !ok) {
+            throw std::invalid_argument("invalid batch sampling lane buffers");
+        }
+        vf::precision::Scope scope(vf::call_context(model, plan, vf::precision::Phase::decode, nullptr, count));
+        const vf::BatchSampling sample{params, masks, mask_words, ok};
+        if (model->glm) {
+            vf::decode_glm_lanes({lanes, count}, {next, count}, {}, schedule, async_interval, true, &sample);
+        } else if (model->dense_27b || model->deepseek || model->bailing || model->inkling2 || model->ernie55) {
+            decode_text_lanes({lanes, count}, {next, count}, {}, model, &sample);
         } else {
-            vf::decode_qwen27_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0});
+            vf::decode_lanes({lanes, count}, {next, count}, {}, true, &sample);
         }
     });
 }
