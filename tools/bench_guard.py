@@ -886,14 +886,31 @@ def check_output_lengths(
             if req_target is None:
                 req_target = top_target
 
+            if out_tok is None:
+                if req_ignore_eos and (not _is_non_negative_int(req_target) or int(req_target) <= 0):
+                    violations.append(
+                        f"MISSING_TARGET_MAX_TOKENS: request {idx} ignore_eos=True requires positive target_max_tokens"
+                    )
+                else:
+                    violations.append(
+                        f"MISSING_OUTPUT_TOKENS: request {idx} missing integer output_tokens"
+                    )
+                continue
+            if not _is_non_negative_int(out_tok):
+                violations.append(
+                    f"INVALID_REQUEST_OUTPUT_TOKENS: request {idx} output_tokens={out_tok!r} is not a non-negative integer"
+                )
+                continue
+            if int(out_tok) == 0:
+                violations.append(
+                    f"ZERO_OUTPUT_TOKENS: request {idx} completed with output_tokens=0"
+                )
+                continue
+
             if req_ignore_eos:
                 if not _is_non_negative_int(req_target) or int(req_target) <= 0:
                     violations.append(
                         f"MISSING_TARGET_MAX_TOKENS: request {idx} ignore_eos=True requires positive target_max_tokens"
-                    )
-                elif not _is_non_negative_int(out_tok):
-                    violations.append(
-                        f"MISSING_OUTPUT_TOKENS: request {idx} missing integer output_tokens under ignore_eos=True"
                     )
                 elif int(out_tok) != int(req_target):
                     violations.append(
@@ -907,10 +924,6 @@ def check_output_lengths(
                         violations.append(
                             f"INVALID_REFERENCE_OUTPUT_TOKENS: request {idx} reference_output_tokens={req_ref!r}"
                         )
-                    elif not _is_non_negative_int(out_tok):
-                        violations.append(
-                            f"MISSING_OUTPUT_TOKENS: request {idx} missing integer output_tokens"
-                        )
                     else:
                         ratio = float(out_tok) / float(req_ref)
                         if ratio < min_ratio - 1e-9 or ratio > max_ratio + 1e-9:
@@ -918,21 +931,25 @@ def check_output_lengths(
                                 f"NATURAL_OUTPUT_LENGTH_OUT_OF_RANGE: request {idx} ratio={ratio:.4f} "
                                 f"outside [{min_ratio:.2f}, {max_ratio:.2f}]"
                             )
-    elif top_ignore_eos is True:
-        if not _is_non_negative_int(top_target) or int(top_target) <= 0:
-            violations.append(
-                f"MISSING_TARGET_MAX_TOKENS: ignore_eos=True requires positive target_max_tokens, got {top_target!r}"
-            )
-        else:
-            completed = _pick_first(receipt, "completed", "num_prompts")
-            total_out = receipt.get("total_output_tokens")
-            if _is_non_negative_int(completed) and int(completed) > 0 and _is_non_negative_int(total_out):
-                expected_total = int(completed) * int(top_target)
-                if int(total_out) != expected_total:
-                    violations.append(
-                        f"OUTPUT_LENGTH_MISMATCH: total_output_tokens={total_out} != "
-                        f"{completed} * {top_target} ({expected_total}) under ignore_eos=True"
-                    )
+    else:
+        total_out = receipt.get("total_output_tokens")
+        zero_total = _is_non_negative_int(total_out) and int(total_out) == 0
+        if zero_total:
+            violations.append("ZERO_OUTPUT_TOKENS: total_output_tokens=0")
+        if top_ignore_eos is True:
+            if not _is_non_negative_int(top_target) or int(top_target) <= 0:
+                violations.append(
+                    f"MISSING_TARGET_MAX_TOKENS: ignore_eos=True requires positive target_max_tokens, got {top_target!r}"
+                )
+            elif not zero_total:
+                completed = _pick_first(receipt, "completed", "num_prompts")
+                if _is_non_negative_int(completed) and int(completed) > 0 and _is_non_negative_int(total_out):
+                    expected_total = int(completed) * int(top_target)
+                    if int(total_out) != expected_total:
+                        violations.append(
+                            f"OUTPUT_LENGTH_MISMATCH: total_output_tokens={total_out} != "
+                            f"{completed} * {top_target} ({expected_total}) under ignore_eos=True"
+                        )
 
     if top_ignore_eos is not True and top_ref is not None:
         total_out = receipt.get("total_output_tokens")
@@ -947,7 +964,7 @@ def check_output_lengths(
             violations.append(
                 "MISSING_TOTAL_OUTPUT_TOKENS: reference_output_tokens requires total_output_tokens"
             )
-        else:
+        elif int(total_out) > 0:
             ratio = float(total_out) / float(top_ref)
             if ratio < min_ratio - 1e-9 or ratio > max_ratio + 1e-9:
                 violations.append(

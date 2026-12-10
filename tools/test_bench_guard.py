@@ -665,6 +665,43 @@ class ReceiptGuardrailTest(unittest.TestCase):
                 violations,
             )
 
+        for ignore_flag in (False, True):
+            zero_completed = _valid_online_receipt(
+                ignore_eos=ignore_flag,
+                target_max_tokens=128 if ignore_flag else None,
+                requests=[
+                    {"output_tokens": 128, "status": "completed"},
+                    {"output_tokens": 0, "status": "completed"},
+                ],
+            )
+            ok, violations = bench_guard.check_output_lengths(zero_completed)
+            self.assertFalse(ok, ignore_flag)
+            self.assertTrue(any("ZERO_OUTPUT_TOKENS" in v for v in violations), violations)
+            self.assertFalse(any("OUTPUT_LENGTH_MISMATCH" in v for v in violations), violations)
+
+        zero_failed_only = _valid_online_receipt(
+            ignore_eos=False,
+            requests=[
+                {"output_tokens": 1, "status": "completed"},
+                {"output_tokens": 0, "status": "failed"},
+            ],
+        )
+        ok, violations = bench_guard.check_output_lengths(zero_failed_only)
+        self.assertTrue(ok, violations)
+
+        missing_completed = _valid_online_receipt(
+            ignore_eos=False,
+            requests=[{"status": "completed"}],
+        )
+        ok, violations = bench_guard.check_output_lengths(missing_completed)
+        self.assertFalse(ok)
+        self.assertTrue(any("MISSING_OUTPUT_TOKENS" in v for v in violations), violations)
+
+        zero_aggregate = {"ignore_eos": False, "total_output_tokens": 0}
+        ok, violations = bench_guard.check_output_lengths(zero_aggregate)
+        self.assertFalse(ok)
+        self.assertTrue(any("ZERO_OUTPUT_TOKENS" in v for v in violations), violations)
+
     def test_guardrail_6_prefix_cache_transparency(self) -> None:
         ok, violations = bench_guard.check_prefix_cache(
             {"prefix_cache_mode": "uncached", "cached_tokens": 0}

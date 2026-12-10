@@ -59,7 +59,8 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    concatenate shorter transcripts as `ids + ids` before truncating to
    `target - 256`). Each stream in a `W=4` run receives a distinct session so
    prefix caching cannot collapse the four prompts into one.
-5. **oMLX baseline configuration:** The main `oMLX` (`0.8.5` at `8K` to `1M`,
+5. **oMLX baseline configuration:** The main `oMLX` (`0.8.6rc1` on M5 Ultra `1M`
+   and M5 Pro `Qwen4-35B-A3B`, `0.8.5` on M5 Max and M5 Pro `Qwen3.8-27B`,
    `0.8.4` at `200K`) columns run oMLX with its default server settings
    (Lightning MTP disabled). Notes below record the separate comparison with
    oMLX Lightning MTP enabled.
@@ -135,59 +136,57 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
 | 8K | 1 | Vesperforge (SafeTensors) | 0.8 | 0.8 | 1.2 | 295.7 | 293.6 | 35.1 |
 | 8K | 1 | Vesperforge (GGUF) | 1.0 | 1.0 | 2.4 | n/a | 89.2 | 34.7 |
-| 8K | 1 | oMLX | 1.1 | 1.1 | 2.1 | 122.4 | 122.4 | 36.1 |
-| 8K | 1 | oMLX Lightning | 0.9 | 0.9 | 3.8 | 43.0 | 43.0 | 36.8 |
-| 8K | 1 | inferd exact | 1.6 | 1.6 | 2.0 | n/a | 311.1 | 186.6 |
-| 8K | 1 | llama.cpp (GGUF) | 3.1 | 3.1 | 4.4 | n/a | 99.1 | 21.4 |
+| 8K | 1 | oMLX | 0.9 | 0.9 | 1.6 | 181.8 | 181.8 | 36.2 |
+| 8K | 1 | oMLX Lightning | 0.9 | 0.9 | 2.3 | 93.8 | 93.8 | 37.2 |
+| 8K | 1 | inferd exact | 1.3 | 1.3 | 1.7 | n/a | 337.8 | 186.7 |
+| 8K | 1 | llama.cpp (GGUF) | 3.1 | 3.1 | 4.4 | n/a | 97.9 | 21.3 |
 | 32K | 1 | Vesperforge (SafeTensors) | 3.3 | 3.3 | 3.9 | 219.3 | 216.5 | 35.8 |
-| 32K | 1 | oMLX | 3.6 | 3.6 | 4.5 | 133.1 | 133.1 | 37.1 |
+| 32K | 1 | oMLX | 3.4 | 3.4 | 4.1 | 170.1 | 170.1 | 37.1 |
 | 64K | 1 | Vesperforge (SafeTensors) | 6.7 | 6.7 | 7.3 | 224.2 | 220.1 | 38.1 |
-| 64K | 1 | oMLX | 6.9 | 6.9 | 8.1 | 106.6 | 106.6 | 38.2 |
+| 64K | 1 | oMLX | 6.8 | 6.8 | 7.6 | 161.2 | 161.2 | 38.2 |
 | 128K | 1 | Vesperforge (SafeTensors) | 13.9 | 13.9 | 14.5 | 220.2 | 211.8 | 44.0 |
 | 128K | 1 | Vesperforge (GGUF) | 16.6 | 16.6 | 18.1 | n/a | 81.6 | 44.9 |
-| 128K | 1 | oMLX | 14.3 | 14.3 | 15.2 | 140.5 | 140.5 | 40.5 |
-| 128K | 1 | oMLX Lightning | 15.0 | 15.0 | 16.5 | 83.7 | 83.7 | 41.4 |
-| 128K | 1 | inferd exact | 21.9 | 21.9 | 22.8 | n/a | 146.1 | 186.6 |
-| 128K | 1 | llama.cpp (GGUF) | 54.5 | 54.5 | 56.2 | n/a | 77.5 | 29.0 |
+| 128K | 1 | oMLX | 13.8 | 13.8 | 14.7 | 141.1 | 141.1 | 40.5 |
+| 128K | 1 | oMLX Lightning | 14.4 | 14.4 | 15.7 | 98.5 | 98.5 | 41.7 |
+| 128K | 1 | inferd exact | 22.8 | 22.8 | 23.6 | n/a | 159.4 | 186.7 |
+| 128K | 1 | llama.cpp (GGUF) | 54.3 | 54.3 | 56.0 | n/a | 77.4 | 29.0 |
 | 256K | 1 | Vesperforge (SafeTensors) | 29.3 | 29.3 | 29.8 | 299.0 | 279.5 | 46.9 |
-| 256K | 1 | oMLX | 31.2 | 31.2 | 32.2 | 129.9 | 129.9 | 45.8 |
+| 256K | 1 | oMLX | 28.9 | 28.9 | 29.9 | 130.2 | 130.2 | 46.0 |
 | 512K | 1 | Vesperforge (SafeTensors) | 64.4 | 64.4 | 65.0 | 233.2 | 221.7 | 52.6 |
-| 512K | 1 | oMLX | 73.9 | 73.9 | 75.0 | 108.7 | 108.7 | 59.0 |
-| 512K | 1 | oMLX Lightning | 77.9 | 77.9 | 79.7 | 71.8 | 71.8 | 54.8 |
+| 512K | 1 | oMLX | 64.6 | 64.6 | 65.7 | 112.0 | 112.0 | 58.6 |
+| 512K | 1 | oMLX Lightning | 68.0 | 68.0 | 69.7 | 75.7 | 75.7 | 55.4 |
 | 1M | 1 | Vesperforge (SafeTensors) | 150.0 | 150.0 | 150.5 | 248.7 | 235.3 | 64.1 |
 | 1M | 1 | Vesperforge (GGUF) | 158.4 | 158.4 | 159.8 | 92.9 | 91.2 | 63.0 |
-| 1M | 1 | oMLX | 195.3 | 195.3 | 196.7 | 90.6 | 90.6 | 96.5 |
-| 1M | 1 | oMLX Lightning | 208.4 | 208.4 | 211.4 | 43.1 | 43.1 | 83.6 |
-| 1M | 1 | inferd exact | 471.6 | 471.6 | 472.4 | n/a | 157.0 | n/a |
-| 1M | 1 | inferd fast | 468.0 | 468.0 | 468.8 | n/a | 158.0 | n/a |
-| 1M | 1 | llama.cpp (GGUF) | 657.8 | 657.8 | 661.6 | n/a | 33.5 | 56.5 |
+| 1M | 1 | oMLX | 159.4 | 159.4 | 160.8 | 90.5 | 90.5 | 96.4 |
+| 1M | 1 | oMLX Lightning | 169.2 | 169.2 | 171.3 | 61.3 | 61.3 | 84.0 |
+| 1M | 1 | inferd exact | 471.0 | 471.0 | 472.1 | n/a | 114.6 | 187.2 |
+| 1M | 1 | inferd fast | 469.6 | 469.6 | 470.7 | n/a | 114.8 | 181.7 |
+| 1M | 1 | llama.cpp (GGUF) | 650.1 | 650.1 | 653.9 | n/a | 33.4 | 57.5 |
 | 8K | 4 | Vesperforge (SafeTensors) | 3.3 | 3.3 | 4.7 | 356.1 | 353.0 | 37.2 |
 | 8K | 4 | Vesperforge (GGUF) | 4.0 | 4.0 | 6.4 | n/a | 207.9 | 37.3 |
-| 8K | 4 | oMLX | n/a | 4.3 | 5.7 | 216.9 | 110.3 | 36.4 |
-| 8K | 4 | oMLX Lightning | 1.1 | 4.2 | 6.7 | 142.9 | 90.5 | 38.0 |
-| 8K | 4 | inferd exact | n/a | 3.7 | n/a | n/a | 153.8 | 186.7 |
-| 8K | 4 | llama.cpp (GGUF) | n/a | 12.6 | n/a | n/a | 51.0 | 24.1 |
+| 8K | 4 | oMLX | 3.4 | 7.7 | 9.0 | 216.9 | 90.5 | 36.5 |
+| 8K | 4 | oMLX Lightning | 1.1 | 5.4 | 6.6 | 198.8 | 92.7 | 38.2 |
+| 8K | 4 | inferd exact | 2.3 | 4.6 | 5.6 | n/a | 153.7 | 186.7 |
+| 8K | 4 | llama.cpp (GGUF) | 5.4 | 12.5 | 14.5 | n/a | 55.6 | 23.8 |
 | 32K | 4 | Vesperforge (SafeTensors) | 13.3 | 13.3 | 14.7 | 353.1 | 349.7 | 39.8 |
-| 32K | 4 | oMLX | n/a | 14.3 | 15.9 | 202.1 | 105.4 | 41.3 |
+| 32K | 4 | oMLX | 11.2 | 14.5 | 15.8 | 226.6 | 108.6 | 41.7 |
 | 64K | 4 | Vesperforge (SafeTensors) | 27.0 | 27.0 | 28.4 | 357.2 | 350.5 | 44.2 |
-| 64K | 4 | oMLX | n/a | 28.6 | 30.3 | 184.1 | 95.3 | 46.5 |
+| 64K | 4 | oMLX | 24.6 | 28.4 | 29.9 | 204.3 | 96.4 | 46.8 |
 | 128K | 4 | Vesperforge (SafeTensors) | 56.0 | 56.0 | 57.5 | 352.1 | 342.9 | 53.4 |
 | 128K | 4 | Vesperforge (GGUF) | 63.4 | 63.4 | 66.2 | n/a | 187.7 | 52.6 |
-| 128K | 4 | oMLX | n/a | 58.9 | 61.0 | 152.0 | 78.7 | 55.6 |
-| 128K | 4 | oMLX Lightning | 57.0 | 62.8 | 66.1 | 97.3 | 55.5 | 56.0 |
-| 128K | 4 | inferd exact | n/a | 74.7 | n/a | n/a | 6.8 | n/a |
-| 128K | 4 | llama.cpp (GGUF) | n/a | 221.9 | n/a | n/a | 3.0 | 44.0 |
+| 128K | 4 | oMLX | 52.6 | 56.9 | 59.0 | 154.1 | 79.8 | 55.9 |
+| 128K | 4 | oMLX Lightning | 54.8 | 60.1 | 63.2 | 105.3 | 60.6 | 56.1 |
+| 128K | 4 | inferd exact | 24.2 | 102.2 | 103.3 | n/a | 6.4 | 186.9 |
+| 128K | 4 | llama.cpp (GGUF) | 57.4 | 231.0 | 233.5 | n/a | 2.9 | 44.1 |
 | 256K | 4 | Vesperforge (SafeTensors) | 121.9 | 121.9 | 123.5 | 327.8 | 315.5 | 64.1 |
-| 256K | 4 | oMLX | n/a | 127.6 | 130.5 | 110.2 | 57.9 | 74.1 |
+| 256K | 4 | oMLX | 113.3 | 118.8 | 121.7 | 110.8 | 60.5 | 74.3 |
 | 512K | 4 | Vesperforge (SafeTensors) | 280.8 | 280.8 | 282.4 | 334.8 | 321.5 | 86.9 |
-| 512K | 4 | oMLX | n/a | 299.9 | 304.7 | 68.7 | 36.9 | 118.5 |
-| 512K | 4 | oMLX Lightning | 307.4 | 319.7 | 326.9 | 46.8 | 26.0 | 116.8 |
+| 512K | 4 | oMLX | 256.2 | 264.4 | 268.8 | 73.8 | 40.2 | 118.1 |
+| 512K | 4 | oMLX Lightning | 269.0 | 279.6 | 286.8 | 49.4 | 28.6 | 118.2 |
 | 1M | 4 | Vesperforge (SafeTensors) | 684.0 | 684.0 | 685.6 | 320.1 | 314.3 | 131.7 |
 | 1M | 4 | Vesperforge (GGUF) | 728.4 | 728.4 | 730.9 | 200.9 | 198.2 | 124.2 |
 | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | n/a | >218 (aborted) |
-| 1M | 4 | oMLX Lightning | 829.8 | 848.4 | 872.3 | 17.5 | 11.9 | 183.2 |
-| 1M | 4 | inferd exact | n/a | 1,412.8 | n/a | n/a | 2.5 | n/a |
-| 1M | 4 | inferd fast | n/a | 1,442.7 | n/a | n/a | 3.5 | n/a |
+| 1M | 4 | oMLX Lightning | 672.0 | 688.5 | 715.0 | 16.9 | 11.8 | 183.7 |
 | 1M | 4 | llama.cpp (GGUF) | n/a | n/a | n/a | stalled | stalled | 122.7 (0% GPU) |
 
 #### Qwen3.8-Flash-Next
@@ -195,36 +194,36 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
 | 8K | 1 | Vesperforge | 1.6 | 1.6 | 2.6 | 123.4 | 122.8 | 103.4 |
-| 8K | 1 | oMLX | 1.7 | 1.7 | 2.7 | 117.3 | 117.3 | 103.3 |
-| 8K | 1 | oMLX Lightning | 1.7 | 1.7 | 4.3 | 48.0 | 48.0 | 105.0 |
+| 8K | 1 | oMLX | 1.7 | 1.7 | 2.7 | 117.6 | 117.6 | 103.1 |
+| 8K | 1 | oMLX Lightning | 1.7 | 1.7 | 3.4 | 77.1 | 77.1 | 105.4 |
 | 32K | 1 | Vesperforge | 6.4 | 6.4 | 7.4 | 123.6 | 122.6 | 105.0 |
-| 32K | 1 | oMLX | 6.4 | 6.4 | 7.5 | 110.9 | 110.9 | 104.2 |
+| 32K | 1 | oMLX | 6.4 | 6.4 | 7.5 | 111.5 | 111.5 | 104.1 |
 | 64K | 1 | Vesperforge | 12.9 | 12.9 | 13.9 | 126.2 | 124.8 | 107.2 |
-| 64K | 1 | oMLX | 12.9 | 12.9 | 14.1 | 105.1 | 105.1 | 105.5 |
+| 64K | 1 | oMLX | 12.8 | 12.8 | 14.0 | 105.2 | 105.2 | 105.2 |
 | 128K | 1 | Vesperforge | 26.2 | 26.2 | 27.3 | 122.0 | 121.0 | 111.9 |
-| 128K | 1 | oMLX | 26.4 | 26.4 | 27.7 | 94.8 | 94.8 | 107.9 |
-| 128K | 1 | oMLX Lightning | 27.3 | 27.3 | 28.8 | 86.3 | 86.3 | 109.9 |
+| 128K | 1 | oMLX | 25.8 | 25.8 | 27.2 | 95.1 | 95.1 | 107.9 |
+| 128K | 1 | oMLX Lightning | 26.7 | 26.7 | 28.1 | 87.2 | 87.2 | 110.4 |
 | 256K | 1 | Vesperforge | 54.2 | 54.2 | 55.3 | 120.8 | 119.8 | 115.3 |
-| 256K | 1 | oMLX | 56.0 | 56.0 | 57.4 | 88.3 | 88.3 | 113.2 |
+| 256K | 1 | oMLX | 53.3 | 53.3 | 54.7 | 88.7 | 88.7 | 113.8 |
 | 512K | 1 | Vesperforge | 115.2 | 115.2 | 116.2 | 129.0 | 127.1 | 122.0 |
-| 512K | 1 | oMLX | 126.0 | 126.0 | 127.7 | 77.4 | 77.4 | 127.6 |
+| 512K | 1 | oMLX | 115.2 | 115.2 | 116.8 | 77.8 | 77.8 | 127.6 |
 | 1M | 1 | Vesperforge | 242.5 | 242.5 | 243.4 | 148.0 | 146.5 | 134.1 |
-| 1M | 1 | oMLX | 292.8 | 292.8 | 294.8 | 65.4 | 65.4 | 163.5 |
-| 1M | 1 | oMLX Lightning | 306.7 | 306.7 | 310.6 | 33.5 | 33.5 | 152.7 |
+| 1M | 1 | oMLX | 252.5 | 252.5 | 254.5 | 65.6 | 65.6 | 163.5 |
+| 1M | 1 | oMLX Lightning | 263.8 | 263.8 | 267.5 | 34.4 | 34.4 | 153.1 |
 | 8K | 4 | Vesperforge | 6.9 | 6.9 | 9.4 | 202.8 | 201.8 | 105.7 |
-| 8K | 4 | oMLX | n/a | 9.5 | 11.5 | 138.2 | 58.9 | 103.2 |
-| 8K | 4 | oMLX Lightning | 2.1 | 12.2 | 14.2 | 110.3 | 42.1 | 105.3 |
+| 8K | 4 | oMLX | 3.7 | 11.9 | 13.6 | 144.7 | 51.5 | 103.6 |
+| 8K | 4 | oMLX Lightning | 2.1 | 11.3 | 13.3 | 109.0 | 45.3 | 105.4 |
 | 32K | 4 | Vesperforge | 27.7 | 27.7 | 30.3 | 196.2 | 194.7 | 108.4 |
-| 32K | 4 | oMLX | n/a | 27.3 | 29.6 | 127.0 | 58.6 | 108.3 |
+| 32K | 4 | oMLX | 20.9 | 27.2 | 29.2 | 138.9 | 61.2 | 108.7 |
 | 64K | 4 | Vesperforge | 55.9 | 55.9 | 58.5 | 193.4 | 191.7 | 113.4 |
-| 64K | 4 | oMLX | n/a | 53.8 | 56.3 | 116.5 | 54.0 | 112.5 |
+| 64K | 4 | oMLX | 46.3 | 53.1 | 55.3 | 128.1 | 56.7 | 112.5 |
 | 128K | 4 | Vesperforge | 113.9 | 113.9 | 116.6 | 184.6 | 183.0 | 121.6 |
-| 128K | 4 | oMLX | n/a | 108.7 | 111.6 | 101.4 | 47.0 | 124.6 |
-| 128K | 4 | oMLX Lightning | 104.1 | 113.5 | 117.2 | 77.9 | 38.8 | 126.1 |
+| 128K | 4 | oMLX | 98.7 | 106.3 | 109.2 | 102.4 | 48.1 | 124.9 |
+| 128K | 4 | oMLX Lightning | 101.5 | 110.8 | 114.4 | 81.1 | 39.6 | 126.6 |
 | 256K | 4 | Vesperforge | 234.9 | 234.9 | 237.8 | 183.5 | 180.2 | 134.8 |
-| 256K | 4 | oMLX | n/a | 229.0 | 232.9 | 76.8 | 36.5 | 146.9 |
+| 256K | 4 | oMLX | 208.3 | 217.7 | 221.6 | 77.8 | 38.2 | 147.2 |
 | 512K | 4 | Vesperforge | 497.2 | 497.2 | 500.2 | 176.6 | 171.7 | 161.6 |
-| 512K | 4 | oMLX | n/a | 514.3 | 520.2 | 53.3 | 25.9 | 194.4 |
+| 512K | 4 | oMLX | 454.6 | 467.4 | 473.2 | 54.0 | 27.2 | 194.4 |
 | 1M | 4 | Vesperforge | 1,041.2 | 1,041.2 | 1,044.2 | 178.4 | 169.6 | 210.2 |
 | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | n/a | >218 (aborted) |
 | 1M | 4 | oMLX Lightning | n/a | n/a | n/a | n/a | n/a | >218 (aborted) |
@@ -380,40 +379,41 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge (SafeTensors) | 4.3 | 4.3 | 5.7 | 89.4 | 88.9 | 35.3 |
-| 8K | 1 | Vesperforge (GGUF) | 4.7 | 4.7 | 7.0 | 54.7 | 54.6 | 24.9 |
-| 8K | 1 | oMLX | 6.0 | 6.0 | 7.8 | 69.7 | 69.7 | 37.0 |
-| 8K | 1 | oMLX Lightning | 4.7 | 4.7 | 7.2 | 51.2 | 51.2 | 37.8 |
-| 8K | 1 | llama.cpp (GGUF) | 10.7 | 10.7 | 13.1 | n/a | 54.1 | 21.6 |
-| 32K | 1 | Vesperforge (SafeTensors) | 17.4 | 17.4 | 18.9 | 84.7 | 83.9 | 24.8 |
-| 32K | 1 | Vesperforge (GGUF) | 16.3 | 16.3 | 18.7 | 53.9 | 53.7 | 26.1 |
-| 32K | 1 | oMLX | 17.0 | 17.0 | 18.9 | 65.6 | 65.6 | 38.0 |
-| 32K | 1 | oMLX Lightning | 17.7 | 17.7 | 19.4 | 73.2 | 73.2 | 38.7 |
-| 32K | 1 | llama.cpp (GGUF) | 39.2 | 39.2 | 41.7 | n/a | 51.3 | 24.6 |
-| 128K | 1 | Vesperforge (SafeTensors) | 61.0 | 61.0 | 62.6 | 80.4 | 79.2 | 39.1 |
-| 128K | 1 | Vesperforge (GGUF) | 62.0 | 62.0 | 64.5 | 52.0 | 51.3 | 33.8 |
-| 128K | 1 | oMLX | 67.1 | 67.1 | 69.3 | 57.9 | 57.9 | 41.2 |
-| 128K | 1 | oMLX Lightning | 72.9 | 72.9 | 75.2 | 54.5 | 54.5 | 42.1 |
-| 128K | 1 | llama.cpp (GGUF) | 158.8 | 158.8 | 161.6 | n/a | 45.7 | 30.6 |
-| 256K | 1 | Vesperforge (SafeTensors) | 157.9 | 157.9 | 159.5 | 78.0 | 76.8 | 40.2 |
-| 256K | 1 | Vesperforge (GGUF) | 141.2 | 141.2 | 143.8 | 50.1 | 49.4 | 37.1 |
-| 256K | 1 | oMLX | 159.5 | 159.5 | 161.8 | 55.1 | 55.1 | 47.7 |
-| 256K | 1 | oMLX Lightning | 169.7 | 169.7 | 173.0 | 39.0 | 39.0 | 48.3 |
-| 256K | 1 | llama.cpp (GGUF) | 374.2 | 374.2 | 377.5 | n/a | 38.6 | 36.7 |
-| 8K | 4 | Vesperforge (SafeTensors) | 17.4 | 17.4 | 22.0 | 112.1 | 111.5 | 28.0 |
+| 8K | 1 | Vesperforge (SafeTensors) | 4.5 | 4.5 | 5.9 | 94.1 | 93.0 | 35.6 |
+| 8K | 1 | Vesperforge (GGUF) | 4.0 | 4.0 | 6.3 | 54.8 | 54.6 | 35.7 |
+| 8K | 1 | oMLX | 5.8 | 5.8 | 7.5 | 73.7 | 73.7 | 36.9 |
+| 8K | 1 | oMLX Lightning | 4.7 | 4.7 | 6.5 | 68.1 | 68.1 | 37.8 |
+| 8K | 1 | llama.cpp (GGUF) | 10.4 | 10.4 | 12.7 | n/a | 54.2 | 21.8 |
+| 32K | 1 | Vesperforge (SafeTensors) | 14.2 | 14.2 | 15.6 | 91.5 | 88.0 | 37.3 |
+| 32K | 1 | Vesperforge (GGUF) | 14.8 | 14.8 | 17.1 | 54.6 | 54.2 | 37.2 |
+| 32K | 1 | oMLX | 16.8 | 16.8 | 18.6 | 70.7 | 70.7 | 37.9 |
+| 32K | 1 | oMLX Lightning | 17.6 | 17.6 | 19.2 | 75.7 | 75.7 | 38.8 |
+| 32K | 1 | llama.cpp (GGUF) | 38.2 | 38.2 | 40.7 | n/a | 52.4 | 24.6 |
+| 128K | 1 | Vesperforge (SafeTensors) | 65.4 | 65.4 | 66.9 | 87.6 | 86.1 | 32.4 |
+| 128K | 1 | Vesperforge (GGUF) | 63.6 | 63.6 | 66.0 | 53.4 | 52.7 | 38.7 |
+| 128K | 1 | oMLX | 69.1 | 69.1 | 71.0 | 64.1 | 64.1 | 41.1 |
+| 128K | 1 | oMLX Lightning | 72.2 | 72.2 | 74.0 | 68.9 | 68.9 | 42.2 |
+| 128K | 1 | llama.cpp (GGUF) | 156.8 | 156.8 | 159.6 | n/a | 46.3 | 30.6 |
+| 256K | 1 | Vesperforge (SafeTensors) | 147.4 | 147.4 | 148.9 | 82.9 | 80.9 | 38.4 |
+| 256K | 1 | Vesperforge (GGUF) | 139.8 | 139.8 | 142.3 | 51.9 | 51.0 | 38.4 |
+| 256K | 1 | oMLX | 158.2 | 158.2 | 160.6 | 54.3 | 54.3 | 47.6 |
+| 256K | 1 | oMLX Lightning | 171.6 | 171.6 | 174.1 | 50.0 | 50.0 | 48.4 |
+| 256K | 1 | llama.cpp (GGUF) | 367.4 | 367.4 | 370.7 | n/a | 39.1 | 36.7 |
+| 8K | 4 | Vesperforge (SafeTensors) | 17.0 | 17.0 | 21.5 | 113.0 | 112.0 | 28.1 |
 | 8K | 4 | Vesperforge (GGUF) | 15.7 | 15.7 | 20.1 | 118.1 | 116.2 | 29.3 |
-| 8K | 4 | oMLX | 8.3 | 21.3 | 23.6 | 95.0 | 33.2 | 37.4 |
-| 8K | 4 | llama.cpp (GGUF) | n/a | 36.2 | n/a | n/a | 20.1 | 25.0 |
-| 32K | 4 | Vesperforge (SafeTensors) | 66.3 | 66.3 | 71.0 | 110.1 | 109.0 | 29.5 |
+| 8K | 4 | oMLX | 8.1 | 20.0 | 22.1 | 103.4 | 36.3 | 37.2 |
+| 8K | 4 | oMLX Lightning | 7.7 | 21.9 | 24.0 | 96.3 | 31.2 | 39.9 |
+| 8K | 4 | llama.cpp (GGUF) | 17.1 | 35.6 | 39.6 | n/a | 22.6 | 25.0 |
+| 32K | 4 | Vesperforge (SafeTensors) | 64.1 | 64.1 | 68.8 | 109.1 | 107.9 | 31.6 |
 | 32K | 4 | Vesperforge (GGUF) | 60.3 | 60.3 | 64.6 | 117.0 | 116.3 | 30.6 |
-| 32K | 4 | oMLX | 55.8 | 67.9 | 70.9 | 81.4 | 33.7 | 42.3 |
-| 32K | 4 | oMLX Lightning | 59.0 | 73.6 | 76.5 | 74.4 | 29.0 | 43.4 |
-| 32K | 4 | llama.cpp (GGUF) | n/a | 147.7 | n/a | n/a | 4.8 | 31.1 |
-| 128K | 4 | Vesperforge (SafeTensors) | n/a | 267.8 | n/a | 105.7 | 81.0 | 41.9 |
-| 128K | 4 | Vesperforge (GGUF) | n/a | 263.9 | n/a | 111.8 | 80.7 | 42.5 |
+| 32K | 4 | oMLX | 55.9 | 67.7 | 70.2 | 93.6 | 35.5 | 42.2 |
+| 32K | 4 | oMLX Lightning | 59.0 | 73.2 | 75.5 | 91.4 | 30.8 | 43.2 |
+| 32K | 4 | llama.cpp (GGUF) | 44.8 | 146.4 | 150.4 | n/a | 4.8 | 31.1 |
+| 128K | 4 | Vesperforge (SafeTensors) | 266.5 | 268.0 | 272.9 | 106.2 | 80.2 | 42.2 |
+| 128K | 4 | Vesperforge (GGUF) | 262.2 | 263.7 | 268.4 | 110.4 | 81.4 | 42.7 |
 | 128K | 4 | oMLX | n/a | n/a | n/a | n/a | n/a | >52 (aborted) |
 | 128K | 4 | oMLX Lightning | n/a | n/a | n/a | n/a | n/a | >52 (aborted) |
-| 128K | 4 | llama.cpp (GGUF) | n/a | 701.6 | n/a | n/a | 0.9 | 44.3 |
+| 128K | 4 | llama.cpp (GGUF) | 184.7 | 721.6 | 725.2 | n/a | 0.9 | 43.7 |
 
 #### Qwen3.8-27B
 
@@ -422,18 +422,18 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | 8K | 1 | Vesperforge (SafeTensors) | 21.9 | 21.9 | 29.2 | 17.3 | 17.3 | 17.1 |
 | 8K | 1 | Vesperforge (GGUF) | 21.9 | 21.9 | 27.7 | 22.1 | 22.1 | 20.0 |
 | 8K | 1 | oMLX | 24.3 | 24.3 | 31.9 | 16.9 | 16.9 | 19.2 |
-| 8K | 1 | llama.cpp (GGUF) | 32.3 | 32.3 | 40.2 | n/a | 16.0 | 16.0 |
+| 8K | 1 | llama.cpp (GGUF) | 32.3 | 32.3 | 40.4 | n/a | 15.5 | 16.0 |
 | 64K | 1 | Vesperforge (SafeTensors) | 193.0 | 193.0 | 202.1 | 13.9 | 13.9 | 20.5 |
 | 64K | 1 | Vesperforge (GGUF) | 188.0 | 188.0 | 195.1 | 17.9 | 17.9 | 23.2 |
 | 64K | 1 | oMLX | 198.5 | 198.5 | 207.8 | 13.6 | 13.6 | 22.6 |
-| 64K | 1 | llama.cpp (GGUF) | 291.0 | 291.0 | 301.2 | n/a | 12.4 | 20.1 |
+| 64K | 1 | llama.cpp (GGUF) | 293.6 | 293.6 | 307.5 | n/a | 9.1 | 20.1 |
 | 200K | 1 | Vesperforge (SafeTensors) | 1,098.5 | 1,098.5 | 1,113.1 | 8.7 | 8.7 | 29.7 |
 | 200K | 1 | Vesperforge (GGUF) | 1,040.5 | 1,040.5 | 1,051.5 | 11.5 | 11.5 | 32.3 |
 | 200K | 1 | oMLX | 1,057.7 | 1,057.7 | 1,072.4 | 8.5 | 8.5 | 32.2 |
 | 8K | 4 | Vesperforge (SafeTensors) | 78.4 | 78.4 | 88.0 | 52.7 | 52.7 | 21.0 |
 | 8K | 4 | Vesperforge (GGUF) | 77.6 | 77.6 | 98.8 | 24.0 | 24.0 | 24.3 |
 | 8K | 4 | oMLX | 71.0 | 92.4 | 102.0 | 33.0 | 16.4 | 22.7 |
-| 8K | 4 | llama.cpp (GGUF) | n/a | 110.1 | n/a | n/a | 7.3 | 19.2 |
+| 8K | 4 | llama.cpp (GGUF) | 45.9 | 110.0 | 124.4 | n/a | 6.5 | 19.2 |
 | 64K | 4 | Vesperforge (SafeTensors) | 865.0 | 865.0 | 895.6 | 16.6 | 16.6 | 35.4 |
 | 64K | 4 | Vesperforge (GGUF) | 838.1 | 838.1 | 865.8 | 18.3 | 18.3 | 40.1 |
 | 64K | 4 | oMLX | 825.6 | 900.3 | 910.3 | 24.5 | 6.0 | 38.4 |
@@ -444,11 +444,11 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | Runtime | Version / build | Key flags and configuration |
 | --- | --- | --- |
 | Vesperforge | Release binary | Default `--precision auto`, zero `VESPERFORGE_*` overrides, `--requests <file> --streams W` for text (`--quant-cache <dir>` for GGUF), `vesperforge-image --steps 50 --cfg 3 --shift 5 --seed 42` for MOSS-Image |
-| oMLX | `0.8.5` (`0.8.4` at `200K`) | Default continuous-batching server engine (`mtp_enabled=False`) |
-| oMLX Lightning | `0.8.5` | Same oMLX server with `mtp_enabled=True` |
-| inferd exact | `0.7.0` | `INFERD_PRESET=exact` (`BF16` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off` (256 GB host) |
-| inferd fast | `0.7.0` | `INFERD_PRESET=fast` (`8-bit` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off` (256 GB host) |
-| llama.cpp | `b13019` (M5 Ultra), `b13077` (M5 Max / M5 Pro) | `llama-server -ngl 99 -fa on -np W --cache-ram 0 --no-context-shift` |
+| oMLX | `0.8.6rc1` (M5 Ultra `1M`, M5 Pro `Qwen4`), `0.8.5` (M5 Max, M5 Pro `Qwen27`), `0.8.4` (`200K`) | Default continuous-batching server engine (`mtp_enabled=False`, `--max-num-seqs 4`, `--paged-ssd-cache-dir` disabled / fresh server per cell) |
+| oMLX Lightning | `0.8.6rc1` (M5 Ultra, M5 Pro), `0.8.5` (M5 Max) | Same oMLX server with `mtp_enabled=True` |
+| inferd exact | `0.7.3` (M5 Ultra), `0.7.0` (M5 Max) | `INFERD_PRESET=exact` (`BF16` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off`, fresh server per cell (256 GB host) |
+| inferd fast | `0.7.3` (M5 Ultra), `0.7.0` (M5 Max) | `INFERD_PRESET=fast` (`8-bit` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off`, fresh server per cell (256 GB host) |
+| llama.cpp | `b13132` (M5 Ultra, M5 Pro), `b13019` (`1M W=4` stall) | `llama-server -ngl 99 -fa on -kvu -np W --cache-ram 0 --no-context-shift` (unified KV buffer `-kvu` on `b13132`) |
 | vllm-metal | `0.34.0` | Default Apple silicon Metal HTTP server on the same 4-bit SafeTensors checkpoint |
 | SGLang-MLX | Upstream MLX build | Default MLX HTTP server on the same 4-bit SafeTensors checkpoint |
 | mflux | `0.24.0` | Unscaled `BF16` with `--uncond-skip-layers` empty on MOSS-Image (all 84 layers), `8-bit` and `BF16` on Krea 2 and Anima |
@@ -583,107 +583,105 @@ conversation turn boundaries nearest each target depth (recording exact input
 token counts) rather than mid-message fixed token offsets, and every curve is
 rendered interactively in [`vesperforge.dev`](https://vesperforge.dev/).
 
-## oMLX 0.8.5 Lightning MTP (`mtp_enabled=True`) comparison
+## oMLX 0.8.6rc1 Lightning MTP (`mtp_enabled=True`) comparison
 
 The headline tables in [`README.md`](../README.md) and `vesperforge.dev` compare
-against oMLX (`0.8.5`) with its default server settings (`mtp_enabled=False`)
-because enabling oMLX Lightning MTP (`mtp_enabled=True`) reduces decode speed on
-both 1M-context models on real engineering sessions (Apple M5 Ultra, 256 GiB,
-same checkpoints and prompts, `0.0 MiB` swap delta):
+against oMLX (`0.8.6rc1`) with its default server settings (`mtp_enabled=False`)
+because enabling oMLX Lightning MTP (`mtp_enabled=True`) remains slower than
+oMLX default across almost every 1M-context point on real engineering sessions
+(Apple M5 Ultra, 256 GiB, same checkpoints and prompts, `0.0 MiB` swap delta):
 
 | Model | Ctx | W | Vesperforge TG | oMLX default TG | oMLX MTP TG | Vesperforge GiB | oMLX default GiB | oMLX MTP GiB |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 8K | 1 | 211.9 | 122.4 | 43.0 | 35.1 | 36.1 | 36.8 |
-| Qwen4-35B-A3B | 128K | 1 | 204.6 | 140.5 | 83.7 | 44.1 | 40.5 | 41.4 |
-| Qwen4-35B-A3B | 512K | 1 | 198.9 | 108.7 | 71.8 | 52.6 | 59.0 | 54.8 |
-| Qwen4-35B-A3B | 1M | 1 | 240.7 | 90.6 | 43.1 | 64.0 | 96.5 | 83.6 |
-| Qwen4-35B-A3B | 8K | 4 | 358.3 | 110.3 | 90.5 | 37.3 | 36.4 | 38.0 |
-| Qwen4-35B-A3B | 128K | 4 | 351.3 | 78.7 | 55.5 | 53.4 | 55.6 | 56.0 |
-| Qwen4-35B-A3B | 512K | 4 | 315.9 | 36.9 | 26.0 | 86.9 | 118.5 | 116.8 |
-| Qwen4-35B-A3B | 1M | 4 | 285.9 | >218 (aborted) | 11.9 | 131.7 | >218 | 183.2 |
-| Qwen3.8-Flash-Next | 8K | 1 | 121.7 | 117.3 | 48.0 | 103.4 | 103.3 | 105.0 |
-| Qwen3.8-Flash-Next | 128K | 1 | 123.4 | 94.8 | 86.3 | 111.5 | 107.9 | 109.9 |
-| Qwen3.8-Flash-Next | 1M | 1 | 156.0 | 65.4 | 33.5 | 133.8 | 163.5 | 152.7 |
-| Qwen3.8-Flash-Next | 8K | 4 | 203.9 | 58.9 | 42.1 | 105.8 | 103.2 | 105.3 |
-| Qwen3.8-Flash-Next | 128K | 4 | 184.8 | 47.0 | 38.8 | 121.6 | 124.6 | 126.1 |
-| Qwen3.8-Flash-Next | 1M | 4 | 161.1 | >218 (aborted) | >218 (aborted) | 210.1 | >218 | >218 |
+| Qwen4-35B-A3B | 8K | 1 | 293.6 | 181.8 | 93.8 | 35.1 | 36.2 | 37.2 |
+| Qwen4-35B-A3B | 128K | 1 | 211.8 | 141.1 | 98.5 | 44.0 | 40.5 | 41.7 |
+| Qwen4-35B-A3B | 512K | 1 | 221.7 | 112.0 | 75.7 | 52.6 | 58.6 | 55.4 |
+| Qwen4-35B-A3B | 1M | 1 | 235.3 | 90.5 | 61.3 | 64.1 | 96.4 | 84.0 |
+| Qwen4-35B-A3B | 8K | 4 | 353.0 | 90.5 | 92.7 | 37.2 | 36.5 | 38.2 |
+| Qwen4-35B-A3B | 128K | 4 | 342.9 | 79.8 | 60.6 | 53.4 | 55.9 | 56.1 |
+| Qwen4-35B-A3B | 512K | 4 | 321.5 | 40.2 | 28.6 | 86.9 | 118.1 | 118.2 |
+| Qwen4-35B-A3B | 1M | 4 | 314.3 | >218 (aborted) | 11.8 | 131.7 | >218 | 183.7 |
+| Qwen3.8-Flash-Next | 8K | 1 | 122.8 | 117.6 | 77.1 | 103.4 | 103.1 | 105.4 |
+| Qwen3.8-Flash-Next | 128K | 1 | 121.0 | 95.1 | 87.2 | 111.9 | 107.9 | 110.4 |
+| Qwen3.8-Flash-Next | 1M | 1 | 146.5 | 65.6 | 34.4 | 134.1 | 163.5 | 153.1 |
+| Qwen3.8-Flash-Next | 8K | 4 | 201.8 | 51.5 | 45.3 | 105.7 | 103.6 | 105.4 |
+| Qwen3.8-Flash-Next | 128K | 4 | 183.0 | 48.1 | 39.6 | 121.6 | 124.9 | 126.6 |
+| Qwen3.8-Flash-Next | 1M | 4 | 169.6 | >218 (aborted) | >218 (aborted) | 210.2 | >218 | >218 |
 
-Across every measured point, oMLX default (`mtp_enabled=False`) is faster than
-oMLX Lightning MTP (`mtp_enabled=True`). At `Qwen4-35B-A3B 1M W=4`, oMLX with
-MTP finishes within memory (`183.2 GiB`) at `11.9 tok/s`, where Vesperforge runs
-at `285.9 tok/s` (`24.0x` faster) in `131.7 GiB` (`51.5 GiB` less memory).
+At `Qwen4-35B-A3B 1M W=4`, `oMLX 0.8.6rc1` with Lightning MTP finishes within
+memory (`183.7 GiB`) at `11.8 tok/s` (`16.9` active, `715.0 s` E2E), where
+Vesperforge runs at `314.3 tok/s` (`320.1` active, `685.6 s` E2E, `26.6x`
+higher union generation throughput) in `131.7 GiB` (`52.0 GiB` less memory).
 
 ## Additional runtimes on Apple M5 Ultra (256 GiB)
 
-### `inferd 0.7.0` (`exact` and `fast`, MTP=1) on `Qwen4-35B-A3B-oQ4e-mtp`
+### `inferd 0.7.3` (`exact` and `fast`, MTP=1) on `Qwen4-35B-A3B-oQ4e-mtp`
 
 Same machine (`Apple M5 Ultra, 256 GiB`), same `Qwen4-35B-A3B-oQ4e-mtp` weights
-and same real multi-turn sessions (`0.0 MiB` swap delta). `inferd 0.7.0` runs
+and same real multi-turn sessions (`0.0 MiB` swap delta). `inferd 0.7.3` runs
 with its checkpoint MTP drafter enabled (`MTP=1`), `INFERD_PRESET=exact` (BF16
 KV) or `INFERD_PRESET=fast` (8-bit KV), `--agents 4 --context 1048576 --spill off`,
-via a read-only symlink view pointing root tokenizer files to `tokenizer-compat/`
-and `/v1/completions` (its Python frontend does not pass `trust_remote_code=True`
-and `tokenizer-compat/` has no `chat_template`). Because `inferd 0.7.0` does not
-return `prompt_tokens` in its `/v1/completions` response, `inferd` prefill
-throughput (`PP`) across all 12 M5 Ultra cells (`exact` and `fast` at `8K`,
-`128K` and `1M`, `W=1` and `W=4`) divides the target prompt lengths (`8,192`,
-`131,072` and `1,040,000` tokens) by prefill wall time. When an `inferd`
-response omits `usage`, output token counts fall back to the count of
-non-empty SSE data chunks. On a 256 GiB Mac Studio, `inferd` statically sizes its pool at `32.0 GiB`
-weights plus `140 GiB` KV. Direct `proc_pid_rusage` (`ri_phys_footprint`)
-probing of `./build/inferd` plus `frontend/serve.py` under `--agents 4 --context
-1048576 --spill off` measured **`186.6` to `186.7 GiB`** (`exact`) and
-**`181.0` to `181.2 GiB`** (`fast`) at startup, `8K W=1`, `128K W=1` and
-`8K W=4`. Longer cells (`1M W=1`, `128K W=4`, `1M W=4`) were not directly
-probed with the footprint monitor and are left blank (`—`) rather than
-extrapolated.
+starting a **fresh server process per cell** so prefix snapshots from `W=1`
+cannot leak into `W=4` (an earlier `0.7.0` sweep reused one process across
+widths, causing 1 of 4 streams at `128K`/`1M W=4` to hit the prior `W=1` cache).
+Direct `proc_pid_rusage` (`max(ri_phys_footprint, ri_resident_size)`) monitoring
+of `./build/inferd` plus `frontend/serve.py` recorded **`186.7` to `187.2 GiB`**
+(`exact`) and **`181.2` to `181.7 GiB`** (`fast`) across all completed cells.
+At uncached `1M W=4`, the fourth concurrent stream hit `inferd`'s default
+`1,800 s` `INFERD_EVENT_TIMEOUT` and returned `0` output tokens (`188.9 GiB`
+exact / `183.4 GiB` fast). Per `tools/bench_guard.py` (`ZERO_OUTPUT_TOKENS`),
+those timed-out cells are reported as timed out rather than valid throughput.
 
 | Ctx | W | Vesperforge PP | `inferd` exact PP | `inferd` fast PP | Vesperforge TG | `inferd` exact TG | `inferd` fast TG | Vesperforge GiB | `inferd` exact GiB | `inferd` fast GiB |
 | --- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | **10,034.2** | 5,263.3 | 6,232.5 | 211.9 | **311.1** | **337.4** | **35.1** | 186.6 | 181.0 |
-| 128K | 1 | **8,988.7** | 5,979.4 | 6,000.8 | **204.6** | 146.1 | 178.7 | **44.1** | 186.6 | 181.0 |
-| 1M | 1 | **5,371.1** | 2,205.3 | 2,222.2 | **240.7** | 157.0 | 158.0 | **64.0** | — | — |
-| 8K | 4 | **9,913.2** | 8,847.3 | 9,250.3 | **358.3** | 153.8 | 163.6 | **37.3** | 186.7 | 181.2 |
-| 128K | 4 | **8,950.8** | 7,021.6 | 6,994.5 | **351.3** | 6.84 | 6.82 | **53.4** | — | — |
-| 1M | 4 | **4,869.9** | 2,944.5 | 2,883.4 | **285.9** | 2.50 | 3.51 | **131.7** | — | — |
+| 8K | 1 | **10,110.9** | 6,102.5 | 6,873.3 | 293.6 | **337.8** | **340.2** | **35.1** | 186.7 | 181.2 |
+| 128K | 1 | **9,423.7** | 5,745.9 | 5,708.4 | **211.8** | 159.4 | 191.9 | **44.0** | 186.7 | 181.2 |
+| 1M | 1 | **6,934.9** | 2,208.1 | 2,214.9 | **235.3** | 114.6 | 114.8 | **64.1** | 187.2 | 181.7 |
+| 8K | 4 | **9,959.5** | 7,156.2 | 7,066.5 | **353.0** | 153.7 | 160.3 | **37.2** | 186.7 | 181.2 |
+| 128K | 4 | **9,358.4** | 5,128.5 | 5,140.0 | **342.9** | 6.4 | 6.5 | **53.4** | 186.9 | 181.3 |
+| 1M | 4 | **6,082.2** | timeout (`1,800 s`) | timeout (`1,800 s`) | **314.3** | timeout | timeout | **131.7** | 188.9 | 183.4 |
 
 Trade-offs observed on the same checkpoint:
 
-- **Single-stream (`W=1`):** `inferd 0.7.0` leads short-context `8K W=1`
-  session decode (`311.1` exact / `337.4` fast vs Vesperforge `211.9 tok/s`),
-  while Vesperforge leads both prefill (`1.50x` at `128K`, `2.44x` at `1M`) and
-  long-context decode at `128K` (`204.6` vs `146.1` exact / `178.7` fast) and
-  `1M` (`240.7` vs `157.0` exact / `158.0` fast) while growing memory on demand
-  (`35.1` to `64.0 GiB` vs `186.6 GiB` static startup allocation).
+- **Single-stream (`W=1`):** `inferd 0.7.3` leads short-context `8K W=1`
+  session decode (`337.8` exact / `340.2` fast vs Vesperforge `293.6 tok/s`),
+  while Vesperforge leads both prefill (`1.64x` at `128K`, `3.14x` at `1M`) and
+  long-context decode at `128K` (`211.8` vs `159.4` exact / `191.9` fast) and
+  `1M` (`235.3` vs `114.6` exact / `114.8` fast) while growing memory on demand
+  (`35.1` to `64.1 GiB` vs `181.2` to `187.2 GiB` static startup allocation).
 - **Concurrent (`W=4`):** Vesperforge batches prefill and `2W` MTP decode across
-  all four streams, leading prefill at every stop (`9,913.2` / `8,950.8` /
-  `4,869.9 tok/s`) and delivering `2.33x` (`8K`), `51.4x` (`128K`) and `114.3x`
-  (`1M`, `285.9` vs `2.50 tok/s` exact / `81.4x` vs `3.51 tok/s` fast) higher
-  union-window concurrent decode throughput while keeping `8K W=4` at `37.3 GiB`
-  vs `186.7 GiB` (`-149.4 GiB`).
+  all four streams, leading prefill at every stop (`9,959.5` / `9,358.4` /
+  `6,082.2 tok/s`) and delivering `2.30x` (`8K`) and `53.6x` (`128K`, `342.9` vs
+  `6.4 tok/s` exact / `52.8x` vs `6.5 tok/s` fast) higher union-window
+  concurrent decode throughput while keeping `8K W=4` at `37.2 GiB` vs
+  `186.7 GiB` (`-149.5 GiB`) and completing `1M W=4` in `685.6 s` (`131.7 GiB`)
+  where `inferd 0.7.3` hit its default `1,800 s` event timeout on the fourth
+  stream.
 
-### `llama.cpp b13019` Metal on `ggml-org/Qwen4-35B-A3B-GGUF` (`Q4_K_M`, 3 shards)
+### `llama.cpp b13132` (`-kvu`) Metal on `ggml-org/Qwen4-35B-A3B-GGUF` (`Q4_K_M`, 3 shards)
 
 Both runtimes load the exact same three-shard community GGUF (`Q4_K_M` with
 `IQ4_NL` per-layer embeddings, no MTP weights), greedy decoding, `0.0 MiB` swap
-delta. `llama-server` runs with `-ngl 99 -fa on -np W --cache-ram 0 --no-context-shift`.
+delta. `llama-server` (`b13132`) runs with `-ngl 99 -fa on -kvu -np W --cache-ram 0 --no-context-shift`
+(enabling unified KV buffers `-kvu` alongside Metal flash attention, while `1M W=4`
+retains the `b13019` stall measurement at `122.7 GiB` with `0%` GPU utilization).
 Vesperforge loads the GGUF directly with `--quant-cache` (`2.45 s` warm reload
 and 64-token factual response, bit-exact across reloads).
 
 | Ctx | W | Vesperforge GGUF PP | `llama.cpp` PP | Vesperforge GGUF TG | `llama.cpp` TG | Vesperforge GiB | `llama.cpp` GiB |
 | --- | --: | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | **8,481.6** | 2,621.2 | 89.2 | **99.1** | 34.7 | **21.4** |
-| 128K | 1 | **7,910.9** | 2,402.7 | **81.6** | 77.5 | 44.9 | **29.0** |
-| 1M | 1 | **5,077.1** | 1,580.5 | **61.3** | 33.5 | 62.7 | **56.5** |
-| 8K | 4 | **8,258.5** | 2,606.9 | **207.9** (207.8) | 51.0 | 37.3 | **24.1** |
-| 128K | 4 | **8,263.4** | 2,362.9 | **187.7** (189.5) | 3.04 | 52.6 | **44.0** |
-| 1M | 4 | **4,648.0** | stalled | **158.3** (160.2) | stalled | **124.0** | 122.7 (0% GPU) |
+| 8K | 1 | **8,481.6** | 2,658.5 | 89.2 | **97.9** | 34.7 | **21.3** |
+| 128K | 1 | **7,910.9** | 2,412.6 | **81.6** | 77.4 | 44.9 | **29.0** |
+| 1M | 1 | **6,565.2** | 1,599.3 | **91.2** | 33.4 | 63.0 | **57.5** |
+| 8K | 4 | **8,258.5** | 2,617.4 | **207.9** | 55.6 | 37.3 | **23.8** |
+| 128K | 4 | **8,263.4** | 2,269.0 | **187.7** | 2.9 | 52.6 | **44.1** |
+| 1M | 4 | **5,711.3** | stalled | **198.2** (200.9) | stalled | 124.2 | 122.7 (0% GPU) |
 
-On the same `Q4_K_M` GGUF without MTP, Vesperforge prefills `3.17x` to `3.50x`
-faster, decodes `1.83x` faster at `1M W=1` and `61.7x` faster at `128K W=4`, and
-completes `1M W=4` (`4.19M` total tokens) at `158.3 tok/s` in `124.0 GiB` where
+On the same `Q4_K_M` GGUF without MTP, Vesperforge prefills `3.16x` to `4.11x`
+faster, decodes `2.73x` faster at `1M W=1` and `64.7x` faster at `128K W=4`, and
+completes `1M W=4` (`4.19M` total tokens) at `198.2 tok/s` in `124.2 GiB` where
 `llama-server` stalled at `122.7 GiB` with `0%` GPU utilization. At `8K W=1`,
-`llama.cpp` leads decode (`99.1` vs `89.2 tok/s`) and uses lower resident memory
+`llama.cpp` leads decode (`97.9` vs `89.2 tok/s`) and uses lower resident memory
 when Vesperforge keeps GGUF `IQ4_NL` PLE tables resident on a 256 GiB host.
 Enabling `VESPERFORGE_ENGRAM_STREAM=always` on the same `Q4_K_M` GGUF streams
 packed `IQ4_NL` PLE rows from disk via `F_NOCACHE` at `0 ULP` (`0.0 MiB` swap
@@ -1886,6 +1884,14 @@ All rows verified on Apple M5 Ultra (`256 GiB`), Apple M5 Max (`64 GiB`) and App
   - M5 Max `Anima` `mflux 0.24.0`: `Turbo` `3.6 / 4.7 s` at `512^2 / 768^2` (`24.2 / 31.5 GiB`, `1024^2` aborted on host swap growth at `49.2 GiB`), and `Base` `8.5 / 15.2 s` at `512^2 / 768^2` (`24.2 / 31.5 GiB`, `1024^2` halted by host memory pressure at `49.2 GiB`).
   - M5 Pro `Anima 1024x1024` tiled VAE: `Turbo` `9.3 s` at `4.8 GiB` (`-51.1%` vs `9.9 GiB`), `Base` `52.3 s` at `4.8 GiB` (`-50.6%` vs `9.8 GiB`).
 - **Additional `0-ULP` and correctness improvements in `0.0.22`:** GGUF `MXFP4` (type 39) matrix support and full-shard unsupported type reporting, `flash_decode_moe` arbitrary expert geometry and shared-expert generalization, `DeepSeek-V4.1` `200K W=4` `-7.5 GiB` memory reduction (`208.7 GiB`) and 1-dispatch shared-K NAX indexer, and Apple Metal 4 MPP `matmul2d` `step <= 32` `K=32` V-tail NaN guard across both `bailing_mla_prefill.hpp` and `inkling2_attn_prefill.hpp`.
+
+## `0.0.25` Verification (Multi-Model `vesperforge-serve` Pool, GGUF Streaming Cache Reuse and Full-Strength Competitor Backfill)
+
+- **Multi-model `vesperforge-serve` shared memory pool & cooperative cancellation:** Admits `MOSS-Image` (resident with bounded conditioning reuse) plus `Anima`, `Krea 2` and `MiniMax-H3-Image` (staged streaming residency with `RunHandle`) alongside concurrent text families in one unified wired-memory arbiter (`114/114` `vf-serve` tests), with cooperative cancellation and progress reporting during cold model loads.
+- **GGUF streaming cache reuse & `F_NOCACHE` cache writes:** Streaming GGUF loads (`--streams 4` or tight memory) reuse an existing full `--quant-cache` by validating full header metadata and skipping only the large PLE shards (`-94.3%` synthetic streaming cache peak, zero duplicate `.stream.safetensors` files), while cache writes bypass the OS page cache via a `16 KiB`-aligned `4 MiB` `F_NOCACHE` writer.
+- **Same-run zero-swap competitor and M5 Pro/Ultra E2E/TTFT backfill (`0.0 MiB` swap delta, validated with `tools/bench_guard.py` including `ZERO_OUTPUT_TOKENS`):**
+  - **Apple M5 Ultra (`256 GiB`):** Refreshed `oMLX 0.8.6rc1` (`default` + `Lightning` across `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` `8K` to `1M`, `W=1` and `W=4`, filling every `TTFT min/max` and `Batch E2E` cell), `llama.cpp b13132` (`-kvu` unified KV across `8K/128K/1M W=1` and `8K/128K W=4`), and `inferd 0.7.3` (`MTP=1`, fresh server per cell across `8K/128K/1M W=1` and `8K/128K W=4` with exact `186.7` to `187.2 GiB` / `181.2` to `181.7 GiB` peak memory, replacing earlier cross-width-cached `0.7.0` `W=4` rows).
+  - **Apple M5 Pro (`64 GiB`):** Refreshed `Vesperforge 0.0.24` (`Qwen4-35B-A3B` SafeTensors `W=1/W=4` and `Q4_K_M` GGUF `W=1` + `128K W=4`), `oMLX 0.8.6rc1` (`default` + `Lightning` `W=1/W=4`, including zero-swap `Lightning 8K W=4`), and `llama.cpp b13132` (`-kvu`, `Qwen4 Q4_K_M` and `Qwen3.8-27B Q4_0` `W=1/W=4`), filling every remaining M5 Pro `TTFT min/max` and `Batch E2E` cell.
 
 ## Third-party attribution
 
