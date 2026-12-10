@@ -167,7 +167,7 @@ The kernel never holds a transport handle. Every front end translates its wire p
 | --- | --- |
 | `open(cwd, host)` | Publishes the host overlay first, then creates the session and its `main` branch. A failed injection leaves no session row |
 | `attach(addr, host)` | Republishes the overlay and records a changed injection as a `config` node when the branch is idle |
-| `dispatch(KernelCommand)` | `Prompt`, `Steer`, `Cancel`, `SetConfig`, `Resolve`, `Fork`, `MoveHead`, `Compact` and `Action`. Each command names its `SessionAddr { session, branch }` and carries an `OpId` idempotency key |
+| `dispatch(KernelCommand)` | `Prompt`, `Steer`, `Cancel`, `SetConfig`, `Resolve`, `Fork`, `MoveHead`, and host `Action` (`instance = "host"` for `trust_plugin`, `cancel_plugin_trust`, `reload_plugin`, `retry_plugin`, `toggle_plugin_disabled`, `sandbox_allow_once`, and `sandbox_keep_denied`). `Compact` and non-host view `Action` return `unsupported` until Phase 2. Each command names its `SessionAddr { session, branch }` and carries an `OpId` idempotency key |
 | `subscribe(addr, cursor)` | Replays durable events after a change log sequence, then streams live events. Events with `seq = None` are volatile drafts that a slow reader may drop |
 | `snapshot(addr)` | Committed path, active run, pending approvals and steer receipts |
 
@@ -185,3 +185,24 @@ The kernel never holds a transport handle. Every front end translates its wire p
 1. **Phase 0 (Foundation and minimal slotted GPUI client)**: Upgrade `vf-serve` to `rusqlite 0.39`, land `llm_adapter` codec/streaming fixes and `assetpack` integration, implement `vf-harness-proto` and the `vf-harness` Ring 0 + `ext/` core, and ship the excluded `web/` Wasm GPUI shell rendering built-in cards through `ViewSpec` with `/recovery` and prefix-hit probes.
 2. **Phase 1 (Core OS sandbox, fault-isolated plugins, L4 slots, multimodal vision)**: Add macOS Seatbelt and Linux Landlock/bwrap `SandboxBackend`, trust pinning, 3-strike circuit breaking, `vf-js` workers, L0/L1/L2a/L3 points, full U0/U1/U2/U4 UI slots, and local `vf-serve` vision input wiring.
 3. **Phase 2 (Custom drivers, stage re-layout, controlled file rollback)**: Add persistent daemon RPC data proxy (`/plugin-data/<token>/...`), L2b `LoopDriver`, U3 `stage.main` host widget re-layout, `exec(before, after)` file rollback with conflict detection, pluggable VM/SSH/container `SandboxBackend` providers, and portable session archive export.
+
+## 7. Delivery Scope and Building from Source
+
+The prebuilt macOS release archive (`vesperforge-<version>-aarch64-apple-darwin.tar.gz`) and the Homebrew formula ship only the inference and benchmark binaries together with Apple MLX. Keeping `vesperforge-harness` and `web/` outside that archive keeps inference releases independent.
+
+Build and run the harness and browser shell from a repository checkout:
+
+```sh
+# 1. Build the harness binary (serve, acp, and js-worker modes)
+cargo build -p vf-harness --release --locked
+
+# 2. Build the browser Wasm package into web/pkg/ (vf_web.js and vf_web_bg.wasm)
+rustup target add wasm32-unknown-unknown
+cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
+wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
+
+# 3. Serve the browser shell and /recovery on loopback
+target/release/vesperforge-harness serve --base-url http://127.0.0.1:8080/v1 --model default --web-dir web
+```
+
+Install the `wasm-bindgen-cli` version matching `wasm-bindgen` in `web/Cargo.lock` (currently `0.2.130`). `serve --web-dir web` serves `/`, `/index.html`, `/boot.js`, `/assets/recovery-theme.css`, `/assets/theme-tokens.json`, `/pkg/vf_web.js`, and `/pkg/vf_web_bg.wasm`, along with `/recovery`. Without a built `web/pkg/`, `/recovery` and the `/` boot page remain available while `/pkg/*` returns 404. `serve` binds `127.0.0.1:7878` by default and refuses non-loopback `--listen` addresses unless `VF_HARNESS_TOKEN` is set to enable bearer authentication across all routes.
