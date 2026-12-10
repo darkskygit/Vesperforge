@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dflash2.hpp"
+#include "flash_dflash2.hpp"
 #include "qwen35_decode_eval.hpp"
 #include "session_transaction.hpp"
 #include "text_readout.hpp"
@@ -17,6 +18,245 @@
 #include <vector>
 
 namespace vf {
+
+struct Qwen27DFlash2TapBuffer {
+    int hidden_size = 0;
+    int sliding_window = 2048;
+    int num_taps = 0;
+    std::unordered_map<int, int> layer_to_slot;
+    std::vector<std::vector<dflash2::Array>> slot_chunks;
+    std::vector<std::vector<int>> slot_positions;
+
+    Qwen27DFlash2TapBuffer() = default;
+
+    Qwen27DFlash2TapBuffer(const dflash2::DFlash2Config& cfg, int num_model_layers)
+        : hidden_size(cfg.hidden_size),
+          sliding_window(cfg.sliding_window),
+          num_taps(static_cast<int>(cfg.target_layer_ids.size())),
+          slot_chunks(static_cast<size_t>(num_taps)),
+          slot_positions(static_cast<size_t>(num_taps)) {
+        cfg.validate();
+        if (num_model_layers <= 0) {
+            throw std::invalid_argument("Qwen27DFlash2TapBuffer: invalid model layer count");
+        }
+        for (int slot = 0; slot < num_taps; ++slot) {
+            const int lid = cfg.target_layer_ids[static_cast<size_t>(slot)];
+            if (lid < 0 || lid >= num_model_layers) {
+                throw std::invalid_argument("Qwen27DFlash2TapBuffer: tap target layer exceeds model layers");
+            }
+            if (!layer_to_slot.emplace(lid, slot).second) {
+                throw std::invalid_argument("Qwen27DFlash2TapBuffer: duplicate target layer id");
+            }
+        }
+    }
+
+    void clear() noexcept {
+        for (auto& chunks : slot_chunks) chunks.clear();
+        for (auto& pos : slot_positions) pos.clear();
+    }
+
+    bool empty() const noexcept {
+        for (const auto& chunks : slot_chunks) {
+            if (!chunks.empty()) return false;
+        }
+        return true;
+    }
+
+    size_t buffered_rows(int slot = 0) const {
+        if (slot < 0 || slot >= num_taps) {
+            throw std::out_of_range("Qwen27DFlash2TapBuffer: slot out of range");
+        }
+        return slot_positions[static_cast<size_t>(slot)].size();
+    }
+
+    const dflash2::Array* observe(int layer_idx, const dflash2::Array& hidden,
+                                  int chunk_start_pos, int total_prompt_tokens,
+                                  bool eager_eval = false) {
+        const auto it = layer_to_slot.find(layer_idx);
+        if (it == layer_to_slot.end()) {
+            return nullptr;
+        }
+        if (chunk_start_pos < 0 || total_prompt_tokens <= 0) {
+            throw std::invalid_argument("Qwen27DFlash2TapBuffer: invalid prompt position bounds");
+        }
+        if (hidden.ndim() != 2 || hidden.shape(1) != hidden_size) {
+            throw std::invalid_argument("Qwen27DFlash2TapBuffer: hidden tensor shape mismatch");
+        }
+        const int rows = hidden.shape(0);
+        if (rows <= 0) {
+            return nullptr;
+        }
+        const int win_start = std::max(0, total_prompt_tokens - sliding_window);
+        const int chunk_end = chunk_start_pos + rows;
+        if (chunk_end <= win_start || chunk_start_pos >= total_prompt_tokens) {
+            return nullptr;
+        }
+        const int take_begin = std::max(0, win_start - chunk_start_pos);
+        const int take_end = std::min(rows, total_prompt_tokens - chunk_start_pos);
+        if (take_end <= take_begin) {
+            return nullptr;
+        }
+        const bool sliced = (take_begin > 0 || take_end < rows);
+        dflash2::Array tail = sliced
+            ? dflash2::mx::slice(hidden, {take_begin, 0}, {take_end, hidden_size})
+            : hidden;
+        if (tail.dtype() != dflash2::mx::bfloat16) {
+            tail = dflash2::mx::astype(std::move(tail), dflash2::mx::bfloat16);
+        } else if (sliced) {
+            tail = dflash2::mx::copy(std::move(tail));
+        }
+        if (!tail.flags().row_contiguous) {
+            tail = dflash2::mx::contiguous(std::move(tail));
+        }
+        if (eager_eval) {
+            dflash2::mx::eval(tail);
+        }
+
+        const size_t slot = static_cast<size_t>(it->second);
+        auto& pos_vec = slot_positions[slot];
+        pos_vec.reserve(pos_vec.size() + static_cast<size_t>(take_end - take_begin));
+        for (int r = take_begin; r < take_end; ++r) {
+            pos_vec.push_back(chunk_start_pos + r);
+        }
+        slot_chunks[slot].push_back(std::move(tail));
+        return &slot_chunks[slot].back();
+    }
+
+    void flush_to_state(const dflash2::DFlash2Model& model, dflash2::DFlash2State& state) {
+        if (num_taps <= 0 || slot_chunks.size() != static_cast<size_t>(num_taps) ||
+            slot_positions.size() != static_cast<size_t>(num_taps)) {
+            clear();
+            throw std::logic_error("Qwen27DFlash2TapBuffer: uninitialized tap buffer");
+        }
+        bool any_nonempty = false;
+        bool all_nonempty = true;
+        for (int s = 0; s < num_taps; ++s) {
+            const bool has = !slot_chunks[static_cast<size_t>(s)].empty();
+            any_nonempty |= has;
+            all_nonempty &= has;
+        }
+        if (!any_nonempty) {
+            clear();
+            return;
+        }
+        if (!all_nonempty) {
+            clear();
+            throw std::runtime_error("Qwen27DFlash2TapBuffer: missing tap slot data during flush");
+        }
+        const auto& positions = slot_positions[0];
+        const int tail_rows = static_cast<int>(positions.size());
+        for (int i = 1; i < tail_rows; ++i) {
+            if (positions[static_cast<size_t>(i)] <= positions[static_cast<size_t>(i - 1)]) {
+                clear();
+                throw std::runtime_error("Qwen27DFlash2TapBuffer: tap positions must strictly increase");
+            }
+        }
+        std::vector<dflash2::Array> per_slot;
+        per_slot.reserve(static_cast<size_t>(num_taps));
+        for (int s = 0; s < num_taps; ++s) {
+            const size_t idx = static_cast<size_t>(s);
+            if (slot_positions[idx] != positions) {
+                clear();
+                throw std::runtime_error("Qwen27DFlash2TapBuffer: tap slot position mismatch");
+            }
+            int chunk_rows = 0;
+            for (const auto& c : slot_chunks[idx]) {
+                chunk_rows += c.shape(0);
+            }
+            if (chunk_rows != tail_rows) {
+                clear();
+                throw std::runtime_error("Qwen27DFlash2TapBuffer: tap slot row count mismatch");
+            }
+            dflash2::Array joined = (slot_chunks[idx].size() == 1)
+                ? slot_chunks[idx][0]
+                : dflash2::mx::concatenate(slot_chunks[idx], 0);
+            per_slot.push_back(std::move(joined));
+        }
+        dflash2::Array tap_concat = (per_slot.size() == 1)
+            ? std::move(per_slot[0])
+            : dflash2::mx::concatenate(std::move(per_slot), -1);
+        std::vector<int> commit_positions = positions;
+        clear();
+        model.commit_context(state, tap_concat, commit_positions);
+    }
+};
+
+struct Qwen27DFlash2Session {
+    using Stats = flash_dflash2::FlashDFlash2Session::Stats;
+
+    std::shared_ptr<const dflash2::DFlash2Model> model;
+    dflash2::DFlash2State state;
+    Qwen27DFlash2TapBuffer tap_buffer;
+    flash_dflash2::FlashDFlash2Sentinel sentinel;
+    dflash2::DFlash2Proposal pending_draft;
+    int32_t pending_position = -1;
+    Stats stats{};
+    bool valid = true;
+    int expected_prompt_tokens = 0;
+
+    Qwen27DFlash2Session(std::shared_ptr<const dflash2::DFlash2Model> dflash_model, int num_model_layers)
+        : model(std::move(dflash_model)),
+          state([&] {
+              if (!model) {
+                  throw std::invalid_argument("Qwen27DFlash2Session: null DFlash2Model");
+              }
+              model->config.validate();
+              if (model->config.tap_adapter != dflash2::TapAdapter::SingleStreamPostLayer) {
+                  throw std::invalid_argument("Qwen27DFlash2Session: requires TapAdapter::SingleStreamPostLayer");
+              }
+              return model->create_state();
+          }()),
+          tap_buffer(model->config, num_model_layers) {}
+
+    void clear_pending() noexcept {
+        pending_draft.draft_tokens.clear();
+        pending_draft.candidate_ids.clear();
+        pending_draft.candidate_probs.clear();
+        pending_position = -1;
+    }
+
+    void reset() {
+        state.reset();
+        tap_buffer.clear();
+        sentinel.reset();
+        clear_pending();
+        stats = {};
+        valid = true;
+        expected_prompt_tokens = 0;
+    }
+
+    void invalidate() noexcept {
+        valid = false;
+        clear_pending();
+        tap_buffer.clear();
+    }
+
+    bool has_pending_draft(int32_t position) const noexcept {
+        return valid && !pending_draft.draft_tokens.empty() && pending_position == position;
+    }
+
+    void set_expected_prompt_tokens(int total_tokens) noexcept {
+        expected_prompt_tokens = total_tokens > 0 ? total_tokens : 0;
+    }
+};
+
+inline bool valid_qwen27_vocab_hidden(const Weights& weights, const std::string& prefix,
+                                      const Array& w, int vocab_size, int hidden_size,
+                                      bool allow_iq4_nl) {
+    if (weights.is_iq4_nl(prefix)) {
+        return allow_iq4_nl && !weights.has(prefix + ".scales") &&
+               w.dtype() == mx::uint8 && w.shape(1) > 0 &&
+               (w.shape(1) % iq4_nl::block_bytes) == 0 &&
+               (w.shape(1) / iq4_nl::block_bytes) * iq4_nl::block_elements == hidden_size;
+    }
+    if (weights.has(prefix + ".scales")) {
+        const auto& scales = weights.get(prefix + ".scales");
+        const int group_size = weights.quant(prefix).group_size;
+        return group_size > 0 && scales.ndim() == 2 && scales.shape(0) == vocab_size &&
+               scales.shape(1) * group_size == hidden_size;
+    }
+    return w.shape(1) == hidden_size;
+}
 
 class Qwen27DFlash2Driver {
 public:
@@ -57,25 +297,26 @@ public:
 
     Qwen27DFlash2Driver(const Weights& weights, std::span<const Layer> layers,
                         const RotaryEmbedding& rotary, const dflash2::DFlash2Model& draft,
-                        Array draft_embeddings,
                         std::string embedding_name = "language_model.model.embed_tokens",
                         std::string head_name = "language_model.lm_head")
         : weights_(weights), layers_(layers), rotary_(rotary), draft_(draft),
-          draft_embeddings_(std::move(draft_embeddings)), embedding_name_(std::move(embedding_name)),
-          head_name_(std::move(head_name)) {
+          embedding_name_(std::move(embedding_name)), head_name_(std::move(head_name)) {
         draft_.config.validate();
         const auto& config = draft_.config;
-        if (draft_embeddings_.ndim() != 2 || draft_embeddings_.shape(1) != config.hidden_size ||
-            draft_embeddings_.shape(0) <= config.mask_token_id) {
-            throw std::invalid_argument("invalid Qwen27 DFlash2 draft embeddings");
-        }
-        if (weights_.get(embedding_name_ + ".weight").shape(0) != config.vocab_size ||
-            weights_.get(head_name_ + ".weight").shape(0) != config.vocab_size) {
+        const auto& embed_w = weights_.get(embedding_name_ + ".weight");
+        const auto& head_w = weights_.get(head_name_ + ".weight");
+        if (embed_w.ndim() != 2 || embed_w.shape(0) != config.vocab_size ||
+            embed_w.shape(0) <= config.mask_token_id ||
+            head_w.ndim() != 2 || head_w.shape(0) != config.vocab_size) {
             throw std::invalid_argument("Qwen27 DFlash2 target and draft vocabularies differ");
+        }
+        if (!valid_qwen27_vocab_hidden(weights_, embedding_name_, embed_w, config.vocab_size, config.hidden_size, true) ||
+            !valid_qwen27_vocab_hidden(weights_, head_name_, head_w, config.vocab_size, config.hidden_size, false)) {
+            throw std::invalid_argument("Qwen27 DFlash2 target and draft hidden sizes differ");
         }
         if (draft_.config.tap_adapter != dflash2::TapAdapter::SingleStreamPostLayer ||
             std::any_of(draft_.config.target_layer_ids.begin(), draft_.config.target_layer_ids.end(),
-                        [&](int id) { return static_cast<size_t>(id) >= layers_.size(); })) {
+                        [&](int id) { return id < 0 || static_cast<size_t>(id) >= layers_.size(); })) {
             throw std::invalid_argument("Qwen27 DFlash2 requires valid single-stream post-layer taps");
         }
     }
@@ -266,11 +507,11 @@ private:
                 }
             }
             result.tokens.push_back(token);
-            stats.accepted += accepted;
             if (lane.stop_fn && lane.stop_fn(token)) {
                 result.stopped = true;
                 break;
             }
+            stats.accepted += accepted;
             if (!accepted) break;
         }
         stats.committed += result.tokens.size();
@@ -375,9 +616,14 @@ private:
             const uint32_t anchor = result.tokens.back();
             if (!result.stopped &&
                 draft_state.next_pos <= draft_.config.max_position_embeddings - draft_.config.block_size &&
-                anchor < static_cast<uint32_t>(draft_.config.vocab_size) &&
-                static_cast<int64_t>(anchor) < draft_embeddings_.shape(0)) {
-                result.next_draft = draft_.propose_block(draft_state, anchor, draft_embeddings_,
+                anchor < static_cast<uint32_t>(draft_.config.vocab_size)) {
+                const int B = draft_.config.block_size;
+                std::vector<uint32_t> blk_ids(static_cast<size_t>(B),
+                                              static_cast<uint32_t>(draft_.config.mask_token_id));
+                blk_ids[0] = anchor;
+                Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
+                result.next_draft = draft_.propose_block_with_embeddings(
+                    draft_state, anchor, blk_embeds,
                     [&](const Array& hidden) { return weights_.linear(hidden, head_name_, true); },
                     lane.temperature, lane.temperature > 0.0f ? rngs[n]() : 0);
             }
@@ -411,7 +657,6 @@ private:
     std::span<const Layer> layers_;
     const RotaryEmbedding& rotary_;
     const dflash2::DFlash2Model& draft_;
-    Array draft_embeddings_;
     std::string embedding_name_, head_name_;
     Stats stats_;
 };

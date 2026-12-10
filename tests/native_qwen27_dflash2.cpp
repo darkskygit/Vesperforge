@@ -312,7 +312,7 @@ void compare_draft(const dflash2::DFlash2State& actual, const dflash2::DFlash2St
     }
 }
 
-void padded_anchor_case(const Fixture& fixture, dflash2::DFlash2Model draft, const Array& embeds) {
+void grouped_readout_case(const Fixture& fixture, dflash2::DFlash2Model draft) {
     const std::vector<Driver::Layer> layers(9, fixture.layers[1]);
     draft.config.target_layer_ids = {7, 8};
     draft.config.mask_token_id = 0;
@@ -327,19 +327,19 @@ void padded_anchor_case(const Fixture& fixture, dflash2::DFlash2Model draft, con
     }
     auto logits = fixture.weights.linear(qwen35::norm(fixture.weights, x, qwen35::norm_name), head_name);
     const uint32_t anchor = mx::argmax(logits, -1).item<uint32_t>();
-    require(anchor > 0, "padded anchor fixture needs an anchor after the mask row");
+    require(anchor > 0 && anchor < static_cast<uint32_t>(vocab), "grouped readout fixture needs valid anchor");
 
     std::vector<qwen35::Cache> caches(layers.size());
     auto state = draft.create_state();
     dflash2::DFlash2Proposal proposal;
     proposal.draft_tokens.push_back((anchor + 1) % (vocab - 1));
     const std::array<Driver::Lane, 1> lane{{{caches, input, proposal, 0, {}, state}}};
-    Driver driver(fixture.weights, layers, fixture.rotary, draft,
-                  mx::slice(embeds, {0, 0}, {static_cast<int>(anchor), hidden}));
+    Driver driver(fixture.weights, layers, fixture.rotary, draft);
     const auto result = driver.verify(lane, 2);
-    require(result[0].tokens == std::vector<uint32_t>{anchor} && !result[0].next_draft && !result[0].nonfinite,
-            "padded anchor keeps the verified token and ends drafting");
-    require(state.committed_length() == 1 && driver.stats().committed == 1, "padded anchor commits the step");
+    require(result[0].tokens == std::vector<uint32_t>{anchor} && result[0].next_draft.has_value() &&
+            !result[0].nonfinite,
+            "grouped readout commits verified token and proposes next draft");
+    require(state.committed_length() == 1 && driver.stats().committed == 1, "grouped readout commits the step");
     for (size_t i = 0; i < layers.size(); ++i) {
         require(caches[i].length == 1 && caches[i].keys && caches[i].keys->is_available() &&
                 caches[i].values && caches[i].values->is_available(), "grouped evaluation commits each KV root");
@@ -347,16 +347,220 @@ void padded_anchor_case(const Fixture& fixture, dflash2::DFlash2Model draft, con
         same_bits(live(*caches[i].keys), live(*reference[i].keys), "grouped evaluation keys");
         same_bits(live(*caches[i].values), live(*reference[i].values), "grouped evaluation values");
     }
-    std::printf("Driver 9-layer grouped readout and padded anchor, 0 bit differences\n");
+
+    // Constructor validation guards: vocab_size, hidden_size, target_layer_ids, TapAdapter.
+    auto check_bad = [&](auto mutate, const char* label) {
+        auto bad = draft;
+        mutate(bad);
+        bool threw = false;
+        try {
+            Driver bad_driver(fixture.weights, layers, fixture.rotary, bad);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, std::string("constructor guard must reject ") + label);
+    };
+    check_bad([](dflash2::DFlash2Model& m) { m.config.vocab_size += 1; }, "vocab_size mismatch");
+    check_bad([](dflash2::DFlash2Model& m) { m.config.hidden_size += 64; }, "hidden_size mismatch");
+    check_bad([](dflash2::DFlash2Model& m) { m.config.target_layer_ids = {0, 9}; }, "target_layer_id OOB");
+    check_bad([](dflash2::DFlash2Model& m) { m.config.tap_adapter = dflash2::TapAdapter::NextLayerHcAttnMixed; },
+              "non-SingleStreamPostLayer adapter");
+
+    // Anchor >= config.vocab_size or near max_position_embeddings guard skips drafting safely.
+    {
+        auto capped_draft = draft;
+        capped_draft.config.max_position_embeddings = 8;
+        std::vector<qwen35::Cache> c2(layers.size());
+        auto st2 = capped_draft.create_state();
+        Driver d2(fixture.weights, layers, fixture.rotary, capped_draft);
+        const std::array<Driver::Lane, 1> l2{{{c2, input, proposal, 0, {}, st2}}};
+        const auto r2 = d2.verify(l2, 2);
+        require(r2[0].tokens == std::vector<uint32_t>{anchor} && !r2[0].next_draft.has_value(),
+                "position boundary guard must suppress next_draft");
+    }
+    std::printf("Driver 9-layer grouped readout and constructor guards, 0 bit differences\n");
+}
+
+void quantized_embed_zero_copy_case() {
+    Fixture qfix;
+    const auto raw_embeds = random_bf16({vocab, hidden}, 777, 0.12f);
+    mx::eval(raw_embeds);
+    const auto q = mx::quantize(raw_embeds, 64, 8, "affine");
+    mx::eval(q);
+    Array deq = mx::dequantize(q[0], q[1], q[2], 64, 8, "affine");
+    mx::eval(deq);
+
+    // Replace full BF16 embed_tokens with 8-bit affine quantized tensors only.
+    qfix.weights.tensors.erase(std::string(embed_name) + ".weight");
+    qfix.weights.tensors.emplace(std::string(embed_name) + ".weight", q[0]);
+    qfix.weights.tensors.emplace(std::string(embed_name) + ".scales", q[1]);
+    qfix.weights.tensors.emplace(std::string(embed_name) + ".biases", q[2]);
+    qfix.weights.overrides.emplace(embed_name, Quant{64, 8});
+
+    const auto draft = qfix.draft_model();
+    Driver driver(qfix.weights, qfix.layers, qfix.rotary, draft);
+
+    Fixture::Caches cache, ref;
+    const int position = 64;
+    const mx::Shape shape{sdpa::kv_heads, position + steps + 4, sdpa::head_dim};
+    cache[1].length = position - 1;
+    cache[1].keys = random_bf16(shape, 901, 0.2f);
+    cache[1].values = random_bf16(shape, 902, 0.2f);
+    auto [anchor, tap] = qfix.serial(cache, 7, position - 1);
+    auto state = draft.create_state();
+    draft.commit_context(state, tap, position - 1);
+    auto expected_state = state;
+    ref = cache;
+
+    std::vector<uint32_t> expected_tokens;
+    uint32_t cur = anchor;
+    for (int r = 0; r < 4; ++r) {
+        auto [tok, tap_row] = qfix.serial(ref, cur, position + r);
+        expected_tokens.push_back(tok);
+        draft.commit_context(expected_state, tap_row, position + r);
+        cur = tok;
+    }
+
+    dflash2::DFlash2Proposal prop;
+    prop.draft_tokens.assign(steps - 1, (expected_tokens.back() + 1) % (vocab - 1));
+    std::copy_n(expected_tokens.begin(), 3, prop.draft_tokens.begin());
+
+    const std::array<Driver::Lane, 1> lane{{{cache, anchor, prop, position, {}, state}}};
+    const auto result = driver.verify(lane, steps);
+    require(result[0].tokens == expected_tokens, "quantized embed_tokens verify trajectory mismatch");
+    compare_cache(cache, ref, "quantized embed_tokens");
+    compare_draft(state, expected_state, "quantized embed_tokens");
+    require(result[0].next_draft.has_value(), "quantized embed_tokens must propose next_draft");
+    auto expected_prop = draft.propose_block(expected_state, expected_tokens.back(), deq,
+        [&](const Array& h) { return qfix.weights.linear(h, head_name, true); });
+    require(result[0].next_draft->draft_tokens == expected_prop.draft_tokens,
+            "quantized embed_tokens 0-ULP proposal mismatch vs dequantized reference");
+    std::printf("Driver 8-bit affine quantized embed_tokens zero-copy, 0 bit differences\n");
+}
+
+void iq4_nl_embed_zero_copy_and_stop_first_draft_cases() {
+    Fixture iq4_fix;
+    const int blocks_per_row = hidden / iq4_nl::block_elements;
+    const int row_bytes = blocks_per_row * iq4_nl::block_bytes;
+    std::vector<uint8_t> raw_bytes(static_cast<size_t>(vocab) * static_cast<size_t>(row_bytes), 0);
+    for (int r = 0; r < vocab; ++r) {
+        for (int b = 0; b < blocks_per_row; ++b) {
+            uint8_t* blk = raw_bytes.data() + (static_cast<size_t>(r) * blocks_per_row + b) * iq4_nl::block_bytes;
+            const mx::float16_t d(0.03f + 0.002f * static_cast<float>((r + b) % 7));
+            std::memcpy(blk, &d, sizeof(d));
+            for (int j = 0; j < 16; ++j) {
+                blk[2 + j] = static_cast<uint8_t>(((r * 5 + b * 3 + j) & 0x0Fu) |
+                                                  ((((r * 7 + b + j * 3) & 0x0Fu)) << 4));
+            }
+        }
+    }
+    Array raw_iq4(raw_bytes.data(), {vocab, row_bytes}, mx::uint8);
+    mx::eval(raw_iq4);
+    Array deq_iq4 = iq4_nl::dequantize_rows(raw_iq4);
+    mx::eval(deq_iq4);
+
+    iq4_fix.weights.tensors.erase(std::string(embed_name) + ".weight");
+    iq4_fix.weights.tensors.emplace(std::string(embed_name) + ".weight", raw_iq4);
+    iq4_fix.weights.iq4_nl.insert(embed_name);
+
+    const auto draft = iq4_fix.draft_model();
+    Driver driver(iq4_fix.weights, iq4_fix.layers, iq4_fix.rotary, draft);
+
+    // Negative guards for IQ4_NL hidden geometry and head_name rejection.
+    auto check_iq4_reject = [&](auto mutate, const char* label) {
+        Weights bad_w = iq4_fix.weights;
+        mutate(bad_w);
+        bool threw = false;
+        try {
+            Driver bad_driver(bad_w, iq4_fix.layers, iq4_fix.rotary, draft);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, std::string("IQ4_NL guard must reject ") + label);
+    };
+    check_iq4_reject([](Weights& w) {
+        w.tensors.erase(std::string(head_name) + ".scales");
+        w.tensors.erase(std::string(head_name) + ".biases");
+        w.overrides.erase(head_name);
+        w.tensors.insert_or_assign(std::string(head_name) + ".weight", w.get(std::string(embed_name) + ".weight"));
+        w.iq4_nl.insert(head_name);
+    }, "IQ4_NL head_name");
+    check_iq4_reject([](Weights& w) {
+        w.tensors.insert_or_assign(std::string(embed_name) + ".weight", mx::zeros({vocab, hidden / 2}, mx::uint8));
+    }, "wrong IQ4_NL byte width");
+    check_iq4_reject([](Weights& w) {
+        w.tensors.insert_or_assign(std::string(embed_name) + ".weight", mx::zeros({vocab, row_bytes}, mx::bfloat16));
+    }, "non-uint8 IQ4_NL weight");
+
+    Fixture::Caches cache, ref;
+    const int position = 64;
+    const mx::Shape shape{sdpa::kv_heads, position + steps + 4, sdpa::head_dim};
+    cache[1].length = position - 1;
+    cache[1].keys = random_bf16(shape, 931, 0.2f);
+    cache[1].values = random_bf16(shape, 932, 0.2f);
+    auto [anchor, tap] = iq4_fix.serial(cache, 5, position - 1);
+    auto state = draft.create_state();
+    draft.commit_context(state, tap, position - 1);
+    auto expected_state = state;
+    ref = cache;
+
+    std::vector<uint32_t> expected_tokens;
+    uint32_t cur = anchor;
+    for (int r = 0; r < 3; ++r) {
+        auto [tok, tap_row] = iq4_fix.serial(ref, cur, position + r);
+        expected_tokens.push_back(tok);
+        draft.commit_context(expected_state, tap_row, position + r);
+        cur = tok;
+    }
+    dflash2::DFlash2Proposal prop;
+    prop.draft_tokens.assign(steps - 1, (expected_tokens.back() + 1) % (vocab - 1));
+    std::copy_n(expected_tokens.begin(), 2, prop.draft_tokens.begin());
+
+    const std::array<Driver::Lane, 1> lane{{{cache, anchor, prop, position, {}, state}}};
+    const auto result = driver.verify(lane, steps);
+    require(result[0].tokens == expected_tokens, "IQ4_NL embed_tokens verify trajectory mismatch");
+    compare_cache(cache, ref, "IQ4_NL embed_tokens");
+    compare_draft(state, expected_state, "IQ4_NL embed_tokens");
+    require(result[0].next_draft.has_value(), "IQ4_NL embed_tokens must propose next_draft");
+    auto expected_prop = draft.propose_block(expected_state, expected_tokens.back(), deq_iq4,
+        [&](const Array& h) { return iq4_fix.weights.linear(h, head_name, true); });
+    require(result[0].next_draft->draft_tokens == expected_prop.draft_tokens,
+            "IQ4_NL embed_tokens 0-ULP proposal mismatch vs dequantized reference");
+
+    // Stop token matching draft_tokens[0] must commit 1 token with accepted == 0.
+    {
+        Fixture::Caches stop_cache;
+        stop_cache[1].length = position - 1;
+        stop_cache[1].keys = random_bf16(shape, 941, 0.2f);
+        stop_cache[1].values = random_bf16(shape, 942, 0.2f);
+        auto [stop_anchor, stop_tap] = iq4_fix.serial(stop_cache, 6, position - 1);
+        auto stop_state = draft.create_state();
+        draft.commit_context(stop_state, stop_tap, position - 1);
+        auto stop_ref = stop_cache;
+        auto [eos_tok, _eos_tap] = iq4_fix.serial(stop_ref, stop_anchor, position);
+        dflash2::DFlash2Proposal stop_prop;
+        stop_prop.draft_tokens.assign(steps - 1, (eos_tok + 1) % (vocab - 1));
+        stop_prop.draft_tokens[0] = eos_tok;
+        Driver stop_driver(iq4_fix.weights, iq4_fix.layers, iq4_fix.rotary, draft);
+        const auto stop_fn = [eos_tok](uint32_t tok) { return tok == eos_tok; };
+        const std::array<Driver::Lane, 1> stop_lane{{{stop_cache, stop_anchor, stop_prop, position, stop_fn, stop_state}}};
+        const auto stop_res = stop_driver.verify(stop_lane, steps);
+        const auto stop_stats = stop_driver.stats();
+        require(stop_res[0].stopped && stop_res[0].tokens == std::vector<uint32_t>{eos_tok} &&
+                !stop_res[0].next_draft.has_value() &&
+                stop_stats.committed == 1 && stop_stats.accepted == 0,
+                "stop token matching draft_tokens[0] must record committed=1 and accepted=0");
+    }
+    std::printf("Driver IQ4_NL embed_tokens zero-copy and stop-at-draft[0] guards, 0 bit differences\n");
 }
 
 void driver_cases() {
     Fixture fixture;
     const auto draft = fixture.draft_model();
     const auto& embeds = fixture.weights.get(std::string(embed_name) + ".weight");
-    Driver driver(fixture.weights, fixture.layers, fixture.rotary, draft, embeds);
+    Driver driver(fixture.weights, fixture.layers, fixture.rotary, draft);
     uint64_t total_steps = 0, rollbacks = 0, total_accepted = 0, total_committed = 0;
-    for (int width : {1, 4}) {
+    for (int width : {1, 2, 3, 4}) {
         for (const int mode : {0, 1, 2, 3, 4, 5}) {
             const int position = mode == 2 || mode == 4 ? 4092 : (width == 1 ? 1024 : 4100);
             const int base_count = std::array{steps, 1, 4, 2, 0, 4}[mode];
@@ -438,7 +642,7 @@ void driver_cases() {
                 total_steps += count != 0;
                 rollbacks += count == 0;
                 total_committed += count;
-                total_accepted += count == 0 ? 0 : count - (mode == 3 ? 0 : 1);
+                total_accepted += count == 0 ? 0 : count - 1;
             }
         }
     }
@@ -458,7 +662,9 @@ void driver_cases() {
     std::printf("Driver %llu verified blocks, %llu nonfinite rollbacks, %llu committed rows, 0 bit differences\n",
                 static_cast<unsigned long long>(total_steps), static_cast<unsigned long long>(rollbacks),
                 static_cast<unsigned long long>(total_committed));
-    padded_anchor_case(fixture, draft, embeds);
+    grouped_readout_case(fixture, draft);
+    quantized_embed_zero_copy_case();
+    iq4_nl_embed_zero_copy_and_stop_first_draft_cases();
 }
 
 } // namespace

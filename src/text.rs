@@ -490,6 +490,39 @@ pub struct DeepSeekDsparkStats {
     pub dspark_loaded: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DFlash2Stats {
+    pub verify_steps: u64,
+    pub draft_tokens: u64,
+    pub accepted: u64,
+    pub committed: u64,
+    pub sentinel_disabled_steps: u64,
+}
+
+/// Output of one lossless DFlash2 verification step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlash2Step {
+    pub tokens: [u32; MTP_VERIFY_ROWS],
+    pub count: usize,
+    pub next_armed: bool,
+    pub stopped: bool,
+    pub nonfinite: bool,
+}
+
+impl DFlash2Step {
+    pub fn committed(&self) -> &[u32] {
+        &self.tokens[..self.count]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedDFlash2 {
+    pub manifest: crate::dflash2::DFlash2Manifest,
+    pub quant: crate::dflash2::DraftQuant,
+    pub tap_adapter: crate::dflash2::TapAdapter,
+    pub resident_bytes: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct NativeMtpStep {
@@ -835,6 +868,127 @@ impl TextModel {
     /// Whether sessions can draft with the native MTP head.
     pub fn mtp_loaded(&self) -> bool {
         self.mtp
+    }
+
+    /// Inspect a target checkpoint directory or GGUF header for DFlash2 compatibility before loading weights.
+    pub fn probe_dflash2_target(
+        path: &Path,
+    ) -> Result<(ModelKind, crate::dflash2::TargetArchSpec), TextError> {
+        let raw: serde_json::Value = if path.is_file() {
+            gguf::Checkpoint::open(path)?.config()?
+        } else {
+            read_json(&path.join("config.json"))?
+        };
+        if crate::ernie55_loader::Ernie55Config::recognizes(&raw)
+            || crate::inkling2_loader::Inkling2Config::recognizes(&raw)
+            || crate::bailing_loader::BailingConfig::recognizes(&raw)
+            || DeepSeek41Config::recognizes(&raw)
+            || raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next")
+        {
+            return Err(TextError::other(
+                "external DFlash2 drafting supports only Qwen4, Flash-Next, and Qwen3.8-27B".into(),
+            ));
+        }
+        let cfg: Config = serde_json::from_value(raw)
+            .map_err(|err| file_error(&path.join("config.json"), err))?;
+        let family = cfg.family()?;
+        let spec = crate::dflash2::TargetArchSpec {
+            model_type: cfg.model_type,
+            hidden_size: cfg.text_config.hidden_size,
+            vocab_size: cfg.text_config.vocab_size,
+            num_hidden_layers: cfg.text_config.num_hidden_layers,
+            max_position_embeddings: cfg.text_config.max_position_embeddings,
+            hc_streams: if family == ModelFamily::Dense27B {
+                1
+            } else if cfg.text_config.flash.hc_count > 0 {
+                cfg.text_config.flash.hc_count
+            } else {
+                4
+            },
+            tap_layer_limit: None,
+        };
+        Ok((family.kind(), spec))
+    }
+
+    /// Whether an external DFlash2 draft model is attached.
+    pub fn dflash2_loaded(&self) -> bool {
+        unsafe { vf_text_model_has_dflash2(self.native.as_ptr()) }
+    }
+
+    /// Load a validated external DFlash2 safetensors draft checkpoint onto this model once.
+    pub fn load_dflash2(
+        &mut self,
+        manifest: crate::dflash2::DFlash2Manifest,
+        quant: crate::dflash2::DraftQuant,
+        target: &crate::dflash2::TargetArchSpec,
+    ) -> Result<LoadedDFlash2, TextError> {
+        if self.dflash2_loaded() {
+            return Err(TextError::other("external DFlash2 draft is already loaded".into()));
+        }
+        if self.mtp {
+            return Err(TextError::other(
+                "external DFlash2 draft cannot be combined with built-in MTP".into(),
+            ));
+        }
+        if !matches!(
+            self.kind,
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27
+        ) {
+            return Err(TextError::other(
+                "external DFlash2 drafting supports only Qwen4, Flash-Next, and Qwen3.8-27B".into(),
+            ));
+        }
+        let tap_adapter = crate::dflash2::check_target_compatibility(&manifest.config, target)
+            .map_err(TextError::other)?;
+        let path_c = cstring(manifest.safetensors_path.as_os_str().as_bytes())?;
+        let target_layers: Vec<i32> = manifest
+            .config
+            .target_layer_ids
+            .iter()
+            .map(|&id| id as i32)
+            .collect();
+        let cfg = &manifest.config;
+        let mut resident_bytes = 0u64;
+        native_call(|err, cap| unsafe {
+            vf_text_model_load_dflash2(
+                self.native.as_ptr(),
+                path_c.as_ptr(),
+                cfg.num_hidden_layers as i32,
+                cfg.block_size as i32,
+                cfg.hidden_size as i32,
+                cfg.intermediate_size as i32,
+                cfg.num_attention_heads as i32,
+                cfg.num_key_value_heads as i32,
+                cfg.head_dim as i32,
+                cfg.sliding_window as i32,
+                cfg.conv_kernel_size as i32,
+                cfg.conv_group_size as i32,
+                cfg.selector_rank as i32,
+                cfg.selector_top_k as i32,
+                cfg.vocab_size as i32,
+                cfg.valid_vocab_size.unwrap_or(cfg.vocab_size) as i32,
+                cfg.mask_token_id as i32,
+                cfg.max_position_embeddings as i32,
+                cfg.rope_theta as f32,
+                cfg.rms_norm_eps as f32,
+                cfg.final_logit_softcapping.unwrap_or(0.0) as f32,
+                cfg.is_causal,
+                target_layers.as_ptr(),
+                target_layers.len(),
+                tap_adapter.as_u8(),
+                quant.as_u8(),
+                &mut resident_bytes,
+                err,
+                cap,
+            )
+        })?;
+        self.loaded_weight_bytes = self.loaded_weight_bytes.saturating_add(resident_bytes);
+        Ok(LoadedDFlash2 {
+            manifest,
+            quant,
+            tap_adapter,
+            resident_bytes,
+        })
     }
 
     /// Group the prefill segments available to the scheduler.
@@ -3101,6 +3255,116 @@ impl TextModel {
         }).collect())
     }
 
+    /// Verify one to four armed Qwen3.8-27B DFlash2 lanes in one trunk pass.
+    pub fn dflash2_verify_qwen27_batch(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32, usize)],
+    ) -> Result<Vec<DFlash2Step>, TextError> {
+        if !self.dflash2_loaded() || self.kind != ModelKind::Qwen27 {
+            return Err(TextError::other(
+                "batched Qwen27 DFlash2 verification requires Qwen3.8-27B with loaded draft".into(),
+            ));
+        }
+        if lanes.is_empty() || lanes.len() > 4 {
+            return Err(TextError::other(format!(
+                "Qwen27 DFlash2 batch verification requires 1 to 4 lanes, got {}",
+                lanes.len()
+            )));
+        }
+        let mut budgets = Vec::with_capacity(lanes.len());
+        let mut positions = Vec::with_capacity(lanes.len());
+        for (session, tok0, max_rows) in lanes.iter() {
+            if !std::ptr::eq(session.model, self) {
+                return Err(TextError::other(
+                    "DFlash2 lanes must be sessions of one model".into(),
+                ));
+            }
+            if !session.ready || !session.dflash2_has_draft() {
+                return Err(TextError::other(
+                    "Qwen27 DFlash2 batch lane requires a ready armed draft".into(),
+                ));
+            }
+            if !session.plan.is_exact() {
+                return Err(TextError::other(
+                    "DFlash2 verification requires an exact precision plan".into(),
+                ));
+            }
+            if *max_rows < 2 {
+                return Err(TextError::other(format!(
+                    "DFlash2 batch verification requires max_rows >= 2, got {max_rows}"
+                )));
+            }
+            let budget = (*max_rows).min(session.context_left()).min(MTP_VERIFY_ROWS);
+            if budget < 2 {
+                return Err(TextError::context_limit(format!(
+                    "text input exceeds session context length {}",
+                    session.context_len
+                )));
+            }
+            session.check_ids(&[*tok0], session.consumed)?;
+            budgets.push(budget);
+            positions.push(session.next_position);
+        }
+        let (max_projected, growth) =
+            lanes.iter().zip(&budgets).fold((0, 0), |(max, bytes), ((s, _, _), budget)| {
+                let end = s.consumed + *budget;
+                (max.max(end), bytes + s.projected_kv_growth(s.consumed, end))
+            });
+        self.maybe_evict_resident_tables(false, max_projected, growth)?;
+        let inputs: Vec<_> = lanes
+            .iter()
+            .zip(positions)
+            .zip(&budgets)
+            .map(|(((session, tok0, _), position), budget)| NativeDFlash2BatchLane {
+                session: session.native.as_ptr(),
+                tok0: *tok0,
+                position,
+                remaining_budget: *budget as u32,
+            })
+            .collect();
+        let mut steps = vec![
+            NativeDFlash2BatchStep {
+                tokens: [0; MTP_VERIFY_ROWS],
+                count: 0,
+                next_armed: false,
+                stopped: false,
+                nonfinite: false,
+            };
+            lanes.len()
+        ];
+        for (session, _, _) in lanes.iter_mut() {
+            session.ready = false;
+        }
+        native_call(|err, cap| unsafe {
+            vf_text_dflash2_verify_qwen27_batch(
+                inputs.as_ptr(),
+                inputs.len(),
+                steps.as_mut_ptr(),
+                err,
+                cap,
+            )
+        })?;
+        Ok(lanes
+            .iter_mut()
+            .zip(steps)
+            .map(|((session, _, _), step)| {
+                let count = step.count as usize;
+                if !step.nonfinite {
+                    session.consumed += count;
+                    session.next_position += count as i32;
+                }
+                session.ready = true;
+                DFlash2Step {
+                    tokens: step.tokens,
+                    count,
+                    next_armed: step.next_armed,
+                    stopped: step.stopped,
+                    nonfinite: step.nonfinite,
+                }
+            })
+            .collect())
+    }
+
     pub fn max_context(&self) -> usize {
         self.max_context
     }
@@ -4074,6 +4338,9 @@ impl TextSession<'_> {
         let (positions, next_position, _) =
             prompt_positions(tokens.len(), &[], self.model.spatial_merge_size)?;
         self.reset_prefill()?;
+        if self.dflash2_active() {
+            self.set_dflash2_expected_prompt_tokens(tokens.len())?;
+        }
         self.pending_prefill = Some(TextPrefill {
             schedule: self.prefill_schedule(),
             tokens,
@@ -4195,6 +4462,9 @@ impl TextSession<'_> {
                 anchor.as_ptr(), anchor.len(), tokens.as_ptr(), err, cap,
             )
         })?;
+        if self.dflash2_active() {
+            self.set_dflash2_expected_prompt_tokens(tokens.len())?;
+        }
         self.pending_prefill = Some(TextPrefill {
             schedule: self.prefill_schedule(),
             tokens,
@@ -4385,6 +4655,9 @@ impl TextSession<'_> {
         }
 
         self.reset_prefill()?;
+        if vision.is_empty() && self.dflash2_active() {
+            self.set_dflash2_expected_prompt_tokens(token_ids.len())?;
+        }
         let mut output = self.output();
         let schedule = self.prefill_schedule();
         let mode = if self.model.is_flash_next()
@@ -4691,6 +4964,124 @@ impl TextSession<'_> {
             }).is_ok() && ready;
         }
         unsafe { vf_text_mtp_ready(self.native.as_ptr()) }
+    }
+
+    /// Enable external DFlash2 drafting on this session.
+    pub fn enable_dflash2(&mut self) -> Result<(), TextError> {
+        if !self.model.dflash2_loaded() {
+            return Err(TextError::other(
+                "the model was loaded without an external DFlash2 draft".into(),
+            ));
+        }
+        if !self.plan.is_exact() {
+            return Err(TextError::other(
+                "DFlash2 drafting requires an exact precision plan".into(),
+            ));
+        }
+        native_call(|err, cap| unsafe { vf_text_session_dflash2_enable(self.native.as_ptr(), err, cap) })
+    }
+
+    /// Whether external DFlash2 drafting is active on this session.
+    pub fn dflash2_active(&self) -> bool {
+        unsafe { vf_text_session_dflash2_active(self.native.as_ptr()) }
+    }
+
+    /// Whether this session currently holds an armed DFlash2 draft block at `next_position`.
+    pub fn dflash2_has_draft(&self) -> bool {
+        self.ready && unsafe { vf_text_session_dflash2_has_draft(self.native.as_ptr(), self.next_position) }
+    }
+
+    /// Declare total prompt token length before chunked prefill so only the tail window is tapped.
+    pub fn set_dflash2_expected_prompt_tokens(&mut self, expected_tokens: usize) -> Result<(), TextError> {
+        let count = u32::try_from(expected_tokens)
+            .map_err(|_| TextError::other("prompt length exceeds u32 DFlash2 limit".into()))?;
+        native_call(|err, cap| unsafe {
+            vf_text_session_dflash2_set_expected_prompt_tokens(self.native.as_ptr(), count, err, cap)
+        })
+    }
+
+    /// Propose the next DFlash2 draft block anchored at `anchor_token`.
+    pub fn dflash2_propose(&mut self, anchor_token: u32) -> Result<bool, TextError> {
+        if !self.ready {
+            return Err(TextError::other(
+                "prefill is required before DFlash2 proposal".into(),
+            ));
+        }
+        self.check_ids(&[anchor_token], self.consumed)?;
+        let mut armed = false;
+        native_call(|err, cap| unsafe {
+            vf_text_session_dflash2_propose(
+                self.native.as_ptr(),
+                anchor_token,
+                self.next_position,
+                &mut armed,
+                err,
+                cap,
+            )
+        })?;
+        Ok(armed)
+    }
+
+    /// Run one DFlash2 verification step (falling back cleanly to plain 1-token decode when unarmed).
+    pub fn dflash2_verify_step(&mut self, token: u32, max_rows: usize) -> Result<DFlash2Step, TextError> {
+        if !self.ready {
+            return Err(TextError::other(
+                "prefill is required before DFlash2 verification".into(),
+            ));
+        }
+        if max_rows == 0 {
+            return Err(TextError::other("DFlash2 verification requires max_rows >= 1".into()));
+        }
+        let budget = max_rows.min(self.context_left()).min(MTP_VERIFY_ROWS);
+        if budget == 0 {
+            return Err(TextError::context_limit(format!(
+                "text input exceeds session context length {}",
+                self.context_len
+            )));
+        }
+        self.check_ids(&[token], self.consumed)?;
+        self.probe_kv_growth(self.consumed, self.consumed + budget)?;
+        let mut tokens = [0u32; MTP_VERIFY_ROWS];
+        let mut count = 0usize;
+        let mut next_armed = false;
+        self.ready = false;
+        native_call(|err, cap| unsafe {
+            vf_text_session_dflash2_verify_step(
+                self.native.as_ptr(),
+                token,
+                self.next_position,
+                budget as u32,
+                tokens.as_mut_ptr(),
+                MTP_VERIFY_ROWS,
+                &mut count,
+                &mut next_armed,
+                err,
+                cap,
+            )
+        })?;
+        self.consumed += count;
+        self.next_position += count as i32;
+        self.ready = true;
+        Ok(DFlash2Step {
+            tokens,
+            count,
+            next_armed,
+            stopped: false,
+            nonfinite: false,
+        })
+    }
+
+    /// Read cumulative DFlash2 statistics recorded on this session.
+    pub fn dflash2_stats(&self) -> DFlash2Stats {
+        let mut out = [0u64; 5];
+        unsafe { vf_text_session_dflash2_stats(self.native.as_ptr(), out.as_mut_ptr()) };
+        DFlash2Stats {
+            verify_steps: out[0],
+            draft_tokens: out[1],
+            accepted: out[2],
+            committed: out[3],
+            sentinel_disabled_steps: out[4],
+        }
     }
 
     /// Whether this lane can run a lossless copy or DSpark step.
@@ -5903,7 +6294,94 @@ struct NativeMtpLane {
     max_rows: u32,
 }
 
+#[repr(C)]
+struct NativeDFlash2BatchLane {
+    session: *mut c_void,
+    tok0: u32,
+    position: i32,
+    remaining_budget: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeDFlash2BatchStep {
+    tokens: [u32; MTP_VERIFY_ROWS],
+    count: u32,
+    next_armed: bool,
+    stopped: bool,
+    nonfinite: bool,
+}
+
 unsafe extern "C" {
+    fn vf_text_model_has_dflash2(model: *const c_void) -> bool;
+    fn vf_text_model_load_dflash2(
+        handle: *mut c_void,
+        safetensors_path: *const c_char,
+        num_hidden_layers: i32,
+        block_size: i32,
+        hidden_size: i32,
+        intermediate_size: i32,
+        num_attention_heads: i32,
+        num_key_value_heads: i32,
+        head_dim: i32,
+        sliding_window: i32,
+        conv_kernel_size: i32,
+        conv_group_size: i32,
+        selector_rank: i32,
+        selector_top_k: i32,
+        vocab_size: i32,
+        valid_vocab_size: i32,
+        mask_token_id: i32,
+        max_position_embeddings: i32,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        final_logit_softcapping: f32,
+        is_causal: bool,
+        target_layer_ids: *const i32,
+        target_layer_count: usize,
+        tap_adapter: u8,
+        quant: u8,
+        out_resident_bytes: *mut u64,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_session_dflash2_enable(handle: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_session_dflash2_set_expected_prompt_tokens(
+        handle: *mut c_void,
+        expected_tokens: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_session_dflash2_propose(
+        handle: *mut c_void,
+        anchor_token: u32,
+        position: i32,
+        out_armed: *mut bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_session_dflash2_verify_step(
+        handle: *mut c_void,
+        tok0: u32,
+        position: i32,
+        remaining_budget: u32,
+        out_tokens: *mut u32,
+        out_capacity: usize,
+        out_count: *mut usize,
+        out_next_armed: *mut bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_dflash2_verify_qwen27_batch(
+        lanes: *const NativeDFlash2BatchLane,
+        count: usize,
+        steps: *mut NativeDFlash2BatchStep,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_session_dflash2_stats(handle: *const c_void, out: *mut u64);
+    fn vf_text_session_dflash2_active(handle: *const c_void) -> bool;
+    fn vf_text_session_dflash2_has_draft(handle: *const c_void, position: i32) -> bool;
     fn vf_text_sampled_readout(params: *const SampleParams, mask: *const u32, words: usize);
     fn vf_text_session_set_stops(session: *mut c_void, ids: *const u32, count: usize);
     fn vf_text_mtp_request(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;

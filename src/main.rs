@@ -16,7 +16,7 @@ use std::time::Instant;
 use chat::{Chat, CliResult};
 use serde_json::json;
 use vesperforge::load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput};
-use vesperforge::precision::{self, PrecisionMode};
+use vesperforge::precision::{self, Plan, PrecisionMode};
 use vesperforge::quant_convert;
 use vesperforge::sentinel::SentinelMode;
 use vesperforge::session_cache::{CacheScope, SessionCache};
@@ -49,6 +49,9 @@ Options:
   --no-mtp           Disable Bailing NextN or Inkling 2 DSpark
   --mtp-probe        Qwen3.8-27B, Flash-Next or GLM-5.3-Flash: plain greedy decode that
                      reports the MTP head's top-1 hit rate (or VESPERFORGE_MTP=probe)
+  --draft-model PATH Load an external Apache-2.0/MIT DFlash2 draft model directory
+                     (opt-in; unsupported with --image, --mtp, or --mtp-probe)
+  --draft-quant T    DFlash2 weight layout: q4, q8 or bf16 (default: q4)
   --convert-target T Layout for Hugging Face FP8 and activation-order GPTQ weights that
                      convert while the model loads: auto, bf16, q8 or oq4 (default: auto,
                      the widest layout whose weights fit in half of the host memory)
@@ -84,6 +87,8 @@ struct Options {
     precision: PrecisionMode,
     mtp: MtpMode,
     no_mtp: bool,
+    draft_model: Option<PathBuf>,
+    draft_quant: Option<vesperforge::dflash2::DraftQuant>,
     convert: quant_convert::Options,
     context_cache: Option<PathBuf>,
 }
@@ -120,6 +125,7 @@ impl MtpMode {
 /// tokens per step. Every token equals the plain one-token greedy decode.
 struct Decoder {
     mode: MtpMode,
+    dflash2: bool,
     queue: VecDeque<u32>,
     draft: Option<u32>,
     probe_drafts: u64,
@@ -127,8 +133,15 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn new(mode: MtpMode) -> Self {
-        Self { mode, queue: VecDeque::new(), draft: None, probe_drafts: 0, probe_hits: 0 }
+    fn new(mode: MtpMode, dflash2: bool) -> Self {
+        Self {
+            mode,
+            dflash2,
+            queue: VecDeque::new(),
+            draft: None,
+            probe_drafts: 0,
+            probe_hits: 0,
+        }
     }
 
     /// Return the token after `last`. `remaining` counts the tokens the caller
@@ -137,6 +150,11 @@ impl Decoder {
         -> Result<u32, TextError> {
         if let Some(token) = self.queue.pop_front() {
             return Ok(token);
+        }
+        if self.dflash2 && remaining >= 2 && session.dflash2_active() {
+            let step = session.dflash2_verify_step(last, remaining)?;
+            self.queue.extend(&step.committed()[1..]);
+            return Ok(step.tokens[0]);
         }
         match self.mode {
             MtpMode::Draft if remaining >= 2 && session.can_verify_mtp_pair() => {
@@ -224,6 +242,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     let mut precision = PrecisionMode::default();
     let mut sentinel = None;
     let mut mtp = None;
+    let mut draft_model = None;
+    let mut draft_quant = None;
     let mut convert = quant_convert::Options::default();
     let mut context_cache = None;
     let mut args = args.into_iter();
@@ -274,6 +294,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             "--mtp" => mtp = Some(MtpMode::Draft),
             "--no-mtp" => mtp = Some(MtpMode::Off),
             "--mtp-probe" => mtp = Some(MtpMode::Probe),
+            "--draft-model" => draft_model = Some(PathBuf::from(value()?)),
+            "--draft-quant" => draft_quant = Some(text()?.parse::<vesperforge::dflash2::DraftQuant>()?),
             "--convert-target" => convert.target = text()?.parse()?,
             "--quant-cache" => convert.cache = Some(PathBuf::from(value()?)),
             "--thinking" => thinking = true,
@@ -284,6 +306,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             "-V" | "--version" => return Ok(Command::Version),
             _ => return Err(format!("Unknown option {flag}. See --help.").into()),
         }
+    }
+
+    if draft_quant.is_some() && draft_model.is_none() {
+        return Err("--draft-quant requires --draft-model".into());
+    }
+    if draft_model.is_some() && matches!(mtp, Some(MtpMode::Draft | MtpMode::Probe)) {
+        return Err("--draft-model cannot be combined with --mtp or --mtp-probe".into());
     }
 
     if let Some(requests) = requests {
@@ -302,8 +331,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             max_tokens: max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             glm_wired_gib,
             glm_sparse_nax,
-            mtp: mtp == Some(MtpMode::Draft),
-            no_mtp: mtp == Some(MtpMode::Off),
+            mtp: draft_model.is_none() && mtp == Some(MtpMode::Draft),
+            no_mtp: mtp == Some(MtpMode::Off) || draft_model.is_some(),
+            draft_model,
+            draft_quant,
             stream,
             precision,
             sentinel: sentinel.unwrap_or_default(),
@@ -319,10 +350,17 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     if sentinel.is_some() {
         return Err("--sentinel requires --requests".into());
     }
-    let no_mtp = mtp == Some(MtpMode::Off);
-    let mtp = match mtp {
-        Some(mode) => mode,
-        None => MtpMode::from_env(env::var_os("VESPERFORGE_MTP"))?,
+    if draft_model.is_some() && !images.is_empty() {
+        return Err("--draft-model requires a text-only prompt".into());
+    }
+    let no_mtp = mtp == Some(MtpMode::Off) || draft_model.is_some();
+    let mtp = if draft_model.is_some() {
+        MtpMode::Off
+    } else {
+        match mtp {
+            Some(mode) => mode,
+            None => MtpMode::from_env(env::var_os("VESPERFORGE_MTP"))?,
+        }
     };
     if mtp != MtpMode::Off && !images.is_empty() {
         return Err("--mtp requires a text-only prompt".into());
@@ -350,6 +388,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         precision,
         mtp,
         no_mtp,
+        draft_model,
+        draft_quant,
         convert,
         context_cache,
     }))
@@ -443,6 +483,18 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     if (checkpoint.inkling2 || checkpoint.ernie55) && options.mtp == MtpMode::Probe {
         return Err("DSpark does not support --mtp-probe".into());
     }
+    let draft_setup = if let Some(draft_dir) = &options.draft_model {
+        if options.precision == PrecisionMode::Fast {
+            return Err("--draft-model requires lossless exact or auto precision".into());
+        }
+        let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
+        let (_, target_spec) = vesperforge::text::TextModel::probe_dflash2_target(&model_path)?;
+        vesperforge::dflash2::check_target_compatibility(&manifest.config, &target_spec)?;
+        let quant = options.draft_quant.unwrap_or(vesperforge::dflash2::DraftQuant::Q4);
+        Some((manifest, quant, target_spec))
+    } else {
+        None
+    };
     let policy = load_policy::resolve(
         &LoadPolicyInput {
             entry: Entry::Prompt,
@@ -485,7 +537,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let prompt_tokens = multimodal
         .as_ref()
         .map_or(token_ids.len(), |prompt| prompt.token_ids.len());
-    let model = if let Some(checkpoint) = &gguf {
+    let mut model = if let Some(checkpoint) = &gguf {
         let sparse_nax = matches!(policy.load, load_policy::ModelLoad::GlmSparseNax { .. });
         vesperforge::text::TextModel::load_gguf_prompt_with_options(
             &model_path, checkpoint, &options.convert, sparse_nax, options.mtp != MtpMode::Off,
@@ -519,6 +571,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     if let Some(routes) = model.flash_moe_routes()? {
         eprintln!("Flash MoE {routes}");
     }
+    let loaded_dflash2 = draft_setup
+        .map(|(manifest, quant, target_spec)| model.load_dflash2(manifest, quant, &target_spec))
+        .transpose()?;
     let mtp = if checkpoint.inkling2 || checkpoint.ernie55 || (checkpoint.bailing && !load_policy::bailing_mtp_enabled()) {
         MtpMode::Off
     } else {
@@ -542,12 +597,20 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             (model.session_unbounded()?, remaining, prompt_tokens.max(1))
         }
     };
-    session.set_plan(precision::resolve(options.precision, model.kind(), plan_context, 1))?;
-    session.set_stop_ids(chat.eos_ids());
+    let plan = if loaded_dflash2.is_some() {
+        Plan::EXACT
+    } else {
+        precision::resolve(options.precision, model.kind(), plan_context, 1)
+    };
+    session.set_plan(plan)?;
+    session.set_stop_ids(&chat.eos_ids());
     if mtp != MtpMode::Off {
         session.enable_mtp()?;
     }
-    let mut decoder = Decoder::new(mtp);
+    if loaded_dflash2.is_some() {
+        session.enable_dflash2()?;
+    }
+    let mut decoder = Decoder::new(mtp, loaded_dflash2.is_some());
     let cache = options.context_cache.as_deref().map(SessionCache::open).transpose()
         .map_err(|error| format!("Open the context cache: {error}"))?
         .map(Arc::new);
@@ -569,6 +632,13 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         (None, None) => session.prefill(&token_ids)?.token_id,
     };
     let prefill_seconds = start.elapsed().as_secs_f64();
+    if loaded_dflash2.is_some()
+        && session.dflash2_active()
+        && max_tokens > 2
+        && !chat.is_eos(next_token)
+    {
+        session.dflash2_propose(next_token)?;
+    }
 
     let start = Instant::now();
     let mut generated = Vec::new();
@@ -647,6 +717,20 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         None => chat.tokenizer.decode(&generated, true)?,
     };
     let dspark = session.dspark_stats();
+    let dflash2_receipt = loaded_dflash2.as_ref().map(|loaded| {
+        let stats = session.dflash2_stats();
+        vesperforge::dflash2::ExternalDraftReceipt::from_run(
+            &loaded.manifest,
+            loaded.quant,
+            loaded.resident_bytes,
+            stats.verify_steps,
+            stats.draft_tokens,
+            stats.accepted,
+            stats.committed,
+            stats.sentinel_disabled_steps,
+            &generated,
+        )
+    });
     let (end, stopped) = literal_stop_boundary(&text, literal_stops);
     if stopped {
         stop_reason = "eos";
@@ -680,6 +764,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         if dspark.dspark_loaded {
             result["dspark"] = json!(dspark);
         }
+        if let Some(receipt) = &dflash2_receipt {
+            result["external_draft"] = json!(receipt);
+        }
         writeln!(output, "{result}")?;
     } else {
         let remainder = text
@@ -697,6 +784,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
         if dspark.dspark_loaded {
             eprintln!("dspark {}", json!(dspark));
+        }
+        if let Some(receipt) = &dflash2_receipt {
+            eprintln!("dflash2 {}", json!(receipt));
         }
     }
 
@@ -871,5 +961,99 @@ mod batch_cli_tests {
         assert_eq!(MtpMode::from_env(Some("1".into())).unwrap(), MtpMode::Draft);
         assert_eq!(MtpMode::from_env(Some("probe".into())).unwrap(), MtpMode::Probe);
         assert!(MtpMode::from_env(Some("yes".into())).is_err());
+    }
+
+    #[test]
+    fn draft_model_cli_parsing_and_conflicts() {
+        let Command::Run(run) = parse(&[
+            "--prompt", "hello", "--draft-model", "/tmp/dflash2", "--draft-quant", "q8",
+        ]).unwrap() else {
+            panic!("expected single prompt with draft model");
+        };
+        assert_eq!(run.draft_model.as_deref(), Some(Path::new("/tmp/dflash2")));
+        assert_eq!(run.draft_quant, Some(vesperforge::dflash2::DraftQuant::Q8));
+        assert_eq!(run.mtp, MtpMode::Off);
+        assert!(run.no_mtp);
+
+        let Command::Batch(batch) = parse(&[
+            "--requests", "-", "--streams", "4", "--draft-model", "/tmp/dflash2", "--draft-quant", "bf16",
+        ]).unwrap() else {
+            panic!("expected batch mode with draft model");
+        };
+        assert_eq!(batch.draft_model.as_deref(), Some(Path::new("/tmp/dflash2")));
+        assert_eq!(batch.draft_quant, Some(vesperforge::dflash2::DraftQuant::Bf16));
+        assert!(!batch.mtp);
+        assert!(batch.no_mtp);
+
+        assert!(parse(&["--prompt", "hello", "--draft-quant", "q4"]).is_err());
+        assert!(parse(&["--prompt", "hello", "--draft-model", "/tmp/d", "--draft-quant", "fp8"]).is_err());
+        assert!(parse(&["--prompt", "hello", "--draft-model", "/tmp/d", "--mtp"]).is_err());
+        assert!(parse(&["--prompt", "hello", "--draft-model", "/tmp/d", "--mtp-probe"]).is_err());
+        assert!(parse(&["--prompt", "hello", "--draft-model", "/tmp/d", "--image", "a.png"]).is_err());
+        assert!(parse(&["--requests", "-", "--draft-model", "/tmp/d", "--mtp"]).is_err());
+    }
+
+    #[test]
+    fn external_draft_receipt_matches_bench_guard_contract() {
+        let manifest = vesperforge::dflash2::DFlash2Manifest {
+            dir: PathBuf::from("/tmp/Qwen3.8-27B-DFlash2"),
+            config: vesperforge::dflash2::DFlash2Config {
+                architecture: "DFlash2DraftModel".into(),
+                num_hidden_layers: 5,
+                block_size: 8,
+                hidden_size: 5120,
+                intermediate_size: 17408,
+                num_attention_heads: 40,
+                num_key_value_heads: 8,
+                head_dim: 128,
+                sliding_window: 2048,
+                conv_kernel_size: 2,
+                conv_group_size: 16,
+                selector_rank: 256,
+                selector_top_k: 16,
+                vocab_size: 248320,
+                valid_vocab_size: Some(248320),
+                mask_token_id: 248071,
+                rope_theta: 10000000.0,
+                rms_norm_eps: 1e-6,
+                max_position_embeddings: 1048576,
+                is_causal: false,
+                final_logit_softcapping: None,
+                target_layer_ids: vec![1, 13, 25, 37, 49],
+            },
+            license_spdx: "Apache-2.0".into(),
+            safetensors_path: PathBuf::from("/tmp/Qwen3.8-27B-DFlash2/model.safetensors"),
+            disk_bytes: 3_848_817_896,
+            tensor_count: 81,
+            safetensors_sha256: Some("a".repeat(64)),
+        };
+        let tokens = [11u32, 22, 33, 44, 55, 66, 77];
+        let receipt = vesperforge::dflash2::ExternalDraftReceipt::from_run(
+            &manifest,
+            vesperforge::dflash2::DraftQuant::Q4,
+            1_307_516_928,
+            2,
+            14,
+            5,
+            12,
+            4,
+            &tokens,
+        );
+        let value = json!({ "external_draft": receipt });
+        let ext = value.get("external_draft").expect("external_draft object");
+        assert_eq!(ext["enabled"], json!(true));
+        assert_eq!(ext["kind"], json!("dflash2"));
+        assert_eq!(ext["architecture"], json!("DFlash2DraftModel"));
+        assert_eq!(ext["license_spdx"], json!("Apache-2.0"));
+        assert_eq!(ext["resident_quant"], json!("oq4_g64_bf16_codebooks"));
+        assert_eq!(ext["safetensors_sha256"].as_str().map(str::len), Some(64));
+        assert_eq!(ext["verify_steps"], json!(2));
+        assert_eq!(ext["draft_tokens"], json!(14));
+        assert_eq!(ext["accepted"], json!(5));
+        assert_eq!(ext["committed_tokens"], json!(7));
+        assert_eq!(ext["sentinel_disabled_steps"], json!(4));
+        assert_eq!(ext["lossless_mode"], json!("greedy_0ulp_certified"));
+        assert_eq!(ext["output_tokens_sha256"].as_str().map(str::len), Some(64));
+        assert_eq!(ext["mean_acceptance_length"], json!(3.5));
     }
 }

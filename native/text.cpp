@@ -23,6 +23,7 @@
 #include "qwen27_mtp.hpp"
 #include "flash_mtp.hpp"
 #include "flash_dflash2.hpp"
+#include "qwen27_dflash2.hpp"
 #include "glm_batch.hpp"
 #include "glm_mtp.hpp"
 #include "glm_mmap_embed.hpp"
@@ -164,6 +165,8 @@ struct Model {
     int flash_mtp_top_k = 0;
     bool flash_draft_head_allowed = true;
     std::optional<flash_mtp::Layout> flash_mtp;
+    std::shared_ptr<const dflash2::DFlash2Model> dflash2_model;
+    std::vector<Qwen27DFlash2Driver::Layer> dflash2_qwen27_layers;
     mutable std::optional<glm53::Parameters> glm;
     mutable std::optional<glm_mtp::Parameters> glm_nextn;
     std::vector<uint32_t> glm_mtp_eos;
@@ -366,6 +369,7 @@ struct Session {
     std::optional<qwen27_mtp::State> mtp;
     std::optional<flash_mtp::State> flash_mtp;
     std::optional<flash_dflash2::FlashDFlash2Session> flash_dflash2;
+    std::optional<Qwen27DFlash2Session> qwen27_dflash2;
     std::optional<glm_mtp::State> glm_mtp_state;
     // Set while a verification check replays plain decodes that must not fold the head.
     bool fold_suppressed = false;
@@ -389,6 +393,9 @@ struct Session {
         if (flash_dflash2) {
             flash_dflash2->invalidate();
         }
+        if (qwen27_dflash2) {
+            qwen27_dflash2->invalidate();
+        }
         if (glm_mtp_state) {
             glm_mtp::invalidate(*glm_mtp_state);
         }
@@ -410,6 +417,29 @@ struct Session {
         flash_dflash2.emplace(std::move(dflash_model), static_cast<int>(model.layers.size()));
         if (flash_mtp) {
             flash_mtp->invalidate();
+        }
+    }
+
+    void attach_qwen27_dflash2(std::shared_ptr<const dflash2::DFlash2Model> dflash_model) {
+        if (!model.dense_27b) {
+            throw std::invalid_argument("Qwen27 DFlash2 attachment requires a Qwen3.8-27B model");
+        }
+        if (!dflash_model) {
+            throw std::invalid_argument("DFlash2 attachment requires a non-null model");
+        }
+        if (dflash_model->config.tap_adapter != dflash2::TapAdapter::SingleStreamPostLayer) {
+            throw std::invalid_argument("Qwen27 DFlash2 requires SingleStreamPostLayer tap adapter");
+        }
+        if (dflash_model->config.hidden_size != qwen35::hidden_size) {
+            throw std::invalid_argument("DFlash2 hidden_size does not match trunk geometry");
+        }
+        const auto vocab = model.weights.get(std::string(embedding_name) + ".weight").shape(0);
+        if (dflash_model->config.vocab_size != vocab) {
+            throw std::invalid_argument("DFlash2 vocab_size does not match trunk vocabulary");
+        }
+        qwen27_dflash2.emplace(std::move(dflash_model), static_cast<int>(model.layers.size()));
+        if (mtp) {
+            mtp->invalidate();
         }
     }
 
@@ -506,6 +536,12 @@ struct Session {
             flash_dflash2->reset();
             if (flash_mtp) {
                 flash_mtp->invalidate();
+            }
+        }
+        if (qwen27_dflash2) {
+            qwen27_dflash2->reset();
+            if (mtp) {
+                mtp->invalidate();
             }
         }
         if (glm_mtp_state) {
@@ -1362,8 +1398,9 @@ void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_
     if (seed) *seed = read_scores(scores, logits);
 }
 
+template <class DFlashSession>
 std::optional<int> prepare_dflash_capture_total(
-    flash_dflash2::FlashDFlash2Session& df, const int32_t* position_ids, int rows, bool decoding) {
+    DFlashSession& df, const int32_t* position_ids, int rows, bool decoding) {
     if (!df.valid || !df.model) {
         return std::nullopt;
     }
@@ -1382,12 +1419,17 @@ std::optional<int> prepare_dflash_capture_total(
             return std::nullopt;
         }
     }
-    if (df.state.valid_count != 0 && chunk_start != df.state.committed_length()) {
+    if (chunk_start < df.state.committed_length() ||
+        (df.state.valid_count != 0 && chunk_start != df.state.committed_length())) {
         df.invalidate();
         return std::nullopt;
     }
-    df.pending_draft.clear();
-    df.pending_position = -1;
+    if constexpr (requires { df.clear_pending(); }) {
+        df.clear_pending();
+    } else {
+        df.pending_draft.clear();
+        df.pending_position = -1;
+    }
     int total_prompt = chunk_start + rows;
     if (!decoding && df.expected_prompt_tokens > 0) {
         if (chunk_start >= df.expected_prompt_tokens) {
@@ -1568,26 +1610,46 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
     const std::optional<int> dflash_total_prompt = (capture_dflash && vision.empty())
         ? prepare_dflash_capture_total(*session.flash_dflash2, position_ids, rows, decoding)
         : std::nullopt;
+    const bool capture_qwen27_dflash = model.dense_27b &&
+        session.qwen27_dflash2 && session.qwen27_dflash2->valid && !session.fold_suppressed;
+    if (capture_qwen27_dflash && !vision.empty()) {
+        session.qwen27_dflash2->invalidate();
+    }
+    const std::optional<int> qwen27_dflash_total_prompt = (capture_qwen27_dflash && vision.empty())
+        ? prepare_dflash_capture_total(*session.qwen27_dflash2, position_ids, rows, decoding)
+        : std::nullopt;
     struct ClearDFlashTapOnThrow {
         flash_dflash2::FlashDFlash2Session* df = nullptr;
+        Qwen27DFlash2Session* q27 = nullptr;
         ~ClearDFlashTapOnThrow() {
             if (df) {
                 df->tap_buffer.clear();
             }
+            if (q27) {
+                q27->tap_buffer.clear();
+            }
         }
-    } dflash_guard{dflash_total_prompt ? &*session.flash_dflash2 : nullptr};
+    } dflash_guard{dflash_total_prompt ? &*session.flash_dflash2 : nullptr,
+                   qwen27_dflash_total_prompt ? &*session.qwen27_dflash2 : nullptr};
     const auto flush_dflash_taps = [&] {
-        if (!dflash_total_prompt || !session.flash_dflash2 || !session.flash_dflash2->valid) {
-            dflash_guard.df = nullptr;
-            return;
+        if (dflash_total_prompt && session.flash_dflash2 && session.flash_dflash2->valid) {
+            auto& df = *session.flash_dflash2;
+            df.tap_buffer.flush_to_state(*df.model, df.state);
+            if (!decoding && df.expected_prompt_tokens > 0 &&
+                position_ids[0] + rows >= df.expected_prompt_tokens) {
+                df.expected_prompt_tokens = 0;
+            }
         }
-        auto& df = *session.flash_dflash2;
-        df.tap_buffer.flush_to_state(*df.model, df.state);
-        if (!decoding && df.expected_prompt_tokens > 0 &&
-            position_ids[0] + rows >= df.expected_prompt_tokens) {
-            df.expected_prompt_tokens = 0;
+        if (qwen27_dflash_total_prompt && session.qwen27_dflash2 && session.qwen27_dflash2->valid) {
+            auto& df = *session.qwen27_dflash2;
+            df.tap_buffer.flush_to_state(*df.model, df.state);
+            if (!decoding && df.expected_prompt_tokens > 0 &&
+                position_ids[0] + rows >= df.expected_prompt_tokens) {
+                df.expected_prompt_tokens = 0;
+            }
         }
         dflash_guard.df = nullptr;
+        dflash_guard.q27 = nullptr;
     };
     for (size_t i = 0; i < model.layers.size(); ++i) {
         const auto& layer = model.layers[i];
@@ -1595,6 +1657,15 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         const auto& prefix = layer.prefix;
         if (model.dense_27b) {
             x = qwen35::block(weights, prefix, layer.linear, x, positions, state.dense, model.rotary);
+            if (qwen27_dflash_total_prompt && session.qwen27_dflash2 && session.qwen27_dflash2->valid) {
+                const bool eager_tap = !decoding && !qwen_eval;
+                if (const Array* tail = session.qwen27_dflash2->tap_buffer.observe(
+                        static_cast<int>(i), x, position_ids[0], *qwen27_dflash_total_prompt, eager_tap)) {
+                    if (qwen_eval) {
+                        qwen_eval->keep(*tail);
+                    }
+                }
+            }
             if (qwen_eval) {
                 qwen_eval->keep(state.dense);
                 auto& submissions = qwen_decode ? qwen27_decode_async_submissions
@@ -1932,6 +2003,27 @@ Array prefill_dense_cohort(const Model& model, Array x, std::span<const CohortVi
     const auto* fence_setting = std::getenv("VESPERFORGE_QWEN27_PREFILL_FENCE");
     const bool fence_previous = !fence_setting || std::string_view(fence_setting) != "0";
     qwen35::DecodeEvaluation pending(group == 0 ? 1 : group, layers, views.size(), fence_previous);
+    std::vector<std::optional<int>> qwen27_dflash_totals(views.size());
+    for (size_t v = 0; v < views.size(); ++v) {
+        auto& s = views[v].session;
+        if (s.qwen27_dflash2 && s.qwen27_dflash2->valid && !s.fold_suppressed) {
+            qwen27_dflash_totals[v] = prepare_dflash_capture_total(
+                *s.qwen27_dflash2, views[v].position_ids, views[v].rows, false);
+        }
+    }
+    struct ClearDenseCohortDFlashTaps {
+        std::span<const CohortView> views;
+        std::vector<std::optional<int>>& totals;
+        bool active = true;
+        ~ClearDenseCohortDFlashTaps() {
+            if (!active) return;
+            for (size_t v = 0; v < views.size(); ++v) {
+                if (totals[v] && views[v].session.qwen27_dflash2) {
+                    views[v].session.qwen27_dflash2->tap_buffer.clear();
+                }
+            }
+        }
+    } cohort_qwen27_guard{views, qwen27_dflash_totals};
     std::vector<qwen35::PrefillAttentionLane> lanes;
     lanes.reserve(views.size());
     for (size_t i = 0; i < layers; ++i) {
@@ -1944,6 +2036,19 @@ Array prefill_dense_cohort(const Model& model, Array x, std::span<const CohortVi
             return qwen35::prefill_attention(model.weights, layer.prefix, layer.linear, input,
                                              lanes, model.rotary);
         });
+        for (size_t v = 0; v < views.size(); ++v) {
+            if (qwen27_dflash_totals[v] && views[v].session.qwen27_dflash2 &&
+                views[v].session.qwen27_dflash2->valid) {
+                auto& df = *views[v].session.qwen27_dflash2;
+                if (df.tap_buffer.layer_to_slot.contains(static_cast<int>(i))) {
+                    if (const Array* tail = df.tap_buffer.observe(
+                            static_cast<int>(i), views[v].slice(x),
+                            views[v].position_ids[0], *qwen27_dflash_totals[v], false)) {
+                        pending.keep(*tail);
+                    }
+                }
+            }
+        }
         for (const auto& lane : lanes) {
             pending.keep(*lane.cache);
         }
@@ -1954,6 +2059,18 @@ Array prefill_dense_cohort(const Model& model, Array x, std::span<const CohortVi
         }
     }
     pending.finish(x);
+    for (size_t v = 0; v < views.size(); ++v) {
+        if (qwen27_dflash_totals[v] && views[v].session.qwen27_dflash2 &&
+            views[v].session.qwen27_dflash2->valid) {
+            auto& df = *views[v].session.qwen27_dflash2;
+            df.tap_buffer.flush_to_state(*df.model, df.state);
+            if (df.expected_prompt_tokens > 0 &&
+                views[v].position_ids[0] + views[v].rows >= df.expected_prompt_tokens) {
+                df.expected_prompt_tokens = 0;
+            }
+        }
+    }
+    cohort_qwen27_guard.active = false;
     for (const auto& view : views) {
         if (auto& mtp = view.session.mtp) {
             auto hidden = view.slice(x);
@@ -3624,6 +3741,244 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
     const int next_remaining = remaining_budget - count;
     if (next_remaining > 1 && !session.stops(next_anchor) && df.sentinel.should_use_draft()) {
         propose_flash_dflash2(session, next_anchor, position + count);
+    }
+}
+
+bool propose_qwen27_dflash2(Session& session, uint32_t anchor_token, int32_t position) {
+    if (!session.model.dense_27b || !session.qwen27_dflash2 ||
+        !session.qwen27_dflash2->valid || !session.qwen27_dflash2->model) {
+        return false;
+    }
+    auto& df = *session.qwen27_dflash2;
+    const auto& dmodel = *df.model;
+    df.tap_buffer.flush_to_state(dmodel, df.state);
+    const int block_size = dmodel.config.block_size;
+    if (!df.sentinel.should_use_draft() || session.stops(anchor_token) ||
+        position < 0 || position != df.state.committed_length() ||
+        position + block_size > dmodel.config.max_position_embeddings ||
+        anchor_token >= static_cast<uint32_t>(dmodel.config.vocab_size)) {
+        df.clear_pending();
+        return false;
+    }
+    std::vector<uint32_t> blk_ids(static_cast<size_t>(block_size),
+                                  static_cast<uint32_t>(dmodel.config.mask_token_id));
+    blk_ids[0] = anchor_token;
+    Array blk_embeds = session.model.weights.embedding(
+        Array(blk_ids.data(), {block_size}, mx::uint32), embedding_name);
+    df.pending_draft = dmodel.propose_block_with_embeddings(
+        df.state, anchor_token, blk_embeds,
+        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, true); },
+        0.0f, 0, position);
+    df.pending_position = position;
+    return !df.pending_draft.draft_tokens.empty();
+}
+
+struct DFlash2BatchLane {
+    Session* session;
+    uint32_t tok0;
+    int32_t position;
+    uint32_t remaining_budget;
+};
+
+struct DFlash2BatchStep {
+    uint32_t tokens[flash_mtp::max_verify_rows];
+    uint32_t count;
+    bool next_armed;
+    bool stopped;
+    bool nonfinite;
+};
+
+void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
+                                  std::span<DFlash2BatchStep> steps) {
+    constexpr size_t max_lanes = qwen27_pair_sdpa::max_lanes;
+    const size_t width = lanes.size();
+    if (width == 0 || width > max_lanes || steps.size() != width || !lanes.front().session) {
+        throw std::invalid_argument("Qwen27 DFlash2 batch requires 1 to 4 lanes");
+    }
+    const auto& model = lanes.front().session->model;
+    if (!model.dense_27b || !model.dflash2_model || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("Qwen27 DFlash2 verification requires Qwen3.8-27B on GPU");
+    }
+    const auto& dmodel = *model.dflash2_model;
+    const auto vocab = static_cast<uint32_t>(dmodel.config.vocab_size);
+    const size_t num_layers = model.layers.size();
+    if (model.dflash2_qwen27_layers.size() != num_layers) {
+        throw std::logic_error("Qwen27 DFlash2 layer metadata uninitialized");
+    }
+    int rows_per_lane = std::min(dmodel.config.block_size, flash_mtp::max_verify_rows);
+    for (size_t n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        if (!lane.session || &lane.session->model != &model ||
+            std::any_of(lanes.begin(), lanes.begin() + n,
+                        [&](const DFlash2BatchLane& earlier) { return earlier.session == lane.session; })) {
+            throw std::invalid_argument("invalid or repeated Qwen27 DFlash2 lane");
+        }
+        auto& sess = *lane.session;
+        if (!sess.qwen27_dflash2 || !sess.qwen27_dflash2->valid ||
+            sess.qwen27_dflash2->model.get() != model.dflash2_model.get()) {
+            throw std::logic_error("Qwen27 DFlash2 verification needs an active session");
+        }
+        auto& df = *sess.qwen27_dflash2;
+        df.tap_buffer.flush_to_state(dmodel, df.state);
+        if (!df.sentinel.should_use_draft() || !df.has_pending_draft(lane.position) ||
+            lane.remaining_budget < 2 || lane.tok0 >= vocab) {
+            throw std::invalid_argument("Qwen27 DFlash2 lane is not ready for verification");
+        }
+        int valid_drafts = 0;
+        while (valid_drafts < static_cast<int>(df.pending_draft.draft_tokens.size()) &&
+               df.pending_draft.draft_tokens[static_cast<size_t>(valid_drafts)] < vocab) {
+            ++valid_drafts;
+        }
+        const int lane_rows = std::min({dmodel.config.block_size, valid_drafts + 1,
+                                        static_cast<int>(lane.remaining_budget),
+                                        flash_mtp::max_verify_rows});
+        rows_per_lane = std::min(rows_per_lane, lane_rows);
+    }
+    if (rows_per_lane < 2) {
+        throw std::invalid_argument("Qwen27 DFlash2 verification needs at least 2 rows per lane");
+    }
+
+    std::vector<std::vector<qwen35::Cache>> lane_caches(width);
+    for (size_t n = 0; n < width; ++n) {
+        lane_caches[n].resize(num_layers);
+        for (size_t i = 0; i < num_layers; ++i) {
+            lane_caches[n][i] = std::move(lanes[n].session->layers[i].dense);
+        }
+    }
+    struct RestoreCaches {
+        std::span<const DFlash2BatchLane> lanes;
+        std::vector<std::vector<qwen35::Cache>>& caches;
+        size_t num_layers;
+        ~RestoreCaches() {
+            for (size_t n = 0; n < lanes.size(); ++n) {
+                for (size_t i = 0; i < num_layers; ++i) {
+                    lanes[n].session->layers[i].dense = std::move(caches[n][i]);
+                }
+            }
+        }
+    } cache_guard{lanes, lane_caches, num_layers};
+
+    std::vector<Qwen27DFlash2Driver::Lane> driver_lanes;
+    driver_lanes.reserve(width);
+    for (size_t n = 0; n < width; ++n) {
+        auto& sess = *lanes[n].session;
+        auto& df = *sess.qwen27_dflash2;
+        driver_lanes.push_back({
+            lane_caches[n],
+            lanes[n].tok0,
+            df.pending_draft,
+            lanes[n].position,
+            [&sess](uint32_t token) { return sess.stops(token); },
+            df.state,
+            0.0f,
+            nullptr,
+        });
+    }
+
+    Qwen27DFlash2Driver driver(model.weights, model.dflash2_qwen27_layers, model.rotary, dmodel);
+    auto results = driver.verify(driver_lanes, rows_per_lane);
+
+    for (size_t n = 0; n < width; ++n) {
+        auto& sess = *lanes[n].session;
+        auto& df = *sess.qwen27_dflash2;
+        auto& out = steps[n];
+        out = {};
+        if (results[n].nonfinite) {
+            df.invalidate();
+            out.nonfinite = true;
+            continue;
+        }
+        const int committed = static_cast<int>(results[n].tokens.size());
+        const uint64_t lane_accepted = committed > 0 ? static_cast<uint64_t>(committed - 1) : 0;
+        std::copy_n(results[n].tokens.begin(), committed, out.tokens);
+        out.count = static_cast<uint32_t>(committed);
+        out.stopped = results[n].stopped;
+        ++df.stats.verify_steps;
+        df.stats.draft_tokens += static_cast<uint64_t>(rows_per_lane - 1);
+        df.stats.accepted += lane_accepted;
+        df.stats.committed += static_cast<uint64_t>(committed);
+        df.sentinel.observe_step(committed);
+
+        const uint32_t next_remaining = lanes[n].remaining_budget - static_cast<uint32_t>(committed);
+        if (next_remaining > 1 && results[n].next_draft && df.sentinel.should_use_draft()) {
+            df.pending_draft = std::move(*results[n].next_draft);
+            df.pending_position = lanes[n].position + committed;
+            out.next_armed = !df.pending_draft.draft_tokens.empty();
+        } else {
+            df.clear_pending();
+            out.next_armed = false;
+        }
+    }
+}
+
+void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t position,
+                                int remaining_budget, std::vector<uint32_t>& committed_out,
+                                bool* out_next_armed = nullptr) {
+    committed_out.clear();
+    if (out_next_armed) {
+        *out_next_armed = false;
+    }
+    if (!session.model.dense_27b || !session.model.dflash2_model ||
+        mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("Qwen27 DFlash2 verification requires Qwen3.8-27B on GPU");
+    }
+    if (!session.qwen27_dflash2 || !session.qwen27_dflash2->valid || !session.qwen27_dflash2->model) {
+        throw std::logic_error("Qwen27 DFlash2 verification needs an active session");
+    }
+    auto& df = *session.qwen27_dflash2;
+    const auto& dmodel = *df.model;
+    const auto vocab = static_cast<uint32_t>(dmodel.config.vocab_size);
+    if (tok0 >= vocab) {
+        throw std::invalid_argument("Qwen27 DFlash2 verification token exceeds vocabulary");
+    }
+    if (remaining_budget <= 0) {
+        return;
+    }
+    df.tap_buffer.flush_to_state(dmodel, df.state);
+
+    const bool sentinel_allowed = df.sentinel.should_use_draft();
+    int valid_drafts = 0;
+    if (sentinel_allowed && df.pending_position == position) {
+        while (valid_drafts < static_cast<int>(df.pending_draft.draft_tokens.size()) &&
+               df.pending_draft.draft_tokens[static_cast<size_t>(valid_drafts)] < vocab) {
+            ++valid_drafts;
+        }
+    }
+    const int rows = (sentinel_allowed && df.pending_position == position && valid_drafts > 0)
+        ? std::min({dmodel.config.block_size, valid_drafts + 1, remaining_budget,
+                    flash_mtp::max_verify_rows})
+        : 0;
+    if (rows < 2) {
+        if (!sentinel_allowed) {
+            ++df.stats.sentinel_disabled_steps;
+        }
+        df.clear_pending();
+        const int32_t pos3[3] = {position, position, position};
+        uint32_t next_tok = 0;
+        forward(session, {&tok0, 1}, pos3, {}, {}, vocab, &next_tok, true);
+        committed_out.push_back(next_tok);
+        ++df.stats.committed;
+        if (!sentinel_allowed && df.sentinel.disabled) {
+            df.sentinel.observe_plain_decode(1);
+        }
+        if (remaining_budget > 1 && !session.stops(next_tok) && df.sentinel.should_use_draft()) {
+            const bool armed = propose_qwen27_dflash2(session, next_tok, position + 1);
+            if (out_next_armed) {
+                *out_next_armed = armed;
+            }
+        }
+        return;
+    }
+
+    const DFlash2BatchLane lane{&session, tok0, position, static_cast<uint32_t>(remaining_budget)};
+    DFlash2BatchStep step{};
+    verify_qwen27_dflash2_lanes({&lane, 1}, {&step, 1});
+    if (step.nonfinite) {
+        throw NonFiniteMtpLogits();
+    }
+    committed_out.assign(step.tokens, step.tokens + step.count);
+    if (out_next_armed) {
+        *out_next_armed = step.next_armed;
     }
 }
 
@@ -5761,6 +6116,8 @@ void vf_text_model_clear_weights(void* handle) noexcept {
     model.mtp_norm_repairs = 0;
     model.glm_nextn.reset();
     model.flash_mtp.reset();
+    model.dflash2_model.reset();
+    model.dflash2_qwen27_layers.clear();
     model.prefill_gate_up = false;
     try {
         vf::mx::clear_cache();
@@ -5797,6 +6154,9 @@ extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
     }
     if (model.flash_mtp && model.flash_mtp->draft_head) {
         total += model.flash_mtp->draft_head->bytes;
+    }
+    if (model.dflash2_model) {
+        total += static_cast<uint64_t>(model.dflash2_model->weights.resident_bytes());
     }
     return total;
 }
@@ -7266,6 +7626,9 @@ extern "C" int vf_text_mtp_enable(void* handle, char* error, size_t capacity) no
         }
         session.mtp.emplace(vf::qwen27_mtp::State{.options = vf::qwen27_mtp::Options::from_env()});
         session.mtp->kv.max_capacity = session.context_len;
+        if (session.qwen27_dflash2) {
+            session.qwen27_dflash2->invalidate();
+        }
     });
 }
 
@@ -7514,6 +7877,294 @@ extern "C" bool vf_text_mtp_ready(const void* handle) noexcept {
     return session.mtp && session.mtp->valid && session.mtp->pending.has_value();
 }
 
+extern "C" int vf_text_model_load_dflash2(
+    void* handle,
+    const char* safetensors_path,
+    int32_t num_hidden_layers,
+    int32_t block_size,
+    int32_t hidden_size,
+    int32_t intermediate_size,
+    int32_t num_attention_heads,
+    int32_t num_key_value_heads,
+    int32_t head_dim,
+    int32_t sliding_window,
+    int32_t conv_kernel_size,
+    int32_t conv_group_size,
+    int32_t selector_rank,
+    int32_t selector_top_k,
+    int32_t vocab_size,
+    int32_t valid_vocab_size,
+    int32_t mask_token_id,
+    int32_t max_position_embeddings,
+    float rope_theta,
+    float rms_norm_eps,
+    float final_logit_softcapping,
+    bool is_causal,
+    const int32_t* target_layer_ids,
+    size_t target_layer_count,
+    uint8_t tap_adapter,
+    uint8_t quant,
+    uint64_t* out_resident_bytes,
+    char* error,
+    size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !safetensors_path || !*safetensors_path ||
+            !target_layer_ids || target_layer_count == 0) {
+            throw std::invalid_argument("invalid DFlash2 model load arguments");
+        }
+        auto& model = *static_cast<vf::Model*>(handle);
+        if (model.dflash2_model) {
+            throw std::logic_error("external DFlash2 draft is already loaded");
+        }
+        if (model.glm || model.deepseek || model.bailing || model.inkling2 || model.ernie55) {
+            throw std::invalid_argument(
+                "external DFlash2 drafting supports only Qwen4, Flash-Next, and Qwen3.8-27B");
+        }
+        if (tap_adapter > static_cast<uint8_t>(vf::dflash2::TapAdapter::InklingUnrolled)) {
+            throw std::invalid_argument("invalid DFlash2 tap adapter");
+        }
+        if (quant > static_cast<uint8_t>(vf::dflash2::DraftQuant::Q4)) {
+            throw std::invalid_argument("invalid DFlash2 quantization mode");
+        }
+        vf::dflash2::DFlash2Config cfg;
+        cfg.num_hidden_layers = num_hidden_layers;
+        cfg.block_size = block_size;
+        cfg.hidden_size = hidden_size;
+        cfg.intermediate_size = intermediate_size;
+        cfg.num_attention_heads = num_attention_heads;
+        cfg.num_key_value_heads = num_key_value_heads;
+        cfg.head_dim = head_dim;
+        cfg.sliding_window = sliding_window;
+        cfg.conv_kernel_size = conv_kernel_size;
+        cfg.conv_group_size = conv_group_size;
+        cfg.selector_rank = selector_rank;
+        cfg.selector_top_k = selector_top_k;
+        cfg.vocab_size = vocab_size;
+        cfg.valid_vocab_size = valid_vocab_size;
+        cfg.mask_token_id = mask_token_id;
+        cfg.max_position_embeddings = max_position_embeddings;
+        cfg.rope_theta = rope_theta;
+        cfg.rms_norm_eps = rms_norm_eps;
+        cfg.final_logit_softcapping = final_logit_softcapping;
+        cfg.is_causal = is_causal;
+        cfg.tap_adapter = static_cast<vf::dflash2::TapAdapter>(tap_adapter);
+        cfg.target_layer_ids.assign(target_layer_ids, target_layer_ids + target_layer_count);
+        cfg.validate();
+
+        const int num_layers = static_cast<int>(model.layers.size());
+        if (model.dense_27b) {
+            if (cfg.tap_adapter != vf::dflash2::TapAdapter::SingleStreamPostLayer) {
+                throw std::invalid_argument("Qwen3.8-27B DFlash2 requires SingleStreamPostLayer tap adapter");
+            }
+            if (cfg.hidden_size != vf::qwen35::hidden_size) {
+                throw std::invalid_argument("DFlash2 hidden_size does not match Qwen3.8-27B");
+            }
+            const auto& embed_w = model.weights.get(std::string(vf::embedding_name) + ".weight");
+            const auto& head_w = model.weights.get(std::string(vf::head_name) + ".weight");
+            if (embed_w.ndim() != 2 || head_w.ndim() != 2 ||
+                cfg.vocab_size != embed_w.shape(0) || cfg.vocab_size != head_w.shape(0)) {
+                throw std::invalid_argument("DFlash2 vocab_size does not match Qwen3.8-27B");
+            }
+            if (!vf::valid_qwen27_vocab_hidden(model.weights, std::string(vf::embedding_name), embed_w,
+                                               cfg.vocab_size, cfg.hidden_size, true) ||
+                !vf::valid_qwen27_vocab_hidden(model.weights, std::string(vf::head_name), head_w,
+                                               cfg.vocab_size, cfg.hidden_size, false)) {
+                throw std::invalid_argument("DFlash2 target and draft hidden sizes differ");
+            }
+            for (int lid : cfg.target_layer_ids) {
+                if (lid < 0 || lid >= num_layers) {
+                    throw std::invalid_argument("DFlash2 target_layer_id exceeds Qwen3.8-27B layers");
+                }
+            }
+        } else {
+            if (cfg.tap_adapter != vf::dflash2::TapAdapter::NextLayerHcAttnMixed) {
+                throw std::invalid_argument("Qwen4/Flash-Next DFlash2 requires NextLayerHcAttnMixed tap adapter");
+            }
+            if (cfg.hidden_size != model.flash_geom.hidden_size) {
+                throw std::invalid_argument("DFlash2 hidden_size does not match Flash trunk");
+            }
+            if (cfg.vocab_size != vf::vocabulary) {
+                throw std::invalid_argument("DFlash2 vocab_size does not match Flash trunk");
+            }
+            for (int lid : cfg.target_layer_ids) {
+                if (lid < 0 || lid + 1 >= num_layers) {
+                    throw std::invalid_argument("DFlash2 target_layer_id + 1 exceeds Flash trunk layers");
+                }
+            }
+        }
+
+        auto [tensors, _meta] = vf::mx::load_safetensors(safetensors_path);
+        auto dmodel = std::make_shared<const vf::dflash2::DFlash2Model>(
+            vf::dflash2::DFlash2Model::load(cfg, tensors, static_cast<vf::dflash2::DraftQuant>(quant)));
+        if (model.dense_27b) {
+            std::vector<vf::Qwen27DFlash2Driver::Layer> q27_layers;
+            q27_layers.reserve(model.layers.size());
+            for (const auto& layer : model.layers) {
+                q27_layers.push_back({layer.prefix, layer.linear});
+            }
+            model.dflash2_qwen27_layers = std::move(q27_layers);
+        }
+        model.dflash2_model = std::move(dmodel);
+        if (out_resident_bytes) {
+            *out_resident_bytes = static_cast<uint64_t>(model.dflash2_model->weights.resident_bytes());
+        }
+    });
+}
+
+extern "C" int vf_text_session_dflash2_enable(void* handle, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle) {
+            throw std::invalid_argument("invalid DFlash2 session handle");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        const auto& model = session.model;
+        if (!model.dflash2_model) {
+            throw std::invalid_argument("model was loaded without external DFlash2 draft");
+        }
+        if (model.glm || session.deepseek || session.bailing || session.inkling2 || session.ernie55) {
+            throw std::invalid_argument("external DFlash2 drafting does not support this model family");
+        }
+        if (model.dense_27b) {
+            session.attach_qwen27_dflash2(model.dflash2_model);
+        } else {
+            session.attach_flash_dflash2(model.dflash2_model);
+        }
+    });
+}
+
+extern "C" int vf_text_session_dflash2_set_expected_prompt_tokens(
+    void* handle, uint32_t expected_tokens, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle) {
+            throw std::invalid_argument("invalid DFlash2 session handle");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        const int total = expected_tokens > 0 ? static_cast<int>(expected_tokens) : 0;
+        if (session.flash_dflash2 && session.flash_dflash2->valid) {
+            session.flash_dflash2->set_expected_prompt_tokens(total);
+            return;
+        }
+        if (session.qwen27_dflash2 && session.qwen27_dflash2->valid) {
+            session.qwen27_dflash2->set_expected_prompt_tokens(total);
+            return;
+        }
+        throw std::logic_error("DFlash2 session is not active");
+    });
+}
+
+extern "C" int vf_text_session_dflash2_propose(
+    void* handle, uint32_t anchor_token, int32_t position, bool* out_armed,
+    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle) {
+            throw std::invalid_argument("invalid DFlash2 propose handle");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        vf::precision::Scope scope(vf::call_context(&session.model, vf::precision::exact,
+                                                    vf::precision::Phase::decode, nullptr, 0));
+        const bool armed = session.model.dense_27b
+            ? vf::propose_qwen27_dflash2(session, anchor_token, position)
+            : vf::propose_flash_dflash2(session, anchor_token, position);
+        if (out_armed) {
+            *out_armed = armed;
+        }
+    });
+}
+
+extern "C" int vf_text_session_dflash2_verify_step(
+    void* handle, uint32_t tok0, int32_t position, uint32_t remaining_budget,
+    uint32_t* out_tokens, size_t out_capacity, size_t* out_count, bool* out_next_armed,
+    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !out_tokens || !out_count || out_capacity == 0 || remaining_budget == 0) {
+            throw std::invalid_argument("invalid DFlash2 verify step arguments");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        vf::precision::Scope scope(vf::call_context(&session.model, vf::precision::exact,
+                                                    vf::precision::Phase::decode, nullptr, 0));
+        std::vector<uint32_t> committed;
+        bool next_armed = false;
+        if (session.model.dense_27b) {
+            vf::verify_qwen27_dflash2_step(session, tok0, position, static_cast<int>(remaining_budget),
+                                           committed, &next_armed);
+        } else {
+            vf::verify_flash_dflash2_step(session, tok0, position, static_cast<int>(remaining_budget),
+                                          committed);
+            const int32_t next_pos = position + static_cast<int32_t>(committed.size());
+            next_armed = session.flash_dflash2 && session.flash_dflash2->has_pending_draft(next_pos);
+        }
+        if (committed.size() > out_capacity) {
+            throw std::runtime_error("DFlash2 verify output exceeds caller buffer");
+        }
+        std::copy(committed.begin(), committed.end(), out_tokens);
+        *out_count = committed.size();
+        if (out_next_armed) {
+            *out_next_armed = next_armed;
+        }
+    });
+}
+
+extern "C" int vf_text_dflash2_verify_qwen27_batch(
+    const vf::DFlash2BatchLane* lanes, size_t count, vf::DFlash2BatchStep* steps,
+    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto* model = lanes && count > 0 && lanes[0].session ? &lanes[0].session->model : nullptr;
+        vf::precision::Scope scope(vf::call_context(model, vf::precision::exact,
+                                                    vf::precision::Phase::decode, nullptr, 0));
+        vf::verify_qwen27_dflash2_lanes({lanes, count}, {steps, count});
+    });
+}
+
+extern "C" void vf_text_session_dflash2_stats(const void* handle, uint64_t* out) noexcept {
+    if (!handle || !out) {
+        return;
+    }
+    const auto& session = *static_cast<const vf::Session*>(handle);
+    std::fill_n(out, 5, 0);
+    if (session.flash_dflash2) {
+        const auto& s = session.flash_dflash2->stats;
+        out[0] = s.verify_steps;
+        out[1] = s.draft_tokens;
+        out[2] = s.accepted;
+        out[3] = s.committed;
+        out[4] = s.sentinel_disabled_steps;
+        return;
+    }
+    if (session.qwen27_dflash2) {
+        const auto& s = session.qwen27_dflash2->stats;
+        out[0] = s.verify_steps;
+        out[1] = s.draft_tokens;
+        out[2] = s.accepted;
+        out[3] = s.committed;
+        out[4] = s.sentinel_disabled_steps;
+    }
+}
+
+extern "C" bool vf_text_model_has_dflash2(const void* handle) noexcept {
+    if (!handle) {
+        return false;
+    }
+    return static_cast<const vf::Model*>(handle)->dflash2_model != nullptr;
+}
+
+extern "C" bool vf_text_session_dflash2_active(const void* handle) noexcept {
+    if (!handle) {
+        return false;
+    }
+    const auto& session = *static_cast<const vf::Session*>(handle);
+    return (session.flash_dflash2 && session.flash_dflash2->valid) ||
+           (session.qwen27_dflash2 && session.qwen27_dflash2->valid);
+}
+
+extern "C" bool vf_text_session_dflash2_has_draft(const void* handle, int32_t position) noexcept {
+    if (!handle) {
+        return false;
+    }
+    const auto& session = *static_cast<const vf::Session*>(handle);
+    return (session.flash_dflash2 && session.flash_dflash2->has_pending_draft(position)) ||
+           (session.qwen27_dflash2 && session.qwen27_dflash2->has_pending_draft(position));
+}
+
 // Flash MTP process totals: drafts, verify_steps, accepted, committed, folded_rows,
 // draft_rows, checked_steps; decode QSA: top-k selector rows, FP32 index mirror builds,
 // mirrored rows converted.
@@ -7643,6 +8294,10 @@ extern "C" int vf_text_session_snapshot_import(
             if (session.flash_dflash2) {
                 session.flash_dflash2->reset();
                 session.flash_dflash2->state.next_pos = static_cast<int>(length);
+            }
+            if (session.qwen27_dflash2) {
+                session.qwen27_dflash2->reset();
+                session.qwen27_dflash2->state.next_pos = static_cast<int>(length);
             }
         } catch (...) {
             session.reset();

@@ -38,6 +38,29 @@ impl DraftQuant {
             Self::Q4 => "oq4_g64_bf16_codebooks",
         }
     }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Bf16 => 0,
+            Self::Q8 => 1,
+            Self::Q4 => 2,
+        }
+    }
+}
+
+impl std::str::FromStr for DraftQuant {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "bfloat16" => Ok(Self::Bf16),
+            "q8" | "8" => Ok(Self::Q8),
+            "q4" | "oq4" | "4" => Ok(Self::Q4),
+            other => Err(format!(
+                "invalid --draft-quant `{other}` (expected q4, q8, or bf16)"
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +69,17 @@ pub enum TapAdapter {
     NextLayerHcAttnMixed,
     PostLayerHcMean4,
     InklingUnrolled,
+}
+
+impl TapAdapter {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::SingleStreamPostLayer => 0,
+            Self::NextLayerHcAttnMixed => 1,
+            Self::PostLayerHcMean4 => 2,
+            Self::InklingUnrolled => 3,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +208,40 @@ impl DFlash2Config {
                 .ok_or_else(|| "DFlash2 config `is_causal` must be boolean".to_string())?,
         };
 
+        for key in ["rope_parameters", "rope_scaling"] {
+            if let Some(rope_type) = get_field(key)
+                .and_then(|o| o.get("rope_type"))
+                .filter(|v| !v.is_null())
+            {
+                match rope_type.as_str() {
+                    Some("default" | "none") => {}
+                    _ => {
+                        return Err(format!(
+                            "DFlash2 config unsupported `{key}.rope_type`: {rope_type}"
+                        ));
+                    }
+                }
+            }
+        }
+        let rope_theta_val = get_field("rope_theta")
+            .or_else(|| {
+                get_field("rope_parameters")
+                    .and_then(|o| o.get("rope_theta"))
+                    .filter(|v| !v.is_null())
+            })
+            .or_else(|| {
+                get_field("rope_scaling")
+                    .and_then(|o| o.get("rope_theta"))
+                    .filter(|v| !v.is_null())
+            });
+        let rope_theta = match rope_theta_val {
+            None => return Err("DFlash2 config missing `rope_theta`".to_string()),
+            Some(v) => v
+                .as_f64()
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .ok_or_else(|| "DFlash2 config invalid float `rope_theta`".to_string())?,
+        };
+
         let cfg = Self {
             architecture,
             num_hidden_layers: req_usize("num_hidden_layers")?,
@@ -191,7 +259,7 @@ impl DFlash2Config {
             vocab_size: req_usize("vocab_size")?,
             valid_vocab_size,
             mask_token_id: req_usize("mask_token_id")?,
-            rope_theta: opt_f64("rope_theta", 10_000.0)?,
+            rope_theta,
             rms_norm_eps: opt_f64("rms_norm_eps", 1e-6)?,
             max_position_embeddings: opt_usize("max_position_embeddings", 1_048_576)?,
             is_causal,
@@ -277,6 +345,8 @@ pub struct DraftMemoryBudget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExternalDraftReceipt {
     pub enabled: bool,
+    #[serde(default = "default_external_draft_kind")]
+    pub kind: String,
     pub architecture: String,
     pub repo_or_path: String,
     pub safetensors_sha256: String,
@@ -286,12 +356,79 @@ pub struct ExternalDraftReceipt {
     pub resident_bytes: u64,
     pub block_size: usize,
     pub verify_steps: u64,
+    #[serde(default)]
+    pub draft_tokens: u64,
+    #[serde(default)]
+    pub accepted: u64,
     pub committed_tokens: u64,
     pub mean_acceptance_length: f64,
+    #[serde(default)]
+    pub sentinel_disabled_steps: u64,
     pub lossless_mode: String,
     pub output_tokens_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_output_tokens_sha256: Option<String>,
+}
+
+fn default_external_draft_kind() -> String {
+    "dflash2".to_string()
+}
+
+pub fn hash_output_tokens_sha256(tokens: &[u32]) -> String {
+    let mut hasher = Sha256::new();
+    for &token in tokens {
+        hasher.update(&token.to_le_bytes());
+    }
+    hex_sha256(&hasher.finalize())
+}
+
+impl ExternalDraftReceipt {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_run(
+        manifest: &DFlash2Manifest,
+        quant: DraftQuant,
+        resident_bytes: u64,
+        verify_steps: u64,
+        draft_tokens: u64,
+        accepted: u64,
+        _committed_tokens: u64,
+        sentinel_disabled_steps: u64,
+        output_tokens: &[u32],
+    ) -> Self {
+        // Verify steps commit `1 + accepted_in_step`, whereas sentinel fallback emits plain rows.
+        // Keep `committed_tokens` scoped to verify steps so conservation bounds hold cleanly.
+        let reported_committed = if verify_steps > 0 {
+            verify_steps.saturating_add(accepted)
+        } else {
+            0
+        };
+        let mean_acceptance_length = if verify_steps > 0 {
+            (reported_committed as f64) / (verify_steps as f64)
+        } else {
+            0.0
+        };
+        Self {
+            enabled: true,
+            kind: default_external_draft_kind(),
+            architecture: manifest.config.architecture.clone(),
+            repo_or_path: manifest.dir.display().to_string(),
+            safetensors_sha256: manifest.safetensors_sha256.clone().unwrap_or_default(),
+            license_spdx: manifest.license_spdx.clone(),
+            disk_bytes: manifest.disk_bytes,
+            resident_quant: quant.receipt_tag().to_string(),
+            resident_bytes,
+            block_size: manifest.config.block_size,
+            verify_steps,
+            draft_tokens,
+            accepted,
+            committed_tokens: reported_committed,
+            mean_acceptance_length,
+            sentinel_disabled_steps,
+            lossless_mode: "greedy_0ulp_certified".to_string(),
+            output_tokens_sha256: hash_output_tokens_sha256(output_tokens),
+            baseline_output_tokens_sha256: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -679,8 +816,50 @@ fn validate_safetensors_topology(
     Ok(expected.len())
 }
 
+#[cfg(target_os = "macos")]
+struct FileSha256 {
+    ctx: [u32; 26],
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn CC_SHA256_Init(c: *mut u32) -> i32;
+    fn CC_SHA256_Update(c: *mut u32, data: *const core::ffi::c_void, len: u32) -> i32;
+    fn CC_SHA256_Final(md: *mut u8, c: *mut u32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+impl FileSha256 {
+    fn new() -> Self {
+        let mut ctx = [0u32; 26];
+        unsafe { CC_SHA256_Init(ctx.as_mut_ptr()) };
+        Self { ctx }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        for chunk in data.chunks(u32::MAX as usize) {
+            unsafe {
+                CC_SHA256_Update(
+                    self.ctx.as_mut_ptr(),
+                    chunk.as_ptr().cast(),
+                    chunk.len() as u32,
+                );
+            }
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        unsafe { CC_SHA256_Final(out.as_mut_ptr(), self.ctx.as_mut_ptr()) };
+        out
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+type FileSha256 = Sha256;
+
 fn sha256_opened_file_hex(file: &File, expected_bytes: u64, path: &Path) -> Result<String, String> {
-    let mut hasher = Sha256::new();
+    let mut hasher = FileSha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     let mut total = 0u64;
     loop {
@@ -780,7 +959,7 @@ pub fn check_target_compatibility(
         return Ok(TapAdapter::InklingUnrolled);
     }
     if target.hc_streams > 1 {
-        if draft.is_causal || matches!(target.model_type.as_str(), "qwen4_exp" | "glm5_next") {
+        if draft.is_causal || matches!(target.model_type.as_str(), "qwen4_exp" | "qwen4_moe" | "glm5_next") {
             for &lid in &draft.target_layer_ids {
                 if lid + 1 >= tap_limit {
                     return Err(format!(
@@ -1197,6 +1376,7 @@ mod tests {
     fn external_draft_receipt_json_roundtrip() {
         let receipt = ExternalDraftReceipt {
             enabled: true,
+            kind: "dflash2".into(),
             architecture: "DFlash2DraftModel".into(),
             repo_or_path: "example/Qwen3.8-27B-DFlash2".into(),
             safetensors_sha256: "a".repeat(64),
@@ -1206,19 +1386,143 @@ mod tests {
             resident_bytes: 1_307_516_928,
             block_size: 8,
             verify_steps: 1024,
+            draft_tokens: 7168,
+            accepted: 3894,
             committed_tokens: 4918,
-            mean_acceptance_length: 4.8027,
+            mean_acceptance_length: 4918.0 / 1024.0,
+            sentinel_disabled_steps: 0,
             lossless_mode: "greedy_0ulp_certified".into(),
-            output_tokens_sha256: "b".repeat(64),
-            baseline_output_tokens_sha256: Some("b".repeat(64)),
+            output_tokens_sha256: hash_output_tokens_sha256(&[10, 20, 30]),
+            baseline_output_tokens_sha256: Some(hash_output_tokens_sha256(&[10, 20, 30])),
         };
         let encoded = serde_json::to_string(&receipt).unwrap();
         let decoded: ExternalDraftReceipt = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, receipt);
 
         let mut old_val = serde_json::to_value(&receipt).unwrap();
-        old_val.as_object_mut().unwrap().remove("baseline_output_tokens_sha256");
+        let obj = old_val.as_object_mut().unwrap();
+        obj.remove("baseline_output_tokens_sha256");
+        obj.remove("kind");
+        obj.remove("draft_tokens");
+        obj.remove("accepted");
+        obj.remove("sentinel_disabled_steps");
         let compat: ExternalDraftReceipt = serde_json::from_value(old_val).unwrap();
         assert_eq!(compat.baseline_output_tokens_sha256, None);
+        assert_eq!(compat.kind, "dflash2");
+        assert_eq!(compat.draft_tokens, 0);
+        assert_eq!(compat.accepted, 0);
+        assert_eq!(compat.sentinel_disabled_steps, 0);
+    }
+
+    #[test]
+    fn draft_quant_parse_and_u8_encodings() {
+        assert_eq!("q4".parse::<DraftQuant>(), Ok(DraftQuant::Q4));
+        assert_eq!("oq4".parse::<DraftQuant>(), Ok(DraftQuant::Q4));
+        assert_eq!("Q8".parse::<DraftQuant>(), Ok(DraftQuant::Q8));
+        assert_eq!("bf16".parse::<DraftQuant>(), Ok(DraftQuant::Bf16));
+        assert!("fp16".parse::<DraftQuant>().is_err());
+        assert_eq!(DraftQuant::Bf16.as_u8(), 0);
+        assert_eq!(DraftQuant::Q8.as_u8(), 1);
+        assert_eq!(DraftQuant::Q4.as_u8(), 2);
+        assert_eq!(TapAdapter::SingleStreamPostLayer.as_u8(), 0);
+        assert_eq!(TapAdapter::NextLayerHcAttnMixed.as_u8(), 1);
+    }
+
+    #[test]
+    fn parses_nested_rope_parameters_and_dflash_config() {
+        let nested_cfg = json!({
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 5,
+            "block_size": 8,
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "num_attention_heads": 40,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "sliding_window": 2048,
+            "vocab_size": 248320,
+            "rope_parameters": {
+                "rope_theta": 10000000,
+                "rope_type": "default"
+            },
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1048576,
+            "dflash_config": {
+                "mask_token_id": 248071,
+                "target_layer_ids": [1, 13, 25, 37, 49],
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "is_causal": false
+            }
+        });
+        let parsed = DFlash2Config::from_json(&nested_cfg).unwrap();
+        assert_eq!(parsed.rope_theta, 10_000_000.0);
+        assert_eq!(parsed.mask_token_id, 248071);
+        assert_eq!(parsed.target_layer_ids, vec![1, 13, 25, 37, 49]);
+        assert!(!parsed.is_causal);
+
+        let mut scaling_cfg = nested_cfg.clone();
+        scaling_cfg.as_object_mut().unwrap().remove("rope_parameters");
+        scaling_cfg["rope_scaling"] = json!({"rope_theta": 5_000_000.0, "rope_type": "none"});
+        assert_eq!(DFlash2Config::from_json(&scaling_cfg).unwrap().rope_theta, 5_000_000.0);
+
+        let mut missing_cfg = scaling_cfg.clone();
+        missing_cfg.as_object_mut().unwrap().remove("rope_scaling");
+        assert!(DFlash2Config::from_json(&missing_cfg).is_err());
+
+        let mut bad_rope_type = nested_cfg.clone();
+        bad_rope_type["rope_parameters"]["rope_type"] = json!("yarn");
+        assert!(DFlash2Config::from_json(&bad_rope_type).is_err());
+
+        let mut bad_scaling_type = scaling_cfg;
+        bad_scaling_type["rope_scaling"]["rope_type"] = json!("linear");
+        assert!(DFlash2Config::from_json(&bad_scaling_type).is_err());
+
+        let mut bad_cfg = nested_cfg;
+        bad_cfg["rope_parameters"]["rope_theta"] = json!(0.0);
+        assert!(DFlash2Config::from_json(&bad_cfg).is_err());
+    }
+
+    #[test]
+    fn sha256_file_hex_matches_software_sha256() {
+        let dir = temp_dir("sha256-hw");
+        let path = dir.join("payload.bin");
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 137)).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+
+        let mut sw = Sha256::new();
+        sw.update(&payload);
+        let expected = hex_sha256(&sw.finalize());
+        assert_eq!(sha256_file_hex(&path).unwrap(), expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn external_draft_receipt_zero_verify_steps_enforces_zero_committed() {
+        let dir = temp_dir("receipt-zero");
+        let cfg_val = mini_config_json();
+        let cfg = DFlash2Config::from_json(&cfg_val).unwrap();
+        fs::write(dir.join("config.json"), serde_json::to_vec(&cfg_val).unwrap()).unwrap();
+        fs::write(dir.join("LICENSE"), "Apache License\nVersion 2.0\n").unwrap();
+        write_synthetic_safetensors(&dir.join("model.safetensors"), &cfg, None, None, None);
+        let manifest = load_and_validate_manifest(&dir, true).unwrap();
+
+        let receipt = ExternalDraftReceipt::from_run(
+            &manifest,
+            DraftQuant::Q4,
+            1_000_000,
+            0,
+            0,
+            0,
+            9,
+            3,
+            &[1, 2, 3],
+        );
+        assert_eq!(receipt.verify_steps, 0);
+        assert_eq!(receipt.committed_tokens, 0);
+        assert_eq!(receipt.mean_acceptance_length, 0.0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

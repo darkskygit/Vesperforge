@@ -44,6 +44,8 @@ pub struct Options {
     pub glm_sparse_nax: bool,
     pub mtp: bool,
     pub no_mtp: bool,
+    pub draft_model: Option<PathBuf>,
+    pub draft_quant: Option<vesperforge::dflash2::DraftQuant>,
     pub stream: bool,
     pub precision: PrecisionMode,
     pub sentinel: SentinelMode,
@@ -428,6 +430,7 @@ impl DecodeShare {
 
 struct Lane<'model> {
     id: String,
+    admit_seq: u64,
     warmup: bool,
     /// Mode the request asked for (or the CLI default).
     requested: PrecisionMode,
@@ -483,6 +486,7 @@ fn admit<'model>(
     mut request: Request,
     default_limit: usize,
     admitted_at: Duration,
+    admit_seq: u64,
     (requested, mode): (PrecisionMode, PrecisionMode),
     max_width: usize,
     think: (Option<u32>, Option<u32>),
@@ -570,12 +574,20 @@ fn admit<'model>(
 
     let context = batch_context(input_tokens, limit).ok_or("context_limit")?;
     let mut session = model.session(context).map_err(|_| "context_limit")?;
-    let plan = text_engine::lane_plan(model.kind(), model.mtp_loaded(), mode, context, max_width);
+    let plan = text_engine::lane_plan(
+        model.kind(),
+        model.mtp_loaded() || model.dflash2_loaded(),
+        mode,
+        context,
+        max_width,
+    );
     session.set_precision_mode(mode);
     session.set_plan(plan).map_err(|_| "precision_plan")?;
     // An MTP verification whose row 0 is terminal commits only row 0 (the S1 frontier).
     session.set_stop_ids(&terminal);
-    if !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
+    if model.dflash2_loaded() && !special && plan.is_exact() {
+        session.enable_dflash2().map_err(|_| "dflash2")?;
+    } else if !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
         && text_engine::lane_mtp(model.mtp_loaded(), plan, !special)
     {
         session.enable_mtp().map_err(|_| "mtp")?;
@@ -585,6 +597,7 @@ fn admit<'model>(
         .map_err(|_| "prompt_tokens")?;
     Ok(Lane {
         id: request.id,
+        admit_seq,
         warmup: request.warmup,
         requested,
         mode,
@@ -656,6 +669,12 @@ struct Stats {
     deepseek_dspark_accepted: u64,
     deepseek_dspark_committed: u64,
     deepseek_dspark_copy_short_circuits: u64,
+    dflash2_verify_steps: u64,
+    dflash2_draft_tokens: u64,
+    dflash2_accepted: u64,
+    dflash2_committed: u64,
+    dflash2_sentinel_disabled_steps: u64,
+    dflash2_output_streams: Vec<(u64, Vec<u32>)>,
 }
 
 impl Stats {
@@ -754,6 +773,7 @@ struct Run<'a, 'model> {
     observe_seeds: bool,
     glm_terminal_requires_eos: bool,
     started: Instant,
+    next_admit_seq: u64,
     stats: Stats,
     sentinel: Sentinel,
     rotation: Rotation,
@@ -825,6 +845,7 @@ impl<'a, 'model> Run<'a, 'model> {
     ) -> CliResult<()> {
         let Lane {
             id,
+            admit_seq,
             warmup,
             requested,
             mode,
@@ -865,6 +886,15 @@ impl<'a, 'model> Run<'a, 'model> {
             self.stats.deepseek_dspark_accepted += dsv_dspark.accepted;
             self.stats.deepseek_dspark_committed += dsv_dspark.committed;
             self.stats.deepseek_dspark_copy_short_circuits += dsv_dspark.copy_short_circuits;
+            if session.model().dflash2_loaded() {
+                let df = session.dflash2_stats();
+                self.stats.dflash2_verify_steps += df.verify_steps;
+                self.stats.dflash2_draft_tokens += df.draft_tokens;
+                self.stats.dflash2_accepted += df.accepted;
+                self.stats.dflash2_committed += df.committed;
+                self.stats.dflash2_sentinel_disabled_steps += df.sentinel_disabled_steps;
+                self.stats.dflash2_output_streams.push((admit_seq, generation.ids.clone()));
+            }
         }
         self.retire(session);
         let (first_token_s, last_token_s) = if let Some((first, last)) = token_window {
@@ -1245,6 +1275,42 @@ fn decode_tick<'model>(
     for slot in sampled {
         decode_sampled(slots, slot, run)?;
     }
+    if model.dflash2_loaded() && plan.is_exact() && !run.observe_margins {
+        let mut plain = Vec::new();
+        let mut dflash = Vec::new();
+        for slot in ready {
+            let lane = slots[slot].as_ref().expect("ready slot");
+            let remaining = lane.generation.limit - lane.generation.ids.len();
+            if remaining >= 2 && lane.session.dflash2_active() {
+                dflash.push(slot);
+            } else {
+                plain.push(slot);
+            }
+        }
+        if model.kind() == precision::ModelKind::Qwen27 {
+            let mut batch_ready = Vec::new();
+            let mut fallback = Vec::new();
+            for slot in dflash {
+                let lane = slots[slot].as_ref().expect("ready slot");
+                if lane.session.dflash2_has_draft() {
+                    batch_ready.push(slot);
+                } else {
+                    fallback.push(slot);
+                }
+            }
+            for chunk in batch_ready.chunks(4) {
+                decode_dflash2_qwen27_batch(model, slots, chunk, run)?;
+            }
+            for slot in fallback {
+                decode_dflash2_step(slots, slot, run)?;
+            }
+        } else {
+            for slot in dflash {
+                decode_dflash2_step(slots, slot, run)?;
+            }
+        }
+        ready = plain;
+    }
     if text_engine::lane_mtp(model.mtp_loaded(), plan, !run.observe_margins)
         && (model.kind() != precision::ModelKind::Bailing || ready.len() == 1)
     {
@@ -1293,6 +1359,100 @@ fn decode_tick<'model>(
         ready = rest;
     }
     Ok(true)
+}
+
+fn decode_dflash2_qwen27_batch<'model>(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'model>>],
+    ready: &[usize],
+    run: &mut Run<'_, 'model>,
+) -> CliResult<()> {
+    let mut batch_slots = Vec::with_capacity(ready.len());
+    let mut inputs = Vec::with_capacity(ready.len());
+    for (slot, lane) in slots.iter_mut().enumerate() {
+        if !ready.contains(&slot) {
+            continue;
+        }
+        let lane = lane.as_mut().expect("ready slot");
+        let token = *lane.generation.ids.last().expect("decode input token");
+        let remaining = lane.generation.limit - lane.generation.ids.len();
+        batch_slots.push(slot);
+        inputs.push((&mut lane.session, token, remaining));
+    }
+    let width = inputs.len();
+    if width == 0 {
+        return Ok(());
+    }
+    let start = Instant::now();
+    let result = model.dflash2_verify_qwen27_batch(&mut inputs);
+    drop(inputs);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    match result {
+        Ok(steps) => {
+            let timed = batch_slots
+                .iter()
+                .any(|&slot| !slots[slot].as_ref().expect("ready slot").warmup);
+            run.stats.record_decode(width, elapsed, timed);
+            for (&slot, step) in batch_slots.iter().zip(steps) {
+                if step.nonfinite {
+                    let lane = slots[slot].take().expect("ready slot");
+                    run.fail_lane(lane, "decode")?;
+                    continue;
+                }
+                let lane = slots[slot].as_mut().expect("ready slot");
+                lane.record_decode(width, elapsed);
+                let warmup = lane.warmup;
+                for &token in step.committed() {
+                    run.stats.record_token(warmup);
+                    run.accept(slots, slot, token, None, finished - run.started)?;
+                    if slots[slot].is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            for &slot in &batch_slots {
+                let lane = slots[slot].take().expect("ready slot");
+                run.fail_lane(lane, "decode")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_dflash2_step<'model>(
+    slots: &mut [Option<Lane<'model>>],
+    slot: usize,
+    run: &mut Run<'_, 'model>,
+) -> CliResult<()> {
+    let lane = slots[slot].as_mut().expect("ready slot");
+    let token = *lane.generation.ids.last().expect("decode input token");
+    let remaining = lane.generation.limit - lane.generation.ids.len();
+    let start = Instant::now();
+    let result = lane.session.dflash2_verify_step(token, remaining);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    match result {
+        Ok(step) => {
+            lane.record_decode(1, elapsed);
+            let warmup = lane.warmup;
+            run.stats.record_decode(1, elapsed, !warmup);
+            for &token in step.committed() {
+                run.stats.record_token(warmup);
+                run.accept(slots, slot, token, None, finished - run.started)?;
+                if slots[slot].is_none() {
+                    break;
+                }
+            }
+        }
+        Err(_) => {
+            let lane = slots[slot].take().expect("ready slot");
+            run.fail_lane(lane, "decode")?;
+        }
+    }
+    Ok(())
 }
 
 fn decode_mtp_batch<'model>(
@@ -1564,6 +1724,7 @@ fn prefill_tick<'model>(
             lane.prefill_chunks.push(chunk);
             if let Some((token, margin)) = seed {
                 run.accept(slots, slot, token, margin, finished - run.started)?;
+                arm_dflash2_after_prefill(slots, slot, token, run)?;
             }
         }
         Err(_) => {
@@ -1621,6 +1782,7 @@ fn prefill_cohort<'model>(
                 }
                 if let Some(token) = outcome.seed {
                     run.accept(slots, slot, token, None, ready_at)?;
+                    arm_dflash2_after_prefill(slots, slot, token, run)?;
                 }
             }
         }
@@ -1634,6 +1796,24 @@ fn prefill_cohort<'model>(
     run.stats.cohort_prefill_seconds += elapsed;
     run.stats.cohort_prefill_steps += 1;
     Ok(true)
+}
+
+fn arm_dflash2_after_prefill<'model>(
+    slots: &mut [Option<Lane<'model>>],
+    slot: usize,
+    seed: u32,
+    run: &mut Run<'_, 'model>,
+) -> CliResult<()> {
+    let needs_propose = slots[slot].as_ref().is_some_and(|lane| {
+        lane.session.dflash2_active() && lane.generation.limit - lane.generation.ids.len() >= 2
+    });
+    if needs_propose && let Some(lane) = slots[slot].as_mut()
+        && lane.session.dflash2_propose(seed).is_err()
+    {
+        let lane = slots[slot].take().expect("prefilling slot");
+        run.fail_lane(lane, "prefill")?;
+    }
+    Ok(())
 }
 
 const DEFAULT_DECODE_SLICE_MAX: usize = 256;
@@ -1986,14 +2166,37 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         &LoadPolicyInput {
             entry: Entry::Batch { streams: options.streams },
             precision: options.precision,
-            mtp: options.mtp,
-            no_mtp: options.no_mtp,
+            mtp: options.mtp && options.draft_model.is_none(),
+            no_mtp: options.no_mtp || options.draft_model.is_some(),
             glm_sparse_nax: options.glm_sparse_nax,
             comparison: comparison.is_some(),
         },
         &checkpoint,
         &EnvKnobs::from_env(),
     );
+    let draft_setup = if let Some(draft_dir) = &options.draft_model {
+        if options.precision == PrecisionMode::Fast {
+            return Err("--draft-model requires lossless exact or auto precision".into());
+        }
+        let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
+        let (target_kind, target_spec) = TextModel::probe_dflash2_target(&path)?;
+        if matches!(
+            target_kind,
+            precision::ModelKind::FlashNext | precision::ModelKind::Qwen4Moe35B
+        ) && options.streams > 1
+        {
+            return Err(
+                "--draft-model on Flash-Next or Qwen4 MoE currently requires --streams 1".into(),
+            );
+        }
+        vesperforge::dflash2::check_target_compatibility(&manifest.config, &target_spec)?;
+        let quant = options
+            .draft_quant
+            .unwrap_or(vesperforge::dflash2::DraftQuant::Q4);
+        Some((manifest, quant, target_spec))
+    } else {
+        None
+    };
     // Flash lossless MTP is on by default for one to four streams: W lanes verify their pairs
     // in one 2W-row trunk pass (M5 Ultra, Qwen4-35B-A3B 200K W=4: 210.2 tok/s with MTP vs
     // 178.9 batched one-row decode). VESPERFORGE_FLASH_MTP=0|1 decides explicitly.
@@ -2055,6 +2258,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if model.is_flash_next() {
         model.enable_flash_batch_defaults()?;
     }
+    let loaded_dflash2 = draft_setup
+        .map(|(manifest, quant, target_spec)| model.load_dflash2(manifest, quant, &target_spec))
+        .transpose()?;
     let moe_routes = model.flash_moe_routes()?;
     if let Some(routes) = &moe_routes {
         eprintln!("Flash MoE {routes}");
@@ -2077,6 +2283,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         comparison,
         token_sink,
         started,
+        next_admit_seq: 0,
         stats: Stats::default(),
         sentinel: Sentinel::new(options.sentinel),
         rotation: Rotation::default(),
@@ -2150,8 +2357,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 let requested = mode_of(&request);
                 let mode = scheduler::admitted_mode(requested, slots.iter().flatten().map(|lane| lane.mode));
                 match admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
-                            (requested, mode), options.streams, think) {
+                            run.next_admit_seq, (requested, mode), options.streams, think) {
                     Ok(lane) => {
+                        run.next_admit_seq += 1;
                         run.sentinel.count_request();
                         slots[slot] = Some(lane);
                         live += 1;
@@ -2266,6 +2474,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     unsafe { vf_qwen27_batch_modes(qwen_modes.as_mut_ptr()) };
     let mut prefill = [0u64; 8];
     unsafe { vf_qwen27_prefill_timing(prefill.as_mut_ptr()) };
+    run.stats.dflash2_output_streams.sort_by_key(|(seq, _)| *seq);
     let stats = &run.stats;
     let failed = stats.failed;
     let completed = stats.completed;
@@ -2520,6 +2729,24 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     }
     if let Some(memory) = glm_post_load_memory {
         summary["glm_post_load_memory"] = json!(memory);
+    }
+    if let Some(loaded) = &loaded_dflash2 {
+        let dflash2_output_tokens: Vec<u32> = stats
+            .dflash2_output_streams
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        summary["external_draft"] = json!(vesperforge::dflash2::ExternalDraftReceipt::from_run(
+            &loaded.manifest,
+            loaded.quant,
+            loaded.resident_bytes,
+            stats.dflash2_verify_steps,
+            stats.dflash2_draft_tokens,
+            stats.dflash2_accepted,
+            stats.dflash2_committed,
+            stats.dflash2_sentinel_disabled_steps,
+            &dflash2_output_tokens,
+        ));
     }
     // No session may outlive the model.
     let output = run.into_output();

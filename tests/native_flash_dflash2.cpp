@@ -17,12 +17,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -207,36 +209,8 @@ void build_qwen4_trunk_without_mtp(vf::Model& model, const Geo& g) {
     }
 }
 
-std::shared_ptr<DFlash2Model> make_synthetic_dflash2_model(
-    int hidden_size, int num_layers, int block_size, int sliding_window,
-    int vocab_size, std::vector<int> target_layers, DraftQuant quant, uint64_t seed) {
-    DFlash2Config cfg;
-    cfg.num_hidden_layers = num_layers;
-    cfg.block_size = block_size;
-    cfg.hidden_size = hidden_size;
-    cfg.intermediate_size = hidden_size;
-    cfg.num_attention_heads = std::max(4, hidden_size / 128);
-    cfg.num_key_value_heads = std::max(2, cfg.num_attention_heads / 4);
-    cfg.head_dim = hidden_size / cfg.num_attention_heads;
-    if (cfg.head_dim < 32 || (cfg.head_dim % 2) != 0) {
-        cfg.head_dim = 64;
-    }
-    cfg.sliding_window = sliding_window;
-    cfg.conv_kernel_size = 2;
-    cfg.conv_group_size = 16;
-    cfg.selector_rank = 32;
-    cfg.selector_top_k = 16;
-    cfg.vocab_size = vocab_size;
-    cfg.valid_vocab_size = vocab_size;
-    cfg.mask_token_id = 1;
-    cfg.rope_theta = 10000000.0f;
-    cfg.rms_norm_eps = 1e-6f;
-    cfg.max_position_embeddings = 1048576;
-    cfg.is_causal = true;
-    cfg.target_layer_ids = std::move(target_layers);
-    cfg.tap_adapter = TapAdapter::NextLayerHcAttnMixed;
-    cfg.validate();
-
+std::unordered_map<std::string, Array> make_synthetic_dflash2_tensors(
+    const DFlash2Config& cfg, uint64_t seed) {
     const int D = cfg.hidden_size;
     const int I = cfg.intermediate_size;
     auto pos_bf16 = [&](int size, uint64_t s) {
@@ -268,6 +242,47 @@ std::shared_ptr<DFlash2Model> make_synthetic_dflash2_model(
         t.emplace(p + "mlp.up_proj.weight", normal({I, D}, sb + 14, 0.08f));
         t.emplace(p + "mlp.down_proj.weight", normal({D, I}, sb + 15, 0.08f));
     }
+    return t;
+}
+
+DFlash2Config make_synthetic_dflash2_config(
+    int hidden_size, int num_layers, int block_size, int sliding_window,
+    int vocab_size, std::vector<int> target_layers) {
+    DFlash2Config cfg;
+    cfg.num_hidden_layers = num_layers;
+    cfg.block_size = block_size;
+    cfg.hidden_size = hidden_size;
+    cfg.intermediate_size = hidden_size;
+    cfg.num_attention_heads = std::max(4, hidden_size / 128);
+    cfg.num_key_value_heads = std::max(2, cfg.num_attention_heads / 4);
+    cfg.head_dim = hidden_size / cfg.num_attention_heads;
+    if (cfg.head_dim < 32 || (cfg.head_dim % 2) != 0) {
+        cfg.head_dim = 64;
+    }
+    cfg.sliding_window = sliding_window;
+    cfg.conv_kernel_size = 2;
+    cfg.conv_group_size = 16;
+    cfg.selector_rank = 32;
+    cfg.selector_top_k = 16;
+    cfg.vocab_size = vocab_size;
+    cfg.valid_vocab_size = vocab_size;
+    cfg.mask_token_id = 1;
+    cfg.rope_theta = 10000000.0f;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.max_position_embeddings = 1048576;
+    cfg.is_causal = true;
+    cfg.target_layer_ids = std::move(target_layers);
+    cfg.tap_adapter = TapAdapter::NextLayerHcAttnMixed;
+    cfg.validate();
+    return cfg;
+}
+
+std::shared_ptr<DFlash2Model> make_synthetic_dflash2_model(
+    int hidden_size, int num_layers, int block_size, int sliding_window,
+    int vocab_size, std::vector<int> target_layers, DraftQuant quant, uint64_t seed) {
+    const auto cfg = make_synthetic_dflash2_config(
+        hidden_size, num_layers, block_size, sliding_window, vocab_size, std::move(target_layers));
+    const auto t = make_synthetic_dflash2_tensors(cfg, seed);
     return std::make_shared<DFlash2Model>(DFlash2Model::load(cfg, t, quant));
 }
 
@@ -1086,6 +1101,164 @@ void test_qwen4_e2e_verify_and_bit_exact_parity(vf::Model& model,
     std::cout << "[PASS] test_qwen4_e2e_verify_and_bit_exact_parity\n";
 }
 
+void test_dflash2_c_ffi_smoke(void* model_handle) {
+    auto& shared_model = *static_cast<vf::Model*>(model_handle);
+    const auto cfg = make_synthetic_dflash2_config(
+        qwen4_geo.hidden, 2, 8, 2048, vf::vocabulary, {0, 1, 2});
+    const auto tensors = make_synthetic_dflash2_tensors(cfg, 9500);
+    std::string temp_template =
+        (std::filesystem::temp_directory_path() / "vf-flash-dflash2-ffi-XXXXXX.safetensors").string();
+    // Create unique file via mkstemps semantics without holding the fd open while saving.
+    std::vector<char> path_buf(temp_template.begin(), temp_template.end());
+    path_buf.push_back('\0');
+    const int fd = mkstemps(path_buf.data(), 12);
+    CHECK(fd >= 0, "mkstemps failed");
+    close(fd);
+    const std::string safetensors_path(path_buf.data());
+    struct UnlinkGuard {
+        std::string path;
+        ~UnlinkGuard() { std::remove(path.c_str()); }
+    } cleanup{safetensors_path};
+
+    mx::save_safetensors(safetensors_path, tensors);
+
+    char err[512]{};
+    // Unsupported model family rejection (GLM).
+    {
+        vf::Model bad_glm(false, false);
+        bad_glm.glm.emplace();
+        uint64_t ignored_bytes = 0;
+        const int rc = vf_text_model_load_dflash2(
+            &bad_glm, safetensors_path.c_str(),
+            cfg.num_hidden_layers, cfg.block_size, cfg.hidden_size, cfg.intermediate_size,
+            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+            cfg.sliding_window, cfg.conv_kernel_size, cfg.conv_group_size,
+            cfg.selector_rank, cfg.selector_top_k, cfg.vocab_size, cfg.valid_vocab_size,
+            cfg.mask_token_id, cfg.max_position_embeddings, cfg.rope_theta, cfg.rms_norm_eps,
+            cfg.final_logit_softcapping, cfg.is_causal,
+            cfg.target_layer_ids.data(), cfg.target_layer_ids.size(),
+            static_cast<uint8_t>(vf::dflash2::TapAdapter::NextLayerHcAttnMixed),
+            static_cast<uint8_t>(vf::dflash2::DraftQuant::Q4),
+            &ignored_bytes, err, sizeof(err));
+        CHECK(rc != 0, "unsupported GLM family must fail vf_text_model_load_dflash2");
+    }
+
+    // Wrong adapter for Qwen4/Flash-Next must fail.
+    {
+        uint64_t ignored_bytes = 0;
+        const int rc = vf_text_model_load_dflash2(
+            model_handle, safetensors_path.c_str(),
+            cfg.num_hidden_layers, cfg.block_size, cfg.hidden_size, cfg.intermediate_size,
+            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+            cfg.sliding_window, cfg.conv_kernel_size, cfg.conv_group_size,
+            cfg.selector_rank, cfg.selector_top_k, cfg.vocab_size, cfg.valid_vocab_size,
+            cfg.mask_token_id, cfg.max_position_embeddings, cfg.rope_theta, cfg.rms_norm_eps,
+            cfg.final_logit_softcapping, cfg.is_causal,
+            cfg.target_layer_ids.data(), cfg.target_layer_ids.size(),
+            static_cast<uint8_t>(vf::dflash2::TapAdapter::SingleStreamPostLayer),
+            static_cast<uint8_t>(vf::dflash2::DraftQuant::Q4),
+            &ignored_bytes, err, sizeof(err));
+        CHECK(rc != 0, "mismatched tap adapter must fail vf_text_model_load_dflash2");
+    }
+
+    const uint64_t base_weight_bytes = vf_text_model_weight_bytes(model_handle);
+    uint64_t resident_bytes = 0;
+    CHECK(vf_text_model_load_dflash2(
+              model_handle, safetensors_path.c_str(),
+              cfg.num_hidden_layers, cfg.block_size, cfg.hidden_size, cfg.intermediate_size,
+              cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+              cfg.sliding_window, cfg.conv_kernel_size, cfg.conv_group_size,
+              cfg.selector_rank, cfg.selector_top_k, cfg.vocab_size, cfg.valid_vocab_size,
+              cfg.mask_token_id, cfg.max_position_embeddings, cfg.rope_theta, cfg.rms_norm_eps,
+              cfg.final_logit_softcapping, cfg.is_causal,
+              cfg.target_layer_ids.data(), cfg.target_layer_ids.size(),
+              static_cast<uint8_t>(cfg.tap_adapter),
+              static_cast<uint8_t>(vf::dflash2::DraftQuant::Q4),
+              &resident_bytes, err, sizeof(err)) == 0,
+          "vf_text_model_load_dflash2 failed: %s", err);
+    CHECK(resident_bytes > 0 && shared_model.dflash2_model != nullptr &&
+          vf_text_model_weight_bytes(model_handle) == base_weight_bytes + resident_bytes,
+          "dflash2_model must be attached with resident_bytes included in vf_text_model_weight_bytes");
+    {
+        uint64_t dup_bytes = 0;
+        const int rc = vf_text_model_load_dflash2(
+            model_handle, safetensors_path.c_str(),
+            cfg.num_hidden_layers, cfg.block_size, cfg.hidden_size, cfg.intermediate_size,
+            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+            cfg.sliding_window, cfg.conv_kernel_size, cfg.conv_group_size,
+            cfg.selector_rank, cfg.selector_top_k, cfg.vocab_size, cfg.valid_vocab_size,
+            cfg.mask_token_id, cfg.max_position_embeddings, cfg.rope_theta, cfg.rms_norm_eps,
+            cfg.final_logit_softcapping, cfg.is_causal,
+            cfg.target_layer_ids.data(), cfg.target_layer_ids.size(),
+            static_cast<uint8_t>(cfg.tap_adapter),
+            static_cast<uint8_t>(vf::dflash2::DraftQuant::Q4),
+            &dup_bytes, err, sizeof(err));
+        CHECK(rc != 0, "duplicate vf_text_model_load_dflash2 call must fail");
+    }
+
+    void* sess_handle = nullptr;
+    CHECK(vf_text_session_new_bounded(model_handle, 256, &sess_handle, err, sizeof(err)) == 0,
+          "vf_text_session_new_bounded failed: %s", err);
+    CHECK(vf_text_session_dflash2_enable(sess_handle, err, sizeof(err)) == 0,
+          "vf_text_session_dflash2_enable failed: %s", err);
+    CHECK(vf_text_session_dflash2_active(sess_handle), "session dflash2 must be active");
+
+    const int prompt_len = 8;
+    const auto prompt = make_prompt(prompt_len, 7777);
+    const auto pos = positions(0, prompt_len);
+    CHECK(vf_text_session_dflash2_set_expected_prompt_tokens(
+              sess_handle, static_cast<size_t>(prompt_len), err, sizeof(err)) == 0,
+          "vf_text_session_dflash2_set_expected_prompt_tokens failed: %s", err);
+
+    uint32_t seed_tok = 0;
+    auto& sess = *static_cast<vf::Session*>(sess_handle);
+    vf::forward(sess, prompt, pos.data(), {}, {}, vf::vocabulary, &seed_tok, false);
+
+    // Baseline session without DFlash2 to cross-check greedy output parity.
+    vf::Session ref_sess(shared_model, 256);
+    uint32_t ref_seed = 0;
+    vf::forward(ref_sess, prompt, pos.data(), {}, {}, vf::vocabulary, &ref_seed, false);
+    CHECK(seed_tok == ref_seed, "prefill seed mismatch against baseline");
+
+    bool armed = false;
+    CHECK(vf_text_session_dflash2_propose(sess_handle, seed_tok, prompt_len, &armed, err, sizeof(err)) == 0,
+          "vf_text_session_dflash2_propose failed: %s", err);
+    CHECK(armed && vf_text_session_dflash2_has_draft(sess_handle, prompt_len),
+          "propose must arm draft at prompt_len");
+
+    uint32_t out_toks[8]{};
+    size_t out_count = 0;
+    bool next_armed = false;
+    CHECK(vf_text_session_dflash2_verify_step(
+              sess_handle, seed_tok, prompt_len, 16,
+              out_toks, 8, &out_count, &next_armed, err, sizeof(err)) == 0,
+          "vf_text_session_dflash2_verify_step failed: %s", err);
+    CHECK(out_count >= 1 && out_count <= 8, "verify_step must commit 1..8 tokens");
+
+    uint32_t ref_cur = ref_seed;
+    for (size_t k = 0; k < out_count; ++k) {
+        const auto p1 = positions(prompt_len + static_cast<int>(k), 1);
+        uint32_t ref_next = 0;
+        vf::forward(ref_sess, {&ref_cur, 1}, p1.data(), {}, {}, vf::vocabulary, &ref_next, true);
+        CHECK(out_toks[k] == ref_next, "C FFI verify_step output diverged from baseline at step %zu", k);
+        ref_cur = ref_next;
+    }
+
+    uint64_t stats[5]{};
+    vf_text_session_dflash2_stats(sess_handle, stats);
+    CHECK(stats[0] == 1 && stats[1] == 7 && stats[3] == out_count,
+          "unexpected dflash2 stats after C FFI verify_step");
+
+    vf_text_session_free(sess_handle);
+    vf_text_model_clear_weights(model_handle);
+    CHECK(shared_model.dflash2_model == nullptr && shared_model.dflash2_qwen27_layers.empty() &&
+          vf_text_model_weight_bytes(model_handle) == 0,
+          "vf_text_model_clear_weights must release attached dflash2 state");
+    mx::synchronize();
+    mx::clear_cache();
+    std::cout << "[PASS] test_dflash2_c_ffi_smoke\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1116,6 +1289,7 @@ int main() {
 
         test_tap_buffer_1m_window_and_hc_paths(shared_model, dflash_model);
         test_qwen4_e2e_verify_and_bit_exact_parity(shared_model, dflash_model);
+        test_dflash2_c_ffi_smoke(handle);
 
         dflash_model.reset();
         vf_text_model_free(handle);
