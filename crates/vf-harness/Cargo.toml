@@ -1,0 +1,29 @@
+[package]
+name = "vf-harness"
+version = "0.0.29"
+edition = "2024"
+rust-version = "1.92"
+description = "Transport independent agent harness kernel with web and stdio front ends"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+vf-harness-proto = { path = "../vf-harness-proto" }
+assetpack = { package = "assetpack-core", git = "https://github.com/darkskygit/assetpack.git", branch = "master", default-features = false, features = ["rusqlite-store"] }
+axum = "0.8"
+futures-util = "0.3"
+llm_adapter = { git = "https://github.com/darkskygit/llm_adapter.git", branch = "vf-harness", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "vesperforge-harness"
+path = "src/main.rs"

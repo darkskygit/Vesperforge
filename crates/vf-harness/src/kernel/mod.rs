@@ -1,0 +1,1337 @@
+//! Ring 0 session kernel.
+//!
+//! It owns the database, the append-only tree, run fencing, the steer queue, durable approvals
+//! and process instance locks. Front ends reach it only through `open`, `attach`, `dispatch`,
+//! `subscribe` and `snapshot`. It holds no transport handle: an approval is a durable pending
+//! state plus an `ApprovalRequested` event, and a `Resolve` command settles it.
+
+pub mod blob;
+pub mod db;
+mod driver;
+pub mod lock;
+pub mod model;
+pub mod secret;
+mod tree;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use vf_harness_proto::events::{
+    ApprovalDecision, ApprovalId, ContentPart, Envelope, KernelCommand, RunPhase, ServerEvent,
+};
+use vf_harness_proto::tree::{Node, NodeKind, OpId, SessionAddr};
+
+use crate::ext::{Contribution, Item, Origin, Registry};
+use lock::ProcLock;
+use model::{Model, SKIPPED_TEXT, UNKNOWN_TEXT};
+use tree::NewNode;
+
+pub use secret::Secret;
+
+/// Kernel failure. `code` is the stable name front ends put on the wire.
+#[derive(Debug)]
+pub enum KernelError {
+    Db(rusqlite::Error),
+    Io(std::io::Error),
+    NotFound(String),
+    Busy(String),
+    Stale(String),
+    Conflict(String),
+    Invalid(String),
+    Unsupported(String),
+    Blob(String),
+    Model { kind: String, message: String },
+}
+
+impl KernelError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Db(_) => "database",
+            Self::Io(_) => "io",
+            Self::NotFound(_) => "not_found",
+            Self::Busy(_) => "busy",
+            Self::Stale(_) => "stale",
+            Self::Conflict(_) => "conflict",
+            Self::Invalid(_) => "invalid",
+            Self::Unsupported(_) => "unsupported",
+            Self::Blob(_) => "blob",
+            Self::Model { .. } => "model",
+        }
+    }
+}
+
+impl fmt::Display for KernelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Db(err) => write!(f, "database: {err}"),
+            Self::Io(err) => write!(f, "io: {err}"),
+            Self::Model { kind, message } => write!(f, "model {kind}: {message}"),
+            Self::NotFound(msg)
+            | Self::Busy(msg)
+            | Self::Stale(msg)
+            | Self::Conflict(msg)
+            | Self::Invalid(msg)
+            | Self::Unsupported(msg)
+            | Self::Blob(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for KernelError {}
+
+impl From<rusqlite::Error> for KernelError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Db(err)
+    }
+}
+
+impl From<std::io::Error> for KernelError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Startup configuration.
+pub struct KernelConfig {
+    /// Holds `harness.sqlite` and `locks/`.
+    pub data_dir: PathBuf,
+    pub model: Arc<dyn Model>,
+    pub registry: Arc<Registry>,
+}
+
+/// What a host injects into one session branch when it opens or attaches it.
+#[derive(Default)]
+pub struct HostInjection {
+    pub system_prompt: Option<String>,
+    pub contributions: Vec<Contribution>,
+}
+
+/// Where a subscription starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Live,
+    After(u64),
+}
+
+/// Ordered events of one branch: durable backlog first, then live events.
+pub struct EventStream {
+    rx: mpsc::Receiver<Envelope>,
+}
+
+impl EventStream {
+    pub async fn next(&mut self) -> Option<Envelope> {
+        self.rx.recv().await
+    }
+}
+
+/// Command receipt.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Ack {
+    /// Change log sequence of the command, or the steer queue sequence for `Steer`.
+    pub seq: Option<u64>,
+    pub run: Option<i64>,
+    pub node: Option<i64>,
+    pub branch: Option<String>,
+    pub status: Option<String>,
+    /// True when the op id was seen before and nothing new happened.
+    pub duplicate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RunView {
+    pub id: i64,
+    pub epoch: i64,
+    pub status: String,
+    pub turn_key: Option<String>,
+    pub owner: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ApprovalView {
+    pub approval: ApprovalId,
+    pub run_id: i64,
+    pub tool: String,
+    pub args: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SteerView {
+    pub seq: u64,
+    pub op_id: String,
+    pub status: String,
+    pub reason: Option<String>,
+    pub applied_node_id: Option<i64>,
+}
+
+/// Committed state of one branch.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PathSnapshot {
+    pub addr: SessionAddr,
+    pub head: Option<i64>,
+    pub rev: u64,
+    pub nodes: Vec<Node>,
+    /// The active run, if any.
+    pub run: Option<RunView>,
+    pub approvals: Vec<ApprovalView>,
+    /// Steer entries of the latest run on this branch.
+    pub steer: Vec<SteerView>,
+}
+
+/// Database facts shown on the recovery page.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Health {
+    pub sessions: u64,
+    pub active_runs: u64,
+    pub journal_mode: String,
+}
+
+struct Inner {
+    db: Mutex<Connection>,
+    locks_dir: PathBuf,
+    owner: String,
+    _lock: ProcLock,
+    registry: Arc<Registry>,
+    model: Arc<dyn Model>,
+    bus: broadcast::Sender<Envelope>,
+    live: Mutex<HashMap<i64, watch::Sender<bool>>>,
+    approvals: Mutex<HashMap<i64, oneshot::Sender<ApprovalDecision>>>,
+}
+
+/// The transport independent session kernel. Clones share one instance.
+#[derive(Clone)]
+pub struct SessionKernel {
+    inner: Arc<Inner>,
+}
+
+pub(crate) struct ActiveRun {
+    pub id: i64,
+    pub turn_key: Option<String>,
+    pub status: String,
+    pub tail: Option<i64>,
+    pub epoch: i64,
+}
+
+/// Runs that own their branch. At most one per branch, enforced by a partial unique index.
+const ACTIVE: &str = "status IN ('running', 'parked')";
+/// Runs whose driver may still append. A `fenced` run lost its branch to `MoveHead`: its late
+/// results land after its own tail as receipts, but it never moves the branch head again.
+const LIVE: &str = "status IN ('running', 'parked', 'fenced')";
+
+fn active_run(
+    conn: &Connection,
+    session_id: i64,
+    branch_id: &str,
+) -> Result<Option<ActiveRun>, KernelError> {
+    let sql = format!(
+        "SELECT id, turn_key, status, tail_node_id, epoch FROM run
+         WHERE session_id = ?1 AND branch_id = ?2 AND {ACTIVE}"
+    );
+    Ok(conn
+        .query_row(&sql, params![session_id, branch_id], |row| {
+            Ok(ActiveRun {
+                id: row.get(0)?,
+                turn_key: row.get(1)?,
+                status: row.get(2)?,
+                tail: row.get(3)?,
+                epoch: row.get(4)?,
+            })
+        })
+        .optional()?)
+}
+
+/// Rejects content that names a blob this database does not hold.
+fn check_blobs(conn: &Connection, content: &[ContentPart]) -> Result<(), KernelError> {
+    for part in content {
+        if let ContentPart::Blob { hash, .. } = part
+            && blob::facts(conn, &blob::parse_hash(hash)?)?.is_none()
+        {
+            return Err(KernelError::Invalid(format!("unknown blob {hash}")));
+        }
+    }
+    Ok(())
+}
+
+/// Binds every blob of `content` to `node_id` in `node_blob`.
+fn bind_blobs(
+    tx: &Transaction<'_>,
+    node_id: i64,
+    content: &[ContentPart],
+) -> Result<(), KernelError> {
+    let mut slot = 0;
+    for part in content {
+        let ContentPart::Blob { hash, mime } = part else {
+            continue;
+        };
+        let content_hash = blob::parse_hash(hash)?;
+        let facts = blob::facts(tx, &content_hash)?
+            .ok_or_else(|| KernelError::Invalid(format!("unknown blob {hash}")))?;
+        tx.execute(
+            "INSERT INTO node_blob (node_id, slot, recipe_hash, content_hash, mime, byte_len) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                node_id,
+                format!("attachment:{slot}"),
+                facts.recipe_hash.as_bytes().as_slice(),
+                content_hash.as_bytes().as_slice(),
+                mime,
+                i64::try_from(facts.byte_len).unwrap_or(i64::MAX)
+            ],
+        )?;
+        slot += 1;
+    }
+    Ok(())
+}
+
+/// Node meta that keeps the full content of a message with attachments.
+fn content_meta(content: &[ContentPart], extra: Option<Value>) -> Option<Value> {
+    let has_blob = content
+        .iter()
+        .any(|p| matches!(p, ContentPart::Blob { .. }));
+    let mut meta = extra.unwrap_or_else(|| json!({}));
+    if has_blob {
+        meta["content"] = json!(content);
+    }
+    meta.as_object()
+        .is_some_and(|m| !m.is_empty())
+        .then_some(meta)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn phase(status: &str) -> RunPhase {
+    match status {
+        "running" => RunPhase::Running,
+        "parked" => RunPhase::Parked,
+        "done" => RunPhase::Done,
+        "aborted" => RunPhase::Aborted,
+        "interrupted" => RunPhase::Interrupted,
+        "fenced" => RunPhase::Fenced,
+        _ => RunPhase::Failed,
+    }
+}
+
+fn run_state(addr: &SessionAddr, run_id: i64, epoch: i64, status: &str) -> ServerEvent {
+    ServerEvent::RunState {
+        session_uid: addr.session.clone(),
+        branch_id: addr.branch.clone(),
+        run_id,
+        epoch: epoch.max(0) as u64,
+        phase: phase(status),
+    }
+}
+
+fn branch_moved(addr: &SessionAddr, head: Option<i64>, rev: u64) -> ServerEvent {
+    ServerEvent::BranchMoved {
+        session_uid: addr.session.clone(),
+        branch_id: addr.branch.clone(),
+        head_node_id: head,
+        rev,
+    }
+}
+
+/// Serializes JSON with sorted object keys so equal values hash equally.
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", Value::String(k.clone()), canonical(&map[k])))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical).collect::<Vec<_>>().join(",")
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// Approval fingerprint over `(principal, final_frozen_args, tool, run_id, epoch, policy_rev)`.
+pub(crate) fn fingerprint(
+    principal: &str,
+    args: &Value,
+    tool: &str,
+    run_id: i64,
+    epoch: i64,
+    policy_rev: u64,
+) -> String {
+    let material = json!([principal, canonical(args), tool, run_id, epoch, policy_rev]);
+    let digest = Sha256::digest(material.to_string().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn content_text(content: &[ContentPart]) -> String {
+    content
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::Text { text } => Some(text.as_str()),
+            ContentPart::Blob { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn seq_of(envs: &[Envelope], op_event: usize) -> Option<u64> {
+    envs.get(op_event).and_then(|e| e.seq)
+}
+
+fn duplicate_ack(env: &Envelope) -> Ack {
+    let node = match &env.ev {
+        ServerEvent::NodeCommitted { node, .. } => Some(node.id),
+        ServerEvent::BranchMoved { head_node_id, .. } => *head_node_id,
+        _ => None,
+    };
+    Ack {
+        seq: env.seq,
+        run: env.run,
+        node,
+        branch: Some(env.addr.branch.clone()),
+        status: None,
+        duplicate: true,
+    }
+}
+
+fn new_branch_id() -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    format!("b{}", id.get(..10).unwrap_or(&id))
+}
+
+impl SessionKernel {
+    /// Opens the database, takes this process's instance lock and recovers runs of dead processes.
+    pub fn start(cfg: KernelConfig) -> Result<Self, KernelError> {
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let locks_dir = cfg.data_dir.join("locks");
+        let owner = uuid::Uuid::new_v4().simple().to_string();
+        let lock = ProcLock::acquire(&locks_dir, &owner)?;
+        let mut conn = db::open(&cfg.data_dir.join("harness.sqlite"))?;
+        db::ensure_schema(&mut conn)?;
+        let (bus, _) = broadcast::channel(1024);
+        let kernel = Self {
+            inner: Arc::new(Inner {
+                db: Mutex::new(conn),
+                locks_dir,
+                owner,
+                _lock: lock,
+                registry: cfg.registry,
+                model: cfg.model,
+                bus,
+                live: Mutex::new(HashMap::new()),
+                approvals: Mutex::new(HashMap::new()),
+            }),
+        };
+        kernel.recover_dead_runs()?;
+        Ok(kernel)
+    }
+
+    /// Instance id of this process, the `owner` of every run it drives.
+    pub fn owner(&self) -> &str {
+        &self.inner.owner
+    }
+
+    /// Counts for the recovery page. Reading them proves the database answers.
+    pub fn health(&self) -> Result<Health, KernelError> {
+        self.with_db(|conn| {
+            let sessions: i64 =
+                conn.query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))?;
+            let active: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM run WHERE {ACTIVE}"),
+                [],
+                |row| row.get(0),
+            )?;
+            let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            Ok(Health {
+                sessions: sessions.max(0) as u64,
+                active_runs: active.max(0) as u64,
+                journal_mode: journal,
+            })
+        })
+    }
+
+    /// Content addressed blob storage shared with the tree.
+    pub fn blobs(&self) -> Blobs {
+        Blobs {
+            kernel: self.clone(),
+        }
+    }
+
+    fn with_db<T>(
+        &self,
+        body: impl FnOnce(&mut Connection) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        body(&mut lock(&self.inner.db))
+    }
+
+    fn write<T>(
+        &self,
+        body: impl FnOnce(&Transaction<'_>) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        self.with_db(|conn| db::write_tx(conn, body))
+    }
+
+    fn emit(&self, envs: Vec<Envelope>) {
+        for env in envs {
+            // A send error only means nobody listens right now. Durable events stay in the log.
+            let _ = self.inner.bus.send(env);
+        }
+    }
+
+    /// Creates a session with a `main` branch. The host overlay is published before the session
+    /// row exists, so a failed injection leaves no session behind and the first prompt already
+    /// sees every injected tool.
+    pub async fn open(
+        &self,
+        cwd: PathBuf,
+        host: HostInjection,
+    ) -> Result<SessionAddr, KernelError> {
+        let addr = SessionAddr {
+            session: uuid::Uuid::now_v7().to_string(),
+            branch: "main".to_owned(),
+        };
+        let config = self.mount(&addr, host)?;
+        let envs = self.write(|tx| {
+            let now = db::now_ms();
+            tx.execute(
+                "INSERT INTO session (uid, workspace_root, created_ms) VALUES (?1, ?2, ?3)",
+                params![addr.session, cwd.to_string_lossy(), now],
+            )?;
+            let session_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO branch (session_id, id, name, head_node_id, rev, updated_ms) VALUES (?1, 'main', 'main', NULL, 0, ?2)",
+                params![session_id, now],
+            )?;
+            match config {
+                Some(meta) => self.record_config(tx, session_id, &addr, None, meta),
+                None => Ok(Vec::new()),
+            }
+        })?;
+        self.emit(envs);
+        Ok(addr)
+    }
+
+    /// Re-attaches a host to an existing branch and republishes its overlay. A changed injection
+    /// is recorded as a `config` node when the branch is idle.
+    pub async fn attach(&self, addr: &SessionAddr, host: HostInjection) -> Result<(), KernelError> {
+        self.with_db(|conn| {
+            let s = tree::session(conn, &addr.session)?;
+            tree::branch(conn, s.id, addr).map(|_| ())
+        })?;
+        let config = self.mount(addr, host)?;
+        let envs = self.write(|tx| {
+            let s = tree::session(tx, &addr.session)?;
+            let b = tree::branch(tx, s.id, addr)?;
+            let Some(meta) = config else {
+                return Ok(Vec::new());
+            };
+            if active_run(tx, s.id, &addr.branch)?.is_some() {
+                return Ok(Vec::new());
+            }
+            let path = tree::path(tx, &addr.session, b.head)?;
+            let last = path
+                .iter()
+                .rev()
+                .find(|n| n.kind == NodeKind::Config && model::meta_str(n, "source") == "host");
+            let same = last.and_then(|n| n.meta.as_ref()).is_some_and(|m| {
+                m.get("tools") == meta.get("tools") && m.get("sections") == meta.get("sections")
+            });
+            if same {
+                return Ok(Vec::new());
+            }
+            self.record_config(tx, s.id, addr, b.head, meta)
+        })?;
+        self.emit(envs);
+        Ok(())
+    }
+
+    fn mount(&self, addr: &SessionAddr, host: HostInjection) -> Result<Option<Value>, KernelError> {
+        let mut contribs = host.contributions;
+        if let Some(text) = host.system_prompt {
+            contribs.push(Contribution {
+                origin: Origin::Session,
+                plugin_id: "host".to_owned(),
+                order: 0,
+                item: Item::Section {
+                    key: "host.system_prompt".to_owned(),
+                    text,
+                },
+            });
+        }
+        if contribs.is_empty() {
+            return Ok(None);
+        }
+        let mut tools = Vec::new();
+        let mut sections = Vec::new();
+        for c in &contribs {
+            match &c.item {
+                Item::Tool(tool) => tools.push(tool.spec().name.clone()),
+                Item::Section { key, text } => {
+                    let digest = Sha256::digest(text.as_bytes());
+                    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                    sections.push(json!({ "key": key, "sha256": hex }));
+                }
+                Item::Guard(_) => {}
+            }
+        }
+        let rev = self
+            .inner
+            .registry
+            .publish_overlay(addr, contribs)
+            .map_err(|err| KernelError::Invalid(err.to_string()))?;
+        Ok(Some(
+            json!({ "source": "host", "registry_rev": rev, "tools": tools, "sections": sections }),
+        ))
+    }
+
+    fn record_config(
+        &self,
+        tx: &Transaction<'_>,
+        session_id: i64,
+        addr: &SessionAddr,
+        head: Option<i64>,
+        meta: Value,
+    ) -> Result<Vec<Envelope>, KernelError> {
+        let id = tree::insert_node(
+            tx,
+            session_id,
+            NewNode {
+                parent: head,
+                gen_id: None,
+                kind: NodeKind::Config,
+                call_node_id: None,
+                call_id: None,
+                body: "host",
+                meta: Some(meta),
+            },
+        )?;
+        if !tree::cas_head(tx, session_id, &addr.branch, head, id)? {
+            return Err(KernelError::Stale(
+                "branch moved while recording config".to_owned(),
+            ));
+        }
+        let b = tree::branch(tx, session_id, addr)?;
+        let node = tree::node(tx, &addr.session, id)?;
+        Ok(vec![
+            tree::log(
+                tx,
+                session_id,
+                None,
+                addr,
+                None,
+                tree::node_event(addr, node),
+            )?,
+            tree::log(
+                tx,
+                session_id,
+                None,
+                addr,
+                None,
+                branch_moved(addr, Some(id), b.rev),
+            )?,
+        ])
+    }
+
+    /// Applies one command.
+    pub async fn dispatch(&self, cmd: KernelCommand) -> Result<Ack, KernelError> {
+        match cmd {
+            KernelCommand::Prompt {
+                addr,
+                op,
+                content,
+                expected_head,
+                turn_key,
+            } => self.prompt(addr, op, content, expected_head, turn_key),
+            KernelCommand::Steer {
+                addr,
+                op,
+                turn_key,
+                content,
+            } => self.steer(&addr, &op, &turn_key, &content),
+            KernelCommand::Cancel { addr } => self.cancel(&addr),
+            KernelCommand::SetConfig {
+                addr,
+                op,
+                key,
+                value,
+            } => self.set_config(&addr, &op, &key, value),
+            KernelCommand::Resolve { approval, decision } => self.resolve(&approval, decision),
+            KernelCommand::Fork { addr, op, at, name } => self.fork(&addr, &op, at, &name),
+            KernelCommand::MoveHead {
+                addr,
+                op,
+                to,
+                expected_rev,
+            } => self.move_head(&addr, &op, to, expected_rev),
+            KernelCommand::Compact { .. } => Err(KernelError::Unsupported(
+                "compact is not available in this build".to_owned(),
+            )),
+            KernelCommand::Action { .. } => Err(KernelError::Unsupported(
+                "view actions are not available in this build".to_owned(),
+            )),
+        }
+    }
+
+    fn prompt(
+        &self,
+        addr: SessionAddr,
+        op: OpId,
+        content: Vec<ContentPart>,
+        expected_head: Option<i64>,
+        turn_key: Option<String>,
+    ) -> Result<Ack, KernelError> {
+        if content.is_empty() {
+            return Err(KernelError::Invalid("prompt content is empty".to_owned()));
+        }
+        let text = content_text(&content);
+        let (ack, envs, start) = self.write(|tx| {
+            let s = tree::session(tx, &addr.session)?;
+            if let Some(env) = tree::logged(tx, s.id, &op.0)? {
+                return Ok((duplicate_ack(&env), Vec::new(), None));
+            }
+            let b = tree::branch(tx, s.id, &addr)?;
+            if expected_head.is_some() && expected_head != b.head {
+                return Err(KernelError::Stale(format!("branch head is {:?}, not {expected_head:?}", b.head)));
+            }
+            if active_run(tx, s.id, &addr.branch)?.is_some() {
+                return Err(KernelError::Busy(format!("branch {} already has a running turn", addr.branch)));
+            }
+            let path = tree::path(tx, &addr.session, b.head)?;
+            let mut envs = Vec::new();
+            let mut parent = b.head;
+            for (call_node, call_id, state) in tree::dangling_calls(tx, &path)? {
+                let body = if state.as_deref() == Some("unknown") { UNKNOWN_TEXT } else { SKIPPED_TEXT };
+                let id = tree::insert_node(
+                    tx,
+                    s.id,
+                    NewNode {
+                        parent,
+                        gen_id: None,
+                        kind: NodeKind::SkippedToolResult,
+                        call_node_id: Some(call_node),
+                        call_id: call_id.as_deref(),
+                        body,
+                        meta: Some(json!({ "is_error": true })),
+                    },
+                )?;
+                parent = Some(id);
+                envs.push(tree::log(tx, s.id, None, &addr, None, tree::node_event(&addr, tree::node(tx, &addr.session, id)?))?);
+            }
+            let meta = content_meta(&content, None);
+            let user = tree::insert_node(
+                tx,
+                s.id,
+                NewNode { parent, gen_id: None, kind: NodeKind::User, call_node_id: None, call_id: None, body: &text, meta },
+            )?;
+            bind_blobs(tx, user, &content)?;
+            let epoch: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(epoch), 0) + 1 FROM run WHERE session_id = ?1 AND branch_id = ?2",
+                params![s.id, addr.branch],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO run (session_id, branch_id, owner, turn_key, epoch, tail_node_id, status, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7)",
+                params![s.id, addr.branch, self.inner.owner, turn_key, epoch, user, db::now_ms()],
+            )?;
+            let run_id = tx.last_insert_rowid();
+            if !tree::cas_head(tx, s.id, &addr.branch, b.head, user)? {
+                return Err(KernelError::Stale("branch moved during prompt".to_owned()));
+            }
+            let op_event = envs.len();
+            let node = tree::node(tx, &addr.session, user)?;
+            envs.push(tree::log(tx, s.id, Some(op.0.as_str()), &addr, Some(run_id), tree::node_event(&addr, node))?);
+            envs.push(tree::log(tx, s.id, None, &addr, Some(run_id), branch_moved(&addr, Some(user), b.rev + 1))?);
+            envs.push(tree::log(tx, s.id, None, &addr, Some(run_id), run_state(&addr, run_id, epoch, "running"))?);
+            let ack = Ack {
+                seq: seq_of(&envs, op_event),
+                run: Some(run_id),
+                node: Some(user),
+                branch: Some(addr.branch.clone()),
+                status: Some("running".to_owned()),
+                duplicate: false,
+            };
+            let start = driver::RunStart { run_id, epoch, session_id: s.id, workspace: PathBuf::from(s.workspace_root) };
+            Ok((ack, envs, Some(start)))
+        })?;
+        self.emit(envs);
+        if let Some(start) = start {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            lock(&self.inner.live).insert(start.run_id, cancel_tx);
+            tokio::spawn(driver::drive(self.clone(), addr, start, cancel_rx));
+        }
+        Ok(ack)
+    }
+
+    fn steer(
+        &self,
+        addr: &SessionAddr,
+        op: &OpId,
+        turn_key: &str,
+        content: &[ContentPart],
+    ) -> Result<Ack, KernelError> {
+        if content.is_empty() {
+            return Err(KernelError::Invalid("steer content is empty".to_owned()));
+        }
+        let payload =
+            serde_json::to_string(content).map_err(|e| KernelError::Invalid(e.to_string()))?;
+        self.write(|tx| {
+            let s = tree::session(tx, &addr.session)?;
+            check_blobs(tx, content)?;
+            let existing: Option<(i64, i64, String, String)> = tx
+                .query_row(
+                    "SELECT seq, run_id, payload_json, status FROM steer_queue WHERE session_id = ?1 AND op_id = ?2",
+                    params![s.id, op.0],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            if let Some((seq, run_id, stored, status)) = existing {
+                if stored != payload {
+                    return Err(KernelError::Conflict(format!("op {} was used with different content", op.0)));
+                }
+                return Ok(Ack {
+                    seq: Some(seq.max(0) as u64),
+                    run: Some(run_id),
+                    status: Some(status),
+                    branch: Some(addr.branch.clone()),
+                    duplicate: true,
+                    ..Ack::default()
+                });
+            }
+            let run = active_run(tx, s.id, &addr.branch)?
+                .filter(|r| r.turn_key.as_deref() == Some(turn_key))
+                .ok_or_else(|| KernelError::Conflict(format!("no running turn {turn_key} on branch {}", addr.branch)))?;
+            tx.execute(
+                "INSERT INTO steer_queue (session_id, run_id, op_id, payload_json, status, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
+                params![s.id, run.id, op.0, payload, db::now_ms()],
+            )?;
+            Ok(Ack {
+                seq: Some(tx.last_insert_rowid().max(0) as u64),
+                run: Some(run.id),
+                status: Some("queued".to_owned()),
+                branch: Some(addr.branch.clone()),
+                ..Ack::default()
+            })
+        })
+    }
+
+    fn cancel(&self, addr: &SessionAddr) -> Result<Ack, KernelError> {
+        let run: Option<(i64, String)> = self.with_db(|conn| {
+            let s = tree::session(conn, &addr.session)?;
+            let sql = format!(
+                "SELECT id, owner FROM run WHERE session_id = ?1 AND branch_id = ?2 AND {LIVE} ORDER BY id DESC LIMIT 1"
+            );
+            Ok(conn
+                .query_row(&sql, params![s.id, addr.branch], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?)
+        })?;
+        let (run_id, owner) = run.ok_or_else(|| {
+            KernelError::NotFound(format!("no running turn on branch {}", addr.branch))
+        })?;
+        if owner != self.inner.owner {
+            return Err(KernelError::Conflict(
+                "the running turn belongs to another process".to_owned(),
+            ));
+        }
+        match lock(&self.inner.live).get(&run_id) {
+            Some(cancel) => {
+                // The driver may finish on its own first. Then there is nothing left to stop.
+                let _ = cancel.send(true);
+            }
+            None => {
+                return Err(KernelError::NotFound(format!(
+                    "run {run_id} is not driven by this process"
+                )));
+            }
+        }
+        Ok(Ack {
+            run: Some(run_id),
+            branch: Some(addr.branch.clone()),
+            status: Some("cancelling".to_owned()),
+            ..Ack::default()
+        })
+    }
+
+    fn set_config(
+        &self,
+        addr: &SessionAddr,
+        op: &OpId,
+        key: &str,
+        value: Value,
+    ) -> Result<Ack, KernelError> {
+        let (ack, envs) = self.write(|tx| {
+            let s = tree::session(tx, &addr.session)?;
+            if let Some(env) = tree::logged(tx, s.id, &op.0)? {
+                return Ok((duplicate_ack(&env), Vec::new()));
+            }
+            if active_run(tx, s.id, &addr.branch)?.is_some() {
+                return Err(KernelError::Busy(format!(
+                    "branch {} has a running turn",
+                    addr.branch
+                )));
+            }
+            let b = tree::branch(tx, s.id, addr)?;
+            let id = tree::insert_node(
+                tx,
+                s.id,
+                NewNode {
+                    parent: b.head,
+                    gen_id: None,
+                    kind: NodeKind::Config,
+                    call_node_id: None,
+                    call_id: None,
+                    body: key,
+                    meta: Some(json!({ "source": "command", "key": key, "value": value })),
+                },
+            )?;
+            if !tree::cas_head(tx, s.id, &addr.branch, b.head, id)? {
+                return Err(KernelError::Stale("branch moved".to_owned()));
+            }
+            let node = tree::node(tx, &addr.session, id)?;
+            let envs = vec![
+                tree::log(
+                    tx,
+                    s.id,
+                    Some(op.0.as_str()),
+                    addr,
+                    None,
+                    tree::node_event(addr, node),
+                )?,
+                tree::log(
+                    tx,
+                    s.id,
+                    None,
+                    addr,
+                    None,
+                    branch_moved(addr, Some(id), b.rev + 1),
+                )?,
+            ];
+            let ack = Ack {
+                seq: seq_of(&envs, 0),
+                node: Some(id),
+                branch: Some(addr.branch.clone()),
+                ..Ack::default()
+            };
+            Ok((ack, envs))
+        })?;
+        self.emit(envs);
+        Ok(ack)
+    }
+
+    /// Settles a pending approval of a run this process drives. `Allow` only marks the call
+    /// `approved`. The driver writes `intent` itself right before it runs the tool, so a cancel
+    /// or a moved branch in between never leaves an `intent` that did not run.
+    fn resolve(
+        &self,
+        approval: &ApprovalId,
+        decision: ApprovalDecision,
+    ) -> Result<Ack, KernelError> {
+        let state = match decision {
+            ApprovalDecision::Allow => "approved",
+            ApprovalDecision::Deny => "denied",
+        };
+        let run = self.write(|tx| {
+            let sql = format!(
+                "SELECT e.run_id, r.owner FROM exec e JOIN run r ON r.id = e.run_id
+                 WHERE e.call_node_id = ?1 AND e.state = 'awaiting' AND e.approval_fp = ?2 AND r.{ACTIVE}"
+            );
+            let pending: Option<(i64, String)> = tx
+                .query_row(&sql, params![approval.call_node_id, approval.fingerprint], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            let Some((run, owner)) = pending else {
+                return Err(KernelError::Stale(
+                    "the approval is no longer pending or its call changed".to_owned(),
+                ));
+            };
+            if owner != self.inner.owner {
+                return Err(KernelError::Conflict(
+                    "the approval belongs to a turn driven by another process".to_owned(),
+                ));
+            }
+            tx.execute(
+                "UPDATE exec SET state = ?1 WHERE call_node_id = ?2 AND state = 'awaiting'",
+                params![state, approval.call_node_id],
+            )?;
+            Ok(run)
+        })?;
+        if let Some(waiter) = lock(&self.inner.approvals).remove(&approval.call_node_id) {
+            // The waiting tool task may have been cancelled. The durable state already says what happened.
+            let _ = waiter.send(decision);
+        }
+        Ok(Ack {
+            run: Some(run),
+            node: Some(approval.call_node_id),
+            status: Some(state.to_owned()),
+            ..Ack::default()
+        })
+    }
+
+    fn fork(&self, addr: &SessionAddr, op: &OpId, at: i64, name: &str) -> Result<Ack, KernelError> {
+        if name.trim().is_empty() {
+            return Err(KernelError::Invalid("branch name is empty".to_owned()));
+        }
+        let (ack, envs) = self.write(|tx| {
+            let s = tree::session(tx, &addr.session)?;
+            if let Some(env) = tree::logged(tx, s.id, &op.0)? {
+                return Ok((duplicate_ack(&env), Vec::new()));
+            }
+            tree::node(tx, &addr.session, at)?;
+            let new_addr = SessionAddr { session: addr.session.clone(), branch: new_branch_id() };
+            tx.execute(
+                "INSERT INTO branch (session_id, id, name, head_node_id, rev, updated_ms) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                params![s.id, new_addr.branch, name, at, db::now_ms()],
+            )?;
+            let env = tree::log(tx, s.id, Some(op.0.as_str()), &new_addr, None, branch_moved(&new_addr, Some(at), 0))?;
+            let ack = Ack { seq: env.seq, node: Some(at), branch: Some(new_addr.branch.clone()), ..Ack::default() };
+            Ok((ack, vec![env]))
+        })?;
+        self.emit(envs);
+        Ok(ack)
+    }
+
+    fn move_head(
+        &self,
+        addr: &SessionAddr,
+        op: &OpId,
+        to: i64,
+        expected_rev: u64,
+    ) -> Result<Ack, KernelError> {
+        let (ack, envs, stopped) = self.write(|tx| {
+            let s = tree::session(tx, &addr.session)?;
+            if let Some(env) = tree::logged(tx, s.id, &op.0)? {
+                return Ok((duplicate_ack(&env), Vec::new(), None));
+            }
+            tree::node(tx, &addr.session, to)?;
+            let changed = tx.execute(
+                "UPDATE branch SET head_node_id = ?1, rev = rev + 1, updated_ms = ?2 WHERE session_id = ?3 AND id = ?4 AND rev = ?5",
+                params![to, db::now_ms(), s.id, addr.branch, i64::try_from(expected_rev).unwrap_or(-1)],
+            )?;
+            if changed != 1 {
+                return Err(KernelError::Stale(format!("branch {} is not at rev {expected_rev}", addr.branch)));
+            }
+            let mut envs = vec![tree::log(tx, s.id, Some(op.0.as_str()), addr, None, branch_moved(addr, Some(to), expected_rev + 1))?];
+            // A run that owned the old head gives up the branch so a new prompt can start at once.
+            let mut stopped = None;
+            if let Some(run) = active_run(tx, s.id, &addr.branch)?
+                && run.tail != Some(to)
+            {
+                if run.status == "parked" {
+                    envs.extend(self.close_run(tx, addr, run.id, run.epoch, "interrupted", Some("forked"))?);
+                    stopped = Some(run.id);
+                } else {
+                    tx.execute("UPDATE run SET status = 'fenced', updated_ms = ?1 WHERE id = ?2", params![db::now_ms(), run.id])?;
+                    envs.push(tree::log(tx, s.id, None, addr, Some(run.id), run_state(addr, run.id, run.epoch, "fenced"))?);
+                }
+            }
+            let ack = Ack { seq: envs.first().and_then(|e| e.seq), node: Some(to), branch: Some(addr.branch.clone()), ..Ack::default() };
+            Ok((ack, envs, stopped))
+        })?;
+        self.emit(envs);
+        if let Some(run_id) = stopped
+            && let Some(cancel) = lock(&self.inner.live).get(&run_id)
+        {
+            // The parked driver wakes up, finds its run closed and exits without another write.
+            let _ = cancel.send(true);
+        }
+        Ok(ack)
+    }
+
+    /// Streams events of one branch. `Cursor::After(seq)` first replays the durable log.
+    pub fn subscribe(&self, addr: &SessionAddr, from: Cursor) -> Result<EventStream, KernelError> {
+        let mut live = self.inner.bus.subscribe();
+        let (session_id, backlog, start) = self.with_db(|conn| {
+            let s = tree::session(conn, &addr.session)?;
+            tree::branch(conn, s.id, addr)?;
+            match from {
+                Cursor::Live => Ok((s.id, Vec::new(), tree::max_seq(conn, s.id)?)),
+                Cursor::After(after) => Ok((s.id, tree::replay(conn, s.id, after)?, after)),
+            }
+        })?;
+        let (tx, rx) = mpsc::channel(256);
+        let kernel = self.clone();
+        let addr = addr.clone();
+        tokio::spawn(async move {
+            let mut last = start;
+            let mut pending = backlog;
+            loop {
+                for env in pending.drain(..) {
+                    let Some(seq) = env.seq else { continue };
+                    if seq <= last {
+                        continue;
+                    }
+                    last = seq;
+                    if env.addr == addr && tx.send(env).await.is_err() {
+                        return;
+                    }
+                }
+                let catch_up = match live.recv().await {
+                    Ok(env) => match env.seq {
+                        // Volatile drafts may be dropped under backpressure. They never block the kernel.
+                        None => {
+                            if env.addr == addr && tx.try_send(env).is_err() && tx.is_closed() {
+                                return;
+                            }
+                            false
+                        }
+                        Some(seq) => seq > last,
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => true,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                };
+                if catch_up {
+                    // Writers broadcast after commit, so live order may differ from commit order.
+                    // The change log is the authority. Every sequence up to the one seen is committed.
+                    match kernel.with_db(|conn| tree::replay(conn, session_id, last)) {
+                        Ok(envs) => pending = envs,
+                        Err(err) => {
+                            eprintln!("vf-harness: event replay failed: {err}");
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(EventStream { rx })
+    }
+
+    /// Reads the committed state of one branch.
+    pub fn snapshot(&self, addr: &SessionAddr) -> Result<PathSnapshot, KernelError> {
+        self.with_db(|conn| {
+            let s = tree::session(conn, &addr.session)?;
+            let b = tree::branch(conn, s.id, addr)?;
+            let nodes = tree::path(conn, &addr.session, b.head)?;
+            let run = conn
+                .query_row(
+                    &format!(
+                        "SELECT id, epoch, status, turn_key, owner FROM run WHERE session_id = ?1 AND branch_id = ?2 AND {LIVE}
+                         ORDER BY id DESC LIMIT 1"
+                    ),
+                    params![s.id, addr.branch],
+                    |row| {
+                        Ok(RunView {
+                            id: row.get(0)?,
+                            epoch: row.get(1)?,
+                            status: row.get(2)?,
+                            turn_key: row.get(3)?,
+                            owner: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT e.call_node_id, e.approval_fp, e.run_id, n.meta_json, e.final_args_json FROM exec e
+                 JOIN run r ON r.id = e.run_id JOIN node n ON n.id = e.call_node_id
+                 WHERE r.session_id = ?1 AND r.branch_id = ?2 AND e.state = 'awaiting'
+                 AND r.status IN ('running', 'parked') ORDER BY e.call_node_id",
+            )?;
+            let approvals = stmt
+                .query_map(params![s.id, addr.branch], |row| {
+                    let meta: Option<String> = row.get(3)?;
+                    let meta: Value = meta.and_then(|m| serde_json::from_str(&m).ok()).unwrap_or(Value::Null);
+                    Ok(ApprovalView {
+                        approval: ApprovalId { call_node_id: row.get(0)?, fingerprint: row.get::<_, Option<String>>(1)?.unwrap_or_default() },
+                        run_id: row.get(2)?,
+                        tool: meta.get("tool").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                        args: row
+                            .get::<_, Option<String>>(4)?
+                            .and_then(|a| serde_json::from_str(&a).ok())
+                            .unwrap_or(Value::Null),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT seq, op_id, status, reason, applied_node_id FROM steer_queue WHERE run_id =
+                 (SELECT MAX(id) FROM run WHERE session_id = ?1 AND branch_id = ?2) ORDER BY seq",
+            )?;
+            let steer = stmt
+                .query_map(params![s.id, addr.branch], |row| {
+                    Ok(SteerView {
+                        seq: row.get::<_, i64>(0)?.max(0) as u64,
+                        op_id: row.get(1)?,
+                        status: row.get(2)?,
+                        reason: row.get(3)?,
+                        applied_node_id: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(PathSnapshot { addr: addr.clone(), head: b.head, rev: b.rev, nodes, run, approvals, steer })
+        })
+    }
+
+    /// Recovers runs whose owner process is gone: only owners whose `proc-<owner>.lock` this
+    /// process can take. Runs of live processes are never touched. Returns the recovered run count.
+    pub fn recover_dead_runs(&self) -> Result<usize, KernelError> {
+        let owners: Vec<String> = self.with_db(|conn| {
+            let sql = format!("SELECT DISTINCT owner FROM run WHERE {LIVE} AND owner != ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([&self.inner.owner], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+        })?;
+        let mut recovered = 0;
+        for owner in owners {
+            match ProcLock::claim_dead(&self.inner.locks_dir, &owner) {
+                Ok(Some(dead)) => {
+                    recovered += self.recover_owner(&owner)?;
+                    if let Err(err) = dead.retire() {
+                        eprintln!("vf-harness: could not remove lock of {owner}: {err}");
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => eprintln!("vf-harness: skipping runs of owner {owner:?}: {err}"),
+            }
+        }
+        Ok(recovered)
+    }
+
+    fn recover_owner(&self, owner: &str) -> Result<usize, KernelError> {
+        let (count, envs) = self.write(|tx| {
+            let sql = format!(
+                "SELECT r.id, r.epoch, s.uid, r.branch_id FROM run r JOIN session s ON s.id = r.session_id
+                 WHERE r.owner = ?1 AND r.{LIVE}"
+            );
+            let runs: Vec<(i64, i64, String, String)> = {
+                let mut stmt = tx.prepare(&sql)?;
+                let rows = stmt.query_map([owner], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut envs = Vec::new();
+            for (run_id, epoch, session, branch) in &runs {
+                let addr = SessionAddr { session: session.clone(), branch: branch.clone() };
+                envs.extend(self.close_run(tx, &addr, *run_id, *epoch, "interrupted", Some("crashed"))?);
+            }
+            Ok((runs.len(), envs))
+        })?;
+        self.emit(envs);
+        Ok(count)
+    }
+
+    /// Ends a run in one transaction: seals a non-empty draft as interrupted nodes, marks
+    /// in-flight `intent` as `unknown` (never rerun), denies pending approvals, marks queued
+    /// steer entries `unapplied(reason)` and sets the final status.
+    fn close_run(
+        &self,
+        tx: &Transaction<'_>,
+        addr: &SessionAddr,
+        run_id: i64,
+        epoch: i64,
+        status: &str,
+        steer_reason: Option<&str>,
+    ) -> Result<Vec<Envelope>, KernelError> {
+        let s = tree::session(tx, &addr.session)?;
+        let (tail, draft, current): (Option<i64>, String, String) = tx.query_row(
+            "SELECT tail_node_id, draft_json, status FROM run WHERE id = ?1",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if !matches!(current.as_str(), "running" | "parked" | "fenced") {
+            // Someone already closed it, for example a `MoveHead` on a parked run.
+            return Ok(Vec::new());
+        }
+        let mut envs = Vec::new();
+        let draft: Value = serde_json::from_str(&draft).unwrap_or(Value::Null);
+        let mut parent = tail;
+        for (kind, key) in [
+            (NodeKind::Reasoning, "reasoning"),
+            (NodeKind::Assistant, "text"),
+        ] {
+            let body = draft.get(key).and_then(Value::as_str).unwrap_or_default();
+            if body.is_empty() {
+                continue;
+            }
+            let id = tree::insert_node(
+                tx,
+                s.id,
+                NewNode {
+                    parent,
+                    gen_id: None,
+                    kind,
+                    call_node_id: None,
+                    call_id: None,
+                    body,
+                    meta: Some(json!({ "interrupted": true })),
+                },
+            )?;
+            parent = Some(id);
+            envs.push(tree::log(
+                tx,
+                s.id,
+                None,
+                addr,
+                Some(run_id),
+                tree::node_event(addr, tree::node(tx, &addr.session, id)?),
+            )?);
+        }
+        if parent != tail
+            && let Some(head) = parent
+            && tree::cas_head(tx, s.id, &addr.branch, tail, head)?
+        {
+            let b = tree::branch(tx, s.id, addr)?;
+            envs.push(tree::log(
+                tx,
+                s.id,
+                None,
+                addr,
+                Some(run_id),
+                branch_moved(addr, Some(head), b.rev),
+            )?);
+        }
+        tx.execute(
+            "UPDATE exec SET state = 'unknown' WHERE run_id = ?1 AND state = 'intent'",
+            [run_id],
+        )?;
+        tx.execute(
+            "UPDATE exec SET state = 'denied' WHERE run_id = ?1 AND state IN ('awaiting', 'approved')",
+            [run_id],
+        )?;
+        if let Some(reason) = steer_reason {
+            tx.execute(
+                "UPDATE steer_queue SET status = 'unapplied', reason = ?1 WHERE run_id = ?2 AND status = 'queued'",
+                params![reason, run_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE run SET status = ?1, draft_json = '', tail_node_id = ?2, updated_ms = ?3 WHERE id = ?4",
+            params![status, parent, db::now_ms(), run_id],
+        )?;
+        envs.push(tree::log(
+            tx,
+            s.id,
+            None,
+            addr,
+            Some(run_id),
+            run_state(addr, run_id, epoch, status),
+        )?);
+        Ok(envs)
+    }
+}
+
+/// Blob access for front ends that serve or accept attachments.
+pub struct Blobs {
+    kernel: SessionKernel,
+}
+
+impl Blobs {
+    /// Stores bytes and returns their content hash in hex.
+    pub fn put(&self, bytes: &[u8], mime: &str) -> Result<String, KernelError> {
+        let prepared = blob::prepare(bytes)?;
+        self.kernel.with_db(|conn| blob::put(conn, &prepared, mime))
+    }
+
+    /// Reads bytes and MIME type by content hash.
+    pub fn get(&self, hash: &str) -> Result<Option<(Vec<u8>, String)>, KernelError> {
+        self.kernel.with_db(|conn| blob::get(conn, hash))
+    }
+}

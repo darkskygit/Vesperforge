@@ -1,0 +1,176 @@
+//! Content addressed blobs in the shared database through `assetpack`.
+//!
+//! The public handle of a blob is the SHA3-256 of its bytes. `assetpack` maps it to the recipe
+//! that lists the stored chunks. Chunking and hashing run before the write transaction.
+
+use assetpack::{
+    Codec, FastCdcSplitter, FileReadLimits, FileReader, Hash32, ObjectSource, RusqliteStore,
+    SqliteStoreOptions, TRANSFORM_ID_NONE, TRANSFORM_VERSION_NONE, TransformDecoderRegistry,
+    build_recipe, parse_recipe,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::{KernelError, db};
+
+/// How long an uploaded blob stays pinned before a node must reference it.
+const UPLOAD_PIN_MS: i64 = 60 * 60 * 1000;
+
+pub(crate) fn store_options() -> SqliteStoreOptions {
+    SqliteStoreOptions {
+        namespace: Some("ap".to_owned()),
+        ..Default::default()
+    }
+}
+
+fn store(conn: &Connection) -> Result<RusqliteStore<'_>, KernelError> {
+    RusqliteStore::from_existing_connection_with_options(conn, store_options()).map_err(blob_err)
+}
+
+fn blob_err(err: assetpack::Error) -> KernelError {
+    KernelError::Blob(err.to_string())
+}
+
+pub(crate) fn parse_hash(hex: &str) -> Result<Hash32, KernelError> {
+    Hash32::from_hex(hex).map_err(|_| KernelError::Invalid(format!("invalid blob hash {hex:?}")))
+}
+
+/// Chunks, hashes and the recipe of one upload, computed without any lock held.
+pub(crate) struct Prepared<'a> {
+    content_hash: Hash32,
+    chunks: Vec<(Hash32, &'a [u8])>,
+    recipe: Vec<u8>,
+    recipe_hash: Hash32,
+}
+
+/// FastCDC chunking, SHA3-256 hashing and recipe construction. Pure CPU work.
+pub(crate) fn prepare(bytes: &[u8]) -> Result<Prepared<'_>, KernelError> {
+    let content_hash = Hash32::sha3_256(bytes);
+    let mut chunks = Vec::new();
+    let mut list = Vec::new();
+    for chunk in FastCdcSplitter::v1_defaults().split_bytes(bytes) {
+        let slice = bytes
+            .get(chunk.offset..chunk.offset + chunk.length)
+            .ok_or_else(|| KernelError::Blob("chunk out of range".to_owned()))?;
+        let len = u32::try_from(chunk.length)
+            .map_err(|_| KernelError::Blob("chunk too large".to_owned()))?;
+        let hash = Hash32::sha3_256(slice);
+        chunks.push((hash, slice));
+        list.push((hash, len));
+    }
+    let recipe = build_recipe(
+        bytes.len() as u64,
+        &list,
+        content_hash,
+        TRANSFORM_ID_NONE,
+        TRANSFORM_VERSION_NONE,
+    );
+    let recipe_hash = Hash32::sha3_256(&recipe);
+    Ok(Prepared {
+        content_hash,
+        chunks,
+        recipe,
+        recipe_hash,
+    })
+}
+
+/// Stores a prepared upload in one short write transaction and pins it for a later node.
+/// Returns the content hash in hex.
+pub(crate) fn put(
+    conn: &mut Connection,
+    prepared: &Prepared<'_>,
+    mime: &str,
+) -> Result<String, KernelError> {
+    let Prepared {
+        content_hash,
+        chunks,
+        recipe,
+        recipe_hash,
+    } = prepared;
+    db::write_tx(conn, |tx| {
+        let store = store(tx)?;
+        if store
+            .recipe_for_file_hash(content_hash)
+            .map_err(blob_err)?
+            .is_none()
+        {
+            for (hash, slice) in chunks {
+                store
+                    .put_chunk(*hash, slice, Codec::Raw)
+                    .map_err(blob_err)?;
+            }
+            store
+                .put_recipe(*recipe_hash, recipe, Codec::Raw)
+                .map_err(blob_err)?;
+            store
+                .put_file_recipe_cache_batch(&[(*content_hash, *recipe_hash)])
+                .map_err(blob_err)?;
+        }
+        tx.execute(
+            "INSERT INTO upload_pin (pin_id, recipe_hash, mime, expires_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                uuid::Uuid::new_v4().simple().to_string(),
+                recipe_hash.as_bytes().as_slice(),
+                mime,
+                db::now_ms() + UPLOAD_PIN_MS
+            ],
+        )?;
+        Ok(())
+    })?;
+    Ok(content_hash.to_hex())
+}
+
+/// Facts about a stored blob, used to bind it to a node.
+pub(crate) struct BlobFacts {
+    pub recipe_hash: Hash32,
+    pub byte_len: u64,
+}
+
+pub(crate) fn facts(
+    conn: &Connection,
+    content_hash: &Hash32,
+) -> Result<Option<BlobFacts>, KernelError> {
+    let store = store(conn)?;
+    let Some(recipe_hash) = store.recipe_for_file_hash(content_hash).map_err(blob_err)? else {
+        return Ok(None);
+    };
+    let recipe = store
+        .read_object(&recipe_hash)
+        .map_err(blob_err)?
+        .ok_or_else(|| KernelError::Blob("recipe missing".to_owned()))?;
+    let data = parse_recipe(&recipe.bytes).map_err(blob_err)?;
+    Ok(Some(BlobFacts {
+        recipe_hash,
+        byte_len: data.original_file_size,
+    }))
+}
+
+/// Reads a blob by content hash with the MIME type it was stored under.
+pub(crate) fn get(conn: &Connection, hex: &str) -> Result<Option<(Vec<u8>, String)>, KernelError> {
+    let content_hash = parse_hash(hex)?;
+    let store = store(conn)?;
+    let Some(recipe_hash) = store
+        .recipe_for_file_hash(&content_hash)
+        .map_err(blob_err)?
+    else {
+        return Ok(None);
+    };
+    let decoders = TransformDecoderRegistry::default();
+    let bytes = FileReader::new(&store, &decoders, FileReadLimits::default())
+        .read_file(recipe_hash)
+        .map_err(blob_err)?;
+    let mime: Option<String> = conn
+        .query_row(
+            "SELECT mime FROM node_blob WHERE content_hash = ?1
+             UNION ALL SELECT mime FROM upload_pin WHERE recipe_hash = ?2 LIMIT 1",
+            params![
+                content_hash.as_bytes().as_slice(),
+                recipe_hash.as_bytes().as_slice()
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(Some((
+        bytes,
+        mime.unwrap_or_else(|| "application/octet-stream".to_owned()),
+    )))
+}

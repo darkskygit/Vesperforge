@@ -1,0 +1,309 @@
+//! Append-only node tree, branch heads and the change log.
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::Value;
+use vf_harness_proto::events::{Envelope, ServerEvent};
+use vf_harness_proto::tree::{BlobRef, Node, NodeKind, SessionAddr};
+
+use super::{KernelError, db};
+
+pub(crate) struct SessionRow {
+    pub id: i64,
+    pub workspace_root: String,
+}
+
+pub(crate) fn session(conn: &Connection, uid: &str) -> Result<SessionRow, KernelError> {
+    conn.query_row(
+        "SELECT id, workspace_root FROM session WHERE uid = ?1",
+        [uid],
+        |row| {
+            Ok(SessionRow {
+                id: row.get(0)?,
+                workspace_root: row.get(1)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| KernelError::NotFound(format!("session {uid}")))
+}
+
+pub(crate) struct BranchRow {
+    pub head: Option<i64>,
+    pub rev: u64,
+}
+
+pub(crate) fn branch(
+    conn: &Connection,
+    session_id: i64,
+    addr: &SessionAddr,
+) -> Result<BranchRow, KernelError> {
+    conn.query_row(
+        "SELECT head_node_id, rev FROM branch WHERE session_id = ?1 AND id = ?2",
+        params![session_id, addr.branch],
+        |row| {
+            Ok(BranchRow {
+                head: row.get(0)?,
+                rev: row.get::<_, i64>(1)?.max(0) as u64,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| KernelError::NotFound(format!("branch {}/{}", addr.session, addr.branch)))
+}
+
+/// Moves a branch head only if it still points at `expected`. Returns false when someone moved it.
+pub(crate) fn cas_head(
+    tx: &Transaction<'_>,
+    session_id: i64,
+    branch_id: &str,
+    expected: Option<i64>,
+    new_head: i64,
+) -> Result<bool, KernelError> {
+    let changed = tx.execute(
+        "UPDATE branch SET head_node_id = ?1, rev = rev + 1, updated_ms = ?2
+         WHERE session_id = ?3 AND id = ?4 AND head_node_id IS ?5",
+        params![new_head, db::now_ms(), session_id, branch_id, expected],
+    )?;
+    Ok(changed == 1)
+}
+
+pub(crate) struct NewNode<'a> {
+    pub parent: Option<i64>,
+    pub gen_id: Option<i64>,
+    pub kind: NodeKind,
+    pub call_node_id: Option<i64>,
+    pub call_id: Option<&'a str>,
+    pub body: &'a str,
+    pub meta: Option<Value>,
+}
+
+pub(crate) fn insert_node(
+    tx: &Transaction<'_>,
+    session_id: i64,
+    node: NewNode<'_>,
+) -> Result<i64, KernelError> {
+    let meta = node.meta.as_ref().map(Value::to_string);
+    tx.execute(
+        "INSERT INTO node (session_id, parent_id, gen_id, kind, call_node_id, call_id, body, meta_json, created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            session_id,
+            node.parent,
+            node.gen_id,
+            node.kind.as_str(),
+            node.call_node_id,
+            node.call_id,
+            node.body,
+            meta,
+            db::now_ms()
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+const NODE_COLUMNS: &str = "n.id, n.parent_id, n.gen_id, n.kind, n.call_node_id, n.call_id, n.body, n.meta_json, n.created_ms";
+
+fn node_from_row(row: &rusqlite::Row<'_>, session_uid: &str) -> rusqlite::Result<Node> {
+    let kind: String = row.get(3)?;
+    let meta: Option<String> = row.get(7)?;
+    Ok(Node {
+        id: row.get(0)?,
+        session_uid: session_uid.to_owned(),
+        parent_id: row.get(1)?,
+        gen_id: row.get(2)?,
+        kind: NodeKind::parse(&kind).unwrap_or(NodeKind::System),
+        call_node_id: row.get(4)?,
+        call_id: row.get(5)?,
+        body: row.get(6)?,
+        meta: meta.and_then(|m| serde_json::from_str(&m).ok()),
+        blobs: Vec::new(),
+        created_ms: row.get(8)?,
+    })
+}
+
+fn attach_blobs(conn: &Connection, node: &mut Node) -> Result<(), KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT slot, recipe_hash, content_hash, mime, byte_len FROM node_blob WHERE node_id = ?1 ORDER BY slot",
+    )?;
+    let rows = stmt.query_map([node.id], |row| {
+        Ok(BlobRef {
+            slot: row.get(0)?,
+            recipe_hash: hex(&row.get::<_, Vec<u8>>(1)?),
+            content_hash: hex(&row.get::<_, Vec<u8>>(2)?),
+            mime: row.get(3)?,
+            byte_len: row.get::<_, i64>(4)?.max(0) as u64,
+        })
+    })?;
+    for blob in rows {
+        node.blobs.push(blob?);
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn node(conn: &Connection, session_uid: &str, id: i64) -> Result<Node, KernelError> {
+    let sql = format!(
+        "SELECT {NODE_COLUMNS} FROM node n JOIN session s ON s.id = n.session_id WHERE n.id = ?1 AND s.uid = ?2"
+    );
+    let mut node = conn
+        .query_row(&sql, params![id, session_uid], |row| {
+            node_from_row(row, session_uid)
+        })
+        .optional()?
+        .ok_or_else(|| KernelError::NotFound(format!("node {id} in session {session_uid}")))?;
+    attach_blobs(conn, &mut node)?;
+    Ok(node)
+}
+
+/// Every node from the root to `head`, in tree order.
+pub(crate) fn path(
+    conn: &Connection,
+    session_uid: &str,
+    head: Option<i64>,
+) -> Result<Vec<Node>, KernelError> {
+    let Some(head) = head else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "WITH RECURSIVE up(id) AS (
+             SELECT ?1
+             UNION ALL SELECT node.parent_id FROM node JOIN up ON node.id = up.id WHERE node.parent_id IS NOT NULL
+         )
+         SELECT {NODE_COLUMNS} FROM node n JOIN up ON n.id = up.id ORDER BY n.id"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut nodes = stmt
+        .query_map([head], |row| node_from_row(row, session_uid))?
+        .collect::<rusqlite::Result<Vec<Node>>>()?;
+    for node in &mut nodes {
+        attach_blobs(conn, node)?;
+    }
+    Ok(nodes)
+}
+
+/// `(call_node_id, call_id, exec state)` of a tool call without a result.
+pub(crate) type Dangling = (i64, Option<String>, Option<String>);
+
+/// Tool calls on `path` that have no result on `path`, with their exec state.
+pub(crate) fn dangling_calls(
+    conn: &Connection,
+    path: &[Node],
+) -> Result<Vec<Dangling>, KernelError> {
+    let answered: Vec<i64> = path
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult))
+        .filter_map(|n| n.call_node_id)
+        .collect();
+    let mut out = Vec::new();
+    for call in path
+        .iter()
+        .filter(|n| n.kind == NodeKind::ToolCall && !answered.contains(&n.id))
+    {
+        let state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM exec WHERE call_node_id = ?1",
+                [call.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        out.push((call.id, call.call_id.clone(), state));
+    }
+    Ok(out)
+}
+
+/// True when `op_id` is already recorded for the session. Returns the stored envelope.
+pub(crate) fn logged(
+    conn: &Connection,
+    session_id: i64,
+    op_id: &str,
+) -> Result<Option<Envelope>, KernelError> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT seq, payload_json FROM change_log WHERE session_id = ?1 AND op_id = ?2",
+            params![session_id, op_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((seq, payload)) => {
+            let mut env: Envelope =
+                serde_json::from_str(&payload).map_err(|e| KernelError::Invalid(e.to_string()))?;
+            env.seq = Some(seq.max(0) as u64);
+            Some(env)
+        }
+        None => None,
+    })
+}
+
+/// Appends a durable event. `op_id` is the command key for the first event of a command and a
+/// fresh key otherwise.
+pub(crate) fn log(
+    tx: &Transaction<'_>,
+    session_id: i64,
+    op_id: Option<&str>,
+    addr: &SessionAddr,
+    run: Option<i64>,
+    ev: ServerEvent,
+) -> Result<Envelope, KernelError> {
+    let mut env = Envelope {
+        addr: addr.clone(),
+        run,
+        seq: None,
+        ev,
+    };
+    let payload = serde_json::to_string(&env).map_err(|e| KernelError::Invalid(e.to_string()))?;
+    let key = match op_id {
+        Some(op) => op.to_owned(),
+        None => format!("ev:{}", uuid::Uuid::new_v4().simple()),
+    };
+    tx.execute(
+        "INSERT INTO change_log (session_id, op_id, payload_json) VALUES (?1, ?2, ?3)",
+        params![session_id, key, payload],
+    )?;
+    env.seq = Some(tx.last_insert_rowid().max(0) as u64);
+    Ok(env)
+}
+
+/// Durable events of a session after `after`, oldest first.
+pub(crate) fn replay(
+    conn: &Connection,
+    session_id: i64,
+    after: u64,
+) -> Result<Vec<Envelope>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, payload_json FROM change_log WHERE session_id = ?1 AND seq > ?2 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map(
+        params![session_id, i64::try_from(after).unwrap_or(i64::MAX)],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, payload) = row?;
+        let mut env: Envelope =
+            serde_json::from_str(&payload).map_err(|e| KernelError::Invalid(e.to_string()))?;
+        env.seq = Some(seq.max(0) as u64);
+        out.push(env);
+    }
+    Ok(out)
+}
+
+pub(crate) fn max_seq(conn: &Connection, session_id: i64) -> Result<u64, KernelError> {
+    let seq: Option<i64> = conn.query_row(
+        "SELECT MAX(seq) FROM change_log WHERE session_id = ?1",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    Ok(seq.unwrap_or(0).max(0) as u64)
+}
+
+pub(crate) fn node_event(addr: &SessionAddr, node: Node) -> ServerEvent {
+    ServerEvent::NodeCommitted {
+        session_uid: addr.session.clone(),
+        branch_id: addr.branch.clone(),
+        node,
+    }
+}

@@ -289,11 +289,12 @@ pub struct PluginManifest {
     pub views: Vec<String>,
 }
 
-/// JSON-RPC 2.0 request identifier.
+/// JSON-RPC 2.0 request identifier. It keeps the peer's exact JSON type and value so a reply
+/// echoes `7` as `7` and `"7"` as `"7"`, in both directions.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RpcId {
-    Int(i64),
+    Num(serde_json::Number),
     Str(String),
 }
 
@@ -425,7 +426,10 @@ mod tests {
         let narrowed = user_ws.tighten(&stricter_project);
         assert_eq!(narrowed.mode, SandboxMode::WorkspaceWrite);
         assert_eq!(narrowed.workspace_root, None);
-        assert_eq!(narrowed.additional_writable_roots, vec!["/tmp/b".to_owned()]);
+        assert_eq!(
+            narrowed.additional_writable_roots,
+            vec!["/tmp/b".to_owned()]
+        );
         assert_eq!(
             narrowed.denied_read_paths,
             vec!["~/.gnupg".to_owned(), "~/.ssh".to_owned()]
@@ -433,11 +437,17 @@ mod tests {
 
         let sub_project = SandboxPolicy::workspace_write("/repo/crates/sub");
         let narrowed_sub = user_ws.tighten(&sub_project);
-        assert_eq!(narrowed_sub.workspace_root.as_deref(), Some("/repo/crates/sub"));
+        assert_eq!(
+            narrowed_sub.workspace_root.as_deref(),
+            Some("/repo/crates/sub")
+        );
 
         let wider_project = SandboxPolicy::workspace_write("/repo");
         assert_eq!(
-            sub_project.tighten(&wider_project).workspace_root.as_deref(),
+            sub_project
+                .tighten(&wider_project)
+                .workspace_root
+                .as_deref(),
             Some("/repo/crates/sub")
         );
 
@@ -503,11 +513,16 @@ mod tests {
             }],
             views: vec!["matrix.view.json".to_owned()],
         };
-        let manifest_back: PluginManifest =
-            must(serde_json::from_str(&must(serde_json::to_string(&manifest))));
+        let manifest_back: PluginManifest = must(serde_json::from_str(&must(
+            serde_json::to_string(&manifest),
+        )));
         assert_eq!(manifest, manifest_back);
 
-        let req = RpcRequest::new(RpcId::Int(7), "tool.invoke", json!({ "name": "repo.check" }));
+        let req = RpcRequest::new(
+            RpcId::Num(7.into()),
+            "tool.invoke",
+            json!({ "name": "repo.check" }),
+        );
         let req_back: RpcRequest = must(serde_json::from_str(&must(serde_json::to_string(&req))));
         assert_eq!(req, req_back);
 
@@ -516,7 +531,10 @@ mod tests {
         assert_eq!(note, note_back);
 
         let ws = SandboxPolicy::workspace_write("/repo");
-        assert_eq!(ws.tighten(&SandboxPolicy::read_only()).mode, SandboxMode::ReadOnly);
+        assert_eq!(
+            ws.tighten(&SandboxPolicy::read_only()).mode,
+            SandboxMode::ReadOnly
+        );
 
         let resp_ok = RpcResponse::ok(Some(RpcId::Str("a1".to_owned())), json!({ "ok": true }));
         let resp_ok_back: RpcResponse =
@@ -524,16 +542,28 @@ mod tests {
         assert_eq!(resp_ok, resp_ok_back);
 
         let resp_err = RpcResponse::err(
-            Some(RpcId::Int(7)),
+            Some(RpcId::Num(7.into())),
             RpcError {
                 code: -32602,
                 message: "invalid params".to_owned(),
                 data: Some(json!({ "pointer": "/name" })),
             },
         );
-        let resp_err_back: RpcResponse =
-            must(serde_json::from_str(&must(serde_json::to_string(&resp_err))));
+        let resp_err_back: RpcResponse = must(serde_json::from_str(&must(serde_json::to_string(
+            &resp_err,
+        ))));
         assert_eq!(resp_err, resp_err_back);
+
+        for (wire, want) in [
+            ("7", RpcId::Num(7.into())),
+            ("\"7\"", RpcId::Str("7".to_owned())),
+            ("18446744073709551615", RpcId::Num(u64::MAX.into())),
+            ("-3", RpcId::Num((-3i64).into())),
+        ] {
+            let id: RpcId = must(serde_json::from_str(wire));
+            assert_eq!(id, want);
+            assert_eq!(must(serde_json::to_string(&id)), wire);
+        }
 
         let laws = [
             Law::Chain,

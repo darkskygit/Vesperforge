@@ -14,18 +14,22 @@ The inference engine and the harness live in separate crates so the harness adds
 
 ```text
 Vesperforge/
-├── Cargo.toml                  # members = [".", "crates/vf-serve", "crates/vf-harness-proto"]
+├── Cargo.toml                  # members = [".", "crates/vf-serve", "crates/vf-harness-proto", "crates/vf-harness"]
 │                               # default-members = ["."]
 │                               # exclude = ["web"]
 ├── crates/
 │   ├── vf-serve/               # Inference daemon (uses rusqlite 0.39 bundled)
-│   ├── vf-harness-proto/       # Zero-IO shared DTOs, ViewSpec validator, bounded expression evaluator
-│   └── vf-harness/             # Harness daemon (`vesperforge-harness`), zero dependency on root `vesperforge`
+│   ├── vf-harness-proto/       # Zero-IO shared DTOs, commands, JSON-RPC frames, ViewSpec validator, bounded evaluator
+│   └── vf-harness/             # One binary `vesperforge-harness` (serve, acp, js-worker), zero dependency on root `vesperforge`
 │       └── src/
-│           ├── kernel/         # Ring 0: SQLite/assetpack, immutable node tree, run fencing, projector
-│           ├── ext/            # Point registry, Arc<RegistrySnapshot>, dispatcher, stdio supervisor
-│           └── builtin/        # Origin::Core loop driver, built-in tools, compactor, MCP bridge
-└── web/                        # Excluded Wasm sub-workspace (`vf-gpui`, `vf-web`, static `/recovery`)
+│           ├── kernel/         # Ring 0: SQLite/assetpack, immutable node tree, run fencing, steer queue, approvals, instance locks
+│           ├── ext/            # Registry snapshots, Origin::Session overlay, tools, tool guard, principal
+│           ├── builtin/        # Origin::Core tools (read, edit, write, bash), core guard, model backend
+│           ├── sandbox/        # SandboxPolicy and SandboxBackend seam
+│           └── front/
+│               ├── web/        # HTTP POST commands, Server-Sent Events, /blob/{hash}, static /recovery
+│               └── acp/        # Agent Client Protocol over stdio JSON-RPC 2.0
+└── web/                        # Excluded Wasm sub-workspace (`vf-gpui`, `vf-web`)
 ```
 
 `vesperforge-harness` connects to a running `vesperforge-serve` instance over loopback HTTP `/v1/responses` using its bearer token so loaded model weights stay resident and multi-session cohort batching remains unified. Remote providers (Anthropic, OpenAI, Gemini) run concurrently through `llm_adapter`.
@@ -43,8 +47,9 @@ Conversation history is stored as an append-only causal tree (`node`) indexed by
 | `branch` | Named branch heads (`(session_id, id)`) | `head_node_id` moves in $O(1)$ with optimistic CAS `rev`. Revert and fork add zero nodes and trigger zero model turns |
 | `generation` | Per-generation model and cache provenance | Tracks `registry_rev`, `provider`, `protocol`, `model`, `weights_digest`, `response_id`, `prefix_hash`, and token usage |
 | `provider_opaque` | Provider continuation signatures | Stores reasoning signatures and encrypted continuation payloads keyed by `(node_id, provider_family)` |
-| `run` | Active run fencing and crash drafts | Carries monotonic `epoch` so stale outputs never advance a moved branch head. Buffers `draft_json` without mutating `node` |
-| `exec` | Tool intent and file image ledger | Records `intent` before external side effects, freezes `final_args_json`, and tracks `before_recipe`, `after_recipe`, and `receipt_recipe` |
+| `run` | Active run fencing and crash drafts | Names its `owner` process and carries a monotonic `epoch`. A partial unique index allows at most one `running` or `parked` run per `(session_id, branch_id)`. A `fenced` run lost its branch and may only append receipts. Stale outputs never advance a moved branch head. Buffers `draft_json` without mutating `node` |
+| `steer_queue` | Durable mid-turn user input | Deduplicates by `(session_id, op_id)`. Entries become `User(steered)` nodes at a step boundary or end `unapplied` with a reason |
+| `exec` | Tool intent, approval and file image ledger | Records `awaiting`, `approved` or `intent` before external side effects, freezes `final_args_json` with its approval fingerprint, and tracks `before_recipe`, `after_recipe`, and `receipt_recipe` |
 | `plugin_state_patch` | Branch-scoped `asOf` plugin state | Attached only to newly appended `node_id` rows (`NULL` value represents tombstone). Never upserted onto shared ancestors |
 | `session_kv` | Session-scoped mutable plugin KV | Keyed by `(session_id, plugin_id, state_key)` for `current` or `initial` fork semantics |
 | `node_blob` | Content-addressed blob bindings | Links `(node_id, slot)` to `assetpack` `recipe_hash`, raw SHA3-256 `content_hash`, `mime`, and `byte_len` |
@@ -55,7 +60,7 @@ Conversation history is stored as an append-only causal tree (`node`) indexed by
 
 1. **Forking mid-batch across parallel tool calls**: Moving a branch head between `result(A)` and `result(B)` while `call(C)` is still pending performs zero LLM calls, zero tool executions, and zero node inserts. Prior completed receipts from `exec` can be adopted without re-running. If the user sends a new prompt immediately, the projector keeps the shared `gen_id` intact and emits a `SkippedToolResult` marker for `call(C)` so provider signatures and KV prefix caches remain valid. Late outputs from an older `run.epoch` stay isolated to the prior branch.
 2. **Editing results or rolling back before tool calls**: Truncating a `gen_id` tail before `call(A)` causes the pure `ContextProjector` to strip invalidated `provider_opaque` entries and `response_id` for that generation and continue cleanly from committed text. Editing a tool output appends an `override` node on the new branch while preserving the original shared ancestor.
-3. **Crash recovery**: On startup, unfinished `run` entries seal non-empty `draft_json` text or reasoning into immutable interrupted nodes while discarding partial unclosed tool call drafts. Any `exec` left in `intent` transitions to `unknown` for human inspection and never auto-replays non-idempotent commands.
+3. **Crash recovery across processes**: Several harness processes may open one `harness.sqlite`. Each holds an OS file lock on `<data_dir>/locks/proc-<owner>.lock` for its whole life. At startup a process recovers only runs whose owner lock it can take, which proves that owner is gone. It never takes a database wide lock and never seals runs of a live process. Recovery seals non-empty `draft_json` text or reasoning into immutable interrupted nodes and discards unclosed tool call drafts. Any `exec` left in `intent` becomes `unknown` for human inspection and never runs again. Queued steer entries become `unapplied(crashed)`. Every connection uses WAL, `busy_timeout = 5000` and `foreign_keys = ON`, and every write runs in `BEGIN IMMEDIATE` with model streams and tool runs kept outside the transaction.
 4. **Same-model prefix fast path vs cross-provider switching**: For local `vesperforge-serve`, unedited branches pass `previous_response_id` so server-side `StoredTurn.replay` tokens hit the prefix store bit for bit without retokenization drift. Cross-provider switches strip mismatched `provider_opaque` blobs and reconstruct canonical turns from `node`.
 
 ## 4. Single-Database `assetpack` Storage and Image Deduplication
@@ -66,7 +71,7 @@ Binary attachments and tool file snapshots share `harness.sqlite` with `assetpac
 - **Race-free garbage collection**: Periodic collection gathers live recipes across `node_blob`, `exec.{before,after,receipt}_recipe`, and unexpired `upload_pin` entries inside one transaction before invoking `collect_garbage`. Downloads read via synchronous `FileReader` on a blocking worker pool.
 - **Three-tier image deduplication**:
   1. *Disk storage*: `assetpack` FastCDC content addressing deduplicates identical images across branches and sessions.
-  2. *Client to server*: Tree nodes and SSE events carry blob handles only. Browsers fetch `GET /blob/{hash}` with `Cache-Control: public, max-age=31536000, immutable`.
+  2. *Client to server*: Tree nodes and SSE events carry blob handles only. Browsers fetch `GET /blob/{hash}` with `Cache-Control: private, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff` and a sandboxing `Content-Security-Policy`. Only PNG, JPEG, WebP and GIF render inline. Every other type is served as an `application/octet-stream` attachment.
   3. *Server to inference*: Remote cloud backends reuse Files API handles (`provider_blob`) and cache anchors where supported, while local `vesperforge-serve` binds vision features directly into `ContextStore` keys. Historical images are stripped only at explicit compaction boundaries to protect prefix caches.
 
 ## 5. Extension Microkernel, Declarative UI, and Core OS Sandbox
@@ -129,6 +134,27 @@ The Rust harness implements extensibility with immutable `Arc<RegistrySnapshot>`
 
 - **Granular pinning**: `driver` pins per `Run`, hooks and tools pin per step (allowing live self-repair after `plugin_reload` mid-run), and in-flight tools pin until settlement while old workers drain by reference count. Policy revocations apply immediately across active and new runs.
 - **Atomic 4-stage `plugin_reload`**: Static validation (with exact JSON Pointer diagnostics) -> isolated handshake and capability diff check -> synthetic host and manifest self-test fixtures -> CAS swap or last-known-good retention, paired with `plugin_doc` and side-effect-free `plugin_try(point, input)`.
+
+### 5.7 Transport-Independent Session Kernel and Front Ends
+
+The kernel never holds a transport handle. Every front end translates its wire protocol into one `KernelCommand` type from `vf-harness-proto` and renders one `Envelope` event type back. A new front end therefore changes nothing in `src/kernel/` or `src/ext/`.
+
+| Kernel surface | Contract |
+| --- | --- |
+| `open(cwd, host)` | Publishes the host overlay first, then creates the session and its `main` branch. A failed injection leaves no session row |
+| `attach(addr, host)` | Republishes the overlay and records a changed injection as a `config` node when the branch is idle |
+| `dispatch(KernelCommand)` | `Prompt`, `Steer`, `Cancel`, `SetConfig`, `Resolve`, `Fork`, `MoveHead`, `Compact` and `Action`. Each command names its `SessionAddr { session, branch }` and carries an `OpId` idempotency key |
+| `subscribe(addr, cursor)` | Replays durable events after a change log sequence, then streams live events. Events with `seq = None` are volatile drafts that a slow reader may drop |
+| `snapshot(addr)` | Committed path, active run, pending approvals and steer receipts |
+
+- **Approvals are durable state, not callbacks**: A guard vote of `AskHuman` writes `exec.state = 'awaiting'`, parks the run and emits `ApprovalRequested`. The fingerprint binds `(principal, final_frozen_args, tool, run_id, epoch, policy_rev)`. `Resolve` settles it with a compare and swap on that fingerprint, so a changed call or a second answer is refused. Only the process that drives the run may resolve it. Another process gets a conflict and the state stays `awaiting`. `Allow` marks the call `approved`, and the driver writes `intent` itself right before the tool starts, so a cancel in between never leaves an `intent` that did not run. Guard votes merge as `Deny > AskHuman > Allow` and a failing guard counts as `Deny`.
+- **Moving a head under a running turn**: `MoveHead` away from the tail of the active run frees the branch at once. A `parked` run closes as `interrupted`, its pending approvals become `denied` and its queued steer entries become `unapplied(forked)`. A `running` run becomes `fenced`: it leaves the one active run slot of the branch, its late results land after its own tail as receipts and it closes as `interrupted` without moving the head.
+- **Unforgeable principal**: Only the kernel creates a `Principal`, from the run it drives. Guards decide on `(principal, tool, class, frozen args)`.
+- **Session overlay**: `publish_overlay(addr, contribs)` stores host tools and prompt sections in memory as `Origin::Session`. `pin(addr)` returns the global snapshot merged with that overlay. A session tool may not shadow a registered tool.
+- **Steer**: `Steer` accepts input for the running turn named by its `turn_key`. The same `op_id` with the same content returns the original receipt and different content is a conflict. Entries become `User(steered)` nodes after a tool batch commits and before the next model call. A run only finishes when no entry is queued, so an entry is either consumed or refused, never lost. Cancel, fork and crash mark queued entries `unapplied` with a reason.
+- **Credentials and child processes**: `Secret` implements neither `Serialize`, `Debug` nor `Display` and zeroes its bytes on drop. Child processes get `Stdio::null()` or `Stdio::piped()`, never inherited stdio. `bash` runs each command in its own process group and kills the group when the call ends, times out or is cancelled. Built-in file tools refuse paths that leave the workspace through `..`, through a symlink or through a symlink whose target does not exist yet. Library code writes logs to stderr only, so stdout stays free for the protocol of the mode.
+- **One binary, three modes**: `vesperforge-harness serve` runs the HTTP front end (`POST /v1/commands`, Server-Sent Events, `GET /blob/{hash}` with immutable caching, and the zero-Wasm `/recovery` page built from plain HTML forms). `vesperforge-harness acp` runs the Agent Client Protocol front end over stdio and reaches the same kernel in process. `vesperforge-harness js-worker` is the plugin worker entry. Arguments are parsed by hand from `std::env::args_os()`.
+- **Layering checks**: `crates/vf-harness/tests/architecture.rs` fails when `src/kernel/` or `src/ext/` references a front end or an HTTP crate, when `vf-harness-proto` contains a transport word, when a child inherits stdio or when `Secret` gains a printable or serializable trait.
 
 ## 6. Phased Delivery Roadmap
 

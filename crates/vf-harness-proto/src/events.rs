@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tree::Node;
+use crate::tree::{ExecStatus, Node, OpId, SessionAddr};
 
 /// Lifecycle state reported for a fenced run on a branch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -13,6 +13,7 @@ pub enum RunPhase {
     Aborted,
     Interrupted,
     Failed,
+    Fenced,
 }
 
 /// Incremental server-sent event payload for browser and headless clients.
@@ -67,6 +68,30 @@ pub enum ServerEvent {
         epoch: u64,
         phase: RunPhase,
     },
+    ToolCallUpdated {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+        call_node_id: i64,
+        tool: String,
+        status: ExecStatus,
+    },
+    UsageUpdated {
+        session_uid: String,
+        branch_id: String,
+        used: u64,
+        #[serde(default)]
+        size: Option<u64>,
+    },
+    ApprovalRequested {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+        approval: ApprovalId,
+        tool: String,
+        args: Value,
+        principal: String,
+    },
     Error {
         code: String,
         message: String,
@@ -75,7 +100,101 @@ pub enum ServerEvent {
     },
 }
 
-/// Ordered SSE envelope carrying a monotonic change-log sequence cursor.
+/// Pending approval handle. The fingerprint binds the decision to the frozen call it was shown for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApprovalId {
+    pub call_node_id: i64,
+    pub fingerprint: String,
+}
+
+/// Human decision on a pending approval.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+}
+
+/// One part of user supplied content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    Blob { hash: String, mime: String },
+}
+
+/// Transport independent command accepted by the session kernel. It carries no credentials.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum KernelCommand {
+    Prompt {
+        addr: SessionAddr,
+        op: OpId,
+        content: Vec<ContentPart>,
+        #[serde(default)]
+        expected_head: Option<i64>,
+        #[serde(default)]
+        turn_key: Option<String>,
+    },
+    Steer {
+        addr: SessionAddr,
+        op: OpId,
+        turn_key: String,
+        content: Vec<ContentPart>,
+    },
+    Cancel {
+        addr: SessionAddr,
+    },
+    SetConfig {
+        addr: SessionAddr,
+        op: OpId,
+        key: String,
+        value: Value,
+    },
+    Resolve {
+        approval: ApprovalId,
+        decision: ApprovalDecision,
+    },
+    Compact {
+        addr: SessionAddr,
+        op: OpId,
+    },
+    Fork {
+        addr: SessionAddr,
+        op: OpId,
+        at: i64,
+        name: String,
+    },
+    MoveHead {
+        addr: SessionAddr,
+        op: OpId,
+        to: i64,
+        expected_rev: u64,
+    },
+    Action {
+        addr: SessionAddr,
+        op: OpId,
+        instance: String,
+        view_revision: u64,
+        action_id: String,
+        #[serde(default)]
+        input: Value,
+    },
+}
+
+/// Kernel event addressed to one branch. `seq` is set when the event is durable in the change log
+/// and is `None` for volatile draft deltas that a slow reader may drop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub addr: SessionAddr,
+    #[serde(default)]
+    pub run: Option<i64>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    pub ev: ServerEvent,
+}
+
+/// Ordered event stream envelope carrying a monotonic change-log sequence cursor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServerEventEnvelope {
     pub seq: u64,
@@ -183,6 +302,32 @@ mod tests {
                 epoch: 2,
                 phase: RunPhase::Done,
             },
+            ServerEvent::ToolCallUpdated {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                call_node_id: 12,
+                tool: "bash".to_owned(),
+                status: ExecStatus::Intent,
+            },
+            ServerEvent::UsageUpdated {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                used: 5120,
+                size: Some(131_072),
+            },
+            ServerEvent::ApprovalRequested {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                approval: ApprovalId {
+                    call_node_id: 12,
+                    fingerprint: "ab".repeat(32),
+                },
+                tool: "bash".to_owned(),
+                args: json!({ "command": "ls" }),
+                principal: "root:1".to_owned(),
+            },
             ServerEvent::Error {
                 code: "stale_view".to_owned(),
                 message: "View revision mismatch".to_owned(),
@@ -207,7 +352,8 @@ mod tests {
             op_id: "op-99".to_owned(),
             input: json!({ "filter": "unit" }),
         };
-        let req_back: ActionRequest = must(serde_json::from_str(&must(serde_json::to_string(&req))));
+        let req_back: ActionRequest =
+            must(serde_json::from_str(&must(serde_json::to_string(&req))));
         assert_eq!(req, req_back);
 
         let responses = [
@@ -225,8 +371,101 @@ mod tests {
             },
         ];
         for resp in responses {
-            let back: ActionResponse = must(serde_json::from_str(&must(serde_json::to_string(&resp))));
+            let back: ActionResponse =
+                must(serde_json::from_str(&must(serde_json::to_string(&resp))));
             assert_eq!(resp, back);
         }
+    }
+
+    #[test]
+    fn kernel_commands_and_envelope_roundtrip_json() {
+        let addr = SessionAddr {
+            session: "s1".to_owned(),
+            branch: "main".to_owned(),
+        };
+        let op = || OpId("op-1".to_owned());
+        let commands = vec![
+            KernelCommand::Prompt {
+                addr: addr.clone(),
+                op: op(),
+                content: vec![
+                    ContentPart::Text {
+                        text: "hi".to_owned(),
+                    },
+                    ContentPart::Blob {
+                        hash: "cd".repeat(32),
+                        mime: "image/png".to_owned(),
+                    },
+                ],
+                expected_head: Some(3),
+                turn_key: Some("t1".to_owned()),
+            },
+            KernelCommand::Steer {
+                addr: addr.clone(),
+                op: op(),
+                turn_key: "t1".to_owned(),
+                content: vec![ContentPart::Text {
+                    text: "also".to_owned(),
+                }],
+            },
+            KernelCommand::Cancel { addr: addr.clone() },
+            KernelCommand::SetConfig {
+                addr: addr.clone(),
+                op: op(),
+                key: "model".to_owned(),
+                value: json!("local"),
+            },
+            KernelCommand::Resolve {
+                approval: ApprovalId {
+                    call_node_id: 9,
+                    fingerprint: "ef".repeat(32),
+                },
+                decision: ApprovalDecision::Deny,
+            },
+            KernelCommand::Compact {
+                addr: addr.clone(),
+                op: op(),
+            },
+            KernelCommand::Fork {
+                addr: addr.clone(),
+                op: op(),
+                at: 7,
+                name: "retry".to_owned(),
+            },
+            KernelCommand::MoveHead {
+                addr: addr.clone(),
+                op: op(),
+                to: 5,
+                expected_rev: 2,
+            },
+            KernelCommand::Action {
+                addr: addr.clone(),
+                op: op(),
+                instance: "card-1".to_owned(),
+                view_revision: 4,
+                action_id: "rerun".to_owned(),
+                input: json!({}),
+            },
+        ];
+        for cmd in commands {
+            let back: KernelCommand =
+                must(serde_json::from_str(&must(serde_json::to_string(&cmd))));
+            assert_eq!(cmd, back);
+        }
+
+        let env = Envelope {
+            addr,
+            run: Some(1),
+            seq: None,
+            ev: ServerEvent::TokenDelta {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                epoch: 1,
+                delta: "x".to_owned(),
+            },
+        };
+        let back: Envelope = must(serde_json::from_str(&must(serde_json::to_string(&env))));
+        assert_eq!(env, back);
     }
 }

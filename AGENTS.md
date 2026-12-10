@@ -13,6 +13,12 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 - `crates/vf-serve/`: the `vf-serve` crate. It builds `vesperforge-serve`, the HTTP/SSE and WebSocket Responses API,
   Chat Completions and image-job daemon. Its wire contract is `docs/text-api.md`, `docs/runtime.md` and
   `docs/operations.md`.
+- `crates/vf-harness-proto/`: zero IO data types shared by the harness and its web client: commands, events,
+  JSON-RPC frames, view specs and the bounded expression evaluator.
+- `crates/vf-harness/`: the `vf-harness` crate. It builds `vesperforge-harness` with the `serve`, `acp` and
+  `js-worker` modes. It never depends on the root `vesperforge` crate. `src/kernel/` and `src/ext/` must not reference
+  `src/front/` or an HTTP crate, which `tests/architecture.rs` checks. Its contract is
+  `docs/vf-harness-architecture.md`.
 - `native/`: C++20 model graphs and Metal kernels on Apple MLX, behind a small C ABI (`native/mlx_ffi.cpp`).
   `build.rs` compiles the translation units it lists and links MLX from `MLX_ROOT`.
 - `native/vendor/`: adapted third-party Metal kernels. Each file keeps its upstream license.
@@ -176,8 +182,8 @@ Run the narrowest check that proves or falsifies a change before escalating to f
 
 ## Releases
 
-- `Cargo.toml` and `crates/vf-serve/Cargo.toml` carry the same version. `.github/workflows/release.yml` fails when they
-  differ or when the tag is not `v<version>`.
+- `Cargo.toml`, `crates/vf-serve/Cargo.toml`, `crates/vf-harness-proto/Cargo.toml` and `crates/vf-harness/Cargo.toml`
+  carry the same version. `.github/workflows/release.yml` fails when they differ or when the tag is not `v<version>`.
 - Push the tag `v<version>` to build, test, package and publish the archive. After the release, set the new URL and
   `sha256` in `Formula/vesperforge.rb` in a separate `chore(release)` commit.
 - The MLX pin lives in `tools/release.sh` (`MLX_VERSION`, `MLX_WHEEL_SHA256`). Change `README.md`, `THIRD_PARTY.md`

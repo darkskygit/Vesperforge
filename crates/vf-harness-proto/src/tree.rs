@@ -19,6 +19,18 @@ fn default_branch() -> String {
     "main".to_owned()
 }
 
+/// Address of one branch of one session. Every command and event names its branch explicitly.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SessionAddr {
+    pub session: String,
+    pub branch: String,
+}
+
+/// Client idempotency key of a command, unique per session.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OpId(pub String);
+
 /// Named branch pointer into an append-only session node tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Branch {
@@ -45,6 +57,51 @@ pub enum NodeKind {
     Compaction,
     Summary,
     PluginStatePatch,
+    Config,
+    Inject,
+    Override,
+}
+
+impl NodeKind {
+    /// Returns the stored and wire name of the kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Reasoning => "reasoning",
+            Self::ToolCall => "tool_call",
+            Self::ToolResult => "tool_result",
+            Self::SkippedToolResult => "skipped_tool_result",
+            Self::Compaction => "compaction",
+            Self::Summary => "summary",
+            Self::PluginStatePatch => "plugin_state_patch",
+            Self::Config => "config",
+            Self::Inject => "inject",
+            Self::Override => "override",
+        }
+    }
+
+    /// Parses a stored kind name.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.as_str() == name)
+    }
+
+    const ALL: [Self; 13] = [
+        Self::System,
+        Self::User,
+        Self::Assistant,
+        Self::Reasoning,
+        Self::ToolCall,
+        Self::ToolResult,
+        Self::SkippedToolResult,
+        Self::Compaction,
+        Self::Summary,
+        Self::PluginStatePatch,
+        Self::Config,
+        Self::Inject,
+        Self::Override,
+    ];
 }
 
 /// Content-addressed blob attachment reference bound to a node slot.
@@ -88,17 +145,63 @@ pub enum ExecClass {
     FsWrite,
     Shell,
     Plugin,
+    Mcp,
 }
 
 /// Durable execution state recorded around external side effects.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecStatus {
-    Pending,
-    Running,
-    Committed,
-    Failed,
+    Awaiting,
+    Approved,
+    Intent,
+    Done,
     Unknown,
+    Failed,
+    Denied,
+}
+
+impl ExecClass {
+    /// Returns the stored name of the class.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::FsWrite => "fs_write",
+            Self::Shell => "shell",
+            Self::Plugin => "plugin",
+            Self::Mcp => "mcp",
+        }
+    }
+}
+
+impl ExecStatus {
+    /// Returns the stored name of the state.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Awaiting => "awaiting",
+            Self::Approved => "approved",
+            Self::Intent => "intent",
+            Self::Done => "done",
+            Self::Unknown => "unknown",
+            Self::Failed => "failed",
+            Self::Denied => "denied",
+        }
+    }
+
+    /// Parses a stored state name.
+    pub fn parse(name: &str) -> Option<Self> {
+        [
+            Self::Awaiting,
+            Self::Approved,
+            Self::Intent,
+            Self::Done,
+            Self::Unknown,
+            Self::Failed,
+            Self::Denied,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == name)
+    }
 }
 
 /// Tool execution ledger record capturing intent, frozen arguments, and file images.
@@ -142,7 +245,8 @@ mod tests {
             created_ms: 1_700_000_000_000,
             archived: false,
         };
-        let meta_back: SessionMeta = must(serde_json::from_str(&must(serde_json::to_string(&meta))));
+        let meta_back: SessionMeta =
+            must(serde_json::from_str(&must(serde_json::to_string(&meta))));
         assert_eq!(meta, meta_back);
 
         let branch = Branch {
@@ -182,7 +286,7 @@ mod tests {
             call_node_id: 40,
             run_id: 3,
             class: ExecClass::FsWrite,
-            status: ExecStatus::Committed,
+            status: ExecStatus::Done,
             final_args: Some(json!({ "path": "src/main.rs" })),
             file_path: Some("src/main.rs".to_owned()),
             before_recipe: Some("cc".repeat(32)),
@@ -191,5 +295,46 @@ mod tests {
         };
         let exec_back: ExecRecord = must(serde_json::from_str(&must(serde_json::to_string(&exec))));
         assert_eq!(exec, exec_back);
+
+        let addr = SessionAddr {
+            session: "0194f000-0000-7000-8000-000000000001".to_owned(),
+            branch: "alt1".to_owned(),
+        };
+        let addr_back: SessionAddr =
+            must(serde_json::from_str(&must(serde_json::to_string(&addr))));
+        assert_eq!(addr, addr_back);
+        assert_eq!(
+            must(serde_json::to_string(&OpId("op-1".to_owned()))),
+            "\"op-1\""
+        );
+        for kind in NodeKind::ALL {
+            assert_eq!(
+                must(serde_json::to_string(&kind)),
+                format!("\"{}\"", kind.as_str())
+            );
+            assert_eq!(NodeKind::parse(kind.as_str()), Some(kind));
+        }
+        for state in [
+            ExecStatus::Awaiting,
+            ExecStatus::Approved,
+            ExecStatus::Intent,
+            ExecStatus::Done,
+            ExecStatus::Unknown,
+            ExecStatus::Failed,
+            ExecStatus::Denied,
+        ] {
+            assert_eq!(
+                must(serde_json::to_string(&state)),
+                format!("\"{}\"", state.as_str())
+            );
+            assert_eq!(ExecStatus::parse(state.as_str()), Some(state));
+        }
+        for (kind, wire) in [
+            (NodeKind::Config, "\"config\""),
+            (NodeKind::Inject, "\"inject\""),
+            (NodeKind::Override, "\"override\""),
+        ] {
+            assert_eq!(must(serde_json::to_string(&kind)), wire);
+        }
     }
 }
