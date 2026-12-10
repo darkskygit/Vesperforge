@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "vesperforge"
-version = "0.0.27"
+version = "0.0.28"
 edition = "2024"
 rust-version = "1.92"
 description = "Long-context multimodal and multi-stream LLM inference engine for Apple silicon"
