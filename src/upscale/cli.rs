@@ -9,10 +9,14 @@
 
 use std::{
     collections::BTreeMap,
+    error::Error,
     fs,
+    io::{self, Write},
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+type CliResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 use super::{
     Arch, Precision, RunOptions, Tiling, Upscaler, arch_of, gpu_memory, parse_kind, prepare, pth, reset_peak_memory,
@@ -77,48 +81,91 @@ struct Args {
     version: bool,
 }
 
+fn split_long_flag(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--")
+        && let Some((flag, val)) = arg.split_once('=')
+    {
+        return (flag, Some(val));
+    }
+    (arg, None)
+}
+
 fn parse(argv: &[String]) -> Result<Args, String> {
     let mut a = Args { tile: 512, quality: 0.92, size: 96, ..Args::default() };
     let mut it = argv.iter();
-    let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| {
-        it.next().cloned().ok_or_else(|| format!("{flag} needs a value"))
-    };
     while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-h" | "--help" => a.help = true,
-            "-V" | "--version" => a.version = true,
-            "-w" | "--weights" => a.weights = Some(value(&mut it, arg)?.into()),
-            "-i" | "--input" => a.input = Some(value(&mut it, arg)?.into()),
-            "-o" | "--output" => a.output = Some(value(&mut it, arg)?.into()),
+        let (flag, eq_val) = split_long_flag(arg.as_str());
+        let no_value = || -> Result<(), String> {
+            if eq_val.is_some() {
+                return Err(format!("{flag} does not take a value"));
+            }
+            Ok(())
+        };
+        let mut value = |flag_name: &str| -> Result<String, String> {
+            if let Some(val) = eq_val {
+                return Ok(val.to_owned());
+            }
+            it.next().cloned().ok_or_else(|| format!("{flag_name} needs a value"))
+        };
+        match flag {
+            "-h" | "--help" => {
+                no_value()?;
+                a.help = true;
+            }
+            "-V" | "--version" => {
+                no_value()?;
+                a.version = true;
+            }
+            "-w" | "--weights" => a.weights = Some(value(flag)?.into()),
+            "-i" | "--input" => a.input = Some(value(flag)?.into()),
+            "-o" | "--output" => a.output = Some(value(flag)?.into()),
             "-m" | "--model" => {
-                let v = value(&mut it, arg)?;
+                let v = value(flag)?;
                 a.model = Some(parse_kind(&v).ok_or_else(|| format!("unknown model {v}"))?);
             }
-            "--tile" => a.tile = number(&value(&mut it, arg)?, arg)?,
-            "--size" => a.size = number(&value(&mut it, arg)?, arg)?,
-            "--halo" => a.halo = Some(number(&value(&mut it, arg)?, arg)?),
-            "--whole" => a.whole = true,
-            "--fp32" => a.fp32 = true,
-            "--no-clamp" => a.no_clamp = true,
-            "--json" => a.json = true,
+            "--tile" => a.tile = number(&value(flag)?, flag)?,
+            "--size" => a.size = number(&value(flag)?, flag)?,
+            "--halo" => a.halo = Some(number(&value(flag)?, flag)?),
+            "--whole" => {
+                no_value()?;
+                a.whole = true;
+            }
+            "--fp32" => {
+                no_value()?;
+                a.fp32 = true;
+            }
+            "--no-clamp" => {
+                no_value()?;
+                a.no_clamp = true;
+            }
+            "--json" => {
+                no_value()?;
+                a.json = true;
+            }
             "--format" => {
-                let v = value(&mut it, arg)?;
+                let v = value(flag)?;
                 a.format = Some(
                     EncodeFormat::from_extension(std::path::Path::new(&format!("x.{v}")))
                         .ok_or_else(|| format!("unknown format {v}"))?,
                 );
             }
             "--quality" => {
-                let v = value(&mut it, arg)?;
+                let v = value(flag)?;
                 a.quality = v.parse().map_err(|_| format!("invalid --quality {v}"))?;
             }
-            "--inspect" => a.inspect = Some(value(&mut it, arg)?.into()),
+            "--inspect" => a.inspect = Some(value(flag)?.into()),
             "--convert" => {
-                let src = value(&mut it, arg)?;
-                let dst = value(&mut it, arg)?;
+                if eq_val.is_some() {
+                    return Err("--convert requires two paths: --convert <src> <dst>".into());
+                }
+                let src = value(flag)?;
+                let dst = it.next().cloned().ok_or_else(|| format!("{flag} needs a value"))?;
                 a.convert = Some((src.into(), dst.into()));
             }
-            "--self-test" => a.self_test = true,
+            "--self-test" => {
+                no_value()?;
+                a.self_test = true;
+            }
             other => return Err(format!("unknown argument {other} (see --help)")),
         }
     }
@@ -160,25 +207,44 @@ fn options(a: &Args) -> RunOptions {
     RunOptions { tiling, tile: a.tile, clamp: !a.no_clamp }
 }
 
-/// Runs the CLI with arguments after the program name.
+/// Runs the CLI with arguments after the program name, writing to stdout.
 pub fn run(argv: &[String]) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    match run_to(argv, &mut stdout) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
+            {
+                return Ok(());
+            }
+            Err(error.to_string())
+        }
+    }
+}
+
+/// Runs the CLI with arguments after the program name, writing output to `output`.
+pub fn run_to(argv: &[String], output_sink: &mut dyn Write) -> CliResult<()> {
     let a = parse(argv)?;
     if a.version {
-        println!("vesperforge-upscale {}", env!("CARGO_PKG_VERSION"));
+        writeln!(output_sink, "vesperforge-upscale {}", env!("CARGO_PKG_VERSION"))?;
+        output_sink.flush()?;
         return Ok(());
     }
     if a.help || argv.is_empty() {
-        print!("{USAGE}");
+        output_sink.write_all(USAGE.as_bytes())?;
+        output_sink.flush()?;
         return Ok(());
     }
     if let Some(path) = &a.inspect {
-        return inspect(path);
+        return inspect_to(path, output_sink);
     }
     if let Some((src, dst)) = &a.convert {
-        return convert(src, dst);
+        return convert_to(src, dst, output_sink);
     }
     if a.self_test {
-        return self_test(&a);
+        return self_test_to(&a, output_sink);
     }
     let weights = a.weights.as_ref().ok_or("missing --weights")?;
     let input = a.input.as_ref().ok_or("missing --input")?;
@@ -186,22 +252,22 @@ pub fn run(argv: &[String]) -> Result<(), String> {
     let precision = if a.fp32 { Precision::Fp32 } else { Precision::Fp16 };
 
     let t0 = Instant::now();
-    let upscaler = Upscaler::load(weights, a.model, precision).map_err(|e| e.to_string())?;
+    let upscaler = Upscaler::load(weights, a.model, precision)?;
     let t_load = t0.elapsed();
     let t1 = Instant::now();
-    let frame = ImageFrame::read(input).map_err(|e| e.to_string())?;
+    let frame = ImageFrame::read(input)?;
     let (iw, ih, alpha) = (frame.width(), frame.height(), frame.has_alpha());
     let t_decode = t1.elapsed();
     reset_peak_memory();
     let mut yields = 0u64;
-    crate::signal::check().map_err(|e| e.to_string())?;
+    crate::signal::check()?;
     let t2 = Instant::now();
-    let (out, stats) = upscaler.run(frame, &options(&a), &mut || yields += 1).map_err(|e| e.to_string())?;
-    crate::signal::check().map_err(|e| e.to_string())?;
+    let (out, stats) = upscaler.run(frame, &options(&a), &mut || yields += 1)?;
+    crate::signal::check()?;
     let t_run = t2.elapsed();
     let (_, gpu_peak, _) = gpu_memory();
     let t3 = Instant::now();
-    out.write(output, a.format, a.quality).map_err(|e| e.to_string())?;
+    out.write(output, a.format, a.quality)?;
     let t_encode = t3.elapsed();
     let receipt = serde_json::json!({
         "model": upscaler.arch().family(),
@@ -225,11 +291,12 @@ pub fn run(argv: &[String]) -> Result<(), String> {
         "rss_peak_mib": mib(peak_rss()),
     });
     if a.json {
-        println!("{receipt}");
+        writeln!(output_sink, "{receipt}")?;
     } else {
-        println!(
+        writeln!(
+            output_sink,
             "{} {}x{} -> {}x{} ({:?}, {:?}, tile {}): load {:.1} ms, decode {:.1} ms, upscale {:.1} ms, \
-             encode+write {:.1} ms; {} tiles, {} yields, {} SE barriers; GPU peak {:.1} MiB, RSS peak {:.1} MiB",
+             encode+write {:.1} ms, {} tiles, {} yields, {} SE barriers, GPU peak {:.1} MiB, RSS peak {:.1} MiB",
             upscaler.arch().family(),
             iw,
             ih,
@@ -247,16 +314,18 @@ pub fn run(argv: &[String]) -> Result<(), String> {
             stats.se_barriers,
             mib(gpu_peak),
             mib(peak_rss()),
-        );
+        )?;
     }
+    output_sink.flush()?;
     Ok(())
 }
 
-fn inspect(path: &std::path::Path) -> Result<(), String> {
-    let checkpoint = pth::load(path).map_err(|e| e.to_string())?;
-    let prepared = prepare(&checkpoint, None).map_err(|e| e.to_string())?;
+fn inspect_to(path: &std::path::Path, output_sink: &mut dyn Write) -> CliResult<()> {
+    let checkpoint = pth::load(path)?;
+    let prepared = prepare(&checkpoint, None)?;
     let params: usize = prepared.tensors.iter().map(|t| t.data.len()).sum();
-    println!(
+    writeln!(
+        output_sink,
         "{}",
         serde_json::json!({
             "container": format!("{:?}", checkpoint.container),
@@ -271,13 +340,14 @@ fn inspect(path: &std::path::Path) -> Result<(), String> {
             "tensors": prepared.tensors.len(),
             "parameters": params,
         })
-    );
+    )?;
+    output_sink.flush()?;
     Ok(())
 }
 
-fn convert(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
-    let checkpoint = pth::load(src).map_err(|e| e.to_string())?;
-    let prepared = prepare(&checkpoint, None).map_err(|e| e.to_string())?;
+fn convert_to(src: &std::path::Path, dst: &std::path::Path, output_sink: &mut dyn Write) -> CliResult<()> {
+    let checkpoint = pth::load(src)?;
+    let prepared = prepare(&checkpoint, None)?;
     let mut out = pth::Checkpoint::default();
     for t in &prepared.tensors {
         let data = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -287,14 +357,15 @@ fn convert(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
     if let Arch::Cugan { pro: true, .. } = prepared.arch {
         meta.insert("vf.cugan.pro".into(), "true".into());
     }
-    fs::write(dst, pth::write_safetensors(&out, &meta)).map_err(|e| e.to_string())?;
-    println!("{} -> {} ({})", src.display(), dst.display(), prepared.arch.family());
+    fs::write(dst, pth::write_safetensors(&out, &meta))?;
+    writeln!(output_sink, "{} -> {} ({})", src.display(), dst.display(), prepared.arch.family())?;
+    output_sink.flush()?;
     Ok(())
 }
 
 /// Synthetic weights for every registered topology, written to and read back
 /// from all three containers, then tiled vs whole parity on the GPU.
-fn self_test(a: &Args) -> Result<(), String> {
+fn self_test_to(a: &Args, output_sink: &mut dyn Write) -> CliResult<()> {
     use UpscaleModelKind as K;
     let size = a.size.max(8);
     let (w, h) = (size + 7, size - 3);
@@ -319,7 +390,7 @@ fn self_test(a: &Args) -> Result<(), String> {
         K::RealCuganPro2x,
         K::RealCuganPro3x,
     ] {
-        crate::signal::check().map_err(|e| e.to_string())?;
+        crate::signal::check()?;
         let arch = arch_of(kind);
         let checkpoint = synthetic_checkpoint(arch, 7, pth::DType::F16);
         let specs = pth::synth::specs_of(&checkpoint);
@@ -329,20 +400,21 @@ fn self_test(a: &Args) -> Result<(), String> {
             Arch::Cugan { .. } => pth::synth::torch_zip(&specs, None, pro, true),
             _ => pth::synth::torch_zip(&specs, Some("params_ema"), false, false),
         };
-        let upscaler = Upscaler::from_bytes(&bytes, Some(kind), Precision::Fp16).map_err(|e| e.to_string())?;
+        let upscaler = Upscaler::from_bytes(&bytes, Some(kind), Precision::Fp16)?;
         let frame = || ImageFrame::from_rgb8(w, h, pixels.clone()).map_err(|e| e.to_string());
-        let run = |tiling| {
+        let run = |tiling| -> CliResult<_> {
             let options = RunOptions { tiling, tile: a.tile.min(size / 2).max(8), clamp: true };
             let t = Instant::now();
-            let (out, stats) = upscaler.run(frame()?, &options, &mut || {}).map_err(|e| e.to_string())?;
-            Ok::<_, String>((out.to_f32().map_err(|e| e.to_string())?, stats, t.elapsed()))
+            let (out, stats) = upscaler.run(frame()?, &options, &mut || {})?;
+            Ok((out.to_f32()?, stats, t.elapsed()))
         };
         let (whole, _, tw) = run(Tiling::Whole)?;
         let (tiled, stats, tt) = run(Tiling::Exact)?;
         let (psnr, max) = compare(&whole, &tiled);
         let ok = psnr > 115.0 && max <= 1.0 / 255.0;
         failed += usize::from(!ok);
-        println!(
+        writeln!(
+            output_sink,
             "{:<24} whole {:>7.1} ms | exact tiles {:>3} ({} SE barriers) {:>7.1} ms | PSNR {} dB, max |d| {:.2e} {}",
             format!("{kind:?}"),
             ms(tw),
@@ -352,10 +424,11 @@ fn self_test(a: &Args) -> Result<(), String> {
             if psnr.is_infinite() { "inf".to_owned() } else { format!("{psnr:.1}") },
             max,
             if ok { "ok" } else { "FAIL" }
-        );
+        )?;
     }
+    output_sink.flush()?;
     if failed > 0 {
-        return Err(format!("{failed} topologies failed tiled-vs-whole parity"));
+        return Err(format!("{failed} topologies failed tiled-vs-whole parity").into());
     }
     Ok(())
 }
@@ -382,5 +455,40 @@ mod tests {
     fn parses_version_flags() {
         assert!(parse(&["-V".into()]).unwrap().version);
         assert!(parse(&["--version".into()]).unwrap().version);
+    }
+
+    #[test]
+    fn parses_equals_flags_and_handles_broken_pipe() {
+        let parsed = parse(&[
+            "--weights=/tmp/w.safetensors".into(),
+            "--input=/tmp/in.png".into(),
+            "--output=/tmp/out.png".into(),
+            "--tile=256".into(),
+            "--quality=0.85".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.weights.as_deref(), Some(std::path::Path::new("/tmp/w.safetensors")));
+        assert_eq!(parsed.tile, 256);
+        assert!((parsed.quality - 0.85).abs() < 1e-6);
+        assert!(parsed.json);
+
+        assert!(parse(&["--json=true".into()]).is_err());
+        assert!(parse(&["--convert=a.pth".into()]).is_err());
+
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let err = run_to(&["--version".into()], &mut BrokenPipeWriter).unwrap_err();
+        assert!(
+            err.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+        );
     }
 }

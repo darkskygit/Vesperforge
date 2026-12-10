@@ -376,25 +376,7 @@ qwen27=/path/to/models/Qwen3.8-27B
 ./target/release/vesperforge --model "$qwen27" --mtp --json --prompt 'Name the capital of Japan.'
 ```
 
-`--prompt` generates until EOS (up to the model's `max_position_embeddings`)
-unless `--max-tokens` sets a cap, with KV caches growing on demand. `--image`
-may be repeated in order, `--prompt-file -` reads the prompt from stdin,
-`--system` sets a system message, `--thinking` enables the checkpoint's
-reasoning mode and `--dry-run` renders and tokenizes without loading weights.
-`--json` prints one result object with `text`, `prompt_tokens`, `cached_tokens`,
-`generated_tokens`, `stop_reason`, `prefill_seconds` and `generation_seconds`,
-plus `glm_wired`, `reasoning`, `mtp` and `dspark` when applicable. Flash route
-counters print to stderr on single-prompt runs, while process memory and route
-counters are reported in the final summary record of `--requests` batch mode.
-`--context-cache DIR` is text-only (rejected with `--image`) and restores the
-longest cached prefix of a text prompt from `DIR` before storing the new prefix,
-so a repeated or extended prompt skips the prefill of its cached part with the
-same output bits. It is not supported on `Ling-3.2-air`, `Inkling-2-Mini` or
-`ERNIE-5.5-Flash-Preview`. Use `-V` / `--version` to print the build version,
-`--glm-sparse-nax` to force the GLM sparse NAX route and `--glm-wired-gib` to
-override the wired memory budget.
-Replace a checkpoint file with an atomic rename while a model runs. Writing into
-a file that the model streams makes every later request fail until a restart.
+`--prompt` (or `-p`, plus piped stdin when non-interactive, or `--prompt-file -`) generates until EOS (up to the model's `max_position_embeddings`) unless `--max-tokens` / `-n` sets a cap or `--context-length` overrides the runtime KV budget. `--model` accepts `-m` and `--flag=value` syntax. `--image` may be repeated in order, `--system` sets a system message, `--thinking` enables the checkpoint's reasoning mode, `--hide-thinking` hides `<think>...</think>` blocks on stdout, `--raw` skips chat-template formatting for base-model continuation, `--quiet` (`-q`) suppresses non-fatal stderr diagnostics and `--dry-run` renders and tokenizes without loading weights. Text runs support stateless sampling via `--temperature`, `--top-p`, `--top-k`, `--seed` (`u64` or `random`, which samples from the OS CSPRNG when `temperature > 0`) and repeatable `--stop` sequences (`1..=4` strings). `--json` prints one result object with `text`, `prompt_tokens`, `cached_tokens`, `generated_tokens`, `stop_reason`, `prefill_seconds` and `generation_seconds`, plus `reasoning` when reasoning events are emitted, `seed` when sampling, and `glm_wired`, `mtp` and `dspark` when applicable. Flash route counters print to stderr on single-prompt runs, while process memory and route counters are reported in the final summary record of `--requests` batch mode. `--context-cache DIR` is text-only (rejected with `--image`) and restores the longest cached prefix of a text prompt from `DIR` before storing the new prefix, so a repeated or extended prompt skips the prefill of its cached part with the same output bits. It is not supported on `Ling-3.2-air`, `Inkling-2-Mini` or `ERNIE-5.5-Flash-Preview`. Use `-V` / `--version` to print the build version, `--glm-sparse-nax` to force the GLM sparse NAX route and `--glm-wired-gib` to override the wired memory budget. Replace a checkpoint file with an atomic rename while a model runs. Writing into a file that the model streams makes every later request fail until a restart.
 
 ### Concurrent streams
 
@@ -416,10 +398,7 @@ printf '%s\n' \
   ./target/release/vesperforge --model "$flash" --requests - --streams 4
 ```
 
-Results are JSONL in completion order. The last record reports active-step
-decode throughput (`native_tg_active` and `timed_native_tg_active`), process
-memory, route counters and optional `sentinel` counts (when `--sentinel` is not
-`off`). Batch requests are text-only.
+Results are JSONL in completion order. Failed request lines preserve `"status": "error"` and `"stop_reason"`, and include `"error_detail"` with the 1-based input line number and reason. When `--requests -` reads from a pipe or stdin without `--context-length`, the CLI prefetches through the first valid request before model load so YaRN scaling matches seekable request files. The last record reports active-step decode throughput (`native_tg_active` and `timed_native_tg_active`), process memory, route counters and optional `sentinel` counts (when `--sentinel` is not `off`). Batch requests are text-only.
 
 ### Precision and fallback
 
@@ -459,9 +438,16 @@ reads them and in [`docs/`](docs).
 ```
 
 `vesperforge-image` detects `MOSS-Image`, `MiniMax-H3-Image`, `Anima` and `Krea 2`
-automatically from `--model-root` or explicit component paths. A `MOSS-Image` root holds
-`DiffusionModels/moss_image_sft_bf16.safetensors`,
-`DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json`,
+automatically from `-m` / `--model` / `--model-root` or explicit component paths,
+accepts `--flag=value` syntax, `-p` / `--prompt-file`, `-o` / `--output`, piped stdin prompts,
+`--seed random` (defaulting to `42` when omitted), `-q` / `--quiet`, `--json`, and
+writes a UTF-8 `vesperforge` JSON metadata `iTXt` chunk into each PNG before `IEND`
+unless `--no-metadata` is set. Prompt truncation (above `512` tokens on Anima or
+`473` user tokens on Krea 2) and `--negative` ignored at `cfg <= 1.0` emit stderr
+warnings (and `"prompt_truncated": true` in JSON). A `MOSS-Image` root holds
+`DiffusionModels/moss_image_sft_bf16.safetensors` (or a single unique `.safetensors`
+weight under `DiffusionModels/`, `TextEncoders/`, `VAE/`),
+`DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json` (or `tokenizer.json`),
 `TextEncoders/qwen3.5_9b_bf16.safetensors` and `VAE/flux2-vae.safetensors`
 (or Diffusers compact `VAE/flux2-vae_small.safetensors` / `vae/diffusion_pytorch_model.safetensors`). A
 `MiniMax-H3-Image` root holds the official Diffusers `text_encoder/`,
@@ -507,7 +493,7 @@ residency), with optional upscaler chaining.
 ./target/release/vesperforge-upscale --self-test
 ```
 
-Loads `.safetensors`, PyTorch ZIP `.pth` and legacy `.pth` (Real-CUGAN only)
+Accepts `--flag=value` options and exits cleanly on downstream `BrokenPipe`. Loads `.safetensors`, PyTorch ZIP `.pth` and legacy `.pth` (Real-CUGAN only)
 checkpoints directly in Rust without Python (`Real-ESRGAN` `x4plus` / `x2plus`
 / `anime_6B` / `realesr-general-x4v3`, and `Real-CUGAN` `2x` / `3x` / `4x`
 standard plus `2x` / `3x` `pro`), defaulting to FP16 (`--fp32` for FP32) and

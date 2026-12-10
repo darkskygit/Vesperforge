@@ -40,6 +40,8 @@ pub struct Options {
     pub requests: PathBuf,
     pub streams: usize,
     pub max_tokens: usize,
+    pub context_length: Option<usize>,
+    pub quiet: bool,
     pub glm_wired_gib: Option<u64>,
     pub glm_sparse_nax: bool,
     pub mtp: bool,
@@ -55,6 +57,8 @@ pub struct Options {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(skip)]
+    line_no: usize,
     id: String,
     prompt: Option<String>,
     prompt_ids: Option<Vec<u32>>,
@@ -114,31 +118,68 @@ fn full_top_p() -> f32 {
 }
 
 impl Request {
-    fn valid(&self) -> bool {
-        let input = match (&self.prompt, &self.prompt_ids) {
-            (Some(text), None) => !text.trim().is_empty(),
-            (None, Some(ids)) => {
-                !ids.is_empty() && self.system.is_none() && !self.thinking && self.tools.is_empty()
+    fn validation_error(&self, seen: Option<&HashSet<String>>) -> Option<String> {
+        if self.id.trim().is_empty() {
+            return Some("request id must not be empty".into());
+        }
+        if let Some(seen) = seen
+            && seen.contains(&self.id)
+        {
+            return Some(format!("duplicate request id '{}'", self.id));
+        }
+        match (&self.prompt, &self.prompt_ids) {
+            (Some(text), None) => {
+                if text.trim().is_empty() {
+                    return Some("prompt must not be empty".into());
+                }
             }
-            _ => false,
-        };
-        let sampling = self.sampling.as_ref().is_none_or(|s| {
-            s.temperature.is_finite() && s.temperature >= 0.0 && s.top_p > 0.0 && s.top_p <= 1.0
-        });
-        input && sampling && !self.id.trim().is_empty() && self.max_tokens != Some(0)
-            && (!self.strict_tools || !self.tools.is_empty())
+            (None, Some(ids)) => {
+                if ids.is_empty() {
+                    return Some("prompt_ids must not be empty".into());
+                }
+                if self.system.is_some() || self.thinking || !self.tools.is_empty() {
+                    return Some("prompt_ids cannot be combined with system, thinking, or tools".into());
+                }
+            }
+            _ => return Some("specify exactly one of prompt or prompt_ids".into()),
+        }
+        if let Some(s) = &self.sampling
+            && !(s.temperature.is_finite()
+                && s.temperature >= 0.0
+                && s.top_p.is_finite()
+                && (0.0..=1.0).contains(&s.top_p))
+        {
+            return Some("sampling requires finite temperature >= 0 and top_p in [0, 1]".into());
+        }
+        if self.max_tokens == Some(0) {
+            return Some("max_tokens must be positive".into());
+        }
+        if self.strict_tools && self.tools.is_empty() {
+            return Some("strict_tools requires non-empty tools".into());
+        }
+        None
+    }
+
+    fn valid(&self) -> bool {
+        self.validation_error(None).is_none()
     }
 }
 
 enum Arrival {
-    Line(io::Result<String>),
+    Line(usize, io::Result<String>),
     Pending,
     End,
 }
 
-enum Input {
+enum InputSource {
     File(io::Lines<BufReader<File>>),
     Pipe(Receiver<io::Result<String>>),
+}
+
+struct Input {
+    prefetched: VecDeque<(usize, String)>,
+    line_no: usize,
+    source: InputSource,
 }
 
 impl Input {
@@ -148,7 +189,11 @@ impl Input {
         }
         let file = File::open(path)?;
         if file.metadata()?.is_file() {
-            Ok(Self::File(BufReader::new(file).lines()))
+            Ok(Self {
+                prefetched: VecDeque::new(),
+                line_no: 0,
+                source: InputSource::File(BufReader::new(file).lines()),
+            })
         } else {
             Ok(Self::pipe(depth, move || BufReader::new(file)))
         }
@@ -164,19 +209,75 @@ impl Input {
                 }
             }
         });
-        Self::Pipe(receive)
+        Self {
+            prefetched: VecDeque::new(),
+            line_no: 0,
+            source: InputSource::Pipe(receive),
+        }
     }
 
     fn next(&mut self, can_wait: bool) -> Arrival {
-        match self {
-            Self::File(lines) => lines.next().map_or(Arrival::End, Arrival::Line),
-            Self::Pipe(lines) if can_wait => lines.recv().map_or(Arrival::End, Arrival::Line),
-            Self::Pipe(lines) => match lines.try_recv() {
-                Ok(line) => Arrival::Line(line),
-                Err(TryRecvError::Empty) => Arrival::Pending,
-                Err(TryRecvError::Disconnected) => Arrival::End,
-            },
+        if let Some((line_no, line)) = self.prefetched.pop_front() {
+            return Arrival::Line(line_no, Ok(line));
         }
+        let item = match &mut self.source {
+            InputSource::File(lines) => lines.next(),
+            InputSource::Pipe(lines) if can_wait => lines.recv().ok(),
+            InputSource::Pipe(lines) => match lines.try_recv() {
+                Ok(line) => Some(line),
+                Err(TryRecvError::Empty) => return Arrival::Pending,
+                Err(TryRecvError::Disconnected) => None,
+            },
+        };
+        match item {
+            Some(res) => {
+                self.line_no += 1;
+                Arrival::Line(self.line_no, res)
+            }
+            None => Arrival::End,
+        }
+    }
+
+    /// Prefetch from a streaming pipe until the first valid request is seen (keeping all
+    /// non-empty lines queued in order) so YaRN/context sizing matches seekable request files.
+    fn prefetch_first_context(
+        &mut self,
+        default_limit: usize,
+        render_tokens: impl Fn(&Request) -> Option<usize>,
+    ) -> io::Result<usize> {
+        let mut buffered = Vec::new();
+        let mut horizon = 0;
+        loop {
+            match self.next(true) {
+                Arrival::Line(line_no, line) => {
+                    let line = line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    buffered.push((line_no, line));
+                    let raw = &buffered.last().expect("just pushed").1;
+                    if let Ok(request) = serde_json::from_str::<Request>(raw)
+                        && request.valid()
+                    {
+                        let tokens = match &request.prompt_ids {
+                            Some(ids) => Some(ids.len()),
+                            None => render_tokens(&request),
+                        };
+                        if let Some(tokens) = tokens {
+                            let limit = request.max_tokens.unwrap_or(default_limit);
+                            horizon = batch_context(tokens, limit)
+                                .ok_or_else(|| io::Error::other("Batch request context length is out of range"))?;
+                            break;
+                        }
+                    }
+                }
+                Arrival::Pending | Arrival::End => break,
+            }
+        }
+        for item in buffered.into_iter().rev() {
+            self.prefetched.push_front(item);
+        }
+        Ok(horizon)
     }
 }
 
@@ -324,10 +425,18 @@ struct TextCore {
     vocab: OnceCell<Arc<Vocabulary>>,
     vocab_size: usize,
     stream_all: bool,
+    quiet: bool,
 }
 
 impl TextCore {
-    fn load(path: &Path, gguf: Option<&Value>, chat: &Chat, vocab_size: usize, stream_flag: bool) -> Self {
+    fn load(
+        path: &Path,
+        gguf: Option<&Value>,
+        chat: &Chat,
+        vocab_size: usize,
+        stream_flag: bool,
+        quiet: bool,
+    ) -> Self {
         let directory = gguf.is_none().then(|| {
             std::fs::read_to_string(path.join("config.json")).ok()
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -344,6 +453,7 @@ impl TextCore {
             vocab: OnceCell::new(),
             vocab_size,
             stream_all: stream_flag || std::env::var_os("VESPERFORGE_BATCH_STREAM").is_some_and(|v| v == "1"),
+            quiet,
         }
     }
 
@@ -381,7 +491,7 @@ struct LaneCore {
 
 impl LaneCore {
     /// Restart the per-token state and replay `ids` through it without emitting.
-    fn restart(&mut self, chat: &Chat, ids: &[u32]) -> Result<(), &'static str> {
+    fn restart(&mut self, chat: &Chat, ids: &[u32]) -> Result<(), (&'static str, String)> {
         self.constraint = self.grammar.clone().map(Constraint::new);
         self.parser = self.parser_cfg.clone().map(StreamParser::new);
         self.detok = Detok::default();
@@ -396,15 +506,15 @@ impl LaneCore {
     }
 
     /// Advance the grammar and the parser by one output token.
-    fn observe(&mut self, chat: &Chat, id: u32) -> Result<Step, &'static str> {
+    fn observe(&mut self, chat: &Chat, id: u32) -> Result<Step, (&'static str, String)> {
         if let Some(constraint) = &mut self.constraint {
-            constraint.advance(id).map_err(|_| "grammar")?;
+            constraint.advance(id).map_err(|err| ("grammar", err.to_string()))?;
         }
         let Some(parser) = &mut self.parser else { return Ok(Step::Continue) };
         if self.parser_cfg.as_ref().is_some_and(|cfg| matches!(cfg.dialect.kind, DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55)) {
             return Ok(parser.push(id, &chat.tokenizer.raw_token_bytes(id).unwrap_or_default()));
         }
-        let text = self.detok.step(chat, id).map_err(|_| "detokenize")?;
+        let text = self.detok.step(chat, id).map_err(|err| ("detokenize", err.to_string()))?;
         Ok(parser.push(id, text.as_bytes()))
     }
 
@@ -430,6 +540,7 @@ impl DecodeShare {
 
 struct Lane<'model> {
     id: String,
+    line_no: usize,
     admit_seq: u64,
     warmup: bool,
     /// Mode the request asked for (or the CLI default).
@@ -460,23 +571,94 @@ impl Lane<'_> {
 
 fn render_request_prompt(
     chat: &Chat, core: &TextCore, request: &Request, tools: &[dialect::ToolDef],
-) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
-    let prompt = request.prompt.as_deref().ok_or("invalid_request")?;
+) -> Result<(Vec<u32>, Vec<u32>), (&'static str, String)> {
+    let prompt = request
+        .prompt
+        .as_deref()
+        .ok_or(("invalid_request", "missing prompt text".to_owned()))?;
     let typed_prompt = core.dialect.as_ref().is_some_and(|dialect| matches!(dialect.kind, DialectKind::Inkling2 | DialectKind::Ernie55));
     if tools.is_empty() && !typed_prompt {
         let (_, ids) = chat.prompt(prompt, request.system.as_deref(), 0, request.thinking)
-            .map_err(|_| "prompt_render")?;
+            .map_err(|err| ("prompt_render", err.to_string()))?;
         return Ok((ids, Vec::new()));
     }
-    let dialect = core.dialect.as_ref().ok_or("tools_unsupported")?;
+    let dialect = core.dialect.as_ref().ok_or((
+        "tools_unsupported",
+        "checkpoint has no tool or typed dialect".to_owned(),
+    ))?;
     let mut history = Vec::new();
     if let Some(system) = &request.system {
         history.push(HistoryItem::System(system.clone()));
     }
     history.push(HistoryItem::User(prompt.to_owned()));
     let options = RenderOptions { tools: tools.to_vec(), thinking: request.thinking, ..Default::default() };
-    let plan = dialect.assemble_with_tool_mode(&history, &options, None, request.parallel_tool_calls, &ChatCodec(chat)).map_err(|_| "prompt_render")?;
+    let plan = dialect
+        .assemble_with_tool_mode(&history, &options, None, request.parallel_tool_calls, &ChatCodec(chat))
+        .map_err(|err| ("prompt_render", err.to_string()))?;
     Ok((plan.ids, plan.reasoning_prefix))
+}
+
+fn check_context_limit(
+    input_tokens: usize,
+    limit: usize,
+    context_length: Option<usize>,
+) -> Result<usize, (&'static str, String)> {
+    let context = batch_context(input_tokens, limit).ok_or((
+        "context_limit",
+        format!("input_tokens ({input_tokens}) plus max_tokens ({limit}) overflows context size"),
+    ))?;
+    if let Some(max_ctx) = context_length
+        && context > max_ctx
+    {
+        return Err((
+            "context_limit",
+            format!(
+                "input_tokens ({input_tokens}) plus max_tokens ({limit}) exceeds --context-length ({max_ctx})"
+            ),
+        ));
+    }
+    Ok(context)
+}
+
+fn resolve_batch_sampling(
+    sampling: Option<&SamplingInput>,
+    limit: usize,
+    ignore_eos: bool,
+    contract: Option<OutputContract>,
+    id: &str,
+    line_no: usize,
+    quiet: bool,
+) -> SamplingSpec {
+    let raw_temp = sampling.map_or(0.0, |s| s.temperature);
+    let raw_top_p = sampling.map_or(1.0, |s| s.top_p);
+    let (temperature, top_p) = if raw_top_p == 0.0 {
+        (0.0, 1.0)
+    } else {
+        (raw_temp, raw_top_p)
+    };
+    let seed = match sampling.and_then(|s| s.seed) {
+        Some(seed) => seed,
+        None if temperature > 0.0 => {
+            let generated = crate::random_u64();
+            if !quiet {
+                eprintln!(
+                    "vesperforge: request {id} (line {line_no}) using random seed {generated}"
+                );
+            }
+            generated
+        }
+        None => SamplingSpec::default().seed,
+    };
+    SamplingSpec {
+        temperature,
+        top_p,
+        top_k: sampling.and_then(|s| s.top_k).filter(|&k| k > 0),
+        seed,
+        max_output_tokens: Some(limit as u64),
+        ignore_eos,
+        stop_token_ids: sampling.map(|s| s.stop_token_ids.clone()).unwrap_or_default(),
+        contract: contract.unwrap_or_default(),
+    }
 }
 
 fn admit<'model>(
@@ -490,8 +672,11 @@ fn admit<'model>(
     (requested, mode): (PrecisionMode, PrecisionMode),
     max_width: usize,
     think: (Option<u32>, Option<u32>),
-) -> Result<Lane<'model>, &'static str> {
-    let tools = dialect::canonical_tools(&request.tools).map_err(|_| "tools")?;
+    context_length: Option<usize>,
+) -> Result<Lane<'model>, (&'static str, String)> {
+    let line_no = request.line_no;
+    let tools = dialect::canonical_tools(&request.tools)
+        .map_err(|err| ("tools", err.to_string()))?;
     let (tokens, rendered_reasoning) = match request.prompt_ids.take() {
         Some(ids) => (ids, Vec::new()),
         None => render_request_prompt(chat, core, &request, &tools)?,
@@ -509,17 +694,15 @@ fn admit<'model>(
     let prompt_opens_think = !reasoning_prefix.is_empty();
     let limit = request.max_tokens.unwrap_or(default_limit);
 
-    let sampling = request.sampling.as_ref();
-    let spec = SamplingSpec {
-        temperature: sampling.map_or(0.0, |s| s.temperature),
-        top_p: sampling.map_or(1.0, |s| s.top_p),
-        top_k: sampling.and_then(|s| s.top_k).filter(|&k| k > 0),
-        seed: sampling.and_then(|s| s.seed).unwrap_or(SamplingSpec::default().seed),
-        max_output_tokens: Some(limit as u64),
-        ignore_eos: request.ignore_eos,
-        stop_token_ids: sampling.map(|s| s.stop_token_ids.clone()).unwrap_or_default(),
-        contract: request.output.clone().unwrap_or_default(),
-    };
+    let spec = resolve_batch_sampling(
+        request.sampling.as_ref(),
+        limit,
+        request.ignore_eos,
+        request.output.clone(),
+        &request.id,
+        line_no,
+        core.quiet,
+    );
     let terminal = StopRules::from_spec(&spec, &chat.eos_token_ids).terminal_ids();
     let parallel = request.parallel_tool_calls.unwrap_or(true);
     let grammar_spec = match &spec.contract {
@@ -530,23 +713,34 @@ fn admit<'model>(
         }),
         OutputContract::Unconstrained => None,
         // A JSON contract constrains the answer, so the prompt must not leave a think block open.
-        _ if prompt_opens_think => return Err("output_contract_in_reasoning"),
+        _ if prompt_opens_think => {
+            return Err((
+                "output_contract_in_reasoning",
+                "output contract cannot start inside an open think block".to_owned(),
+            ));
+        }
         OutputContract::JsonObject => Some(GrammarSpec::Json { schema: None, strict: true }),
         OutputContract::JsonSchema { canonical_schema_json, .. } => Some(GrammarSpec::Json {
-            schema: Some(serde_json::from_str(canonical_schema_json).map_err(|_| "output_schema")?),
+            schema: Some(
+                serde_json::from_str(canonical_schema_json)
+                    .map_err(|err| ("output_schema", err.to_string()))?,
+            ),
             strict: true,
         }),
     };
     let grammar = grammar_spec
         .map(|spec| Grammar::compile(&spec, core.dialect.as_ref(), core.vocabulary(chat), &terminal).map(Arc::new))
         .transpose()
-        .map_err(|_| "output_grammar")?;
+        .map_err(|err| ("output_grammar", err.to_string()))?;
     let special = !spec.is_greedy_unconstrained() || grammar.is_some();
     let stream = request.stream || core.stream_all;
     let parser_cfg = (stream || !tools.is_empty() || matches!(model.kind(), precision::ModelKind::Bailing | precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55))
-        .then(|| -> Result<ParserConfig, &'static str> {
+        .then(|| -> Result<ParserConfig, (&'static str, String)> {
             Ok(ParserConfig {
-                dialect: core.dialect.clone().ok_or("stream_unsupported")?,
+                dialect: core.dialect.clone().ok_or((
+                    "stream_unsupported",
+                    "checkpoint has no streaming dialect".to_owned(),
+                ))?,
                 tools: tools.clone(),
                 starts_in_reasoning: prompt_opens_think,
                 reasoning_prefix,
@@ -572,8 +766,10 @@ fn admit<'model>(
     };
     lane_core.restart(chat, &[])?;
 
-    let context = batch_context(input_tokens, limit).ok_or("context_limit")?;
-    let mut session = model.session(context).map_err(|_| "context_limit")?;
+    let context = check_context_limit(input_tokens, limit, context_length)?;
+    let mut session = model
+        .session(context)
+        .map_err(|err| ("context_limit", err.to_string()))?;
     let plan = text_engine::lane_plan(
         model.kind(),
         model.mtp_loaded() || model.dflash2_loaded(),
@@ -582,21 +778,28 @@ fn admit<'model>(
         max_width,
     );
     session.set_precision_mode(mode);
-    session.set_plan(plan).map_err(|_| "precision_plan")?;
+    session
+        .set_plan(plan)
+        .map_err(|err| ("precision_plan", err.to_string()))?;
     // An MTP verification whose row 0 is terminal commits only row 0 (the S1 frontier).
     session.set_stop_ids(&terminal);
     if model.dflash2_loaded() && !special && plan.is_exact() {
-        session.enable_dflash2().map_err(|_| "dflash2")?;
+        session
+            .enable_dflash2()
+            .map_err(|err| ("dflash2", err.to_string()))?;
     } else if !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
         && text_engine::lane_mtp(model.mtp_loaded(), plan, !special)
     {
-        session.enable_mtp().map_err(|_| "mtp")?;
+        session
+            .enable_mtp()
+            .map_err(|err| ("mtp", err.to_string()))?;
     }
     session
         .start_text_prefill(tokens)
-        .map_err(|_| "prompt_tokens")?;
+        .map_err(|err| ("prompt_tokens", err.to_string()))?;
     Ok(Lane {
         id: request.id,
+        line_no,
         admit_seq,
         warmup: request.warmup,
         requested,
@@ -800,14 +1003,25 @@ impl<'a, 'model> Run<'a, 'model> {
         Ok(())
     }
 
-    fn fail(&mut self, id: Option<&str>, reason: &'static str) -> CliResult<()> {
+    fn fail(&mut self, id: Option<&str>, reason: &'static str, detail: impl Into<String>) -> CliResult<()> {
         self.stats.failed += 1;
-        self.emit(json!({"type":"request","id":id,"status":"error","stop_reason":reason}))
+        self.emit(json!({
+            "type":"request",
+            "id":id,
+            "status":"error",
+            "stop_reason":reason,
+            "error_detail":detail.into(),
+        }))
     }
 
     /// Report a failed lane and take its session out of the run.
-    fn fail_lane(&mut self, lane: Lane<'model>, reason: &'static str) -> CliResult<()> {
-        self.fail(Some(&lane.id), reason)?;
+    fn fail_lane(
+        &mut self,
+        lane: Lane<'model>,
+        reason: &'static str,
+        detail: impl Into<String>,
+    ) -> CliResult<()> {
+        self.fail(Some(&lane.id), reason, detail)?;
         if !lane.generation.ids.is_empty() {
             self.retire(lane.session);
         }
@@ -845,6 +1059,7 @@ impl<'a, 'model> Run<'a, 'model> {
     ) -> CliResult<()> {
         let Lane {
             id,
+            line_no: _,
             admit_seq,
             warmup,
             requested,
@@ -915,6 +1130,9 @@ impl<'a, 'model> Run<'a, 'model> {
         });
         if warmup {
             row["warmup"] = json!(true);
+        }
+        if core.spec.temperature > 0.0 {
+            row["seed"] = json!(core.spec.seed);
         }
         // Default auto/exact rows keep their qualified receipt shape.
         if requested != PrecisionMode::Auto {
@@ -1027,9 +1245,10 @@ impl<'a, 'model> Run<'a, 'model> {
                     stop.get_or_insert("tool_calls");
                 }
                 Ok(Step::Continue) => {}
-                Err(reason) => {
+                Err((reason, detail)) => {
                     let lane = slots[slot].take().expect("active slot");
-                    return self.fail_lane(lane, reason);
+                    let line_no = lane.line_no;
+                    return self.fail_lane(lane, reason, format!("line {line_no}: {detail}"));
                 }
             }
             if let Some(parser) = &mut lane.core.parser {
@@ -1190,9 +1409,10 @@ impl<'a, 'model> Run<'a, 'model> {
         let restored = lane.session.rollback(frontier.savepoint)
             .and_then(|()| lane.session.commit(frontier.savepoint))
             .and_then(|()| lane.session.set_plan(Plan::EXACT));
-        if restored.is_err() {
+        if let Err(err) = restored {
             let lane = slots[slot].take().expect("active slot");
-            return self.fail_lane(lane, "rewind");
+            let line_no = lane.line_no;
+            return self.fail_lane(lane, "rewind", format!("line {line_no}: {err}"));
         }
         lane.plan = Plan::EXACT;
         lane.generation.ids.truncate(frontier.ids);
@@ -1203,9 +1423,10 @@ impl<'a, 'model> Run<'a, 'model> {
         lane.guard.repetition_seen = false;
         // Nothing was streamed since the frontier (a sent event seals it): replay the kept
         // tokens through fresh grammar and parser state.
-        if let Err(reason) = lane.core.restart(self.chat, &lane.generation.ids) {
+        if let Err((reason, detail)) = lane.core.restart(self.chat, &lane.generation.ids) {
             let lane = slots[slot].take().expect("active slot");
-            return self.fail_lane(lane, reason);
+            let line_no = lane.line_no;
+            return self.fail_lane(lane, reason, format!("line {line_no}: {detail}"));
         }
         let (id, index) = (lane.id.clone(), frontier.ids);
         self.token_event(|| json!({"event":"rewind", "id":id, "index":index, "trigger":trigger}))
@@ -1226,22 +1447,27 @@ fn read_request(
     seen: &mut HashSet<String>,
 ) -> CliResult<Read> {
     loop {
-        let line = match input.next(can_wait) {
-            Arrival::Line(line) => line?,
+        let (line_no, line) = match input.next(can_wait) {
+            Arrival::Line(line_no, line) => (line_no, line?),
             Arrival::Pending => return Ok(Read::Pending),
             Arrival::End => return Ok(Read::End),
         };
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(request) = serde_json::from_str::<Request>(&line) else {
-            run.fail(None, "request_json")?;
-            continue;
+        let mut request = match serde_json::from_str::<Request>(&line) {
+            Ok(request) => request,
+            Err(err) => {
+                run.fail(None, "request_json", format!("line {line_no}: {err}"))?;
+                continue;
+            }
         };
-        if !request.valid() || !seen.insert(request.id.clone()) {
-            run.fail(Some(&request.id), "invalid_or_duplicate_request")?;
+        request.line_no = line_no;
+        if let Some(detail) = request.validation_error(Some(seen)) {
+            run.fail(Some(&request.id), "invalid_or_duplicate_request", format!("line {line_no}: {detail}"))?;
             continue;
         }
+        seen.insert(request.id.clone());
         return Ok(Read::Request(request));
     }
 }
@@ -1397,7 +1623,8 @@ fn decode_dflash2_qwen27_batch<'model>(
             for (&slot, step) in batch_slots.iter().zip(steps) {
                 if step.nonfinite {
                     let lane = slots[slot].take().expect("ready slot");
-                    run.fail_lane(lane, "decode")?;
+                    let line_no = lane.line_no;
+                    run.fail_lane(lane, "decode", format!("line {line_no}: non-finite dflash2 decode step"))?;
                     continue;
                 }
                 let lane = slots[slot].as_mut().expect("ready slot");
@@ -1412,10 +1639,12 @@ fn decode_dflash2_qwen27_batch<'model>(
                 }
             }
         }
-        Err(_) => {
+        Err(err) => {
+            let msg = err.to_string();
             for &slot in &batch_slots {
                 let lane = slots[slot].take().expect("ready slot");
-                run.fail_lane(lane, "decode")?;
+                let line_no = lane.line_no;
+                run.fail_lane(lane, "decode", format!("line {line_no}: {msg}"))?;
             }
         }
     }
@@ -1447,9 +1676,10 @@ fn decode_dflash2_step<'model>(
                 }
             }
         }
-        Err(_) => {
+        Err(err) => {
             let lane = slots[slot].take().expect("ready slot");
-            run.fail_lane(lane, "decode")?;
+            let line_no = lane.line_no;
+            run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
         }
     }
     Ok(())
@@ -1469,9 +1699,10 @@ fn decode_mtp_batch<'model>(
         let token = *lane.generation.ids.last().expect("decode input token");
         match lane.mtp_draft.take().map_or_else(|| lane.session.mtp_draft(token), Ok) {
             Ok(draft) => ready.push((slot, token, draft)),
-            Err(_) => {
+            Err(err) => {
                 let lane = slots[slot].take().expect("ready slot");
-                run.fail_lane(lane, "decode")?;
+                let line_no = lane.line_no;
+                run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
             }
         }
     }
@@ -1510,10 +1741,12 @@ fn decode_mtp_batch<'model>(
                 }
             }
         }
-        Err(_) => {
+        Err(err) => {
+            let msg = err.to_string();
             for (slot, _, _) in ready {
                 let lane = slots[slot].take().expect("ready slot");
-                run.fail_lane(lane, "decode")?;
+                let line_no = lane.line_no;
+                run.fail_lane(lane, "decode", format!("line {line_no}: {msg}"))?;
             }
         }
     }
@@ -1547,9 +1780,10 @@ fn decode_mtp_greedy<'model>(
                 }
             }
         }
-        Err(_) => {
+        Err(err) => {
             let lane = slots[slot].take().expect("ready slot");
-            run.fail_lane(lane, "decode")?;
+            let line_no = lane.line_no;
+            run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
         }
     }
     Ok(())
@@ -1580,9 +1814,10 @@ fn decode_copy<'model>(
                 }
             }
         }
-        Err(_) => {
+        Err(err) => {
             let lane = slots[slot].take().expect("ready slot");
-            run.fail_lane(lane, "decode")?;
+            let line_no = lane.line_no;
+            run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
         }
     }
     Ok(())
@@ -1603,9 +1838,10 @@ fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: 
             run.stats.record_token(lane.warmup);
             run.accept(slots, slot, next, None, finished - run.started)
         }
-        Err(_) => {
+        Err(err) => {
             let lane = slots[slot].take().expect("ready slot");
-            run.fail_lane(lane, "decode")
+            let line_no = lane.line_no;
+            run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))
         }
     }
 }
@@ -1659,7 +1895,8 @@ fn decode_group<'model>(
                     if !health[i].is_finite() {
                         if !run.trigger(slots, slot, Trigger::NonFinite, ready_at)? {
                             let lane = slots[slot].take().expect("active slot");
-                            run.fail_lane(lane, "non_finite")?;
+                            let line_no = lane.line_no;
+                            run.fail_lane(lane, "non_finite", format!("line {line_no}: non-finite logits"))?;
                         }
                         continue;
                     }
@@ -1668,10 +1905,12 @@ fn decode_group<'model>(
                 run.accept(slots, slot, token, margins.as_ref().map(|values| values[i]), ready_at)?;
             }
         }
-        Err(_) => {
+        Err(err) => {
+            let msg = err.to_string();
             for &slot in ready {
                 let lane = slots[slot].take().expect("active slot");
-                run.fail_lane(lane, "decode")?;
+                let line_no = lane.line_no;
+                run.fail_lane(lane, "decode", format!("line {line_no}: {msg}"))?;
             }
         }
     }
@@ -1727,9 +1966,10 @@ fn prefill_tick<'model>(
                 arm_dflash2_after_prefill(slots, slot, token, run)?;
             }
         }
-        Err(_) => {
+        Err(err) => {
             let lane = slots[slot].take().expect("prefilling slot");
-            run.fail_lane(lane, "prefill")?;
+            let line_no = lane.line_no;
+            run.fail_lane(lane, "prefill", format!("line {line_no}: {err}"))?;
         }
     }
     Ok(true)
@@ -1786,10 +2026,12 @@ fn prefill_cohort<'model>(
                 }
             }
         }
-        Err(_) => {
+        Err(err) => {
+            let msg = err.to_string();
             for slot in selected {
                 let lane = slots[slot].take().expect("prefilling slot");
-                run.fail_lane(lane, "prefill")?;
+                let line_no = lane.line_no;
+                run.fail_lane(lane, "prefill", format!("line {line_no}: {msg}"))?;
             }
         }
     }
@@ -1808,10 +2050,11 @@ fn arm_dflash2_after_prefill<'model>(
         lane.session.dflash2_active() && lane.generation.limit - lane.generation.ids.len() >= 2
     });
     if needs_propose && let Some(lane) = slots[slot].as_mut()
-        && lane.session.dflash2_propose(seed).is_err()
+        && let Err(err) = lane.session.dflash2_propose(seed)
     {
         let lane = slots[slot].take().expect("prefilling slot");
-        run.fail_lane(lane, "prefill")?;
+        let line_no = lane.line_no;
+        run.fail_lane(lane, "prefill", format!("line {line_no}: {err}"))?;
     }
     Ok(())
 }
@@ -2144,7 +2387,9 @@ impl Drop for BatchPhaseCache {
 
 pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     precision::candidate_plan_override()?;
+    crate::quant_convert::set_quiet(options.quiet);
     let path = crate::model_path(options.model)?;
+    crate::validate_model_path(&path)?;
     let comparison = private_pipe::open("VESPERFORGE_BATCH_COMPARE_FD")?;
     let token_sink = private_pipe::open("VESPERFORGE_BATCH_TOKEN_FD")?;
     let mut input = Input::open(&options.requests, options.streams)?;
@@ -2158,6 +2403,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
     let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&path), Checkpoint::from_gguf);
+    crate::warn_unused_convert_options(&options.convert, gguf.is_some(), &checkpoint, options.quiet);
     let mut cache = if checkpoint.deepseek41 {
         BatchPhaseCache::deepseek41()
     } else {
@@ -2222,7 +2468,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let wired = wired_budget
         .map(|budget| {
             budget.enter_observed(|admission| {
-                eprintln!("glm_wired_limits {}", json!(admission));
+                if !options.quiet {
+                    eprintln!("glm_wired_limits {}", json!(admission));
+                }
             })
         })
         .transpose()?;
@@ -2239,16 +2487,24 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let load = policy.load;
     let mut model = load_policy::with_cli_mtp_override(want_mtp, || -> CliResult<_> {
         let model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
-            // A seekable request file has a known horizon. A pipe stays live and can opt into YaRN.
-            let max_requested = if matches!(input, Input::File(_)) {
-                let core = TextCore::load(&path, gguf_config.as_ref(), &chat, 0, options.stream);
+            // A seekable request file has a known horizon, whereas a pipe prefetches the first valid
+            // request unless `--context-length` was passed explicitly.
+            let max_requested = if let Some(ctx) = options.context_length {
+                ctx
+            } else if matches!(input.source, InputSource::File(_)) {
+                let core = TextCore::load(&path, gguf_config.as_ref(), &chat, 0, options.stream, options.quiet);
                 request_file_context(BufReader::new(File::open(&options.requests)?), options.max_tokens, |request| {
                     let tools = dialect::canonical_tools(&request.tools).ok()?;
                     let (ids, _) = render_request_prompt(&chat, &core, request, &tools).ok()?;
                     Some(ids.len())
                 })?
             } else {
-                0
+                let core = TextCore::load(&path, gguf_config.as_ref(), &chat, 0, options.stream, options.quiet);
+                input.prefetch_first_context(options.max_tokens, |request| {
+                    let tools = dialect::canonical_tools(&request.tools).ok()?;
+                    let (ids, _) = render_request_prompt(&chat, &core, request, &tools).ok()?;
+                    Some(ids.len())
+                })?
             };
             configure_cache(false)?;
             let mtp = matches!(load, load_policy::ModelLoad::Mtp);
@@ -2273,7 +2529,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         .map(|(manifest, quant, target_spec)| model.load_dflash2(manifest, quant, &target_spec))
         .transpose()?;
     let moe_routes = model.flash_moe_routes()?;
-    if let Some(routes) = &moe_routes {
+    if !options.quiet && let Some(routes) = &moe_routes {
         eprintln!("Flash MoE {routes}");
     }
     let mut moe_route_start = [0u64; 3];
@@ -2288,7 +2544,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         observe_margins,
         observe_seeds,
         glm_terminal_requires_eos: model.is_glm(),
-        core: TextCore::load(&path, gguf_config.as_ref(), &chat, model.vocab_size(), options.stream),
+        core: TextCore::load(&path, gguf_config.as_ref(), &chat, model.vocab_size(), options.stream, options.quiet),
         chat: &chat,
         output,
         comparison,
@@ -2364,12 +2620,14 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 let request = pending.remove(index).expect("a waiting request");
                 cache.prefill_after(&mut run.retired, "admission")?;
                 let id = request.id.clone();
+                let line_no = request.line_no;
                 let admitted_at = run.started.elapsed();
                 // An auto request joins the exact plan of an active exact lane.
                 let requested = mode_of(&request);
                 let mode = scheduler::admitted_mode(requested, slots.iter().flatten().map(|lane| lane.mode));
                 match admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
-                            run.next_admit_seq, (requested, mode), options.streams, think) {
+                            run.next_admit_seq, (requested, mode), options.streams, think,
+                            options.context_length) {
                     Ok(lane) => {
                         run.next_admit_seq += 1;
                         run.sentinel.count_request();
@@ -2379,7 +2637,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                         let admitted_s = run.started.elapsed().as_secs_f64();
                         run.token_event(|| json!({"event":"admit", "id":id, "admitted_s":admitted_s}))?;
                     }
-                    Err(reason) => run.fail(Some(&id), reason)?,
+                    Err((reason, detail)) => {
+                        run.fail(Some(&id), reason, format!("line {line_no}: {detail}"))?;
+                    }
                 }
             }
         }
@@ -2836,7 +3096,7 @@ mod tests {
         let worker = thread::spawn(move || {
             let mut input = Input::pipe(4, || BufReader::new(read));
             for expected in ["first", "second"] {
-                let Arrival::Line(Ok(line)) = input.next(true) else {
+                let Arrival::Line(_, Ok(line)) = input.next(true) else {
                     panic!("expected a complete line");
                 };
                 assert_eq!(line, expected);
@@ -3013,6 +3273,80 @@ mod tests {
         assert!(!ids_with_tools.valid());
         assert!(serde_json::from_str::<Request>(r#"{"id":"d","prompt":"x","sampling":{"temp":1}}"#).is_err());
     }
+
+    #[test]
+    fn pipe_prefetch_matches_seekable_context_and_preserves_all_lines() {
+        let lines = "\n   \n{\"id\":\"bad\",\"prompt\":\"\"}\n{\"id\":\"ok\",\"prompt_ids\":[1,2,3,4,5],\"max_tokens\":16}\n{\"id\":\"next\",\"prompt_ids\":[1],\"max_tokens\":8}\n";
+        let file_ctx = request_file_context(
+            std::io::Cursor::new(lines.as_bytes()),
+            128,
+            |_| None,
+        )
+        .unwrap();
+        let owned = lines.as_bytes().to_vec();
+        let mut pipe = Input::pipe(4, move || std::io::Cursor::new(owned));
+        let pipe_ctx = pipe.prefetch_first_context(128, |_| None).unwrap();
+        assert_eq!(pipe_ctx, file_ctx);
+        assert_eq!(pipe_ctx, 5 + 15);
+
+        let mut seen = Vec::new();
+        while let Arrival::Line(line_no, res) = pipe.next(true) {
+            let line = res.unwrap();
+            seen.push((line_no, line));
+        }
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0, 3);
+        assert!(seen[0].1.contains("\"bad\""));
+        assert_eq!(seen[1].0, 4);
+        assert!(seen[1].1.contains("\"ok\""));
+        assert_eq!(seen[2].0, 5);
+        assert!(seen[2].1.contains("\"next\""));
+    }
+
+    #[test]
+    fn request_validation_error_and_fail_emit_error_detail() {
+        let dup: Request = serde_json::from_str(r#"{"id":"dup","prompt":"hi"}"#).unwrap();
+        let mut seen = HashSet::new();
+        seen.insert("dup".to_string());
+        let err = dup.validation_error(Some(&seen)).unwrap();
+        assert!(err.contains("duplicate request id"));
+
+        let empty_prompt: Request = serde_json::from_str(r#"{"id":"a","prompt":"   "}"#).unwrap();
+        assert!(empty_prompt.validation_error(None).unwrap().contains("prompt"));
+
+        assert_ne!(crate::random_u64(), crate::random_u64());
+    }
+
+    #[test]
+    fn context_length_enforces_admitted_context_ceiling() {
+        assert_eq!(check_context_limit(10, 5, Some(14)).unwrap(), 14);
+        let (code, detail) = check_context_limit(10, 6, Some(14)).unwrap_err();
+        assert_eq!(code, "context_limit");
+        assert!(detail.contains("--context-length (14)"), "{detail}");
+        assert_eq!(check_context_limit(10, 6, None).unwrap(), 15);
+    }
+
+    #[test]
+    fn top_p_zero_validates_and_normalizes_to_greedy() {
+        let req: Request = serde_json::from_str(
+            r#"{"id":"z","prompt":"hi","sampling":{"temperature":0.7,"top_p":0.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(req.validation_error(None), None);
+        let spec = resolve_batch_sampling(
+            req.sampling.as_ref(),
+            32,
+            false,
+            None,
+            &req.id,
+            1,
+            true,
+        );
+        assert_eq!(spec.temperature, 0.0);
+        assert_eq!(spec.top_p, 1.0);
+        assert_eq!(spec.seed, SamplingSpec::default().seed);
+        assert!(spec.is_greedy_unconstrained());
+    }
 }
 
 #[cfg(test)]
@@ -3026,7 +3360,7 @@ fn ernie55_batch_prompt_keeps_tool_mode_and_reasoning_tokens() {
     let directory = ernie55_fixture::Fixture::new();
     ernie55_fixture::write_chat(directory.path());
     let chat = Chat::load(directory.path()).unwrap();
-    let core = TextCore::load(directory.path(), None, &chat, 201_216, false);
+    let core = TextCore::load(directory.path(), None, &chat, 201_216, false, true);
     assert_eq!(core.dialect.as_ref().unwrap().kind, DialectKind::Ernie55);
     for (thinking, parallel) in [(false, true), (true, false)] {
         let request: Request = serde_json::from_value(json!({

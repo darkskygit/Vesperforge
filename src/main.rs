@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -15,59 +15,80 @@ use std::time::Instant;
 
 use chat::{Chat, CliResult};
 use serde_json::json;
+use vesperforge::dialect::{Codec, ControlIds, Dialect, DialectKind};
 use vesperforge::load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput};
 use vesperforge::precision::{self, Plan, PrecisionMode};
+use vesperforge::protocol::{SamplingSpec, SemanticEvent, StopReason};
 use vesperforge::quant_convert;
 use vesperforge::sentinel::SentinelMode;
+use vesperforge::sampling::{SampleParams, reference_sample};
 use vesperforge::session_cache::{CacheScope, SessionCache};
-use vesperforge::text::{TextError, TextSession};
+use vesperforge::stream_parser::{ParserConfig, StreamParser, ThinkParser};
+use vesperforge::text::{TextError, TextOutput, TextSession};
 use vesperforge::vision::{self, Vision};
 
 const DEFAULT_MODEL: &str = "models/Qwen3.8-Flash-Next-oQ4e-mtp";
 const DEFAULT_MAX_TOKENS: usize = 128;
+const MAX_STOP_SEQUENCES: usize = 4;
+const MAX_STOP_BYTES: usize = 4096;
 const HELP: &str = "Usage: vesperforge (--prompt TEXT | --prompt-file PATH) [OPTIONS]
        vesperforge --requests PATH [--streams 1|2|4] [OPTIONS]
 
 Options:
-  --prompt TEXT      User message
-  --prompt-file PATH Read a UTF-8 user message from a file, or use - for stdin
-  --system TEXT      System message
-  --model PATH       Checkpoint directory or GGUF file (default: ~/models/Qwen3.8-Flash-Next-oQ4e-mtp)
-  --image PATH       Attach an image (repeat to attach multiple images)
-  --max-tokens N     Maximum generated tokens (default: until EOS in --prompt, 128 in --requests)
-  --glm-sparse-nax    Enable GLM long indexed NAX prefill (default for GLM under --precision auto)
-  --glm-wired-gib N  GLM-only process-local Metal wired limit in GiB (auto runs pick a
-                     default budget that this host admits)
-  --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
-  --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
-  --thinking         Enable the checkpoint's reasoning mode
-  --mtp              Enable MTP, NextN or DSpark (overrides VESPERFORGE_MTP=0; default on
-                     for DeepSeek-V4.1, Inkling 2 and ERNIE 5.5, and in batch runs)
-  --no-mtp           Disable MTP, NextN or DSpark across all model families
-  --mtp-probe        Qwen3.8-27B, Flash-Next or GLM-5.3-Flash: plain greedy decode that
-                     reports the MTP head's top-1 hit rate (or VESPERFORGE_MTP=probe)
-  --draft-model PATH Load an external Apache-2.0/MIT DFlash2 draft model directory
-                     (opt-in; unsupported with --image, --mtp, or --mtp-probe)
-  --draft-quant T    DFlash2 weight layout: q4, q8 or bf16 (default: q4)
-  --convert-target T Layout for Hugging Face FP8 and activation-order GPTQ weights that
-                     convert while the model loads: auto, bf16, q8 or oq4 (default: auto,
-                     the widest layout whose weights fit in half of the host memory)
-  --quant-cache DIR  Keep converted Hugging Face or GGUF checkpoints in DIR and
-                     load them from there next time
-  --context-cache DIR Restore the longest cached prompt prefix from DIR and store this
-                     prompt's prefix there (text prompts only)
-  --json             Write one JSON result to stdout
-  --dry-run          Render and tokenize the prompt without loading weights or images
-  --requests PATH    Run text JSONL requests, or use - for stdin
-  --stream           Emit JSONL semantic events for every batch request (or VESPERFORGE_BATCH_STREAM=1)
-  --streams N        Active batch slots (1, 2 or 4, default: 2)
-  -h, --help         Show help
-  -V, --version      Show version
+  -p, --prompt TEXT      User message (reads stdin automatically when piped)
+      --prompt-file PATH Read a UTF-8 user message from a file, or use - for stdin
+      --system TEXT      System message
+  -m, --model PATH       Checkpoint directory or GGUF file (default: ~/models/Qwen3.8-Flash-Next-oQ4e-mtp)
+      --image PATH       Attach an image (repeat to attach multiple images)
+  -n, --max-tokens N     Maximum generated tokens (default: until EOS in --prompt, 128 in --requests)
+      --context-length N Explicit runtime context length budget in tokens
+      --temperature N    Sampling temperature >= 0 (default: 0, greedy)
+      --top-p N          Nucleus sampling probability in [0, 1] (0 selects greedy, default: 1)
+      --top-k N          Top-k candidate cut (0 disables, default: 0)
+      --seed N|random    Sampling seed (default: random OS seed when temperature > 0)
+      --stop STR         Stop sequence (non-empty UTF-8, repeatable up to 4 times)
+      --raw              Encode the prompt without applying a chat template
+      --hide-thinking    Hide reasoning tokens on stdout in --prompt runs
+  -q, --quiet            Suppress non-error status and note lines on stderr
+      --glm-sparse-nax   Enable GLM long indexed NAX prefill (default for GLM under --precision auto)
+      --glm-wired-gib N  GLM-only process-local Metal wired limit in GiB (auto runs pick a
+                         default budget that this host admits)
+      --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
+      --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
+      --thinking         Enable the checkpoint's reasoning mode
+      --mtp              Enable MTP, NextN or DSpark (overrides VESPERFORGE_MTP=0; default on
+                         for DeepSeek-V4.1, Inkling 2 and ERNIE 5.5, and in batch runs)
+      --no-mtp           Disable MTP, NextN or DSpark across all model families
+      --mtp-probe        Qwen3.8-27B, Flash-Next or GLM-5.3-Flash: plain greedy decode that
+                         reports the MTP head's top-1 hit rate (or VESPERFORGE_MTP=probe)
+      --draft-model PATH Load an external Apache-2.0/MIT DFlash2 draft model directory
+                         (opt-in; unsupported with --image, --mtp, or --mtp-probe)
+      --draft-quant T    DFlash2 weight layout: q4, q8 or bf16 (default: q4)
+      --convert-target T Layout for Hugging Face FP8 and activation-order GPTQ weights that
+                         convert while the model loads: auto, bf16, q8 or oq4 (default: auto,
+                         the widest layout whose weights fit in half of the host memory)
+      --quant-cache DIR  Keep converted Hugging Face or GGUF checkpoints in DIR and
+                         load them from there next time
+      --context-cache DIR Restore the longest cached prompt prefix from DIR and store this
+                         prompt's prefix there (text prompts only)
+      --json             Write one JSON result to stdout
+      --dry-run          Render and tokenize the prompt without loading weights or images
+      --requests PATH    Run text JSONL requests, or use - for stdin
+      --stream           Emit JSONL semantic events for every batch request (or VESPERFORGE_BATCH_STREAM=1)
+      --streams N        Active batch slots (1, 2 or 4, default: 2)
+  -h, --help             Show help
+  -V, --version          Show version
 ";
 
 enum PromptInput {
     Text(String),
     File(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeedArg {
+    Fixed(u64),
+    Random,
 }
 
 struct Options {
@@ -76,6 +97,15 @@ struct Options {
     system: Option<String>,
     images: Vec<PathBuf>,
     max_tokens: Option<usize>,
+    context_length: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+    seed: Option<SeedArg>,
+    stops: Vec<String>,
+    raw: bool,
+    hide_thinking: bool,
+    quiet: bool,
     glm_wired_gib: Option<u64>,
     glm_sparse_nax: bool,
     thinking: bool,
@@ -119,11 +149,12 @@ impl MtpMode {
     }
 }
 
-/// Supplies greedy tokens one at a time. With MTP the trunk commits one or more
-/// tokens per step. Every token equals the plain one-token greedy decode.
+/// Supplies tokens one at a time. When `sampling.temperature > 0.0`, every decode step
+/// uses the stateless sampling readout with greedy drafting disabled.
 struct Decoder {
     mode: MtpMode,
     dflash2: bool,
+    sampling: SamplingSpec,
     queue: VecDeque<u32>,
     draft: Option<u32>,
     probe_drafts: u64,
@@ -131,10 +162,11 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn new(mode: MtpMode, dflash2: bool) -> Self {
+    fn new(mode: MtpMode, dflash2: bool, sampling: SamplingSpec) -> Self {
         Self {
             mode,
             dflash2,
+            sampling,
             queue: VecDeque::new(),
             draft: None,
             probe_drafts: 0,
@@ -146,6 +178,9 @@ impl Decoder {
     /// can still emit, including the returned one.
     fn next(&mut self, session: &mut TextSession<'_>, last: u32, remaining: usize)
         -> Result<u32, TextError> {
+        if self.sampling.temperature > 0.0 {
+            return session.decode_sampled(last, &self.sampling, None, None);
+        }
         if let Some(token) = self.queue.pop_front() {
             return Ok(token);
         }
@@ -222,13 +257,53 @@ enum Command {
     Version,
 }
 
+fn split_long_flag(raw: OsString) -> CliResult<(String, Option<OsString>)> {
+    if let Some(s) = raw.to_str() {
+        if s.starts_with("--")
+            && let Some((name, val)) = s.split_once('=')
+        {
+            return Ok((name.to_owned(), Some(OsString::from(val))));
+        }
+        return Ok((s.to_owned(), None));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = raw.as_bytes();
+        if bytes.starts_with(b"--")
+            && let Some(eq) = bytes.iter().position(|&b| b == b'=')
+            && let Ok(name) = std::str::from_utf8(&bytes[..eq])
+        {
+            let val = std::ffi::OsStr::from_bytes(&bytes[eq + 1..]).to_os_string();
+            return Ok((name.to_owned(), Some(val)));
+        }
+    }
+    Err("Expected a UTF-8 option name".into())
+}
+
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
+    parse_args_with_tty(args, io::stdin().is_terminal())
+}
+
+fn parse_args_with_tty(
+    args: impl IntoIterator<Item = OsString>,
+    stdin_is_terminal: bool,
+) -> CliResult<Command> {
     let mut model = None;
     let mut prompt = None;
     let mut prompt_file = None;
     let mut system = None;
     let mut images = Vec::new();
     let mut max_tokens = None;
+    let mut context_length = None;
+    let mut temperature = None;
+    let mut top_p = None;
+    let mut top_k = None;
+    let mut seed = None;
+    let mut stops = Vec::new();
+    let mut raw = false;
+    let mut hide_thinking = false;
+    let mut quiet = false;
     let mut glm_wired_gib = None;
     let mut glm_sparse_nax = false;
     let mut thinking = false;
@@ -246,10 +321,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     let mut context_cache = None;
     let mut args = args.into_iter();
 
-    while let Some(flag) = args.next() {
-        let flag = flag.to_str().ok_or("Expected a UTF-8 option name")?;
+    while let Some(arg) = args.next() {
+        let (flag, mut inline) = split_long_flag(arg)?;
+        let flag = flag.as_str();
         let mut value = || {
-            args.next()
+            inline
+                .take()
+                .or_else(|| args.next())
                 .ok_or_else(|| format!("{flag} requires a value"))
         };
         let mut text = || {
@@ -257,51 +335,169 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
                 .into_string()
                 .map_err(|_| format!("{flag} requires UTF-8 text"))
         };
+        let reject_inline = |inline: Option<OsString>| -> CliResult<()> {
+            if inline.is_some() {
+                return Err(format!("{flag} does not take a value").into());
+            }
+            Ok(())
+        };
         match flag {
-            "--model" => model = Some(PathBuf::from(value()?)),
-            "--prompt" => prompt = Some(text()?),
+            "-m" | "--model" => model = Some(PathBuf::from(value()?)),
+            "-p" | "--prompt" => prompt = Some(text()?),
             "--prompt-file" => prompt_file = Some(PathBuf::from(value()?)),
             "--system" => system = Some(text()?),
             "--image" => images.push(PathBuf::from(value()?)),
-            "--max-tokens" => {
-            max_tokens = Some(
-                text()?
+            "-n" | "--max-tokens" => {
+                max_tokens = Some(
+                    text()?
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&count| count > 0)
+                        .ok_or("--max-tokens requires a positive integer")?,
+                );
+            }
+            "--context-length" => {
+                context_length = Some(
+                    text()?
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&count| count > 0)
+                        .ok_or("--context-length requires a positive integer")?,
+                );
+            }
+            "--temperature" => {
+                let parsed = text()?
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|t| t.is_finite() && *t >= 0.0)
+                    .ok_or("--temperature requires a finite number >= 0")?;
+                temperature = Some(parsed);
+            }
+            "--top-p" => {
+                let parsed = text()?
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+                    .ok_or("--top-p requires a finite number in [0, 1]")?;
+                top_p = Some(parsed);
+            }
+            "--top-k" => {
+                let parsed = text()?
                     .parse::<usize>()
                     .ok()
-                    .filter(|&count| count > 0)
-                    .ok_or("--max-tokens requires a positive integer")?,
-            );
+                    .filter(|&k| k <= u32::MAX as usize)
+                    .ok_or("--top-k requires a non-negative 32-bit integer")?;
+                top_k = (parsed > 0).then_some(parsed as u32);
+            }
+            "--seed" => {
+                let raw_seed = text()?;
+                seed = Some(if raw_seed.eq_ignore_ascii_case("random") {
+                    SeedArg::Random
+                } else {
+                    SeedArg::Fixed(
+                        raw_seed
+                            .parse::<u64>()
+                            .map_err(|_| "--seed requires a u64 integer or random")?,
+                    )
+                });
+            }
+            "--stop" => {
+                let stop = text()?;
+                if stop.is_empty() || stop.len() > MAX_STOP_BYTES {
+                    return Err(format!(
+                        "--stop requires a non-empty string of at most {MAX_STOP_BYTES} bytes"
+                    )
+                    .into());
+                }
+                if stops.len() >= MAX_STOP_SEQUENCES {
+                    return Err(format!(
+                        "--stop accepts at most {MAX_STOP_SEQUENCES} sequences"
+                    )
+                    .into());
+                }
+                stops.push(stop);
+            }
+            "--raw" => {
+                reject_inline(inline)?;
+                raw = true;
+            }
+            "--hide-thinking" => {
+                reject_inline(inline)?;
+                hide_thinking = true;
+            }
+            "-q" | "--quiet" => {
+                reject_inline(inline)?;
+                quiet = true;
             }
             "--requests" => requests = Some(PathBuf::from(value()?)),
-            "--stream" => stream = true,
-            "--streams" => {
-                streams = Some(text()?.parse::<usize>().ok()
-                    .filter(|n| matches!(*n, 1 | 2 | 4))
-                    .ok_or("--streams must be 1, 2 or 4")?);
+            "--stream" => {
+                reject_inline(inline)?;
+                stream = true;
             }
-            "--glm-sparse-nax" => glm_sparse_nax = true,
+            "--streams" => {
+                streams = Some(
+                    text()?
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| matches!(*n, 1 | 2 | 4))
+                        .ok_or("--streams must be 1, 2 or 4")?,
+                );
+            }
+            "--glm-sparse-nax" => {
+                reject_inline(inline)?;
+                glm_sparse_nax = true;
+            }
             "--glm-wired-gib" => {
                 glm_wired_gib = Some(
-                    text()?.parse::<u64>().ok()
+                    text()?
+                        .parse::<u64>()
+                        .ok()
                         .filter(|&size| size > 0 && size.checked_mul(1 << 30).is_some())
                         .ok_or("--glm-wired-gib requires a positive integer number of GiB")?,
                 );
             }
             "--precision" => precision = text()?.parse::<PrecisionMode>()?,
             "--sentinel" => sentinel = Some(text()?.parse::<SentinelMode>()?),
-            "--mtp" => mtp = Some(MtpMode::Draft),
-            "--no-mtp" => mtp = Some(MtpMode::Off),
-            "--mtp-probe" => mtp = Some(MtpMode::Probe),
+            "--mtp" | "--no-mtp" | "--mtp-probe" => {
+                reject_inline(inline)?;
+                let mode = match flag {
+                    "--mtp" => MtpMode::Draft,
+                    "--no-mtp" => MtpMode::Off,
+                    "--mtp-probe" => MtpMode::Probe,
+                    _ => unreachable!(),
+                };
+                if let Some(prev) = mtp && prev != mode {
+                    return Err("Choose only one of --mtp, --no-mtp, or --mtp-probe".into());
+                }
+                mtp = Some(mode);
+            }
             "--draft-model" => draft_model = Some(PathBuf::from(value()?)),
-            "--draft-quant" => draft_quant = Some(text()?.parse::<vesperforge::dflash2::DraftQuant>()?),
+            "--draft-quant" => {
+                draft_quant = Some(text()?.parse::<vesperforge::dflash2::DraftQuant>()?);
+            }
             "--convert-target" => convert.target = text()?.parse()?,
             "--quant-cache" => convert.cache = Some(PathBuf::from(value()?)),
-            "--thinking" => thinking = true,
+            "--thinking" => {
+                reject_inline(inline)?;
+                thinking = true;
+            }
             "--context-cache" => context_cache = Some(PathBuf::from(value()?)),
-            "--json" => json = true,
-            "--dry-run" => dry_run = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            "-V" | "--version" => return Ok(Command::Version),
+            "--json" => {
+                reject_inline(inline)?;
+                json = true;
+            }
+            "--dry-run" => {
+                reject_inline(inline)?;
+                dry_run = true;
+            }
+            "-h" | "--help" => {
+                reject_inline(inline)?;
+                return Ok(Command::Help);
+            }
+            "-V" | "--version" => {
+                reject_inline(inline)?;
+                return Ok(Command::Version);
+            }
             _ => return Err(format!("Unknown option {flag}. See --help.").into()),
         }
     }
@@ -322,6 +518,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         }
         if prompt.is_some() || prompt_file.is_some() || system.is_some() || !images.is_empty()
             || thinking || dry_run || context_cache.is_some()
+            || temperature.is_some() || top_p.is_some() || top_k.is_some() || seed.is_some()
+            || !stops.is_empty() || raw || hide_thinking
         {
             return Err("Batch mode accepts text prompt settings in the JSONL requests".into());
         }
@@ -330,6 +528,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             requests,
             streams: streams.unwrap_or(2),
             max_tokens: max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            context_length,
+            quiet,
             glm_wired_gib,
             glm_sparse_nax,
             mtp: draft_model.is_none() && mtp == Some(MtpMode::Draft),
@@ -354,6 +554,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     if draft_model.is_some() && !images.is_empty() {
         return Err("--draft-model requires a text-only prompt".into());
     }
+    if raw && (!images.is_empty() || system.is_some()) {
+        return Err("--raw requires a text-only prompt without --system".into());
+    }
     let mtp_override = if draft_model.is_some() {
         Some(false)
     } else {
@@ -372,6 +575,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             None => MtpMode::from_env(env::var_os("VESPERFORGE_MTP"))?,
         }
     };
+    let sampling_active = temperature.is_some_and(|t| t > 0.0) && top_p != Some(0.0);
+    if sampling_active && mtp == MtpMode::Probe {
+        return Err("--mtp-probe requires greedy decoding (temperature 0)".into());
+    }
     if mtp != MtpMode::Off && !images.is_empty() {
         return Err("--mtp requires a text-only prompt".into());
     }
@@ -382,6 +589,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         (Some(text), None) => PromptInput::Text(text),
         (None, Some(file)) => PromptInput::File(file),
         (Some(_), Some(_)) => return Err("Choose either --prompt or --prompt-file".into()),
+        (None, None) if !stdin_is_terminal => PromptInput::File(PathBuf::from("-")),
         (None, None) => return Err("Pass a user message with --prompt or --prompt-file".into()),
     };
     Ok(Command::Run(Options {
@@ -390,6 +598,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         system,
         images,
         max_tokens,
+        context_length,
+        temperature,
+        top_p,
+        top_k,
+        seed,
+        stops,
+        raw,
+        hide_thinking,
+        quiet,
         glm_wired_gib,
         glm_sparse_nax,
         thinking,
@@ -404,6 +621,94 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         convert,
         context_cache,
     }))
+}
+
+pub(crate) fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    // SAFETY: `arc4random_buf` fills the buffer with OS CSPRNG bytes.
+    unsafe { libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len()) };
+    u64::from_le_bytes(bytes)
+}
+
+fn looks_like_hf_repo_id(path: &Path) -> bool {
+    if path.is_absolute() {
+        return false;
+    }
+    let mut parts = path.components();
+    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let is_plain = |comp: std::path::Component<'_>| match comp {
+        std::path::Component::Normal(s) => s
+            .to_str()
+            .is_some_and(|name| !name.is_empty() && !name.starts_with('.') && !name.starts_with('~')),
+        _ => false,
+    };
+    is_plain(a) && is_plain(b)
+}
+
+pub(crate) fn validate_model_path(path: &Path) -> CliResult<()> {
+    if !path.exists() {
+        if looks_like_hf_repo_id(path) {
+            return Err(format!(
+                "Model path does not exist: {} (Vesperforge runs local checkpoints only. Download the Hugging Face repository to a local directory first)",
+                path.display()
+            )
+            .into());
+        }
+        return Err(format!(
+            "Model path does not exist: {}. Pass a local checkpoint directory or .gguf file",
+            path.display()
+        )
+        .into());
+    }
+    if path.is_dir() && !path.join("config.json").is_file()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        let mut ggufs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && vesperforge::gguf::is_gguf(p))
+            .collect();
+        ggufs.sort();
+        if let Some(first) = ggufs.first() {
+            return Err(format!(
+                "Model path {} is a directory containing GGUF file(s) (for example {}). Pass the .gguf file path directly to --model",
+                path.display(),
+                first.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn warn_unused_convert_options(
+    convert: &quant_convert::Options,
+    is_gguf: bool,
+    checkpoint: &Checkpoint,
+    quiet: bool,
+) {
+    if quiet {
+        return;
+    }
+    let skips_quant_convert = is_gguf
+        || checkpoint.bailing
+        || checkpoint.inkling2
+        || checkpoint.ernie55
+        || checkpoint.deepseek41;
+    if skips_quant_convert && convert.target != quant_convert::Target::Auto {
+        eprintln!(
+            "vesperforge: warning: --convert-target {} applies only to Hugging Face FP8 and GPTQ checkpoints and is ignored for this model",
+            convert.target.name()
+        );
+    }
+    if convert.cache.is_some()
+        && (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55)
+    {
+        eprintln!(
+            "vesperforge: warning: --quant-cache applies only to Hugging Face FP8/GPTQ, DeepSeek, and GGUF checkpoints and is ignored for this model"
+        );
+    }
 }
 
 fn model_path(model: Option<PathBuf>) -> CliResult<PathBuf> {
@@ -428,6 +733,7 @@ fn context_len(prompt_tokens: usize, max_tokens: usize) -> CliResult<usize> {
         .ok_or_else(|| "Prompt length plus --max-tokens exceeds the supported size".into())
 }
 
+#[cfg(test)]
 fn literal_stop_boundary(text: &str, markers: &[&str]) -> (usize, bool) {
     if let Some(offset) = markers.iter().filter_map(|marker| text.find(marker)).min() {
         return (offset, true);
@@ -440,8 +746,380 @@ fn literal_stop_boundary(text: &str, markers: &[&str]) -> (usize, bool) {
     (text.len() - held, false)
 }
 
+struct ChatCodec<'a>(&'a Chat);
+
+impl Codec for ChatCodec<'_> {
+    fn encode_text(&self, text: &str) -> Vec<u32> {
+        self.0.encode_dialect_text(text).unwrap_or_default()
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        self.0.tokenizer.decode(ids, false).unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct Detok {
+    ids: Vec<u32>,
+    prefix: usize,
+}
+
+impl Detok {
+    const MAX_HELD: usize = 16;
+
+    fn step(&mut self, chat: &Chat, id: u32) -> CliResult<String> {
+        self.ids.push(id);
+        let before = chat.tokenizer.decode(&self.ids[..self.prefix], false)?;
+        let text = chat.tokenizer.decode(&self.ids, false)?;
+        let held = self.ids.len() - self.prefix;
+        if (text.ends_with('\u{FFFD}') && held < Self::MAX_HELD) || !text.starts_with(&before) {
+            return Ok(String::new());
+        }
+        let fresh = text[before.len()..].to_string();
+        self.ids.drain(..self.prefix);
+        self.prefix = self.ids.len();
+        Ok(fresh)
+    }
+
+    fn finish(&mut self, chat: &Chat) -> CliResult<String> {
+        if self.ids.len() == self.prefix {
+            return Ok(String::new());
+        }
+        let before = chat.tokenizer.decode(&self.ids[..self.prefix], false)?;
+        let text = chat.tokenizer.decode(&self.ids, false)?;
+        let fresh = if let Some(rest) = text.strip_prefix(&before) {
+            rest.to_owned()
+        } else {
+            chat.tokenizer.decode(&self.ids[self.prefix..], false)?
+        };
+        self.ids.clear();
+        self.prefix = 0;
+        Ok(fresh)
+    }
+}
+
+struct StopPattern {
+    bytes: Vec<u8>,
+    fallback: Vec<usize>,
+    matched: usize,
+}
+
+impl StopPattern {
+    fn new(text: &str) -> Self {
+        let bytes = text.as_bytes().to_vec();
+        let mut pattern = Self {
+            fallback: vec![0; bytes.len()],
+            bytes,
+            matched: 0,
+        };
+        for index in 1..pattern.bytes.len() {
+            pattern.advance(pattern.bytes[index]);
+            pattern.fallback[index] = pattern.matched;
+        }
+        pattern.matched = 0;
+        pattern
+    }
+
+    fn advance(&mut self, byte: u8) -> bool {
+        while self.matched != 0 && self.bytes[self.matched] != byte {
+            self.matched = self.fallback[self.matched - 1];
+        }
+        if self.bytes[self.matched] == byte {
+            self.matched += 1;
+        }
+        self.matched == self.bytes.len()
+    }
+}
+
+struct StopSequences {
+    patterns: Vec<StopPattern>,
+    held: Option<(u32, String)>,
+}
+
+impl StopSequences {
+    fn new(sequences: &[String]) -> Option<Self> {
+        (!sequences.is_empty()).then(|| Self {
+            patterns: sequences.iter().map(|s| StopPattern::new(s)).collect(),
+            held: None,
+        })
+    }
+
+    fn reset(&mut self) {
+        for pattern in &mut self.patterns {
+            pattern.matched = 0;
+        }
+    }
+
+    fn flush(&mut self, events: &mut Vec<SemanticEvent>) {
+        self.reset();
+        if let Some((item_index, text)) = self.held.take() {
+            events.push(SemanticEvent::OutputTextDelta { item_index, text });
+        }
+    }
+
+    fn filter(&mut self, incoming: Vec<SemanticEvent>) -> (Vec<SemanticEvent>, bool) {
+        let mut events = Vec::new();
+        for event in incoming {
+            let (item_index, text) = match event {
+                SemanticEvent::OutputTextDelta { item_index, text } => (item_index, text),
+                other => {
+                    self.flush(&mut events);
+                    events.push(other);
+                    continue;
+                }
+            };
+            if self.held.as_ref().is_some_and(|(index, _)| *index != item_index) {
+                self.flush(&mut events);
+            }
+            let (mut text, offset) = if let Some((_, mut held)) = self.held.take() {
+                let offset = held.len();
+                held.push_str(&text);
+                (held, offset)
+            } else {
+                (text, 0)
+            };
+            for index in offset..text.len() {
+                let byte = text.as_bytes()[index];
+                let matched = self
+                    .patterns
+                    .iter_mut()
+                    .filter_map(|pattern| pattern.advance(byte).then_some(pattern.bytes.len()))
+                    .max();
+                if let Some(len) = matched {
+                    text.truncate(index + 1 - len);
+                    if !text.is_empty() {
+                        events.push(SemanticEvent::OutputTextDelta { item_index, text });
+                    }
+                    self.reset();
+                    return (events, true);
+                }
+            }
+            let held = self.patterns.iter().map(|pattern| pattern.matched).max().unwrap_or(0);
+            if held != 0 {
+                self.held = Some((item_index, text.split_off(text.len() - held)));
+            }
+            if !text.is_empty() {
+                events.push(SemanticEvent::OutputTextDelta { item_index, text });
+            }
+        }
+        (events, false)
+    }
+}
+
+enum ResponseParser {
+    Dialect(Box<StreamParser>, Detok, DialectKind),
+    Think(ThinkParser, Detok),
+}
+
+impl ResponseParser {
+    fn detected_kind(chat: &Chat, model_type: Option<&str>, raw: bool) -> Option<DialectKind> {
+        if raw {
+            None
+        } else {
+            DialectKind::detect(model_type, chat.template_source()).or_else(|| chat.dialect_kind())
+        }
+    }
+
+    fn for_run(
+        chat: &Chat,
+        model_type: Option<&str>,
+        prompt: &str,
+        token_ids: &[u32],
+        thinking: bool,
+        raw: bool,
+    ) -> Self {
+        if let Some(kind) = Self::detected_kind(chat, model_type, raw)
+            && let Ok(ids) = ControlIds::resolve(
+                kind,
+                |token| chat.tokenizer.token_to_id(token),
+                chat.eos_ids(),
+            )
+            && let Ok(dialect) = Dialect::new(kind, ids.clone())
+        {
+            let (starts_in_reasoning, reasoning_prefix) = match kind {
+                DialectKind::Ernie55 => {
+                    let starts = thinking;
+                    let prefix = if starts { vec![ids.think_open] } else { Vec::new() };
+                    (starts, prefix)
+                }
+                DialectKind::Inkling2 => (false, Vec::new()),
+                _ => {
+                    let open = (ids.think_open != u32::MAX).then_some(ids.think_open);
+                    let close = (ids.think_close != u32::MAX).then_some(ids.think_close);
+                    let last = |token: Option<u32>| {
+                        token.and_then(|tok| token_ids.iter().rposition(|&id| id == tok))
+                    };
+                    let prefix = if last(open) > last(close) {
+                        token_ids[last(open).expect("open think marker")..].to_vec()
+                    } else {
+                        dialect.literal_reasoning_prefix(token_ids, &ChatCodec(chat))
+                    };
+                    (!prefix.is_empty(), prefix)
+                }
+            };
+            let parser = StreamParser::new(ParserConfig {
+                dialect,
+                tools: vec![],
+                starts_in_reasoning,
+                reasoning_prefix,
+                parallel_tool_calls: false,
+                tools_enabled: false,
+                call_id_prefix: "call".into(),
+            });
+            return Self::Dialect(Box::new(parser), Detok::default(), kind);
+        }
+        let starts_in_reasoning = !raw && prompt.trim_end().ends_with("<think>");
+        Self::Think(ThinkParser::new(starts_in_reasoning), Detok::default())
+    }
+
+    fn push(&mut self, chat: &Chat, id: u32) -> CliResult<(Vec<SemanticEvent>, bool)> {
+        match self {
+            Self::Dialect(parser, detok, kind) => {
+                if matches!(kind, DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55) {
+                    let bytes = chat.tokenizer.raw_token_bytes(id).unwrap_or_default();
+                    parser.push(id, &bytes);
+                } else {
+                    let text = detok.step(chat, id)?;
+                    parser.push(id, text.as_bytes());
+                }
+                Ok((parser.take_events(), parser.hit_literal_stop()))
+            }
+            Self::Think(parser, detok) => {
+                let text = detok.step(chat, id)?;
+                Ok((parser.push(text.as_bytes()), false))
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        chat: &Chat,
+        stop_token: Option<u32>,
+        reason: StopReason,
+    ) -> CliResult<Vec<SemanticEvent>> {
+        match self {
+            Self::Dialect(parser, detok, kind) => {
+                if !matches!(
+                    kind,
+                    DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55
+                ) {
+                    let tail = detok.finish(chat)?;
+                    if !tail.is_empty() {
+                        // `u32::MAX` is reserved by `ControlIds` as the absent sentinel.
+                        parser.push(u32::MAX - 1, tail.as_bytes());
+                    }
+                }
+                let _outcome = parser.finish(stop_token, reason);
+                Ok(parser.take_events())
+            }
+            Self::Think(parser, detok) => {
+                let tail = detok.finish(chat)?;
+                let mut events = if tail.is_empty() {
+                    Vec::new()
+                } else {
+                    parser.push(tail.as_bytes())
+                };
+                if let Some(event) = parser.finish() {
+                    events.push(event);
+                }
+                Ok(events)
+            }
+        }
+    }
+}
+
+struct OutputSink {
+    stream_stdout: bool,
+    hide_thinking: bool,
+    in_think: bool,
+    wrote_any: bool,
+    ends_with_newline: bool,
+    reasoning: String,
+    content: String,
+}
+
+impl OutputSink {
+    fn new(stream_stdout: bool, hide_thinking: bool) -> Self {
+        Self {
+            stream_stdout,
+            hide_thinking,
+            in_think: false,
+            wrote_any: false,
+            ends_with_newline: false,
+            reasoning: String::new(),
+            content: String::new(),
+        }
+    }
+
+    fn write_events(&mut self, events: Vec<SemanticEvent>, output: &mut impl Write) -> CliResult<()> {
+        for event in events {
+            match event {
+                SemanticEvent::ReasoningDelta { text, .. } => {
+                    self.reasoning.push_str(&text);
+                    if self.stream_stdout && !self.hide_thinking && !text.is_empty() {
+                        if !self.in_think {
+                            output.write_all(b"<think>")?;
+                            self.in_think = true;
+                        }
+                        output.write_all(text.as_bytes())?;
+                        output.flush()?;
+                        self.wrote_any = true;
+                        self.ends_with_newline = text.ends_with('\n');
+                    }
+                }
+                SemanticEvent::OutputTextDelta { text, .. } => {
+                    self.content.push_str(&text);
+                    if self.stream_stdout && !text.is_empty() {
+                        if self.in_think {
+                            output.write_all(b"</think>\n")?;
+                            self.in_think = false;
+                        }
+                        output.write_all(text.as_bytes())?;
+                        output.flush()?;
+                        self.wrote_any = true;
+                        self.ends_with_newline = text.ends_with('\n');
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, output: &mut impl Write) -> CliResult<()> {
+        if self.stream_stdout {
+            if self.in_think {
+                output.write_all(b"</think>\n")?;
+                self.in_think = false;
+                self.wrote_any = true;
+                self.ends_with_newline = true;
+            }
+            if self.wrote_any && !self.ends_with_newline {
+                writeln!(output)?;
+            }
+            output.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn sample_multimodal_first_token(
+    out: &TextOutput,
+    sampling: &SamplingSpec,
+    sampling_active: bool,
+    prompt_len: usize,
+) -> CliResult<u32> {
+    if !sampling_active {
+        return Ok(out.token_id);
+    }
+    let params = SampleParams::new(sampling, prompt_len as u64);
+    reference_sample(&out.logits, &params, None)
+        .map_err(|err| format!("sample multimodal first token: {err}").into())
+}
+
 fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     precision::candidate_plan_override()?;
+    quant_convert::set_quiet(options.quiet);
     let user = match options.prompt {
         PromptInput::Text(text) => text,
         PromptInput::File(path) if path == Path::new("-") => {
@@ -456,6 +1134,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         return Err("The user message must contain text or be accompanied by --image".into());
     }
     let model_path = model_path(options.model)?;
+    validate_model_path(&model_path)?;
     let gguf = vesperforge::gguf::is_gguf(&model_path)
         .then(|| vesperforge::gguf::Checkpoint::open(&model_path)).transpose()?;
     if gguf.is_some() && !options.images.is_empty() {
@@ -463,12 +1142,27 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     }
 
     let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&model_path), Checkpoint::from_gguf);
+    let model_type = gguf
+        .as_ref()
+        .and_then(|c| c.config().ok())
+        .or_else(|| {
+            fs::read_to_string(model_path.join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        })
+        .and_then(|cfg| {
+            cfg["text_config"]["model_type"]
+                .as_str()
+                .or_else(|| cfg["model_type"].as_str())
+                .map(str::to_owned)
+        });
+    warn_unused_convert_options(&options.convert, gguf.is_some(), &checkpoint, options.quiet);
     let wired = options.glm_wired_gib.filter(|_| !checkpoint.inkling2 && !checkpoint.ernie55)
         .map(|gib| glm_wired::Budget::for_checkpoint(gib, &model_path))
         .transpose()?;
     let chat = match &gguf {
-        Some(checkpoint) => Chat::from_gguf(&model_path, checkpoint)?,
-        None => Chat::load(&model_path)?,
+        Some(checkpoint) => Chat::from_gguf_with_raw(&model_path, checkpoint, options.raw)?,
+        None => Chat::load_with_raw(&model_path, options.raw)?,
     };
     let (prompt, token_ids) = chat.prompt(
         &user,
@@ -499,10 +1193,55 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     if (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55) && options.context_cache.is_some() {
         return Err("This checkpoint does not support disk snapshots".into());
     }
+
+    let requested_temp = options.temperature.unwrap_or(0.0);
+    let top_p = options.top_p.unwrap_or(1.0);
+    let effective_temp = if top_p == 0.0 { 0.0 } else { requested_temp };
+    let sampling_active = effective_temp > 0.0;
+    let (seed, random_seed_generated) = if sampling_active {
+        match options.seed {
+            Some(SeedArg::Fixed(seed)) => (seed, false),
+            Some(SeedArg::Random) | None => (random_u64(), true),
+        }
+    } else {
+        (
+            match options.seed {
+                Some(SeedArg::Fixed(seed)) => seed,
+                _ => SamplingSpec::default().seed,
+            },
+            false,
+        )
+    };
+    let sampling = SamplingSpec {
+        temperature: effective_temp,
+        top_p: if sampling_active { top_p } else { 1.0 },
+        top_k: options.top_k,
+        seed,
+        ..SamplingSpec::default()
+    };
+
     if (checkpoint.inkling2 || checkpoint.ernie55 || checkpoint.deepseek41) && options.mtp == MtpMode::Probe {
         return Err("DSpark does not support --mtp-probe".into());
     }
-    let draft_setup = if let Some(draft_dir) = &options.draft_model {
+    let effective_mtp_override = if sampling_active {
+        Some(false)
+    } else {
+        options.mtp_override
+    };
+    let effective_no_mtp = options.no_mtp || sampling_active;
+    if sampling_active
+        && !options.quiet
+        && (options.mtp_override == Some(true) || options.draft_model.is_some())
+    {
+        eprintln!("vesperforge: note: disabled greedy speculative drafting for temperature > 0");
+    }
+    if random_seed_generated && !options.quiet {
+        eprintln!("vesperforge: using random seed {seed}");
+    }
+
+    let draft_setup = if sampling_active {
+        None
+    } else if let Some(draft_dir) = &options.draft_model {
         if options.precision == PrecisionMode::Fast {
             return Err("--draft-model requires lossless exact or auto precision".into());
         }
@@ -518,8 +1257,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         &LoadPolicyInput {
             entry: Entry::Prompt,
             precision: options.precision,
-            mtp: options.mtp_override == Some(true),
-            no_mtp: options.mtp_override == Some(false),
+            mtp: effective_mtp_override == Some(true),
+            no_mtp: effective_no_mtp,
             glm_sparse_nax: options.glm_sparse_nax,
             comparison: false,
         },
@@ -535,7 +1274,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     };
     let wired = wired.map(glm_wired::Budget::enter).transpose()?;
     if checkpoint.deepseek41 {
-        load_policy::configure_deepseek41_wired_with_mtp(&model_path, 1, options.mtp_override)?;
+        load_policy::configure_deepseek41_wired_with_mtp(&model_path, 1, effective_mtp_override)?;
     }
     if let Some(bytes) = policy.cache_limit_bytes {
         load_policy::exchange_cache_limit(bytes)?;
@@ -556,7 +1295,22 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let prompt_tokens = multimodal
         .as_ref()
         .map_or(token_ids.len(), |prompt| prompt.token_ids.len());
-    let mut model = load_policy::with_cli_mtp_override(options.mtp_override, || -> CliResult<_> {
+    let requested_context = match options.context_length {
+        Some(ctx) => {
+            if prompt_tokens >= ctx {
+                return Err(format!(
+                    "Prompt length ({prompt_tokens}) reaches or exceeds --context-length ({ctx})"
+                )
+                .into());
+            }
+            ctx
+        }
+        None => options.max_tokens.map_or(
+            Ok(prompt_tokens.saturating_add(1)),
+            |limit| context_len(prompt_tokens, limit),
+        )?,
+    };
+    let mut model = load_policy::with_cli_mtp_override(effective_mtp_override, || -> CliResult<_> {
         let model = if let Some(checkpoint) = &gguf {
             let sparse_nax = matches!(policy.load, load_policy::ModelLoad::GlmSparseNax { .. });
             vesperforge::text::TextModel::load_gguf_prompt_with_options(
@@ -567,40 +1321,33 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
                 gguf_prompt_loads_mtp(policy.load),
             )?
         } else if checkpoint.ernie55 {
-            let requested = options.max_tokens.map_or(
-                Ok(prompt_tokens.saturating_add(1)), |limit| context_len(prompt_tokens, limit),
-            )?;
             vesperforge::text::TextModel::load_ernie55_for_context(
-                &model_path, 1, !options.no_mtp && matches!(policy.load, load_policy::ModelLoad::Mtp),
-                requested, options.glm_wired_gib.map(|gib| gib << 30),
+                &model_path, 1, !effective_no_mtp && matches!(policy.load, load_policy::ModelLoad::Mtp),
+                requested_context, options.glm_wired_gib.map(|gib| gib << 30),
             )?
         } else if checkpoint.inkling2 {
-            let requested = options.max_tokens.map_or(
-                Ok(prompt_tokens.saturating_add(1)),
-                |limit| context_len(prompt_tokens, limit),
-            )?;
             vesperforge::text::TextModel::load_inkling2_for_context(
                 &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
-                requested, options.glm_wired_gib.map(|gib| gib << 30),
+                requested_context, options.glm_wired_gib.map(|gib| gib << 30),
             )?
         } else if checkpoint.bailing {
-            let requested = options.max_tokens.map_or(Ok(prompt_tokens.saturating_add(1)), |limit| context_len(prompt_tokens, limit))?;
             vesperforge::text::TextModel::load_bailing_for_context(
                 &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
-                requested, None,
+                requested_context, None,
             )?
         } else {
             policy.load.load_single_with_options(&model_path, &options.convert)?
         };
         Ok(model)
     })?;
-    if let Some(routes) = model.flash_moe_routes()? {
+    if !options.quiet && let Some(routes) = model.flash_moe_routes()? {
         eprintln!("Flash MoE {routes}");
     }
     let loaded_dflash2 = draft_setup
         .map(|(manifest, quant, target_spec)| model.load_dflash2(manifest, quant, &target_spec))
         .transpose()?;
-    let mtp = if checkpoint.inkling2
+    let mtp = if sampling_active
+        || checkpoint.inkling2
         || checkpoint.ernie55
         || checkpoint.deepseek41
         || (checkpoint.bailing && !matches!(policy.load, load_policy::ModelLoad::Mtp))
@@ -609,12 +1356,33 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     } else {
         options.mtp
     };
-    let (mut session, max_tokens, plan_context) = match options.max_tokens {
-        Some(limit) => {
+    let (mut session, max_tokens, plan_context) = match (options.context_length, options.max_tokens) {
+        (Some(ctx), Some(limit)) => {
+            let needed = context_len(prompt_tokens, limit)?;
+            if needed > ctx {
+                return Err(format!(
+                    "Prompt length ({prompt_tokens}) plus --max-tokens ({limit}) exceeds --context-length ({ctx})"
+                )
+                .into());
+            }
+            (model.session(ctx)?, limit, ctx)
+        }
+        (Some(ctx), None) => {
+            let remaining = ctx
+                .checked_sub(prompt_tokens)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    format!(
+                        "Prompt length ({prompt_tokens}) reaches or exceeds --context-length ({ctx})"
+                    )
+                })?;
+            (model.session(ctx)?, remaining, ctx)
+        }
+        (None, Some(limit)) => {
             let context_len = context_len(prompt_tokens, limit)?;
             (model.session(context_len)?, limit, context_len)
         }
-        None => {
+        (None, None) => {
             let max_context = model.max_context();
             let remaining = max_context
                 .checked_sub(prompt_tokens)
@@ -640,7 +1408,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     if loaded_dflash2.is_some() {
         session.enable_dflash2()?;
     }
-    let mut decoder = Decoder::new(mtp, loaded_dflash2.is_some());
+    let mut decoder = Decoder::new(mtp, loaded_dflash2.is_some(), sampling.clone());
     let cache = options.context_cache.as_deref().map(SessionCache::open).transpose()
         .map_err(|error| format!("Open the context cache: {error}"))?
         .map(Arc::new);
@@ -653,11 +1421,29 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let start = Instant::now();
     let mut cached_tokens = 0;
     let mut next_token = match (multimodal, &cache) {
-        (Some(prompt), _) => session.prefill_with_vision(&prompt.token_ids, &prompt.spans)?.token_id,
+        (Some(prompt), _) => {
+            let out = session.prefill_with_vision(&prompt.token_ids, &prompt.spans)?;
+            sample_multimodal_first_token(&out, &sampling, sampling_active, prompt.token_ids.len())?
+        }
         (None, Some(cache)) => {
-            let (token, restored) = cached_prefill(&mut session, cache, weights.expect("weights fingerprint"), &token_ids)?;
+            let (token, restored) = cached_prefill(
+                &mut session,
+                cache,
+                weights.expect("weights fingerprint"),
+                &token_ids,
+                &sampling,
+            )?;
             cached_tokens = restored;
             token
+        }
+        (None, None) if sampling_active => {
+            session.start_text_prefill(token_ids.clone())?;
+            loop {
+                vesperforge::signal::check()?;
+                if let Some(token) = session.prefill_step_sampled(&sampling, None)? {
+                    break token;
+                }
+            }
         }
         (None, None) => session.prefill(&token_ids)?.token_id,
     };
@@ -673,31 +1459,28 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let start = Instant::now();
     let mut generated = Vec::new();
     let mut stop_reason = "length";
-    let mut stream = chat.tokenizer.decode_stream(true);
-    let mut parser = if checkpoint.inkling2 || checkpoint.ernie55 {
-        use vesperforge::dialect::{ControlIds, Dialect, DialectKind};
-        use vesperforge::stream_parser::{ParserConfig, StreamParser};
-        let kind = if checkpoint.ernie55 { DialectKind::Ernie55 } else { DialectKind::Inkling2 };
-        let ids = ControlIds::resolve(kind, |token| chat.tokenizer.token_to_id(token), chat.eos_ids())?;
-        let starts_in_reasoning = checkpoint.ernie55 && options.thinking;
-        let reasoning_prefix = if starts_in_reasoning { vec![ids.think_open] } else { vec![] };
-        Some(StreamParser::new(ParserConfig {
-            dialect: Dialect::new(kind, ids)?, tools: vec![], starts_in_reasoning,
-            reasoning_prefix, parallel_tool_calls: false, tools_enabled: false,
-            call_id_prefix: "call".into(),
-        }))
+    let mut parser = ResponseParser::for_run(
+        &chat,
+        model_type.as_deref(),
+        &prompt,
+        &token_ids,
+        options.thinking,
+        options.raw,
+    );
+    let mut stop_filter = StopSequences::new(&options.stops);
+    let mut sink = OutputSink::new(!options.json, options.hide_thinking);
+    let literal_stop_ids: Vec<_> =
+        if ResponseParser::detected_kind(&chat, model_type.as_deref(), options.raw)
+            == Some(DialectKind::Bailing)
+        {
+        DialectKind::Bailing
+            .literal_stop_strings()
+            .iter()
+            .filter_map(|marker| chat.tokenizer.token_to_id(marker))
+            .collect()
     } else {
-        None
+        Vec::new()
     };
-    let mut streamed = String::new();
-    let mut pending_stop = String::new();
-    let literal_stops = if checkpoint.bailing {
-        vesperforge::dialect::DialectKind::Bailing.literal_stop_strings()
-    } else {
-        &[]
-    };
-    let literal_stop_ids: Vec<_> = literal_stops.iter()
-        .filter_map(|marker| chat.tokenizer.token_to_id(marker)).collect();
 
     for index in 0..max_tokens {
         vesperforge::signal::check()?;
@@ -706,47 +1489,45 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             break;
         }
         generated.push(next_token);
-        if let Some(parser) = &mut parser {
-            parser.push(next_token, &chat.tokenizer.raw_token_bytes(next_token).unwrap_or_default());
-            for event in parser.take_events() {
-                if !options.json && let vesperforge::protocol::SemanticEvent::OutputTextDelta { text, .. } = event {
-                    output.write_all(text.as_bytes())?;
-                    output.flush()?;
-                    streamed.push_str(&text);
-                }
-            }
-        } else if (!options.json || !literal_stops.is_empty()) && let Some(text) = stream.step(next_token)? {
-            pending_stop.push_str(&text);
-            let (safe, stopped) = literal_stop_boundary(&pending_stop, literal_stops);
-            if !options.json && safe > 0 {
-                let visible = &pending_stop[..safe];
-                output.write_all(visible.as_bytes())?;
-                output.flush()?;
-                streamed.push_str(visible);
-            }
-            pending_stop.drain(..safe);
-            if stopped {
-                stop_reason = "eos";
-                break;
-            }
+        let (events, literal_stopped) = parser.push(&chat, next_token)?;
+        let (events, user_stopped) = match &mut stop_filter {
+            Some(filter) => filter.filter(events),
+            None => (events, false),
+        };
+        sink.write_events(events, output)?;
+        if user_stopped {
+            stop_reason = "stop";
+            break;
+        }
+        if literal_stopped {
+            stop_reason = "eos";
+            break;
         }
         if index + 1 < max_tokens {
             next_token = decoder.next(&mut session, next_token, max_tokens - index - 1)?;
         }
     }
 
-    let parsed = parser.as_mut().map(|parser| {
+    if stop_reason != "stop" {
         let (stop, reason) = if stop_reason == "eos" {
-            (Some(next_token), vesperforge::protocol::StopReason::EndTurn)
+            (Some(next_token), StopReason::EndTurn)
         } else {
-            (None, vesperforge::protocol::StopReason::MaxOutputTokens)
+            (None, StopReason::MaxOutputTokens)
         };
-        parser.finish(stop, reason)
-    });
-    let mut text = match &parsed {
-        Some(parsed) => parsed.content.clone(),
-        None => chat.tokenizer.decode(&generated, true)?,
-    };
+        let mut events = parser.finish(&chat, stop, reason)?;
+        if let Some(filter) = &mut stop_filter {
+            let (filtered, user_stopped) = filter.filter(events);
+            events = filtered;
+            if user_stopped {
+                stop_reason = "stop";
+            } else {
+                filter.flush(&mut events);
+            }
+        }
+        sink.write_events(events, output)?;
+    }
+    sink.finish(output)?;
+
     let dspark = session.dspark_stats();
     let dflash2_receipt = loaded_dflash2.as_ref().map(|loaded| {
         let stats = session.dflash2_stats();
@@ -762,11 +1543,6 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             &generated,
         )
     });
-    let (end, stopped) = literal_stop_boundary(&text, literal_stops);
-    if stopped {
-        stop_reason = "eos";
-        text.truncate(end);
-    }
     let generation_seconds = start.elapsed().as_secs_f64();
     let generated_tokens = generated.len();
     let wired_receipt = wired.map(glm_wired::Scope::finish).transpose()?;
@@ -775,7 +1551,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     }
     if options.json {
         let mut result = json!({
-            "text": text,
+            "text": sink.content,
             "prompt_tokens": prompt_tokens,
             "cached_tokens": cached_tokens,
             "generated_tokens": generated_tokens,
@@ -786,8 +1562,11 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         if let Some(receipt) = wired_receipt {
             result["glm_wired"] = json!(receipt);
         }
-        if let Some(parsed) = &parsed && !parsed.reasoning.is_empty() {
-            result["reasoning"] = json!(parsed.reasoning);
+        if !sink.reasoning.is_empty() {
+            result["reasoning"] = json!(sink.reasoning);
+        }
+        if sampling_active {
+            result["seed"] = json!(seed);
         }
         if mtp != MtpMode::Off {
             result["mtp"] = decoder.report(&session);
@@ -799,14 +1578,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             result["external_draft"] = json!(receipt);
         }
         writeln!(output, "{result}")?;
-    } else {
-        let remainder = text
-            .strip_prefix(&streamed)
-            .ok_or("Streamed tokens differ from the decoded response")?;
-        output.write_all(remainder.as_bytes())?;
-        if !text.is_empty() && !text.ends_with('\n') {
-            writeln!(output)?;
-        }
+    } else if !options.quiet {
         eprintln!(
             "{prompt_tokens} prompt tokens ({cached_tokens} cached), {generated_tokens} generated tokens ({stop_reason}), prefill {prefill_seconds:.3}s, generation {generation_seconds:.3}s"
         );
@@ -825,13 +1597,14 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
 }
 
 /// Restore the deepest cached prefix of `tokens`, prefill the rest one chunk at a time and
-/// store a snapshot at the start of the last chunk. Return the greedy seed token and the
+/// store a snapshot at the start of the last chunk. Return the seed token and the
 /// number of restored tokens.
 fn cached_prefill(
     session: &mut TextSession<'_>,
     cache: &Arc<SessionCache>,
     weights: [u8; 32],
     tokens: &[u32],
+    sampling: &SamplingSpec,
 ) -> CliResult<(u32, usize)> {
     let domain = session.model().session_cache_domain(weights, session);
     let scope = CacheScope::durable(cache.clone());
@@ -849,7 +1622,7 @@ fn cached_prefill(
         if session.snapshot_boundary().is_some() {
             scope.capture(&domain, session, tokens)?;
         }
-        if let Some((token, _)) = session.prefill_step_greedy_with_margin()? {
+        if let Some(token) = session.prefill_step_sampled(sampling, None)? {
             return Ok((token, restored));
         }
     }
@@ -1128,4 +1901,358 @@ mod batch_cli_tests {
             flash: true,
         }));
     }
+
+    #[test]
+    fn cli_flag_equals_aliases_sampling_and_conflicts_parse_cleanly() {
+        let cmd = parse_args_with_tty(
+            [
+                "-m",
+                "/tmp/model",
+                "-p",
+                "hi",
+                "-n",
+                "32",
+                "-q",
+                "--temperature=0.7",
+                "--top-p=0.9",
+                "--top-k=40",
+                "--seed=1234",
+                "--stop=DONE",
+                "--stop=END",
+                "--context-length=4096",
+                "--raw",
+                "--hide-thinking",
+            ]
+            .into_iter()
+            .map(OsString::from),
+            true,
+        )
+        .unwrap();
+        let Command::Run(opts) = cmd else {
+            panic!("expected Run command");
+        };
+        assert_eq!(opts.model, Some(PathBuf::from("/tmp/model")));
+        assert!(matches!(opts.prompt, PromptInput::Text(ref s) if s == "hi"));
+        assert_eq!(opts.max_tokens, Some(32));
+        assert!(opts.quiet);
+        assert!((opts.temperature.unwrap() - 0.7).abs() < 1e-6);
+        assert!((opts.top_p.unwrap() - 0.9).abs() < 1e-6);
+        assert_eq!(opts.top_k, Some(40));
+        assert_eq!(opts.seed, Some(SeedArg::Fixed(1234)));
+        assert_eq!(opts.stops, vec!["DONE", "END"]);
+        assert_eq!(opts.context_length, Some(4096));
+        assert!(opts.raw);
+        assert!(opts.hide_thinking);
+
+        let random_seed_cmd = parse_args_with_tty(
+            ["--prompt=hi", "--temperature=0.5", "--seed=random"]
+                .into_iter()
+                .map(OsString::from),
+            true,
+        )
+        .unwrap();
+        let Command::Run(random_opts) = random_seed_cmd else {
+            panic!("expected Run command");
+        };
+        assert_eq!(random_opts.seed, Some(SeedArg::Random));
+
+        assert!(parse_args_with_tty(
+            ["-p", "hi", "--mtp", "--no-mtp"].into_iter().map(OsString::from),
+            true,
+        )
+        .is_err());
+        assert!(parse_args_with_tty(
+            ["-p", "hi", "--mtp=yes"].into_iter().map(OsString::from),
+            true,
+        )
+        .is_err());
+        assert!(parse_args_with_tty(
+            ["-p", "hi", "--stop="].into_iter().map(OsString::from),
+            true,
+        )
+        .is_err());
+        assert!(parse_args_with_tty(
+            [
+                "-p", "hi", "--stop", "1", "--stop", "2", "--stop", "3", "--stop", "4", "--stop", "5",
+            ]
+            .into_iter()
+            .map(OsString::from),
+            true,
+        )
+        .is_err());
+        assert!(parse_args_with_tty(
+            ["-p", "hi", "--temperature=-0.1"].into_iter().map(OsString::from),
+            true,
+        )
+        .is_err());
+        assert!(parse_args_with_tty(
+            ["-p", "hi", "--top-p=1.2"].into_iter().map(OsString::from),
+            true,
+        )
+        .is_err());
+        assert!(parse_args_with_tty(
+            ["-p", "hi", "--context-length=0"].into_iter().map(OsString::from),
+            true,
+        )
+        .is_err());
+
+        // Without prompt on a TTY, parser asks for prompt rather than blocking.
+        assert!(parse_args_with_tty(std::iter::empty::<OsString>(), true).is_err());
+    }
+
+    #[test]
+    fn stop_sequences_truncate_across_chunks_and_flush_partial_prefixes() {
+        let mut stopper = StopSequences::new(&["<|end|>".to_string(), "STOP".to_string()]).unwrap();
+        let (out1, hit1) = stopper.filter(vec![SemanticEvent::OutputTextDelta {
+            item_index: 0,
+            text: "hello ST".into(),
+        }]);
+        assert!(!hit1);
+        assert_eq!(out1.len(), 1);
+        if let SemanticEvent::OutputTextDelta { text, .. } = &out1[0] {
+            assert_eq!(text, "hello ");
+        } else {
+            panic!("unexpected event");
+        }
+
+        let (out2, hit2) = stopper.filter(vec![SemanticEvent::OutputTextDelta {
+            item_index: 0,
+            text: "OP world".into(),
+        }]);
+        assert!(hit2);
+        assert!(out2.is_empty());
+
+        let mut stopper2 = StopSequences::new(&["STOP".to_string()]).unwrap();
+        let (part1, hit_a) = stopper2.filter(vec![SemanticEvent::OutputTextDelta {
+            item_index: 0,
+            text: "abc ST".into(),
+        }]);
+        assert!(!hit_a);
+        assert_eq!(part1.len(), 1);
+        let mut flushed = Vec::new();
+        stopper2.flush(&mut flushed);
+        assert_eq!(flushed.len(), 1);
+        if let SemanticEvent::OutputTextDelta { text, .. } = &flushed[0] {
+            assert_eq!(text, "ST");
+        } else {
+            panic!("expected flushed suffix");
+        }
+    }
+
+    #[test]
+    fn sampling_spec_reference_sample_supports_greedy_top_p_zero_and_seeded_temperature() {
+        let logits = [0.2f32, 3.0, 2.8, -1.0];
+        let greedy = SamplingSpec {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            seed: 42,
+            ..SamplingSpec::default()
+        };
+        let p_zero = vesperforge::sampling::SampleParams::new(&SamplingSpec {
+            temperature: 0.9,
+            top_p: 0.0,
+            top_k: None,
+            seed: 42,
+            ..SamplingSpec::default()
+        }, 5);
+        let p_greedy = vesperforge::sampling::SampleParams::new(&greedy, 5);
+        assert_eq!(
+            vesperforge::sampling::reference_sample(&logits, &p_zero, None).unwrap(),
+            1
+        );
+        assert_eq!(
+            vesperforge::sampling::reference_sample(&logits, &p_greedy, None).unwrap(),
+            1
+        );
+
+        let a = random_u64();
+        let b = random_u64();
+        assert_ne!(a, b);
+        let s1 = vesperforge::sampling::SampleParams::new(&SamplingSpec {
+            temperature: 1.2,
+            top_p: 0.95,
+            top_k: Some(3),
+            seed: a,
+            ..SamplingSpec::default()
+        }, 0);
+        let s2 = vesperforge::sampling::SampleParams::new(&SamplingSpec {
+            temperature: 1.2,
+            top_p: 0.95,
+            top_k: Some(3),
+            seed: a,
+            ..SamplingSpec::default()
+        }, 0);
+        assert_eq!(
+            vesperforge::sampling::reference_sample(&logits, &s1, None).unwrap(),
+            vesperforge::sampling::reference_sample(&logits, &s2, None).unwrap(),
+        );
+    }
+
+    #[test]
+    fn output_sink_formats_thinking_tags_and_respects_hide_thinking() {
+        let events = vec![
+            SemanticEvent::ReasoningDelta {
+                item_index: 0,
+                text: "plan step".into(),
+            },
+            SemanticEvent::OutputTextDelta {
+                item_index: 0,
+                text: "final answer".into(),
+            },
+        ];
+
+        let mut shown = OutputSink::new(true, false);
+        let mut buf = Vec::new();
+        shown.write_events(events.clone(), &mut buf).unwrap();
+        shown.finish(&mut buf).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "<think>plan step</think>\nfinal answer\n"
+        );
+        assert_eq!(shown.reasoning, "plan step");
+        assert_eq!(shown.content, "final answer");
+
+        let mut hidden = OutputSink::new(true, true);
+        let mut buf_hidden = Vec::new();
+        hidden.write_events(events, &mut buf_hidden).unwrap();
+        hidden.finish(&mut buf_hidden).unwrap();
+        assert_eq!(String::from_utf8(buf_hidden).unwrap(), "final answer\n");
+        assert_eq!(hidden.reasoning, "plan step");
+        assert_eq!(hidden.content, "final answer");
+
+        let mut reasoning_only = OutputSink::new(true, false);
+        let mut buf_only = Vec::new();
+        reasoning_only
+            .write_events(
+                vec![SemanticEvent::ReasoningDelta {
+                    item_index: 0,
+                    text: "only think".into(),
+                }],
+                &mut buf_only,
+            )
+            .unwrap();
+        reasoning_only.finish(&mut buf_only).unwrap();
+        assert_eq!(String::from_utf8(buf_only).unwrap(), "<think>only think</think>\n");
+    }
+
+    #[test]
+    fn validate_model_path_reports_hf_repo_and_gguf_directory_errors() {
+        let hf_err = validate_model_path(Path::new("Qwen/Qwen3-8B")).unwrap_err().to_string();
+        assert!(hf_err.contains("Download the Hugging Face repository"));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("vf-cli-model-check-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let gguf = dir.join("tiny.gguf");
+        fs::write(&gguf, b"GGUF\x03\x00\x00\x00").unwrap();
+        let dir_err = validate_model_path(&dir).unwrap_err().to_string();
+        assert!(dir_err.contains("tiny.gguf"));
+        assert!(dir_err.contains("--model"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/ernie55.rs"]
+mod ernie55_support;
+
+#[cfg(test)]
+#[test]
+fn response_parser_unifies_dialect_and_generic_think_streams() {
+    use vesperforge::ernie55_chat::Control;
+
+    let dir = env::temp_dir().join(format!("vf-main-ernie55-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    ernie55_support::write_chat(&dir);
+    let chat = Chat::load(&dir).unwrap();
+
+    let mut dialect_parser = ResponseParser::for_run(&chat, None, "hi", &[], true, false);
+    assert!(matches!(
+        dialect_parser,
+        ResponseParser::Dialect(_, _, DialectKind::Ernie55)
+    ));
+    let mut sink = OutputSink::new(true, false);
+    let mut out = Vec::new();
+    let ok_ids = chat.tokenizer.encode("ok", false).unwrap().get_ids().to_vec();
+    let (events_close, _) = dialect_parser
+        .push(&chat, Control::ThinkClose as u32)
+        .unwrap();
+    sink.write_events(events_close, &mut out).unwrap();
+    for id in ok_ids {
+        let (events_ok, _) = dialect_parser.push(&chat, id).unwrap();
+        sink.write_events(events_ok, &mut out).unwrap();
+    }
+    let tail = dialect_parser
+        .finish(&chat, None, StopReason::EndTurn)
+        .unwrap();
+    sink.write_events(tail, &mut out).unwrap();
+    sink.finish(&mut out).unwrap();
+    assert_eq!(sink.content, "ok");
+
+    let raw_parser = ResponseParser::for_run(&chat, None, "<think>", &[], true, true);
+    assert!(matches!(raw_parser, ResponseParser::Think(_, _)));
+
+    // Dialect `finish()` must flush non-empty `detok.finish()` tail bytes rather than dropping them.
+    let ids = ControlIds::resolve(
+        DialectKind::Ernie55,
+        |token| chat.tokenizer.token_to_id(token),
+        chat.eos_ids(),
+    )
+    .unwrap();
+    let dialect = Dialect::new(DialectKind::Ernie55, ids).unwrap();
+    let inner = StreamParser::new(ParserConfig {
+        dialect,
+        tools: vec![],
+        starts_in_reasoning: false,
+        reasoning_prefix: vec![],
+        parallel_tool_calls: false,
+        tools_enabled: false,
+        call_id_prefix: "call".into(),
+    });
+    let mut parser = ResponseParser::Dialect(
+        Box::new(inner),
+        Detok {
+            ids: chat.tokenizer.encode("hi", false).unwrap().get_ids().to_vec(),
+            prefix: 0,
+        },
+        DialectKind::Qwen38,
+    );
+    let flushed = parser.finish(&chat, None, StopReason::EndTurn).unwrap();
+    let mut tail_sink = OutputSink::new(true, false);
+    let mut tail_out = Vec::new();
+    tail_sink.write_events(flushed, &mut tail_out).unwrap();
+    tail_sink.finish(&mut tail_out).unwrap();
+    assert_eq!(tail_sink.content, "hi");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn multimodal_first_token_samples_when_active_and_uses_greedy_token_otherwise() {
+    let out = TextOutput {
+        token_id: 2,
+        logits: vec![1.0, 2.5, 2.4, 2.6],
+    };
+    let spec = SamplingSpec {
+        temperature: 0.8,
+        top_p: 0.9,
+        top_k: Some(3),
+        seed: 77,
+        ..SamplingSpec::default()
+    };
+    assert_eq!(
+        sample_multimodal_first_token(&out, &spec, false, 19).unwrap(),
+        2
+    );
+    let expected = reference_sample(&out.logits, &SampleParams::new(&spec, 19), None).unwrap();
+    assert_eq!(
+        sample_multimodal_first_token(&out, &spec, true, 19).unwrap(),
+        expected
+    );
 }

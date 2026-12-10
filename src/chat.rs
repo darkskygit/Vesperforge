@@ -486,6 +486,7 @@ enum ChatTemplate {
     DeepSeek41,
     Inkling2,
     Ernie55(vesperforge::ernie55_chat::ErnieChatTokenizer),
+    Raw,
 }
 
 pub struct Chat {
@@ -530,13 +531,42 @@ impl Chat {
     pub fn template_source(&self) -> Option<&str> {
         match &self.template {
             ChatTemplate::Jinja(source, _) => Some(source),
-            ChatTemplate::Qwen4 | ChatTemplate::DeepSeek41 | ChatTemplate::Inkling2 | ChatTemplate::Ernie55(_) => None,
+            ChatTemplate::Qwen4
+            | ChatTemplate::DeepSeek41
+            | ChatTemplate::Inkling2
+            | ChatTemplate::Ernie55(_)
+            | ChatTemplate::Raw => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn dialect_kind(&self) -> Option<DialectKind> {
+        match &self.template {
+            ChatTemplate::Ernie55(_) => Some(DialectKind::Ernie55),
+            ChatTemplate::Inkling2 => Some(DialectKind::Inkling2),
+            ChatTemplate::Qwen4 => Some(DialectKind::Qwen4),
+            ChatTemplate::DeepSeek41 => Some(DialectKind::DeepSeek41),
+            ChatTemplate::Jinja(src, _) => {
+                if self.is_deepseek41 {
+                    Some(DialectKind::DeepSeek41)
+                } else if self.image_token == "<|image|>" {
+                    Some(DialectKind::Glm53)
+                } else {
+                    DialectKind::from_template(src)
+                }
+            }
+            ChatTemplate::Raw => None,
         }
     }
 
     pub fn load(model: &Path) -> CliResult<Self> {
+        Self::load_with_raw(model, false)
+    }
+
+    #[allow(dead_code)]
+    pub fn load_with_raw(model: &Path, raw: bool) -> CliResult<Self> {
         if gguf::is_gguf(model) {
-            return Self::from_gguf(model, &Checkpoint::open(model)?);
+            return Self::from_gguf_with_raw(model, &Checkpoint::open(model)?, raw);
         }
         let tokenizer_config_path = model.join("tokenizer_config.json");
         let tokenizer_config = read_optional_json(&tokenizer_config_path)?;
@@ -550,7 +580,9 @@ impl Chat {
         let ranks_path = model.join("tiktoken.model");
         let is_inkling2 = Inkling2Config::recognizes(&config);
         let is_ernie55 = vesperforge::ernie55_loader::Ernie55Config::recognizes(&config);
-        let root_template = if is_ernie55 {
+        let root_template = if raw {
+            Some(ChatTemplate::Raw)
+        } else if is_ernie55 {
             Some(ChatTemplate::Ernie55(vesperforge::ernie55_chat::ErnieChatTokenizer::from_file(&root_tokenizer)?))
         } else if is_inkling2 {
             Some(ChatTemplate::Inkling2)
@@ -567,10 +599,18 @@ impl Chat {
                     .map_err(|error| format!("Load {}: {error}", ranks_path.display()))?,
             )
         } else {
+            let compat_tokenizer = compat.join("tokenizer.json");
             let path = if has_hf {
                 root_tokenizer
+            } else if compat_tokenizer.try_exists()? {
+                compat_tokenizer
             } else {
-                compat.join("tokenizer.json")
+                return Err(format!(
+                    "Missing {} in checkpoint directory {}",
+                    root_tokenizer.display(),
+                    model.display()
+                )
+                .into());
             };
             ChatTokenizer::Hf(
                 Tokenizer::from_file(&path)
@@ -584,7 +624,7 @@ impl Chat {
             None if native && qwen4 => ChatTemplate::Qwen4,
             None if is_deepseek41_cfg => ChatTemplate::DeepSeek41,
             None => load_template(&compat_config_path, &compat_config)?
-                .ok_or_else(|| format!("No chat template in {}", model.display()))?,
+                .ok_or_else(|| format!("No chat template in {} (pass --raw for raw completion)", model.display()))?,
         };
         let is_deepseek41 = is_deepseek41_cfg
             || matches!(
@@ -598,11 +638,11 @@ impl Chat {
             &tokenizer,
         )?;
 
-        if is_ernie55 {
+        if is_ernie55 && !raw {
             ControlIds::resolve(DialectKind::Ernie55, |token| tokenizer.token_to_id(token), &eos_token_ids)?;
         }
         let inkling2_ordinary = match &tokenizer {
-            ChatTokenizer::Hf(tokenizer) if is_inkling2 => {
+            ChatTokenizer::Hf(tokenizer) if is_inkling2 && !raw => {
                 let mut ordinary = tokenizer.clone();
                 ordinary.set_encode_special_tokens(true);
                 Some(ordinary)
@@ -627,15 +667,25 @@ impl Chat {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_gguf(path: &Path, checkpoint: &Checkpoint) -> CliResult<Self> {
+        Self::from_gguf_with_raw(path, checkpoint, false)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_gguf_with_raw(path: &Path, checkpoint: &Checkpoint, raw: bool) -> CliResult<Self> {
         let tokens = checkpoint.strings("tokenizer.ggml.tokens")?;
         let tokenizer = ChatTokenizer::from_gguf(checkpoint, &tokens)?;
         let is_deepseek41_cfg = is_deepseek41_model_type(Some(checkpoint.architecture()));
-        let template = match checkpoint.get("tokenizer.chat_template").as_str() {
-            Some(template) => ChatTemplate::Jinja(template.to_owned(), path.to_owned()),
-            None if matches!(tokenizer, ChatTokenizer::Tiktoken(_)) => ChatTemplate::Qwen4,
-            None if is_deepseek41_cfg => ChatTemplate::DeepSeek41,
-            None => return Err("GGUF has no embedded chat template".into()),
+        let template = if raw {
+            ChatTemplate::Raw
+        } else {
+            match checkpoint.get("tokenizer.chat_template").as_str() {
+                Some(template) => ChatTemplate::Jinja(template.to_owned(), path.to_owned()),
+                None if matches!(tokenizer, ChatTokenizer::Tiktoken(_)) => ChatTemplate::Qwen4,
+                None if is_deepseek41_cfg => ChatTemplate::DeepSeek41,
+                None => return Err("GGUF has no embedded chat template (pass --raw for raw completion)".into()),
+            }
         };
         let is_deepseek41 = is_deepseek41_cfg
             || matches!(
@@ -825,6 +875,20 @@ impl Chat {
                     unreachable!("native Qwen4 template requires its tiktoken vocabulary");
                 };
                 qwen4_prompt(tokenizer, user, system, image_count, thinking.unwrap_or(true))?
+            }
+            ChatTemplate::Raw => {
+                if image_count != 0 {
+                    return Err("--raw accepts text prompts only".into());
+                }
+                if system.is_some() {
+                    return Err("--raw cannot be combined with --system".into());
+                }
+                let encoded = self.tokenizer.encode(user, false)?;
+                let tokens = match encoded {
+                    EncodedIds::Tiktoken(ids) => ids,
+                    hf => hf.get_ids().to_vec(),
+                };
+                (user.to_owned(), tokens)
             }
         };
         if tokens.is_empty() {
@@ -1774,5 +1838,42 @@ mod tests {
         })();
         fs::remove_dir_all(&path).unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn missing_tokenizer_and_raw_mode_errors_are_actionable() {
+        let dir = std::env::temp_dir().join(format!("vf-chat-missing-tok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing_tok = Chat::load(&dir)
+            .err()
+            .expect("missing tokenizer should fail")
+            .to_string();
+        assert!(missing_tok.contains("tokenizer.json"), "{missing_tok}");
+        assert!(!missing_tok.contains("tokenizer-compat"), "{missing_tok}");
+
+        let tok = Tokenizer::new(
+            BPE::builder()
+                .vocab_and_merges([("a".to_owned(), 0), ("<eos>".to_owned(), 1)], vec![])
+                .build()
+                .unwrap(),
+        );
+        tok.save(dir.join("tokenizer.json"), false).unwrap();
+        fs::write(dir.join("config.json"), r#"{"eos_token_id": 1}"#).unwrap();
+
+        let no_tmpl = Chat::load(&dir)
+            .err()
+            .expect("missing chat template should fail")
+            .to_string();
+        assert!(no_tmpl.contains("--raw"), "{no_tmpl}");
+
+        let raw_chat = Chat::load_with_raw(&dir, true).unwrap();
+        assert_eq!(raw_chat.dialect_kind(), None);
+        let (rendered, ids) = raw_chat.prompt("a", None, 0, false).unwrap();
+        assert_eq!(rendered, "a");
+        assert_eq!(ids, vec![0]);
+        assert!(raw_chat.prompt("a", Some("sys"), 0, false).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

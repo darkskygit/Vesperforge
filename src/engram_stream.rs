@@ -137,10 +137,19 @@ pub(crate) fn should_stream_at_load(
             let ws_margin = (6u64 << 30)
                 .saturating_add((streams.saturating_sub(1) as u64).saturating_mul(2 << 30))
                 .min(headroom);
-            reclaimable_bytes < weights.saturating_add(headroom)
+            let stream = reclaimable_bytes < weights.saturating_add(headroom)
                 || ((1..(192 << 30)).contains(&recommended)
                     && weights.saturating_add(ws_margin) > recommended)
-                || pressure > 1
+                || pressure > 1;
+            #[cfg(not(test))]
+            if stream && !crate::quant_convert::is_quiet() {
+                eprintln!(
+                    "vesperforge: note: streaming embedding tables from disk (table {:.1} GiB, backbone {:.1} GiB)",
+                    table_bytes as f64 / (1u64 << 30) as f64,
+                    backbone_bytes as f64 / (1u64 << 30) as f64
+                );
+            }
+            stream
         }
     }
 }

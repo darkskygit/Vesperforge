@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::OsString;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 use vesperforge::anima::{
-    ANIMA_DEFAULT_SHIFT, AnimaLoraSpec, AnimaRequest, encode_anima_prompt, generate_anima_image,
-    load_anima_tokenizer,
+    ANIMA_DEFAULT_SHIFT, ANIMA_MAX_TEXT_TOKENS, AnimaLoraSpec, AnimaRequest,
+    encode_anima_prompt_with_stats, generate_anima_image, load_anima_tokenizer,
 };
 use vesperforge::h3_cond::tokenize_h3_prompt_from_path;
 use vesperforge::h3_image::{
@@ -21,11 +22,12 @@ use vesperforge::h3_image::{
 use vesperforge::image_flow::{FlowSampler, FlowSchedule, static_shift_sigmas};
 use vesperforge::image_manifest::{
     ImageModelKind, Krea2Variant, detect_image_checkpoint_with_components, resolve_anima_paths,
-    resolve_krea2_paths, resolve_moss_tokenizer_path, resolve_moss_weight_paths,
+    resolve_krea2_paths, try_resolve_moss_tokenizer_path, try_resolve_moss_weight_paths,
 };
 use vesperforge::krea2::{
-    Krea2LoraSpec, Krea2Options, Krea2Request, compute_krea2_schedule, encode_krea2_prompt,
-    generate_krea2_image, load_krea2_tokenizer, validate_krea2_options,
+    KREA2_MAX_USER_TOKENS, Krea2LoraSpec, Krea2Options, Krea2Request, compute_krea2_schedule,
+    encode_krea2_prompt_with_stats, generate_krea2_image, load_krea2_tokenizer,
+    validate_krea2_options,
 };
 use vesperforge::moss::{
     DenoiseOptions, DenoisePrecision, DenoiseRoute, ImageOutput, ImageReceipt, ImageRequest,
@@ -38,45 +40,50 @@ use vesperforge::moss_lora::{
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const HELP: &str =
-    "Usage: vesperforge-image --prompt TEXT (--output IMAGE.png | --queue FILE) [OPTIONS]
+    "Usage: vesperforge-image (-p TEXT | --prompt-file PATH) (-o IMAGE.png | --queue FILE) [OPTIONS]
 
 Auto-detects MOSS-Image, MiniMax-H3-Image, Anima and Krea 2 checkpoints from
---model-root or component paths.
+--model / --model-root or component paths. Reads non-empty stdin when piped without --prompt.
 
-  --model-root PATH    Model root directory or single-file checkpoint (default: ~/models/MOSS-Image)
-  --transformer PATH   Denoiser file (MOSS, Anima, Krea 2) or Diffusers transformer dir (H3, Anima, Krea 2)
-  --text-encoder PATH  Text encoder file (MOSS, Anima, Krea 2) or Diffusers text_encoder dir (H3, Anima, Krea 2)
-  --vae PATH           VAE weights file (MOSS, Anima, Krea 2) or Diffusers vae dir (H3, Anima, Krea 2)
-  --tokenizer PATH     Tokenizer JSON file or tokenizer directory
-  --t5-tokenizer PATH  T5 tokenizer.json file or t5_tokenizer directory (Anima)
-  --variant NAME       Krea 2 variant override: raw or turbo (auto-detected by default)
-  --prompt TEXT        Prompt text
-  --negative TEXT      Negative prompt for MOSS-Image, Anima and Krea 2 (default: empty)
-  --width N            Width in pixels (multiple of 16 for MOSS/Anima/Krea 2, 32 for H3, default: 1024)
-  --height N           Height in pixels (multiple of 16 for MOSS/Anima/Krea 2, 32 for H3, default: 1024)
-  --steps N            Denoising steps (default: 50 MOSS, 30 Anima, 52 Krea 2 Raw, 8 Krea 2 Turbo, 6 PDD H3)
-  --sampler NAME       Sampler: euler (default), unipc (MOSS-Image), or er_sde (Anima, Krea 2)
-  --schedule NAME      Flow sigma schedule for Anima: simple (default) or linspace
-  --cfg N              Classifier-free guidance (default: 3 MOSS, 4 Anima, 4.5 Krea 2 Raw, 1.0 Krea 2 Turbo)
-  --shift N            Flow shift (default: 5 for MOSS, 3 for Anima)
-  --seed N             Native noise seed (default: 42)
-  --sigmas LIST        Custom comma-separated sigma schedule from 1.0 to 0.0 (MOSS-Image)
-  --noise FILE         Use a float32 noise tensor (.safetensors or raw f32 binary)
-  --dump FILE          Save MOSS-Image intermediate tensors
-  --dump-stages DIR    Save MiniMax-H3-Image, Anima or Krea 2 per-stage tensors for parity verification
-  --queue FILE         Render a JSON array of {output, seed, noise?} jobs serially (MOSS-Image)
-  --moss-route ROUTE   Select sequential, paired or paired-precast (MOSS-Image)
-  --precision MODE     auto (default, bf16_fused on MOSS-Image), exact, or fast
+  -m, --model, --model-root PATH  Model root directory or single-file checkpoint (default: ~/models/MOSS-Image)
+  --transformer PATH       Denoiser file (MOSS, Anima, Krea 2) or Diffusers transformer dir (H3, Anima, Krea 2)
+  --text-encoder PATH      Text encoder file (MOSS, Anima, Krea 2) or Diffusers text_encoder dir (H3, Anima, Krea 2)
+  --vae PATH               VAE weights file (MOSS, Anima, Krea 2) or Diffusers vae dir (H3, Anima, Krea 2)
+  --tokenizer PATH         Tokenizer JSON file or tokenizer directory
+  --t5-tokenizer PATH      T5 tokenizer.json file or t5_tokenizer directory (Anima)
+  --variant NAME           Krea 2 variant override: raw or turbo (auto-detected by default)
+  -p, --prompt TEXT        Prompt text
+  --prompt-file PATH       Read prompt text from PATH ('-' for stdin)
+  -o, --output PATH        Output PNG path
+  --negative TEXT          Negative prompt for MOSS-Image, Anima and Krea 2 (default: empty)
+  --width N                Width in pixels (multiple of 16 for MOSS/Anima/Krea 2, 32 for H3, default: 1024)
+  --height N               Height in pixels (multiple of 16 for MOSS/Anima/Krea 2, 32 for H3, default: 1024)
+  --steps N                Denoising steps (default: 50 MOSS, 30 Anima, 52 Krea 2 Raw, 8 Krea 2 Turbo, 6 PDD H3)
+  --sampler NAME           Sampler: euler (default), unipc (MOSS-Image), or er_sde (Anima, Krea 2)
+  --schedule NAME          Flow sigma schedule for Anima: simple (default) or linspace
+  --cfg N                  Classifier-free guidance (default: 3 MOSS, 4 Anima, 4.5 Krea 2 Raw, 1.0 Krea 2 Turbo)
+  --shift N                Flow shift (default: 5 for MOSS, 3 for Anima)
+  --seed N|random          Native noise seed or 'random' for OS randomness (default: 42)
+  --sigmas LIST            Custom comma-separated sigma schedule from 1.0 to 0.0 (MOSS-Image)
+  --noise FILE             Use a float32 noise tensor (.safetensors or raw f32 binary)
+  --dump FILE              Save MOSS-Image intermediate tensors
+  --dump-stages DIR        Save MiniMax-H3-Image, Anima or Krea 2 per-stage tensors for parity verification
+  --queue FILE             Render a JSON array of {output, seed, noise?} jobs serially (MOSS-Image)
+  --moss-route ROUTE       Select sequential, paired or paired-precast (MOSS-Image)
+  --precision MODE         auto (default, bf16_fused on MOSS-Image), exact, or fast
   --experimental-d1c-bf16  Opt in to uncertified BF16 block projections (MOSS-Image)
   --d1c-fp32-edge-steps N  Use FP32 projections for the first and last N steps (default: 0)
-  --fast-cache-delta N  Opt in to experimental Newton step cache when RMS delta <= N (fast only)
-  --lora PATH[:SCALE]  Apply a SafeTensors LoRA adapter (MOSS-Image, Anima and Krea 2, repeatable)
-  --lora-strict        Fail on any unknown or unsupported LoRA tensor key (default)
-  --skip-uncond-layer N  Skip one zero-based denoiser block in the negative pass (MOSS-Image)
-  -f, --overwrite      Overwrite an existing --output file
-  --dry-run            Validate options and return token IDs plus the sigma schedule
-  -h, --help           Print this help
-  -V, --version        Print version
+  --fast-cache-delta N     Opt in to experimental Newton step cache when RMS delta <= N (fast only)
+  --lora PATH[:SCALE]      Apply a SafeTensors LoRA adapter (MOSS-Image, Anima and Krea 2, repeatable)
+  --lora-strict            Require valid LoRA adapters and fail on unknown/unsupported tensor keys
+  --skip-uncond-layer N    Skip one zero-based denoiser block in the negative pass (MOSS-Image)
+  -f, --overwrite          Overwrite an existing --output file
+  --no-metadata            Omit PNG iTXt generation metadata chunk
+  --dry-run                Validate options and return token IDs plus the sigma schedule
+  --json                   Emit JSON output (enabled by default for compatibility)
+  -q, --quiet              Suppress non-fatal warnings on stderr
+  -h, --help               Print this help
+  -V, --version            Print version
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +121,7 @@ struct Options {
     dump: Option<PathBuf>,
     dump_stages: Option<PathBuf>,
     prompt: Option<String>,
+    prompt_file: Option<PathBuf>,
     negative: Option<String>,
     width: Option<i32>,
     height: Option<i32>,
@@ -131,7 +139,9 @@ struct Options {
     cache_delta: Option<f32>,
     experimental_d1c: bool,
     overwrite: bool,
+    no_metadata: bool,
     dry_run: bool,
+    quiet: bool,
     sigmas_override: Option<Vec<f32>>,
     loras: Vec<MossLoraLayer>,
     lora_strict: bool,
@@ -188,6 +198,130 @@ impl TempOutputGuard {
         self.committed = true;
         Ok(())
     }
+
+    fn commit_with_metadata(self, overwrite: bool, metadata_json: Option<&str>) -> Result<()> {
+        if let Some(metadata) = metadata_json {
+            let png = fs::read(&self.tmp)
+                .map_err(|e| format!("Read PNG {}: {e}", self.tmp.display()))?;
+            let tagged = inject_png_itxt(&png, "vesperforge", metadata)?;
+            fs::write(&self.tmp, tagged)
+                .map_err(|e| format!("Write PNG {}: {e}", self.tmp.display()))?;
+        }
+        self.commit(overwrite)
+    }
+}
+
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn inject_png_itxt(png: &[u8], keyword: &str, text: &str) -> Result<Vec<u8>> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < PNG_SIGNATURE.len() || &png[..8] != PNG_SIGNATURE {
+        return Err("Output is not a valid PNG file".into());
+    }
+    if keyword.is_empty() || keyword.len() > 79 || !keyword.is_ascii() {
+        return Err("Invalid PNG iTXt keyword".into());
+    }
+    let mut payload = Vec::with_capacity(keyword.len() + 5 + text.len());
+    payload.extend_from_slice(keyword.as_bytes());
+    payload.push(0); // Null separator after keyword
+    payload.push(0); // Compression flag (uncompressed UTF-8)
+    payload.push(0); // Compression method
+    payload.push(0); // Empty language tag terminator
+    payload.push(0); // Empty translated keyword terminator
+    payload.extend_from_slice(text.as_bytes());
+
+    let mut pos = PNG_SIGNATURE.len();
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let chunk_type = &png[pos + 4..pos + 8];
+        let next = pos
+            .checked_add(12)
+            .and_then(|n| n.checked_add(len))
+            .ok_or("PNG chunk length overflow")?;
+        if next > png.len() {
+            return Err("Truncated PNG chunk".into());
+        }
+        if chunk_type == b"IEND" {
+            let itxt_len: u32 = payload
+                .len()
+                .try_into()
+                .map_err(|_| "PNG iTXt metadata exceeds 4 GiB")?;
+            let crc = png_crc32(b"iTXt", &payload);
+            let mut out = Vec::with_capacity(png.len() + 12 + payload.len());
+            out.extend_from_slice(&png[..pos]);
+            out.extend_from_slice(&itxt_len.to_be_bytes());
+            out.extend_from_slice(b"iTXt");
+            out.extend_from_slice(&payload);
+            out.extend_from_slice(&crc.to_be_bytes());
+            out.extend_from_slice(&png[pos..next]);
+            return Ok(out);
+        }
+        pos = next;
+    }
+    Err("PNG stream is missing IEND chunk".into())
+}
+
+fn build_image_metadata_json(
+    model: &str,
+    prompt: &str,
+    negative_prompt: &str,
+    seed: u64,
+    steps: usize,
+    cfg: Option<f32>,
+    shift: Option<f32>,
+    sampler: &str,
+    width: i32,
+    height: i32,
+    precision: &str,
+    loras: &[Value],
+) -> String {
+    json!({
+        "model": model,
+        "prompt": prompt,
+        "negative_prompt": negative_prompt,
+        "seed": seed,
+        "steps": steps,
+        "cfg": cfg,
+        "shift": shift,
+        "sampler": sampler,
+        "width": width,
+        "height": height,
+        "precision": precision,
+        "loras": loras,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string()
+}
+
+fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    // SAFETY: `arc4random_buf` fills the buffer with OS CSPRNG bytes.
+    unsafe { libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len()) };
+    u64::from_le_bytes(bytes)
+}
+
+fn write_stdout_line(text: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{text}")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn write_stdout_str(text: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
+    Ok(())
 }
 
 fn commit_without_overwrite(tmp: &Path, dst: &Path, hard_link_result: io::Result<()>) -> Result<()> {
@@ -253,21 +387,29 @@ fn prepare_output_path(output: &Path, overwrite: bool) -> Result<()> {
 }
 
 fn parse_lora_arg(raw: &str) -> Result<MossLoraLayer> {
-    if let Some((path, scale_str)) = raw.rsplit_once(':') {
-        if !path.is_empty() && !scale_str.is_empty() {
-            if let Ok(scale) = scale_str.parse::<f32>() {
-                if !scale.is_finite() {
-                    return Err(format!("--lora scale must be finite, got `{scale_str}`").into());
-                }
-                return Ok(MossLoraLayer {
-                    path: path.to_owned(),
-                    scale,
-                });
-            }
-        }
-    }
     if raw.is_empty() {
         return Err("--lora requires a non-empty path".into());
+    }
+    if let Some((path, scale_str)) = raw.rsplit_once(':')
+        && !path.is_empty()
+        && !scale_str.contains('/')
+        && !scale_str.contains('\\')
+    {
+        if let Ok(scale) = scale_str.parse::<f32>() {
+            if !scale.is_finite() {
+                return Err(format!("--lora scale must be finite, got `{scale_str}`").into());
+            }
+            return Ok(MossLoraLayer {
+                path: path.to_owned(),
+                scale,
+            });
+        }
+        if !Path::new(raw).exists() {
+            return Err(format!(
+                "Invalid LoRA scale `{scale_str}` in `--lora {raw}` (pass PATH or PATH:FLOAT)"
+            )
+            .into());
+        }
     }
     Ok(MossLoraLayer {
         path: raw.to_owned(),
@@ -288,42 +430,77 @@ fn parse_sigmas_arg(raw: &str) -> Result<Vec<f32>> {
     Ok(values)
 }
 
+fn split_long_flag(raw: OsString) -> Result<(String, Option<OsString>)> {
+    let text = raw.to_str().ok_or("Expected a UTF-8 option name")?;
+    if text.starts_with("--")
+        && let Some((flag, val)) = text.split_once('=')
+    {
+        return Ok((flag.to_owned(), Some(OsString::from(val))));
+    }
+    Ok((text.to_owned(), None))
+}
+
 fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
     let mut options = Options::default();
     let mut args = args.into_iter();
-    while let Some(flag) = args.next() {
-        let flag = flag.to_str().ok_or("Expected a UTF-8 option name")?;
-        let mut value = || {
-            args.next()
-                .ok_or_else(|| format!("{flag} requires a value"))
+    while let Some(raw_flag) = args.next() {
+        let (flag, eq_value) = split_long_flag(raw_flag)?;
+        let mut eq_slot = eq_value;
+        let has_eq = eq_slot.is_some();
+        let no_value = || -> Result<()> {
+            if has_eq {
+                return Err(format!("{flag} does not take a value").into());
+            }
+            Ok(())
         };
-        let mut text = || {
+        let mut value = || -> Result<OsString> {
+            if let Some(val) = eq_slot.take() {
+                return Ok(val);
+            }
+            args.next()
+                .ok_or_else(|| format!("{flag} requires a value").into())
+        };
+        let mut text = || -> Result<String> {
             value()?
                 .into_string()
-                .map_err(|_| format!("{flag} requires UTF-8 text"))
+                .map_err(|_| format!("{flag} requires UTF-8 text").into())
         };
-        match flag {
-            "-h" | "--help" => return Ok(Command::Help),
-            "-V" | "--version" => return Ok(Command::Version),
-            "--model-root" => options.root = Some(PathBuf::from(value()?)),
+        match flag.as_str() {
+            "-h" | "--help" => {
+                no_value()?;
+                return Ok(Command::Help);
+            }
+            "-V" | "--version" => {
+                no_value()?;
+                return Ok(Command::Version);
+            }
+            "-m" | "--model" | "--model-root" => options.root = Some(PathBuf::from(value()?)),
             "--transformer" => options.transformer = Some(PathBuf::from(value()?)),
             "--text-encoder" => options.text_encoder = Some(PathBuf::from(value()?)),
             "--tokenizer" => options.tokenizer = Some(PathBuf::from(value()?)),
             "--t5-tokenizer" => options.t5_tokenizer = Some(PathBuf::from(value()?)),
             "--vae" => options.vae = Some(PathBuf::from(value()?)),
-            "--output" => options.output = Some(PathBuf::from(value()?)),
+            "-o" | "--output" => options.output = Some(PathBuf::from(value()?)),
             "--queue" => options.queue = Some(PathBuf::from(value()?)),
             "--noise" => options.noise = Some(PathBuf::from(value()?)),
             "--dump" => options.dump = Some(PathBuf::from(value()?)),
             "--dump-stages" => options.dump_stages = Some(PathBuf::from(value()?)),
-            "--prompt" => options.prompt = Some(text()?),
+            "-p" | "--prompt" => options.prompt = Some(text()?),
+            "--prompt-file" => options.prompt_file = Some(PathBuf::from(value()?)),
             "--negative" => options.negative = Some(text()?),
             "--width" => options.width = Some(text()?.parse()?),
             "--height" => options.height = Some(text()?.parse()?),
             "--steps" => options.steps = Some(text()?.parse()?),
             "--cfg" => options.cfg = Some(text()?.parse()?),
             "--shift" => options.shift = Some(text()?.parse()?),
-            "--seed" => options.seed = Some(text()?.parse()?),
+            "--seed" => {
+                let raw = text()?;
+                options.seed = Some(if raw.eq_ignore_ascii_case("random") {
+                    random_u64()
+                } else {
+                    raw.parse()?
+                });
+            }
             "--skip-uncond-layer" => options.skip = Some(text()?.parse()?),
             "--moss-route" => {
                 options.route = Some(match text()?.as_str() {
@@ -360,16 +537,116 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
             }
             "--d1c-fp32-edge-steps" => options.fp32_edge_steps = Some(text()?.parse()?),
             "--fast-cache-delta" => options.cache_delta = Some(text()?.parse()?),
-            "--experimental-d1c-bf16" => options.experimental_d1c = true,
+            "--experimental-d1c-bf16" => {
+                no_value()?;
+                options.experimental_d1c = true;
+            }
             "--sigmas" => options.sigmas_override = Some(parse_sigmas_arg(&text()?)?),
             "--lora" => options.loras.push(parse_lora_arg(&text()?)?),
-            "--lora-strict" => options.lora_strict = true,
-            "-f" | "--overwrite" => options.overwrite = true,
-            "--dry-run" => options.dry_run = true,
+            "--lora-strict" => {
+                no_value()?;
+                options.lora_strict = true;
+            }
+            "-f" | "--overwrite" => {
+                no_value()?;
+                options.overwrite = true;
+            }
+            "--no-metadata" => {
+                no_value()?;
+                options.no_metadata = true;
+            }
+            "--dry-run" => {
+                no_value()?;
+                options.dry_run = true;
+            }
+            "--json" => {
+                no_value()?;
+            }
+            "-q" | "--quiet" => {
+                no_value()?;
+                options.quiet = true;
+            }
             _ => return Err(format!("Unknown option {flag}. See --help.").into()),
         }
     }
+    if options.prompt.is_some() && options.prompt_file.is_some() {
+        return Err("Pass either --prompt or --prompt-file, not both".into());
+    }
     Ok(Command::Run(options))
+}
+
+fn resolve_prompt_with_tty(
+    options: &Options,
+    stdin_is_terminal: bool,
+    stdin_reader: &mut impl Read,
+) -> Result<String> {
+    let raw = if let Some(text) = &options.prompt {
+        text.clone()
+    } else if let Some(path) = &options.prompt_file {
+        if path == Path::new("-") {
+            let mut text = String::new();
+            stdin_reader
+                .read_to_string(&mut text)
+                .map_err(|e| format!("Read prompt from stdin: {e}"))?;
+            text
+        } else {
+            fs::read_to_string(path)
+                .map_err(|e| format!("Read --prompt-file {}: {e}", path.display()))?
+        }
+    } else if !stdin_is_terminal {
+        let mut text = String::new();
+        stdin_reader
+            .read_to_string(&mut text)
+            .map_err(|e| format!("Read prompt from stdin: {e}"))?;
+        text
+    } else {
+        return Err("Pass text with --prompt or --prompt-file".into());
+    };
+    if raw.trim().is_empty() {
+        return Err("Pass non-empty prompt text via --prompt, --prompt-file, or stdin".into());
+    }
+    Ok(raw)
+}
+
+fn validate_dimensions(model: &str, width: i32, height: i32, step: i32, max: i32) -> Result<()> {
+    let mut issues = Vec::new();
+    for (axis, value) in [("width", width), ("height", height)] {
+        if !(step..=max).contains(&value) || value % step != 0 {
+            let clamped = value.clamp(step, max);
+            let down = ((clamped / step) * step).max(step);
+            let up = (((clamped + step - 1) / step) * step).min(max);
+            let hint = if down == up {
+                format!("nearest valid: {down}")
+            } else if value - down <= up - value {
+                format!("nearest valid: {down} or {up}")
+            } else {
+                format!("nearest valid: {up} or {down}")
+            };
+            issues.push(format!("{axis}={value} ({hint})"));
+        }
+    }
+    if !issues.is_empty() {
+        return Err(format!(
+            "{model} width and height must be multiples of {step} from {step} to {max}: {}",
+            issues.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn should_warn_ignored_negative(options: &Options, cfg: f32) -> bool {
+    !options.quiet
+        && (cfg - 1.0).abs() <= 1e-6
+        && options.negative.as_deref().is_some_and(|n| !n.trim().is_empty())
+}
+
+fn warn_ignored_negative(options: &Options, cfg: f32) {
+    if should_warn_ignored_negative(options, cfg) {
+        eprintln!(
+            "vesperforge-image: warning: --negative prompt is ignored when effective --cfg is 1.0 (cfg={cfg})"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -567,6 +844,12 @@ fn validate_moss_options(options: &Options) -> Result<()> {
     if options.sampler == Some(CliSampler::ErSde3) {
         return Err("--sampler er_sde is only supported for Anima and Krea 2".into());
     }
+    if options.sigmas_override.is_some() && (options.steps.is_some() || options.shift.is_some()) {
+        return Err("Do not combine --sigmas with --steps or --shift".into());
+    }
+    if options.lora_strict && options.loras.is_empty() {
+        return Err("--lora-strict requires at least one --lora adapter".into());
+    }
     Ok(())
 }
 
@@ -590,6 +873,9 @@ fn validate_anima_options(options: &Options) -> Result<()> {
     }
     if options.sampler == Some(CliSampler::UniPc) {
         return Err("--sampler unipc is only supported for MOSS-Image".into());
+    }
+    if options.lora_strict && options.loras.is_empty() {
+        return Err("--lora-strict requires at least one --lora adapter".into());
     }
     Ok(())
 }
@@ -616,6 +902,9 @@ fn validate_krea2_cli_options(options: &Options) -> Result<()> {
     }
     if options.sampler == Some(CliSampler::UniPc) {
         return Err("--sampler unipc is only supported for MOSS-Image".into());
+    }
+    if options.lora_strict && options.loras.is_empty() {
+        return Err("--lora-strict requires at least one --lora adapter".into());
     }
     Ok(())
 }
@@ -644,9 +933,7 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let defaults = Krea2Options::for_variant(resolved.variant);
     let width_i32 = options.width.unwrap_or(defaults.width as i32);
     let height_i32 = options.height.unwrap_or(defaults.height as i32);
-    if width_i32 <= 0 || height_i32 <= 0 {
-        return Err("Krea 2 width and height must be multiples of 16 from 16 to 4096".into());
-    }
+    validate_dimensions("Krea 2", width_i32, height_i32, 16, 4096)?;
     let sampler = match options.sampler.unwrap_or(CliSampler::Euler) {
         CliSampler::Euler => FlowSampler::Euler,
         CliSampler::ErSde3 => FlowSampler::ErSde3,
@@ -655,7 +942,6 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         }
     };
     let negative = options.negative.as_deref().unwrap_or("");
-    let _ = options.lora_strict;
     let loras: Vec<Krea2LoraSpec> = options
         .loras
         .iter()
@@ -689,24 +975,33 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         loras,
     };
     let krea_guidance_scale = validate_krea2_options(&krea2_opts)?;
+    warn_ignored_negative(&options, krea2_opts.cfg);
     let (mu, sigmas) = compute_krea2_schedule(&krea2_opts)?;
 
+    let tok = load_krea2_tokenizer(&resolved.tokenizer)?;
+    let pos_enc = encode_krea2_prompt_with_stats(&tok, prompt)?;
+    let prompt_truncated = pos_enc.truncated();
+    if prompt_truncated && !options.quiet {
+        eprintln!(
+            "vesperforge-image: warning: Krea 2 prompt truncated from {} to {} user tokens",
+            pos_enc.original_user_tokens, KREA2_MAX_USER_TOKENS
+        );
+    }
+
     if options.dry_run {
-        let tok = load_krea2_tokenizer(&resolved.tokenizer)?;
-        let pos = encode_krea2_prompt(&tok, prompt)?;
         let neg = if krea_guidance_scale > 0.0 {
-            Some(encode_krea2_prompt(&tok, negative)?)
+            Some(encode_krea2_prompt_with_stats(&tok, negative)?.tokens)
         } else {
             None
         };
-        let result = json!({
+        let mut result = json!({
             "model": ImageModelKind::Krea2.as_str(),
             "variant": resolved.variant.as_str(),
             "layout": resolved.layout.as_str(),
             "lifecycle": "staged",
-            "positive_ids": pos.ids,
-            "positive_prefix_drop": pos.prefix_drop,
-            "positive_user_tokens": pos.user_token_count,
+            "positive_ids": pos_enc.tokens.ids,
+            "positive_prefix_drop": pos_enc.tokens.prefix_drop,
+            "positive_user_tokens": pos_enc.tokens.user_token_count,
             "negative_ids": neg.as_ref().map(|n| &n.ids),
             "sigmas": sigmas,
             "mu": mu,
@@ -719,7 +1014,10 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             "seed": krea2_opts.seed,
             "loras": lora_json,
         });
-        println!("{result}");
+        if prompt_truncated {
+            result["prompt_truncated"] = json!(true);
+        }
+        write_stdout_line(&result.to_string())?;
         return Ok(());
     }
 
@@ -734,8 +1032,24 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     };
     let receipt = generate_krea2_image(&req)?;
     vesperforge::signal::check()?;
-    guard.commit(options.overwrite)?;
-    let result = json!({
+    let metadata = (!options.no_metadata).then(|| {
+        build_image_metadata_json(
+            &receipt.model,
+            prompt,
+            negative,
+            receipt.seed,
+            receipt.steps,
+            Some(receipt.cfg),
+            None,
+            &receipt.sampler,
+            receipt.width as i32,
+            receipt.height as i32,
+            "staged",
+            &lora_json,
+        )
+    });
+    guard.commit_with_metadata(options.overwrite, metadata.as_deref())?;
+    let mut result = json!({
         "model": receipt.model,
         "variant": receipt.variant,
         "layout": receipt.layout,
@@ -761,7 +1075,10 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "dump_stages": options.dump_stages,
         "loras": lora_json,
     });
-    println!("{result}");
+    if prompt_truncated {
+        result["prompt_truncated"] = json!(true);
+    }
+    write_stdout_line(&result.to_string())?;
     Ok(())
 }
 
@@ -791,15 +1108,11 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             return Err("--sampler unipc is only supported for MOSS-Image".into());
         }
     };
-    if [width, height]
-        .into_iter()
-        .any(|n| !(16..=4096).contains(&n) || n % 16 != 0)
-    {
-        return Err("Anima width and height must be multiples of 16 from 16 to 4096".into());
-    }
+    validate_dimensions("Anima", width, height, 16, 4096)?;
     if steps == 0 || !shift.is_finite() || shift <= 0.0 || !cfg.is_finite() || cfg < 0.0 {
         return Err("Require positive steps and shift and a finite nonnegative CFG".into());
     }
+    warn_ignored_negative(&options, cfg);
 
     let sigmas = static_shift_sigmas(steps, shift, schedule)
         .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
@@ -818,7 +1131,6 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "single_file"
     };
     let negative = options.negative.as_deref().unwrap_or("");
-    let _ = options.lora_strict;
     let loras: Vec<AnimaLoraSpec> = options
         .loras
         .iter()
@@ -839,21 +1151,31 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         .map(|l| json!({"path": l.path, "scale": l.scale}))
         .collect();
 
+    let qwen_tok = load_anima_tokenizer(&resolved.qwen_tokenizer, "Qwen3")?;
+    let t5_tok = load_anima_tokenizer(&resolved.t5_tokenizer, "T5")?;
+    let pos_enc = encode_anima_prompt_with_stats(&qwen_tok, &t5_tok, prompt)?;
+    let prompt_truncated = pos_enc.truncated();
+    if prompt_truncated && !options.quiet {
+        eprintln!(
+            "vesperforge-image: warning: Anima prompt truncated to {limit} tokens (qwen={}, t5={})",
+            pos_enc.qwen_original_tokens,
+            pos_enc.t5_original_tokens,
+            limit = ANIMA_MAX_TEXT_TOKENS
+        );
+    }
+
     if options.dry_run {
-        let qwen_tok = load_anima_tokenizer(&resolved.qwen_tokenizer, "Qwen3")?;
-        let t5_tok = load_anima_tokenizer(&resolved.t5_tokenizer, "T5")?;
-        let pos = encode_anima_prompt(&qwen_tok, &t5_tok, prompt)?;
         let neg = if (cfg - 1.0).abs() > 1e-6 {
-            Some(encode_anima_prompt(&qwen_tok, &t5_tok, negative)?)
+            Some(encode_anima_prompt_with_stats(&qwen_tok, &t5_tok, negative)?.tokens)
         } else {
             None
         };
-        let result = json!({
+        let mut result = json!({
             "model": ImageModelKind::Anima.as_str(),
             "layout": layout,
             "lifecycle": "staged",
-            "positive_qwen_ids": pos.qwen_ids,
-            "positive_t5_ids": pos.t5_ids,
+            "positive_qwen_ids": pos_enc.tokens.qwen_ids,
+            "positive_t5_ids": pos_enc.tokens.t5_ids,
             "negative_qwen_ids": neg.as_ref().map(|n| &n.qwen_ids),
             "negative_t5_ids": neg.as_ref().map(|n| &n.t5_ids),
             "sigmas": sigmas,
@@ -867,7 +1189,10 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             "seed": seed,
             "loras": lora_json,
         });
-        println!("{result}");
+        if prompt_truncated {
+            result["prompt_truncated"] = json!(true);
+        }
+        write_stdout_line(&result.to_string())?;
         return Ok(());
     }
 
@@ -898,8 +1223,24 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     };
     let receipt = generate_anima_image(&req)?;
     vesperforge::signal::check()?;
-    guard.commit(options.overwrite)?;
-    let result = json!({
+    let metadata = (!options.no_metadata).then(|| {
+        build_image_metadata_json(
+            ImageModelKind::Anima.as_str(),
+            prompt,
+            negative,
+            seed,
+            receipt.steps,
+            Some(cfg),
+            Some(shift),
+            sampler.as_str(),
+            width,
+            height,
+            "staged",
+            &lora_json,
+        )
+    });
+    guard.commit_with_metadata(options.overwrite, metadata.as_deref())?;
+    let mut result = json!({
         "model": ImageModelKind::Anima.as_str(),
         "layout": layout,
         "lifecycle": "staged",
@@ -922,7 +1263,10 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "dump_stages": options.dump_stages,
         "loras": lora_json,
     });
-    println!("{result}");
+    if prompt_truncated {
+        result["prompt_truncated"] = json!(true);
+    }
+    write_stdout_line(&result.to_string())?;
     Ok(())
 }
 
@@ -941,12 +1285,7 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let width = options.width.unwrap_or(1024);
     let height = options.height.unwrap_or(1024);
     let seed = options.seed.unwrap_or(42);
-    if [width, height]
-        .into_iter()
-        .any(|n| !(32..=4096).contains(&n) || n % 32 != 0)
-    {
-        return Err("MiniMax-H3-Image width and height must be multiples of 32 from 32 to 4096".into());
-    }
+    validate_dimensions("MiniMax-H3-Image", width, height, 32, 4096)?;
 
     let sigma_schedule = H3_PDD_SIGMAS.to_vec();
     let steps_info = h3_pdd_schedule(&sigma_schedule)?;
@@ -973,7 +1312,7 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             "seed": seed,
             "lifecycle": "staged",
         });
-        println!("{result}");
+        write_stdout_line(&result.to_string())?;
         return Ok(());
     }
 
@@ -1006,7 +1345,23 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     };
     let receipt = generate_h3_image(&req)?;
     vesperforge::signal::check()?;
-    guard.commit(options.overwrite)?;
+    let metadata = (!options.no_metadata).then(|| {
+        build_image_metadata_json(
+            ImageModelKind::MinimaxH3Image.as_str(),
+            prompt,
+            "",
+            seed,
+            receipt.steps,
+            None,
+            None,
+            "pdd",
+            width,
+            height,
+            "staged",
+            &[],
+        )
+    });
+    guard.commit_with_metadata(options.overwrite, metadata.as_deref())?;
     let result = json!({
         "model": ImageModelKind::MinimaxH3Image.as_str(),
         "lifecycle": "staged",
@@ -1022,7 +1377,7 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "noise": options.noise,
         "dump_stages": options.dump_stages,
     });
-    println!("{result}");
+    write_stdout_line(&result.to_string())?;
     Ok(())
 }
 
@@ -1037,12 +1392,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let skip = options.skip.unwrap_or(-1);
     let precision = options.precision.unwrap_or(DenoisePrecision::Auto);
     let fp32_edge_steps = options.fp32_edge_steps.unwrap_or(0);
-    if [width, height]
-        .into_iter()
-        .any(|n| !(16..=4096).contains(&n) || n % 16 != 0)
-    {
-        return Err("Width and height must be multiples of 16 from 16 to 4096".into());
-    }
+    validate_dimensions("MOSS-Image", width, height, 16, 4096)?;
     if steps == 0 || !shift.is_finite() || shift <= 0.0 || !guidance.is_finite() || guidance < 0.0 {
         return Err("Require positive steps and shift and a finite nonnegative CFG".into());
     }
@@ -1063,6 +1413,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             return Err("--sampler er_sde is only supported for Anima and Krea 2".into());
         }
     };
+    warn_ignored_negative(&options, guidance);
     let denoise = DenoiseOptions {
         route: options.route.unwrap_or(DenoiseRoute::Environment),
         precision,
@@ -1072,12 +1423,14 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         sampler: moss_sampler,
     };
 
-    let tokenizer = resolve_moss_tokenizer_path(options.tokenizer, root);
-    let tokenizer = Tokenizer::from_file(&tokenizer)
-        .map_err(|e| format!("Load {}: {e}", tokenizer.display()))?;
+    let tokenizer_path = try_resolve_moss_tokenizer_path(options.tokenizer.clone(), root)
+        .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
+    let tokenizer = Tokenizer::from_file(&tokenizer_path)
+        .map_err(|e| format!("Load {}: {e}", tokenizer_path.display()))?;
     let positive = prompt_ids(&tokenizer, prompt)?;
+    let negative_prompt = options.negative.as_deref().unwrap_or("");
     let negative = if guidance != 1.0 {
-        prompt_ids(&tokenizer, options.negative.as_deref().unwrap_or(""))?
+        prompt_ids(&tokenizer, negative_prompt)?
     } else {
         Vec::new()
     };
@@ -1109,7 +1462,11 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     } else {
         None
     };
-    let _ = options.lora_strict;
+    let lora_meta: Vec<Value> = options
+        .loras
+        .iter()
+        .map(|l| json!({"path": l.path, "scale": l.scale}))
+        .collect();
     if options.dry_run {
         let mut result = json!({
             "model": ImageModelKind::MossImage.as_str(),
@@ -1132,7 +1489,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         if let Some(images) = &queue {
             result["queue_images"] = json!(images.len());
         }
-        println!("{result}");
+        write_stdout_line(&result.to_string())?;
         return Ok(());
     }
 
@@ -1149,7 +1506,8 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         transformer,
         text_encoder,
         vae,
-    } = resolve_moss_weight_paths(root, options.transformer, options.text_encoder, options.vae);
+    } = try_resolve_moss_weight_paths(root, options.transformer, options.text_encoder, options.vae)
+        .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
     for path in [&transformer, &text_encoder, &vae]
         .into_iter()
         .chain(options.noise.iter())
@@ -1190,8 +1548,28 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         let receipts =
             generate_with_options_and_loras(&input, &followups, denoise, &options.loras)?;
         vesperforge::signal::check()?;
-        for guard in queue_guards.drain(..) {
-            guard.commit(options.overwrite)?;
+        for ((image, receipt), guard) in queue
+            .iter()
+            .zip(&receipts)
+            .zip(queue_guards.drain(..))
+        {
+            let metadata = (!options.no_metadata).then(|| {
+                build_image_metadata_json(
+                    ImageModelKind::MossImage.as_str(),
+                    prompt,
+                    negative_prompt,
+                    image.seed,
+                    effective_steps,
+                    Some(guidance),
+                    Some(shift),
+                    denoise.sampler.as_str(),
+                    width,
+                    height,
+                    receipt.precision_used.as_str(),
+                    &lora_meta,
+                )
+            });
+            guard.commit_with_metadata(options.overwrite, metadata.as_deref())?;
         }
         let first_used = receipts[0].precision_used;
         let used = if receipts.iter().all(|row| row.precision_used == first_used) {
@@ -1225,7 +1603,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             out["variant_key"] = json!(plan.variant_key.to_hex());
             out["loras"] = json!(plan.files);
         }
-        println!("{out}");
+        write_stdout_line(&out.to_string())?;
         return Ok(());
     }
 
@@ -1248,7 +1626,23 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     };
     let receipts = generate_with_options_and_loras(&input, &[], denoise, &options.loras)?;
     vesperforge::signal::check()?;
-    guard.commit(options.overwrite)?;
+    let metadata = (!options.no_metadata).then(|| {
+        build_image_metadata_json(
+            ImageModelKind::MossImage.as_str(),
+            prompt,
+            negative_prompt,
+            seed,
+            effective_steps,
+            Some(guidance),
+            Some(shift),
+            denoise.sampler.as_str(),
+            width,
+            height,
+            receipts[0].precision_used.as_str(),
+            &lora_meta,
+        )
+    });
+    guard.commit_with_metadata(options.overwrite, metadata.as_deref())?;
     let metrics = denoise_receipt(&receipts[0], denoise.precision);
     let mut result = json!({
         "model": ImageModelKind::MossImage.as_str(),
@@ -1267,7 +1661,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     for (key, value) in metrics.as_object().unwrap() {
         result[key] = value.clone();
     }
-    println!("{result}");
+    write_stdout_line(&result.to_string())?;
     Ok(())
 }
 
@@ -1294,12 +1688,9 @@ fn resolve_model_root(explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 fn run(options: Options) -> Result<()> {
-    let prompt = options
-        .prompt
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("Pass text with --prompt")?
-        .to_owned();
+    let mut stdin = io::stdin().lock();
+    let prompt = resolve_prompt_with_tty(&options, stdin.is_terminal(), &mut stdin)?;
+    drop(stdin);
     let explicit_root = options.root.is_some();
     let root = resolve_model_root(options.root.as_deref())?;
     let kind = match detect_image_checkpoint_with_components(
@@ -1338,17 +1729,16 @@ fn main() -> ExitCode {
     vesperforge::signal::install();
     match parse_command(env::args_os().skip(1)).and_then(|command| match command {
         Command::Run(options) => run(options),
-        Command::Help => {
-            print!("{HELP}");
-            Ok(())
-        }
-        Command::Version => {
-            println!("vesperforge-image {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
+        Command::Help => write_stdout_str(HELP),
+        Command::Version => write_stdout_line(&format!("vesperforge-image {}", env!("CARGO_PKG_VERSION"))),
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
+            {
+                return ExitCode::SUCCESS;
+            }
             if vesperforge::signal::interrupted()
                 || e.downcast_ref::<vesperforge::signal::Interrupted>().is_some()
                 || e.downcast_ref::<io::Error>()
@@ -1515,6 +1905,7 @@ mod tests {
 
     #[test]
     fn moss_tokenizer_directory_resolves_to_tokenizer_json() {
+        use vesperforge::image_manifest::resolve_moss_tokenizer_path;
         let dir = env::temp_dir().join(format!("vf-img-tok-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let resolved = resolve_moss_tokenizer_path(Some(dir.clone()), Path::new("/unused"));
@@ -1880,5 +2271,181 @@ mod tests {
         read_queue(&queue_path, true, false).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_aliases_equals_flags_random_seed_and_non_tty_stdin() {
+        let opts = parse(
+            [
+                "--model=/tmp/model",
+                "--prompt=a glowing lantern",
+                "--output=/tmp/out.png",
+                "--seed=random",
+                "--json",
+                "--no-metadata",
+                "-q",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(opts.root.as_deref(), Some(Path::new("/tmp/model")));
+        assert_eq!(opts.output.as_deref(), Some(Path::new("/tmp/out.png")));
+        assert!(opts.seed.is_some());
+        assert!(opts.no_metadata);
+        assert!(opts.quiet);
+
+        // Short aliases and omitted default seed (resolves to 42 unless --seed is given).
+        let default_opts = parse(["-m", "/tmp/short", "-p", "hi", "-o", "out.png"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_opts.root.as_deref(), Some(Path::new("/tmp/short")));
+        assert_eq!(default_opts.seed, None);
+
+        // Prompt conflict and boolean =value rejection.
+        assert!(
+            parse(["--prompt=hi", "--prompt-file=p.txt"].map(OsString::from)).is_err()
+        );
+        assert!(parse(["--json=true", "-p", "hi"].map(OsString::from)).is_err());
+
+        // Non-TTY stdin reads prompt automatically when --prompt is absent.
+        let bare = parse(["-o", "out.png"].map(OsString::from)).unwrap().unwrap();
+        let mut pipe = io::Cursor::new(b"piped image prompt\n".to_vec());
+        assert_eq!(
+            resolve_prompt_with_tty(&bare, false, &mut pipe).unwrap(),
+            "piped image prompt\n"
+        );
+        let mut tty_pipe = io::Cursor::new(b"ignored".to_vec());
+        assert!(resolve_prompt_with_tty(&bare, true, &mut tty_pipe).is_err());
+    }
+
+    #[test]
+    fn parse_lora_arg_and_validators_catch_invalid_scales_sigmas_and_dimensions() {
+        let bad_scale = parse_lora_arg("nonexistent-lora.safetensors:fast")
+            .unwrap_err()
+            .to_string();
+        assert!(bad_scale.contains("Invalid LoRA scale"));
+        let nan_scale = parse_lora_arg("nonexistent-lora.safetensors:NaN")
+            .unwrap_err()
+            .to_string();
+        assert!(nan_scale.contains("finite"));
+
+        let mut mix = parse(["-p", "hi", "--sigmas", "1.0,0.0", "--steps", "10"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert!(validate_moss_options(&mix).is_err());
+        mix.steps = None;
+        mix.shift = Some(3.0);
+        assert!(validate_moss_options(&mix).is_err());
+
+        let strict_empty = parse(["-p", "hi", "--lora-strict"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert!(validate_moss_options(&strict_empty).is_err());
+        assert!(validate_anima_options(&strict_empty).is_err());
+        assert!(validate_krea2_cli_options(&strict_empty).is_err());
+
+        let dim_err = validate_dimensions("Anima", 1000, 1024, 16, 4096)
+            .unwrap_err()
+            .to_string();
+        assert!(dim_err.contains("992"));
+        assert!(dim_err.contains("1008"));
+        let h3_err = validate_dimensions("MiniMax-H3-Image", 1000, 1024, 32, 4096)
+            .unwrap_err()
+            .to_string();
+        assert!(h3_err.contains("992"));
+        assert!(h3_err.contains("1024"));
+    }
+
+    #[test]
+    fn inject_png_itxt_preserves_chunks_crc32_and_iend() {
+        let ihdr_data = [
+            0, 0, 0, 1, // width = 1
+            0, 0, 0, 1, // height = 1
+            8, 2, 0, 0, 0, // 8-bit RGB
+        ];
+        let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        png.extend_from_slice(&(ihdr_data.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr_data);
+        png.extend_from_slice(&png_crc32(b"IHDR", &ihdr_data).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&png_crc32(b"IEND", &[]).to_be_bytes());
+
+        let dir = env::temp_dir().join(format!("vf-img-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("meta.png");
+        let guard = TempOutputGuard::new(&out_path).unwrap();
+        fs::write(guard.tmp_path(), &png).unwrap();
+
+        let metadata = build_image_metadata_json(
+            "Anima",
+            "mountain lake",
+            "blur",
+            42,
+            30,
+            Some(4.0),
+            Some(3.0),
+            "euler",
+            1024,
+            1024,
+            "staged",
+            &[json!({"path": "style.safetensors", "scale": 0.5})],
+        );
+        guard.commit_with_metadata(true, Some(&metadata)).unwrap();
+
+        let written = fs::read(&out_path).unwrap();
+        assert_eq!(&written[..8], b"\x89PNG\r\n\x1a\n");
+        let mut pos = 8;
+        let mut chunks = Vec::new();
+        let mut parsed_json: Option<Value> = None;
+        while pos + 12 <= written.len() {
+            let len = u32::from_be_bytes(written[pos..pos + 4].try_into().unwrap()) as usize;
+            let chunk_type: [u8; 4] = written[pos + 4..pos + 8].try_into().unwrap();
+            let data = &written[pos + 8..pos + 8 + len];
+            let crc = u32::from_be_bytes(written[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+            assert_eq!(crc, png_crc32(&chunk_type, data));
+            chunks.push(chunk_type);
+            if &chunk_type == b"iTXt" {
+                let prefix = b"vesperforge\0\0\0\0\0";
+                assert!(data.starts_with(prefix));
+                let json_bytes = &data[prefix.len()..];
+                parsed_json = Some(serde_json::from_slice(json_bytes).unwrap());
+            }
+            pos += 12 + len;
+        }
+        assert_eq!(pos, written.len());
+        assert_eq!(chunks, vec![*b"IHDR", *b"iTXt", *b"IEND"]);
+        let parsed = parsed_json.expect("iTXt chunk missing");
+        assert_eq!(parsed["model"], json!("Anima"));
+        assert_eq!(parsed["prompt"], json!("mountain lake"));
+        assert_eq!(parsed["negative_prompt"], json!("blur"));
+        assert_eq!(parsed["seed"], json!(42));
+        assert_eq!(parsed["steps"], json!(30));
+        assert_eq!(parsed["precision"], json!("staged"));
+        assert_eq!(parsed["version"], json!(env!("CARGO_PKG_VERSION")));
+
+        // Verify --no-metadata leaves PNG bytes untouched.
+        let raw_path = dir.join("raw.png");
+        let raw_guard = TempOutputGuard::new(&raw_path).unwrap();
+        fs::write(raw_guard.tmp_path(), &png).unwrap();
+        raw_guard.commit_with_metadata(true, None).unwrap();
+        assert_eq!(fs::read(&raw_path).unwrap(), png);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignored_negative_warning_triggers_only_near_cfg_one() {
+        let mut opts = parse(["-p", "hi", "--negative", "blurry"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert!(!should_warn_ignored_negative(&opts, 0.5));
+        assert!(should_warn_ignored_negative(&opts, 1.0));
+        assert!(!should_warn_ignored_negative(&opts, 3.0));
+        opts.quiet = true;
+        assert!(!should_warn_ignored_negative(&opts, 1.0));
     }
 }

@@ -31,6 +31,21 @@ pub struct AnimaPromptTokens {
     pub t5_mask: Vec<i32>,
 }
 
+/// Tokenized Anima prompt together with pre-truncation token counts for CLI warnings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimaPromptEncoding {
+    pub tokens: AnimaPromptTokens,
+    pub qwen_original_tokens: usize,
+    pub t5_original_tokens: usize,
+}
+
+impl AnimaPromptEncoding {
+    pub fn truncated(&self) -> bool {
+        self.qwen_original_tokens > ANIMA_MAX_TEXT_TOKENS
+            || self.t5_original_tokens > ANIMA_MAX_TEXT_TOKENS
+    }
+}
+
 /// LoRA adapter path and merge scale.
 #[derive(Clone, Debug)]
 pub struct AnimaLoraSpec {
@@ -285,32 +300,68 @@ fn configure_truncation(tokenizer: &mut Tokenizer, max_length: usize) -> Result<
 /// template). Empty prompts map to `ids = [0], mask = [0]` so the native
 /// conditioner zeroes the single-token hidden state.
 pub fn encode_anima_qwen(tokenizer: &Tokenizer, prompt: &str) -> Result<(Vec<u32>, Vec<i32>)> {
+    let (ids, mask, _) = encode_anima_qwen_with_count(tokenizer, prompt)?;
+    Ok((ids, mask))
+}
+
+fn encode_anima_qwen_with_count(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+) -> Result<(Vec<u32>, Vec<i32>, usize)> {
     if prompt.is_empty() {
-        return Ok((vec![0], vec![0]));
+        return Ok((vec![0], vec![0], 0));
     }
     let mut tok = tokenizer.clone();
-    configure_truncation(&mut tok, ANIMA_MAX_TEXT_TOKENS)?;
+    tok.with_padding(None);
+    let _ = tok.with_truncation(None);
     let enc = tok
         .encode(prompt, false)
         .map_err(|e| format!("Encode Qwen3 prompt: {e}"))?;
-    let ids = enc.get_ids().to_vec();
+    let original_len = enc.get_ids().len();
+    let ids = if original_len > ANIMA_MAX_TEXT_TOKENS {
+        configure_truncation(&mut tok, ANIMA_MAX_TEXT_TOKENS)?;
+        tok.encode(prompt, false)
+            .map_err(|e| format!("Encode Qwen3 prompt: {e}"))?
+            .get_ids()
+            .to_vec()
+    } else {
+        enc.get_ids().to_vec()
+    };
     if ids.is_empty() {
-        return Ok((vec![0], vec![0]));
+        return Ok((vec![0], vec![0], 0));
     }
     let mask = vec![1i32; ids.len()];
-    Ok((ids, mask))
+    Ok((ids, mask, original_len))
 }
 
 /// Encodes a prompt on the T5 side (`add_special_tokens = true`) with
 /// pre-postprocessor truncation to 512 so trailing `</s> = 1` is preserved.
 /// Empty prompts produce `ids = [1], mask = [1]`.
 pub fn encode_anima_t5(tokenizer: &Tokenizer, prompt: &str) -> Result<(Vec<u32>, Vec<i32>)> {
+    let (ids, mask, _) = encode_anima_t5_with_count(tokenizer, prompt)?;
+    Ok((ids, mask))
+}
+
+fn encode_anima_t5_with_count(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+) -> Result<(Vec<u32>, Vec<i32>, usize)> {
     let mut tok = tokenizer.clone();
-    configure_truncation(&mut tok, ANIMA_MAX_TEXT_TOKENS)?;
+    tok.with_padding(None);
+    let _ = tok.with_truncation(None);
     let enc = tok
         .encode(prompt, true)
         .map_err(|e| format!("Encode T5 prompt: {e}"))?;
-    let ids = enc.get_ids().to_vec();
+    let original_len = enc.get_ids().len();
+    let ids = if original_len > ANIMA_MAX_TEXT_TOKENS {
+        configure_truncation(&mut tok, ANIMA_MAX_TEXT_TOKENS)?;
+        tok.encode(prompt, true)
+            .map_err(|e| format!("Encode T5 prompt: {e}"))?
+            .get_ids()
+            .to_vec()
+    } else {
+        enc.get_ids().to_vec()
+    };
     if ids.is_empty() {
         return Err("T5 tokenizer returned zero tokens (expected trailing </s> = 1)".into());
     }
@@ -322,7 +373,29 @@ pub fn encode_anima_t5(tokenizer: &Tokenizer, prompt: &str) -> Result<(Vec<u32>,
         .into());
     }
     let mask = vec![1i32; ids.len()];
-    Ok((ids, mask))
+    Ok((ids, mask, original_len))
+}
+
+/// Encodes a prompt through both Qwen3 and T5 tokenizers and reports original token counts.
+pub fn encode_anima_prompt_with_stats(
+    qwen_tokenizer: &Tokenizer,
+    t5_tokenizer: &Tokenizer,
+    prompt: &str,
+) -> Result<AnimaPromptEncoding> {
+    let (qwen_ids, qwen_mask, qwen_original_tokens) =
+        encode_anima_qwen_with_count(qwen_tokenizer, prompt)?;
+    let (t5_ids, t5_mask, t5_original_tokens) =
+        encode_anima_t5_with_count(t5_tokenizer, prompt)?;
+    Ok(AnimaPromptEncoding {
+        tokens: AnimaPromptTokens {
+            qwen_ids,
+            qwen_mask,
+            t5_ids,
+            t5_mask,
+        },
+        qwen_original_tokens,
+        t5_original_tokens,
+    })
 }
 
 /// Encodes a prompt through both Qwen3 and T5 tokenizers.
@@ -331,14 +404,7 @@ pub fn encode_anima_prompt(
     t5_tokenizer: &Tokenizer,
     prompt: &str,
 ) -> Result<AnimaPromptTokens> {
-    let (qwen_ids, qwen_mask) = encode_anima_qwen(qwen_tokenizer, prompt)?;
-    let (t5_ids, t5_mask) = encode_anima_t5(t5_tokenizer, prompt)?;
-    Ok(AnimaPromptTokens {
-        qwen_ids,
-        qwen_mask,
-        t5_ids,
-        t5_mask,
-    })
+    Ok(encode_anima_prompt_with_stats(qwen_tokenizer, t5_tokenizer, prompt)?.tokens)
 }
 
 fn c_path(path: &Path) -> Result<CString> {

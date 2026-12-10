@@ -19,7 +19,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use serde_json::{Value, json};
@@ -38,6 +38,30 @@ const CACHE_SHARD_BYTES: u64 = 2 << 30;
 /// MLX NVFP4 global scales are the tensor amplitude: `F8E4M3_MAX * F4E2M1_MAX` times the
 /// per-tensor scale that ModelOpt stores.
 const NVFP4_AMPLITUDE: f32 = 448.0 * 6.0;
+
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Silence non-error CLI status lines emitted by weight conversion and streaming.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Release);
+}
+
+pub(crate) fn is_quiet() -> bool {
+    QUIET.load(Ordering::Acquire)
+}
+
+fn note_auto_target(target: Target, picked: Target, host_bytes: u64) {
+    #[cfg(not(test))]
+    if target == Target::Auto && picked != Target::Bf16 && !is_quiet() {
+        eprintln!(
+            "vesperforge: note: convert-target=auto selected {} (host {:.1} GiB)",
+            picked.name(),
+            host_bytes as f64 / (1u64 << 30) as f64
+        );
+    }
+    #[cfg(test)]
+    let _ = (target, picked, host_bytes, is_quiet());
+}
 
 /// Layout for weights that the converter must decode to floating point (`fp8`, and
 /// `gptq` with activation-order groups).
@@ -872,6 +896,7 @@ pub(crate) async fn stream_steps(
     let reader = Reader::pinned(source)?;
     let plan = plan(quant, &reader, accepts)?;
     let picked = target.pick(&plan.sizes, host_bytes);
+    note_auto_target(target, picked, host_bytes);
     let layouts = run(&reader, quant, plan, picked, &mut sink).await?;
     Ok((layouts, picked, loaded_bytes))
 }
@@ -965,6 +990,7 @@ impl<'a> CacheInput<'a> {
             .map_err(|err| err.to_string())?;
         reader.verify_versions()?;
         let picked = target.pick(&plan.sizes, host_bytes);
+        note_auto_target(target, picked, host_bytes);
         let key = cache_key(&reader, config_bytes, index, &plan, &digests, accepts, target, picked, host_bytes);
         Ok(Self { reader, config, quant, plan, picked, digests, key })
     }

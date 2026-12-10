@@ -43,6 +43,19 @@ pub struct Krea2PromptTokens {
     pub user_token_count: usize,
 }
 
+/// Tokenized Krea 2 prompt together with the pre-truncation user token count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Krea2PromptEncoding {
+    pub tokens: Krea2PromptTokens,
+    pub original_user_tokens: usize,
+}
+
+impl Krea2PromptEncoding {
+    pub fn truncated(&self) -> bool {
+        self.original_user_tokens > KREA2_MAX_USER_TOKENS
+    }
+}
+
 /// LoRA adapter path and merge scale.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Krea2LoraSpec {
@@ -328,8 +341,11 @@ fn configure_user_truncation(tokenizer: &mut Tokenizer, max_length: usize) -> Re
     Ok(())
 }
 
-/// Encodes a prompt into the compact Qwen3-VL chat template `[34 sys | user (<=473) | 5 suffix]`.
-pub fn encode_krea2_prompt(tokenizer: &Tokenizer, prompt: &str) -> Result<Krea2PromptTokens> {
+/// Encodes a prompt into `[34 sys | user (<=473) | 5 suffix]` and records pre-truncation length.
+pub fn encode_krea2_prompt_with_stats(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+) -> Result<Krea2PromptEncoding> {
     let mut base = tokenizer.clone();
     base.with_padding(None);
     let _ = base.with_truncation(None);
@@ -358,35 +374,52 @@ pub fn encode_krea2_prompt(tokenizer: &Tokenizer, prompt: &str) -> Result<Krea2P
         .into());
     }
 
-    let body_ids = if prompt.is_empty() {
-        prefix_ids.to_vec()
+    let (body_ids, original_user_tokens) = if prompt.is_empty() {
+        (prefix_ids.to_vec(), 0)
     } else {
-        let mut combined_tok = tokenizer.clone();
-        configure_user_truncation(
-            &mut combined_tok,
-            KREA2_PREFIX_DROP + KREA2_MAX_USER_TOKENS,
-        )?;
         let combined = format!("{KREA2_PROMPT_PREFIX}{prompt}");
-        let enc = combined_tok
+        let full_enc = base
             .encode(combined.as_str(), false)
             .map_err(|e| format!("Encode Krea 2 prompt: {e}"))?;
-        let ids = enc.get_ids().to_vec();
-        if ids.len() < KREA2_PREFIX_DROP {
+        let full_ids = full_enc.get_ids();
+        if full_ids.len() < KREA2_PREFIX_DROP {
             return Err(format!(
                 "Krea 2 combined prompt shorter than {KREA2_PREFIX_DROP} prefix tokens: got {}",
-                ids.len()
+                full_ids.len()
             )
             .into());
         }
-        if ids.len() > KREA2_PREFIX_DROP + KREA2_MAX_USER_TOKENS {
-            return Err(format!(
-                "Krea 2 combined prompt exceeded {} tokens: got {}",
+        let original_user = full_ids.len() - KREA2_PREFIX_DROP;
+        let ids = if original_user > KREA2_MAX_USER_TOKENS {
+            let mut combined_tok = tokenizer.clone();
+            configure_user_truncation(
+                &mut combined_tok,
                 KREA2_PREFIX_DROP + KREA2_MAX_USER_TOKENS,
-                ids.len()
-            )
-            .into());
-        }
-        ids
+            )?;
+            let enc = combined_tok
+                .encode(combined.as_str(), false)
+                .map_err(|e| format!("Encode Krea 2 prompt: {e}"))?;
+            let truncated = enc.get_ids().to_vec();
+            if truncated.len() < KREA2_PREFIX_DROP {
+                return Err(format!(
+                    "Krea 2 combined prompt shorter than {KREA2_PREFIX_DROP} prefix tokens: got {}",
+                    truncated.len()
+                )
+                .into());
+            }
+            if truncated.len() > KREA2_PREFIX_DROP + KREA2_MAX_USER_TOKENS {
+                return Err(format!(
+                    "Krea 2 combined prompt exceeded {} tokens: got {}",
+                    KREA2_PREFIX_DROP + KREA2_MAX_USER_TOKENS,
+                    truncated.len()
+                )
+                .into());
+            }
+            truncated
+        } else {
+            full_ids.to_vec()
+        };
+        (ids, original_user)
     };
 
     let user_token_count = body_ids.len() - KREA2_PREFIX_DROP;
@@ -394,11 +427,19 @@ pub fn encode_krea2_prompt(tokenizer: &Tokenizer, prompt: &str) -> Result<Krea2P
     ids.extend_from_slice(&body_ids);
     ids.extend_from_slice(suffix_ids);
 
-    Ok(Krea2PromptTokens {
-        ids,
-        prefix_drop: KREA2_PREFIX_DROP,
-        user_token_count,
+    Ok(Krea2PromptEncoding {
+        tokens: Krea2PromptTokens {
+            ids,
+            prefix_drop: KREA2_PREFIX_DROP,
+            user_token_count,
+        },
+        original_user_tokens,
     })
+}
+
+/// Encodes a prompt into the compact Qwen3-VL chat template `[34 sys | user (<=473) | 5 suffix]`.
+pub fn encode_krea2_prompt(tokenizer: &Tokenizer, prompt: &str) -> Result<Krea2PromptTokens> {
+    Ok(encode_krea2_prompt_with_stats(tokenizer, prompt)?.tokens)
 }
 
 /// Validates Krea 2 options and returns the offset-1.0 guidance scale `(cfg - 1.0).max(0.0)`.

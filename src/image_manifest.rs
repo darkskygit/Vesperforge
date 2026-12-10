@@ -186,63 +186,251 @@ pub fn resolve_moss_weight_paths(
     text_encoder: Option<PathBuf>,
     vae: Option<PathBuf>,
 ) -> MossWeightPaths {
-    MossWeightPaths {
-        transformer: transformer
-            .map(|path| moss_override(root, path))
-            .unwrap_or_else(|| {
-                moss_component(
-                    root,
-                    &[
-                        "DiffusionModels/moss_image_sft_bf16.safetensors",
-                        "diffusion_models/moss_image_sft_bf16.safetensors",
-                        "transformer/model.safetensors",
-                    ],
-                )
-            }),
-        text_encoder: text_encoder
-            .map(|path| moss_override(root, path))
-            .unwrap_or_else(|| {
-                moss_component(
-                    root,
-                    &[
-                        "TextEncoders/qwen3.5_9b_bf16.safetensors",
-                        "text_encoders/qwen3.5_9b_bf16.safetensors",
-                        "text_encoder/model.safetensors",
-                    ],
-                )
-            }),
-        vae: vae
-            .map(|path| moss_override(root, path))
-            .unwrap_or_else(|| {
-                moss_component(
-                    root,
-                    &[
-                        "VAE/flux2-vae.safetensors",
-                        "VAE/flux2-vae_small.safetensors",
-                        "vae/diffusion_pytorch_model.safetensors",
-                        "vae/flux2-vae.safetensors",
-                        "vae/model.safetensors",
-                    ],
-                )
-            }),
+    try_resolve_moss_weight_paths(
+        root,
+        transformer.clone(),
+        text_encoder.clone(),
+        vae.clone(),
+    )
+    .unwrap_or_else(|_| {
+        let base = if root.is_file() {
+            root.parent().unwrap_or(root)
+        } else {
+            root
+        };
+        MossWeightPaths {
+            transformer: transformer
+                .map(|path| moss_override(base, path))
+                .unwrap_or_else(|| base.join("DiffusionModels/moss_image_sft_bf16.safetensors")),
+            text_encoder: text_encoder
+                .map(|path| moss_override(base, path))
+                .unwrap_or_else(|| base.join("TextEncoders/qwen3.5_9b_bf16.safetensors")),
+            vae: vae
+                .map(|path| moss_override(base, path))
+                .unwrap_or_else(|| base.join("VAE/flux2-vae.safetensors")),
+        }
+    })
+}
+
+/// Resolve MOSS weight paths, scanning component directories for unique `.safetensors`
+/// candidates when the default filenames are absent and failing on ambiguous matches.
+pub fn try_resolve_moss_weight_paths(
+    root: &Path,
+    transformer: Option<PathBuf>,
+    text_encoder: Option<PathBuf>,
+    vae: Option<PathBuf>,
+) -> Result<MossWeightPaths, String> {
+    let base = if root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    let transformer = match transformer {
+        Some(path) => moss_override(base, path),
+        None if root.is_file() => root.to_path_buf(),
+        None => resolve_moss_transformer(base)?,
+    };
+    let text_encoder = match text_encoder {
+        Some(path) => moss_override(base, path),
+        None => resolve_moss_subcomponent(
+            base,
+            &[
+                "TextEncoders/qwen3.5_9b_bf16.safetensors",
+                "text_encoders/qwen3.5_9b_bf16.safetensors",
+                "text_encoder/model.safetensors",
+            ],
+            &["TextEncoders", "text_encoders", "text_encoder"],
+            "text encoder",
+            "--text-encoder",
+        )?,
+    };
+    let vae = match vae {
+        Some(path) => moss_override(base, path),
+        None => resolve_moss_subcomponent(
+            base,
+            &[
+                "VAE/flux2-vae.safetensors",
+                "VAE/flux2-vae_small.safetensors",
+                "vae/diffusion_pytorch_model.safetensors",
+                "vae/flux2-vae.safetensors",
+                "vae/model.safetensors",
+            ],
+            &["VAE", "vae"],
+            "VAE",
+            "--vae",
+        )?,
+    };
+    Ok(MossWeightPaths {
+        transformer,
+        text_encoder,
+        vae,
+    })
+}
+
+fn resolve_moss_transformer(root: &Path) -> Result<PathBuf, String> {
+    let fixed = [
+        "DiffusionModels/moss_image_sft_bf16.safetensors",
+        "diffusion_models/moss_image_sft_bf16.safetensors",
+        "transformer/model.safetensors",
+    ];
+    if let Some(found) = fixed.iter().map(|p| root.join(p)).find(|p| p.is_file()) {
+        return Ok(found);
     }
+    for rel in ["DiffusionModels", "diffusion_models", "transformer"] {
+        let dir = root.join(rel);
+        if !dir.is_dir() {
+            continue;
+        }
+        let all: Vec<PathBuf> = sorted_dir_entries(&dir)
+            .into_iter()
+            .filter(|p| p.is_file() && p.extension() == Some(OsStr::new("safetensors")))
+            .collect();
+        if all.len() == 1 {
+            return Ok(all.into_iter().next().unwrap());
+        }
+        if all.len() > 1 {
+            let moss: Vec<PathBuf> = all
+                .iter()
+                .filter(|p| is_moss_weight_path(p))
+                .cloned()
+                .collect();
+            if moss.len() == 1 {
+                return Ok(moss.into_iter().next().unwrap());
+            }
+            return Err(format!(
+                "Multiple MOSS transformer safetensors files found in {}, pass --transformer PATH",
+                dir.display()
+            ));
+        }
+    }
+    let root_moss: Vec<PathBuf> = sorted_dir_entries(root)
+        .into_iter()
+        .filter(|p| {
+            p.is_file()
+                && p.extension() == Some(OsStr::new("safetensors"))
+                && is_moss_weight_path(p)
+        })
+        .collect();
+    if root_moss.len() == 1 {
+        return Ok(root_moss.into_iter().next().unwrap());
+    }
+    if root_moss.len() > 1 {
+        return Err(format!(
+            "Multiple MOSS transformer safetensors files found in {}, pass --transformer PATH",
+            root.display()
+        ));
+    }
+    Ok(root.join(fixed[0]))
+}
+
+fn resolve_moss_subcomponent(
+    root: &Path,
+    fixed: &[&str],
+    scan_dirs: &[&str],
+    label: &str,
+    flag: &str,
+) -> Result<PathBuf, String> {
+    if let Some(found) = fixed.iter().map(|p| root.join(p)).find(|p| p.is_file()) {
+        return Ok(found);
+    }
+    for rel in scan_dirs {
+        let dir = root.join(rel);
+        if !dir.is_dir() {
+            continue;
+        }
+        let matches: Vec<PathBuf> = sorted_dir_entries(&dir)
+            .into_iter()
+            .filter(|p| p.is_file() && p.extension() == Some(OsStr::new("safetensors")))
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches.into_iter().next().unwrap());
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "Multiple MOSS {label} safetensors files found in {}, pass {flag} PATH",
+                dir.display()
+            ));
+        }
+    }
+    Ok(root.join(fixed[0]))
 }
 
 /// Resolve a MOSS tokenizer to its JSON file, including explicit directory overrides.
 pub fn resolve_moss_tokenizer_path(explicit: Option<PathBuf>, root: &Path) -> PathBuf {
-    match explicit.map(|path| moss_override(root, path)) {
-        Some(path) if path.is_dir() => path.join("tokenizer.json"),
-        Some(path) => path,
-        None => moss_component(
-            root,
-            &[
-                "DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json",
-                "diffusion_models/MOSS-Image-SFT/tokenizer/tokenizer.json",
-                "tokenizer.json",
-                "tokenizer/tokenizer.json",
-            ],
-        ),
+    try_resolve_moss_tokenizer_path(explicit.clone(), root).unwrap_or_else(|_| {
+        let base = if root.is_file() {
+            root.parent().unwrap_or(root)
+        } else {
+            root
+        };
+        match explicit.map(|path| moss_override(base, path)) {
+            Some(path) if path.is_dir() => path.join("tokenizer.json"),
+            Some(path) => path,
+            None => base.join("DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json"),
+        }
+    })
+}
+
+/// Resolve a MOSS tokenizer JSON path, scanning subdirectories when the fixed path is absent.
+pub fn try_resolve_moss_tokenizer_path(
+    explicit: Option<PathBuf>,
+    root: &Path,
+) -> Result<PathBuf, String> {
+    let base = if root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    if let Some(path) = explicit.map(|path| moss_override(base, path)) {
+        return Ok(if path.is_dir() {
+            path.join("tokenizer.json")
+        } else {
+            path
+        });
     }
+    let fixed = [
+        "DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json",
+        "diffusion_models/MOSS-Image-SFT/tokenizer/tokenizer.json",
+        "tokenizer.json",
+        "tokenizer/tokenizer.json",
+    ];
+    if let Some(found) = fixed.iter().map(|p| base.join(p)).find(|p| p.is_file()) {
+        return Ok(found);
+    }
+    let mut candidates = Vec::new();
+    for rel in ["DiffusionModels", "diffusion_models", "TextEncoders", "text_encoders", "text_encoder"] {
+        let dir = base.join(rel);
+        if !dir.is_dir() {
+            continue;
+        }
+        let direct = dir.join("tokenizer.json");
+        if direct.is_file() {
+            candidates.push(direct);
+        }
+        for sub in sorted_dir_entries(&dir) {
+            if !sub.is_dir() {
+                continue;
+            }
+            for suffix in ["tokenizer/tokenizer.json", "tokenizer.json"] {
+                let candidate = sub.join(suffix);
+                if candidate.is_file() {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    if candidates.len() == 1 {
+        return Ok(candidates.into_iter().next().unwrap());
+    }
+    if candidates.len() > 1 {
+        return Err(format!(
+            "Multiple tokenizer.json files found under {}, pass --tokenizer PATH",
+            base.display()
+        ));
+    }
+    Ok(base.join(fixed[0]))
 }
 
 fn moss_override(root: &Path, path: PathBuf) -> PathBuf {
@@ -251,14 +439,6 @@ fn moss_override(root: &Path, path: PathBuf) -> PathBuf {
     } else {
         path
     }
-}
-
-fn moss_component(root: &Path, candidates: &[&str]) -> PathBuf {
-    candidates
-        .iter()
-        .map(|path| root.join(path))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| root.join(candidates[0]))
 }
 
 fn has_moss_layout(root: &Path) -> bool {
@@ -1544,5 +1724,36 @@ mod tests {
             explicit_err.contains("t5_tokenizer/tokenizer.json"),
             "{explicit_err}"
         );
+    }
+
+    #[test]
+    fn moss_auto_discovers_unique_weights_and_tokenizer_when_fixed_names_absent() {
+        let moss = TempDir::new("moss-auto");
+        let tf = moss.path().join("DiffusionModels/moss_image_sft_q8.safetensors");
+        let te = moss.path().join("TextEncoders/qwen3.5_9b_q8.safetensors");
+        let vae = moss.path().join("VAE/custom_vae.safetensors");
+        let tok = moss.path().join("DiffusionModels/CustomMoss/tokenizer/tokenizer.json");
+        for path in [&tf, &te, &vae] {
+            write_fake_safetensors(path, &["weight"]);
+        }
+        fs::create_dir_all(tok.parent().unwrap()).unwrap();
+        fs::write(&tok, "{}").unwrap();
+
+        assert_eq!(detect_image_checkpoint(moss.path()).unwrap(), ImageModelKind::MossImage);
+        let weights = try_resolve_moss_weight_paths(moss.path(), None, None, None).unwrap();
+        assert_eq!(weights.transformer, tf);
+        assert_eq!(weights.text_encoder, te);
+        assert_eq!(weights.vae, vae);
+        let resolved_tok = try_resolve_moss_tokenizer_path(None, moss.path()).unwrap();
+        assert_eq!(resolved_tok, tok);
+
+        // Multiple ambiguous text encoders fail with an explicit --text-encoder hint.
+        let te2 = moss.path().join("TextEncoders/extra_te.safetensors");
+        write_fake_safetensors(&te2, &["weight"]);
+        let err = match try_resolve_moss_weight_paths(moss.path(), None, None, None) {
+            Ok(_) => panic!("expected ambiguous text encoder error"),
+            Err(err) => err,
+        };
+        assert!(err.contains("--text-encoder"), "{err}");
     }
 }
