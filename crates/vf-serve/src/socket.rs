@@ -32,11 +32,13 @@ pub(crate) async fn upgrade(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Fault::new("lane_limit", "The connection limit has been reached"))?;
+    let tracked = app.tasks.token();
     Ok(ws
         .max_message_size(size)
         .max_frame_size(size)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
+            let _tracked = tracked;
             connection(app, socket).await;
         })
         .into_response())
@@ -148,9 +150,18 @@ async fn connection(app: Arc<App>, mut socket: WebSocket) {
     let mut active: Option<Frames> = None;
     let mut active_id = None;
     let mut interrupt_requested = false;
-    let mut token = app.shutdown.child_token();
+    let mut token = app.abort_inflight.child_token();
     let _cancel_connection = crate::coordinator::CancelOnDrop(token.clone());
     loop {
+        if active.is_none() && app.draining.is_cancelled() {
+            while queue.pop_front().is_some() {
+                if !send(&mut socket, error(Fault::new("device_unavailable", "The server is draining"))).await {
+                    return;
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Close(None))).await;
+            break;
+        }
         if active.is_none()
             && let Some(request) = queue.pop_front()
         {
@@ -166,9 +177,13 @@ async fn connection(app: Arc<App>, mut socket: WebSocket) {
             interrupt_requested = false;
         }
         tokio::select! {
-            _ = app.shutdown.cancelled() => break,
+            _ = app.abort_inflight.cancelled() => break,
+            _ = app.draining.cancelled(), if active.is_none() => continue,
             message = socket.recv() => {
                 match parse(message) {
+                    Input::Create(_) if app.draining.is_cancelled() => {
+                        if !send(&mut socket, error(Fault::new("device_unavailable", "The server is draining"))).await { break; }
+                    }
                     Input::Create(request) if queue.len() < 4 => queue.push_back(request),
                     Input::Create(_) => {
                         if !send(&mut socket, error(Fault::new("queue_full", "The waiting queue is full"))).await { break; }

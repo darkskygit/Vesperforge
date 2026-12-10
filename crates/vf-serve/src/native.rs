@@ -11,7 +11,10 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
@@ -71,31 +74,45 @@ mod tokenizer {
     include!("../../../src/chat.rs");
 
     impl Chat {
-        pub(super) fn transcript(&self, messages: &[Value]) -> CliResult<Vec<u32>> {
+        pub(super) fn transcript(&self, messages: &[Value], thinking: bool) -> CliResult<Vec<u32>> {
             if let ChatTemplate::Qwen4 = self.template {
                 let mut ids = Vec::new();
                 let mut append = |text: &str, special| -> CliResult<()> {
                     ids.extend_from_slice(self.tokenizer.encode(text, special)?.get_ids());
                     Ok(())
                 };
-                append(
-                    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
-                    true,
-                )?;
+                let mut off = !thinking;
+                if off && !messages.iter().any(|msg| msg["role"] == "system") {
+                    append("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n", true)?;
+                    off = false;
+                }
                 for msg in messages {
                     let role = msg["role"].as_str().unwrap();
                     append(&format!("<|im_start|>{role}\n"), true)?;
                     if role == "assistant" {
-                        append("<think></think>", true)?;
+                        append("<think>", true)?;
+                        if let Some(reasoning) = msg["reasoning_content"].as_str() {
+                            append(reasoning, false)?;
+                        }
+                        append("</think>", true)?;
                     }
-                    append(msg["content"].as_str().unwrap(), false)?;
+                    let content = msg["content"].as_str().unwrap();
+                    if role == "system" && off {
+                        append(&format!("Reasoning effort is set to off.\n\n{content}"), false)?;
+                        off = false;
+                    } else {
+                        append(content, false)?;
+                    }
                     append("<|im_end|>\n", true)?;
                 }
-                append("<|im_start|>assistant\n<think></think>", true)?;
+                append("<|im_start|>assistant\n<think>", true)?;
+                if !thinking {
+                    append("</think>", true)?;
+                }
                 return Ok(ids);
             }
             if let ChatTemplate::DeepSeek41 = self.template {
-                let rendered = render_deepseek41_1017(messages, None, Some(false), None, true, true)?;
+                let rendered = render_deepseek41_1017(messages, None, Some(thinking), None, true, true)?;
                 let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
                 let mut tokens = self
                     .tokenizer
@@ -112,7 +129,7 @@ mod tokenizer {
             let ChatTemplate::Jinja(template, path) = &self.template else {
                 unreachable!()
             };
-            let rendered = self.render_jinja_messages(template, path, messages, false)?;
+            let rendered = self.render_jinja_messages(template, path, messages, thinking)?;
             let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
             Ok(self
                 .tokenizer
@@ -120,6 +137,45 @@ mod tokenizer {
                 .get_ids()
                 .to_vec())
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn qwen4_transcript_merges_the_off_instruction_into_the_system_turn() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::fmt::Write;
+
+        let mut fixture = String::new();
+        for byte in 0..=u8::MAX {
+            writeln!(fixture, "{} {byte}", STANDARD.encode([byte])).unwrap();
+        }
+        let config = json!({"added_tokens_decoder":{
+            "256":{"content":"<|im_start|>"},
+            "257":{"content":"<|im_end|>"},
+            "258":{"content":"<think>"},
+            "259":{"content":"</think>"}
+        }});
+        let chat = Chat {
+            tokenizer: ChatTokenizer::Tiktoken(
+                Qwen4Tiktoken::from_reader(fixture.as_bytes(), &config, 256).unwrap(),
+            ),
+            eos_token_ids: vec![257],
+            template: ChatTemplate::Qwen4,
+            image_token: "",
+            gguf_tokens: None,
+            is_deepseek41: false,
+            inkling2_ordinary: None,
+        };
+        let messages = [
+            json!({"role":"system","content":"Fixture instructions"}),
+            json!({"role":"user","content":"Question"}),
+        ];
+        let tokens = chat.transcript(&messages, false).unwrap();
+        let rendered = chat.tokenizer.decode(&tokens, false).unwrap();
+        assert_eq!(rendered.matches("<|im_start|>system").count(), 1);
+        assert!(rendered.starts_with(
+            "<|im_start|>system\nReasoning effort is set to off.\n\nFixture instructions<|im_end|>",
+        ));
     }
 }
 
@@ -321,6 +377,10 @@ impl TextEngineBackend for NativeMultiText {
             .values()
             .flat_map(|model| model.models())
             .collect()
+    }
+
+    fn supports_numeric_reasoning_effort(&self, model_id: &str) -> bool {
+        self.get(model_id).is_some_and(|model| model.supports_numeric_reasoning_effort(model_id))
     }
 
     fn checkpoint_revision(&self, model_id: &str) -> Option<u64> {
@@ -1164,10 +1224,19 @@ fn messages(input: &Value, out: &mut Vec<Value>) -> Result<()> {
         out.push(json!({"role":"user","content":text}));
         return Ok(());
     }
+    let mut reasoning = String::new();
     for item in input
         .as_array()
         .ok_or_else(|| crate::text_api::invalid("Invalid input items"))?
     {
+        if item["type"] == "reasoning" {
+            if let Some(parts) = ["content", "summary"].iter()
+                .map(|field| &item[*field]).find(|value| value.is_array())
+            {
+                reasoning.push_str(&text_parts(parts)?);
+            }
+            continue;
+        }
         if item["type"].as_str().is_some_and(|kind| kind != "message") {
             return Err(unsupported(
                 "The input item is unavailable in the checkpoint adapter",
@@ -1179,7 +1248,18 @@ fn messages(input: &Value, out: &mut Vec<Value>) -> Result<()> {
             Some("user") => "user",
             _ => return Err(crate::text_api::invalid("Unsupported input role")),
         };
-        out.push(json!({"role":role,"content":text_parts(&item["content"])?}));
+        let mut message = json!({"role":role,"content":text_parts(&item["content"])?});
+        if !reasoning.is_empty() {
+            if role == "assistant" {
+                message["reasoning_content"] = json!(std::mem::take(&mut reasoning));
+            } else {
+                out.push(json!({"role":"assistant","content":"","reasoning_content":std::mem::take(&mut reasoning)}));
+            }
+        }
+        out.push(message);
+    }
+    if !reasoning.is_empty() {
+        out.push(json!({"role":"assistant","content":"","reasoning_content":reasoning}));
     }
     Ok(())
 }
@@ -1385,13 +1465,50 @@ fn render_dialect_prompt(
     let options = RenderOptions { tools, thinking: reasoning_enabled(reasoning), ..RenderOptions::default() };
     let effort = reasoning["effort"].as_str()
         .filter(|&effort| dialect.kind == DialectKind::Inkling2 || effort != "off");
-    dialect.assemble_with_tool_mode(history, &options, effort, Some(parallel_tool_calls), codec)
-        .map_err(|err| crate::text_api::invalid(&err.to_string()))
+    let mut systems: Vec<&str> = history.iter().filter_map(|item| match item {
+        HistoryItem::System(text) => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    let explicit_off = !reasoning.is_null() && !options.thinking;
+    let qwen4_off = explicit_off && dialect.kind == DialectKind::Qwen4;
+    if qwen4_off {
+        systems.insert(0, "Reasoning effort is set to off.");
+    }
+    let merged;
+    let history = if systems.len() > 1 || qwen4_off {
+        merged = std::iter::once(HistoryItem::System(systems.join("\n\n")))
+            .chain(history.iter().filter(|item| !matches!(item, HistoryItem::System(_))).cloned())
+            .collect::<Vec<_>>();
+        &merged
+    } else {
+        history
+    };
+    let mut plan = dialect.assemble_with_tool_mode(history, &options, effort, Some(parallel_tool_calls), codec)
+        .map_err(|err| crate::text_api::invalid(&err.to_string()))?;
+    if explicit_off {
+        match dialect.kind {
+            DialectKind::Qwen4 | DialectKind::Qwen38 => {
+                plan.ids.extend([dialect.ids.think_open, dialect.ids.think_close]);
+            }
+            DialectKind::Glm53 => {
+                // The shared renderer opens a reasoning frame by default.
+                plan.ids.push(dialect.ids.think_close);
+                plan.starts_in_reasoning = false;
+                plan.reasoning_prefix.clear();
+            }
+            _ => {}
+        }
+    }
+    Ok(plan)
 }
 
 impl TextEngineBackend for NativeText {
     fn models(&self) -> Vec<Model> {
         vec![self.model.clone()]
+    }
+
+    fn supports_numeric_reasoning_effort(&self, _: &str) -> bool {
+        self.dialect.as_ref().is_some_and(|dialect| dialect.kind == DialectKind::DeepSeek41)
     }
 
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
@@ -1432,7 +1549,16 @@ impl TextEngineBackend for NativeText {
                     messages(&json!(turn.output), &mut transcript)?;
                 }
                 messages(&request.input, &mut transcript)?;
-                let ids = self.chat.transcript(&transcript).map_err(|_| {
+                let systems: Vec<_> = transcript.iter()
+                    .filter(|item| item["role"] == "system")
+                    .filter_map(|item| item["content"].as_str())
+                    .collect();
+                if systems.len() > 1 {
+                    let content = systems.join("\n\n");
+                    transcript.retain(|item| item["role"] != "system");
+                    transcript.insert(0, json!({"role":"system","content":content}));
+                }
+                let ids = self.chat.transcript(&transcript, reasoning_enabled(&request.reasoning)).map_err(|_| {
                     crate::text_api::invalid("The checkpoint could not render the input")
                 })?;
                 (ids, false, Vec::new())
@@ -1451,9 +1577,9 @@ impl TextEngineBackend for NativeText {
         let size = count
             .checked_add(limit)
             .filter(|&n| n <= context && n != 0)
-            .ok_or_else(context_error)?;
+            .ok_or_else(crate::backend::context_length_exceeded)?;
         if count == 0 || request.generate && limit == 0 {
-            return Err(context_error());
+            return Err(crate::backend::context_length_exceeded());
         }
 
         let stop_rules = StopRules::from_spec(&request.sampling, &self.chat.eos_token_ids);
@@ -1493,6 +1619,7 @@ impl TextEngineBackend for NativeText {
             .transpose()
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
         let greedy = request.sampling.is_greedy_unconstrained() && grammar.is_none();
+        let reasoning_prefix_tokens = reasoning_prefix.len() as u64;
         let parser = self.dialect.as_ref().map(|dialect| {
             StreamParser::new(ParserConfig {
                 dialect: dialect.clone(),
@@ -1501,7 +1628,7 @@ impl TextEngineBackend for NativeText {
                 reasoning_prefix,
                 parallel_tool_calls: request.parallel_tool_calls,
                 tools_enabled,
-                call_id_prefix: format!("call_{}", request.id),
+                call_id_prefix: tool_call_prefix(),
             })
         });
 
@@ -1604,6 +1731,10 @@ impl TextEngineBackend for NativeText {
                 chat,
                 decoder,
                 parser,
+                reasoning_prefix_tokens,
+                inkling_controls: self.dialect.as_ref()
+                    .filter(|dialect| dialect.kind == DialectKind::Inkling2)
+                    .map(|dialect| dialect.ids.clone()),
                 constraint,
                 stop_rules,
                 id: request.id.clone(),
@@ -1676,11 +1807,9 @@ impl TextEngineBackend for NativeText {
     }
 }
 
-fn context_error() -> Fault {
-    Fault::new(
-        "invalid_request",
-        "Input and generation exceed the checkpoint context window",
-    )
+// The parser appends an underscore and a decimal u32 item index.
+fn tool_call_prefix() -> String {
+    format!("call_{}", URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes()))
 }
 
 self_cell::self_cell! {
@@ -1892,6 +2021,8 @@ struct NativeRun {
     chat: Arc<tokenizer::Chat>,
     decoder: Decoder,
     parser: Option<StreamParser>,
+    reasoning_prefix_tokens: u64,
+    inkling_controls: Option<ControlIds>,
     constraint: Option<Constraint>,
     stop_rules: StopRules,
     id: String,
@@ -1915,7 +2046,10 @@ impl NativeRun {
         let (stop_reason, replay) = if let Some(parser) = self.parser.as_mut() {
             let outcome = parser.finish(stop_token, reason);
             events.extend(parser.take_events());
-            if let Some(message) = outcome.errors.into_iter().next() {
+            let truncated = matches!(reason, StopReason::MaxOutputTokens | StopReason::MemoryPressure);
+            if let Some(message) = outcome.errors.into_iter().find(|message| {
+                !truncated || !incomplete_tool_call_error(message)
+            }) {
                 return Ok(TextStep::Finished {
                     events,
                     terminal: SemanticEvent::Failed { code: "output_parse_error".into(), message },
@@ -1946,7 +2080,38 @@ impl NativeRun {
     }
 }
 
+fn incomplete_tool_call_error(message: &str) -> bool {
+    ((message.starts_with("tool call ") || message.starts_with("Inkling 2 tool call "))
+        && message.contains(" ended before "))
+        || message.starts_with("trailing incomplete DSML framing:")
+        || message == "incomplete ERNIE 5.5 tool call block"
+}
+
+// Inkling drops unterminated analysis frames from replay. Count their generated text
+// directly from the committed token IDs, including when the response reaches its limit.
+fn inkling_reasoning_tokens(tokens: &[u32], controls: &ControlIds) -> u64 {
+    let mut header = false;
+    let mut thinking = false;
+    let mut count = 0;
+    for &token in tokens {
+        if controls.is_control(token) {
+            thinking = header && token == controls.think_open;
+            header = controls.role_assistant == Some(token);
+        } else if thinking {
+            count += 1;
+        }
+    }
+    count
+}
+
 impl TextRun for NativeRun {
+    fn reasoning_tokens(&self, replay: &[ReplaySeg]) -> u64 {
+        if let Some(controls) = &self.inkling_controls {
+            return inkling_reasoning_tokens(&self.tokens, controls);
+        }
+        crate::backend::replay_reasoning_tokens(replay).saturating_sub(self.reasoning_prefix_tokens)
+    }
+
     fn checkpoint_revision(&self) -> Option<u64> {
         Some(self.revision)
     }
@@ -2940,14 +3105,17 @@ fn resolve_lora_layers(
             ));
         }
         let root = lora_dir.ok_or_else(|| crate::text_api::invalid("LoRA requires a configured lora_dir"))?;
-        let candidate = if raw.is_relative() { root.join(raw) } else { raw.to_path_buf() };
-        let full = candidate.canonicalize()
-            .map_err(|_| crate::text_api::invalid("LoRA file not found"))?;
-        if !full.starts_with(root) {
-            return Err(crate::text_api::invalid("LoRA path is outside the configured lora_dir"));
+        if !layer.scale.is_finite() {
+            return Err(crate::text_api::invalid("LoRA requires a finite scale"));
         }
-        if !full.is_file() || !layer.scale.is_finite() {
-            return Err(crate::text_api::invalid("LoRA requires a regular file and finite scale"));
+        let candidate = if raw.is_relative() { root.join(raw) } else { raw.to_path_buf() };
+        let unavailable = || crate::text_api::invalid("LoRA requires a regular file within lora_dir");
+        if !candidate.starts_with(root) {
+            return Err(unavailable());
+        }
+        let full = candidate.canonicalize().map_err(|_| unavailable())?;
+        if !full.starts_with(root) || !full.is_file() {
+            return Err(unavailable());
         }
         resolved.push(MossLoraLayer {
             path: full.to_string_lossy().into_owned(),
@@ -3052,7 +3220,7 @@ fn start_moss_run_on_device(
     width: u32,
     height: u32,
     loras: &[MossLoraLayer],
-    seed: Option<u64>,
+    seed: u64,
     pre_upscale_processors: &[ProcessorSpec],
     handoff_only: bool,
 ) -> Result<Box<dyn ImageRun>> {
@@ -3084,7 +3252,7 @@ fn start_moss_run_on_device(
         }
         let run_req = MossRunRequest {
             sigmas: None,
-            seed: seed.unwrap_or(42),
+            seed,
             width: width as i32,
             height: height as i32,
             guidance: 3.0,
@@ -3146,7 +3314,7 @@ fn start_moss_run_on_device(
         let model = Rc::new(RefCell::new(loaded));
         let run_req = MossRunRequest {
             sigmas: None,
-            seed: seed.unwrap_or(42),
+            seed,
             width: width as i32,
             height: height as i32,
             guidance: 3.0,
@@ -3400,6 +3568,7 @@ impl ImageEngineBackend for NativeImages {
                 options,
             } => {
                 let resolved_processors = self.resolve_processors(&post_processors)?;
+                let seed = seed.unwrap_or_else(crate::random_seed);
                 let spec = ImageJobSpec {
                     model: model.clone(),
                     prompt: prompt.clone(),
@@ -3434,7 +3603,7 @@ impl ImageEngineBackend for NativeImages {
                     strength,
                     size,
                     loras,
-                    seed,
+                    seed: Some(seed),
                     count: 1,
                     pre_processors: Vec::new(),
                     post_processors,
@@ -3452,7 +3621,7 @@ impl ImageEngineBackend for NativeImages {
                         Box::new(|| Ok(Box::new(StagedImageDevice))),
                         Box::new(move |device, processors, handoff_only| {
                             require_current_image(&models, &run_id, &staged)?;
-                            staged.start(device, prepared, width, height, seed.unwrap_or(42),
+                            staged.start(device, prepared, width, height, seed,
                                 memory, wired_limit, cache_limit, processors, handoff_only)
                         }),
                     );
@@ -3971,7 +4140,7 @@ fn native_inkling2_reasoning_controls_prompt_effort() {
 
 #[cfg(test)]
 #[tokio::test]
-async fn responses_reject_streamed_tool_arguments_cut_off_by_eos() {
+async fn incomplete_tools_fail_at_eos_and_finish_at_token_or_memory_limits() {
     let fixture = inkling2_fixture::session_fixture();
     let chat = Arc::new(tokenizer::Chat::load(&fixture.0).unwrap());
     let eos = chat.eos_ids()[0];
@@ -4023,6 +4192,8 @@ async fn responses_reject_streamed_tool_arguments_cut_off_by_eos() {
             chat: chat.clone(),
             decoder,
             parser: Some(parser()),
+            reasoning_prefix_tokens: 0,
+            inkling_controls: None,
             constraint: None,
             stop_rules: StopRules::from_spec(&Default::default(), &[eos]),
             id: "test".into(),
@@ -4049,6 +4220,19 @@ async fn responses_reject_streamed_tool_arguments_cut_off_by_eos() {
         assert_eq!(last["type"], "response.failed");
         assert_eq!(last["response"]["error"]["code"], "output_parse_error");
         assert_eq!(last["response"]["output"], json!([]));
+
+        for reason in [StopReason::MaxOutputTokens, StopReason::MemoryPressure] {
+            run.parser = Some(parser());
+            let visible = SemanticEvent::OutputTextDelta { item_index: 9, text: "Before the tool".into() };
+            let TextStep::Finished { events, terminal } = run.finish(None, reason, vec![visible]).unwrap() else {
+                panic!("A truncated call must finish the response");
+            };
+            let frames = crate::text_api::stream_test_response(events, terminal).await;
+            let last = frames.last().unwrap();
+            assert_eq!(last["type"], "response.incomplete", "{kind:?}");
+            assert_eq!(last["response"]["output"].as_array().unwrap().len(), 1);
+            assert_eq!(last["response"]["output"][0]["content"][0]["text"], "Before the tool");
+        }
     }
 }
 
@@ -4340,7 +4524,7 @@ mod gguf_tests {
         assert_eq!(model.minimum_resident_memory().wired, 160);
         assert!(model.dialect.is_some());
         let messages = [json!({"role": "user", "content": "a"})];
-        assert_eq!(model.chat.transcript(&messages).unwrap(), [0, 1]);
+        assert_eq!(model.chat.transcript(&messages, false).unwrap(), [0, 1]);
 
         let decoder = Decoder::new(model.chat.clone(), |chat| {
             let mut stream = chat.tokenizer.decode_stream(true);
@@ -4351,6 +4535,8 @@ mod gguf_tests {
             chat: model.chat.clone(),
             decoder,
             parser: None,
+            reasoning_prefix_tokens: 0,
+            inkling_controls: None,
             constraint: None,
             stop_rules: StopRules::default(),
             id: "resp_mem".to_owned(),
@@ -5106,4 +5292,95 @@ fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
     ).unwrap();
     assert!(prompt.starts_in_reasoning);
     assert_eq!(prompt.reasoning_prefix, [vesperforge::ernie55_chat::Control::ThinkOpen as u32]);
+}
+
+#[cfg(test)]
+#[test]
+fn tool_call_identifiers_keep_the_full_uuid_and_fit_the_wire_limit() {
+    let first = tool_call_prefix();
+    let second = tool_call_prefix();
+    assert_ne!(first, second);
+    let encoded = first.strip_prefix("call_").unwrap();
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+    assert_eq!(uuid::Uuid::from_slice(&bytes).unwrap().get_version_num(), 4);
+    assert!(format!("{first}_{}", u32::MAX).len() <= 40);
+}
+
+#[cfg(test)]
+#[test]
+fn lora_paths_cannot_probe_outside_the_configured_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("loras");
+    std::fs::create_dir(&root).unwrap();
+    let existing = base.join("outside.safetensors");
+    let missing = base.join("missing.safetensors");
+    std::fs::write(&existing, []).unwrap();
+    std::fs::write(root.join("inside.safetensors"), []).unwrap();
+    std::os::unix::fs::symlink(&existing, root.join("escape.safetensors")).unwrap();
+    std::os::unix::fs::symlink(&missing, root.join("dangling.safetensors")).unwrap();
+
+    let layer = |path: &Path| [MossLoraLayer { path: path.to_str().unwrap().into(), scale: 1.0 }];
+    for path in [&existing, &missing, &root.join("inside.safetensors")] {
+        let error = resolve_lora_layers(&layer(path), None).unwrap_err();
+        assert_eq!(error.message, "LoRA requires a configured lora_dir");
+    }
+    for path in [&existing, &missing, Path::new("escape.safetensors"), Path::new("dangling.safetensors")] {
+        let error = resolve_lora_layers(&layer(path), Some(&root)).unwrap_err();
+        assert_eq!(error.message, "LoRA requires a regular file within lora_dir");
+    }
+    assert!(resolve_lora_layers(&layer(Path::new("../outside.safetensors")), Some(&root)).is_err());
+    let resolved = resolve_lora_layers(&layer(Path::new("inside.safetensors")), Some(&root)).unwrap();
+    assert_eq!(Path::new(&resolved[0].path), root.join("inside.safetensors"));
+}
+
+#[cfg(test)]
+#[test]
+fn dialect_renderer_merges_instructions_and_system_roles_in_order() {
+    struct ByteCodec;
+    impl Codec for ByteCodec {
+        fn encode_text(&self, text: &str) -> Vec<u32> {
+            text.bytes().map(u32::from).collect()
+        }
+        fn decode(&self, tokens: &[u32]) -> String {
+            tokens.iter().filter_map(|&token| u8::try_from(token).ok().map(char::from)).collect()
+        }
+    }
+    let kind = DialectKind::Qwen4;
+    let next = std::cell::Cell::new(300);
+    let ids = ControlIds::resolve(kind, |_| {
+        next.set(next.get() + 1);
+        Some(next.get())
+    }, &[500]).unwrap();
+    let dialect = Dialect::new(kind, ids).unwrap();
+    let mut history = vec![HistoryItem::System("Request instructions".into())];
+    append_history_items(&json!([
+        {"role":"developer","content":"Developer policy"},
+        {"role":"user","content":"Question"},
+        {"role":"system","content":"Later system policy"},
+        {"role":"user","content":"Another question"},
+    ]), &mut history).unwrap();
+    let plan = render_dialect_prompt(&dialect, &history, vec![], &json!(false), true, &ByteCodec).unwrap();
+    let prompt = ByteCodec.decode(&plan.ids);
+    assert!(prompt.contains("Request instructions\n\nDeveloper policy\n\nLater system policy"));
+    assert!(plan.ids.ends_with(&[dialect.ids.think_open, dialect.ids.think_close]));
+    assert!(!plan.starts_in_reasoning);
+}
+
+#[cfg(test)]
+#[test]
+fn inkling_reasoning_usage_counts_unterminated_reasoning_text() {
+    let fixture = inkling2_fixture::session_fixture();
+    let chat = tokenizer::Chat::load(&fixture.0).unwrap();
+    let controls = ControlIds::resolve(
+        DialectKind::Inkling2, |token| chat.tokenizer.token_to_id(token), chat.eos_ids(),
+    ).unwrap();
+    let assistant = controls.role_assistant.unwrap();
+    let text = controls.inkling2.as_ref().unwrap().text;
+    let generated = [
+        assistant, text, 1, controls.tool_close,
+        assistant, controls.think_open, 2, controls.tool_close,
+        assistant, controls.think_open, 3, 4,
+    ];
+    assert_eq!(inkling_reasoning_tokens(&generated, &controls), 3);
 }

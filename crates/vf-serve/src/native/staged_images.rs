@@ -100,7 +100,7 @@ impl StagedImage {
         }
         caps.validate(job).map_err(|err| invalid(err.to_string()))?;
         let (width, height) = job.pixels(&caps).map_err(|err| invalid(err.to_string()))?;
-        let seed = job.seed.unwrap_or(42);
+        let seed = job.seed.unwrap_or_else(crate::random_seed);
         if h3 {
             if options
                 .steps
@@ -453,6 +453,61 @@ mod tests {
             }
         });
         fs::write(path, value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn krea2_preparation_randomizes_omitted_seeds_and_preserves_zero() {
+        use vesperforge::{
+            image_manifest::{Krea2Layout, Krea2Paths, Krea2Variant},
+            protocol::ImageSizeSpec,
+        };
+        let tokenizer = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "model": {"type":"WordLevel","vocab":{"[UNK]":0,"<|im_start|>":1,"<|im_end|>":2},"unk_token":"[UNK]"},
+            "pre_tokenizer": {"type":"Sequence","pretokenizers":[
+                {"type":"Split","pattern":{"String":" "},"behavior":"Removed","invert":false},
+                {"type":"Split","pattern":{"String":"\n"},"behavior":"Isolated","invert":false},
+                {"type":"Punctuation","behavior":"Isolated"}
+            ]}
+        });
+        let model = StagedImage {
+            paths: StagedImagePaths::Krea2(Krea2Paths {
+                transformer: Default::default(),
+                text_encoder: Default::default(),
+                tokenizer: Default::default(),
+                vae: Default::default(),
+                layout: Krea2Layout::Diffusers,
+                variant: Krea2Variant::Turbo,
+            }),
+            disk_fingerprint: None,
+            lora_dir: None,
+            tokenizer: Tokenizer::from_bytes(tokenizer.to_string()).unwrap(),
+            t5_tokenizer: None,
+            memory: Memory::default(),
+        };
+        let mut job = ImageJobSpec::text_to_image("image", "test", ImageSizeSpec::Exact {
+            width: 32,
+            height: 32,
+        });
+        let seed = |job: &ImageJobSpec| {
+            let (_, _, PreparedStaged::Krea2 { options, .. }) =
+                model.prepare(job, &GenerationOptions::default()).unwrap()
+            else {
+                panic!("expected Krea 2 preparation");
+            };
+            options.seed
+        };
+        let first = seed(&job);
+        let second = seed(&job);
+        assert_ne!(first, second);
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        job.seed = Some(0);
+        assert_eq!(seed(&job), 0);
     }
 
     #[test]

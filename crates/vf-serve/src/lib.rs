@@ -17,7 +17,7 @@ mod text_api;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
-    http::{StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -55,7 +55,8 @@ pub struct App {
     handoff_notify: Arc<Notify>,
     next_handoff_id: AtomicU64,
     auth: Option<[u8; 32]>,
-    shutdown: CancellationToken,
+    draining: CancellationToken,
+    abort_inflight: CancellationToken,
     tasks: TaskTracker,
     sockets: Arc<Semaphore>,
     preparations: Arc<Semaphore>,
@@ -130,7 +131,8 @@ impl App {
             next_handoff_id: AtomicU64::new(0),
             store,
             auth: token.map(hash),
-            shutdown: CancellationToken::new(),
+            draining: CancellationToken::new(),
+            abort_inflight: CancellationToken::new(),
             tasks: TaskTracker::new(),
             jobs: Default::default(),
         }))
@@ -161,14 +163,20 @@ impl App {
             .layer(DefaultBodyLimit::max(self.config.max_request_bytes));
         Router::new()
             .merge(api)
-            .route("/healthz", get(|| async { StatusCode::OK }))
+            .route("/health", get(live))
+            .route("/healthz", get(live))
             .route("/readyz", get(ready))
+            .layer(middleware::from_fn_with_state(self.clone(), cors))
             .with_state(self.clone())
     }
 
     pub fn begin_shutdown(&self) {
-        self.shutdown.cancel();
+        self.draining.cancel();
         self.tasks.close();
+    }
+
+    pub fn abort_token(&self) -> CancellationToken {
+        self.abort_inflight.clone()
     }
 
     pub async fn drained(&self) {
@@ -182,7 +190,7 @@ impl App {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tokio::select! {
-                _ = self.shutdown.cancelled() => break,
+                _ = self.draining.cancelled() => break,
                 _ = tick.tick() => {
                     if let Err(err) = self.store.purge().await { eprintln!("{}", err.code); }
                 }
@@ -223,15 +231,9 @@ impl App {
                     if cancel.is_cancelled() {
                         return Err(Fault::new("request_cancelled", "The image job was cancelled"));
                     }
-                    if self.shutdown.is_cancelled() {
-                        return Err(Fault::new("device_unavailable", "The server is draining"));
-                    }
                     tokio::select! {
                         _ = cancel.cancelled() => {
                             return Err(Fault::new("request_cancelled", "The image job was cancelled"));
-                        }
-                        _ = self.shutdown.cancelled() => {
-                            return Err(Fault::new("device_unavailable", "The server is draining"));
                         }
                         _ = notified => {}
                     }
@@ -298,6 +300,62 @@ fn hash(value: &str) -> [u8; 32] {
     Sha256::digest(value.as_bytes()).into()
 }
 
+fn loopback_origin(origin: &HeaderValue) -> bool {
+    let Ok(uri) = origin.to_str().unwrap_or_default().parse::<Uri>() else {
+        return false;
+    };
+    matches!(uri.scheme_str(), Some("http" | "https"))
+        && uri.host().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+        && uri.path_and_query().is_none_or(|part| part.as_str() == "/")
+}
+
+async fn cors(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let request_origin = req.headers().get(header::ORIGIN);
+    let origin = match request_origin {
+        Some(_) if app.auth.is_some() => Some(HeaderValue::from_static("*")),
+        Some(origin) if loopback_origin(origin) => Some(origin.clone()),
+        Some(_) => {
+            let mut response = StatusCode::FORBIDDEN.into_response();
+            response.headers_mut().append(header::VARY, HeaderValue::from_static("Origin"));
+            return response;
+        }
+        None => None,
+    };
+    let preflight = req.method() == Method::OPTIONS
+        && request_origin.is_some()
+        && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let requested_headers = preflight
+        .then(|| req.headers().get(header::ACCESS_CONTROL_REQUEST_HEADERS).cloned())
+        .flatten();
+    let mut response = if preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let headers = response.headers_mut();
+    headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = origin {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        if preflight {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, HEAD, POST, DELETE, OPTIONS"));
+            headers.append(header::VARY, HeaderValue::from_static("Access-Control-Request-Headers"));
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                requested_headers.unwrap_or_else(|| HeaderValue::from_static("Authorization, Content-Type, Accept")),
+            );
+        } else {
+            headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static("Retry-After, Location"));
+        }
+    }
+    response
+}
+
 async fn authorize(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     if let Some(expected) = app.auth {
         let actual = req
@@ -316,7 +374,7 @@ async fn authorize(State(app): State<Arc<App>>, req: Request, next: Next) -> Res
             return response;
         }
     }
-    if app.shutdown.is_cancelled() {
+    if app.draining.is_cancelled() {
         return Fault::new("device_unavailable", "The server is draining").into_response();
     }
     next.run(req).await
@@ -417,14 +475,17 @@ async fn realtime() -> Fault {
     )
 }
 
+async fn live() -> StatusCode {
+    StatusCode::OK
+}
+
 async fn ready(State(app): State<Arc<App>>) -> StatusCode {
-    if !app.shutdown.is_cancelled()
-        && app.device.ready()
-        && app.store.ready()
-        && (!app.text.models().is_empty()
-            || app.images.available()
-            || !app.device.model_snapshots().is_empty())
-    {
+    let models_ready = if app.device.is_multi_model() {
+        app.device.models_ready()
+    } else {
+        !app.text.models().is_empty() || app.images.available()
+    };
+    if !app.draining.is_cancelled() && app.device.ready() && app.store.ready() && models_ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -501,61 +562,73 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
     )
 }
 
+pub(crate) fn random_seed() -> u64 {
+    loop {
+        let (left, right) = uuid::Uuid::new_v4().as_u64_pair();
+        // The UUID version and variant occupy disjoint bit positions in the two halves.
+        let seed = left ^ right;
+        if seed != 0 {
+            return seed;
+        }
+    }
+}
+
 pub(crate) fn id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
 
 impl Fault {
     pub(crate) fn status(&self) -> StatusCode {
-        match self.code {
-            "invalid_api_key" => StatusCode::UNAUTHORIZED,
-            "lane_limit" | "queue_full" => StatusCode::TOO_MANY_REQUESTS,
-            "memory_pressure"
-            | "device_unavailable"
-            | "storage_unavailable"
-            | "queue_timeout"
-            | "load_timeout"
-            | "estimate_unavailable"
-            | "pinned_budget_exceeded" => StatusCode::SERVICE_UNAVAILABLE,
-            "model_too_large" | "request_too_large_for_model" => StatusCode::UNPROCESSABLE_ENTITY,
-            "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-            "model_not_found"
-            | "previous_response_not_found"
-            | "asset_not_found"
-            | "job_not_found" => StatusCode::NOT_FOUND,
-            "websocket_disabled" | "upgrade_required" => StatusCode::UPGRADE_REQUIRED,
-            "request_cancelled" | "model_busy" | "pinned_capacity" => StatusCode::CONFLICT,
-            "internal_error" | "invalid_asset" => StatusCode::INTERNAL_SERVER_ERROR,
-            "unsupported_realtime" | "unsupported_backend" => StatusCode::NOT_IMPLEMENTED,
-            "model_kind_mismatch" | "unsupported_capability" => StatusCode::BAD_REQUEST,
-            _ => StatusCode::BAD_REQUEST,
-        }
+        fault_status(self.code).unwrap_or(StatusCode::BAD_REQUEST)
     }
+}
+
+fn fault_status(code: &str) -> Option<StatusCode> {
+    Some(match code {
+        "invalid_api_key" => StatusCode::UNAUTHORIZED,
+        "lane_limit" | "queue_full" => StatusCode::TOO_MANY_REQUESTS,
+        "memory_pressure" | "device_unavailable" | "storage_unavailable" | "queue_timeout"
+        | "load_timeout" | "estimate_unavailable" | "pinned_budget_exceeded" => StatusCode::SERVICE_UNAVAILABLE,
+        "model_too_large" | "request_too_large_for_model" => StatusCode::UNPROCESSABLE_ENTITY,
+        "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        "model_not_found" | "previous_response_not_found" | "asset_not_found" | "job_not_found" => StatusCode::NOT_FOUND,
+        "websocket_disabled" | "upgrade_required" => StatusCode::UPGRADE_REQUIRED,
+        "request_cancelled" | "model_busy" | "pinned_capacity" => StatusCode::CONFLICT,
+        "internal_error" | "invalid_asset" | "output_parse_error" | "grammar_violation"
+        | "engine_contract" => StatusCode::INTERNAL_SERVER_ERROR,
+        "unsupported_realtime" | "unsupported_backend" => StatusCode::NOT_IMPLEMENTED,
+        "invalid_request" | "invalid_config" | "context_length_exceeded" | "client_stalled"
+        | "event_credit_exceeded" | "model_kind_mismatch" | "unsupported_capability"
+        | "unsupported_background" | "unsupported_event" | "unsupported_interrupt_mode"
+        | "unsupported_named_stream" | "unsupported_steer" => StatusCode::BAD_REQUEST,
+        _ => return None,
+    })
 }
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        let status = self.status();
-        let kind = if status.is_server_error() {
-            "server_error"
-        } else {
-            "invalid_request_error"
-        };
-        let mut response = (
-            status,
-            Json(json!({"error":{"code":self.code,"message":self.message,"type":kind}})),
-        )
-            .into_response();
-        if matches!(
-            status,
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-        ) {
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, "1".parse().unwrap());
-        }
-        response
+        fault_response(self.code, &self.message, self.status())
     }
+}
+
+fn terminal_fault_response(error: &serde_json::Value) -> Response {
+    let code = error["code"].as_str().unwrap_or_default();
+    let (code, status) = fault_status(code)
+        .map_or(("internal_error", StatusCode::INTERNAL_SERVER_ERROR), |status| (code, status));
+    let message = error["message"].as_str().unwrap_or("The server could not complete the operation");
+    fault_response(code, message, status)
+}
+
+fn fault_response(code: &str, message: &str, status: StatusCode) -> Response {
+    let kind = if status.is_server_error() { "server_error" } else { "invalid_request_error" };
+    let mut response = (
+        status,
+        Json(json!({"error":{"code":code,"message":message,"type":kind}})),
+    ).into_response();
+    if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) {
+        response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
 }
 
 pub(crate) fn json_rejection(error: JsonRejection) -> Fault {
@@ -566,5 +639,20 @@ pub(crate) fn json_rejection(error: JsonRejection) -> Fault {
         )
     } else {
         text_api::invalid("Expected a valid JSON request body")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unauthenticated_cors_recognizes_only_loopback_web_origins() {
+        for origin in ["http://localhost:3000", "http://127.0.0.2", "https://[::1]:8443"] {
+            assert!(loopback_origin(&origin.parse().unwrap()), "{origin}");
+        }
+        for origin in ["https://chat.example.com", "https://localhost.example.com", "null"] {
+            assert!(!loopback_origin(&origin.parse().unwrap()), "{origin}");
+        }
     }
 }

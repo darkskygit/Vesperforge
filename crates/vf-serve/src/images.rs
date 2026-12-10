@@ -366,9 +366,6 @@ async fn submit(
     job: ImageJob,
     cancel: CancellationToken,
 ) -> Result<(String, oneshot::Receiver<Result<Asset>>)> {
-    if app.shutdown.is_cancelled() {
-        return Err(Fault::new("device_unavailable", "The server is draining"));
-    }
     let id = crate::id("img");
     let submitted_at_ms = app.device.elapsed_ms();
     let backend = app.images.clone();
@@ -383,7 +380,9 @@ async fn submit(
         app.device.refresh_image_checkpoint(model.clone()).await?;
     }
     let input = job.clone();
+    let tracked = app.tasks.token();
     let prepared = tokio::task::spawn_blocking(move || {
+        let _tracked = tracked;
         let _admission = admission;
         backend.prepare_on_device(input)
     })
@@ -795,7 +794,9 @@ fn normalize(app: &App, value: Value, route: Route) -> Result<ImageJob> {
         )
         .map_err(|_| invalid("Invalid post_processors"))?
         .unwrap_or_default(),
-        seed: serde_json::from_value(value["seed"].clone()).map_err(|_| invalid("Invalid seed"))?,
+        seed: Some(serde_json::from_value::<Option<u64>>(value["seed"].clone())
+            .map_err(|_| invalid("Invalid seed"))?
+            .unwrap_or_else(crate::random_seed)),
         options: serde_json::from_value(value)
             .map_err(|_| invalid("Invalid steps, cfg or sampler"))?,
     })
@@ -809,7 +810,7 @@ async fn synchronous(app: Arc<App>, req: Request, route: Route) -> Result<Respon
         _ => return Err(invalid("Unsupported response_format")),
     };
     let job = normalize(&app, value, route)?;
-    let guard = CancelOnDrop(app.shutdown.child_token());
+    let guard = CancelOnDrop(app.abort_inflight.child_token());
     let (id, output) = submit(app, job, guard.0.clone()).await?;
     let asset = output.await.map_err(|_| Fault::internal())??;
     let item = if as_url {
@@ -834,7 +835,7 @@ pub(crate) async fn upscale(State(app): State<Arc<App>>, req: Request) -> Result
 
 pub(crate) async fn create(State(app): State<Arc<App>>, req: Request) -> Result<Response> {
     let job = normalize(&app, read_payload(&app, req, Route::Job).await?, Route::Job)?;
-    let (id, _) = submit(app.clone(), job, app.shutdown.child_token()).await?;
+    let (id, _) = submit(app.clone(), job, app.abort_inflight.child_token()).await?;
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, format!("/vf/v1/image-jobs/{id}"))],

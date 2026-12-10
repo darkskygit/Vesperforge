@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc, time::Duration};
 
 use vf_serve::{
     App,
@@ -165,54 +165,114 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await
     .map_err(fault)?;
-    let outcome: std::result::Result<(), Box<dyn std::error::Error>> = async {
-        let maintenance = {
-            let app = app.clone();
-            tokio::spawn(async move { app.maintenance().await })
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    eprintln!("Listening on {}", listener.local_addr()?);
+    let maintenance = {
+        let app = app.clone();
+        tokio::spawn(async move { app.maintenance().await })
+    };
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app.router()).with_graceful_shutdown(async {
+        let _ = stop_rx.await;
+    });
+    let mut served = Box::pin(std::future::IntoFuture::into_future(server));
+    let early = tokio::select! {
+        result = &mut served => Some(result),
+        _ = termination_signal(&mut term, &mut interrupt) => None,
+    };
+    app.begin_shutdown();
+    let _ = stop_tx.send(());
+    let abort = app.abort_token();
+    let cleanup = async move {
+        let server_result = match early {
+            Some(result) => result,
+            None => served.as_mut().await,
         };
-        let listener = tokio::net::TcpListener::bind(listen).await?;
-        eprintln!("Listening on {}", listener.local_addr()?);
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-        let server = axum::serve(listener, app.router()).with_graceful_shutdown(async {
-            let _ = stop_rx.await;
-        });
-        let served = std::future::IntoFuture::into_future(server);
-        tokio::pin!(served);
-        let early = tokio::select! {
-            result = &mut served => Some(result),
-            _ = term.recv() => None,
-            _ = interrupt.recv() => None,
-        };
-        app.begin_shutdown();
-        let _ = stop_tx.send(());
-        match early {
-            Some(result) => {
-                let _ = tokio::time::timeout(drain, async {
-                    let _ = tokio::join!(app.drained(), maintenance);
-                })
-                .await;
-                result?;
-            }
-            None => {
-                tokio::time::timeout(drain, async {
-                    let (result, _, _) = tokio::join!(served, app.drained(), maintenance);
-                    result
-                })
-                .await
-                .map_err(|_| "Graceful shutdown timed out")??;
-            }
-        }
+        drop(served);
+        app.drained().await;
+        maintenance.await?;
+        let app = Arc::try_unwrap(app).map_err(|_| "Server work remained after draining")?;
+        // Device teardown may wait for an unfinished model load. Keep signals and the
+        // deadline active until that thread has joined and the MLX limits are restored.
+        tokio::task::spawn_blocking(move || {
+            drop(app);
+            arbiter.restore_initial().map_err(std::io::Error::other)
+        }).await??;
+        server_result?;
         Ok(())
+    };
+    match finish_drain(drain, cleanup, termination_signal(&mut term, &mut interrupt)).await {
+        Drain::Finished(result) => result,
+        Drain::Deadline => {
+            abort.cancel();
+            eprintln!("Graceful shutdown timed out");
+            std::process::exit(1);
+        }
+        Drain::SecondSignal(signal) => {
+            abort.cancel();
+            std::process::exit(128 + signal);
+        }
     }
-    .await;
-    drop(app);
-    let _ = arbiter.restore_initial();
-    outcome
+}
+
+async fn termination_signal(
+    term: &mut tokio::signal::unix::Signal,
+    interrupt: &mut tokio::signal::unix::Signal,
+) -> i32 {
+    tokio::select! {
+        _ = term.recv() => libc::SIGTERM,
+        _ = interrupt.recv() => libc::SIGINT,
+    }
+}
+
+enum Drain<T> {
+    Finished(T),
+    Deadline,
+    SecondSignal(i32),
+}
+
+async fn finish_drain<T>(
+    limit: Duration,
+    cleanup: impl Future<Output = T>,
+    second_signal: impl Future<Output = i32>,
+) -> Drain<T> {
+    tokio::select! {
+        biased;
+        signal = second_signal => Drain::SecondSignal(signal),
+        _ = tokio::time::sleep(limit) => Drain::Deadline,
+        result = cleanup => Drain::Finished(result),
+    }
 }
 
 fn fault(error: Fault) -> std::io::Error {
     std::io::Error::other(format!("{}: {}", error.code, error.message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn drain_waits_for_cleanup_within_the_deadline() {
+        assert!(matches!(
+            finish_drain(Duration::from_secs(30), ready(42), pending()).await,
+            Drain::Finished(42)
+        ));
+    }
+
+    #[tokio::test]
+    async fn drain_ends_on_a_second_signal_or_at_the_deadline() {
+        assert!(matches!(
+            finish_drain(Duration::from_secs(30), pending::<()>(), ready(libc::SIGINT)).await,
+            Drain::SecondSignal(libc::SIGINT)
+        ));
+        assert!(matches!(
+            finish_drain(Duration::ZERO, pending::<()>(), pending()).await,
+            Drain::Deadline
+        ));
+    }
 }

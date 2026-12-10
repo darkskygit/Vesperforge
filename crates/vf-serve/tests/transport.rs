@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -47,6 +47,10 @@ struct Mock {
     captured_schema: Mutex<Option<String>>,
     trace: Mutex<Vec<&'static str>>,
     scopes: Mutex<Vec<ContextScope>>,
+    sampling_requests: Mutex<Vec<(u64, Option<u32>, Value, Value)>>,
+    image_seeds: Mutex<Vec<Option<u64>>>,
+    terminal_fault: Mutex<Option<Fault>>,
+    numeric_effort: AtomicBool,
 }
 
 struct Backend(Arc<Mock>);
@@ -68,7 +72,17 @@ impl TextEngineBackend for Backend {
         }]
     }
 
+    fn supports_numeric_reasoning_effort(&self, _: &str) -> bool {
+        self.0.numeric_effort.load(Ordering::Relaxed)
+    }
+
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        self.0.sampling_requests.lock().unwrap().push((
+            request.sampling.seed,
+            request.sampling.top_k,
+            request.reasoning.clone(),
+            request.input.clone(),
+        ));
         let array = request.input.as_array();
         let input = request.input.as_str().unwrap_or_default().to_owned();
         let has_image = array.is_some_and(|items| {
@@ -101,7 +115,7 @@ impl TextEngineBackend for Backend {
         Ok(PreparedText {
             lane: LaneSpec {
                 open: SessionOpen {
-                    prompt: vec![1; 10],
+                    prompt: vec![1; if input == "over context" { 1_048_577 } else { 10 }],
                     context: None,
                     stop_ids: Vec::new(),
                     mode: PrecisionMode::Auto,
@@ -109,7 +123,7 @@ impl TextEngineBackend for Backend {
                     mtp: false,
                     snapshots: None,
                 },
-                readout: Readout { spec: request.sampling, mask: None },
+                readout: Readout { spec: request.sampling.clone(), mask: None },
                 limit: if request.generate { 1000 } else { 0 },
             },
             budget: LaneBudget { base: 5, per_token: 0, step_tokens: 16, max_tokens: 1010, deepseek41: None },
@@ -123,6 +137,7 @@ impl TextEngineBackend for Backend {
                 schema,
                 generate: request.generate,
                 calls,
+                limit: request.sampling.max_output_tokens,
             }),
         })
     }
@@ -138,6 +153,7 @@ struct TextFixture {
     generate: bool,
     schema: bool,
     has_image: bool,
+    limit: Option<u64>,
 }
 
 fn end(output_tokens: u64) -> E {
@@ -154,7 +170,17 @@ fn end(output_tokens: u64) -> E {
 }
 
 impl TextRun for TextFixture {
+    fn reasoning_tokens(&self, replay: &[ReplaySeg]) -> u64 {
+        replay.iter()
+            .filter(|segment| segment.kind == ReplaySegKind::Reasoning)
+            .map(|segment| segment.token_ids.len().saturating_sub(1) as u64)
+            .sum()
+    }
+
     fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+        if let Some(fault) = self.mock.terminal_fault.lock().unwrap().take() {
+            return Err(fault);
+        }
         self.advance()
     }
 
@@ -204,6 +230,18 @@ impl TextFixture {
             }]));
         }
         if self.calls != 0 {
+            let mut terminal = end(12);
+            if let E::Completed { replay_segments, stop_reason, output_tokens, .. } = &mut terminal {
+                replay_segments.push(ReplaySeg {
+                    kind: ReplaySegKind::Reasoning,
+                    token_ids: vec![111, 4, 5],
+                    item_hash: [3; 32],
+                });
+                if self.limit == Some(4) {
+                    *stop_reason = StopReason::MaxOutputTokens;
+                    *output_tokens = 4;
+                }
+            }
             return match self.step {
                 2 => Ok(TextStep::Decode(
                     std::iter::once(E::ReasoningDelta {
@@ -217,6 +255,10 @@ impl TextFixture {
                     }))
                     .collect(),
                 )),
+                3 if self.limit == Some(4) => Ok(TextStep::Finished {
+                    events: vec![E::ToolCallArgsDelta { item_index: 1, call_id: "call_1".into(), delta: "{".into() }],
+                    terminal,
+                }),
                 3 => Ok(TextStep::Decode(
                     (1..=self.calls)
                         .map(|i| E::ToolCallArgsDelta {
@@ -245,7 +287,7 @@ impl TextFixture {
                             arguments_json: format!("{{\"x\":{i}}}"),
                         })
                         .collect(),
-                    terminal: end(12),
+                    terminal,
                 }),
             };
         }
@@ -270,8 +312,9 @@ impl ImageEngineBackend for Backend {
     fn prepare(&self, request: ImageJob) -> Result<Prepared<dyn ImageRun>> {
         let groups = match request {
             ImageJob::Generate {
-                prompt, base, mask, ..
+                prompt, base, mask, seed, ..
             } => {
+                self.0.image_seeds.lock().unwrap().push(seed);
                 if prompt == "edit" {
                     assert_eq!(base.as_deref(), Some("data:image/png;base64,AAEC"));
                     assert_eq!(mask.as_deref(), Some("data:image/png;base64,AwQF"));
@@ -338,6 +381,10 @@ impl Harness {
     }
 
     async fn start_budget(websocket: bool, available: u64, budget: DualGateBudget) -> Self {
+        Self::start_device(websocket, available, budget, support::Mock::new().0).await
+    }
+
+    async fn start_device(websocket: bool, available: u64, budget: DualGateBudget, device: support::Mock) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
             database: dir.path().join("test.db"),
@@ -352,7 +399,7 @@ impl Harness {
             Memory::default(),
             Memory::default(),
             TextOptions { stall_limit: Duration::from_secs(30) },
-            || Ok(Box::new(support::Mock::new().0)),
+            || Ok(Box::new(device)),
         )
         .unwrap();
         let backend = Arc::new(Backend(mock.clone()));
@@ -1060,4 +1107,252 @@ async fn admission_checks_wired_and_process_caps_and_releases_saturated_lanes() 
             .await["status"],
         "completed"
     );
+}
+
+#[tokio::test]
+async fn cors_preflight_bypasses_bearer_without_unprotecting_requests() {
+    let h = Harness::start(true, 1000).await;
+    let url = format!("{}/v1/chat/completions", h.base);
+    let origin = "https://chat.example.com";
+    let preflight = h.client.request(reqwest::Method::OPTIONS, &url)
+        .header("Origin", origin)
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Headers", "Content-Type, Authorization, X-Stainless-Retry-Count")
+        .send().await.unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(preflight.headers()["access-control-allow-origin"], "*");
+    assert!(preflight.headers()["access-control-allow-methods"].to_str().unwrap().contains("POST"));
+    assert_eq!(preflight.headers()["access-control-allow-headers"], "Content-Type, Authorization, X-Stainless-Retry-Count");
+
+    let unauthorized = h.client.post(&url).header("Origin", origin).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthorized.headers()["access-control-allow-origin"], "*");
+    assert_eq!(h.client.get(format!("{}/health", h.base)).send().await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn chat_keeps_reasoning_history_and_passes_sampling_controls() {
+    let h = Harness::start(true, 1000).await;
+    let messages = json!([
+        {"role":"user","content":"Question"},
+        {"role":"assistant","content":null,"reasoning_content":"Prior reasoning",
+            "tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"call_1","content":"Tool result"}
+    ]);
+    for fields in [
+        json!({"reasoning_effort":"high","seed":0}),
+        json!({"chat_template_kwargs":{"enable_thinking":true},"seed":0}),
+        json!({"reasoning_effort":"high","enable_thinking":false}),
+        json!({"enable_thinking":true}),
+    ] {
+        let mut request = json!({"model":"fixture","messages":messages,"temperature":0.8,"top_k":17});
+        request.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        h.value("/v1/chat/completions", request).await;
+    }
+    h.value("/v1/responses", json!({"model":"fixture","input":"test","temperature":0.8,"top_k":23,"seed":47})).await;
+    let requests = h.mock.sampling_requests.lock().unwrap();
+    assert_eq!((requests[0].0, requests[1].0), (0, 0));
+    assert_ne!(requests[2].0, 0);
+    assert_ne!(requests[3].0, 0);
+    assert_ne!(requests[2].0, requests[3].0);
+    assert_eq!((requests[4].0, requests[4].1), (47, Some(23)));
+    for (request, reasoning) in requests.iter().zip([json!({"effort":"high"}), json!(true), json!({"effort":"none"}), json!(true)]) {
+        assert_eq!(request.1, Some(17));
+        assert_eq!(request.2, reasoning);
+        assert_eq!(request.3[1]["content"][0]["text"], "Prior reasoning");
+        assert_eq!(request.3[2]["type"], "function_call");
+        assert_eq!(request.3[3]["type"], "function_call_output");
+    }
+}
+
+#[tokio::test]
+async fn image_generation_seeds_omitted_requests_and_keeps_explicit_values() {
+    let h = Harness::start(true, 1000).await;
+    for seed in [Value::Null, Value::Null, json!(0), json!(0)] {
+        h.value("/v1/images/generations", json!({"model":"fixture","prompt":"test","seed":seed})).await;
+    }
+    let seeds = h.mock.image_seeds.lock().unwrap();
+    assert_ne!(seeds[0], Some(0));
+    assert_ne!(seeds[1], Some(0));
+    assert_ne!(seeds[0], seeds[1]);
+    assert_eq!(seeds[2..], [Some(0), Some(0)]);
+    assert!(seeds.iter().all(Option::is_some));
+}
+
+#[tokio::test]
+async fn partial_tool_calls_finish_for_length_with_reasoning_usage() {
+    let h = Harness::start(true, 1000).await;
+    let mut chat = json!({"model":"fixture","max_tokens":4,"messages":[{"role":"user","content":"test"}],
+        "tools":[{"type":"function","function":{"name":"fn_1"}}],"stream_options":{"include_usage":true}});
+    let body = h.value("/v1/chat/completions", chat.clone()).await;
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
+    assert_eq!(body["choices"][0]["message"]["reasoning_content"], "consider");
+    assert!(body["choices"][0]["message"]["tool_calls"].is_null());
+    assert_eq!(body["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+
+    chat["stream"] = json!(true);
+    let response = h.post("/v1/chat/completions").json(&chat).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    let chunks = data_events(&body);
+    assert!(body.contains("data: [DONE]"));
+    assert!(chunks.iter().any(|chunk| chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == "{"));
+    assert!(chunks.iter().any(|chunk| chunk["choices"][0]["finish_reason"] == "length"));
+    assert_eq!(chunks.last().unwrap()["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+
+    let response = h.value("/v1/responses", json!({"model":"fixture","input":"test","max_output_tokens":4,
+        "tools":[{"type":"function","name":"fn_1"}],"store":false})).await;
+    assert_eq!(response["status"], "incomplete");
+    assert_eq!(response["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(response["usage"]["output_tokens_details"]["reasoning_tokens"], 2);
+}
+
+#[tokio::test]
+async fn oversized_model_input_returns_openai_error_before_streaming() {
+    let h = Harness::start(true, 1000).await;
+    for (path, request) in [
+        ("/v1/responses", json!({"model":"fixture","input":"over context","stream":true})),
+        ("/v1/chat/completions", json!({"model":"fixture","messages":[{"role":"user","content":"test"}],"max_tokens":1_048_577})),
+    ] {
+        let response = h.post(path).json(&request).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "context_length_exceeded");
+    }
+}
+
+#[tokio::test]
+async fn drain_refuses_new_work_and_allows_an_inflight_stream_to_finish() {
+    let (device, probe) = support::Mock::with(Some(support::Hold::Open), None);
+    let h = Harness::start_device(true, 1000, DualGateBudget {
+        metal_cap_bytes: 64, policy_cap_bytes: 100, os_reserve_bytes: 10, max_active_lanes: 8,
+    }, device).await;
+    let mut idle = h.ws().await;
+    let stream = h.post("/v1/responses").json(&json!({"model":"fixture","input":"test","stream":true,"store":false}))
+        .send().await.unwrap();
+    // The existing stream holds a lane before admission is closed.
+    until(|| probe.gate.reached()).await;
+    h.app.begin_shutdown();
+    let rejected = h.post("/v1/responses").json(&json!({"model":"fixture","input":"new"})).send().await;
+    probe.gate.open();
+    assert_eq!(rejected.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(h.get("/readyz").send().await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(h.get("/health").send().await.unwrap().status(), StatusCode::OK);
+    assert!(matches!(idle.next().await, Some(Ok(Message::Close(_)))));
+    assert!(stream.text().await.unwrap().contains("event: response.completed"));
+    h.app.drained().await;
+}
+
+#[tokio::test]
+async fn websocket_drain_rejects_the_waiting_request_after_the_active_turn() {
+    struct ReleaseGate(Arc<support::Gate>);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    let (device, probe) = support::Mock::with(Some(support::Hold::Open), None);
+    let h = Harness::start_device(true, 1000, DualGateBudget {
+        metal_cap_bytes: 64, policy_cap_bytes: 100, os_reserve_bytes: 10, max_active_lanes: 8,
+    }, device).await;
+    let gate = ReleaseGate(probe.gate.clone());
+    let mut socket = h.ws().await;
+    ws_send(&mut socket, json!({
+        "type":"response.create","model":"fixture","store":false,"input":"active"
+    })).await;
+    let active_id = ws_next(&mut socket).await["response"]["id"].clone();
+    until(|| probe.gate.reached()).await;
+    ws_send(&mut socket, json!({
+        "type":"response.create","model":"fixture","store":false,"input":"queued","generate":false
+    })).await;
+    // The following message is processed only after the request ahead of it enters the FIFO.
+    ws_send(&mut socket, json!({"type":"response.steer"})).await;
+    assert_eq!(ws_terminal(&mut socket).await["error"]["code"], "unsupported_steer");
+    h.app.begin_shutdown();
+    drop(gate);
+
+    let completed = ws_terminal(&mut socket).await;
+    assert_eq!(completed["type"], "response.completed");
+    assert_eq!(completed["response"]["id"], active_id);
+    let rejected = ws_terminal(&mut socket).await;
+    assert_eq!(rejected["error"]["code"], "device_unavailable");
+    assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    assert_eq!(h.mock.sampling_requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn non_streaming_chat_failure_uses_http_status_and_preserves_the_backend_message() {
+    let h = Harness::start(true, 1000).await;
+    let request = json!({"model":"fixture","messages":[{"role":"user","content":"test"}]});
+    for (backend_code, code, status, kind, retry) in [
+        ("memory_pressure", "memory_pressure", StatusCode::SERVICE_UNAVAILABLE, "server_error", Some("1")),
+        ("context_length_exceeded", "context_length_exceeded", StatusCode::BAD_REQUEST, "invalid_request_error", None),
+        ("output_parse_error", "output_parse_error", StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+        ("fixture_unknown", "internal_error", StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+    ] {
+        let message = "The fixture failed before generating a token";
+        *h.mock.terminal_fault.lock().unwrap() = Some(Fault::new(backend_code, message));
+        let response = h.post("/v1/chat/completions").json(&request).send().await.unwrap();
+        assert_eq!(response.status(), status, "{backend_code}");
+        assert_eq!(response.headers().get("retry-after").map(|value| value.to_str().unwrap()), retry);
+        assert_eq!(response.json::<Value>().await.unwrap(), json!({
+            "error":{"code":code,"message":message,"type":kind}
+        }));
+    }
+}
+
+#[tokio::test]
+async fn non_streaming_responses_returns_failed_objects_except_for_context_overflow() {
+    let h = Harness::start(true, 1000).await;
+    let request = json!({"model":"fixture","input":"test"});
+    let message = "The fixture failed before generating a token";
+    for code in ["memory_pressure", "internal_error"] {
+        *h.mock.terminal_fault.lock().unwrap() = Some(Fault::new(code, message));
+        let response = h.post("/v1/responses").json(&request).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{code}");
+        assert!(!response.headers().contains_key("retry-after"));
+        let body = response.json::<Value>().await.unwrap();
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["error"], json!({"code":code,"message":message}));
+        assert_eq!(body["usage"]["output_tokens"], 0);
+    }
+
+    let code = "context_length_exceeded";
+    *h.mock.terminal_fault.lock().unwrap() = Some(Fault::new(code, message));
+    let response = h.post("/v1/responses").json(&request).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.json::<Value>().await.unwrap(), json!({
+        "error":{"code":code,"message":message,"type":"invalid_request_error"}
+    }));
+}
+
+#[tokio::test]
+async fn both_apis_validate_reasoning_efforts_against_backend_capabilities() {
+    let h = Harness::start(true, 1000).await;
+    for (path, request) in [
+        ("/v1/responses", json!({"model":"fixture","input":"test","reasoning":{"effort":"disabled"}})),
+        ("/v1/responses", json!({"model":"fixture","input":"test","reasoning":{"effort":"50"}})),
+        ("/v1/chat/completions", json!({"model":"fixture","messages":[{"role":"user","content":"test"}],
+            "reasoning":{"effort":"disabled"}})),
+        ("/v1/chat/completions", json!({"model":"fixture","messages":[{"role":"user","content":"test"}],
+            "reasoning_effort":"disabled"})),
+    ] {
+        let response = h.post(path).json(&request).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], "Unsupported reasoning_effort");
+    }
+    assert!(h.mock.sampling_requests.lock().unwrap().is_empty());
+
+    h.mock.numeric_effort.store(true, Ordering::Relaxed);
+    h.value("/v1/responses", json!({"model":"fixture","input":"test","reasoning":{"effort":"1"}})).await;
+    h.value("/v1/chat/completions", json!({"model":"fixture","messages":[{"role":"user","content":"test"}],
+        "reasoning_effort":"100"})).await;
+    let response = h.post("/v1/responses")
+        .json(&json!({"model":"fixture","input":"test","reasoning":{"effort":"101"}}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let prepared = h.mock.sampling_requests.lock().unwrap();
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(prepared[0].2["effort"], "1");
+    assert_eq!(prepared[1].2["effort"], "100");
 }

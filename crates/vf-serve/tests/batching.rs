@@ -773,7 +773,7 @@ fn startup_rejects_before_loading_when_minimum_resident_exceeds_headroom() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shutdown_ends_every_lane_with_a_terminal_event() {
+async fn shutdown_cancellation_ends_every_lane_with_a_terminal_event() {
     let h = Harness::start(None, None).await;
     let mut streams = Vec::new();
     for tag in 1..=16 {
@@ -781,6 +781,7 @@ async fn shutdown_ends_every_lane_with_a_terminal_event() {
     }
     until(|| h.probe.open_lanes() == 16).await;
     h.app.begin_shutdown();
+    h.app.abort_token().cancel();
     for stream in streams {
         let body = stream.text().await.unwrap();
         assert!(body.contains("\"response.incomplete\""), "{}", &body[body.len().saturating_sub(400)..]);

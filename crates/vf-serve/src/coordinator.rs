@@ -517,6 +517,7 @@ pub struct TextOptions {
 }
 
 pub struct Coordinator {
+    preload_models: Vec<String>,
     shared: Arc<Shared>,
     tx: Option<mpsc::Sender<Submission>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -582,6 +583,8 @@ impl Coordinator {
         let engine = AdmissionEngine::new(admission_config, registry)
             .map_err(|fault| std::io::Error::other(format!("{}: {}", fault.code, fault.message)))?;
         let initial_snapshots = engine.snapshots();
+        let preload_models = engine.registry().specs().filter(|spec| spec.preload)
+            .map(|spec| spec.id.clone()).collect();
         let shared = Arc::new(Shared {
             budget,
             available: Box::new(available),
@@ -614,6 +617,7 @@ impl Coordinator {
                 }
             })?;
         Ok(Self {
+            preload_models,
             shared,
             tx: Some(tx),
             handle: Some(handle),
@@ -715,6 +719,7 @@ impl Coordinator {
             })?;
         match ready.recv() {
             Ok(Ok(())) => Ok(Self {
+                preload_models: Vec::new(),
                 shared,
                 tx: Some(tx),
                 handle: Some(handle),
@@ -739,6 +744,16 @@ impl Coordinator {
 
     pub fn model_snapshots(&self) -> Vec<ModelSnapshot> {
         self.shared.snapshots.read().unwrap().clone()
+    }
+
+    pub(crate) fn models_ready(&self) -> bool {
+        let snapshots = self.shared.snapshots.read().unwrap();
+        snapshots.iter().any(|snapshot| snapshot.state != "failed_permanent")
+            && self.preload_models.iter().all(|id| {
+                snapshots.iter().any(|snapshot| {
+                    snapshot.id == *id && snapshot.load_count > 0 && snapshot.state != "failed_permanent"
+                })
+            })
     }
 
     pub fn resident_memory(&self) -> Memory {

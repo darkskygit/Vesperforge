@@ -51,6 +51,7 @@ pub(crate) struct Create {
     max_output_tokens: Option<u64>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    top_k: Option<u32>,
     seed: Option<u64>,
     #[serde(default)]
     reasoning: Value,
@@ -94,12 +95,17 @@ fn contract(format: &Value) -> Result<OutputContract> {
 
 type Credited = (SemanticEvent, OwnedSemaphorePermit);
 
+struct Terminal {
+    event: SemanticEvent,
+    reasoning_tokens: u64,
+}
+
 /// The transport side of one text response: its event queue under byte credit, its
 /// terminal slot and its cancellation.
 struct Link {
     cancel: CancellationToken,
     events: mpsc::Sender<Credited>,
-    terminal: Option<oneshot::Sender<SemanticEvent>>,
+    terminal: Option<oneshot::Sender<Terminal>>,
     bytes: Arc<Semaphore>,
     max_bytes: usize,
     pending: VecDeque<(SemanticEvent, u32)>,
@@ -134,9 +140,9 @@ impl Link {
         }
     }
 
-    fn finish(&mut self, event: SemanticEvent) {
+    fn finish(&mut self, event: SemanticEvent, reasoning_tokens: u64) {
         if let Some(tx) = self.terminal.take() {
-            let _ = tx.send(event);
+            let _ = tx.send(Terminal { event, reasoning_tokens });
         }
     }
 
@@ -187,7 +193,7 @@ pub(crate) struct TextLane {
 
 impl TextLane {
     pub(crate) fn reject(mut self, fault: Fault) {
-        self.link.finish(failed(fault));
+        self.link.finish(failed(fault), 0);
     }
 }
 
@@ -282,7 +288,7 @@ impl TextBatch {
                 };
                 self.hosts.insert(id, host);
             }
-            Err(error) => link.finish(failed(text_fault(error))),
+            Err(error) => link.finish(failed(text_fault(error)), 0),
         }
         evicted
     }
@@ -337,7 +343,7 @@ impl TextBatch {
                     eprintln!("vesperforge-serve: text lane failed: {error}");
                     if let Some(mut host) = self.hosts.remove(&lane) {
                         host.run.interrupt();
-                        host.link.finish(failed(text_fault(error)));
+                        host.link.finish(failed(text_fault(error)), 0);
                         if let Some(cohort) = self.engine.take_retained_cohort(lane).or(host.retained_cohort) {
                             self.retained_leases.entry(cohort).or_default().push(host.lease);
                         } else if self.engine.take_retired(lane) || host.retired_state {
@@ -499,7 +505,11 @@ impl TextBatch {
         let retained = self.engine.release(id);
         let retired = self.engine.take_retired(id);
         if let Some(mut host) = self.hosts.remove(&id) {
-            host.link.finish(terminal);
+            let reasoning_tokens = match &terminal {
+                SemanticEvent::Completed { replay_segments, .. } => host.run.reasoning_tokens(replay_segments),
+                _ => 0,
+            };
+            host.link.finish(terminal, reasoning_tokens);
             if let Some(cohort) = retained.or(host.retained_cohort) {
                 self.retained_leases.entry(cohort).or_default().push(host.lease);
             } else if retired || host.retired_state {
@@ -516,7 +526,7 @@ impl TextBatch {
 
 fn text_fault(error: vesperforge::text::TextError) -> Fault {
     match error.kind() {
-        vesperforge::text::TextErrorKind::ContextLimit => Fault::new("context_limit", error.to_string()),
+        vesperforge::text::TextErrorKind::ContextLimit => Fault::new("context_length_exceeded", error.to_string()),
         vesperforge::text::TextErrorKind::Other => unavailable(),
     }
 }
@@ -586,11 +596,24 @@ pub(crate) struct Execution {
     weights_digest: Option<String>,
     input: Value,
     events: mpsc::Receiver<Credited>,
-    terminal: oneshot::Receiver<SemanticEvent>,
+    terminal: oneshot::Receiver<Terminal>,
     cancel: CancelOnDrop,
     previous_ephemeral: Option<Arc<Ephemeral>>,
     history_bytes: usize,
     scope: Option<Arc<crate::EphemeralScope>>,
+}
+
+fn validate_reasoning_effort(app: &App, model: &str, effort: &Value) -> Result<()> {
+    if effort.is_null()
+        || effort.as_str().is_some_and(|effort| {
+            matches!(effort, "none" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+                || effort.parse::<u8>().is_ok_and(|budget| (1..=100).contains(&budget))
+                    && app.text.supports_numeric_reasoning_effort(model)
+        })
+    {
+        return Ok(());
+    }
+    Err(invalid("Unsupported reasoning_effort"))
 }
 
 pub(crate) async fn start(
@@ -600,6 +623,7 @@ pub(crate) async fn start(
     token: CancellationToken,
     socket_scope: Option<Arc<crate::EphemeralScope>>,
 ) -> Result<Execution> {
+    validate_reasoning_effort(&app, &request.model, &request.reasoning["effort"])?;
     let guard = CancelOnDrop(token.clone());
     // Phase A: acquire a short-lived preparation permit asynchronously so requests wait
     // instead of failing early, then release it before Phase B model loading/queueing.
@@ -660,19 +684,24 @@ pub(crate) async fn start(
     if !request.input.is_string() && !request.input.is_array() {
         return Err(invalid("input must be text or a list of items"));
     }
-    if request
-        .max_output_tokens
-        .is_some_and(|n| n == 0 || n > model.max_position_embeddings)
-    {
-        return Err(invalid(
-            "max_output_tokens must be within the model context window",
-        ));
+    if request.max_output_tokens == Some(0) {
+        return Err(invalid("max_output_tokens must be positive"));
+    }
+    if request.max_output_tokens.is_some_and(|n| n > model.max_position_embeddings) {
+        return Err(crate::backend::context_length_exceeded());
     }
     let sampling = SamplingSpec {
         temperature: request.temperature.unwrap_or(0.0),
         top_p: request.top_p.unwrap_or(1.0),
+        top_k: request.top_k,
         max_output_tokens: request.max_output_tokens,
-        seed: request.seed.unwrap_or(42),
+        seed: request.seed.unwrap_or_else(|| {
+            if request.temperature.unwrap_or_default() > 0.0 {
+                crate::random_seed()
+            } else {
+                SamplingSpec::default().seed
+            }
+        }),
         contract: contract(&request.text["format"])?,
         ..SamplingSpec::default()
     };
@@ -736,6 +765,7 @@ pub(crate) async fn start(
     let ctx_scope = scope
         .as_ref()
         .map_or(ContextScope::Durable, |scope| scope.1.clone());
+    let max_context = model.max_position_embeddings;
     let core_request = TextRequest {
         scope: ctx_scope.clone(),
         context_store: app.context_store.clone(),
@@ -752,7 +782,9 @@ pub(crate) async fn start(
         generate: request.generate,
     };
     let backend = app.text.clone();
+    let tracked = app.tasks.token();
     let (mut prepared, reprepare) = tokio::task::spawn_blocking(move || {
+        let _tracked = tracked;
         let _admission = admission;
         if revision.is_some() {
             let prepared = backend.prepare_retained(&core_request)?;
@@ -765,6 +797,9 @@ pub(crate) async fn start(
     })
     .await
     .map_err(|_| Fault::internal())??;
+    if prepared.lane.open.prompt.len() as u64 > max_context {
+        return Err(crate::backend::context_length_exceeded());
+    }
     // Phase A preparation permit is now released before Phase B queueing or model loading.
     if token.is_cancelled() {
         return Err(Fault::new("request_cancelled", "The request was cancelled"));
@@ -803,9 +838,16 @@ pub(crate) async fn start(
         && prepared.run.checkpoint_revision() != app.text.checkpoint_revision(&model_id)
     {
         let backend = app.text.clone();
-        prepared = tokio::task::spawn_blocking(move || backend.prepare(core_request))
+        let tracked = app.tasks.token();
+        prepared = tokio::task::spawn_blocking(move || {
+            let _tracked = tracked;
+            backend.prepare(core_request)
+        })
             .await
             .map_err(|_| Fault::internal())??;
+        if prepared.lane.open.prompt.len() as u64 > max_context {
+            return Err(crate::backend::context_length_exceeded());
+        }
         reserved = prepared
             .budget
             .reserve(prepared.lane.open.prompt.len() as u64);
@@ -849,7 +891,9 @@ pub(crate) async fn start(
             }
             drained = app.device.drain_retired() => drained?,
         }
+        let tracked = app.tasks.token();
         prepared = tokio::task::spawn_blocking(move || {
+            let _tracked = tracked;
             if let Some(snapshots) = prepared.lane.open.snapshots.as_mut() {
                 snapshots
                     .load_restored()
@@ -921,7 +965,10 @@ impl Execution {
                 }
                 drop(credit);
             }
-            let mut terminal = terminal.await.unwrap_or_else(|_| failed(Fault::internal()));
+            let Terminal { event: mut terminal, reasoning_tokens } = terminal.await.unwrap_or_else(|_| Terminal {
+                event: failed(Fault::internal()),
+                reasoning_tokens: 0,
+            });
             let mut ephemeral = None;
             if let SemanticEvent::Completed { replay_segments, tip_block_key, .. } = &mut terminal {
                 let turn = Turn {
@@ -960,7 +1007,7 @@ impl Execution {
                 };
                 if let Err(error) = result { terminal = failed(error); }
             }
-            for wire in output.finish(terminal) {
+            for wire in output.finish(terminal, reasoning_tokens) {
                 let is_terminal = wire.get("response").is_some();
                 yield Frame { wire, ephemeral: if is_terminal { ephemeral.take() } else { None } };
             }
@@ -1001,8 +1048,9 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
         send.try_send((event, credit)).unwrap();
     }
     drop(send);
+    let stored = matches!(terminal, SemanticEvent::Completed { .. });
     let (send_terminal, terminal_rx) = oneshot::channel();
-    send_terminal.send(terminal).unwrap();
+    assert!(send_terminal.send(Terminal { event: terminal, reasoning_tokens: 0 }).is_ok());
     let response = responses_sse(Execution {
         app: app.clone(),
         request,
@@ -1021,8 +1069,12 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
         .filter_map(|line| line.strip_prefix("data: "))
         .map(|data| serde_json::from_str(data).unwrap())
         .collect();
-    let error = app.store.chain("test".into(), "test".into(), None, 4096).await.unwrap_err();
-    assert_eq!(error.code, "previous_response_not_found");
+    let chain = app.store.chain("test".into(), "test".into(), None, 4096).await;
+    if stored {
+        assert_eq!(chain.unwrap().len(), 1);
+    } else {
+        assert_eq!(chain.unwrap_err().code, "previous_response_not_found");
+    }
     frames
 }
 
@@ -1251,7 +1303,7 @@ impl Projection {
             .collect()
     }
 
-    fn finish(&mut self, terminal: SemanticEvent) -> Vec<Value> {
+    fn finish(&mut self, terminal: SemanticEvent, reasoning_tokens: u64) -> Vec<Value> {
         let mut frames = Vec::new();
         let (status, item_status, output, discard) = match terminal {
             SemanticEvent::Completed {
@@ -1299,7 +1351,7 @@ impl Projection {
         self.response["status"] = json!(status);
         self.response["usage"] = json!({
             "input_tokens":self.input_tokens,"input_tokens_details":{"cached_tokens":self.cached_tokens},
-            "output_tokens":output,"output_tokens_details":{"reasoning_tokens":0},
+            "output_tokens":output,"output_tokens_details":{"reasoning_tokens":if discard { 0 } else { reasoning_tokens }},
             "total_tokens":self.input_tokens.saturating_add(output)
         });
         let response = self.response.clone();
@@ -1317,7 +1369,7 @@ pub(crate) async fn responses(
         return Err(invalid("generate:false requires WebSocket transport"));
     }
     let streaming = request.stream;
-    let execution = start(app.clone(), request, None, app.shutdown.child_token(), None).await?;
+    let execution = start(app.clone(), request, None, app.abort_inflight.child_token(), None).await?;
     if streaming {
         return Ok(responses_sse(execution));
     }
@@ -1326,7 +1378,13 @@ pub(crate) async fn responses(
     stream
         .fold(None, |_, frame| std::future::ready(Some(frame)))
         .await
-        .map(|f| Json(f.wire["response"].clone()).into_response())
+        .map(|f| {
+            let response = &f.wire["response"];
+            if response["error"]["code"] == "context_length_exceeded" {
+                return crate::terminal_fault_response(&response["error"]);
+            }
+            Json(response.clone()).into_response()
+        })
         .ok_or_else(Fault::internal)
 }
 
@@ -1362,7 +1420,33 @@ pub(crate) struct Chat {
     max_tokens: Option<u64>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    top_k: Option<u32>,
     seed: Option<u64>,
+    reasoning_effort: Option<String>,
+    reasoning: Option<Value>,
+    thinking: Option<Value>,
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Value,
+}
+
+impl Chat {
+    fn reasoning(&self) -> Value {
+        let enabled = self.enable_thinking
+            .or(self.chat_template_kwargs["enable_thinking"].as_bool())
+            .or(self.thinking.as_ref().and_then(|value| match value["type"].as_str() {
+                Some("enabled") => Some(true),
+                Some("disabled") => Some(false),
+                _ => value.as_bool(),
+            }));
+        if enabled == Some(false) {
+            return json!({"effort":"none"});
+        }
+        if let Some(effort) = &self.reasoning_effort {
+            return json!({"effort":effort});
+        }
+        self.reasoning.clone().unwrap_or_else(|| enabled.map_or(Value::Null, Value::Bool))
+    }
 }
 
 pub(crate) async fn chat(
@@ -1373,6 +1457,13 @@ pub(crate) async fn chat(
     if chat.messages.is_empty() {
         return Err(invalid("messages must not be empty"));
     }
+    if let Some(reasoning) = &chat.reasoning {
+        validate_reasoning_effort(&app, &chat.model, &reasoning["effort"])?;
+    }
+    if let Some(effort) = &chat.reasoning_effort {
+        validate_reasoning_effort(&app, &chat.model, &json!(effort))?;
+    }
+    let reasoning = chat.reasoning();
     let mut tools = Vec::with_capacity(chat.tools.len());
     for tool in chat.tools {
         if tool["type"] != "function" || !tool["function"].is_object() {
@@ -1405,6 +1496,14 @@ pub(crate) async fn chat(
                 messages.push(json!({"type":"function_call_output","call_id":msg["tool_call_id"],"output":msg["content"]}));
             }
             "system" | "developer" | "user" | "assistant" => {
+                if role == "assistant" {
+                    let reasoning = ["reasoning_content", "reasoning", "thinking"]
+                        .into_iter()
+                        .find_map(|field| msg[field].as_str().filter(|text| !text.is_empty()));
+                    if let Some(text) = reasoning {
+                        messages.push(json!({"type":"reasoning","content":[{"type":"reasoning_text","text":text}]}));
+                    }
+                }
                 if let Some(parts) = msg["content"].as_array_mut() {
                     for part in parts {
                         match part["type"].as_str() {
@@ -1445,11 +1544,12 @@ pub(crate) async fn chat(
         max_output_tokens: chat.max_completion_tokens.or(chat.max_tokens),
         temperature: chat.temperature,
         top_p: chat.top_p,
+        top_k: chat.top_k,
         seed: chat.seed,
-        reasoning: Value::Null,
+        reasoning,
     };
     let model = request.model.clone();
-    let execution = start(app.clone(), request, None, app.shutdown.child_token(), None).await?;
+    let execution = start(app.clone(), request, None, app.abort_inflight.child_token(), None).await?;
     let id = execution.id.replacen("resp_", "chatcmpl-", 1);
     let created = now();
     let frames = execution.frames(false);
@@ -1514,11 +1614,7 @@ pub(crate) async fn chat(
         .ok_or_else(Fault::internal)?;
     let response = &final_frame.wire["response"];
     if response["status"] == "failed" {
-        return Ok((
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":response["error"]})),
-        )
-            .into_response());
+        return Ok(crate::terminal_fault_response(&response["error"]));
     }
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -1529,7 +1625,8 @@ pub(crate) async fn chat(
                 text.push_str(item["content"][0]["text"].as_str().unwrap_or_default())
             }
             Some("reasoning") => {
-                reasoning.push_str(item["content"][0]["text"].as_str().unwrap_or_default())
+                reasoning.push_str(item["content"][0]["text"].as_str()
+                    .or_else(|| item["summary"][0]["text"].as_str()).unwrap_or_default())
             }
             Some("function_call") => tools.push(json!({"id":item["call_id"],"type":"function",
                 "function":{"name":item["name"],"arguments":item["arguments"]}})),

@@ -1,4 +1,4 @@
-use crate::protocol::{ImageSizeSpec, MossLoraLayer, ReplaySeg, SamplingSpec, SemanticEvent};
+use crate::protocol::{ImageSizeSpec, MossLoraLayer, ReplaySeg, ReplaySegKind, SamplingSpec, SemanticEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -28,6 +28,13 @@ impl Fault {
             "The server could not complete the operation",
         )
     }
+}
+
+pub(crate) fn context_length_exceeded() -> Fault {
+    Fault::new(
+        "context_length_exceeded",
+        "Input and generation exceed the checkpoint context window",
+    )
 }
 
 pub type Result<T> = std::result::Result<T, Fault>;
@@ -274,6 +281,9 @@ pub struct PreparedText {
 
 pub trait TextEngineBackend: Send + Sync + 'static {
     fn models(&self) -> Vec<Model>;
+    fn supports_numeric_reasoning_effort(&self, _model_id: &str) -> bool {
+        false
+    }
     fn prepare(&self, request: TextRequest) -> Result<PreparedText>;
     /// Prepare a request whose input may need to be rendered again after admission.
     fn prepare_retained(&self, request: &TextRequest) -> Result<PreparedText> {
@@ -308,6 +318,13 @@ pub trait ImageEngineBackend: Send + Sync + 'static {
     }
 }
 
+pub(crate) fn replay_reasoning_tokens(replay: &[ReplaySeg]) -> u64 {
+    replay.iter()
+        .filter(|segment| segment.kind == ReplaySegKind::Reasoning)
+        .map(|segment| segment.token_ids.len() as u64)
+        .sum()
+}
+
 pub enum TextStep {
     Decode(Vec<SemanticEvent>),
     Finished {
@@ -320,6 +337,11 @@ pub enum TextStep {
 /// tokens its lane commits, in order, and it decides the events and the end of the response.
 /// Interrupting closes the lane, which leaves nothing to roll back.
 pub trait TextRun: Send {
+    /// Count generated reasoning tokens, excluding the prompt's reasoning prefix.
+    fn reasoning_tokens(&self, replay: &[ReplaySeg]) -> u64 {
+        replay_reasoning_tokens(replay)
+    }
+
     fn checkpoint_revision(&self) -> Option<u64> {
         None
     }

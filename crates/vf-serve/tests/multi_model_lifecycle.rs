@@ -3083,3 +3083,84 @@ fn releasing_a_lane_rejects_the_expired_head_before_granting_the_next_waiter() {
         Action::Admit(next),
     ] if *ticket_id == expired && next.ticket_id == ready), "{actions:?}");
 }
+
+#[tokio::test]
+async fn readiness_waits_for_preloads_and_rejects_permanent_model_failure() {
+    struct ProbeLoader {
+        release: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    impl ModelLoader for ProbeLoader {
+        fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            if self.fail {
+                return Err(Fault::new("model_too_large", "The fixture cannot fit"));
+            }
+            Ok(Box::new(ProbeShard {
+                release: self.release.clone(),
+                resident: spec.full_wired_bytes,
+            }))
+        }
+    }
+
+    struct ProbeShard {
+        release: Arc<AtomicUsize>,
+        resident: u64,
+    }
+
+    impl ShardLoader for ProbeShard {
+        fn advance(&mut self) -> Result<LoadStep> {
+            if self.release.load(Ordering::Acquire) == 0 {
+                return Ok(LoadStep::WaitingIo(0));
+            }
+            Ok(LoadStep::Ready {
+                device: Box::new(Mock::new().0),
+                resident_wired: self.resident,
+                resident_peak: self.resident,
+            })
+        }
+    }
+
+    for (preload, fail, before, after) in [
+        (true, false, StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK),
+        (false, true, StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let mut model = spec("fixture", 2);
+        model.preload = preload;
+        let registry = ModelRegistry::new(vec![model]).unwrap();
+        let release = Arc::new(AtomicUsize::new(0));
+        let device = Coordinator::with_multi_model(
+            admission_cfg(budget_64g(4)),
+            Duration::from_secs(1),
+            || 128 * GIB,
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            registry,
+            Arc::new(ProbeLoader { release: release.clone(), fail }),
+        ).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { database: dir.path().join("probe.db"), ..Config::default() };
+        let app = App::new(config, None, Arc::new(vf_serve::native::NoText), Arc::new(NoImages), device)
+            .await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = app.router();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = Client::new();
+        let ready = || client.get(format!("{base}/readyz")).send();
+        assert_eq!(ready().await.unwrap().status(), before);
+        release.store(1, Ordering::Release);
+        if fail {
+            assert_eq!(app.device.control_load("fixture".into()).await.unwrap().state, "failed_permanent");
+        } else {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while app.device.model_snapshots()[0].state != "loaded" {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+        }
+        assert_eq!(ready().await.unwrap().status(), after);
+        assert_eq!(client.get(format!("{base}/health")).send().await.unwrap().status(), StatusCode::OK);
+        server.abort();
+        let _ = server.await;
+    }
+}
