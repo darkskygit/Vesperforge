@@ -7,7 +7,7 @@ import { machine, machines, engines, abortGiB, models, catalogExtras, hero } fro
 import { brandMark, MARK, OG_THEME } from "./brand.js";
 
 import { esc, num, gain, leadTag } from "./format.js";
-import { scalePanel, isSelf, seriesLabel, timeoutText } from "./scaling.js";
+import { scalePanel, isSelf, seriesLabel, timeoutText, modelVersionSpan, pointVersion } from "./scaling.js";
 
 export { num, gain };
 
@@ -113,12 +113,14 @@ export function benchmarks() {
         )
         .join("");
       const panels = hw.models
-        .map(
-          (m, i) => `<div class="bench-panel" role="tabpanel" id="${domId(hw, m, "panel", hi)}" aria-labelledby="${domId(hw, m, "tab", hi)}" tabindex="0"${i ? " hidden" : ""}>
-  <div class="panel-head"><h3 class="panel-title">${esc(m.name)}</h3><p class="panel-ctx">${esc(m.contextNote)}</p></div>
+        .map((m, i) => {
+          const ver = modelVersionSpan(m);
+          const verBadge = ver ? `<span class="panel-ver">Vesperforge ${esc(ver)}</span>` : "";
+          return `<div class="bench-panel" role="tabpanel" id="${domId(hw, m, "panel", hi)}" aria-labelledby="${domId(hw, m, "tab", hi)}" tabindex="0"${i ? " hidden" : ""}>
+  <div class="panel-head"><div class="panel-head-main"><h3 class="panel-title">${esc(m.name)}</h3>${verBadge}</div><p class="panel-ctx">${esc(m.contextNote)}</p></div>
   ${m.scaling ? scalePanel(m, hw) : `<div class="metrics">${metricsFor(m, hw).filter((x) => m.runs[x.streams]).map((x) => metricBlock(m, x, hw)).join("")}</div>${m.note ? `<p class="panel-note">${esc(m.note)}</p>` : ""}${stoppedNote(m, hw)}`}
-</div>`,
-        )
+</div>`;
+        })
         .join("");
       return `<div class="hw-panel" data-hw-panel="${esc(hw.id)}" data-tabs${hi ? " hidden" : ""}><div class="tabs" role="tablist" aria-label="${esc(hw.chip)} models">${tabs}</div>${panels}</div>`;
     })
@@ -145,7 +147,9 @@ export function fullTable() {
               const label = i === 0 ? `<th scope="rowgroup" rowspan="${ids.length}">${esc(m.name)}<span class="t-sub">${esc(ctxLabel)}, ${unit}</span></th>` : "";
               const rowStop = r.ctx ?? r.res;
               const whoLabel = seriesLabel(m, id, rowStop && rowStop !== ctxLabel ? rowStop : null);
-              const who = `<td class="t-engine${isSelf(id) ? " is-self" : ""}">${esc(whoLabel)}</td>`;
+              const ver = pointVersion(m, id, r);
+              const verTag = ver ? ` <span class="t-ver">v${esc(ver)}</span>` : "";
+              const who = `<td class="t-engine${isSelf(id) ? " is-self" : ""}">${esc(whoLabel)}${verTag}</td>`;
               if (r.aborted) {
                 const msg = r.memory != null ? `Stopped at ${num(r.memory)} GiB` : `Stopped above ${hw.abortGiB} GiB`;
                 return `<tr${first}>${label}${who}<td class="na" colspan="3">${msg}</td></tr>`;
@@ -262,7 +266,7 @@ export function benchNote() {
     .filter(([id, e]) => !e.self && used.has(id))
     .map(([, e]) => (e.version ? `${esc(e.name)} (${esc(e.version)})` : esc(e.name)))
     .join(", ");
-  return `Offline CLI Microbench results measured on ${hosts}, with each Vesperforge cell verified at 0.0 MiB host swap delta. Built on Apple MLX with select Metal kernels adapted from oMLX. Release binaries run default flags against ${others}. Peak memory is the process physical footprint. Union generation speed is generated tokens (excluding the first token) over the active decode interval union, while Steady decode measures active decode-step throughput, Batch E2E measures wall time from admission to last token, TTFT reports earliest and latest first-token latency (unrecorded values render as &mdash; in charts and n/a in the table), and image generation reports seconds per image. Right-aligned offline batch runs trade earlier first-stream TTFT for shared full-width decode steps within a bounded convergence window, whereas continuous-batch HTTP servers release finished lanes early alongside ongoing sibling prefill (lowering union generation speed under active prefill overlap). <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md" class="text-link">Methodology</a>.`;
+  return `Offline CLI Microbench results measured on ${hosts}, with each Vesperforge cell verified at 0.0 MiB host swap delta. Each panel, chart stop and table row stamps the Vesperforge release it was measured on so older baselines and newly refreshed runs stay distinct. Built on Apple MLX with select Metal kernels adapted from oMLX. Release binaries run default flags against ${others}. Peak memory is the process physical footprint. Union generation speed is generated tokens (excluding the first token) over the active decode interval union, while Steady decode measures active decode-step throughput, Batch E2E measures wall time from admission to last token, TTFT reports earliest and latest first-token latency (unrecorded values render as &mdash; in charts and n/a in the table), and image generation reports seconds per image. Right-aligned offline batch runs trade earlier first-stream TTFT for shared full-width decode steps within a bounded convergence window, whereas continuous-batch HTTP servers release finished lanes early alongside ongoing sibling prefill (lowering union generation speed under active prefill overlap). <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md" class="text-link">Methodology</a>.`;
 }
 
 /**

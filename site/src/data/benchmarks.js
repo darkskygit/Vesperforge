@@ -107,10 +107,10 @@ const QWEN4_ULTRA_SCALING = {
       { ctx: "1M", prefill: 6934.9, decode: 235.3, memory: 64.1, tg_active: 248.7, e2e: 150.5, ttft_min: 150.0, ttft_max: 150.0 },
     ],
     vf_gguf: [
-      { ctx: "8K", prefill: 8481.6, decode: 89.2, memory: 34.7, tg_active: null, e2e: 2.4, ttft_min: 1.0, ttft_max: 1.0 },
+      { ctx: "8K", prefill: 8481.6, decode: 89.2, memory: 34.7, tg_active: null, e2e: 2.4, ttft_min: 1.0, ttft_max: 1.0, vfVersion: "0.0.5" },
       null,
       null,
-      { ctx: "128K", prefill: 7910.9, decode: 81.6, memory: 44.9, tg_active: null, e2e: 18.1, ttft_min: 16.6, ttft_max: 16.6 },
+      { ctx: "128K", prefill: 7910.9, decode: 81.6, memory: 44.9, tg_active: null, e2e: 18.1, ttft_min: 16.6, ttft_max: 16.6, vfVersion: "0.0.5" },
       null,
       null,
       { ctx: "1M", prefill: 6565.2, decode: 91.2, memory: 63.0, tg_active: 92.9, e2e: 159.8, ttft_min: 158.4, ttft_max: 158.4 },
@@ -163,10 +163,10 @@ const QWEN4_ULTRA_SCALING = {
       { ctx: "1M", prefill: 6082.2, decode: 314.3, memory: 131.7, tg_active: 320.1, e2e: 685.6, ttft_min: 684.0, ttft_max: 684.0 },
     ],
     vf_gguf: [
-      { ctx: "8K", prefill: 8258.5, decode: 207.9, memory: 37.3, tg_active: null, e2e: 6.4, ttft_min: 4.0, ttft_max: 4.0 },
+      { ctx: "8K", prefill: 8258.5, decode: 207.9, memory: 37.3, tg_active: null, e2e: 6.4, ttft_min: 4.0, ttft_max: 4.0, vfVersion: "0.0.3" },
       null,
       null,
-      { ctx: "128K", prefill: 8263.4, decode: 187.7, memory: 52.6, tg_active: null, e2e: 66.2, ttft_min: 63.4, ttft_max: 63.4 },
+      { ctx: "128K", prefill: 8263.4, decode: 187.7, memory: 52.6, tg_active: null, e2e: 66.2, ttft_min: 63.4, ttft_max: 63.4, vfVersion: "0.0.3" },
       null,
       null,
       { ctx: "1M", prefill: 5711.3, decode: 198.2, memory: 124.2, tg_active: 200.9, e2e: 730.9, ttft_min: 728.4, ttft_max: 728.4 },
@@ -287,11 +287,11 @@ const DSV41_ULTRA_SCALING = {
   },
   4: {
     vf: [
-      { ctx: "8K", prefill: 831.1, decode: 80.2, memory: 205.7, tg_active: 80.2, e2e: 45.6, ttft_min: 39.3, ttft_max: 39.3 },
-      { ctx: "32K", prefill: 1347.4, decode: 75.6, memory: 205.8, tg_active: 75.6, e2e: 104.6, ttft_min: 97.9, ttft_max: 97.9 },
-      { ctx: "64K", prefill: 1397.8, decode: 72.2, memory: 205.9, tg_active: 72.3, e2e: 194.3, ttft_min: 187.3, ttft_max: 187.3 },
-      { ctx: "128K", prefill: 1444.0, decode: 67.0, memory: 207.2, tg_active: 67.0, e2e: 372.8, ttft_min: 365.2, ttft_max: 365.2 },
-      { ctx: "200K", prefill: 1406.7, decode: 60.4, memory: 208.7, tg_active: 60.4, e2e: 576.4, ttft_min: 567.9, ttft_max: 567.9 },
+      { ctx: "8K", prefill: 831.1, decode: 80.2, memory: 205.7, tg_active: 80.2, e2e: 45.6, ttft_min: 39.3, ttft_max: 39.3, vfVersion: "0.0.20" },
+      { ctx: "32K", prefill: 1347.4, decode: 75.6, memory: 205.8, tg_active: 75.6, e2e: 104.6, ttft_min: 97.9, ttft_max: 97.9, vfVersion: "0.0.20" },
+      { ctx: "64K", prefill: 1397.8, decode: 72.2, memory: 205.9, tg_active: 72.3, e2e: 194.3, ttft_min: 187.3, ttft_max: 187.3, vfVersion: "0.0.20" },
+      { ctx: "128K", prefill: 1444.0, decode: 67.0, memory: 207.2, tg_active: 67.0, e2e: 372.8, ttft_min: 365.2, ttft_max: 365.2, vfVersion: "0.0.20" },
+      { ctx: "200K", prefill: 1406.7, decode: 60.4, memory: 208.7, tg_active: 60.4, e2e: 576.4, ttft_min: 567.9, ttft_max: 567.9, vfVersion: "0.0.22" },
     ],
   },
 };
@@ -317,10 +317,10 @@ const GLM_ULTRA_SCALING = {
   },
   4: {
     vf: [
-      { ctx: "8K", prefill: 1652.6, decode: 101.9, memory: 176.6, tg_active: null, e2e: 23.1, ttft_min: 18.1, ttft_max: 18.1 },
-      { ctx: "32K", prefill: 1937.7, decode: 104.4, memory: 177.9, tg_active: null, e2e: 74.1, ttft_min: 69.2, ttft_max: 69.2 },
-      { ctx: "64K", prefill: 1951.0, decode: 103.3, memory: 179.4, tg_active: null, e2e: 139.3, ttft_min: 134.3, ttft_max: 134.3 },
-      { ctx: "128K", prefill: 1933.6, decode: 103.4, memory: 182.6, tg_active: null, e2e: 275.6, ttft_min: 270.7, ttft_max: 270.7 },
+      { ctx: "8K", prefill: 1652.6, decode: 101.9, memory: 176.6, tg_active: null, e2e: 23.1, ttft_min: 18.1, ttft_max: 18.1, vfVersion: "0.0.8" },
+      { ctx: "32K", prefill: 1937.7, decode: 104.4, memory: 177.9, tg_active: null, e2e: 74.1, ttft_min: 69.2, ttft_max: 69.2, vfVersion: "0.0.8" },
+      { ctx: "64K", prefill: 1951.0, decode: 103.3, memory: 179.4, tg_active: null, e2e: 139.3, ttft_min: 134.3, ttft_max: 134.3, vfVersion: "0.0.8" },
+      { ctx: "128K", prefill: 1933.6, decode: 103.4, memory: 182.6, tg_active: null, e2e: 275.6, ttft_min: 270.7, ttft_max: 270.7, vfVersion: "0.0.8" },
       { ctx: "200K", prefill: 1936.1, decode: 96.5, memory: 185.7, tg_active: 96.9, e2e: 398.0, ttft_min: 392.7, ttft_max: 392.7 },
     ],
     omlx: [
@@ -342,7 +342,7 @@ const Q27_ULTRA_SCALING = {
       { ctx: "32K", prefill: 1571.4, decode: 63.6, memory: 20.0, tg_active: null, e2e: 22.8, ttft_min: 20.8, ttft_max: 20.8 },
       { ctx: "64K", prefill: 1363.0, decode: 60.4, memory: 22.0, tg_active: null, e2e: 49.8, ttft_min: 47.7, ttft_max: 47.7 },
       { ctx: "128K", prefill: 1064.2, decode: 49.0, memory: 26.3, tg_active: null, e2e: 126.5, ttft_min: 123.9, ttft_max: 123.9 },
-      { ctx: "200K", prefill: 870.6, decode: 39.9, memory: 30.4, tg_active: 40.0, e2e: 233.5, ttft_min: 230.2, ttft_max: 230.2 },
+      { ctx: "200K", prefill: 870.6, decode: 39.9, memory: 30.4, tg_active: 40.0, e2e: 233.5, ttft_min: 230.2, ttft_max: 230.2, vfVersion: "0.0.3" },
     ],
     omlx: [
       { ctx: "8K", prefill: 1624.8, decode: 45.0, memory: 20.2, tg_active: 45.0, e2e: 7.2, ttft_min: 4.3, ttft_max: 4.3 },
@@ -358,7 +358,7 @@ const Q27_ULTRA_SCALING = {
       { ctx: "32K", prefill: 1567.7, decode: 78.7, memory: 29.3, tg_active: null, e2e: 90.9, ttft_min: 84.4, ttft_max: 84.4 },
       { ctx: "64K", prefill: 1358.7, decode: 69.7, memory: 37.7, tg_active: null, e2e: 200.3, ttft_min: 193.0, ttft_max: 193.0 },
       { ctx: "128K", prefill: 1057.8, decode: 54.4, memory: 55.0, tg_active: null, e2e: 505.4, ttft_min: 496.1, ttft_max: 496.1 },
-      { ctx: "200K", prefill: 839.4, decode: 43.1, memory: 75.4, tg_active: null, e2e: 1019.7, ttft_min: 1007.8, ttft_max: 1007.8 },
+      { ctx: "200K", prefill: 839.4, decode: 43.1, memory: 75.4, tg_active: null, e2e: 1019.7, ttft_min: 1007.8, ttft_max: 1007.8, vfVersion: "0.0.3" },
     ],
     omlx: [
       { ctx: "8K", prefill: 1446.4, decode: 49.8, memory: 23.5, tg_active: 86.3, e2e: 26.1, ttft_min: 15.9, ttft_max: 22.1 },
@@ -748,19 +748,19 @@ const ANIMA_BASE_M5MAX_SCALING = {
 
 const QWEN4_M5PRO_SCALING = {
   stops: STOPS_M5MAX_QWEN4,
-  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head on Vesperforge 0.0.24 and oMLX 0.8.6rc1 (default and Lightning). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head) on Vesperforge and llama.cpp b13132 (-kvu unified KV). On a GGUF checkpoint with a native speculative head (Unsloth UD-Q4_K_XL), Vesperforge reaches 68.0 tok/s at one 256K session (41.8 GiB) and 73.7 tok/s across four 128K sessions (47.9 GiB vs 0.9 tok/s on llama.cpp). Both oMLX and oMLX Lightning hit the 52 GiB host memory guard at four 128K sessions. 256K was measured on one session only.",
+  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head on Vesperforge (0.0.26 with 0.0.24 retained on the two per-cell labeled points) and oMLX 0.8.6rc1 (default and Lightning). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head) on Vesperforge 0.0.26 and llama.cpp b13132 (-kvu unified KV). On a GGUF checkpoint with a native speculative head (Unsloth UD-Q4_K_XL), Vesperforge reaches 68.0 tok/s at one 256K session (41.8 GiB) and 73.7 tok/s across four 128K sessions (47.9 GiB vs 0.9 tok/s on llama.cpp). Both oMLX and oMLX Lightning hit the 52 GiB host memory guard at four 128K sessions. 256K was measured on one session only.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 2191.1, decode: 93.0, memory: 35.6, tg_active: 94.1, e2e: 5.9, ttft_min: 4.5, ttft_max: 4.5 },
-      { ctx: "32K", prefill: 2465.2, decode: 88.0, memory: 37.3, tg_active: 91.5, e2e: 15.6, ttft_min: 14.2, ttft_max: 14.2 },
-      { ctx: "128K", prefill: 1962.7, decode: 86.1, memory: 32.4, tg_active: 87.6, e2e: 66.9, ttft_min: 65.4, ttft_max: 65.4 },
-      { ctx: "256K", prefill: 1892.0, decode: 80.9, memory: 38.4, tg_active: 82.9, e2e: 148.9, ttft_min: 147.4, ttft_max: 147.4 },
+      { ctx: "8K", prefill: 2335.5, decode: 92.8, memory: 34.9, tg_active: 93.2, e2e: 5.6, ttft_min: 4.3, ttft_max: 4.3 },
+      { ctx: "32K", prefill: 2388.0, decode: 90.3, memory: 36.7, tg_active: 91.0, e2e: 16.0, ttft_min: 14.6, ttft_max: 14.6 },
+      { ctx: "128K", prefill: 2050.0, decode: 83.7, memory: 41.8, tg_active: 84.8, e2e: 64.2, ttft_min: 62.6, ttft_max: 62.6 },
+      { ctx: "256K", prefill: 1892.0, decode: 80.9, memory: 38.4, tg_active: 82.9, e2e: 148.9, ttft_min: 147.4, ttft_max: 147.4, vfVersion: "0.0.24" },
     ],
     vf_gguf: [
-      { ctx: "8K", prefill: 2472.4, decode: 54.6, memory: 35.7, tg_active: 54.8, e2e: 6.3, ttft_min: 4.0, ttft_max: 4.0 },
-      { ctx: "32K", prefill: 2357.7, decode: 54.2, memory: 37.2, tg_active: 54.6, e2e: 17.1, ttft_min: 14.8, ttft_max: 14.8 },
-      { ctx: "128K", prefill: 2018.9, decode: 52.7, memory: 38.7, tg_active: 53.4, e2e: 66.0, ttft_min: 63.6, ttft_max: 63.6 },
-      { ctx: "256K", prefill: 1994.3, decode: 51.0, memory: 38.4, tg_active: 51.9, e2e: 142.3, ttft_min: 139.8, ttft_max: 139.8 },
+      { ctx: "8K", prefill: 2407.9, decode: 56.9, memory: 35.2, tg_active: 57.0, e2e: 6.4, ttft_min: 4.1, ttft_max: 4.1 },
+      { ctx: "32K", prefill: 2233.4, decode: 55.8, memory: 36.8, tg_active: 56.1, e2e: 17.9, ttft_min: 15.6, ttft_max: 15.6 },
+      { ctx: "128K", prefill: 1986.0, decode: 53.7, memory: 41.7, tg_active: 53.8, e2e: 67.0, ttft_min: 64.6, ttft_max: 64.6 },
+      { ctx: "256K", prefill: 1957.3, decode: 53.9, memory: 44.9, tg_active: 54.1, e2e: 144.8, ttft_min: 142.4, ttft_max: 142.4 },
     ],
     omlx: [
       { ctx: "8K", prefill: 1723.2, decode: 73.7, memory: 36.9, tg_active: 73.7, e2e: 7.5, ttft_min: 5.8, ttft_max: 5.8 },
@@ -783,15 +783,15 @@ const QWEN4_M5PRO_SCALING = {
   },
   4: {
     vf: [
-      { ctx: "8K", prefill: 1970.5, decode: 112.0, memory: 28.1, tg_active: 113.0, e2e: 21.5, ttft_min: 17.0, ttft_max: 17.0 },
-      { ctx: "32K", prefill: 2013.4, decode: 107.9, memory: 31.6, tg_active: 109.1, e2e: 68.8, ttft_min: 64.1, ttft_max: 64.1 },
-      { ctx: "128K", prefill: 2098.3, decode: 80.2, memory: 42.2, tg_active: 106.2, e2e: 272.9, ttft_min: 266.5, ttft_max: 268.0 },
+      { ctx: "8K", prefill: 2372.4, decode: 117.6, memory: 36.2, tg_active: 118.3, e2e: 18.4, ttft_min: 14.1, ttft_max: 14.1 },
+      { ctx: "32K", prefill: 2152.9, decode: 110.6, memory: 40.8, tg_active: 111.3, e2e: 64.6, ttft_min: 60.0, ttft_max: 60.0 },
+      { ctx: "128K", prefill: 2098.3, decode: 80.2, memory: 42.2, tg_active: 106.2, e2e: 272.9, ttft_min: 266.5, ttft_max: 268.0, vfVersion: "0.0.24" },
       null,
     ],
     vf_gguf: [
-      { ctx: "8K", prefill: 2125.8, decode: 116.2, memory: 29.3, tg_active: 118.1, e2e: 20.1, ttft_min: 15.7, ttft_max: 15.7 },
-      { ctx: "32K", prefill: 2141.7, decode: 116.3, memory: 30.6, tg_active: 117.0, e2e: 64.6, ttft_min: 60.3, ttft_max: 60.3 },
-      { ctx: "128K", prefill: 2132.2, decode: 81.4, memory: 42.7, tg_active: 110.4, e2e: 268.4, ttft_min: 262.2, ttft_max: 263.7 },
+      { ctx: "8K", prefill: 2406.4, decode: 117.5, memory: 36.6, tg_active: 117.8, e2e: 18.2, ttft_min: 13.9, ttft_max: 13.9 },
+      { ctx: "32K", prefill: 2307.0, decode: 113.3, memory: 41.0, tg_active: 113.7, e2e: 60.4, ttft_min: 55.9, ttft_max: 55.9 },
+      { ctx: "128K", prefill: 2154.3, decode: 108.0, memory: 42.6, tg_active: 109.6, e2e: 265.7, ttft_min: 261.0, ttft_max: 261.0 },
       null,
     ],
     omlx: [
@@ -820,9 +820,9 @@ const Q27_M5PRO_SCALING = {
   note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth on public long-context source prompts (60.8K to 83.3K tokens across the four 64K sessions). Vesperforge SafeTensors and oMLX 0.8.5 run the 4-bit SafeTensors checkpoint. Vesperforge GGUF and llama.cpp b13132 (-kvu unified KV) run the exact same Unsloth Q4_0 GGUF checkpoint (Vesperforge automatically activates its embedded speculative head at 82.6% to 87.4% acceptance, while llama.cpp exceeded the 1200 s wall cap at 200K W=1 and returned HTTP 400 at four 64K sessions). 200K was measured on one session only.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 453.3, decode: 17.3, memory: 17.1, tg_active: 17.3, e2e: 29.2, ttft_min: 21.9, ttft_max: 21.9 },
-      { ctx: "64K", prefill: 333.4, decode: 13.9, memory: 20.5, tg_active: 13.9, e2e: 202.1, ttft_min: 193.0, ttft_max: 193.0 },
-      { ctx: "200K", prefill: 199.8, decode: 8.7, memory: 29.7, tg_active: 8.7, e2e: 1113.1, ttft_min: 1098.5, ttft_max: 1098.5 },
+      { ctx: "8K", prefill: 457.0, decode: 17.5, memory: 17.3, tg_active: 17.5, e2e: 29.0, ttft_min: 21.7, ttft_max: 21.7 },
+      { ctx: "64K", prefill: 334.2, decode: 13.9, memory: 23.1, tg_active: 13.9, e2e: 201.7, ttft_min: 192.5, ttft_max: 192.5 },
+      { ctx: "200K", prefill: 207.0, decode: 8.7, memory: 32.6, tg_active: 8.7, e2e: 1074.8, ttft_min: 1060.3, ttft_max: 1060.3 },
     ],
     vf_gguf: [
       { ctx: "8K", prefill: 452.7, decode: 22.1, memory: 20.0, tg_active: 22.1, e2e: 27.7, ttft_min: 21.9, ttft_max: 21.9 },
@@ -842,8 +842,8 @@ const Q27_M5PRO_SCALING = {
   },
   4: {
     vf: [
-      { ctx: "8K", prefill: 425.6, decode: 52.7, memory: 21.0, tg_active: 52.7, e2e: 88.0, ttft_min: 78.4, ttft_max: 78.4 },
-      { ctx: "64K", prefill: 314.9, decode: 16.6, memory: 35.4, tg_active: 16.6, e2e: 895.6, ttft_min: 865.0, ttft_max: 865.0 },
+      { ctx: "8K", prefill: 425.0, decode: 52.9, memory: 21.3, tg_active: 52.9, e2e: 88.1, ttft_min: 78.5, ttft_max: 78.5 },
+      { ctx: "64K", prefill: 314.9, decode: 16.6, memory: 35.4, tg_active: 16.6, e2e: 895.6, ttft_min: 865.0, ttft_max: 865.0, vfVersion: "0.0.19" },
       null,
     ],
     vf_gguf: [
@@ -908,7 +908,7 @@ const ANIMA_TURBO_M5PRO_SCALING = {
     vf: [
       { res: "512×512", seconds: 2.1, memory: 4.7 },
       { res: "768×768", seconds: 4.8, memory: 5.5 },
-      { res: "1024×1024", seconds: 9.3, memory: 4.8 },
+      { res: "1024×1024", seconds: 9.3, memory: 4.8, vfVersion: "0.0.22" },
       { res: "1536×1536", seconds: 26.5, memory: 5.0 },
       { res: "2048×2048", seconds: 62.1, memory: 5.7 },
     ],
@@ -937,7 +937,7 @@ const ANIMA_BASE_M5PRO_SCALING = {
     vf: [
       { res: "512×512", seconds: 11.0, memory: 4.7 },
       { res: "768×768", seconds: 26.3, memory: 5.5 },
-      { res: "1024×1024", seconds: 52.3, memory: 4.8 },
+      { res: "1024×1024", seconds: 52.3, memory: 4.8, vfVersion: "0.0.22" },
       { res: "1536×1536", seconds: 149.9, memory: 5.1 },
       { res: "2048×2048", seconds: 359.2, memory: 5.7 },
     ],
@@ -1005,6 +1005,7 @@ export const machines = [
           inferd_fast: "SafeTensors",
           llama: "GGUF",
         },
+        seriesVersion: { vf: "0.0.14", vf_gguf: "0.0.20" },
         scaling: QWEN4_ULTRA_SCALING,
         runs: headlineRuns(QWEN4_ULTRA_SCALING, {
           1: { inferd_fast: { prefill: 2214.9, decode: 114.8, memory: 181.7, tg_active: null, e2e: 470.7, ttft_min: 469.6, ttft_max: 469.6 } },
@@ -1019,6 +1020,7 @@ export const machines = [
         weights: "SafeTensors, GGUF",
         context: "1M",
         contextNote: "998,000-token engineering sessions",
+        seriesVersion: { vf: "0.0.14" },
         scaling: FLASH_ULTRA_SCALING,
         runs: headlineRuns(FLASH_ULTRA_SCALING),
       },
@@ -1030,6 +1032,7 @@ export const machines = [
         weights: "SafeTensors, GGUF",
         context: "200K",
         contextNote: "8K to 200K engineering sessions",
+        seriesVersion: { vf: "0.0.12" },
         scaling: GLM_ULTRA_SCALING,
         runs: headlineRuns(GLM_ULTRA_SCALING),
       },
@@ -1041,6 +1044,7 @@ export const machines = [
         weights: "SafeTensors",
         context: "200K",
         contextNote: "8K to 200K engineering sessions (3-bit MLX checkpoint)",
+        seriesVersion: { vf: "0.0.21" },
         scaling: DSV41_ULTRA_SCALING,
         runs: headlineRuns(DSV41_ULTRA_SCALING),
       },
@@ -1052,6 +1056,7 @@ export const machines = [
         weights: "SafeTensors",
         context: "1M",
         contextNote: "8K to 1M engineering sessions (native FP8 checkpoint)",
+        seriesVersion: { vf: "0.0.22" },
         scaling: LING32_ULTRA_SCALING,
         runs: headlineRuns(LING32_ULTRA_SCALING),
       },
@@ -1064,6 +1069,7 @@ export const machines = [
         context: "200K / 1M",
         contextNote: "8K to 1M engineering sessions (native NVFP4 and MXFP8 checkpoint)",
         contextByStream: { 1: "1M", 4: "200K" },
+        seriesVersion: { vf: "0.0.22" },
         scaling: INKLING2_ULTRA_SCALING,
         runs: headlineRuns(INKLING2_ULTRA_SCALING),
       },
@@ -1075,6 +1081,7 @@ export const machines = [
         weights: "SafeTensors, GGUF",
         context: "200K",
         contextNote: "8K to 200K engineering sessions",
+        seriesVersion: { vf: "0.0.8" },
         scaling: Q27_ULTRA_SCALING,
         runs: headlineRuns(Q27_ULTRA_SCALING, {
           1: {
@@ -1096,6 +1103,7 @@ export const machines = [
         context: "1024 × 1024",
         contextNote: "512² to 2048², 50 steps (CFG 3, Euler)",
         image: true,
+        seriesVersion: { vf: "0.0.24" },
         scaling: MOSS_ULTRA_SCALING,
         runs: {
           ...headlineRuns(MOSS_ULTRA_SCALING, {
@@ -1104,7 +1112,7 @@ export const machines = [
             },
           }),
           4: {
-            vf: { seconds: 64.2, memory: 23.3 },
+            vf: { seconds: 64.2, memory: 23.3, vfVersion: "0.0.17" },
             comfy: { seconds: 90.2, memory: 34.8 },
           },
         },
@@ -1125,6 +1133,7 @@ export const machines = [
           sdcpp: "8-bit",
           diffusers: "BF16",
         },
+        seriesVersion: { vf: "0.0.22", vf_bf16: "0.0.22" },
         scaling: KREA2_ULTRA_SCALING,
         runs: headlineRuns(KREA2_ULTRA_SCALING, {
           1: {
@@ -1141,6 +1150,7 @@ export const machines = [
         context: "1024 × 1024",
         contextNote: "512² to 2048², 10 steps (CFG 1)",
         image: true,
+        seriesVersion: { vf: "0.0.22" },
         scaling: ANIMA_TURBO_ULTRA_SCALING,
         runs: headlineRuns(ANIMA_TURBO_ULTRA_SCALING),
       },
@@ -1153,6 +1163,7 @@ export const machines = [
         context: "1024 × 1024",
         contextNote: "512² to 2048², 30 steps (CFG 4)",
         image: true,
+        seriesVersion: { vf: "0.0.22" },
         scaling: ANIMA_BASE_ULTRA_SCALING,
         runs: headlineRuns(ANIMA_BASE_ULTRA_SCALING),
       },
@@ -1180,6 +1191,7 @@ export const machines = [
           omlx: "SafeTensors",
           omlx_spec: "SafeTensors",
         },
+        seriesVersion: { vf: "0.0.3", vf_gguf: "0.0.8" },
         scaling: QWEN4_M5MAX_SCALING,
         runs: headlineRuns(QWEN4_M5MAX_SCALING),
       },
@@ -1191,6 +1203,7 @@ export const machines = [
         context: "64K / 200K",
         contextNote: "8K to 200K sessions on 64 GB unified memory",
         contextByStream: { 1: "200K", 4: "64K" },
+        seriesVersion: { vf: "0.0.3" },
         scaling: Q27_M5MAX_SCALING,
         runs: headlineRuns(Q27_M5MAX_SCALING),
       },
@@ -1202,6 +1215,7 @@ export const machines = [
         context: "1024 × 1024",
         contextNote: "512² to 2048², 50 steps on 64 GB unified memory",
         image: true,
+        seriesVersion: { vf: "0.0.21" },
         scaling: MOSS_M5MAX_SCALING,
         runs: headlineRuns(MOSS_M5MAX_SCALING),
       },
@@ -1219,6 +1233,7 @@ export const machines = [
           mflux: "8-bit",
           sdcpp: "8-bit",
         },
+        seriesVersion: { vf: "0.0.19", vf_bf16: "0.0.19" },
         scaling: KREA2_M5MAX_SCALING,
         runs: headlineRuns(KREA2_M5MAX_SCALING),
       },
@@ -1230,6 +1245,7 @@ export const machines = [
         context: "1024 × 1024",
         contextNote: "512² to 2048², 10 steps (CFG 1) on 64 GB unified memory",
         image: true,
+        seriesVersion: { vf: "0.0.21" },
         scaling: ANIMA_TURBO_M5MAX_SCALING,
         runs: headlineRuns(ANIMA_TURBO_M5MAX_SCALING),
       },
@@ -1241,6 +1257,7 @@ export const machines = [
         context: "1024 × 1024",
         contextNote: "512² to 2048², 30 steps (CFG 4) on 64 GB unified memory",
         image: true,
+        seriesVersion: { vf: "0.0.21" },
         scaling: ANIMA_BASE_M5MAX_SCALING,
         runs: headlineRuns(ANIMA_BASE_M5MAX_SCALING),
       },
@@ -1269,6 +1286,7 @@ export const machines = [
           omlx_spec: "SafeTensors",
           llama: "GGUF",
         },
+        seriesVersion: { vf: "0.0.26", vf_gguf: "0.0.26" },
         scaling: QWEN4_M5PRO_SCALING,
         runs: headlineRuns(QWEN4_M5PRO_SCALING),
       },
@@ -1286,6 +1304,7 @@ export const machines = [
           omlx: "SafeTensors",
           llama: "GGUF",
         },
+        seriesVersion: { vf: "0.0.26", vf_gguf: "0.0.20" },
         scaling: Q27_M5PRO_SCALING,
         runs: headlineRuns(Q27_M5PRO_SCALING),
       },
@@ -1303,6 +1322,7 @@ export const machines = [
           mflux: "8-bit",
           sdcpp: "BF16",
         },
+        seriesVersion: { vf: "0.0.21", vf_bf16: "0.0.21" },
         scaling: KREA2_M5PRO_SCALING,
         runs: headlineRuns(KREA2_M5PRO_SCALING),
       },
@@ -1314,6 +1334,7 @@ export const machines = [
         context: "1024 × 1024",
         contextNote: "512² to 2048², 10 steps (CFG 1) on 64 GB unified memory",
         image: true,
+        seriesVersion: { vf: "0.0.21" },
         scaling: ANIMA_TURBO_M5PRO_SCALING,
         runs: headlineRuns(ANIMA_TURBO_M5PRO_SCALING),
       },
@@ -1325,6 +1346,7 @@ export const machines = [
         context: "1024 × 1024",
         contextNote: "512² to 2048², 30 steps (CFG 4) on 64 GB unified memory",
         image: true,
+        seriesVersion: { vf: "0.0.21" },
         scaling: ANIMA_BASE_M5PRO_SCALING,
         runs: headlineRuns(ANIMA_BASE_M5PRO_SCALING),
       },
@@ -1336,6 +1358,7 @@ export const machines = [
         context: "1024 × 1024",
         contextNote: "512² to 1536², 50 steps on 64 GB unified memory",
         image: true,
+        seriesVersion: { vf: "0.0.24" },
         scaling: MOSS_M5PRO_SCALING,
         runs: headlineRuns(MOSS_M5PRO_SCALING),
       },

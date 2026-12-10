@@ -71,6 +71,93 @@ export function seriesLabel(model, id, extraStop) {
   return tags.length ? `${base} (${tags.join(", ")})` : base;
 }
 
+/** Numeric semver comparison so `0.0.3` sorts before `0.0.14`. */
+export function compareSemver(a, b) {
+  const pa = String(a).replace(/^v/, "").split(".").map((x) => Number.parseInt(x, 10) || 0);
+  const pb = String(b).replace(/^v/, "").split(".").map((x) => Number.parseInt(x, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** Format one or more Vesperforge versions as `vX.Y.Z` or `vA.B.C to vX.Y.Z`. */
+export function formatVersionSpan(versions) {
+  const unique = [...new Set(versions.filter(Boolean).map((v) => String(v).replace(/^v/, "")))].sort(compareSemver);
+  if (!unique.length) return "";
+  if (unique.length === 1) return `v${unique[0]}`;
+  return `v${unique[0]} to v${unique[unique.length - 1]}`;
+}
+
+/** Exact Vesperforge version for one measured point of a self series, falling back to seriesVersion. */
+export function pointVersion(model, id, point) {
+  if (!isSelf(id)) return null;
+  const raw = point?.vfVersion ?? model?.seriesVersion?.[id] ?? null;
+  return raw ? String(raw).replace(/^v/, "") : null;
+}
+
+/** Version span across all measured points of one Vesperforge series in a model. */
+export function seriesVersionSpan(model, id) {
+  if (!isSelf(id)) return "";
+  const seen = [];
+  for (const w of ["1", "4"]) {
+    const pts = model?.scaling?.[w]?.[id];
+    if (Array.isArray(pts)) {
+      for (const p of pts) {
+        if (!p || p.aborted || p.stalled || p.timeout) continue;
+        const v = pointVersion(model, id, p);
+        if (v) seen.push(v);
+      }
+    }
+    const runPt = model?.runs?.[w]?.[id];
+    if (runPt && !runPt.aborted && !runPt.stalled && !runPt.timeout) {
+      const v = pointVersion(model, id, runPt);
+      if (v) seen.push(v);
+    }
+  }
+  if (!seen.length && model?.seriesVersion?.[id]) seen.push(model.seriesVersion[id]);
+  return formatVersionSpan(seen);
+}
+
+/** Version span across every Vesperforge series and stop in a model. */
+export function modelVersionSpan(model) {
+  const selfIds = new Set();
+  for (const id of Object.keys(model?.seriesVersion ?? {})) {
+    if (isSelf(id)) selfIds.add(id);
+  }
+  if (model?.scaling) {
+    for (const id of seriesIds(model.scaling)) {
+      if (isSelf(id)) selfIds.add(id);
+    }
+  }
+  for (const w of ["1", "4"]) {
+    for (const id of Object.keys(model?.runs?.[w] ?? {})) {
+      if (isSelf(id)) selfIds.add(id);
+    }
+  }
+  const seen = [];
+  for (const id of selfIds) {
+    for (const w of ["1", "4"]) {
+      const pts = model?.scaling?.[w]?.[id];
+      if (Array.isArray(pts)) {
+        for (const p of pts) {
+          if (!p || p.aborted || p.stalled || p.timeout) continue;
+          const v = pointVersion(model, id, p);
+          if (v) seen.push(v);
+        }
+      }
+      const runPt = model?.runs?.[w]?.[id];
+      if (runPt && !runPt.aborted && !runPt.stalled && !runPt.timeout) {
+        const v = pointVersion(model, id, runPt);
+        if (v) seen.push(v);
+      }
+    }
+  }
+  return formatVersionSpan(seen);
+}
+
 /** Compact square resolution label for narrow X-axis ticks (`1024×1024` -> `1024²`). */
 export function shortStop(s) {
   const m = String(s).match(/^(\d+)×(\1)$/);
@@ -314,13 +401,34 @@ export function readout(model, streams, key, i, hw = DEFAULT_HW()) {
 
   const selfFmt = formatMetricCell(self, m);
   const otherMarkup = others.map((id) => figureRow(id, pts[id]?.[i] ?? null, m, hw, model)).join("");
-  const also = metrics
+  const alsoItems = metrics
     .filter((x) => x.key !== m.key)
     .map((x) => {
       const fmt = formatMetricCell(self, x);
       return `<span class="scale-also-item"><span class="scale-also-label">${esc(x.short)}</span><span class="scale-also-num">${fmt.text}</span><span class="scale-also-unit">${fmt.unit}</span></span>`;
+    });
+  const vfVer = isFinished(self) ? pointVersion(model, "vf", self) : null;
+  const altVers = secondarySelf
+    .map((id) => {
+      const p = pts[id]?.[i];
+      if (!isFinished(p)) return null;
+      const v = pointVersion(model, id, p);
+      return v ? { id, label: model?.seriesFormat?.[id] ?? engines[id]?.name ?? id, version: v } : null;
     })
-    .join("");
+    .filter(Boolean);
+  if (vfVer) {
+    const distinctAlt = altVers.filter((x) => x.version !== vfVer);
+    if (distinctAlt.length) {
+      const primaryLabel = model?.seriesFormat?.vf ?? "Vesperforge";
+      alsoItems.push(`<span class="scale-also-item"><span class="scale-also-label">${esc(primaryLabel)}</span><span class="scale-also-num">v${esc(vfVer)}</span></span>`);
+      for (const alt of distinctAlt) {
+        alsoItems.push(`<span class="scale-also-item"><span class="scale-also-label">${esc(alt.label)}</span><span class="scale-also-num">v${esc(alt.version)}</span></span>`);
+      }
+    } else {
+      alsoItems.push(`<span class="scale-also-item"><span class="scale-also-label">Version</span><span class="scale-also-num">v${esc(vfVer)}</span></span>`);
+    }
+  }
+  const also = alsoItems.join("");
   return `<span class="scale-head"><span class="scale-head-main"><span class="scale-title">${title}</span>${dirHint}</span>${lead}</span>
 <span class="${figCls}">
   <span class="scale-fig is-self${selfFmt.missing ? " is-untested" : ""}"><span class="scale-fig-name"><span class="fig-swatch is-self" aria-hidden="true"></span>${esc(seriesLabel(model, "vf"))}</span><span class="scale-fig-num">${selfFmt.text}</span><span class="scale-fig-unit">${selfFmt.unit}</span></span>
@@ -475,7 +583,11 @@ export function scalePanel(model, hw = DEFAULT_HW()) {
       (pts[id] ?? []).some((p, i) => Boolean(p && (p.aborted || p.stalled || p.timeout) && (zoneStop < 0 || i < zoneStop))),
     );
   });
-  const legendItems = ids.map((id) => `<li class="${toneClass(id)}"><span class="legend-line" aria-hidden="true"></span>${esc(seriesLabel(model, id))}</li>`);
+  const legendItems = ids.map((id) => {
+    const ver = isSelf(id) ? seriesVersionSpan(model, id) : "";
+    const verTag = ver ? ` <span class="legend-ver">${esc(ver)}</span>` : "";
+    return `<li class="${toneClass(id)}"><span class="legend-line" aria-hidden="true"></span>${esc(seriesLabel(model, id))}${verTag}</li>`;
+  });
   if (anyAbort) {
     legendItems.push(`<li><span class="${anyZone ? "legend-zone" : "legend-limit"}" aria-hidden="true"></span>Memory guard (${hw.abortGiB} GiB)</li>`);
   }

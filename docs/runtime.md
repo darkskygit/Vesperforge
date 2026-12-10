@@ -48,8 +48,8 @@ align prefill completion of nearly matched lanes so concurrent generation
 shares full-width batched decode steps instead of stranding one lane alone:
 `8192` remaining tokens for `Qwen3.8-Flash-Next` and `Qwen4-35B-A3B` with
 batched MTP, `4096` remaining tokens for `GLM-5.3-Flash` with NextN, `4096`
-remaining tokens always for `DeepSeek-V4.1-Flash`, `Ling-3.2`, `Inkling-2-Mini`
-and `ERNIE-5.5`, and disabled for other models (such as `Qwen3.8-27B`, or
+remaining tokens always for `DeepSeek-V4.1-Flash`, `Ling-3.2`, `Inkling-2-Mini`,
+`ERNIE-5.5` and `Qwen3.8-27B`, and disabled for other models (such as
 Flash-Next and GLM without MTP). Lanes further apart than that window proceed
 without unbounded blocking.
 

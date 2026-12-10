@@ -33,7 +33,8 @@ text models plot context lengths (`stops` with `{ ctx, prefill, decode, memory, 
 (`image: true`) plot output resolutions (`stops` with `{ res, seconds, memory }`,
 `{ res, aborted: true, memory? }`, or `null`).
 Models with multiple formats or precisions (such as SafeTensors and GGUF) share one panel via
-`self` engine variants (`vf_gguf`) and `seriesFormat` labels. Charts draw one metric at a time
+`self` engine variants (`vf_gguf`) and `seriesFormat` labels, and each model stamps its measured
+Vesperforge release via `seriesVersion` with optional per-point `vfVersion` overrides for mixed-version cells. Charts draw one metric at a time
 (union generation, steady decode, prefill, batch E2E, TTFT and peak memory for text, or time per
 image and peak memory with a `Lower is better` direction indicator for images), one stream beside
 four (or a single centered chart when only `1` is present), faint dotted connectors across unmeasured

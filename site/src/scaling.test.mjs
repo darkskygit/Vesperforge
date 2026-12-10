@@ -4,8 +4,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { models, machines, abortGiB, machine, headlineRuns, engines } from "./data/benchmarks.js";
-import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesLabel, shortStop, isSelf, firstStop, readout, scaleChart, scalePanel, defaultAt } from "./scaling.js";
-import { fullTable } from "./render.js";
+import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesLabel, shortStop, isSelf, firstStop, readout, scaleChart, scalePanel, defaultAt, compareSemver, formatVersionSpan, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
+import { benchmarks, fullTable } from "./render.js";
 import { gain, leadTag, num } from "./format.js";
 
 const strip = ({ ctx, res, ...rest }) => rest;
@@ -173,6 +173,7 @@ test("the readout shows all measured runtimes, honest trailing leads, and stops"
   assert.equal(defaultAt(maxQ.scaling), 2, "M5 Max Qwen4 opens on 128K where both W=1 and W=4 ran");
   const max256W4 = readout(maxQ, "4", "decode", 3, max);
   assert.ok(max256W4.includes("Not run at 256K"));
+  assert.doesNotMatch(max256W4, />v\d+\.\d+\.\d+</, "untested stop must not display a Vesperforge version badge");
 });
 
 /** A model the code has never seen, with `n` stops and a runtime that stops before the end. */
@@ -474,4 +475,49 @@ test("timeout state renders cleanly in readouts and the summary table for inferd
   const table = fullTable();
   assert.match(table, /inferd exact \(SafeTensors\)<\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>188\.9<\/td>/);
   assert.match(table, /inferd fast \(SafeTensors\)<\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>183\.4<\/td>/);
+});
+
+test("every machine and model stamps audited Vesperforge version metadata across panels, legends, readouts and table", () => {
+  assert.ok(compareSemver("0.0.3", "0.0.14") < 0);
+  assert.equal(formatVersionSpan(["0.0.14", "0.0.3", "0.0.14"]), "v0.0.3 to v0.0.14");
+  assert.equal(formatVersionSpan(["0.0.22"]), "v0.0.22");
+
+  const semverRe = /^\d+\.\d+\.\d+$/;
+  for (const hw of machines) {
+    for (const m of hw.models) {
+      assert.ok(m.seriesVersion?.vf, `${hw.id}/${m.id} missing seriesVersion.vf`);
+      for (const [id, v] of Object.entries(m.seriesVersion)) {
+        assert.ok(isSelf(id), `${hw.id}/${m.id} seriesVersion key ${id} must be self`);
+        assert.match(v, semverRe, `${hw.id}/${m.id} seriesVersion.${id} invalid semver ${v}`);
+      }
+      assert.ok(modelVersionSpan(m).startsWith("v"), `${hw.id}/${m.id} modelVersionSpan`);
+      for (const w of ["1", "4"]) {
+        for (const [id, pts] of Object.entries(m.scaling?.[w] ?? {})) {
+          if (!isSelf(id) || !Array.isArray(pts)) continue;
+          for (const p of pts) {
+            if (!p || p.aborted || p.stalled || p.timeout) continue;
+            const pv = pointVersion(m, id, p);
+            assert.match(pv ?? "", semverRe, `${hw.id}/${m.id} W=${w} ${id} missing pointVersion`);
+          }
+        }
+      }
+    }
+  }
+
+  const benchHtml = benchmarks();
+  assert.ok(benchHtml.includes("Vesperforge v0.0.14"));
+  assert.ok(benchHtml.includes("Vesperforge v0.0.3 to v0.0.8"));
+  assert.ok(benchHtml.includes("Vesperforge v0.0.21 to v0.0.22"));
+  assert.ok(benchHtml.includes('class="legend-ver"'));
+
+  const pro = machines.find((h) => h.id === "m5-pro");
+  const proAnima = pro.models.find((m) => m.id === "anima-turbo");
+  assert.equal(seriesVersionSpan(proAnima, "vf"), "v0.0.21 to v0.0.22");
+  assert.ok(readout(proAnima, "1", "seconds", 0, pro).includes(">v0.0.21<"));
+  assert.ok(readout(proAnima, "1", "seconds", 2, pro).includes(">v0.0.22<"));
+
+  const table = fullTable();
+  assert.ok(table.includes('class="t-ver">v0.0.14</span>'));
+  assert.ok(table.includes('class="t-ver">v0.0.17</span>'));
+  assert.ok(table.includes('class="t-ver">v0.0.19</span>'));
 });
