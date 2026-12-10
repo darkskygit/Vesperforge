@@ -4,19 +4,24 @@ const canvas = document.getElementById("vf-stage");
 const ctx = canvas.getContext("2d");
 const textarea = document.getElementById("vf-composer");
 const surfacesRoot = document.getElementById("vf-surfaces");
+const liveRegion = document.getElementById("vf-live-region");
 const bootRing0 = document.getElementById("vf-boot-ring0");
 const bootStatus = document.getElementById("vf-boot-status");
 
 const params = new URLSearchParams(window.location.search);
 const safeMode = params.get("safe") === "1";
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 let client = null;
 let eventSource = null;
 let reconnectTimer = null;
+let frameTimer = null;
 let reconnectSeconds = 1;
 let scheduled = false;
 let imeComposing = false;
+let securityDialogOpen = false;
+const MAX_IFRAME_QUEUE = 64;
 const surfaceFrames = new Map();
 const measuredKeys = new Set();
 
@@ -61,6 +66,7 @@ function renderFrame() {
 
   let frame;
   try {
+    client.set_now_ms(Math.floor(performance.now()));
     const rawFrame = client.render_frame_json(w, h, dpr);
     frame = JSON.parse(rawFrame);
   } catch (err) {
@@ -68,6 +74,19 @@ function renderFrame() {
     return;
   }
   document.title = frame.title || "VF Harness";
+  securityDialogOpen = Boolean(frame.security_dialog_open);
+  if (liveRegion && typeof frame.live_announcement === "string" && frame.live_announcement.length > 0) {
+    liveRegion.textContent = "";
+    liveRegion.textContent = frame.live_announcement;
+  }
+  window.clearTimeout(frameTimer);
+  frameTimer = null;
+  if (typeof frame.next_timer_ms === "number" && frame.next_timer_ms > 0) {
+    frameTimer = window.setTimeout(() => {
+      frameTimer = null;
+      dispatchAndExecute({ type: "tick", now_ms: Math.floor(performance.now()) });
+    }, frame.next_timer_ms);
+  }
 
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -176,6 +195,38 @@ function drawCommand(c, cmd, missingWidths) {
   }
 }
 
+function deliverToSurfaceEntry(entry, msg) {
+  if (!entry) return;
+  if (securityDialogOpen || !entry.port) {
+    if (entry.queue.length >= MAX_IFRAME_QUEUE) {
+      entry.queue.shift();
+      entry.overflowed = true;
+    }
+    entry.queue.push(msg);
+    return;
+  }
+  entry.port.postMessage(msg);
+}
+
+function flushSurfaceQueue(entry) {
+  if (!entry || !entry.port || securityDialogOpen) return;
+  if (entry.overflowed) {
+    entry.port.postMessage({ kind: "resync" });
+  }
+  while (entry.queue.length > 0) {
+    entry.port.postMessage(entry.queue.shift());
+  }
+  entry.overflowed = false;
+}
+
+function extractPluginIdFromEntrypoint(ep) {
+  const prefix = "/plugins/";
+  if (!ep.startsWith(prefix)) return "";
+  const rest = ep.slice(prefix.length);
+  const idx = rest.indexOf("/surfaces/");
+  return idx > 0 ? rest.slice(0, idx) : "";
+}
+
 function syncDomAnchors(frame) {
   let composerAnchor = null;
   const activeSurfaceIds = new Set();
@@ -189,32 +240,63 @@ function syncDomAnchors(frame) {
       const top = Math.max(28, anchor.rect.y);
       const bottom = anchor.rect.y + anchor.rect.h;
       const height = Math.max(0, bottom - top);
-      const visible = anchor.visible && anchor.rect.w > 0 && height >= 16;
+      const visible = anchor.visible && !securityDialogOpen && anchor.rect.w > 0 && height >= 16;
 
       activeSurfaceIds.add(anchor.id);
-      let iframe = surfaceFrames.get(anchor.id);
-      if (!iframe && visible) {
-        iframe = document.createElement("iframe");
+      let entry = surfaceFrames.get(anchor.id);
+      if (!entry && visible) {
+        const iframe = document.createElement("iframe");
         iframe.className = "vf-surface-frame";
         iframe.setAttribute("sandbox", "allow-scripts");
         iframe.referrerPolicy = "no-referrer";
         iframe.src = ep;
+        entry = {
+          iframe,
+          surfaceId: anchor.kind.surface_id || "",
+          pluginId: extractPluginIdFromEntrypoint(ep),
+          port: null,
+          queue: [],
+          overflowed: false,
+        };
+        iframe.addEventListener("load", () => {
+          if (!iframe.contentWindow) return;
+          const channel = new MessageChannel();
+          entry.port = channel.port1;
+          channel.port1.start();
+          iframe.contentWindow.postMessage({ kind: "vf:init_port" }, "*", [channel.port2]);
+          flushSurfaceQueue(entry);
+        });
         surfacesRoot.appendChild(iframe);
-        surfaceFrames.set(anchor.id, iframe);
+        surfaceFrames.set(anchor.id, entry);
       }
-      if (iframe) {
+      if (entry) {
+        const iframe = entry.iframe;
         iframe.style.display = visible ? "block" : "none";
         iframe.style.left = `${anchor.rect.x}px`;
         iframe.style.top = `${top}px`;
         iframe.style.width = `${anchor.rect.w}px`;
         iframe.style.height = `${height}px`;
+        const isInert = Boolean(anchor.inert) || securityDialogOpen;
+        iframe.style.pointerEvents = isInert ? "none" : "auto";
+        iframe.inert = isInert;
+        if (isInert) {
+          iframe.setAttribute("inert", "");
+        } else {
+          iframe.removeAttribute("inert");
+        }
+        if (!securityDialogOpen) {
+          flushSurfaceQueue(entry);
+        }
       }
     }
   }
 
-  for (const [id, iframe] of surfaceFrames.entries()) {
+  for (const [id, entry] of surfaceFrames.entries()) {
     if (!activeSurfaceIds.has(id)) {
-      iframe.remove();
+      if (entry.port && entry.port.close) {
+        entry.port.close();
+      }
+      entry.iframe.remove();
       surfaceFrames.delete(id);
     }
   }
@@ -248,6 +330,7 @@ async function dispatchAndExecute(uiEvent) {
   if (!client) return;
   let intents = [];
   try {
+    client.set_now_ms(Math.floor(performance.now()));
     const rawIntents = client.dispatch_ui_event_json(JSON.stringify(uiEvent));
     intents = JSON.parse(rawIntents);
   } catch (err) {
@@ -262,9 +345,14 @@ async function dispatchAndExecute(uiEvent) {
 
 async function sendCommand(command) {
   const resp = await postJson("/v1/commands", command);
-  if (resp && client) {
+  if (client) {
+    const effective = resp || {
+      status: "rejected",
+      code: "transport",
+      message: "Request failed",
+    };
     try {
-      client.handle_action_response_json(JSON.stringify(resp));
+      client.handle_action_response_json(JSON.stringify(effective));
       scheduleRender();
     } catch (err) {
       console.error("handle_action_response failed", err);
@@ -391,10 +479,15 @@ async function executeIntent(intent) {
     case "resolve_unknown_exec":
     case "retry_plugin":
     case "toggle_plugin_disabled":
-      if (activeSid) {
+    case "trust_plugin":
+    case "cancel_plugin_trust":
+    case "reload_plugin":
+    case "sandbox_allow_once":
+    case "sandbox_keep_denied":
+      if (activeSid || intent.kind.includes("plugin")) {
         await sendCommand({
           type: "action",
-          addr: { session: intent.session_uid || activeSid, branch: intent.branch_id || activeBid },
+          addr: { session: intent.session_uid || activeSid || "", branch: intent.branch_id || activeBid || "main" },
           op: intent.op_id || `host-${Date.now()}`,
           instance: "host",
           view_revision: viewRev,
@@ -453,6 +546,23 @@ function connectEventStream(sessionUid, branchId) {
     if (!client) return;
     try {
       client.ingest_event_json(ev.data);
+      const env = JSON.parse(ev.data);
+      const inner = env && env.ev;
+      if (inner && inner.type === "doc_patch") {
+        const msg = {
+          kind: "doc_patch",
+          scope: inner.scope,
+          plugin_id: inner.plugin_id,
+          branch_id: inner.branch_id || null,
+          key: inner.key || null,
+          value: inner.value,
+        };
+        for (const entry of surfaceFrames.values()) {
+          if (entry.pluginId === inner.plugin_id && (inner.scope !== "surface" || !inner.key || inner.key === entry.surfaceId)) {
+            deliverToSurfaceEntry(entry, msg);
+          }
+        }
+      }
       scheduleRender();
     } catch (err) {
       console.error("ingest_event failed", err);
@@ -483,6 +593,7 @@ function normalizeShortcutKey(ev) {
 async function dispatchShortcutEvent(ev, modPrimary) {
   if (!client) return false;
   try {
+    client.set_now_ms(Math.floor(performance.now()));
     const res = JSON.parse(
       client.try_key_shortcut_json(
         JSON.stringify({
@@ -491,6 +602,7 @@ async function dispatchShortcutEvent(ev, modPrimary) {
           alt: ev.altKey,
           shift: ev.shiftKey,
           key: normalizeShortcutKey(ev),
+          repeat: Boolean(ev.repeat),
         }),
       ),
     );
@@ -513,6 +625,11 @@ function wireDomListeners() {
   darkQuery.addEventListener("change", (ev) => {
     if (!client) return;
     client.set_dark_mode(ev.matches);
+    scheduleRender();
+  });
+  reducedMotionQuery.addEventListener("change", (ev) => {
+    if (!client) return;
+    client.set_reduced_motion(ev.matches);
     scheduleRender();
   });
 
@@ -655,6 +772,8 @@ async function boot() {
   try {
     await init();
     client = new WasmClient(darkQuery.matches, safeMode);
+    client.set_reduced_motion(reducedMotionQuery.matches);
+    client.set_now_ms(Math.floor(performance.now()));
     if (bootRing0) {
       bootRing0.style.display = "none";
     }

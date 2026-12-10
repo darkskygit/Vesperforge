@@ -34,6 +34,19 @@ impl WasmClient {
         });
     }
 
+    pub fn set_now_ms(&mut self, now_ms: f64) {
+        let clamped = if now_ms.is_finite() && now_ms > 0.0 {
+            now_ms as u64
+        } else {
+            0
+        };
+        self.app.set_now_ms(clamped);
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.app.set_reduced_motion(reduced);
+    }
+
     pub fn load_snapshot_json(&mut self, raw: &str) -> Result<(), JsValue> {
         let val: Value = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid snapshot: {err}")))?;
@@ -88,12 +101,13 @@ impl WasmClient {
             .active_branch_id()
             .unwrap_or("main")
             .to_owned();
-        let (handled, intents) = self.app.route_key_down(
+        let (handled, intents) = self.app.route_key_down_with_repeat(
             req.mod_primary,
             req.ctrl,
             req.alt,
             req.shift,
             req.key,
+            req.repeat,
             &sid,
             &bid,
         );
@@ -138,12 +152,12 @@ impl WasmClient {
         {
             let resp: ActionResponse = serde_json::from_value(val)
                 .map_err(|err| JsValue::from_str(&format!("invalid action response: {err}")))?;
-            self.app.state.handle_action_response(resp);
+            self.app.handle_action_response(resp);
         } else if let (Some(code), Some(message)) = (
             val.get("code").and_then(Value::as_str),
             val.get("message").and_then(Value::as_str),
         ) {
-            self.app.state.handle_action_response(ActionResponse::Rejected {
+            self.app.handle_action_response(ActionResponse::Rejected {
                 code: code.to_owned(),
                 message: message.to_owned(),
             });
@@ -213,4 +227,6 @@ struct ShortcutInput {
     alt: bool,
     shift: bool,
     key: String,
+    #[serde(default)]
+    repeat: bool,
 }

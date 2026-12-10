@@ -48,6 +48,8 @@ pub struct DomAnchor {
     pub rect: Rect,
     pub visible: bool,
     pub z_order: u16,
+    #[serde(default)]
+    pub inert: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder_reason: Option<String>,
 }
@@ -61,6 +63,7 @@ impl DomAnchor {
             rect,
             visible,
             z_order: 10,
+            inert: false,
             placeholder_reason: None,
         }
     }
@@ -78,7 +81,7 @@ impl DomAnchor {
         let placeholder_reason = if !safe {
             Some("Blocked unsafe surface entrypoint".to_owned())
         } else if obscured {
-            Some("Hidden while overlay is open".to_owned())
+            Some("Paused while a security dialog is open".to_owned())
         } else {
             None
         };
@@ -91,8 +94,15 @@ impl DomAnchor {
             rect,
             visible: safe && !obscured && rect.w > 0.0 && rect.h >= 16.0,
             z_order: 5,
+            inert: false,
             placeholder_reason,
         }
+    }
+
+    /// Marks whether pointer and focus input on the anchored iframe are suspended.
+    pub fn with_inert(mut self, inert: bool) -> Self {
+        self.inert = inert;
+        self
     }
 }
 

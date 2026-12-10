@@ -200,8 +200,17 @@ Syntax colors are fixed per theme and are not part of the semantic token set. Ev
 | health light `success` | `ring0-bar` | 3.0 | 5.82 | 5.82 |
 | health light `warning` | `ring0-bar` | 3.0 | 5.85 | 5.85 |
 | health light `error` | `ring0-bar` | 3.0 | 5.89 | 5.89 |
+| `status-warning` | `surface-elevated` | 4.5 | 5.49 | 6.00 |
+| `status-error` | `surface-elevated` | 4.5 | 5.48 | 6.03 |
+| `status-denial` | `surface-elevated` | 4.5 | 5.46 | 6.00 |
+| `muted-foreground` | `surface-elevated` | 4.5 | 5.14 | 4.76 |
+| `status-warning` | `muted` | 4.5 | 4.99 | 5.93 |
+| `status-error` | `muted` | 4.5 | 4.98 | 5.96 |
+| `status-warning` | `popover` | 4.5 | 5.49 | 6.28 |
+| `status-error` | `popover` | 4.5 | 5.48 | 6.31 |
+| `status-success` | `popover` | 4.5 | 5.47 | 6.25 |
 
-`border` and `sidebar-border` are decorative dividers. Interactive boundaries use `input` and `ring`, which meet 3.0.
+`border` and `sidebar-border` are decorative dividers. Interactive boundaries use `input` and `ring`, which meet 3.0. In dark mode, checkboxes inside `surface-elevated` use `foreground` at 60 percent alpha for the 1 px outline because `input` alone reaches 2.87 there.
 
 ## 4. Geometry, type and layout tokens
 
@@ -365,9 +374,9 @@ Conditional rendering: a node whose `when` is false takes no space. Text in `val
 ### 8.1 Ring 0 bar
 
 ```text
-+------------------------------------------------------------------------------------------------+
-| [V] demo-repo / Fix flaky fetch  >  [b] fix-timeout (2 ahead)  [~ main running]  |  (o)4 (o)1 (o)0  |  Safe mode [ ]  |  Recovery  |
-+------------------------------------------------------------------------------------------------+
++---------------------------------------------------------------------------------------------------+
+| [V] demo-repo / Fix flaky fetch  >  [b] fix-timeout (2 ahead)  [~ main running]  |  [(x) 1 isolated  +2]  |  Safe mode [ ]  |  Recovery  |
++---------------------------------------------------------------------------------------------------+
   28 px high including the 1 px ring0-bar-border at the bottom
 ```
 
@@ -376,13 +385,13 @@ Conditional rendering: a node whose `when` is false takes no space. Text in `val
 | Identity | App mark (16 px), workspace name, session title (weight 600, truncates first) | Click opens the session switcher (`Mod+P`) |
 | Branch chip | Branch icon, active branch name, divergence hint ("2 ahead" of its fork point), pinned to the session | Click or `Mod+Shift+B` opens the branch menu: checkout, rename, fork here, open tree |
 | Run chip | Appears only while a run streams on any branch: spinner plus "main running" or "running 14 s" | Click jumps to that branch. A run on another branch never blocks the visible branch. |
-| Health lights | Three counters: healthy, degraded, breaker open. Zero counters render dimmed. | Click opens the health popover |
+| Plugin capsule | Single state capsule showing the highest severity plugin state plus `+N` for lower non healthy states, max 136 px | Click opens the health popover (section 8.2) |
 | Safe mode | Switch. On reloads with `?safe=1` and shows a `SAFE MODE` pill in `status-warning` | `Mod+Alt+S`. Reserved. Plugins cannot intercept it. |
 | Recovery | Link to `/recovery` | Opens in the same tab. Always reachable without Wasm. |
 
-Tokens: fill `ring0-bar`, text `ring0-bar-foreground`, bottom rule `ring0-bar-border`, dividers `ring0-bar-foreground` at 20 percent alpha, health lights use the dark theme `status-success`, `status-warning` and `status-error` in both themes (5.82 to 5.89 against the bar). Text is 12 px, weight 500 for chips. Chips are 20 px high with radius-sm and a 12 percent `ring0-bar-foreground` hover fill. Focus uses a 2 px `ring0-bar-border` ring.
+Tokens: fill `ring0-bar`, text `ring0-bar-foreground`, bottom rule `ring0-bar-border`, dividers `ring0-bar-foreground` at 20 percent alpha, capsule state colors use the dark theme `status-success`, `status-warning` and `status-error` in both themes (5.82 to 5.89 against the bar). Text is 12 px, weight 500 for chips. Chips are 20 px high with radius-sm and a 12 percent `ring0-bar-foreground` hover fill. Focus uses a 2 px `ring0-bar-border` ring.
 
-Z order from top: the Ring 0 bar and the approval modal share the top layer, then Ring 0 popovers, other dialogs, drawers and the page. The approval overlay starts below the bar, so neither covers the other. Nothing else draws above the bar and nothing can position content under it.
+Z order from top: the Ring 0 bar and the security dialogs (section 13) share the top layer, then Ring 0 popovers, other dialogs, drawers and the page. The dialog overlay starts below the bar (y = 28 px), so neither covers the other. Nothing else draws above the bar and nothing can position content under it.
 
 States:
 
@@ -390,24 +399,61 @@ States:
 |---|---|
 | Loading (Wasm booting) | Static HTML version of the bar from `boot.js`: identity, `Loading`, Safe mode link, Recovery link |
 | Disconnected | Run chip replaced by "Reconnecting" in `status-warning` with a retry countdown |
-| Safe mode | `SAFE MODE` pill, health lights replaced by "Plugin UI off" |
+| Safe mode | `SAFE MODE` pill, plugin capsule replaced by "Plugin UI off" |
 | No session | Identity plus "No session", branch chip hidden |
 
-### 8.2 Health lights and the health popover
+### 8.2 Ring 0 plugin capsule and health popover
+
+The capsule replaces the three health counters in the same zone. It uses the existing 136 px budget and never grows past it, so no other zone moves.
+
+| State (highest wins) | Icon and word | Color on `ring0-bar` |
+|---|---|---|
+| Isolated (breaker open after 3 strikes) | `(x) N isolated` | dark `status-error` (5.89) |
+| Needs trust | `(?) N need trust` | `ring0-bar-foreground` (14.74) with 1 px `ring0-bar-border` outline |
+| Rolled back (last reload failed, last known good runs) | `(!) N rolled back` | dark `status-warning` (5.85) |
+| Degraded (slot fell back or clamp fired) | `(!) N degraded` | dark `status-warning` (5.85) |
+| Healthy | `(o) N plugins` | dark `status-success` (5.82) |
+| Safe mode | `Plugin UI off` | `ring0-bar-foreground` at 70 percent |
+
+| Part | Spec |
+|---|---|
+| Geometry | Height 20 px, y = 4 px, radius full, padding 0 2u, gap 1u between icon and word. Ring 0 type (12/16, locked) weight 500. Width = content, max 136 px. When the content would exceed 136 px the capsule shortens in this order: the word shortens ("isolated" to "iso", "rolled back" to "rb", "need trust" to "trust", "degraded" to "deg", "plugins" dropped), then the word drops. The icon, the number and the `+N` suffix are never truncated. |
+| Other states | When more than one non healthy state exists, a suffix `+N` (count of plugins in lower non healthy states) follows the word in `ring0-bar-foreground` at 70 percent. |
+| Narrow bars | Below 1180 px viewport the word drops and the capsule shows icon and number only, min 40 px. |
+| Fill | Non healthy states use a 12 percent fill of their own color. Healthy has no fill. Hover adds the 12 percent `ring0-bar-foreground` fill of every Ring 0 chip. Focus uses the 2 px `ring0-bar-border` ring. |
+| Change cue | When the state gets worse, the capsule pulses its fill once (200 ms in, 200 ms out). No pulse under reduced motion. No sound, no focus change. Screen readers get a polite live region: "repo.check isolated after 3 failures". |
+| Click | Toggles the health popover. Hit area is the full 28 px bar height across the capsule width. |
+
+Health popover:
 
 ```text
-+-- Plugins (6) -------------------------------------- [Open recovery] --+
-| (o) repo.check        3f9a1c2   healthy                                |
-| (o) plan-verify       71be04d   healthy                                |
-| (!) canvas-view       9d40e8a   degraded  1 slot fell back  [Details]  |
-| (x) lint-panel        c21f7b0   breaker open after 3 failures          |
-|                                  [Retry] [Disable]                     |
-+------------------------------------------------------------------------+
++-- Plugins  1 isolated  1 rolled back  4 healthy ---------------- [Open recovery] --+
+| ISOLATED                                                                            |
+| (x) lint-panel      c21f7b0   isolated after 3 failures                             |
+|     render.tool:edit  eval_limit at /root/children/2   3 times in 40 s              |
+|                                                          [Reset]  [Reload]  [...]   |
+| ROLLED BACK                                                                         |
+| (!) canvas-view     9d40e8a   running last known good                              |
+|     Reload of 2be91f0 failed at stage 3 of 4 (self test)                            |
+|                                                         [Details]  [Reload]  [...]  |
+| NEEDS TRUST                                                                         |
+| (?) repo.check      3f9a1c2   read-only preview                    [Review trust]   |
+| > 4 healthy                                                                         |
++-------------------------------------------------------------------------------------+
 ```
 
-Each row: light, plugin id, first 7 hex digits of `content_hash`, state word, last diagnostic in `sm`. Width 420 px, `popover` surface, opens below the bar. `Details` expands the structured diagnostic with its JSON pointer in `code`.
-
-Light states: healthy (every contribution renders) is `status-success`. Degraded (at least one slot fell back or a contrast or geometry clamp fired) is `status-warning`. Breaker open (3 failures for one `(plugin_id, content_hash)`) is `status-error`. The breaker closes only on a new content hash or an explicit retry.
+| Part | Spec |
+|---|---|
+| Surface | `popover`, width 420 px (min(420, viewport width - 16)), radius-lg, padding 2u 0, max height 60 percent of the viewport with internal scroll. Opens below the bar, right aligned to the capsule. Closes on `Esc`, outside click or capsule click. Normal Ring 0 popover layer, below the security dialogs. While it is open every U4 `surface` iframe gets `pointer-events: none` and `inert`, so an iframe can neither take the click that closes the popover nor take focus. Both are removed on close. |
+| Header | "Plugins" `sm` weight 600, then the counts in `xs` with their state colors (Light `popover`: warning 5.49, success 5.47. Dark `popover`: warning 6.28, error 6.31, success 6.25). `Open recovery` link on the right. |
+| Groups | Isolated, Rolled back, Degraded, Needs trust, then Healthy folded as "> N healthy". Group label `xs` weight 600 `muted-foreground`, letter spacing 0.04em, padding 2u 3u 1u. |
+| Row | Line 1, 28 px: light icon in state color, plugin id `sm` weight 500, hash = first 7 hex of `content_hash` in mono `xs` `muted-foreground`, state words `sm` in state color. Line 2, 20 px: failure reason `sm` `muted-foreground`: slot, diagnostic code, JSON pointer and strike count with time span. Line 3: actions, right aligned, 24 px buttons, gap 2u. Rows separate with a 1 px `border`. |
+| Reset (isolated) | Clears the 3 strikes for this exact `(plugin_id, content_hash)` and loads it again. If it fails 3 more times it is isolated again. Outline button. |
+| Reload (isolated, rolled back) | Reads the plugin files again and runs the 4 stage `plugin_reload`. A new content hash starts with zero strikes. A new hash that needs trust goes to Needs trust instead. `secondary` button. |
+| Overflow `[...]` | Disable for this session, Copy diagnostics, Copy plugin path. The browser client never asks the host to open a folder. |
+| Review trust | Opens the trust modal (section 13.1) for that plugin. |
+| Details (rolled back) | Expands the 4 stage result (section 8.4) in place. |
+| Live update | Rows update in place while open. A row that becomes healthy fades out after 1 s into the folded group. |
 
 ### 8.3 Slot error boundary
 
@@ -418,6 +464,25 @@ When one contribution fails to evaluate or render, only that slot falls back to 
 ```
 
 The strip is 24 px, `status-warning` icon and text on `card`, with a 2 px left rule in `status-warning`. Expanded, it shows the diagnostic (stage, code, JSON pointer) in `code`. `stage.main` failure falls back to the built in layout and keeps the transcript scroll anchor and the composer draft.
+
+### 8.4 Reload failed strip (last known good kept)
+
+When `plugin_reload` fails at any stage and the host keeps the last known good snapshot, a non blocking strip appears at the top of `stage.main`, between the stage header row and the transcript. It pushes the transcript down by its height. It never overlays content, never takes focus, and does not stop a run.
+
+```text
++ ! canvas-view reload failed at stage 3 of 4 (self test). Still running 9d40e8a.   [Details] [Reload] [x] +
+```
+
+| Part | Spec |
+|---|---|
+| Geometry | Height 32 px, padding 0 3u, full stage width, radius 0, bottom 1 px `border`. Same visual family as the slot fallback strip (section 8.3): `muted` fill, 2 px left rule `status-warning`. |
+| Text | Icon and "canvas-view reload failed" `sm` weight 500 `status-warning` (4.99 Light, 5.93 Dark on `muted`). Rest `sm` `foreground`. Hash in mono. Truncates the middle part first, buttons never truncate. |
+| Several failures | One strip only: "2 plugin reloads failed. Still running the last good versions." Details lists them. |
+| Details | Expands the strip downward (animate 160 ms) to show the 4 stages as a row of steps: `Validate`, `Handshake`, `Self test`, `Swap`. Passed steps: `status-success` check. Failed step: `status-error` cross and the diagnostic with its JSON pointer in `code`. Not reached steps: `muted-foreground` dot. |
+| Reload | Runs `plugin_reload` again. While running, the strip shows a 12 px spinner and "Reloading", buttons disabled. |
+| Dismiss `[x]` | Hides the strip until the next failure of a different hash. The capsule keeps Rolled back until a reload succeeds. |
+| Clears | On a successful reload of that plugin, the strip turns to "canvas-view reloaded. Now running 2be91f0." with a `status-success` rule for 3 s, then collapses (160 ms). |
+| Agent self repair | A reload started by the agent mid run uses the same strip. It shows "started by the agent" in `xs` `muted-foreground` after the hash. |
 
 ## 9. Phase 0 screens
 
@@ -739,14 +804,44 @@ While running, `$doc` streams from the branch live document at about 100 ms and 
 | State | Body |
 |---|---|
 | Arguments streaming | Header shows the tool name and "preparing". Body shows the partial arguments in `code` at 60 percent opacity. |
+| Needs approval | Host approval footer stays visible in every mode. With `[Raw]` on, the content region shows frozen `final_args`, fingerprint and Copy above the footer. |
 | Running | Built in body with live data. `bash` shows the output tail. |
 | Done | Built in body |
 | Failed | Built in body plus a red left rule. `bash` opens on stderr. |
 | Denied, blocked, sandbox failed | Section 10 |
 | Interrupted | Body with whatever data arrived and a footer "Stopped before completion" |
-| Unknown, verify | Footer: "This call may have run before the restart. Check its effects." Buttons `Mark as done` and `Run again` (both need a click, nothing runs on its own) |
+| Unknown, verify | Footer: "This call may have run before the restart. Check its effects." Buttons `Mark as done` and `Run again` (both need a click, nothing runs on its own, stays visible with `[Raw]` on) |
 | Skipped | No body. One line: "Skipped: the user branched before execution." |
 | View failed | Default host view plus the folded warning strip (section 8.3) |
+
+#### Pending approval with `[Raw]` on
+
+```text
++-- [>] bash  touch ok.txt                               (!) Needs approval  [Raw*] --+
+|  Arguments (frozen)                                  fp 7c1e90ab44d2e8f1  [Copy]  |
+|  +------------------------------------------------------------------------------+ |
+|  | {                                                                            | |
+|  |   "command": "touch ok.txt",                                                 | |
+|  |   "timeout_ms": 120000                                                       | |
+|  | }                                                                            | |
+|  +------------------------------------------------------------------------------+ |
+|  ------------------------------------------------------------------------------- |
+|  Approval required before running this tool.            [Allow once]  [ Deny ]   |
++------------------------------------------------------------------------------------+
+```
+
+| Rule | Spec |
+|---|---|
+| Footer independence | The card body splits into a content region and a host footer region. The footer is drawn after the content in every body mode (summary, `ViewSpec`, raw, slot fallback) and is never inside a branch that can return early. |
+| Footer geometry | Height 40 px, fixed, measured once in `measure_tool_entry`. Top divider 1 px `border` at the footer top, inset 0 in the body width. Buttons 24 px high, vertically centered (8 px above and below). Hit rects are the button rects extended 4 px up and down (32 px tall), which stays inside the footer because the content region ends 8 px above the divider. Allow 96 x 24, Deny 72 x 24, gap 2u, right aligned to the body right edge. Prompt text `xs` weight 500 `status-warning` left aligned, truncates before the buttons. |
+| Content region | Height = body height minus 40. The raw `code-background` fill covers only this region, never the footer. |
+| Raw content while awaiting approval | Title row 20 px: "Arguments (frozen)" `sm` weight 500 `foreground`, the approval fingerprint (first 16 characters, prefixed "fp") in mono `xs` `muted-foreground`, and a 24 px `[Copy]` ghost button that copies the full JSON. Below it, `record.final_args` pretty printed with 2 space indent in mono `sm` on `code-background` (`code-foreground`), padding 1u 2u. |
+| Raw content after the run | Unchanged: `raw_output`. The `Arguments (frozen)` block stays above it, folded to one line, for every call that went through approval. Once `pending_approval` is none the folded line drops the fingerprint and shows only "Arguments (frozen)" and Copy. |
+| Height cap | At most 16 lines in the content region. Longer content scrolls inside the region with a 4 px scrollbar. The card height does not change with the scroll position. `measure_tool_entry` counts the argument lines (not `raw_output` lines) while the call awaits approval, so the card does not jump when `[Raw]` toggles. |
+| Toggle stability | Toggling `[Raw]` keeps the footer at the same screen position when the content height is equal, and keeps the card top anchored when it differs (transcript scroll anchor on the card top). Focus stays on the card. |
+| `[Raw]` on state | `accent` fill, `accent-foreground` text (10.49 Light, 10.82 Dark), 1 px `ring` outline. Off: ghost with `muted-foreground` text. Exposes pressed state to assistive tech. |
+| Keys | `r` toggles Raw (unchanged, host owned). With the card focused, `Tab` moves Raw, Copy, Allow once, Deny in that order. `Enter` on Deny denies. `Enter` on Allow once approves only after the card has been focused for 500 ms, so a key held while the card scrolls into focus cannot approve. Events with `key.repeat` set are ignored for both `Enter` and `Mod+Enter`. `Mod+Enter` with the card focused also approves after the same 500 ms. |
+| Same rule for Unknown | The Unknown footer ("This call may have run before the restart.", `Mark as done`, `Run again`) follows the same footer contract and also stays visible with `[Raw]` on. |
 
 ### 9.5 Tree navigation, revert and fork
 
@@ -919,78 +1014,168 @@ States:
 | Approval open | Composer stays visible under the overlay and does not take focus |
 | Head not at branch tip | Head chip in `primary`: "Continue from <node>". Sending appends there. |
 
-## 10. Sandbox refusal and one time escalation
+## 10. Core OS sandbox denial, elevation modal and runner failure
 
-This screen first ships with the OS sandbox in Phase 1. It is specified here so the tool card states in section 9.4 are complete.
+### 10.1 The two classes
 
-Two outcomes look similar to a user and must never be confused.
+The kernel sends one structured object in `ui_details.sandbox`. The client never classifies from stderr text. Contract:
 
-| | OS denial | Runner failure |
-|---|---|---|
-| Meaning | The sandbox worked and the OS refused an operation (for example `EPERM` on a write outside the workspace) | The sandbox itself failed to start or confine the process |
-| Capsule | Blocked by sandbox, `status-denial`, shield | Sandbox failed, `status-error`, cross |
-| Command ran? | Partly, up to the refused operation | No |
-| Escalation | `Review and allow once` | None. Fails closed. |
-| Actions | Review and allow once, Copy details | View diagnostics, Retry, Open recovery |
-
-Denial card body:
-
-```text
-+-- [shield] bash  ./scripts/sync.sh           2.3 s   (#) Blocked by sandbox  [Raw] --+
-|  The sandbox refused 1 operation.                                                   |
-|  write   ~/.cache/demo-tool/index.db      EPERM                                     |
-|  Policy  workspace-write   network off                                              |
-|                                         [Copy details]  [Review and allow once]     |
-+-------------------------------------------------------------------------------------+
+```json
+{"kind": "policy_denied",
+ "policy": {"mode": "workspace-write", "workspace_root": "/home/lin/demo-repo",
+            "additional_writable_roots": [], "denied_read_paths": ["/home/lin/.ssh", "/home/lin/.aws", "/home/lin/.gnupg"],
+            "allow_network": false},
+ "denials": [{"backend": "seatbelt", "denied_op": "filesystem", "access": "write",
+              "target_hint": "/home/lin/.cache/demo-tool/index.db", "exit_code": 1,
+              "stderr_excerpt": "open: /home/lin/.cache/demo-tool/index.db: Operation not permitted",
+              "protected": false}],
+ "grant": {"adds": [{"kind": "write", "path": "/home/lin/.cache/demo-tool"}],
+           "fingerprint": "7c1e90ab44d2e8f1"}}
 ```
 
-Runner failure card body:
-
-```text
-+-- [x] bash  ./scripts/sync.sh                        (x) Sandbox failed   [Raw] --+
-|  The sandbox could not start, so the command did not run.                        |
-|  Nothing was bypassed. Fix the sandbox setup, then retry.                         |
-|                                 [View diagnostics]  [Retry]  [Open recovery]      |
-+-----------------------------------------------------------------------------------+
+```json
+{"kind": "sandbox_failure", "error": "unavailable",
+ "message": "sandbox unavailable: this platform has no sandbox backend", "backend": "unavailable"}
 ```
 
-Allow once dialog:
-
-```text
-                      overlay over the whole page (Ring 0 bar stays above it)
-   +-- Allow once? -------------------------------------------------------------+
-   |  bash wants one extra permission for this exact call.                      |
-   |                                                                            |
-   |  Command      ./scripts/sync.sh --full                                     |
-   |  Directory    ~/demo-repo                                                  |
-   |  Adds         write  ~/.cache/demo-tool/                                   |
-   |  Keeps        network off, secrets hidden                                  |
-   |  Fingerprint  sha256 7c1e 90ab 44d2 e8f1                                   |
-   |                                                                            |
-   |  Applies to this call with these exact arguments only.                     |
-   |  Any change to the arguments needs a new approval.                         |
-   |                                                                            |
-   |                                    [ Deny ]   [ Allow once  Mod+Enter ]   |
-   +----------------------------------------------------------------------------+
-```
-
-| Rule | Spec |
+| Field | Rule |
 |---|---|
-| Surface | `surface-elevated`, radius-lg, width 560 px, padding 6u, title `lg` weight 600, field labels `muted-foreground`, values mono `sm` |
-| Diff of permissions | `Adds` lines in `status-denial`, `Keeps` lines in `muted-foreground` |
-| Iframes | Every `surface` iframe on the page is hidden and replaced by its placeholder while the dialog is open, and restored on close |
-| Default focus | `Deny`. `Enter` and `Esc` both deny. Only a click on `Allow once` or `Mod+Enter` allows. |
-| Arm delay | `Allow once` is disabled for the first 500 ms after the dialog opens, with a visible fill sweep, so a stray click or key repeat cannot approve |
-| Result | Allow: the call reruns with the extra grant and the card shows a badge "Allowed once" in `status-denial` tone. Deny: the card keeps Blocked by sandbox. |
+| Wire values | `policy.mode` is `read-only`, `workspace-write` or `danger-full-access` (`SandboxMode`, kebab case). `backend` is `seatbelt`, `landlock-seccomp` or `unavailable` (`SandboxKind`, kebab case). |
+| `denials[]` | One entry per `DenialEvidence`. `access` is `read`, `write` or absent. The kernel sets `access` only when the tool semantics fix it (for example the `write` and `edit` tools). An advisory filesystem denial classified from the stderr of a process such as `bash` has no `access`. `protected` is true when the target is under `denied_read_paths` (the defaults `~/.ssh`, `~/.aws`, `~/.gnupg` plus user and project additions). The kernel sets it. |
+| `grant` | The narrowest grant that would let this exact call pass. Absent when no denial has a concrete target (`denied_op` is `unknown`, or a filesystem denial without `target_hint`), when a filesystem denial has no `access`, or when the kernel rules below refuse it. Then no elevation is offered. |
+| `error` | `unavailable`, `policy_invalid` or `runner_crashed`. |
+
+Kernel rules for `protected` and `grant`. The client trusts these fields and never derives them. `stderr_excerpt` and `target_hint` are advisory text from an untrusted child process and are display only.
+
+1. `protected` and every grant path are computed from both the lexical and the canonical form of the target (`resolve_existing_or_lexical`). A target is protected when either form is inside a denied read path. A grant is checked against both forms.
+2. A write grant is the parent directory of the refused file. It is refused when that directory is `/`, a system root (`/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/private`, `/Library`, `/opt`, `/dev`, `/proc`, `/sys`), the home directory, the workspace root or any ancestor of it, or when it equals, contains or lies inside any denied read path. A filesystem denial without `access` never yields a write grant.
+3. `grant.fingerprint` binds principal, call node, frozen arguments, the grant, `run_id`, run epoch and the policy revision. A grant is consumed once by the single rerun it approves. It never changes the session, project or user `SandboxPolicy`. The rerun still passes `prepare_tool_args` and `tool_guard`. A changed epoch or policy revision invalidates it.
+4. When `policy.mode` is `read-only`, no write grant is offered. Policy composition only tightens, so a read only session cannot gain a write once. Read and network grants follow their own rules.
+
+| | PolicyDenied | SandboxFailure |
+|---|---|---|
+| Capsule | "(#) Blocked by sandbox", `status-denial`, shield | "(x) Sandbox failed", `status-error`, cross |
+| Left rule | 2 px `status-denial` | 2 px `status-error` |
+| Command ran | Partly, up to the refused operation | No |
+| Card actions | `Keep denied`, `Allow once...` (opens 10.3), `Copy details` | `View diagnostics`, `Retry`, `Open recovery` |
+| Elevation | Once, for this call and these exact arguments | Never. No button, no shortcut, no link to a policy setting. |
+
+### 10.2 Denial card body (`PolicyDenied`)
+
+```text
++-- [shield] bash  ./scripts/sync.sh              2.3 s   (#) Blocked by sandbox  [Raw] --+
+|  The sandbox refused 1 operation.                                                      |
+|  write    ~/.cache/demo-tool/index.db                              Operation not permitted
+|  Policy   Workspace write   network off   3 protected paths                            |
+|  > Details                                                                             |
+|  ------------------------------------------------------------------------------------  |
+|                                  [Copy details]  [Keep denied]  [Allow once...]        |
++----------------------------------------------------------------------------------------+
+```
+
+| Part | Spec |
+|---|---|
+| Summary | `base` `card-foreground`. "The sandbox refused 1 operation." or "The sandbox refused 3 operations." |
+| Denial rows | Up to 5 rows, 24 px. Column 1 (64 px): `read`, `write`, `network` or `unknown`, `sm` weight 500 `status-denial`. Column 2: target in mono `sm`, home shown as `~`, middle truncated. Column 3 right aligned: the OS message (`Operation not permitted`, `Permission denied`, `Read-only file system`) in `sm` `muted-foreground`. A protected target adds the tag "protected" in `status-error` `xs` weight 500 before column 3. More than 5 rows collapse into "and 4 more" (`sm`, `primary`). |
+| Policy row | Label "Policy" `sm` `muted-foreground`. Values `sm` `foreground` separated by 3u: mode word (Read only, Workspace write, Full access), "network off" or "network on", "N protected paths". Hover on the last shows the list. |
+| Details | Disclosure, closed by default. Shows backend (Seatbelt or Landlock with seccomp), exit code and each `stderr_excerpt` in `code` (`code-background`, mono `sm`, max 6 lines). |
+| Footer | 40 px, top divider 1 px `border`, buttons 24 px high, radius-sm, `xs` weight 500, gap 2u, right aligned. `Copy details` ghost. `Keep denied` outline (`border`, `foreground`). `Allow once...` `primary` fill. The trailing dots mean it opens a review dialog. It never allows directly. |
+| No grant | When `grant` is absent the footer shows only `Copy details`, and the summary gets a second line "No single permission would fix this, so allow once is not offered." in `sm` `muted-foreground`. |
+| Keep denied | Records the decision, removes `Keep denied` and `Allow once...`, and shows a badge "Kept denied" in `status-skipped` next to the capsule. The capsule stays Blocked by sandbox. |
+
+### 10.3 Allow once modal
+
+Uses the shared dialog contract (section 13). Three variants by the most sensitive denial in `grant.adds`.
+
+```text
+   +-- Allow once? -----------------------------------------------------------+
+   |  bash wants one extra permission for this exact call.                    |
+   |                                                                          |
+   |  Command      ./scripts/sync.sh --full                                   |
+   |  Directory    ~/demo-repo                                                |
+   |  Refused      write  ~/.cache/demo-tool/index.db                         |
+   |  Adds         write  ~/.cache/demo-tool/                                 |
+   |  Keeps        Workspace write. Network off. 3 protected paths hidden.    |
+   |  Fingerprint  sha256 7c1e 90ab 44d2 e8f1                                 |
+   |                                                                          |
+   |  Applies to this call with these exact arguments only.                   |
+   |  Any change to the arguments needs a new approval.                       |
+   |                                                                          |
+   |                              [ Keep denied ]   [ Allow once  Mod+Enter ] |
+   +--------------------------------------------------------------------------+
+```
+
+Protected read variant:
+
+```text
+   +-- Allow reading a protected path? ---------------------------------------+
+   |  | High risk. This path holds credentials.                              |
+   |  | bash would be able to read ~/.ssh/id_ed25519 and send it anywhere    |
+   |  | its output goes, including the model.                                |
+   |                                                                          |
+   |  Command      cat ~/.ssh/id_ed25519.pub ~/.ssh/id_ed25519                 |
+   |  Refused      read   ~/.ssh/id_ed25519                                   |
+   |  Adds         read   ~/.ssh/id_ed25519                                   |
+   |  Keeps        Workspace write. Network off.                              |
+   |  Fingerprint  sha256 a41d 0c9e 7f22 3b18                                 |
+   |                                                                          |
+   |  [ ] I understand this call can read ~/.ssh/id_ed25519                   |
+   |                                                                          |
+   |                         [ Keep denied ]   [ Allow read once  Mod+Enter ] |
+   +--------------------------------------------------------------------------+
+```
+
+| Variant | Title | Adds lines | Approving button | Arm delay | Extra gate |
+|---|---|---|---|---|---|
+| Write outside the writable roots | Allow once? | `status-denial` | "Allow once", `primary` | 500 ms | None |
+| Network | Allow network once? | "network on" in `status-denial`, plus "Reaches any host" `sm` `muted-foreground` | "Allow once", `primary` | 500 ms | None |
+| Protected read | Allow reading a protected path? | `status-error` | "Allow read once", `destructive` fill, `destructive-foreground` (4.84 Light, 6.53 Dark) | 1500 ms | Checkbox must be ticked. `Mod+Enter` does nothing until it is. |
+
+| Part | Spec |
+|---|---|
+| High risk callout | `muted` fill, radius-sm, 2 px left rule `destructive`, padding 2u 3u. First line `sm` weight 600 `status-error` (4.98 Light, 5.96 Dark on `muted`). Body `sm` `foreground`. |
+| Grant scope | `Adds` lists exactly `grant.adds`. A write grant is the parent directory of the refused file, never a parent of the workspace and never `~`. A read grant on a protected path is the exact file, never its directory. The kernel computes both. The dialog shows them unedited. |
+| Keeps | What stays restricted, in `muted-foreground`, from `policy`. |
+| Fingerprint | First 16 hex of `grant.fingerprint` in 4 groups. The fingerprint binds the fields in kernel rule 3 (10.1), so the approval is single use. |
+| Checkbox | 16 px box, 1 px `input` outline on Light (3.27). Dark uses `foreground` at 60 percent for the outline (meets 3.0, `input` alone is 2.87 on Dark `surface-elevated`). Label `sm` `foreground`. Tick with `Space` or click. |
+| Several denials | One dialog lists every `grant.adds` row. It grants all or none. The most sensitive row picks the variant. |
+| Result | Allow: the call reruns with the grant, the card shows the badge "Allowed once" (`status-denial` text, 1 px outline) and the new outcome. Keep denied, `Esc`, `Enter`: same as the card button. |
 
 State machine:
 
 ```text
- RUNNING --os refusal--> BLOCKED --review--> DIALOG --deny/esc/enter--> BLOCKED
-                                               |
-                                               +--allow (after 500 ms)--> RERUN --> DONE | FAILED | BLOCKED
- RUNNING --runner failure--> SANDBOX_FAILED --retry--> RUNNING   (no path to allow)
+ RUNNING --policy_denied, grant--> BLOCKED --Allow once...--> DIALOG --keep denied / Esc / Enter--> KEPT_DENIED
+ RUNNING --policy_denied, no grant--> BLOCKED_FINAL                |
+                                                                   +--approve (armed)--> RERUN --> DONE | FAILED | BLOCKED
+ RUNNING --sandbox_failure--> SANDBOX_FAILED --Retry--> RUNNING (same policy, no path to allow)
 ```
+
+### 10.4 Runner failure card (`SandboxFailure`)
+
+```text
++-- [x] bash  ./scripts/sync.sh                               (x) Sandbox failed   [Raw] --+
+|  The sandbox could not start, so the command did not run.                               |
+|  Nothing was bypassed.                                                                  |
+|  Cause    No sandbox backend on this platform                                           |
+|  Next     Use Linux 6.2 or newer (Landlock ABI 3), or macOS. Then retry.              |
+|  ------------------------------------------------------------------------------------   |
+|                                  [View diagnostics]  [Retry]  [Open recovery]           |
++-----------------------------------------------------------------------------------------+
+```
+
+| `error` | Cause copy | Next copy |
+|---|---|---|
+| `unavailable` | No sandbox backend on this platform | Linux: needs a kernel with Landlock ABI 3 or newer (Linux 6.2 and later) with Landlock enabled. macOS: Seatbelt (`sandbox-exec`) must be present. Then retry. |
+| `policy_invalid` | The sandbox policy is invalid | Fix the path named in the diagnostics. Paths must be absolute, UTF-8 and without "..". |
+| `runner_crashed` | The sandbox runner exited before the command started | Open diagnostics. If it repeats, open recovery. |
+
+| Rule | Spec |
+|---|---|
+| Text | First line `base` weight 500 `status-error` (5.24 Light, 6.59 Dark on `card`). "Nothing was bypassed." `sm` `foreground`. Cause and Next use the field grid. |
+| Forbidden | No `Allow once`, no "run without sandbox", no "change policy" link, no `Mod+Enter` binding on this card. A view or plugin cannot add one: U1 `decorate` and `replace` cannot reach the footer, and `tool.card.actions` contributions are hidden while the card is in this state. |
+| View diagnostics | Expands the full `message`, backend and the policy JSON in `code`. |
+| Retry | Reruns with the same policy. Disabled while a run streams on this branch. |
+| Open recovery | Opens `/recovery` in the same tab. |
 
 ## 11. Keyboard map
 
@@ -998,9 +1183,9 @@ State machine:
 
 | Key | Action | Reserved |
 |---|---|---|
-| `Esc` | Stop the run on the active branch, close the top popover or dialog | Yes |
+| `Esc` | Stop the run on the active branch, close the top popover or choose the safe answer in a security dialog | Yes |
 | `Mod+Alt+S` | Toggle Safe mode | Yes |
-| `Mod+Enter` | Allow once in the escalation dialog. Send in the composer. | Yes in the dialog |
+| `Mod+Enter` | Approve in an armed security dialog or focused approval card. Send in the composer. | Yes in dialogs |
 | `Mod+K` | Command palette | No |
 | `Mod+P` | Session switcher | No |
 | `Mod+Shift+B` | Branch menu | No |
@@ -1021,10 +1206,123 @@ Each item gets a full specification in this document before its code starts.
 
 | Phase | Surface | Open questions to settle in the spec |
 |---|---|---|
-| 1 | Sandbox escalation dialog (section 10) final pass | Copy for each denial signature, batch of several refusals in one call, focus return after close |
-| 1 | Plugin trust card | Content hash display, capability list with risk levels, grant scope (once, project, global), the untrusted repository preview state |
 | 1 | Dev mode bar | Placement under the Ring 0 bar, time remaining, which checks are relaxed, exit |
 | 1 | L4 slot panels | `sidebar.left`, `sidebar.right` and `panel.bottom` headers, tab overflow for several plugins in one slot, drawer behavior on narrow screens |
 | 1 | Per slot fallback strip | Final visuals for nested failures and repeated failures, link to the breaker state |
 | 2 | `stage.main` layout templates | Template gallery, preview before apply, moving host instances without losing scroll or draft, reset |
 | 2 | Controlled file rollback conflict dialog | Compare view for before and after images, choices per file, what happens to later edits |
+
+## 13. Security dialogs and workspace plugin trust
+
+Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow once in section 10.3) are Ring 0 dialogs. They follow one contract so a user learns it once.
+
+| Rule | Spec |
+|---|---|
+| Layer | Top layer together with the Ring 0 bar (section 8.1). The `overlay` scrim starts at y = 28 px, so the bar stays visible and clickable for Safe mode and Recovery. Nothing a plugin draws can sit above the dialog. |
+| U4 iframes | On open, every `surface` iframe is hidden (`display: none`, not just covered) and its slot shows the placeholder "Paused while a security dialog is open" (`xs`, `muted-foreground` on `card`). Its `MessagePort` queue is held, not delivered, and is bounded at 64 messages per instance. On overflow the host drops the oldest messages and marks the instance as overflowed. On close, iframes are shown again and the held messages are delivered in order. An overflowed instance first receives one `{"kind": "resync"}` message so it reloads its state from `$doc` instead of trusting a partial stream. |
+| Plugin input | Plugin keybindings, `ViewSpec` actions and `composer.dock` actions are suspended while open. Host reserved keys still work. |
+| Surface | `surface-elevated`, radius-lg (8 px), width 560 px (min(560, viewport width - 32)), padding 6u (24 px), max height viewport height - 28 - 2 x 48 with the body scrolling and the title and footer fixed. Light elevation `0 8px 24px rgba(11,15,19,0.16)`. |
+| Title | `lg` (15/22), weight 600, `foreground`. |
+| Field grid | Two columns. Label column 96 px, `sm` (12/18) `muted-foreground` (5.14 Light, 4.76 Dark on `surface-elevated`). Value column mono `sm` `foreground`, middle truncated with the full value in a tooltip and in Copy. Row height 24 px, row gap 1u. |
+| Footer | Right aligned buttons, 32 px high, radius-sm, gap 2u, `base` weight 500. Footer top margin 6u. The safe button is on the left of the pair and holds default focus. |
+| Arm delay | The approving button is disabled for 500 ms after open (1500 ms for a protected read, 10.3) and shows a left to right fill sweep of `primary` at 24 percent alpha over the same time. Under `prefers-reduced-motion` the sweep is replaced by the label "Ready in 0.5 s" counting down, the delay stays. |
+| Keys | `Esc` and `Enter` (on the default button or anywhere outside the approving button) choose the safe answer. `Enter` or `Space` on the focused approving button does not approve. It shows the inline hint "Press Mod+Enter to confirm" (`xs`, `muted-foreground`, under the button) for 2 s. Only a pointer click on the armed approving button or `Mod+Enter` after arming approves. Key repeat events are ignored. |
+| Focus | Focus is trapped inside the dialog. Tab order follows reading order. On close, focus returns to the element that opened the dialog, or to the transcript if that element is gone. |
+| Queue | One dialog at a time. Further requests queue and the title row shows "1 of 3" (`xs`, `muted-foreground`, right aligned). There is no "apply to all" button in either dialog. |
+
+### 13.1 Workspace plugin trust modal
+
+#### When it opens
+
+| Trigger | Result |
+|---|---|
+| A `.vf/` plugin declares Tier B (`entry = "plugin.js"`) or Tier C1 (`run = [...]`) and `(workspace, plugin_id, content_hash)` is not in the trust table | Plugin loads in read-only preview. Modal variant "New plugin". |
+| The plugin id is trusted for this workspace but its `content_hash` changed | Plugin loads in read-only preview. The old hash is not used either. Modal variant "Changed plugin". |
+| Tier A only (`[[rule]]`, `[[command]]`, `[[view]]`) or Tier C2 (`uses = "name@version"`, trusted through the user global install) | No modal. |
+
+Read-only preview means what section 5.1 of the architecture says for untrusted repositories: L0 declarative contributions (theme tokens, static `ViewSpec`, keybindings) render, no process and no MCP server starts, and every hook, tool and driver from the plugin is absent from the registry snapshot.
+
+Opening policy: the modal opens on its own once, at session load, for each pending `(plugin_id, content_hash)`. It never opens while a text input has focus and a non empty draft. In that case, and after `Keep read-only preview`, the request stays in the Ring 0 capsule (section 8.2, state "Needs trust") and opens from there. A hash change during a running session (for example the agent edits `.vf/plugins/*`) does not open the modal mid run. It updates the capsule only.
+
+#### Layout
+
+```text
+                      overlay from y = 28 px (Ring 0 bar stays above)
+   +-- Trust this plugin? -------------------------------------------- 1 of 2 --+
+   |                                                                            |
+   |  repo.check                                                                |
+   |  .vf/plugins/repo-check/plugin.toml                                        |
+   |  [Tier C1  Project command]  [L0] [L1] [L2a] [L4]                          |
+   |                                                                            |
+   |  Fingerprint  sha256 3f9a 1c2b 7e40 d1aa                         [Copy]    |
+   |                                                                            |
+   |  Permissions                                                               |
+   |  [!] Runs      ./tools/check.sh --json                        high          |
+   |  [!] Rewrites  arguments of bash, edit before the guard       elevated      |
+   |  [.] Adds      tool repo_check                                              |
+   |  [.] Renders   render.tool:edit, sidebar.right panel                        |
+   |  Runs inside the OS sandbox. Workspace write. Network off.                 |
+   |                                                                            |
+   |  Trust applies to this workspace and this exact content.                   |
+   |  Any change to the plugin files asks again.                                |
+   |                                                                            |
+   |                   [ Keep read-only preview ]   [ Trust this hash  Mod+Enter ]
+   +----------------------------------------------------------------------------+
+```
+
+Changed plugin variant inserts a callout under the identity block and changes the title:
+
+```text
+   +-- Plugin changed. Trust the new version? -------------------------------+
+   |  repo.check                                                             |
+   |  ...                                                                    |
+   |  | Changed since you trusted it                                         |
+   |  | Trusted     sha256 71be 04d9 aa03 5c11   on 2026-11-30              |
+   |  | Now         sha256 3f9a 1c2b 7e40 d1aa                              |
+   |  | Adds        network on                                    high       |
+   |  | Removes     tool repo_fix                                            |
+   |  ...                                                                    |
+```
+
+#### Parts
+
+| Part | Spec |
+|---|---|
+| Title | New: "Trust this plugin?" Changed: "Plugin changed. Trust the new version?" |
+| Plugin id | Mono `base` (13/20) weight 500 `foreground`. Never truncated. Wraps if longer than the dialog. |
+| Manifest path | `sm` `muted-foreground`, relative to the workspace root. |
+| Tier badge | Pill 20 px, radius full, padding 0 2u, `xs` (11/16) weight 500. Tier B "Tier B  JS worker": 1 px `border` outline, `foreground` text. Tier C1 "Tier C1  Project command": 1 px `status-warning` outline and `status-warning` text (5.49 Light, 6.00 Dark on `surface-elevated`). |
+| Capability badges | One pill per declared level, in order `L0`, `L1`, `L2a`, `L2b`, `L3`, `L4`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `secondary` fill and `secondary-foreground` text. Badges are neutral on purpose because levels classify surface area, not privilege (architecture section 5.1). Risk is carried by the permission rows. Hover shows the level name ("L2b  Custom loop driver"). Gap 1u, wraps. |
+| Fingerprint | Label "Fingerprint". Value "sha256 " plus the first 16 hex digits of `content_hash` in 4 groups of 4, lower case, mono `sm`. `[Copy]` is a 24 px ghost icon button that copies the full 64 digit hash and shows "Copied" for 1.5 s. Tooltip shows the full hash. |
+| Changed callout | `muted` fill, radius-sm, 2 px left rule `status-warning`, padding 2u 3u. Heading "Changed since you trusted it" `sm` weight 500 `status-warning` (4.99 Light, 5.93 Dark on `muted`). Rows use the field grid. `Trusted` shows the previous 16 digit fingerprint and trust date. `Adds` and `Removes` list the capability and permission diff from the reload handshake (stage 2). `Adds` values in `foreground` with the risk tag, `Removes` values in `muted-foreground`. With no permission change the callout says "Same permissions. Only the content changed." |
+| Permissions | Section label "Permissions" `sm` weight 500 `foreground`. One row per manifest entry, 28 px, icon column 16 px, verb column 72 px (`sm` `muted-foreground`), detail in mono `sm` `foreground`, risk tag right aligned. Sorted high, then elevated, then plain. Show at most 8 rows. More collapse behind "Show 5 more" (`sm`, `primary`). |
+| Risk tag | `high`: icon `[!]` and word in `status-error`. `elevated`: icon `[!]` and word in `status-warning`. Plain rows show a `muted-foreground` dot and no word. Color is never the only signal: the word is always present for high and elevated. |
+| Sandbox line | One `sm` `muted-foreground` line under the rows, from the effective `SandboxPolicy` for Tier C1 and the worker caps for Tier B: "Runs inside the OS sandbox. Workspace write. Network off." or "Runs in a JS worker. 64 MB memory, 2 s per call." with the real values from the worker caps, never hardcoded in the client |
+| Scope note | `sm` `muted-foreground`. Fixed copy as in the layout. There is no global or "all workspaces" scope in Phase 1. Trust is the key `(workspace, plugin_id, content_hash)`. |
+| Buttons | Safe: "Keep read-only preview", `secondary` fill, `secondary-foreground`. Approving: "Trust this hash", `primary` fill, `primary-foreground` (6.50 Light, 7.60 Dark), with the key hint "Mod+Enter" in the same button at 70 percent alpha, `xs`. Arm delay 500 ms. |
+
+Risk mapping (computed by the kernel from the manifest, the client only renders it):
+
+| Manifest entry | Verb | Risk |
+|---|---|---|
+| Tier C1 `run` argv | Runs | high |
+| Network on in the plugin sandbox | Network | high |
+| Write roots outside the workspace | Writes | high |
+| L2b `driver` | Drives | high |
+| L1 `prepare_tool_args` or `pre_request` | Rewrites | elevated |
+| L1 `tool_guard` | Votes on | elevated |
+| L3 `global` scope state | Stores | elevated |
+| L1 custom tool | Adds | plain |
+| L2a hooks | Hooks | plain |
+| L3 `branch`, `session`, `run` state | Stores | plain |
+| L4 slots (U1 to U4) | Renders | plain |
+
+#### Outcomes
+
+| Action | Result |
+|---|---|
+| Trust this hash | The host runs the 4 stage `plugin_reload` with the pending trust attached. The trust entry `(workspace, plugin_id, content_hash)` is written in the same transaction as the stage 4 swap and never earlier. A reload that fails or is cancelled leaves no trust entry. The capsule shows the plugin as healthy, or as rolled back if reload fails (section 8.4). The dialog closes or advances to the next queued plugin. |
+| Keep read-only preview, `Esc`, `Enter` | Nothing is written. The plugin stays in preview for this session. The capsule keeps "Needs trust". The modal does not reopen on its own in this session. |
+| Click on the scrim | Ignored. A security dialog never closes from a stray click. |
+
+States: Default, Arming (approving button disabled with sweep), Armed, Applying (approving button shows a 12 px spinner and "Trusting", both buttons disabled, `Esc` still closes and cancels the reload), Error (reload stage error appears as a `status-error` line above the footer with the failed stage, no trust entry is written, the plugin stays in read-only preview, the footer offers "Close" and "Retry", and the capsule keeps Needs trust). `Esc` during Applying cancels the reload before stage 4, so it can never leave a persisted trust entry.

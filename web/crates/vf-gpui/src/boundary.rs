@@ -2,13 +2,49 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Health classification shown by the Ring 0 bar lights and plugin popover.
+/// Health classification shown by the Ring 0 capsule and plugin popover.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginHealthState {
     Healthy,
     Degraded,
+    RolledBack,
+    NeedsTrust,
     BreakerOpen,
+}
+
+/// Outcome of a single stage during 4-stage `plugin_reload`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadStageStatus {
+    Passed,
+    Failed,
+    NotReached,
+}
+
+/// Step-level result inside a 4-stage `plugin_reload` failure report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadStageStep {
+    pub name: String,
+    pub status: ReloadStageStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
+}
+
+/// Details of a failed `plugin_reload` where the host retained the last known good snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadReport {
+    pub target_hash: String,
+    pub failed_stage_index: u8,
+    pub failed_stage_name: String,
+    #[serde(default)]
+    pub agent_initiated: bool,
+    #[serde(default)]
+    pub steps: Vec<ReloadStageStep>,
 }
 
 /// Structured diagnostic captured when a slot falls back or a token override clamps.
@@ -39,6 +75,14 @@ pub struct PluginHealthRecord {
     pub disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_diagnostic: Option<SlotDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike_span_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_report: Option<ReloadReport>,
+    #[serde(default)]
+    pub needs_trust: bool,
 }
 
 impl PluginHealthRecord {
@@ -54,6 +98,8 @@ impl PluginHealthRecord {
 pub struct HealthSummary {
     pub healthy: usize,
     pub degraded: usize,
+    pub rolled_back: usize,
+    pub needs_trust: usize,
     pub breaker_open: usize,
 }
 
@@ -79,6 +125,15 @@ impl SlotBoundaryRegistry {
     }
 
     pub fn register_plugin(&mut self, plugin_id: impl Into<String>, content_hash: impl Into<String>) {
+        self.register_plugin_with_path(plugin_id, content_hash, None);
+    }
+
+    pub fn register_plugin_with_path(
+        &mut self,
+        plugin_id: impl Into<String>,
+        content_hash: impl Into<String>,
+        plugin_path: Option<String>,
+    ) {
         let plugin_id = plugin_id.into();
         let content_hash = content_hash.into();
         let key = PluginHashKey {
@@ -88,7 +143,7 @@ impl SlotBoundaryRegistry {
         // A new content hash closes any previous breaker for the same plugin_id.
         self.records
             .retain(|k, _| k.plugin_id != plugin_id || k.content_hash == content_hash);
-        self.records.entry(key).or_insert(PluginHealthRecord {
+        let rec = self.records.entry(key).or_insert(PluginHealthRecord {
             plugin_id,
             content_hash,
             state: PluginHealthState::Healthy,
@@ -96,7 +151,65 @@ impl SlotBoundaryRegistry {
             fallback_slots: 0,
             disabled: false,
             last_diagnostic: None,
+            plugin_path: None,
+            strike_span_s: None,
+            reload_report: None,
+            needs_trust: false,
         });
+        if plugin_path.is_some() {
+            rec.plugin_path = plugin_path;
+        }
+    }
+
+    pub fn set_needs_trust(&mut self, plugin_id: &str, content_hash: &str, needs_trust: bool) {
+        let rec = self.ensure_record(plugin_id, content_hash);
+        rec.needs_trust = needs_trust;
+        if needs_trust {
+            if rec.state != PluginHealthState::BreakerOpen {
+                rec.state = PluginHealthState::NeedsTrust;
+            }
+        } else if rec.state == PluginHealthState::NeedsTrust {
+            rec.state = if rec.reload_report.is_some() {
+                PluginHealthState::RolledBack
+            } else if rec.fallback_slots > 0 || rec.last_diagnostic.is_some() {
+                PluginHealthState::Degraded
+            } else {
+                PluginHealthState::Healthy
+            };
+        }
+    }
+
+    pub fn record_reload_failure(
+        &mut self,
+        plugin_id: &str,
+        good_hash: &str,
+        report: ReloadReport,
+    ) {
+        let rec = self.ensure_record(plugin_id, good_hash);
+        rec.reload_report = Some(report);
+        if !matches!(
+            rec.state,
+            PluginHealthState::BreakerOpen | PluginHealthState::NeedsTrust
+        ) {
+            rec.state = PluginHealthState::RolledBack;
+        }
+    }
+
+    pub fn clear_reload_failure(&mut self, plugin_id: &str, _content_hash: &str) {
+        for rec in self.records.values_mut() {
+            if rec.plugin_id == plugin_id && rec.reload_report.is_some() {
+                rec.reload_report = None;
+                if rec.state == PluginHealthState::RolledBack {
+                    rec.state = if rec.needs_trust {
+                        PluginHealthState::NeedsTrust
+                    } else if rec.fallback_slots > 0 || rec.last_diagnostic.is_some() {
+                        PluginHealthState::Degraded
+                    } else {
+                        PluginHealthState::Healthy
+                    };
+                }
+            }
+        }
     }
 
     pub fn record_degraded(
@@ -152,8 +265,15 @@ impl SlotBoundaryRegistry {
             rec.strikes = 0;
             rec.fallback_slots = 0;
             rec.disabled = false;
-            rec.state = PluginHealthState::Healthy;
+            rec.strike_span_s = None;
             rec.last_diagnostic = None;
+            rec.state = if rec.needs_trust {
+                PluginHealthState::NeedsTrust
+            } else if rec.reload_report.is_some() {
+                PluginHealthState::RolledBack
+            } else {
+                PluginHealthState::Healthy
+            };
             return true;
         }
         false
@@ -176,10 +296,20 @@ impl SlotBoundaryRegistry {
             match rec.state {
                 PluginHealthState::Healthy => out.healthy += 1,
                 PluginHealthState::Degraded => out.degraded += 1,
+                PluginHealthState::RolledBack => out.rolled_back += 1,
+                PluginHealthState::NeedsTrust => out.needs_trust += 1,
                 PluginHealthState::BreakerOpen => out.breaker_open += 1,
             }
         }
         out
+    }
+
+    pub fn highest_state(&self) -> Option<PluginHealthState> {
+        self.records
+            .values()
+            .filter(|r| !r.disabled)
+            .map(|r| r.state)
+            .max()
     }
 
     pub fn records(&self) -> Vec<&PluginHealthRecord> {
@@ -199,6 +329,10 @@ impl SlotBoundaryRegistry {
             fallback_slots: 0,
             disabled: false,
             last_diagnostic: None,
+            plugin_path: None,
+            strike_span_s: None,
+            reload_report: None,
+            needs_trust: false,
         })
     }
 }

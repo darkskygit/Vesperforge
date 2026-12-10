@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use vf_gpui::boundary::{SlotBoundaryRegistry, SlotDiagnostic};
+use vf_gpui::boundary::{ReloadReport, SlotBoundaryRegistry, SlotDiagnostic};
 use vf_harness_proto::events::{
     ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, RunPhase, ServerEvent,
     ServerEventEnvelope,
 };
-use vf_harness_proto::ext::Origin;
+use vf_harness_proto::ext::{Origin, SandboxMode, SandboxPolicy};
 use vf_harness_proto::tree::{
     Branch, ExecClass, ExecRecord, ExecStatus, Node, NodeKind, SessionAddr, SessionMeta,
 };
@@ -55,6 +55,168 @@ pub struct ActiveRunState {
     pub active_tool_count: usize,
 }
 
+/// Sandbox backend wire identifier.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxBackendKind {
+    Seatbelt,
+    LandlockSeccomp,
+    #[default]
+    Unavailable,
+}
+
+impl SandboxBackendKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Seatbelt => "Seatbelt",
+            Self::LandlockSeccomp => "Landlock with seccomp",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+}
+
+/// Failure category for a sandbox runner failure.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxFailureKind {
+    #[default]
+    Unavailable,
+    PolicyInvalid,
+    RunnerCrashed,
+}
+
+/// Single refusal item reported inside `ui_details.sandbox.denials`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxDenialItem {
+    #[serde(default)]
+    pub backend: SandboxBackendKind,
+    #[serde(default)]
+    pub denied_op: String,
+    #[serde(default)]
+    pub access: Option<String>,
+    #[serde(default)]
+    pub target_hint: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub stderr_excerpt: String,
+    #[serde(default)]
+    pub protected: bool,
+}
+
+/// Single permission addition proposed by a kernel sandbox grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxGrantAdd {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Single-use elevation grant computed by the kernel for one refused call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxGrant {
+    #[serde(default)]
+    pub adds: Vec<SandboxGrantAdd>,
+    pub fingerprint: String,
+}
+
+/// Structured sandbox outcome delivered in `ui_details.sandbox`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SandboxUiDetails {
+    PolicyDenied {
+        policy: SandboxPolicy,
+        #[serde(default)]
+        denials: Vec<SandboxDenialItem>,
+        #[serde(default)]
+        grant: Option<SandboxGrant>,
+    },
+    SandboxFailure {
+        error: SandboxFailureKind,
+        message: String,
+        #[serde(default)]
+        backend: SandboxBackendKind,
+    },
+}
+
+/// User decision state recorded on a sandbox-denied tool card.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SandboxDecisionState {
+    #[default]
+    None,
+    KeptDenied,
+    AllowedOnce,
+}
+
+/// Execution carrier tier for a workspace or global plugin.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PluginTier {
+    #[default]
+    #[serde(alias = "tier_a", alias = "Tier A", alias = "a")]
+    A,
+    #[serde(alias = "tier_b", alias = "Tier B", alias = "b")]
+    B,
+    #[serde(alias = "tier_c1", alias = "Tier C1", alias = "c1")]
+    C1,
+    #[serde(alias = "tier_c2", alias = "Tier C2", alias = "c2")]
+    C2,
+}
+
+/// Kernel-computed risk level for a plugin manifest permission entry.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionRisk {
+    High = 0,
+    Elevated = 1,
+    #[default]
+    Plain = 2,
+}
+
+/// Single manifest permission row rendered in the workspace trust modal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPermission {
+    pub verb: String,
+    pub detail: String,
+    #[serde(default)]
+    pub risk: PermissionRisk,
+}
+
+/// Capability or permission change entry shown when a trusted plugin's hash changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPermissionDiff {
+    pub detail: String,
+    #[serde(default)]
+    pub risk: PermissionRisk,
+}
+
+/// Previous trust record attached when a workspace plugin's `content_hash` changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousTrustInfo {
+    pub content_hash: String,
+    pub trusted_at: String,
+    #[serde(default)]
+    pub adds: Vec<PluginPermissionDiff>,
+    #[serde(default)]
+    pub removes: Vec<String>,
+}
+
+/// Pending trust-pinning payload for a Tier B or Tier C1 workspace plugin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustRequest {
+    pub plugin_id: String,
+    pub content_hash: String,
+    pub manifest_path: String,
+    pub tier: PluginTier,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<PluginPermission>,
+    #[serde(default)]
+    pub sandbox_summary: String,
+    #[serde(default)]
+    pub previous_trust: Option<PreviousTrustInfo>,
+}
+
 /// Combined execution ledger and UI display details for one tool call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecOverlay {
@@ -69,6 +231,9 @@ pub struct ExecOverlay {
     pub denial_reason: Option<String>,
     pub sandbox_blocked: Option<String>,
     pub sandbox_failure: Option<String>,
+    pub sandbox_details: Option<SandboxUiDetails>,
+    pub sandbox_decision: SandboxDecisionState,
+    pub had_approval: bool,
     pub interrupted: bool,
     pub adopted_from_branch: Option<String>,
     pub pending_approval: Option<ApprovalId>,
@@ -124,6 +289,8 @@ pub struct PathSnapshot {
     pub run: Option<PathRunView>,
     #[serde(default)]
     pub approvals: Vec<PathApprovalView>,
+    #[serde(default)]
+    pub plugins: Vec<PluginRegistration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +325,69 @@ pub struct PluginRegistration {
     pub disabled: bool,
     #[serde(default)]
     pub views: Vec<ViewSpec>,
+    #[serde(default)]
+    pub tier: PluginTier,
+    #[serde(default)]
+    pub manifest_path: Option<String>,
+    #[serde(default)]
+    pub plugin_path: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<PluginPermission>,
+    #[serde(default)]
+    pub sandbox_summary: Option<String>,
+    #[serde(default)]
+    pub needs_trust: bool,
+    #[serde(default)]
+    pub previous_trust: Option<PreviousTrustInfo>,
+    #[serde(default)]
+    pub reload_report: Option<ReloadReport>,
+}
+
+impl PluginRegistration {
+    pub fn into_trust_request(&self) -> TrustRequest {
+        let mut perms = self.permissions.clone();
+        perms.sort_by_key(|p| p.risk);
+        TrustRequest {
+            plugin_id: self.plugin_id.clone(),
+            content_hash: self.content_hash.clone(),
+            manifest_path: self
+                .manifest_path
+                .clone()
+                .unwrap_or_else(|| format!(".vf/plugins/{}/plugin.toml", self.plugin_id)),
+            tier: self.tier,
+            capabilities: self.capabilities.clone(),
+            permissions: perms,
+            sandbox_summary: self.sandbox_summary.clone().unwrap_or_else(|| match self.tier {
+                PluginTier::B => "Runs in a JS worker.".to_owned(),
+                PluginTier::C1 => "Runs inside the OS sandbox.".to_owned(),
+                PluginTier::A | PluginTier::C2 => "Declarative or global plugin.".to_owned(),
+            }),
+            previous_trust: self.previous_trust.clone(),
+        }
+    }
+}
+
+impl Default for PluginRegistration {
+    fn default() -> Self {
+        Self {
+            plugin_id: String::new(),
+            content_hash: String::new(),
+            origin: Origin::Project,
+            disabled: false,
+            views: Vec::new(),
+            tier: PluginTier::A,
+            manifest_path: None,
+            plugin_path: None,
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+            sandbox_summary: None,
+            needs_trust: false,
+            previous_trust: None,
+            reload_report: None,
+        }
+    }
 }
 
 /// Outbound command emitted by UI interactions for `boot.js` or server transport.
@@ -246,6 +476,34 @@ pub enum ClientIntent {
         plugin_id: String,
         disabled: bool,
     },
+    TrustPlugin {
+        plugin_id: String,
+        content_hash: String,
+        op_id: String,
+    },
+    CancelPluginTrust {
+        plugin_id: String,
+        content_hash: String,
+        op_id: String,
+    },
+    ReloadPlugin {
+        plugin_id: String,
+        content_hash: String,
+        op_id: String,
+    },
+    SandboxAllowOnce {
+        session_uid: String,
+        branch_id: String,
+        call_node_id: i64,
+        grant: SandboxGrant,
+        op_id: String,
+    },
+    SandboxKeepDenied {
+        session_uid: String,
+        branch_id: String,
+        call_node_id: i64,
+        op_id: String,
+    },
 }
 
 /// Core client state machine synchronizing causal tree, runs, execs, and UI slots.
@@ -273,6 +531,23 @@ pub struct ClientState {
     pub safe_mode: bool,
     pub boundary: SlotBoundaryRegistry,
     pub builtins: BuiltinCardRegistry,
+    pub plugin_registrations: BTreeMap<String, PluginRegistration>,
+    pub pending_trust_requests: BTreeMap<String, TrustRequest>,
+    pub trusted_hashes: BTreeSet<(String, String)>,
+    pub prompted_trust_keys: BTreeSet<(String, String)>,
+    pub reload_dismissed_hashes: BTreeSet<(String, String)>,
+    pub reload_reloading: BTreeSet<String>,
+    pub reload_details_open: bool,
+    pub reload_success: Option<(String, String, u64)>,
+    pub popover_expanded_details: BTreeSet<String>,
+    pub popover_overflow_plugin: Option<String>,
+    pub popover_healthy_expanded: bool,
+    pub sandbox_details_open: BTreeSet<i64>,
+    pub sandbox_all_denials_open: BTreeSet<i64>,
+    pub raw_scroll_offsets: BTreeMap<i64, usize>,
+    pub pending_trust_op: Option<(String, String, String)>,
+    pub last_trust_error: Option<(String, String, String)>,
+    pub pending_reload_ops: BTreeMap<String, (String, String)>,
     next_op_counter: u64,
     next_branch_counter: u64,
 }
@@ -308,6 +583,23 @@ impl ClientState {
             safe_mode,
             boundary: SlotBoundaryRegistry::new(),
             builtins: BuiltinCardRegistry::new(),
+            plugin_registrations: BTreeMap::new(),
+            pending_trust_requests: BTreeMap::new(),
+            trusted_hashes: BTreeSet::new(),
+            prompted_trust_keys: BTreeSet::new(),
+            reload_dismissed_hashes: BTreeSet::new(),
+            reload_reloading: BTreeSet::new(),
+            reload_details_open: false,
+            reload_success: None,
+            popover_expanded_details: BTreeSet::new(),
+            popover_overflow_plugin: None,
+            popover_healthy_expanded: false,
+            sandbox_details_open: BTreeSet::new(),
+            sandbox_all_denials_open: BTreeSet::new(),
+            raw_scroll_offsets: BTreeMap::new(),
+            pending_trust_op: None,
+            last_trust_error: None,
+            pending_reload_ops: BTreeMap::new(),
             next_op_counter: 1,
             next_branch_counter: 1,
         }
@@ -355,6 +647,20 @@ impl ClientState {
         self.usage = None;
         self.toast = None;
         self.boundary = SlotBoundaryRegistry::new();
+        self.plugin_registrations.clear();
+        self.pending_trust_requests.clear();
+        self.reload_dismissed_hashes.clear();
+        self.reload_reloading.clear();
+        self.reload_details_open = false;
+        self.reload_success = None;
+        self.popover_expanded_details.clear();
+        self.popover_overflow_plugin = None;
+        self.sandbox_details_open.clear();
+        self.sandbox_all_denials_open.clear();
+        self.raw_scroll_offsets.clear();
+        self.pending_trust_op = None;
+        self.last_trust_error = None;
+        self.pending_reload_ops.clear();
 
         for node in snap.nodes {
             self.ingest_node_metadata(&node);
@@ -370,37 +676,65 @@ impl ClientState {
 
         self.plugin_views.clear();
         for plugin in snap.plugins {
-            self.boundary
-                .register_plugin(&plugin.plugin_id, &plugin.content_hash);
-            if plugin.disabled {
-                self.boundary.set_disabled(&plugin.plugin_id, true);
-            }
-            for spec in plugin.views {
-                if let Err(err) = validate_view_spec(&spec) {
-                    self.boundary.record_failure(
-                        &plugin.plugin_id,
-                        &plugin.content_hash,
-                        SlotDiagnostic {
-                            stage: "validate".to_owned(),
-                            code: "invalid_view_spec".to_owned(),
-                            message: err.to_string(),
-                            pointer: None,
-                        },
-                    );
-                    continue;
-                }
-                let slot_key = slot_storage_key(&spec.slot);
-                self.plugin_views
-                    .entry(slot_key)
-                    .or_default()
-                    .push(RegisteredViewSpec {
-                        plugin_id: plugin.plugin_id.clone(),
-                        content_hash: plugin.content_hash.clone(),
-                        origin: plugin.origin,
-                        spec,
-                    });
-            }
+            self.register_plugin_entry(plugin);
         }
+    }
+
+    pub fn register_plugin_entry(&mut self, plugin: PluginRegistration) {
+        self.boundary.register_plugin_with_path(
+            &plugin.plugin_id,
+            &plugin.content_hash,
+            plugin.plugin_path.clone(),
+        );
+        if plugin.disabled {
+            self.boundary.set_disabled(&plugin.plugin_id, true);
+        }
+        let key = (plugin.plugin_id.clone(), plugin.content_hash.clone());
+        let needs_trust = plugin.needs_trust
+            && matches!(plugin.tier, PluginTier::B | PluginTier::C1)
+            && !self.trusted_hashes.contains(&key);
+        if needs_trust {
+            self.boundary
+                .set_needs_trust(&plugin.plugin_id, &plugin.content_hash, true);
+            self.pending_trust_requests
+                .insert(plugin.plugin_id.clone(), plugin.into_trust_request());
+        } else {
+            self.pending_trust_requests.remove(&plugin.plugin_id);
+        }
+        if let Some(report) = &plugin.reload_report {
+            self.boundary.record_reload_failure(
+                &plugin.plugin_id,
+                &plugin.content_hash,
+                report.clone(),
+            );
+        }
+        for spec in &plugin.views {
+            if let Err(err) = validate_view_spec(spec) {
+                self.boundary.record_failure(
+                    &plugin.plugin_id,
+                    &plugin.content_hash,
+                    SlotDiagnostic {
+                        stage: "validate".to_owned(),
+                        code: "invalid_view_spec".to_owned(),
+                        message: err.to_string(),
+                        pointer: None,
+                    },
+                );
+                continue;
+            }
+            let slot_key = slot_storage_key(&spec.slot);
+            self.plugin_views
+                .entry(slot_key)
+                .or_default()
+                .push(RegisteredViewSpec {
+                    plugin_id: plugin.plugin_id.clone(),
+                    content_hash: plugin.content_hash.clone(),
+                    origin: plugin.origin,
+                    spec: spec.clone(),
+                });
+        }
+        self.plugin_registrations
+            .insert(plugin.plugin_id.clone(), plugin);
     }
 
     /// Loads a branch path snapshot returned by `GET /v1/sessions/{s}/branches/{b}`.
@@ -428,7 +762,7 @@ impl ClientState {
             execs: Vec::new(),
             last_seq: 0,
             view_revision: 1,
-            plugins: Vec::new(),
+            plugins: snap.plugins,
             models: Vec::new(),
         });
         if let Some(run) = snap.run {
@@ -488,6 +822,9 @@ impl ClientState {
                     denial_reason: None,
                     sandbox_blocked: None,
                     sandbox_failure: None,
+                    sandbox_details: None,
+                    sandbox_decision: SandboxDecisionState::None,
+                    had_approval: true,
                     interrupted: false,
                     adopted_from_branch: None,
                     pending_approval: Some(av.approval.clone()),
@@ -506,6 +843,7 @@ impl ClientState {
                 );
             }
             entry.needs_approval = true;
+            entry.had_approval = true;
             entry.pending_approval = Some(av.approval);
         }
     }
@@ -622,6 +960,17 @@ impl ClientState {
                     && let Some(overlay) = self.execs.get_mut(&call_node_id)
                 {
                     merge_json_object(&mut overlay.ui_details, &value);
+                    overlay.sandbox_details = parse_sandbox_details(&overlay.ui_details);
+                    return;
+                }
+                if scope == "plugin_trust"
+                    && let Ok(reg) = serde_json::from_value::<PluginRegistration>(value.clone())
+                {
+                    self.register_plugin_entry(reg);
+                    return;
+                }
+                if scope == "plugin_reload" {
+                    self.apply_plugin_reload_patch(&plugin_id, &value, 0);
                     return;
                 }
                 self.plugin_docs
@@ -722,6 +1071,9 @@ impl ClientState {
                     denial_reason: None,
                     sandbox_blocked: None,
                     sandbox_failure: None,
+                    sandbox_details: None,
+                    sandbox_decision: SandboxDecisionState::None,
+                    had_approval: status == ExecStatus::Awaiting,
                     interrupted: false,
                     adopted_from_branch: None,
                     pending_approval: None,
@@ -731,6 +1083,9 @@ impl ClientState {
                 overlay.record.class = class;
                 overlay.record.status = status;
                 overlay.needs_approval = status == ExecStatus::Awaiting;
+                if status == ExecStatus::Awaiting {
+                    overlay.had_approval = true;
+                }
                 overlay.is_error = matches!(status, ExecStatus::Failed | ExecStatus::Denied);
                 if status != ExecStatus::Awaiting {
                     overlay.pending_approval = None;
@@ -787,6 +1142,9 @@ impl ClientState {
                         denial_reason: None,
                         sandbox_blocked: None,
                         sandbox_failure: None,
+                        sandbox_details: None,
+                        sandbox_decision: SandboxDecisionState::None,
+                        had_approval: true,
                         interrupted: false,
                         adopted_from_branch: None,
                         pending_approval: Some(approval.clone()),
@@ -797,6 +1155,7 @@ impl ClientState {
                 overlay.record.class = class;
                 overlay.record.status = ExecStatus::Awaiting;
                 overlay.needs_approval = true;
+                overlay.had_approval = true;
                 overlay.pending_approval = Some(approval);
                 if !args.is_null() {
                     overlay.record.final_args = Some(args.clone());
@@ -835,27 +1194,117 @@ impl ClientState {
     /// Handles server `ActionResponse` including `stale_view` feedback.
     pub fn handle_action_response(&mut self, resp: ActionResponse) {
         match resp {
-            ActionResponse::Accepted { op_id: _, rev } => {
+            ActionResponse::Accepted { op_id, rev } => {
                 self.view_revision = self.view_revision.max(rev);
+                if let Some((pending_op, pid, hash)) = &self.pending_trust_op
+                    && pending_op == &op_id
+                {
+                    let pid = pid.clone();
+                    let hash = hash.clone();
+                    self.pending_trust_op = None;
+                    self.commit_plugin_trust(&pid, &hash);
+                }
+                if let Some((pid, target_hash)) = self.pending_reload_ops.remove(&op_id) {
+                    self.reload_reloading.remove(&pid);
+                    self.boundary.clear_reload_failure(&pid, &target_hash);
+                    self.reload_success = Some((pid, target_hash, 0));
+                }
             }
             ActionResponse::StaleView {
                 expected_revision,
                 current_revision,
             } => {
                 self.view_revision = current_revision;
+                let msg = format!(
+                    "View updated (rev {expected_revision} -> {current_revision}). Refresh and retry."
+                );
+                if let Some((_, pid, _)) = self.pending_trust_op.take() {
+                    self.last_trust_error = Some((pid, "stale_view".to_owned(), msg.clone()));
+                }
+                self.reload_reloading.clear();
+                self.pending_reload_ops.clear();
                 self.toast = Some(ToastMessage {
-                    text: format!(
-                        "View updated (rev {expected_revision} -> {current_revision}). Refresh and retry."
-                    ),
+                    text: msg,
                     tone: Tone::Warning,
                 });
             }
-            ActionResponse::Rejected { code: _, message } => {
+            ActionResponse::Rejected { code, message } => {
+                if let Some((_, pid, _)) = self.pending_trust_op.take() {
+                    let stage = if code.is_empty() {
+                        "reload".to_owned()
+                    } else {
+                        code
+                    };
+                    self.last_trust_error = Some((pid, stage, message.clone()));
+                }
+                self.reload_reloading.clear();
+                self.pending_reload_ops.clear();
                 self.toast = Some(ToastMessage {
                     text: message,
                     tone: Tone::Danger,
                 });
             }
+        }
+    }
+
+    pub fn commit_plugin_trust(&mut self, plugin_id: &str, content_hash: &str) {
+        self.trusted_hashes
+            .insert((plugin_id.to_owned(), content_hash.to_owned()));
+        self.pending_trust_requests.remove(plugin_id);
+        self.boundary.set_needs_trust(plugin_id, content_hash, false);
+        self.boundary.clear_reload_failure(plugin_id, content_hash);
+        if let Some(reg) = self.plugin_registrations.get_mut(plugin_id) {
+            reg.needs_trust = false;
+            reg.reload_report = None;
+        }
+    }
+
+    pub fn apply_plugin_reload_patch(&mut self, plugin_id: &str, value: &Value, now_ms: u64) {
+        let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+        match status {
+            "reloading" => {
+                self.reload_reloading.insert(plugin_id.to_owned());
+            }
+            "succeeded" => {
+                self.reload_reloading.remove(plugin_id);
+                self.pending_reload_ops
+                    .retain(|_, (pid, _)| pid != plugin_id);
+                let new_hash = value
+                    .get("content_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.boundary.register_plugin(plugin_id, &new_hash);
+                self.boundary.clear_reload_failure(plugin_id, &new_hash);
+                self.reload_success = Some((plugin_id.to_owned(), new_hash, now_ms));
+            }
+            "failed" => {
+                self.reload_reloading.remove(plugin_id);
+                self.pending_reload_ops
+                    .retain(|_, (pid, _)| pid != plugin_id);
+                if let Ok(report) = serde_json::from_value::<ReloadReport>(
+                    value.get("report").cloned().unwrap_or(Value::Null),
+                ) {
+                    let good_hash = value
+                        .get("good_hash")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            self.plugin_registrations
+                                .get(plugin_id)
+                                .map(|r| r.content_hash.clone())
+                        })
+                        .unwrap_or_default();
+                    self.boundary
+                        .record_reload_failure(plugin_id, &good_hash, report);
+                }
+            }
+            "cancelled" => {
+                self.reload_reloading.remove(plugin_id);
+                self.pending_reload_ops
+                    .retain(|_, (pid, _)| pid != plugin_id);
+            }
+            _ => {}
         }
     }
 
@@ -1023,7 +1472,7 @@ impl ClientState {
             });
             if (ov.needs_approval && ov.pending_approval.is_some())
                 || active_run_owns
-                || matches!(ov.record.status, ExecStatus::Unknown)
+                || matches!(ov.record.status, ExecStatus::Unknown | ExecStatus::Approved)
             {
                 return ParallelCallBranchStatus::SettledOnActive;
             }
@@ -1067,6 +1516,15 @@ impl ClientState {
                     branch_name: branch.name.clone(),
                 };
             }
+        }
+
+        if self.execs.get(&call_node_id).is_some_and(|ov| {
+            ov.sandbox_details.is_some()
+                || ov.sandbox_blocked.is_some()
+                || ov.sandbox_failure.is_some()
+                || ov.had_approval
+        }) {
+            return ParallelCallBranchStatus::SettledOnActive;
         }
 
         ParallelCallBranchStatus::NotRun
@@ -1182,6 +1640,22 @@ impl ClientState {
         self.builtins.tool_card(tool_name)
     }
 
+    /// Resolves the active `ViewSpec` for `tool.card.actions:<name>`, honoring Safe Mode and breaker state.
+    pub fn resolve_tool_card_actions_spec(&self, tool_name: &str) -> Option<&RegisteredViewSpec> {
+        if !self.safe_mode {
+            let key = format!("tool.card.actions:{tool_name}");
+            if let Some(entries) = self.plugin_views.get(&key)
+                && let Some(plugin_entry) = entries
+                    .iter()
+                    .rev()
+                    .find(|e| !self.boundary.is_blocked(&e.plugin_id, &e.content_hash))
+            {
+                return Some(plugin_entry);
+            }
+        }
+        self.builtins.tool_actions(tool_name)
+    }
+
     pub fn record_slot_failure(
         &mut self,
         plugin_id: &str,
@@ -1255,6 +1729,9 @@ impl ClientState {
             denial_reason: None,
             sandbox_blocked: None,
             sandbox_failure: None,
+            sandbox_details: None,
+            sandbox_decision: SandboxDecisionState::None,
+            had_approval: rec.status == ExecStatus::Awaiting,
             interrupted: false,
             adopted_from_branch: None,
             pending_approval: None,
@@ -1330,6 +1807,13 @@ impl ClientState {
                         .get("sandbox_failure")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
+                    sandbox_details: parse_sandbox_details(&ui_details),
+                    sandbox_decision: SandboxDecisionState::None,
+                    had_approval: status == ExecStatus::Awaiting
+                        || meta
+                            .get("needs_approval")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     interrupted: meta
                         .get("interrupted")
                         .and_then(Value::as_bool)
@@ -1353,6 +1837,9 @@ impl ClientState {
                 } else if entry.record.final_args.is_none() {
                     entry.record.final_args = Some(args);
                     entry.ui_details = ui_details;
+                }
+                if let Some(sb) = parse_sandbox_details(&entry.ui_details) {
+                    entry.sandbox_details = Some(sb);
                 }
             }
             NodeKind::ToolResult => {
@@ -1385,6 +1872,9 @@ impl ClientState {
                     denial_reason: None,
                     sandbox_blocked: None,
                     sandbox_failure: None,
+                    sandbox_details: None,
+                    sandbox_decision: SandboxDecisionState::None,
+                    had_approval: false,
                     interrupted: false,
                     adopted_from_branch: None,
                     pending_approval: None,
@@ -1448,6 +1938,15 @@ impl ClientState {
                 }
                 if let Some(r) = meta.get("sandbox_failure").and_then(Value::as_str) {
                     overlay.sandbox_failure = Some(r.to_owned());
+                }
+                overlay.sandbox_details = parse_sandbox_details(&overlay.ui_details);
+                if overlay
+                    .ui_details
+                    .get("sandbox_allowed_once")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    overlay.sandbox_decision = SandboxDecisionState::AllowedOnce;
                 }
                 if meta.get("interrupted").and_then(Value::as_bool).unwrap_or(false) {
                     overlay.interrupted = true;
@@ -1617,6 +2116,93 @@ fn merge_json_object(target: &mut Value, patch: &Value) {
             dst.insert(k.clone(), v.clone());
         }
     }
+}
+
+/// Parses structured `ui_details.sandbox` into `SandboxUiDetails`.
+pub fn parse_sandbox_details(ui_details: &Value) -> Option<SandboxUiDetails> {
+    let raw = ui_details.get("sandbox")?;
+    serde_json::from_value::<SandboxUiDetails>(raw.clone()).ok()
+}
+
+/// Checks whether a `PolicyDenied` card may offer `Allow once...`.
+pub fn grant_allows_elevation(
+    policy: &SandboxPolicy,
+    denials: &[SandboxDenialItem],
+    grant: Option<&SandboxGrant>,
+) -> bool {
+    let Some(grant) = grant else {
+        return false;
+    };
+    if grant.adds.is_empty() {
+        return false;
+    }
+    if denials.iter().all(|d| d.denied_op == "unknown") {
+        return false;
+    }
+    if policy.mode == SandboxMode::ReadOnly
+        && (grant
+            .adds
+            .iter()
+            .any(|a| a.kind == "write" || a.kind == "write_path")
+            || denials
+                .iter()
+                .any(|d| d.access.as_deref() == Some("write") || d.denied_op == "write"))
+    {
+        return false;
+    }
+    true
+}
+
+/// Formats a path with `~` for home directory segments.
+pub fn abbreviate_home(path: &str, policy: Option<&SandboxPolicy>) -> String {
+    if let Some(pol) = policy {
+        for denied in &pol.denied_read_paths {
+            for suffix in ["/.ssh", "/.aws", "/.gnupg"] {
+                if let Some(home) = denied.strip_suffix(suffix)
+                    && !home.is_empty()
+                    && (path == home || path.starts_with(&format!("{home}/")))
+                {
+                    let rest = path.strip_prefix(home).unwrap_or("");
+                    return if rest.is_empty() {
+                        "~".to_owned()
+                    } else {
+                        format!("~{rest}")
+                    };
+                }
+            }
+        }
+    }
+    for prefix in ["/home/", "/Users/"] {
+        if let Some(after) = path.strip_prefix(prefix) {
+            if let Some(idx) = after.find('/') {
+                let tail = after.get(idx..).unwrap_or("");
+                return format!("~{tail}");
+            }
+            if !after.is_empty() {
+                return "~".to_owned();
+            }
+        }
+    }
+    path.to_owned()
+}
+
+/// Formats a SHA-256 hex string as `sha256 xxxx xxxx xxxx xxxx`.
+pub fn format_fingerprint_16(hex: &str) -> String {
+    let clean: String = hex
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(16)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if clean.is_empty() {
+        return "sha256 0000".to_owned();
+    }
+    let mut groups = Vec::new();
+    let chars: Vec<char> = clean.chars().collect();
+    for chunk in chars.chunks(4) {
+        groups.push(chunk.iter().collect::<String>());
+    }
+    format!("sha256 {}", groups.join(" "))
 }
 
 #[cfg(test)]
@@ -1828,6 +2414,7 @@ mod tests {
                 origin: Origin::Project,
                 disabled: false,
                 views: vec![invalid_spec],
+                ..PluginRegistration::default()
             }],
             models: Vec::new(),
         });
@@ -1937,6 +2524,7 @@ mod tests {
                 status: "running".to_owned(),
             }),
             approvals: Vec::new(),
+            plugins: Vec::new(),
         });
         assert_eq!(st.active_runs.get("main").map(|r| r.phase), Some(RunPhase::Running));
 
@@ -2124,6 +2712,7 @@ mod tests {
             nodes: Vec::new(),
             run: None,
             approvals: Vec::new(),
+            plugins: Vec::new(),
         });
 
         st.apply_server_event(ServerEventEnvelope {

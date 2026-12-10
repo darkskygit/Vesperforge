@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vf_gpui::boundary::PluginHealthState;
 use vf_gpui::input::{
     CursorKind, HostAction, KeyChord, KeyContext, KeyRouteResult, KeyRouter, ReservedAction, hit_test,
 };
@@ -8,7 +9,9 @@ use vf_gpui::scene::{FontWeight, SceneBuilder, SceneFrame};
 use vf_gpui::text::{CachedTextMeasurer, TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 use vf_gpui::virtual_list::{VirtualItemMetrics, VirtualListState};
-use vf_harness_proto::events::{ActionRequest, ApprovalDecision, RunPhase, ServerEventEnvelope};
+use vf_harness_proto::events::{
+    ActionRequest, ActionResponse, ApprovalDecision, RunPhase, ServerEventEnvelope,
+};
 use vf_harness_proto::expr::{EvalBudget, EvalContext, eval_expr};
 use vf_harness_proto::tree::NodeKind;
 use vf_harness_proto::view::{Tone, ViewAction};
@@ -16,11 +19,16 @@ use vf_harness_proto::view::{Tone, ViewAction};
 use crate::composer::{
     AttachmentUploadState, ComposerKeyOutcome, ComposerState, DraftAttachment, render_composer,
 };
-use crate::ring0::render_ring0_bar;
-use crate::state::{
-    AttachmentBlobRef, ClientIntent, ClientState, PathSnapshot, SessionSnapshot, ToastMessage,
+use crate::dialogs::{
+    ElevationRequest, QueuedSecurityDialog, SecurityDialogQueue, TrustApplyState,
+    handle_dialog_key, render_security_dialog, trigger_approve_action, trigger_safe_action,
 };
-use crate::transcript::render_transcript;
+use crate::ring0::{render_health_popover, render_reload_strip, render_ring0_bar};
+use crate::state::{
+    AttachmentBlobRef, ClientIntent, ClientState, PathSnapshot, SandboxDecisionState,
+    SandboxUiDetails, SessionSnapshot, ToastMessage, abbreviate_home, grant_allows_elevation,
+};
+use crate::transcript::{CardFocusItem, render_transcript};
 use crate::tree_nav::{TreeNavState, render_tree_nav};
 use crate::view_renderer::{ViewButtonAction, ViewRenderEnv, merge_local_defaults, render_view_spec};
 
@@ -56,6 +64,11 @@ pub enum UiEvent {
         alt: bool,
         shift: bool,
         key: String,
+        #[serde(default)]
+        repeat: bool,
+    },
+    Tick {
+        now_ms: u64,
     },
     ComposerInput {
         text: String,
@@ -111,6 +124,14 @@ pub struct RenderedAppFrame {
     pub composer_theme: ComposerDomTheme,
     pub safe_mode: bool,
     pub title: String,
+    #[serde(default)]
+    pub security_dialog_open: bool,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_timer_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_announcement: Option<String>,
 }
 
 /// Panel visibility and narrow-viewport drawer flags.
@@ -148,7 +169,18 @@ pub struct VfWebApp {
     pub panels: ShellPanels,
     pub health_popover_open: bool,
     pub approval_dialog_open: bool,
+    pub dialogs: SecurityDialogQueue,
     pub focused_node_id: Option<i64>,
+    pub card_focus_item: Option<CardFocusItem>,
+    pub focused_card_at_ms: Option<(i64, u64)>,
+    pub now_ms: u64,
+    pub reduced_motion: bool,
+    pub popover_scroll_y: f32,
+    pub popover_max_scroll_y: f32,
+    pub capsule_hovered: bool,
+    pub capsule_pulse_until_ms: Option<u64>,
+    pub last_capsule_severity: Option<PluginHealthState>,
+    pub live_announcement: Option<String>,
     last_frame: Option<SceneFrame>,
     last_actions: Vec<ViewButtonAction>,
     last_viewport: (f32, f32, f32),
@@ -171,7 +203,18 @@ impl VfWebApp {
             panels: ShellPanels::default(),
             health_popover_open: false,
             approval_dialog_open: false,
+            dialogs: SecurityDialogQueue::new(),
             focused_node_id: None,
+            card_focus_item: None,
+            focused_card_at_ms: None,
+            now_ms: 0,
+            reduced_motion: false,
+            popover_scroll_y: 0.0,
+            popover_max_scroll_y: 0.0,
+            capsule_hovered: false,
+            capsule_pulse_until_ms: None,
+            last_capsule_severity: None,
+            live_announcement: None,
             last_frame: None,
             last_actions: Vec::new(),
             last_viewport: (1280.0, 800.0, 1.0),
@@ -179,6 +222,18 @@ impl VfWebApp {
             last_transcript_metrics: Vec::new(),
             last_transcript_viewport_h: 400.0,
         }
+    }
+
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+    }
+
+    pub fn focus_node(&mut self, node_id: Option<i64>) {
+        self.set_focused_node(node_id);
     }
 
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
@@ -190,15 +245,139 @@ impl VfWebApp {
         }
         self.state.load_snapshot(snap);
         self.tree_nav.selected_node_id = self.state.active_branch().and_then(|b| b.head_node_id);
+        self.dialogs = SecurityDialogQueue::new();
+        self.last_capsule_severity = self.state.boundary.highest_state();
+        self.capsule_pulse_until_ms = None;
+        self.enqueue_pending_trust_if_idle();
     }
 
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
         self.state.load_path_snapshot(snap);
         self.tree_nav.selected_node_id = self.state.active_branch().and_then(|b| b.head_node_id);
+        self.dialogs = SecurityDialogQueue::new();
+        self.last_capsule_severity = self.state.boundary.highest_state();
+        self.capsule_pulse_until_ms = None;
+        self.enqueue_pending_trust_if_idle();
     }
 
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
+        let is_trust_patch = matches!(
+            &env.event,
+            vf_harness_proto::events::ServerEvent::DocPatch { scope, .. } if scope == "plugin_trust"
+        );
         self.state.apply_server_event(env);
+        if let Some((_, _, ref mut ts)) = self.state.reload_success
+            && *ts == 0
+        {
+            *ts = self.now_ms;
+        }
+        if is_trust_patch {
+            self.enqueue_pending_trust_if_idle();
+        }
+        self.sync_health_cues();
+    }
+
+    fn enqueue_pending_trust_if_idle(&mut self) {
+        let sid = self
+            .state
+            .session
+            .as_ref()
+            .map_or("", |s| s.uid.as_str());
+        let bid = self.state.active_branch_id().unwrap_or("main");
+        let draft = self.composer.draft_for(sid, bid);
+        let composer_busy = self.composer.focused && !draft.text.trim().is_empty();
+        let run_active = self
+            .state
+            .active_runs
+            .values()
+            .any(|r| r.phase == RunPhase::Running);
+        if !composer_busy && !run_active {
+            let pending: Vec<_> = self.state.pending_trust_requests.values().cloned().collect();
+            for req in pending {
+                let key = (req.plugin_id.clone(), req.content_hash.clone());
+                if self.state.prompted_trust_keys.insert(key) {
+                    self.dialogs
+                        .enqueue_trust(req, self.now_ms, self.focused_node_id);
+                }
+            }
+        }
+    }
+
+    pub fn handle_action_response(&mut self, resp: ActionResponse) {
+        self.state.handle_action_response(resp);
+        if let Some((_, _, ref mut ts)) = self.state.reload_success
+            && *ts == 0
+        {
+            *ts = self.now_ms;
+        }
+        if let Some((pid, stage, msg)) = self.state.last_trust_error.take()
+            && let Some(active) = self.dialogs.active.as_mut()
+            && let QueuedSecurityDialog::Trust(t) = &mut active.payload
+            && t.req.plugin_id == pid
+        {
+            t.apply_state = TrustApplyState::Error {
+                stage,
+                message: msg,
+            };
+        }
+        let trust_settled = self.dialogs.active.as_ref().is_some_and(|a| {
+            matches!(
+                &a.payload,
+                QueuedSecurityDialog::Trust(t)
+                    if matches!(t.apply_state, TrustApplyState::Applying { .. })
+                        && self.state.trusted_hashes.contains(&(
+                            t.req.plugin_id.clone(),
+                            t.req.content_hash.clone(),
+                        ))
+            )
+        });
+        if trust_settled && let Some(ret) = self.dialogs.advance(self.now_ms) {
+            self.set_focused_node(Some(ret));
+        }
+        self.sync_health_cues();
+    }
+
+    fn set_focused_node(&mut self, node_id: Option<i64>) {
+        if self.focused_node_id != node_id {
+            self.focused_node_id = node_id;
+            self.card_focus_item = None;
+            self.focused_card_at_ms = node_id
+                .filter(|id| self.state.execs.contains_key(id))
+                .map(|id| (id, self.now_ms));
+        }
+    }
+
+    fn sync_health_cues(&mut self) {
+        let new_sev = self.state.boundary.highest_state();
+        if let Some(sev) = new_sev
+            && self.last_capsule_severity.is_none_or(|prev| sev > prev)
+            && sev > PluginHealthState::Healthy
+        {
+            if !self.reduced_motion {
+                self.capsule_pulse_until_ms = Some(self.now_ms.saturating_add(400));
+            }
+            if let Some(rec) = self
+                .state
+                .boundary
+                .records()
+                .into_iter()
+                .find(|r| !r.disabled && r.state == sev)
+            {
+                let msg = match sev {
+                    PluginHealthState::BreakerOpen => {
+                        format!("{} isolated after {} failures", rec.plugin_id, rec.strikes.max(3))
+                    }
+                    PluginHealthState::NeedsTrust => format!("{} needs trust", rec.plugin_id),
+                    PluginHealthState::RolledBack => format!("{} reload failed", rec.plugin_id),
+                    PluginHealthState::Degraded => format!("{} degraded", rec.plugin_id),
+                    PluginHealthState::Healthy => String::new(),
+                };
+                if !msg.is_empty() {
+                    self.live_announcement = Some(msg);
+                }
+            }
+        }
+        self.last_capsule_severity = new_sev;
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
@@ -222,12 +401,26 @@ impl VfWebApp {
             0.0
         };
 
+        if let Some((_, _, shown_at)) = self.state.reload_success
+            && self.now_ms.saturating_sub(shown_at) >= 3000
+        {
+            self.state.reload_success = None;
+        }
+        if let Some(until) = self.capsule_pulse_until_ms
+            && self.now_ms >= until
+        {
+            self.capsule_pulse_until_ms = None;
+        }
+
         let left_docked = self.panels.sidebar_left && vw >= 860.0;
         let right_docked = self.panels.sidebar_right && vw >= 1180.0;
-        let overlay_obscuring = self.approval_dialog_open
-            || self.health_popover_open
-            || (!left_docked && self.panels.drawer_left_open)
-            || (!right_docked && self.panels.drawer_right_open);
+        let security_dialog_open = self.dialogs.is_open() || self.approval_dialog_open;
+        let popover_open = self.health_popover_open && !security_dialog_open;
+        let popover_inert = !security_dialog_open
+            && (popover_open
+                || (!left_docked && self.panels.drawer_left_open)
+                || (!right_docked && self.panels.drawer_right_open));
+        let overlay_obscuring = security_dialog_open || popover_inert;
         let left_w = if left_docked {
             geom.sidebar_left_width
         } else {
@@ -257,36 +450,48 @@ impl VfWebApp {
         if left_docked {
             self.render_sidebar_left(
                 Rect::new(0.0, body_y, left_w, body_h),
-                overlay_obscuring,
+                security_dialog_open,
+                popover_inert,
                 &mut actions,
                 &mut scene,
             );
         }
 
         let stage_rect = Rect::new(stage_x, body_y, stage_w, body_h);
-        self.render_stage_main(stage_rect, overlay_obscuring, &mut actions, &mut scene);
+        self.render_stage_main(
+            stage_rect,
+            security_dialog_open,
+            popover_inert,
+            &mut actions,
+            &mut scene,
+        );
 
         if right_docked {
             let right_rect = Rect::new(stage_x + stage_w, body_y, right_w, body_h);
-            render_tree_nav(
-                &self.state,
-                &self.tree_nav,
+            self.render_sidebar_right(
                 right_rect,
-                &self.theme,
-                self.mode,
-                &self.measurer,
+                security_dialog_open,
+                popover_inert,
+                &mut actions,
                 &mut scene,
             );
         }
 
         if bottom_h > 0.0 {
             let panel_rect = Rect::new(0.0, body_y + body_h, vw, bottom_h);
-            self.render_bottom_panel(panel_rect, overlay_obscuring, &mut actions, &mut scene);
+            self.render_bottom_panel(
+                panel_rect,
+                security_dialog_open,
+                popover_inert,
+                &mut actions,
+                &mut scene,
+            );
         }
 
         self.render_status_bar(
             Rect::new(0.0, vh - status_h, vw, status_h),
-            overlay_obscuring,
+            security_dialog_open,
+            popover_inert,
             &mut actions,
             &mut scene,
         );
@@ -299,7 +504,8 @@ impl VfWebApp {
             );
             self.render_sidebar_left(
                 Rect::new(0.0, bar_h, geom.sidebar_left_width.min(vw * 0.8), vh - bar_h),
-                self.approval_dialog_open || self.health_popover_open,
+                security_dialog_open,
+                popover_inert,
                 &mut actions,
                 &mut scene,
             );
@@ -310,13 +516,11 @@ impl VfWebApp {
                 self.theme.color(self.mode, "overlay"),
                 0.0,
             );
-            render_tree_nav(
-                &self.state,
-                &self.tree_nav,
+            self.render_sidebar_right(
                 Rect::new(vw - dw, bar_h, dw, vh - bar_h),
-                &self.theme,
-                self.mode,
-                &self.measurer,
+                security_dialog_open,
+                popover_inert,
+                &mut actions,
                 &mut scene,
             );
         }
@@ -352,9 +556,61 @@ impl VfWebApp {
             );
         }
 
-        render_ring0_bar(
+        let pulse_alpha = self
+            .capsule_pulse_until_ms
+            .filter(|&until| self.now_ms < until && !self.reduced_motion)
+            .map_or(0.0, |until| {
+                let elapsed = 400_u64.saturating_sub(until.saturating_sub(self.now_ms)) as f32;
+                if elapsed <= 200.0 {
+                    elapsed / 200.0
+                } else {
+                    (400.0 - elapsed) / 200.0
+                }
+            });
+
+        let ring0_tm = type_metrics(13.0, TypeStep::Ring0);
+        let rec_w = self.measurer.measure_width("Recovery", ring0_tm.size, false) + 3.0 * u;
+        let safe_lbl = if self.state.safe_mode {
+            "SAFE MODE [on]"
+        } else {
+            "Safe mode [off]"
+        };
+        let safe_w = self.measurer.measure_width(safe_lbl, ring0_tm.size, false) + 3.0 * u;
+        let capsule_right_x = vw - 2.0 * u - rec_w - 2.0 * u - safe_w - 3.0 * u;
+
+        if popover_open && !self.state.safe_mode {
+            render_health_popover(
+                &self.state,
+                capsule_right_x,
+                &mut self.popover_scroll_y,
+                &mut self.popover_max_scroll_y,
+                vw,
+                vh,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                &mut scene,
+            );
+        }
+
+        if self.dialogs.is_open() {
+            render_security_dialog(
+                &mut self.dialogs,
+                vw,
+                vh,
+                self.now_ms,
+                self.reduced_motion,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                &mut scene,
+            );
+        }
+
+        let _ = render_ring0_bar(
             &self.state,
-            self.health_popover_open,
+            self.capsule_hovered,
+            pulse_alpha,
             vw,
             &self.theme,
             &self.measurer,
@@ -378,6 +634,7 @@ impl VfWebApp {
             .session
             .as_ref()
             .map_or_else(|| "VF Harness".to_owned(), |s| s.title.clone());
+        let next_timer_ms = self.compute_next_timer_ms();
 
         RenderedAppFrame {
             scene: frame,
@@ -394,7 +651,30 @@ impl VfWebApp {
             },
             safe_mode: self.state.safe_mode,
             title,
+            security_dialog_open,
+            reduced_motion: self.reduced_motion,
+            next_timer_ms,
+            live_announcement: self.live_announcement.take(),
         }
+    }
+
+    fn compute_next_timer_ms(&self) -> Option<u64> {
+        let mut next = self.dialogs.next_timer_ms(self.now_ms, self.reduced_motion);
+        if let Some((_, _, shown_at)) = self.state.reload_success {
+            let exp = shown_at.saturating_add(3000);
+            if self.now_ms < exp {
+                let d = exp.saturating_sub(self.now_ms);
+                next = Some(next.map_or(d, |c| c.min(d)));
+            }
+        }
+        if let Some(until) = self.capsule_pulse_until_ms
+            && self.now_ms < until
+            && !self.reduced_motion
+        {
+            let d = until.saturating_sub(self.now_ms).min(50);
+            next = Some(next.map_or(d, |c| c.min(d)));
+        }
+        next
     }
 
     /// Processes a user interaction event and returns outbound intents for transport.
@@ -414,11 +694,12 @@ impl VfWebApp {
 
         match event {
             UiEvent::PointerMove { x, y } => {
-                let cursor = self
+                let hit = self
                     .last_frame
                     .as_ref()
-                    .and_then(|frame| hit_test(&frame.hit_regions, x, y))
-                    .map_or(CursorKind::Default, |r| r.cursor);
+                    .and_then(|frame| hit_test(&frame.hit_regions, x, y));
+                let cursor = hit.map_or(CursorKind::Default, |r| r.cursor);
+                self.capsule_hovered = hit.is_some_and(|r| r.id == "ring0:health_capsule");
                 self.current_cursor = cursor;
                 if let Some(frame) = &mut self.last_frame {
                     frame.cursor = cursor;
@@ -431,17 +712,34 @@ impl VfWebApp {
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .cloned();
                 if let Some(region) = hit {
-                    self.handle_hit_action(&region.action, &region.payload, &mut intents);
-                } else {
+                    if self.health_popover_open
+                        && !self.dialogs.is_open()
+                        && !region.action.starts_with("health_pop:")
+                        && !region.action.starts_with("ring0:")
+                    {
+                        self.health_popover_open = false;
+                        self.state.popover_overflow_plugin = None;
+                    } else {
+                        self.handle_hit_action(&region.action, &region.payload, &mut intents);
+                    }
+                } else if !self.dialogs.is_open() {
                     self.health_popover_open = false;
+                    self.state.popover_overflow_plugin = None;
                 }
             }
             UiEvent::Wheel { x: _, y: _, delta_y } => {
-                self.transcript_scroll.scroll_by(
-                    delta_y,
-                    &self.last_transcript_metrics,
-                    self.last_transcript_viewport_h,
-                );
+                if let Some(active) = self.dialogs.active.as_mut() {
+                    active.scroll_y = (active.scroll_y + delta_y).clamp(0.0, active.max_scroll_y);
+                } else if self.health_popover_open {
+                    self.popover_scroll_y =
+                        (self.popover_scroll_y + delta_y).clamp(0.0, self.popover_max_scroll_y);
+                } else {
+                    self.transcript_scroll.scroll_by(
+                        delta_y,
+                        &self.last_transcript_metrics,
+                        self.last_transcript_viewport_h,
+                    );
+                }
             }
             UiEvent::KeyDown {
                 mod_primary,
@@ -449,17 +747,22 @@ impl VfWebApp {
                 alt,
                 shift,
                 key,
+                repeat,
             } => {
-                let (_, key_intents) = self.route_key_down(
+                let (_, key_intents) = self.route_key_down_with_repeat(
                     mod_primary,
                     ctrl,
                     alt,
                     shift,
                     key,
+                    repeat,
                     &session_uid,
                     &branch_id,
                 );
                 intents.extend(key_intents);
+            }
+            UiEvent::Tick { now_ms } => {
+                self.now_ms = now_ms;
             }
             UiEvent::ComposerInput { text } => {
                 if !session_uid.is_empty() {
@@ -570,25 +873,153 @@ impl VfWebApp {
         session_uid: &str,
         branch_id: &str,
     ) -> (bool, Vec<ClientIntent>) {
+        self.route_key_down_with_repeat(
+            mod_primary,
+            ctrl,
+            alt,
+            shift,
+            key,
+            false,
+            session_uid,
+            branch_id,
+        )
+    }
+
+    /// Routes a key chord with explicit `repeat` tracking for dialog and approval safeguards.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_key_down_with_repeat(
+        &mut self,
+        mod_primary: bool,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        key: String,
+        repeat: bool,
+        session_uid: &str,
+        branch_id: &str,
+    ) -> (bool, Vec<ClientIntent>) {
         let mut intents = Vec::new();
         let chord = KeyChord {
             mod_primary,
             ctrl,
             alt,
             shift,
-            key,
+            key: key.clone(),
         };
         let ctx = KeyContext {
             in_text_input: self.composer.focused,
-            approval_dialog_open: self.approval_dialog_open || self.state.has_pending_approval(),
+            approval_dialog_open: self.dialogs.is_open()
+                || self.approval_dialog_open
+                || self.state.has_pending_approval(),
             focused_tool_card: self
                 .focused_node_id
                 .is_some_and(|id| self.state.execs.contains_key(&id)),
         };
+
+        if matches!(
+            self.key_router.route(&chord, ctx, self.state.safe_mode),
+            KeyRouteResult::Reserved(ReservedAction::ToggleSafeMode)
+        ) {
+            self.state.safe_mode = !self.state.safe_mode;
+            let target = if self.state.safe_mode {
+                "/?safe=1"
+            } else {
+                "/"
+            };
+            intents.push(ClientIntent::NavigateUrl {
+                url: target.to_owned(),
+            });
+            return (true, intents);
+        }
+
+        if self.dialogs.is_open() {
+            let mut next_id = || self.state.next_op_id();
+            let outcome = handle_dialog_key(
+                &mut self.dialogs,
+                mod_primary,
+                alt,
+                shift,
+                &key,
+                repeat,
+                self.now_ms,
+                session_uid,
+                branch_id,
+                &mut next_id,
+            );
+            self.apply_dialog_outcome(outcome, &mut intents);
+            return (true, intents);
+        }
+
+        if !self.composer.focused
+            && let Some(cid) = self.focused_node_id
+            && self.state.execs.contains_key(&cid)
+        {
+            if key == "Tab" && !mod_primary && !ctrl && !alt {
+                let items = self.card_focus_items(cid);
+                if !items.is_empty() {
+                    let cur = self
+                        .card_focus_item
+                        .and_then(|it| items.iter().position(|x| *x == it));
+                    let next_idx = match cur {
+                        Some(p) if shift => p.checked_sub(1).unwrap_or(items.len().saturating_sub(1)),
+                        Some(p) => (p + 1) % items.len(),
+                        None if shift => items.len().saturating_sub(1),
+                        None => 0,
+                    };
+                    self.card_focus_item = items.get(next_idx).copied();
+                    return (true, intents);
+                }
+            }
+
+            let is_enter = key == "Enter" && !mod_primary && !ctrl && !alt && !shift;
+            if is_enter {
+                if repeat {
+                    return (true, intents);
+                }
+                match self.card_focus_item {
+                    Some(CardFocusItem::Deny) => {
+                        if let Some(ov) = self.state.execs.get(&cid)
+                            && ov.needs_approval
+                            && let Some(approval) = ov.pending_approval.clone()
+                        {
+                            intents.push(ClientIntent::ResolveApproval {
+                                approval,
+                                decision: ApprovalDecision::Deny,
+                            });
+                            return (true, intents);
+                        }
+                    }
+                    Some(CardFocusItem::AllowOnce) => {
+                        if self.card_focused_for_500ms(cid)
+                            && let Some(ov) = self.state.execs.get(&cid)
+                            && ov.needs_approval
+                            && let Some(approval) = ov.pending_approval.clone()
+                        {
+                            intents.push(ClientIntent::ResolveApproval {
+                                approval,
+                                decision: ApprovalDecision::Allow,
+                            });
+                        }
+                        return (true, intents);
+                    }
+                    Some(CardFocusItem::CopyFrozenArgs) => {
+                        self.copy_frozen_args(cid, &mut intents);
+                        return (true, intents);
+                    }
+                    Some(CardFocusItem::Raw) => {
+                        self.toggle_raw_with_anchor(cid);
+                        return (true, intents);
+                    }
+                    None => {}
+                }
+            }
+        }
+
         let handled = match self.key_router.route(&chord, ctx, self.state.safe_mode) {
             KeyRouteResult::Reserved(ReservedAction::InterruptOrClose) => {
                 if self.health_popover_open {
                     self.health_popover_open = false;
+                    self.state.popover_overflow_plugin = None;
                 } else if self.tree_nav.pending_move_head_node_id.is_some() {
                     self.tree_nav.pending_move_head_node_id = None;
                 } else if self.panels.drawer_left_open || self.panels.drawer_right_open {
@@ -599,40 +1030,36 @@ impl VfWebApp {
                 }
                 true
             }
-            KeyRouteResult::Reserved(ReservedAction::ToggleSafeMode) => {
-                self.state.safe_mode = !self.state.safe_mode;
-                let target = if self.state.safe_mode {
-                    "/?safe=1"
-                } else {
-                    "/"
-                };
-                intents.push(ClientIntent::NavigateUrl {
-                    url: target.to_owned(),
-                });
-                true
-            }
+            KeyRouteResult::Reserved(ReservedAction::ToggleSafeMode) => true,
             KeyRouteResult::Reserved(ReservedAction::ToggleRawCard) => {
-                if let Some(nid) = self.focused_node_id
-                    && !self.state.raw_toggles.insert(nid)
-                {
-                    self.state.raw_toggles.remove(&nid);
+                if let Some(nid) = self.focused_node_id {
+                    self.toggle_raw_with_anchor(nid);
                 }
                 true
             }
             KeyRouteResult::Reserved(ReservedAction::ApprovalAllowOnce) => {
-                let approval = self
-                    .focused_node_id
-                    .and_then(|id| self.state.execs.get(&id))
-                    .filter(|ov| ov.needs_approval)
-                    .and_then(|ov| ov.pending_approval.clone())
-                    .or_else(|| {
-                        self.state.execs.values().find_map(|ov| {
-                            ov.needs_approval
-                                .then(|| ov.pending_approval.clone())
-                                .flatten()
-                        })
-                    });
-                if let Some(approval) = approval {
+                if repeat {
+                    return (true, intents);
+                }
+                let Some(cid) = self.focused_node_id else {
+                    return (true, intents);
+                };
+                let Some(ov) = self.state.execs.get(&cid) else {
+                    return (true, intents);
+                };
+                let is_sandbox_fail = matches!(
+                    ov.sandbox_details,
+                    Some(SandboxUiDetails::SandboxFailure { .. })
+                ) || ov.sandbox_failure.is_some();
+                if is_sandbox_fail {
+                    return (false, intents);
+                }
+                if !self.card_focused_for_500ms(cid) {
+                    return (true, intents);
+                }
+                if ov.needs_approval
+                    && let Some(approval) = ov.pending_approval.clone()
+                {
                     intents.push(ClientIntent::ResolveApproval {
                         approval,
                         decision: ApprovalDecision::Allow,
@@ -681,6 +1108,85 @@ impl VfWebApp {
         (handled, intents)
     }
 
+    fn card_focused_for_500ms(&self, cid: i64) -> bool {
+        match self.focused_card_at_ms {
+            Some((id, at_ms)) if id == cid => self.now_ms.saturating_sub(at_ms) >= 500,
+            _ => false,
+        }
+    }
+
+    fn card_focus_items(&self, cid: i64) -> Vec<CardFocusItem> {
+        let mut out = vec![CardFocusItem::Raw];
+        if let Some(ov) = self.state.execs.get(&cid) {
+            let awaiting = ov.needs_approval && ov.pending_approval.is_some();
+            if self.state.raw_toggles.contains(&cid) && (awaiting || ov.had_approval) {
+                out.push(CardFocusItem::CopyFrozenArgs);
+            }
+            if awaiting {
+                out.push(CardFocusItem::AllowOnce);
+                out.push(CardFocusItem::Deny);
+            }
+        }
+        out
+    }
+
+    fn toggle_raw_with_anchor(&mut self, nid: i64) {
+        if !self.transcript_scroll.follow_tail {
+            self.transcript_scroll.anchor_id = Some(format!("tg-{nid}"));
+            self.transcript_scroll.anchor_offset_in_item = 0.0;
+        }
+        self.set_focused_node(Some(nid));
+        if !self.state.raw_toggles.insert(nid) {
+            self.state.raw_toggles.remove(&nid);
+        }
+    }
+
+    fn copy_frozen_args(&mut self, cid: i64, intents: &mut Vec<ClientIntent>) {
+        if let Some(ov) = self.state.execs.get(&cid) {
+            let text = ov
+                .record
+                .final_args
+                .as_ref()
+                .and_then(|v| serde_json::to_string_pretty(v).ok())
+                .unwrap_or_else(|| "{}".to_owned());
+            self.state.toast = Some(ToastMessage {
+                text: "Copied frozen arguments".to_owned(),
+                tone: Tone::Default,
+            });
+            intents.push(ClientIntent::CopyText { text });
+        }
+    }
+
+    fn apply_dialog_outcome(
+        &mut self,
+        outcome: crate::dialogs::DialogActionOutcome,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        if let Some(cid) = outcome.kept_denied_call_id
+            && let Some(ov) = self.state.execs.get_mut(&cid)
+        {
+            ov.sandbox_decision = SandboxDecisionState::KeptDenied;
+        }
+        if let Some(cid) = outcome.allowed_once_call_id
+            && let Some(ov) = self.state.execs.get_mut(&cid)
+        {
+            ov.sandbox_decision = SandboxDecisionState::AllowedOnce;
+        }
+        if let Some((op_id, pid, hash)) = outcome.trust_applying {
+            self.state.pending_trust_op = Some((op_id, pid, hash));
+        }
+        if let Some(cancel_op) = outcome.cancelled_trust_op
+            && let Some((pending_op, _, _)) = &self.state.pending_trust_op
+            && pending_op == &cancel_op
+        {
+            self.state.pending_trust_op = None;
+        }
+        if let Some(ret) = outcome.restore_focus_node_id {
+            self.set_focused_node(Some(ret));
+        }
+        intents.extend(outcome.intents);
+    }
+
     fn step_user_turn(&mut self, forward: bool) {
         let user_ids: Vec<i64> = self
             .state
@@ -699,7 +1205,7 @@ impl VfWebApp {
             None => user_ids.last().copied(),
         };
         if let Some(id) = next_id {
-            self.focused_node_id = Some(id);
+            self.set_focused_node(Some(id));
             self.tree_nav.selected_node_id = Some(id);
         }
     }
@@ -722,7 +1228,61 @@ impl VfWebApp {
             .unwrap_or("main")
             .to_owned();
 
+        if self.dialogs.is_open()
+            && !action.starts_with("dialog:")
+            && !action.starts_with("ring0:")
+        {
+            return;
+        }
+
         match action {
+            "dialog:scrim" | "dialog:noop" | "health_pop:noop" => {}
+            "dialog:safe" => {
+                let mut next_id = || self.state.next_op_id();
+                let outcome = trigger_safe_action(
+                    &mut self.dialogs,
+                    self.now_ms,
+                    &session_uid,
+                    &branch_id,
+                    &mut next_id,
+                );
+                self.apply_dialog_outcome(outcome, intents);
+            }
+            "dialog:approve" => {
+                let mut next_id = || self.state.next_op_id();
+                let outcome = trigger_approve_action(
+                    &mut self.dialogs,
+                    self.now_ms,
+                    &session_uid,
+                    &branch_id,
+                    &mut next_id,
+                );
+                self.apply_dialog_outcome(outcome, intents);
+            }
+            "dialog:copy_hash" => {
+                if let Some(active) = self.dialogs.active.as_mut()
+                    && let QueuedSecurityDialog::Trust(t) = &active.payload
+                {
+                    intents.push(ClientIntent::CopyText {
+                        text: t.req.content_hash.clone(),
+                    });
+                    active.copied_until_ms = Some(self.now_ms.saturating_add(1500));
+                }
+            }
+            "dialog:toggle_perms" => {
+                if let Some(active) = self.dialogs.active.as_mut()
+                    && let QueuedSecurityDialog::Trust(t) = &mut active.payload
+                {
+                    t.show_all_permissions = !t.show_all_permissions;
+                }
+            }
+            "dialog:toggle_checkbox" => {
+                if let Some(active) = self.dialogs.active.as_mut()
+                    && let QueuedSecurityDialog::Elevation(el) = &mut active.payload
+                {
+                    el.checkbox_checked = !el.checkbox_checked;
+                }
+            }
             "view:set_local" => {
                 if let Ok(v) = serde_json::from_str::<Value>(payload)
                     && let (Some(inst), Some(key), Some(val)) = (
@@ -783,12 +1343,106 @@ impl VfWebApp {
                     self.activate_view_action(act, intents);
                 }
             }
+            "card:focus" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(cid));
+                }
+            }
             "card:toggle_raw" => {
                 if let Ok(nid) = payload.parse::<i64>() {
-                    self.focused_node_id = Some(nid);
-                    if !self.state.raw_toggles.insert(nid) {
-                        self.state.raw_toggles.remove(&nid);
+                    self.toggle_raw_with_anchor(nid);
+                }
+            }
+            "card:copy_frozen_args" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(cid));
+                    self.copy_frozen_args(cid, intents);
+                }
+            }
+            "card:toggle_sandbox_details" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(cid));
+                    if !self.state.sandbox_details_open.insert(cid) {
+                        self.state.sandbox_details_open.remove(&cid);
                     }
+                }
+            }
+            "card:toggle_all_denials" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(cid));
+                    if !self.state.sandbox_all_denials_open.insert(cid) {
+                        self.state.sandbox_all_denials_open.remove(&cid);
+                    }
+                }
+            }
+            "sandbox:copy_details" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && let Some(ov) = self.state.execs.get(&cid)
+                    && let Some(SandboxUiDetails::PolicyDenied { policy, denials, .. }) =
+                        &ov.sandbox_details
+                {
+                    let mut lines = vec![format!("{} ({})", ov.tool_name, denials.len())];
+                    for d in denials {
+                        let op = d.access.as_deref().unwrap_or(d.denied_op.as_str());
+                        let tgt = d
+                            .target_hint
+                            .as_deref()
+                            .map(|t| abbreviate_home(t, Some(policy)))
+                            .unwrap_or_else(|| "-".to_owned());
+                        lines.push(format!("{op}: {tgt} ({})", d.stderr_excerpt));
+                    }
+                    self.state.toast = Some(ToastMessage {
+                        text: "Copied sandbox details".to_owned(),
+                        tone: Tone::Default,
+                    });
+                    intents.push(ClientIntent::CopyText {
+                        text: lines.join("\n"),
+                    });
+                }
+            }
+            "sandbox:keep_denied" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && let Some(ov) = self.state.execs.get_mut(&cid)
+                {
+                    ov.sandbox_decision = SandboxDecisionState::KeptDenied;
+                    let op_id = self.state.next_op_id();
+                    intents.push(ClientIntent::SandboxKeepDenied {
+                        session_uid,
+                        branch_id,
+                        call_node_id: cid,
+                        op_id,
+                    });
+                }
+            }
+            "sandbox:open_elevation" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && let Some(ov) = self.state.execs.get(&cid)
+                    && let Some(SandboxUiDetails::PolicyDenied {
+                        policy,
+                        denials,
+                        grant: Some(grant),
+                    }) = &ov.sandbox_details
+                    && grant_allows_elevation(policy, denials, Some(grant))
+                {
+                    let cmd = ov
+                        .ui_details
+                        .get("command")
+                        .or_else(|| ov.ui_details.get("path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(ov.tool_name.as_str())
+                        .to_owned();
+                    self.dialogs.enqueue_elevation(
+                        ElevationRequest {
+                            call_node_id: cid,
+                            tool_name: ov.tool_name.clone(),
+                            command_or_arg: cmd,
+                            policy: policy.clone(),
+                            denials: denials.clone(),
+                            grant: grant.clone(),
+                        },
+                        self.now_ms,
+                        self.focused_node_id,
+                    );
                 }
             }
             "transcript:jump_latest" => {
@@ -958,6 +1612,150 @@ impl VfWebApp {
             }
             "ring0:toggle_health_popover" => {
                 self.health_popover_open = !self.health_popover_open;
+                if !self.health_popover_open {
+                    self.state.popover_overflow_plugin = None;
+                }
+            }
+            "health_pop:toggle_healthy" => {
+                self.state.popover_healthy_expanded = !self.state.popover_healthy_expanded;
+            }
+            "health_pop:toggle_details" => {
+                if !self.state.popover_expanded_details.insert(payload.to_owned()) {
+                    self.state.popover_expanded_details.remove(payload);
+                }
+            }
+            "health_pop:toggle_overflow" => {
+                if self.state.popover_overflow_plugin.as_deref() == Some(payload) {
+                    self.state.popover_overflow_plugin = None;
+                } else {
+                    self.state.popover_overflow_plugin = Some(payload.to_owned());
+                }
+            }
+            "ring0:review_trust" => {
+                self.health_popover_open = false;
+                self.state.popover_overflow_plugin = None;
+                if let Some(req) = self.state.pending_trust_requests.get(payload).cloned() {
+                    self.dialogs
+                        .enqueue_trust(req, self.now_ms, self.focused_node_id);
+                }
+            }
+            "ring0:reload_plugin" => {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let (Some(pid), Some(hash)) = (
+                        v.get("plugin_id").and_then(Value::as_str),
+                        v.get("content_hash").and_then(Value::as_str),
+                    )
+                {
+                    let op_id = self.state.next_op_id();
+                    self.state.reload_reloading.insert(pid.to_owned());
+                    self.state
+                        .pending_reload_ops
+                        .insert(op_id.clone(), (pid.to_owned(), hash.to_owned()));
+                    intents.push(ClientIntent::ReloadPlugin {
+                        plugin_id: pid.to_owned(),
+                        content_hash: hash.to_owned(),
+                        op_id,
+                    });
+                }
+            }
+            "ring0:disable_plugin" => {
+                self.state.boundary.set_disabled(payload, true);
+                self.state.popover_overflow_plugin = None;
+                intents.push(ClientIntent::TogglePluginDisabled {
+                    plugin_id: payload.to_owned(),
+                    disabled: true,
+                });
+            }
+            "ring0:copy_plugin_diagnostics" => {
+                self.state.popover_overflow_plugin = None;
+                if let Some(rec) = self
+                    .state
+                    .boundary
+                    .records()
+                    .into_iter()
+                    .find(|r| r.plugin_id == payload)
+                {
+                    let text = if let Some(rep) = &rec.reload_report {
+                        serde_json::to_string_pretty(rep).unwrap_or_default()
+                    } else if let Some(d) = &rec.last_diagnostic {
+                        serde_json::to_string_pretty(d).unwrap_or_default()
+                    } else {
+                        format!("{} ({})", rec.plugin_id, rec.short_hash())
+                    };
+                    self.state.toast = Some(ToastMessage {
+                        text: "Copied plugin diagnostics".to_owned(),
+                        tone: Tone::Default,
+                    });
+                    intents.push(ClientIntent::CopyText { text });
+                }
+            }
+            "ring0:copy_plugin_path" => {
+                self.state.popover_overflow_plugin = None;
+                if let Some(path) = self
+                    .state
+                    .boundary
+                    .records()
+                    .into_iter()
+                    .find(|r| r.plugin_id == payload)
+                    .and_then(|r| r.plugin_path.clone())
+                    .or_else(|| {
+                        self.state
+                            .plugin_registrations
+                            .get(payload)
+                            .and_then(|r| r.plugin_path.clone().or_else(|| r.manifest_path.clone()))
+                    })
+                {
+                    self.state.toast = Some(ToastMessage {
+                        text: "Copied plugin path".to_owned(),
+                        tone: Tone::Default,
+                    });
+                    intents.push(ClientIntent::CopyText { text: path });
+                }
+            }
+            "reload:toggle_details" => {
+                self.state.reload_details_open = !self.state.reload_details_open;
+            }
+            "reload:dismiss" => {
+                let to_dismiss: Vec<(String, String)> = self
+                    .state
+                    .boundary
+                    .records()
+                    .into_iter()
+                    .filter_map(|r| {
+                        r.reload_report
+                            .as_ref()
+                            .map(|rep| (r.plugin_id.clone(), rep.target_hash.clone()))
+                    })
+                    .collect();
+                for pair in to_dismiss {
+                    self.state.reload_dismissed_hashes.insert(pair);
+                }
+                self.state.reload_details_open = false;
+            }
+            "reload:rerun" => {
+                let failed: Vec<(String, String)> = self
+                    .state
+                    .boundary
+                    .records()
+                    .into_iter()
+                    .filter_map(|r| {
+                        r.reload_report
+                            .as_ref()
+                            .map(|rep| (r.plugin_id.clone(), rep.target_hash.clone()))
+                    })
+                    .collect();
+                for (pid, hash) in failed {
+                    let op_id = self.state.next_op_id();
+                    self.state.reload_reloading.insert(pid.clone());
+                    self.state
+                        .pending_reload_ops
+                        .insert(op_id.clone(), (pid.clone(), hash.clone()));
+                    intents.push(ClientIntent::ReloadPlugin {
+                        plugin_id: pid,
+                        content_hash: hash,
+                        op_id,
+                    });
+                }
             }
             "ring0:toggle_safe_mode" => {
                 self.state.safe_mode = !self.state.safe_mode;
@@ -1161,7 +1959,8 @@ impl VfWebApp {
     fn render_sidebar_left(
         &mut self,
         bounds: Rect,
-        obscured: bool,
+        security_dialog_open: bool,
+        popover_inert: bool,
         actions: &mut Vec<ViewButtonAction>,
         scene: &mut SceneBuilder,
     ) {
@@ -1261,7 +2060,8 @@ impl VfWebApp {
                 (bounds.w - 4.0 * u).max(0.0),
                 (bounds.y + bounds.h - by - 16.0).max(0.0),
             ),
-            obscured,
+            security_dialog_open,
+            popover_inert,
             actions,
             scene,
         );
@@ -1270,7 +2070,8 @@ impl VfWebApp {
     fn render_stage_main(
         &mut self,
         bounds: Rect,
-        obscured: bool,
+        security_dialog_open: bool,
+        popover_inert: bool,
         actions: &mut Vec<ViewButtonAction>,
         scene: &mut SceneBuilder,
     ) {
@@ -1308,8 +2109,19 @@ impl VfWebApp {
         self.render_plugin_slot(
             "topbar.items",
             Rect::new(topbar.x + 240.0, topbar.y + 4.0, (topbar.w - 248.0).max(0.0), 24.0),
-            obscured,
+            security_dialog_open,
+            popover_inert,
             actions,
+            scene,
+        );
+
+        let reload_strip_h = render_reload_strip(
+            &self.state,
+            Rect::new(bounds.x, bounds.y + topbar_h, bounds.w, 160.0),
+            self.now_ms,
+            &self.theme,
+            self.mode,
+            &self.measurer,
             scene,
         );
 
@@ -1345,19 +2157,22 @@ impl VfWebApp {
             geom.text_base,
         );
         let bottom_margin = 3.0 * u;
-        let comp_y = (bounds.y + bounds.h - bottom_margin - comp_h).max(bounds.y + topbar_h + 40.0);
-        let transcript_h = (comp_y - dock_h - (bounds.y + topbar_h) - u).max(40.0);
+        let top_content_y = bounds.y + topbar_h + reload_strip_h;
+        let comp_y = (bounds.y + bounds.h - bottom_margin - comp_h).max(top_content_y + 40.0);
+        let transcript_h = (comp_y - dock_h - top_content_y - u).max(40.0);
 
-        let transcript_rect = Rect::new(bounds.x, bounds.y + topbar_h, bounds.w, transcript_h);
+        let transcript_rect = Rect::new(bounds.x, top_content_y, bounds.w, transcript_h);
         let (metrics, list_h) = render_transcript(
             &mut self.state,
             &mut self.transcript_scroll,
             self.focused_node_id,
+            self.card_focus_item,
             transcript_rect,
             &self.theme,
             self.mode,
             &self.measurer,
-            obscured,
+            security_dialog_open,
+            popover_inert,
             actions,
             scene,
         );
@@ -1368,7 +2183,8 @@ impl VfWebApp {
             self.render_plugin_slot(
                 "composer.dock",
                 Rect::new(col_x, comp_y - dock_h - u, col_w, dock_h),
-                obscured,
+                security_dialog_open,
+                popover_inert,
                 actions,
                 scene,
             );
@@ -1388,7 +2204,7 @@ impl VfWebApp {
             self.mode,
             &self.measurer,
             offline,
-            obscured,
+            security_dialog_open || popover_inert,
             scene,
         );
 
@@ -1420,10 +2236,82 @@ impl VfWebApp {
         }
     }
 
+    fn render_sidebar_right(
+        &mut self,
+        bounds: Rect,
+        security_dialog_open: bool,
+        popover_inert: bool,
+        actions: &mut Vec<ViewButtonAction>,
+        scene: &mut SceneBuilder,
+    ) {
+        let has_plugin = !self.state.safe_mode
+            && self
+                .state
+                .plugin_views
+                .get("sidebar.right")
+                .is_some_and(|v| !v.is_empty());
+        if !has_plugin {
+            render_tree_nav(
+                &self.state,
+                &self.tree_nav,
+                bounds,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                scene,
+            );
+            return;
+        }
+        let tree_h = (bounds.h * 0.45)
+            .max(120.0)
+            .min((bounds.h - 200.0).max(0.0));
+        render_tree_nav(
+            &self.state,
+            &self.tree_nav,
+            Rect::new(bounds.x, bounds.y, bounds.w, tree_h),
+            &self.theme,
+            self.mode,
+            &self.measurer,
+            scene,
+        );
+        let slot_box = Rect::new(
+            bounds.x,
+            bounds.y + tree_h,
+            bounds.w,
+            (bounds.h - tree_h).max(0.0),
+        );
+        scene.fill_rect(slot_box, self.theme.color(self.mode, "sidebar"), 0.0);
+        scene.line(
+            slot_box.x,
+            slot_box.y,
+            slot_box.x,
+            slot_box.y + slot_box.h,
+            self.theme.color(self.mode, "sidebar-border"),
+            1.0,
+        );
+        scene.line(
+            slot_box.x,
+            slot_box.y,
+            slot_box.x + slot_box.w,
+            slot_box.y,
+            self.theme.color(self.mode, "sidebar-border"),
+            1.0,
+        );
+        self.render_plugin_slot(
+            "sidebar.right",
+            slot_box.inset(8.0, 8.0),
+            security_dialog_open,
+            popover_inert,
+            actions,
+            scene,
+        );
+    }
+
     fn render_bottom_panel(
         &mut self,
         bounds: Rect,
-        obscured: bool,
+        security_dialog_open: bool,
+        popover_inert: bool,
         actions: &mut Vec<ViewButtonAction>,
         scene: &mut SceneBuilder,
     ) {
@@ -1436,13 +2324,21 @@ impl VfWebApp {
             self.theme.color(self.mode, "border"),
             1.0,
         );
-        self.render_plugin_slot("panel.bottom", bounds.inset(8.0, 8.0), obscured, actions, scene);
+        self.render_plugin_slot(
+            "panel.bottom",
+            bounds.inset(8.0, 8.0),
+            security_dialog_open,
+            popover_inert,
+            actions,
+            scene,
+        );
     }
 
     fn render_status_bar(
         &mut self,
         bounds: Rect,
-        obscured: bool,
+        security_dialog_open: bool,
+        popover_inert: bool,
         actions: &mut Vec<ViewButtonAction>,
         scene: &mut SceneBuilder,
     ) {
@@ -1484,7 +2380,8 @@ impl VfWebApp {
         self.render_plugin_slot(
             "statusbar.items",
             Rect::new(bounds.x + 290.0, bounds.y + 2.0, (bounds.w - 300.0).max(0.0), 20.0),
-            obscured,
+            security_dialog_open,
+            popover_inert,
             actions,
             scene,
         );
@@ -1494,7 +2391,8 @@ impl VfWebApp {
         &mut self,
         slot_key: &str,
         bounds: Rect,
-        obscured: bool,
+        security_dialog_open: bool,
+        popover_inert: bool,
         actions: &mut Vec<ViewButtonAction>,
         scene: &mut SceneBuilder,
     ) {
@@ -1537,7 +2435,8 @@ impl VfWebApp {
                 mode: self.mode,
                 measurer: &self.measurer,
                 slot_height: bounds.h,
-                approval_open: obscured,
+                approval_open: security_dialog_open,
+                popover_inert,
                 action_sink: actions,
             };
             let slot_rect = Rect::new(bounds.x, y, bounds.w, (bounds.y + bounds.h - y).max(0.0));
@@ -1744,6 +2643,7 @@ mod tests {
                 origin: Origin::Project,
                 disabled: false,
                 views: vec![top_btn],
+                ..PluginRegistration::default()
             }],
             models: Vec::new(),
         });
@@ -1813,6 +2713,7 @@ mod tests {
                 origin: Origin::Project,
                 disabled: false,
                 views: vec![broken_dock],
+                ..PluginRegistration::default()
             }],
             models: Vec::new(),
         });
@@ -1895,6 +2796,7 @@ mod tests {
             alt: false,
             shift: false,
             key: "ArrowUp".to_owned(),
+            repeat: false,
         });
         assert_eq!(app.focused_node_id, Some(30));
         app.dispatch_ui_event(UiEvent::KeyDown {
@@ -1903,6 +2805,7 @@ mod tests {
             alt: false,
             shift: false,
             key: "ArrowUp".to_owned(),
+            repeat: false,
         });
         assert_eq!(app.focused_node_id, Some(29));
     }
@@ -2164,12 +3067,25 @@ mod tests {
             })
         );
 
+        let unfocused_key = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        assert!(unfocused_key.is_empty());
+
+        app.focus_node(Some(10));
+        app.set_now_ms(500);
         let key_intents = app.dispatch_ui_event(UiEvent::KeyDown {
             mod_primary: true,
             ctrl: false,
             alt: false,
             shift: false,
             key: "Enter".to_owned(),
+            repeat: false,
         });
         assert_eq!(
             key_intents.first(),
@@ -2178,5 +3094,1189 @@ mod tests {
                 decision: ApprovalDecision::Allow,
             })
         );
+    }
+
+    #[test]
+    fn phase1_spec_d_raw_awaiting_approval_preserves_footer_and_frozen_args() {
+        use vf_gpui::scene::DrawCommand;
+        use vf_harness_proto::events::{ApprovalDecision, ApprovalId, ServerEvent, ServerEventEnvelope};
+        use vf_harness_proto::tree::{Branch, ExecClass, ExecStatus, Node, SessionMeta};
+
+        let rects_intersect = |a: Rect, b: Rect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.set_now_ms(1000);
+        let fp = "abcdef0123456789fedcba9876543210".to_owned();
+        app.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s1".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Raw Approval".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s1".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: Some(11),
+                rev: 1,
+                updated_ms: 1,
+            }],
+            nodes: vec![
+                Node {
+                    id: 10,
+                    session_uid: "s1".to_owned(),
+                    parent_id: None,
+                    gen_id: Some(1),
+                    kind: NodeKind::ToolCall,
+                    call_node_id: None,
+                    call_id: Some("call-10".to_owned()),
+                    body: String::new(),
+                    meta: Some(json!({
+                        "tool": "bash",
+                        "class": "exec",
+                        "args": {"cmd": "echo hi", "cwd": "/tmp"},
+                        "status": "running",
+                        "needs_approval": true,
+                        "pending_approval": {"call_node_id": 10, "fingerprint": fp},
+                    })),
+                    blobs: Vec::new(),
+                    created_ms: 1000,
+                },
+                Node {
+                    id: 11,
+                    session_uid: "s1".to_owned(),
+                    parent_id: Some(10),
+                    gen_id: Some(2),
+                    kind: NodeKind::ToolCall,
+                    call_node_id: None,
+                    call_id: Some("call-11".to_owned()),
+                    body: String::new(),
+                    meta: Some(json!({
+                        "tool": "bash",
+                        "class": "exec",
+                        "args": {"cmd": "ls -la"},
+                        "status": "unknown",
+                    })),
+                    blobs: Vec::new(),
+                    created_ms: 1100,
+                },
+            ],
+            execs: vec![
+                vf_harness_proto::tree::ExecRecord {
+                    call_node_id: 10,
+                    run_id: 1,
+                    class: ExecClass::Shell,
+                    status: ExecStatus::Awaiting,
+                    final_args: Some(json!({"cmd": "echo hi", "cwd": "/tmp"})),
+                    file_path: None,
+                    before_recipe: None,
+                    after_recipe: None,
+                    receipt_recipe: None,
+                },
+                vf_harness_proto::tree::ExecRecord {
+                    call_node_id: 11,
+                    run_id: 1,
+                    class: ExecClass::Shell,
+                    status: ExecStatus::Unknown,
+                    final_args: Some(json!({"cmd": "ls -la"})),
+                    file_path: None,
+                    before_recipe: None,
+                    after_recipe: None,
+                    receipt_recipe: None,
+                },
+            ],
+            last_seq: 2,
+            view_revision: 1,
+            plugins: Vec::new(),
+            models: Vec::new(),
+        });
+
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::ApprovalRequested {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                approval: ApprovalId {
+                    call_node_id: 10,
+                    fingerprint: fp.clone(),
+                },
+                tool: "bash".to_owned(),
+                args: json!({"cmd": "echo hi", "cwd": "/tmp"}),
+                principal: "user".to_owned(),
+            },
+        });
+
+        let raw_hit_10 = {
+            let f = app.render_frame(1280.0, 900.0, 1.0);
+            let Some(raw) = f
+                .scene
+                .hit_regions
+                .iter()
+                .find(|r| r.action == "card:toggle_raw" && r.payload == "10")
+                .cloned()
+            else {
+                panic!("missing card:raw:10");
+            };
+            raw
+        };
+        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: raw_hit_10.rect.x + 2.0,
+            y: raw_hit_10.rect.y + 2.0,
+        });
+        let raw_hit_11 = {
+            let f = app.render_frame(1280.0, 900.0, 1.0);
+            let Some(raw) = f
+                .scene
+                .hit_regions
+                .iter()
+                .find(|r| r.action == "card:toggle_raw" && r.payload == "11")
+                .cloned()
+            else {
+                panic!("missing card:raw:11");
+            };
+            raw
+        };
+        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: raw_hit_11.rect.x + 2.0,
+            y: raw_hit_11.rect.y + 2.0,
+        });
+
+        let frame_raw = app.render_frame(1280.0, 900.0, 1.0);
+        let texts: Vec<String> = frame_raw
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "Arguments (frozen)"));
+        assert!(texts.iter().any(|t| t.contains("fp abcdef0123456789")));
+        assert!(texts.iter().any(|t| t.contains("\"echo hi\"")));
+        assert!(texts.iter().any(|t| t == "Copy"));
+
+        let Some(allow) = frame_raw
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "exec:approve" && r.payload == "10")
+            .cloned()
+        else {
+            panic!("missing Allow once hit region in Raw mode");
+        };
+        let Some(deny) = frame_raw
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "exec:deny" && r.payload == "10")
+            .cloned()
+        else {
+            panic!("missing Deny hit region in Raw mode");
+        };
+        assert!(allow.rect.h >= 32.0);
+        assert!(deny.rect.h >= 32.0);
+
+        let code_bg = app.theme.color(ThemeMode::Dark, "code-background").to_css();
+        for cmd in &frame_raw.scene.commands {
+            if let DrawCommand::FillRect { rect, color, .. } = cmd
+                && *color == code_bg
+            {
+                assert!(
+                    !rects_intersect(*rect, allow.rect),
+                    "code-background overlaps Allow once"
+                );
+                assert!(
+                    !rects_intersect(*rect, deny.rect),
+                    "code-background overlaps Deny"
+                );
+            }
+        }
+
+        let Some(raw_btn_hit) = frame_raw
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "card:toggle_raw" && r.payload == "10")
+            .cloned()
+        else {
+            panic!("missing active raw button");
+        };
+        let accent = app.theme.color(ThemeMode::Dark, "accent").to_css();
+        assert!(frame_raw.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::FillRect { rect, color, .. } if *color == accent && rects_intersect(*rect, raw_btn_hit.rect))
+        }));
+
+        let Some(mark_done) = frame_raw
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "exec:mark_done" && r.payload == "11")
+            .cloned()
+        else {
+            panic!("missing Unknown Mark done in Raw mode");
+        };
+        let Some(mark_failed) = frame_raw
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "exec:run_again" && r.payload == "11")
+            .cloned()
+        else {
+            panic!("missing Unknown Run again in Raw mode");
+        };
+        assert!(mark_done.rect.h >= 32.0);
+        assert!(mark_failed.rect.h >= 32.0);
+
+        let Some(copy_hit) = frame_raw
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "card:copy_frozen_args" && r.payload == "10")
+            .cloned()
+        else {
+            panic!("missing copy frozen args hit region");
+        };
+        let copy_intents = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: copy_hit.rect.x + 2.0,
+            y: copy_hit.rect.y + 2.0,
+        });
+        assert!(matches!(
+            copy_intents.first(),
+            Some(ClientIntent::CopyText { text }) if text.contains("\"echo hi\"")
+        ));
+
+        app.focus_node(Some(10));
+        app.set_now_ms(1200);
+        let early_key = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        assert!(early_key.is_empty(), "500ms focus guard must block early Mod+Enter");
+
+        app.set_now_ms(2000);
+        let repeat_key = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: true,
+        });
+        assert!(repeat_key.is_empty(), "repeat keydown must be ignored");
+
+        let ready_key = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        assert!(matches!(
+            ready_key.first(),
+            Some(ClientIntent::ResolveApproval {
+                decision: ApprovalDecision::Allow,
+                ..
+            })
+        ));
+
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 4,
+            event: ServerEvent::ToolCallUpdated {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                call_node_id: 10,
+                tool: "bash".to_owned(),
+                status: ExecStatus::Approved,
+            },
+        });
+        let frame_resolved = app.render_frame(1280.0, 900.0, 1.0);
+        let post_texts: Vec<String> = frame_resolved
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(post_texts.iter().any(|t| t == "Arguments (frozen)"));
+        assert!(!post_texts.iter().any(|t| t.contains("fp abcdef")));
+    }
+
+    #[test]
+    fn phase1_spec_0_and_a_trust_modal_queue_arming_iframe_pause_and_lifecycle() {
+        use crate::state::{
+            PermissionRisk, PluginPermission, PluginPermissionDiff, PluginRegistration, PluginTier,
+            PreviousTrustInfo,
+        };
+        use vf_gpui::anchor::DomAnchorKind;
+        use vf_gpui::boundary::PluginHealthState;
+        use vf_gpui::scene::DrawCommand;
+        use vf_harness_proto::events::ActionResponse;
+        use vf_harness_proto::ext::Origin;
+        use vf_harness_proto::tree::{Branch, SessionMeta};
+        use vf_harness_proto::view::ViewSpec;
+
+        let surface_spec: ViewSpec = serde_json::from_value(json!({
+            "version": 1,
+            "slot": {"slot": "sidebar_right"},
+            "local": {},
+            "root": {"kind": "surface", "surface_id": "panel", "entrypoint": "/plugins/trusted/surfaces/panel.html"}
+        }))
+        .unwrap_or_else(|e| panic!("bad spec: {e}"));
+
+        let perms: Vec<PluginPermission> = (0..10)
+            .map(|i| PluginPermission {
+                verb: format!("perm_{i}"),
+                detail: format!("Capability detail {i}"),
+                risk: if i == 0 {
+                    PermissionRisk::High
+                } else if i == 1 {
+                    PermissionRisk::Elevated
+                } else {
+                    PermissionRisk::Plain
+                },
+            })
+            .collect();
+
+        let make_snap = || SessionSnapshot {
+            session: SessionMeta {
+                uid: "s1".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Trust test".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s1".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: None,
+                rev: 1,
+                updated_ms: 1,
+            }],
+            nodes: Vec::new(),
+            execs: Vec::new(),
+            last_seq: 1,
+            view_revision: 1,
+            plugins: vec![
+                PluginRegistration {
+                    plugin_id: "trusted".to_owned(),
+                    content_hash: "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_owned(),
+                    origin: Origin::UserGlobal,
+                    disabled: false,
+                    views: vec![surface_spec.clone()],
+                    ..PluginRegistration::default()
+                },
+                PluginRegistration {
+                    plugin_id: "ws.alpha".to_owned(),
+                    content_hash: "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999".to_owned(),
+                    origin: Origin::Project,
+                    tier: PluginTier::C1,
+                    capabilities: vec!["L1".to_owned(), "L2".to_owned()],
+                    permissions: perms.clone(),
+                    needs_trust: true,
+                    ..PluginRegistration::default()
+                },
+                PluginRegistration {
+                    plugin_id: "ws.beta".to_owned(),
+                    content_hash: "ffff0000111122223333444455556666777788889999aaaabbbbccccddddeeee".to_owned(),
+                    origin: Origin::Project,
+                    tier: PluginTier::B,
+                    capabilities: vec!["L1".to_owned()],
+                    permissions: vec![PluginPermission {
+                        verb: "read".to_owned(),
+                        detail: "Read workspace".to_owned(),
+                        risk: PermissionRisk::Plain,
+                    }],
+                    needs_trust: true,
+                    previous_trust: Some(PreviousTrustInfo {
+                        content_hash: "0123456789abcdef".to_owned(),
+                        trusted_at: "2026-12-09".to_owned(),
+                        adds: vec![PluginPermissionDiff {
+                            detail: "Network egress".to_owned(),
+                            risk: PermissionRisk::Elevated,
+                        }],
+                        removes: Vec::new(),
+                    }),
+                    ..PluginRegistration::default()
+                },
+            ],
+            models: Vec::new(),
+        };
+
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        let mut initial_snap = make_snap();
+        initial_snap.plugins.clear();
+        app.load_snapshot(initial_snap);
+        app.dispatch_ui_event(UiEvent::ComposerFocus { focused: true });
+        app.dispatch_ui_event(UiEvent::ComposerInput {
+            text: "draft in progress".to_owned(),
+        });
+        app.load_snapshot(make_snap());
+        assert!(!app.dialogs.is_open());
+        assert_eq!(app.state.boundary.highest_state(), Some(PluginHealthState::NeedsTrust));
+
+        app.dispatch_ui_event(UiEvent::ComposerInput {
+            text: String::new(),
+        });
+        app.dispatch_ui_event(UiEvent::ComposerFocus { focused: false });
+        app.set_now_ms(1000);
+        app.set_reduced_motion(true);
+        app.load_snapshot(make_snap());
+
+        let f1 = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(f1.security_dialog_open);
+        assert!(f1.reduced_motion);
+        assert_eq!(f1.next_timer_ms, Some(500));
+
+        let surface_anchor = f1
+            .scene
+            .dom_anchors
+            .iter()
+            .find(|a| matches!(a.kind, DomAnchorKind::SurfaceIframe { .. }));
+        assert_eq!(surface_anchor.map(|a| a.visible), Some(false));
+        assert_eq!(
+            surface_anchor.and_then(|a| a.placeholder_reason.as_deref()),
+            Some("Paused while a security dialog is open")
+        );
+
+        let overlay = app.theme.color(ThemeMode::Dark, "overlay").to_css();
+        assert!(f1.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::FillRect { rect, color, .. } if *color == overlay && rect.y == 28.0)
+        }));
+
+        let texts: Vec<String> = f1
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "1 of 2"));
+        assert!(texts.iter().any(|t| t == "Tier C1  Project command"));
+        assert!(texts.iter().any(|t| t == "Ready in 0.5 s"));
+        assert!(texts.iter().any(|t| t.contains("aaaa bbbb cccc dddd")));
+        assert!(texts.iter().any(|t| t == "Show 2 more"));
+
+        let early_approve = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        assert!(early_approve.is_empty());
+
+        let scrim_click = app.dispatch_ui_event(UiEvent::PointerDown { x: 10.0, y: 100.0 });
+        assert!(scrim_click.is_empty());
+        assert!(app.dialogs.is_open());
+
+        app.set_now_ms(1600);
+        let repeat_approve = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: true,
+        });
+        assert!(repeat_approve.is_empty());
+
+        let copy_hash_hit = f1
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "dialog:copy_hash")
+            .cloned();
+        if let Some(hit) = copy_hash_hit {
+            let copy_intents = app.dispatch_ui_event(UiEvent::PointerDown {
+                x: hit.rect.x + 2.0,
+                y: hit.rect.y + 2.0,
+            });
+            assert!(matches!(
+                copy_intents.first(),
+                Some(ClientIntent::CopyText { text }) if text.len() == 64 && text.starts_with("aaaabbbb")
+            ));
+        }
+
+        let trust_intents = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        let Some(ClientIntent::TrustPlugin { op_id, .. }) = trust_intents.first().cloned() else {
+            panic!("expected TrustPlugin intent, got {trust_intents:?}");
+        };
+
+        let f_applying = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(f_applying.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::Text { text, .. } if text == "Trusting")
+        }));
+        let ignored_enter = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        assert!(ignored_enter.is_empty());
+
+        app.handle_action_response(ActionResponse::Rejected {
+            code: "stage_3_verify".to_owned(),
+            message: "hash mismatch on stage 3".to_owned(),
+        });
+        let f_err = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(f_err.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::Text { text, .. } if text == "Retry")
+        }));
+
+        let Some(retry_hit) = f_err
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "dialog:approve")
+            .cloned()
+        else {
+            panic!("missing Retry button");
+        };
+        let retry_intents = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: retry_hit.rect.x + 2.0,
+            y: retry_hit.rect.y + 2.0,
+        });
+        let Some(ClientIntent::TrustPlugin {
+            plugin_id: _,
+            content_hash: _,
+            op_id: retry_op,
+        }) = retry_intents.first().cloned()
+        else {
+            panic!("expected retry TrustPlugin intent");
+        };
+        assert_ne!(op_id, retry_op);
+
+        let f_reapply = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(f_reapply.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::Text { text, .. } if text == "Trusting")
+        }));
+        let cancel_on_applying = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Escape".to_owned(),
+            repeat: false,
+        });
+        assert!(matches!(
+            cancel_on_applying.first(),
+            Some(ClientIntent::CancelPluginTrust { op_id: cid, .. }) if cid == &retry_op
+        ));
+        assert!(app.state.pending_trust_op.is_none());
+        app.handle_action_response(ActionResponse::Accepted {
+            op_id: retry_op,
+            rev: 2,
+        });
+        assert!(!app.state.trusted_hashes.contains(&(
+            "ws.alpha".to_owned(),
+            "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999".to_owned(),
+        )));
+
+        let f_second = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(f_second.security_dialog_open);
+        let texts_second: Vec<String> = f_second
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!texts_second.iter().any(|t| t == "1 of 1"));
+        assert!(texts_second.iter().any(|t| t == "Plugin changed. Trust the new version?"));
+        assert!(texts_second.iter().any(|t| t == "Adds"));
+        assert!(texts_second.iter().any(|t| t == "Network egress"));
+
+        let esc_intents = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Escape".to_owned(),
+            repeat: false,
+        });
+        assert!(esc_intents.is_empty());
+        assert!(!app.dialogs.is_open());
+
+        let f_closed = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(!f_closed.security_dialog_open);
+        let restored_anchor = f_closed
+            .scene
+            .dom_anchors
+            .iter()
+            .find(|a| matches!(a.kind, DomAnchorKind::SurfaceIframe { .. }));
+        assert_eq!(restored_anchor.map(|a| a.visible), Some(true));
+    }
+
+    #[test]
+    fn phase1_spec_b_sandbox_denial_elevation_variants_and_failure_card() {
+        use vf_gpui::scene::DrawCommand;
+        use vf_harness_proto::tree::{Branch, Node, SessionMeta};
+        use vf_harness_proto::view::ViewSpec;
+
+        let card_btn: ViewSpec = serde_json::from_value(json!({
+            "version": 1,
+            "slot": {"slot": "tool_card_actions", "name": "custom_tool"},
+            "local": {},
+            "root": {"kind": "button", "label": "PluginCustomAction", "action": {"kind": "copy", "text_expr": "\"x\""}}
+        }))
+        .unwrap_or_else(|e| panic!("bad spec: {e}"));
+
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.set_now_ms(1000);
+        app.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s1".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Sandbox tests".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s1".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: Some(4),
+                rev: 1,
+                updated_ms: 1,
+            }],
+            nodes: vec![
+                Node {
+                    id: 1,
+                    session_uid: "s1".to_owned(),
+                    parent_id: None,
+                    gen_id: Some(1),
+                    kind: NodeKind::ToolCall,
+                    call_node_id: None,
+                    call_id: Some("c1".to_owned()),
+                    body: String::new(),
+                    meta: Some(json!({
+                        "tool": "custom_tool",
+                        "class": "generic",
+                        "status": "error",
+                        "ui_details": {
+                            "command": "npm run build",
+                            "sandbox": {
+                                "kind": "policy_denied",
+                                "policy": { "mode": "workspace-write", "writable_roots": ["/repo"], "network": "off" },
+                                "denials": [{
+                                    "backend": "seatbelt",
+                                    "denied_op": "write",
+                                    "access": "write",
+                                    "target_hint": "/Users/dev/out/dist.js",
+                                    "exit_code": 1,
+                                    "stderr_excerpt": "sandbox-exec: deny(1) file-write-data"
+                                }],
+                                "grant": {
+                                    "adds": [{ "kind": "write_path", "path": "/Users/dev/out/dist.js" }],
+                                    "fingerprint": "grant-write-1"
+                                }
+                            }
+                        }
+                    })),
+                    blobs: Vec::new(),
+                    created_ms: 100,
+                },
+                Node {
+                    id: 2,
+                    session_uid: "s1".to_owned(),
+                    parent_id: Some(1),
+                    gen_id: Some(2),
+                    kind: NodeKind::ToolCall,
+                    call_node_id: None,
+                    call_id: Some("c2".to_owned()),
+                    body: String::new(),
+                    meta: Some(json!({
+                        "tool": "custom_tool",
+                        "class": "generic",
+                        "status": "error",
+                        "ui_details": {
+                            "command": "cat ~/.ssh/id_ed25519",
+                            "sandbox": {
+                                "kind": "policy_denied",
+                                "policy": { "mode": "read-only", "writable_roots": [], "network": "off" },
+                                "denials": [{
+                                    "backend": "seatbelt",
+                                    "denied_op": "read",
+                                    "access": "read",
+                                    "target_hint": "~/.ssh/id_ed25519",
+                                    "protected": true,
+                                    "stderr_excerpt": "deny(1) file-read-data"
+                                }],
+                                "grant": {
+                                    "adds": [{ "kind": "protected_read", "path": "~/.ssh/id_ed25519" }],
+                                    "fingerprint": "grant-read-2"
+                                }
+                            }
+                        }
+                    })),
+                    blobs: Vec::new(),
+                    created_ms: 200,
+                },
+                Node {
+                    id: 3,
+                    session_uid: "s1".to_owned(),
+                    parent_id: Some(2),
+                    gen_id: Some(3),
+                    kind: NodeKind::ToolCall,
+                    call_node_id: None,
+                    call_id: Some("c3".to_owned()),
+                    body: String::new(),
+                    meta: Some(json!({
+                        "tool": "custom_tool",
+                        "class": "generic",
+                        "status": "error",
+                        "ui_details": {
+                            "sandbox": {
+                                "kind": "policy_denied",
+                                "policy": { "mode": "read-only", "writable_roots": [], "network": "off" },
+                                "denials": [{
+                                    "backend": "landlock-seccomp",
+                                    "denied_op": "unknown",
+                                    "stderr_excerpt": "EPERM"
+                                }],
+                                "grant": null
+                            }
+                        }
+                    })),
+                    blobs: Vec::new(),
+                    created_ms: 300,
+                },
+                Node {
+                    id: 4,
+                    session_uid: "s1".to_owned(),
+                    parent_id: Some(3),
+                    gen_id: Some(4),
+                    kind: NodeKind::ToolCall,
+                    call_node_id: None,
+                    call_id: Some("c4".to_owned()),
+                    body: String::new(),
+                    meta: Some(json!({
+                        "tool": "custom_tool",
+                        "class": "generic",
+                        "status": "error",
+                        "ui_details": {
+                            "policy": {
+                                "mode": "workspace-write",
+                                "workspace_root": "/repo"
+                            },
+                            "sandbox": {
+                                "kind": "sandbox_failure",
+                                "error": "unavailable",
+                                "message": "seatbelt helper missing",
+                                "backend": "unavailable"
+                            }
+                        }
+                    })),
+                    blobs: Vec::new(),
+                    created_ms: 400,
+                },
+            ],
+            execs: Vec::new(),
+            last_seq: 4,
+            view_revision: 1,
+            plugins: vec![crate::state::PluginRegistration {
+                plugin_id: "card.p".to_owned(),
+                content_hash: "c111222".to_owned(),
+                origin: vf_harness_proto::ext::Origin::UserGlobal,
+                views: vec![card_btn],
+                ..Default::default()
+            }],
+            models: Vec::new(),
+        });
+
+        let f = app.render_frame(1280.0, 1800.0, 1.0);
+        let texts: Vec<String> = f
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "The sandbox refused 1 operation."));
+        assert!(texts.iter().any(|t| t == "write"));
+        assert!(texts.iter().any(|t| t == "protected"));
+        assert!(texts.iter().any(|t| t == "The sandbox could not start, so the command did not run."));
+        assert_eq!(
+            texts.iter().filter(|t| *t == "PluginCustomAction").count(),
+            3
+        );
+        assert!(f
+            .scene
+            .hit_regions
+            .iter()
+            .any(|r| r.action == "sandbox:open_elevation" && r.payload == "1"));
+        assert!(f
+            .scene
+            .hit_regions
+            .iter()
+            .any(|r| r.action == "sandbox:open_elevation" && r.payload == "2"));
+        assert!(!f
+            .scene
+            .hit_regions
+            .iter()
+            .any(|r| r.action == "sandbox:open_elevation" && r.payload == "3"));
+        assert!(!f
+            .scene
+            .hit_regions
+            .iter()
+            .any(|r| r.action == "sandbox:open_elevation" && r.payload == "4"));
+        assert!(f
+            .scene
+            .hit_regions
+            .iter()
+            .any(|r| r.id == "sandbox:retry:4" && r.action == "parallel:run_here" && r.payload == "4"));
+
+        let Some(diag_hit_4) = f
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "sandbox:diag:4")
+            .cloned()
+        else {
+            panic!("missing View diagnostics on card 4");
+        };
+        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: diag_hit_4.rect.x + 2.0,
+            y: diag_hit_4.rect.y + 2.0,
+        });
+        let f_diag = app.render_frame(1280.0, 1800.0, 1.0);
+        assert!(f_diag.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::Text { text, .. } if text.contains("seatbelt helper missing"))
+        }));
+        assert!(f_diag.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::Text { text, .. } if text.contains("policy:"))
+        }));
+
+        let Some(open_read_elev) = f
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "sandbox:open_elevation" && r.payload == "2")
+            .cloned()
+        else {
+            panic!("missing elevation button on card 2");
+        };
+        let click_intents = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: open_read_elev.rect.x + 2.0,
+            y: open_read_elev.rect.y + 2.0,
+        });
+        assert!(click_intents.is_empty(), "Allow once... must only open confirmation modal");
+        assert!(app.dialogs.is_open());
+
+        app.set_now_ms(1600);
+        let still_arming = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        assert!(still_arming.is_empty(), "protected read must arm for 1500 ms");
+
+        app.set_now_ms(2600);
+        let unchecked = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        assert!(unchecked.is_empty(), "protected read requires confirmation checkbox");
+
+        let modal_frame = app.render_frame(1280.0, 900.0, 1.0);
+        let Some(chk_hit) = modal_frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "dialog:toggle_checkbox")
+            .cloned()
+        else {
+            panic!("missing protected read confirmation checkbox");
+        };
+        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: chk_hit.rect.x + 2.0,
+            y: chk_hit.rect.y + 2.0,
+        });
+
+        let allow_intents = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        assert!(matches!(
+            allow_intents.first(),
+            Some(ClientIntent::SandboxAllowOnce {
+                call_node_id: 2,
+                grant,
+                ..
+            }) if grant.fingerprint == "grant-read-2"
+        ));
+
+        app.focus_node(Some(4));
+        app.set_now_ms(4000);
+        let (fail_handled, fail_intents) = app.route_key_down_with_repeat(
+            true,
+            false,
+            false,
+            false,
+            "Enter".to_owned(),
+            false,
+            "s1",
+            "main",
+        );
+        assert!(!fail_handled);
+        assert!(fail_intents.is_empty());
+    }
+
+    #[test]
+    fn phase1_spec_c_ring0_capsule_popover_and_reload_strip() {
+        use crate::state::PluginRegistration;
+        use vf_gpui::anchor::DomAnchorKind;
+        use vf_gpui::boundary::{PluginHealthState, ReloadReport, ReloadStageStatus, ReloadStageStep};
+        use vf_gpui::scene::DrawCommand;
+        use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
+        use vf_harness_proto::ext::Origin;
+        use vf_harness_proto::tree::{Branch, SessionMeta};
+        use vf_harness_proto::view::ViewSpec;
+
+        let surface_spec: ViewSpec = serde_json::from_value(json!({
+            "version": 1,
+            "slot": {"slot": "sidebar_right"},
+            "local": {},
+            "root": {"kind": "surface", "surface_id": "panel", "entrypoint": "/plugins/ok.p/surfaces/panel.html"}
+        }))
+        .unwrap_or_else(|e| panic!("bad spec: {e}"));
+
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.set_now_ms(1000);
+        app.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s1".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Ring0 Health".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s1".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: None,
+                rev: 1,
+                updated_ms: 1,
+            }],
+            nodes: Vec::new(),
+            execs: Vec::new(),
+            last_seq: 1,
+            view_revision: 1,
+            plugins: vec![
+                PluginRegistration {
+                    plugin_id: "ok.p".to_owned(),
+                    content_hash: "1111111aaaa".to_owned(),
+                    origin: Origin::UserGlobal,
+                    plugin_path: Some("/repo/.vf/plugins/ok.p".to_owned()),
+                    views: vec![surface_spec],
+                    ..Default::default()
+                },
+                PluginRegistration {
+                    plugin_id: "rb.p".to_owned(),
+                    content_hash: "2222222bbbb".to_owned(),
+                    origin: Origin::Project,
+                    plugin_path: Some("/repo/.vf/plugins/rb.p".to_owned()),
+                    reload_report: Some(ReloadReport {
+                        target_hash: "3333333cccc".to_owned(),
+                        failed_stage_index: 2,
+                        failed_stage_name: "Handshake".to_owned(),
+                        agent_initiated: true,
+                        steps: vec![
+                            ReloadStageStep {
+                                name: "Validate".to_owned(),
+                                status: ReloadStageStatus::Passed,
+                                code: None,
+                                message: None,
+                                pointer: None,
+                            },
+                            ReloadStageStep {
+                                name: "Handshake".to_owned(),
+                                status: ReloadStageStatus::Failed,
+                                code: Some("timeout".to_owned()),
+                                message: Some("RPC init timed out".to_owned()),
+                                pointer: None,
+                            },
+                            ReloadStageStep {
+                                name: "Self test".to_owned(),
+                                status: ReloadStageStatus::NotReached,
+                                code: None,
+                                message: None,
+                                pointer: None,
+                            },
+                            ReloadStageStep {
+                                name: "Swap".to_owned(),
+                                status: ReloadStageStatus::NotReached,
+                                code: None,
+                                message: None,
+                                pointer: None,
+                            },
+                        ],
+                    }),
+                    ..Default::default()
+                },
+            ],
+            models: Vec::new(),
+        });
+
+        let f = app.render_frame(1280.0, 800.0, 1.0);
+        let with_strip_h = app.last_transcript_viewport_h;
+        let texts: Vec<String> = f
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(app.state.boundary.highest_state(), Some(PluginHealthState::RolledBack));
+        assert!(texts.iter().any(|t| t == "(!) 1 rolled back"));
+        assert!(texts.iter().any(|t| t == "! rb.p reload failed"));
+        assert!(texts.iter().any(|t| t == " at stage 2 of 4 (Handshake). Still running 2222222."));
+        assert!(texts.iter().any(|t| t == "started by the agent"));
+        assert!(with_strip_h <= 800.0 - 28.0 - 24.0 - 32.0);
+
+        let Some(capsule) = f
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "ring0:health_capsule")
+            .cloned()
+        else {
+            panic!("missing single health capsule");
+        };
+        assert!(capsule.rect.w <= 136.0);
+
+        let Some(details_hit) = f
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "reload:toggle_details")
+            .cloned()
+        else {
+            panic!("missing reload:toggle_details");
+        };
+        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: details_hit.rect.x + 2.0,
+            y: details_hit.rect.y + 2.0,
+        });
+        let f_details = app.render_frame(1280.0, 800.0, 1.0);
+        assert!(f_details.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::Text { text, .. } if text.contains("Validate"))
+        }));
+        assert!(f_details.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::Text { text, .. } if text.contains("Handshake"))
+        }));
+
+        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: capsule.rect.x + 2.0,
+            y: capsule.rect.y + 2.0,
+        });
+        let f_pop = app.render_frame(1280.0, 800.0, 1.0);
+        assert!(app.health_popover_open);
+        assert!(!f_pop.security_dialog_open);
+        let iframe_anchor = f_pop
+            .scene
+            .dom_anchors
+            .iter()
+            .find(|a| matches!(a.kind, DomAnchorKind::SurfaceIframe { .. }));
+        assert_eq!(iframe_anchor.map(|a| a.visible), Some(true));
+        assert_eq!(iframe_anchor.map(|a| a.inert), Some(true));
+        assert!(!f_pop
+            .scene
+            .hit_regions
+            .iter()
+            .any(|r| r.action.contains("open_folder")));
+
+        if let Some(bg_hit) = f_pop
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| !r.action.starts_with("health_pop:") && !r.action.starts_with("ring0:"))
+            .cloned()
+        {
+            let outside_intents = app.dispatch_ui_event(UiEvent::PointerDown {
+                x: bg_hit.rect.x + 2.0,
+                y: bg_hit.rect.y + 2.0,
+            });
+            assert!(!app.health_popover_open);
+            assert!(outside_intents.is_empty());
+        } else {
+            app.health_popover_open = false;
+        }
+
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::DocPatch {
+                session_uid: "s1".to_owned(),
+                scope: "plugin_reload".to_owned(),
+                plugin_id: "rb.p".to_owned(),
+                branch_id: None,
+                key: None,
+                value: json!({
+                    "status": "succeeded",
+                    "content_hash": "3333333cccc",
+                }),
+            },
+        });
+        app.set_now_ms(2000);
+        let f_ok = app.render_frame(1280.0, 800.0, 1.0);
+        assert!(f_ok.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::Text { text, .. } if text == "(v) rb.p reloaded. Now running 3333333.")
+        }));
+
+        app.set_now_ms(5500);
+        let f_collapsed = app.render_frame(1280.0, 800.0, 1.0);
+        assert!(!f_collapsed.scene.commands.iter().any(|c| {
+            matches!(c, DrawCommand::Text { text, .. } if text == "(v) rb.p reloaded. Now running 3333333.")
+        }));
+        assert!((app.last_transcript_viewport_h - (with_strip_h + 32.0)).abs() < 0.5);
     }
 }

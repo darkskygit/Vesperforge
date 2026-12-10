@@ -37,6 +37,7 @@ pub struct ViewRenderEnv<'a> {
     pub measurer: &'a dyn TextMeasurer,
     pub slot_height: f32,
     pub approval_open: bool,
+    pub popover_inert: bool,
     pub action_sink: &'a mut Vec<ViewButtonAction>,
 }
 
@@ -1256,19 +1257,27 @@ fn render_node(
                 entrypoint,
                 srect,
                 env.approval_open,
-            );
-            scene.fill_rect(srect, env.theme.color(mode, "muted"), geom.radius);
+            )
+            .with_inert(env.popover_inert);
+            let bg_token = if env.approval_open { "card" } else { "muted" };
+            scene.fill_rect(srect, env.theme.color(mode, bg_token), geom.radius);
             scene.stroke_rect(srect, env.theme.color(mode, "border"), 1.0, geom.radius, false);
             if let Some(reason) = &anchor.placeholder_reason {
+                let tm = if env.approval_open { xs_tm } else { sm_tm };
+                let wt = if env.approval_open {
+                    FontWeight::Regular
+                } else {
+                    FontWeight::Medium
+                };
                 scene.text(
                     srect.x + 3.0 * u,
                     srect.y + 3.0 * u,
                     reason.clone(),
                     env.theme.color(mode, "muted-foreground"),
-                    sm_tm.size,
-                    sm_tm.line_height,
+                    tm.size,
+                    tm.line_height,
                     false,
-                    FontWeight::Medium,
+                    wt,
                     false,
                     Some((srect.w - 6.0 * u).max(0.0)),
                 );
@@ -1597,6 +1606,7 @@ mod tests {
                 measurer: &measurer,
                 slot_height: 500.0,
                 approval_open: false,
+                popover_inert: false,
                 action_sink: &mut actions,
             };
             let res = render_view_spec(&entry.spec, Rect::new(0.0, 0.0, 760.0, 480.0), &mut env, &mut scene);
@@ -1634,6 +1644,7 @@ mod tests {
             measurer: &measurer,
             slot_height: 400.0,
             approval_open: true,
+            popover_inert: false,
             action_sink: &mut actions,
         };
         assert!(render_view_spec(&spec, Rect::new(0.0, 40.0, 300.0, 300.0), &mut env, &mut scene).is_ok());
@@ -1673,6 +1684,7 @@ mod tests {
             measurer: &measurer,
             slot_height: 300.0,
             approval_open: false,
+            popover_inert: false,
             action_sink: &mut actions,
         };
         let res = render_view_spec(&spec, Rect::new(0.0, 40.0, 400.0, 300.0), &mut env, &mut scene);
@@ -1707,6 +1719,7 @@ mod tests {
             measurer: &measurer,
             slot_height: 300.0,
             approval_open: false,
+            popover_inert: false,
             action_sink: &mut actions,
         };
         let res = render_view_spec(&spec, Rect::new(0.0, 40.0, 300.0, 200.0), &mut env, &mut scene);
@@ -1747,6 +1760,7 @@ mod tests {
             measurer: &measurer,
             slot_height: 300.0,
             approval_open: false,
+            popover_inert: false,
             action_sink: &mut actions,
         };
         assert!(render_view_spec(&spec, Rect::new(0.0, 40.0, 400.0, 200.0), &mut env, &mut scene).is_ok());
@@ -1782,6 +1796,7 @@ mod tests {
             measurer: &measurer,
             slot_height: 200.0,
             approval_open: false,
+            popover_inert: false,
             action_sink: &mut actions,
         };
         let res = render_view_spec(&spec, Rect::new(0.0, 0.0, 300.0, 100.0), &mut env, &mut scene);

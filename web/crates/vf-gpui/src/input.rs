@@ -200,7 +200,8 @@ impl KeyRouter {
             return KeyRouteResult::Host(host);
         }
 
-        if !safe_mode
+        if !ctx.approval_dialog_open
+            && !safe_mode
             && let Some((_, cmd)) = self.plugin_bindings.get(&norm)
         {
             return KeyRouteResult::Plugin(cmd.clone());

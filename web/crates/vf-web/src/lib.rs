@@ -3,6 +3,7 @@
 pub mod app;
 pub mod builtins;
 pub mod composer;
+pub mod dialogs;
 pub mod recovery;
 pub mod ring0;
 pub mod state;
