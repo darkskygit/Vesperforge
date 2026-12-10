@@ -112,7 +112,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vf-gpui"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "serde",
  "serde_json",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "vf-harness-proto"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "serde",
  "serde_json",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "vf-web"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "serde",
  "serde_json",
