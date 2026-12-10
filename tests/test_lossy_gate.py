@@ -2,6 +2,7 @@ import json
 import math
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ def teacher(kls, depth=1000, **overrides):
 
 def fr256(kls, errors, every=16):
     return {"id": "f", "op": "fr256", "steps": [stats(kl=kl) for kl in kls],
+            **({"probe_every": every} if every != 16 else {}),
             "states": [{"step": every * (i + 1), "relative_frobenius": e} for i, e in enumerate(errors)]}
 
 
@@ -55,17 +57,21 @@ def dflash_suite_records(rows=8, teacher_blocks=64, fr_committed=None):
         "dflash_verify_steps": teacher_blocks,
     }
     fr_steps = []
+    states = []
     for count in fr_committed:
+        start = len(fr_steps)
         for row_idx in range(count):
             step = stats()
             step["row_idx"] = row_idx
             fr_steps.append(step)
+        if start // 16 < min(len(fr_steps), 256) // 16:
+            states.append({"step": len(fr_steps), "relative_frobenius": 1e-4})
     records[2] = {
         "id": "f",
         "op": "fr256",
         "steps": fr_steps,
         "committed": list(fr_committed),
-        "states": [{"step": 16 * (i + 1), "relative_frobenius": 1e-4} for i in range(16)],
+        "states": states,
         "dflash_verify_rows": rows,
         "dflash_verify_steps": len(fr_committed),
     }
@@ -346,11 +352,55 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual({c["name"] for c in checks if not c["pass"]},
                          {"fr256_trajectory_length", "fr256_state_positions"})
 
-        record.update(requested_steps=2)
-        for last, expected in ((2, True), (256, False), (1, False), (-1, False), (2.0, False)):
+        record = fr256([0.0] * 3, [0.0] * 3, every=1)
+        record.update(requested_steps=3)
+        for last, expected in ((3, True), (256, False), (2, False), (-1, False), (3.0, False)):
             with self.subTest(last=last):
                 record["states"][-1]["step"] = last
                 self.assertEqual(gate.receipt(1, "C", [record], required=("fr256",))["pass"], expected)
+
+    def test_rejects_malformed_stage_evidence(self):
+        for scenario, values, failed_check in (
+            ("nonfinite", (0, False, None, "false", 1.0), "fr256_nonfinite_steps"),
+            ("missing_state_samples", (slice(3), slice(1, None)), "fr256_state_positions"),
+            ("invalid_rollback_steps", (0, -1, True, 256.0, "256", None), "stage0_rollback_evidence"),
+            ("invalid_needle_hits", ("false", 1, None), "needle_hits"),
+        ):
+            for value in values:
+                with self.subTest(scenario=scenario, value=value):
+                    records = suite_records()
+                    if scenario == "nonfinite":
+                        records[2]["steps"][127]["finite"] = value
+                    elif scenario == "missing_state_samples":
+                        records[2]["states"] = records[2]["states"][value]
+                    elif scenario == "invalid_rollback_steps":
+                        records[0]["steps"] = value
+                    else:
+                        records[-1]["hits"] = [value] * 64
+                    result = gate.receipt(1, "C", records)
+                    self.assertFalse(result["pass"])
+                    self.assertIn(failed_check, {c["name"] for c in result["checks"] if not c["pass"]})
+
+    def test_fr256_state_samples_follow_decode_and_draft_boundaries(self):
+        ordinary = fr256([0.0] * 55, [0.0] * 3)
+        ordinary["requested_steps"] = 55
+        self.assertTrue(gate.receipt(1, "C", [ordinary], required=("fr256",))["pass"])
+
+        records = dflash_suite_records(fr_committed=[7] * 37)
+        self.assertEqual(records[2]["states"][-1]["step"], 259)
+        self.assertTrue(gate.receipt(0x80, "C", records)["pass"])
+        records[2]["states"][-1]["step"] = 256
+        result = gate.receipt(0x80, "C", records)
+        self.assertFalse(result["pass"])
+        self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]], ["fr256_state_positions"])
+
+    def test_rejects_empty_required_stages(self):
+        checks, passed = gate.verdict("C", gate.summarize([]), required=())
+        self.assertFalse(passed)
+        self.assertEqual([c["name"] for c in checks if not c["pass"]], ["required_stages"])
+        result = gate.receipt(1, "C", [], required=[])
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["stages"], [])
 
     def test_fr256_rejects_an_extra_draft_block_after_reaching_the_target(self):
         for tail, expected in (([7, 3], True), ([8, 2], False)):
@@ -404,7 +454,7 @@ class VerdictTest(unittest.TestCase):
         checks, passed = self.verdict(records, "W")
         self.assertFalse(passed)
         failed = {c["name"] for c in checks if not c["pass"]}
-        self.assertEqual(failed, {"fr256_state_growth"})
+        self.assertEqual(failed, {"fr256_state_positions", "fr256_state_growth"})
         # Fewer than 3 samples cannot fit a linear slope and must fail closed.
         records_short = suite_records(fr_errors=[1e-4, 1e-4])
         self.assertFalse(self.verdict(records_short, "W")[1])
@@ -429,6 +479,18 @@ class VerdictTest(unittest.TestCase):
 
 
 class SuiteAndCliTest(unittest.TestCase):
+    def test_evaluate_rejects_empty_stages(self):
+        for stages in ("", ",,"):
+            with self.subTest(stages=stages):
+                result = subprocess.run(
+                    [sys.executable, "-B", gate.__file__, "evaluate", "--records", "/dev/null",
+                     "--plan", "1", "--stages", stages],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("--stages requires at least one stage", result.stderr)
+
     def test_probes_from_suite_assign_ids_in_stage_order(self):
         probes = gate.probes_from_suite({
             "needles": [{"prompt_ids": [1], "questions": []}],
@@ -471,14 +533,18 @@ class SuiteAndCliTest(unittest.TestCase):
             suite = tmp / "suite.json"
             records = tmp / "records.jsonl"
             out = tmp / "receipt.json"
-            suite.write_text(json.dumps({"fr256": [{"id": "f", "prompt_ids": [1], "steps": 4}]}))
+            suite.write_text(json.dumps({"fr256": [{"id": "f", "prompt_ids": [1], "steps": 4,
+                                                   "probe_every": 1}]}))
             row = fr256([0.0] * 4, [0.0] * 4, every=1)
+            del row["probe_every"]  # The native probe only reports the requested step count.
             row.update(requested_steps=4, trajectory=[1, 2, 3, 4, 5])
             run = ["run", "--binary", "B", "--model", "M", "--suite", str(suite)]
             options = ["--plan", "1", "--stages", "fr256", "--records", str(records), "--out", str(out)]
             with patch.object(gate, "run_probes", return_value=[row]):
                 self.assertEqual(gate.main(run + options), 0)
                 self.assertEqual(gate.main(["evaluate"] + options), 0)
+            self.assertEqual(json.loads(records.read_text())["probe_every"], 1)
+            self.assertEqual(json.loads(out.read_text())["stages"], ["fr256"])
 
             for mismatch in (2, 256):
                 with self.subTest(mismatch=mismatch):
@@ -499,6 +565,7 @@ class SuiteAndCliTest(unittest.TestCase):
             receipt = json.loads(out.read_text())
             self.assertTrue(receipt["pass"])
             self.assertEqual(receipt["class"], "W")
+            self.assertEqual(receipt["stages"], list(gate.STAGES))
             self.assertEqual(len(receipt["records_sha256"]), 64)
 
             # A fake probe binary answers every probe from the canned records by op.

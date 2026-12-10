@@ -45,6 +45,7 @@ HIGH_MARGIN = 2.0
 FR_RATIO_MAX = 2.0
 FR_WINDOW = 64
 FR_STEPS = 256
+FR_PROBE_EVERY = 16
 SLOPE_T_SIGNIFICANT = 2.0
 DEPTH_BUCKETS = (4096, 16384, 65536)
 NEEDLES_REQUIRED = 64
@@ -253,8 +254,28 @@ def linear_slope(xs, ys):
     return slope, stderr, slope / stderr
 
 
+def _fr256_state_positions(steps, requested, every, dflash):
+    if not dflash:
+        return list(range(every, requested + 1, every))
+    # Draft verification samples at the first block boundary that reaches each interval.
+    positions = []
+    next_probe = every
+    for total in range(1, len(steps) + 1):
+        if total < len(steps) and steps[total]["row_idx"] != 0:
+            continue
+        if next_probe <= min(requested, total):
+            positions.append(total)
+            next_probe = (total // every + 1) * every
+    return positions
+
+
 def summarize_fr256(record):
-    kls = [max(0.0, float(step["kl_full"])) for step in record["steps"] if finite(step.get("kl_full"))]
+    kls = []
+    for step in record["steps"]:
+        flag = step.get("finite")
+        kl = step.get("kl_full")
+        if (flag is True or type(flag) is int and flag == 1) and finite(kl):
+            kls.append(max(0.0, float(kl)))
     steps = len(record["steps"])
     kl_nonfinite = steps - len(kls)
     window = min(FR_WINDOW, steps // 2) if kl_nonfinite == 0 else 0
@@ -269,17 +290,7 @@ def summarize_fr256(record):
     has_recurrent_state = record.get("has_recurrent_state", True)
     states = record.get("states", [])
     positions = [s.get("step") for s in states]
-    positions_valid = (
-        all(type(step) is int and 0 <= step <= steps for step in positions)
-        and all(left < right for left, right in zip(positions, positions[1:]))
-    )
     valid_states = [s for s in states if finite(s.get("relative_frobenius"))]
-    slope = t = 0.0
-    if positions_valid:
-        slope, _, t = linear_slope(
-            [s["step"] for s in valid_states],
-            [s["relative_frobenius"] for s in valid_states],
-        )
     final_error = valid_states[-1]["relative_frobenius"] if valid_states else math.nan
     missing_state = bool(has_recurrent_state) and (
         len(valid_states) < 3 or len(valid_states) != len(states) or not finite(final_error)
@@ -288,7 +299,8 @@ def summarize_fr256(record):
     steps_val = record.get("dflash_verify_steps")
     dflash_complete = True
     final_block = 1
-    if "dflash_verify_rows" in record or "dflash_verify_steps" in record:
+    dflash = "dflash_verify_rows" in record or "dflash_verify_steps" in record
+    if dflash:
         dflash_complete = (
             type(rows_val) is int and 2 <= rows_val <= 8
             and type(steps_val) is int and steps_val > 0
@@ -303,6 +315,18 @@ def summarize_fr256(record):
         and steps - requested < final_block
         and ("trajectory" not in record or isinstance(trajectory, list) and len(trajectory) == steps + 1)
     )
+    every = record.get("probe_every", FR_PROBE_EVERY)
+    positions_valid = has_recurrent_state is False and not positions
+    if (has_recurrent_state is True and dflash_complete and type(every) is int and every > 0
+            and type(requested) is int and 0 < requested <= steps):
+        expected = _fr256_state_positions(record["steps"], requested, every, dflash)
+        positions_valid = all(type(step) is int for step in positions) and positions == expected
+    slope = t = 0.0
+    if positions_valid:
+        slope, _, t = linear_slope(
+            [s["step"] for s in valid_states],
+            [s["relative_frobenius"] for s in valid_states],
+        )
     return {
         "id": record.get("id"),
         "has_recurrent_state": bool(has_recurrent_state),
@@ -339,12 +363,29 @@ def summarize_width(records):
 
 
 def summarize_needles(records):
-    hits = [hit for record in records for hit in record["hits"]]
-    return {"questions": len(hits), "hits": sum(bool(hit) for hit in hits)}
+    questions = hits = 0
+    invalid = []
+    for record in records:
+        answers = record.get("hits")
+        if not isinstance(answers, list) or not all(isinstance(hit, bool) for hit in answers):
+            invalid.append(record.get("id"))
+        else:
+            questions += len(answers)
+            hits += sum(answers)
+    return {"questions": questions, "hits": hits, "invalid": invalid}
 
 
 def summarize_rollback(records):
-    return {"probes": len(records), "bit_mismatches": sum(r["bit_mismatches"] for r in records)}
+    mismatches = 0
+    invalid = []
+    for record in records:
+        steps = record.get("steps")
+        bits = record.get("bit_mismatches")
+        if not (type(steps) is int and steps > 0 and type(bits) is int and bits >= 0):
+            invalid.append(record.get("id"))
+        else:
+            mismatches += bits
+    return {"probes": len(records), "bit_mismatches": mismatches, "invalid": invalid}
 
 
 def summarize(records, plan=0):
@@ -376,6 +417,9 @@ def check(name, value, limit, passed):
 
 def verdict(lossy_class, summary, required=STAGES, plan=0):
     """Every required stage must be present and pass. Missing stages fail."""
+    required = tuple(required)
+    if not required or set(required) - set(STAGES):
+        return [check("required_stages", list(required), list(STAGES), False)], False
     limits = THRESHOLDS[lossy_class]
     checks = [check("probe_errors", len(summary["errors"]), 0, not summary["errors"])]
     if plan & DFLASH_QMM:
@@ -384,6 +428,8 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
                             exercise["probes"] > 0 and not exercise["missing"]))
     if "rollback" in required:
         rollback = summary.get("rollback")
+        checks.append(check("stage0_rollback_evidence", rollback and rollback["invalid"], [],
+                            rollback is not None and rollback["probes"] > 0 and not rollback["invalid"]))
         checks.append(check("stage0_rollback_bit_mismatches",
                             rollback and rollback["bit_mismatches"], 0,
                             rollback is not None and rollback["bit_mismatches"] == 0))
@@ -439,7 +485,8 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
         needles = summary.get("needles")
         checks.append(check("needle_hits", needles and f'{needles["hits"]}/{needles["questions"]}',
                             f"{NEEDLES_REQUIRED}/{NEEDLES_REQUIRED}",
-                            needles is not None and needles["questions"] >= NEEDLES_REQUIRED
+                            needles is not None and not needles["invalid"]
+                            and needles["questions"] >= NEEDLES_REQUIRED
                             and needles["hits"] == needles["questions"]))
     return checks, all(c["pass"] for c in checks)
 
@@ -462,12 +509,14 @@ def sha256(data):
 
 
 def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES):
+    required = tuple(required)
     summary = summarize(records, plan)
     checks, passed = verdict(lossy_class, summary, required, plan)
     records_bytes = "\n".join(json.dumps(r, sort_keys=True) for r in records).encode()
     return {
         "plan": plan,
         "class": lossy_class,
+        "stages": list(required),
         "suite_sha256": suite_bytes and sha256(suite_bytes),
         "records_sha256": sha256(records_bytes),
         "summary": summary,
@@ -552,6 +601,8 @@ def main(argv=None):
     plan = parse_plan(args.plan)
     lossy_class = args.lossy_class or plan_class(plan)
     required = tuple(s for s in args.stages.split(",") if s)
+    if not required:
+        parser.error("--stages requires at least one stage")
     if set(required) - set(STAGES):
         parser.error(f"--stages accepts {','.join(STAGES)}")
     suite_bytes = None
@@ -568,12 +619,14 @@ def main(argv=None):
         if args.dflash_block_rows is not None:
             extra.extend(["--dflash-block-rows", str(args.dflash_block_rows)])
         records = run_probes(args.binary, args.model, plan, probes, extra)
-        fr_requests = {p["id"]: p.get("steps", FR_STEPS) for p in probes if p["op"] == "fr256"}
+        fr_requests = {p["id"]: p for p in probes if p["op"] == "fr256"}
         for row in records:
             if row.get("op") == "fr256":
-                requested = fr_requests.get(row.get("id"))
-                if requested is None or row.get("requested_steps", FR_STEPS) != requested:
+                probe = fr_requests.get(row.get("id"))
+                if probe is None or row.get("requested_steps", FR_STEPS) != probe.get("steps", FR_STEPS):
                     row["error"] = "fr256 response does not match the requested length"
+                else:
+                    row["probe_every"] = probe.get("probe_every", FR_PROBE_EVERY)
         if args.records:
             Path(args.records).write_text("".join(json.dumps(r) + "\n" for r in records))
     else:
