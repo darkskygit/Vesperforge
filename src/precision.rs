@@ -257,31 +257,68 @@ pub fn auto_plan_for(model: ModelKind, context_len: usize, max_width: usize) -> 
     }
 }
 
-fn candidate_plan_override() -> Option<Plan> {
-    let raw = std::env::var("VESPERFORGE_CANDIDATE_PLAN").ok()?;
+/// Parse an optional `VESPERFORGE_CANDIDATE_PLAN` value without panicking.
+pub fn parse_candidate_plan_override(raw: Option<&str>) -> Result<Option<Plan>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
     let bits = match trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
         Some(hex) => u32::from_str_radix(hex, 16),
         None => trimmed.parse::<u32>(),
     }
-    .unwrap_or_else(|e| panic!("invalid VESPERFORGE_CANDIDATE_PLAN={trimmed:?}: {e}"));
-    Some(Plan(bits).validate().unwrap_or_else(|e| panic!("invalid VESPERFORGE_CANDIDATE_PLAN={trimmed:?}: {e}")))
+    .map_err(|e| format!("invalid VESPERFORGE_CANDIDATE_PLAN={trimmed:?}: {e}"))?;
+    Plan(bits)
+        .validate()
+        .map(Some)
+        .map_err(|e| format!("invalid VESPERFORGE_CANDIDATE_PLAN={trimmed:?}: {e}"))
+}
+
+/// Read and validate `VESPERFORGE_CANDIDATE_PLAN` from the process environment.
+pub fn candidate_plan_override() -> Result<Option<Plan>, String> {
+    let Some(raw) = std::env::var_os("VESPERFORGE_CANDIDATE_PLAN") else {
+        return Ok(None);
+    };
+    let text = raw
+        .into_string()
+        .map_err(|_| "invalid VESPERFORGE_CANDIDATE_PLAN: expected UTF-8".to_owned())?;
+    parse_candidate_plan_override(Some(&text))
+}
+
+/// Resolve a request's mode to a plan, returning an error on invalid `VESPERFORGE_CANDIDATE_PLAN`.
+pub fn try_resolve(
+    mode: PrecisionMode,
+    model: ModelKind,
+    context_len: usize,
+    max_width: usize,
+) -> Result<Plan, String> {
+    match mode {
+        PrecisionMode::Exact => Ok(Plan::EXACT),
+        PrecisionMode::Auto => {
+            Ok(candidate_plan_override()?.unwrap_or_else(|| auto_plan_for(model, context_len, max_width)))
+        }
+        PrecisionMode::Fast => Ok(candidate_plan_override()?.unwrap_or_else(|| {
+            auto_plan_for(model, context_len, max_width)
+                | lookup(FAST_CERTIFIED, model, context_len, max_width)
+        })),
+    }
 }
 
 /// Resolve a request's mode to a plan.
+///
+/// Non-test callers that read `VESPERFORGE_CANDIDATE_PLAN` should prefer [`try_resolve`].
 pub fn resolve(mode: PrecisionMode, model: ModelKind, context_len: usize, max_width: usize) -> Plan {
-    match mode {
+    try_resolve(mode, model, context_len, max_width).unwrap_or_else(|_| match mode {
         PrecisionMode::Exact => Plan::EXACT,
-        PrecisionMode::Auto => candidate_plan_override()
-            .unwrap_or_else(|| auto_plan_for(model, context_len, max_width)),
-        PrecisionMode::Fast => candidate_plan_override().unwrap_or_else(|| {
+        PrecisionMode::Auto => auto_plan_for(model, context_len, max_width),
+        PrecisionMode::Fast => {
             auto_plan_for(model, context_len, max_width)
                 | lookup(FAST_CERTIFIED, model, context_len, max_width)
-        }),
-    }
+        }
+    })
 }
 
 /// Tri-state override of an exact-preserving kernel route.
@@ -597,5 +634,29 @@ mod tests {
         let health = VfHealth { top1_logit: 2.0, margin: 1.0, lse: 2.0, finite: 1, reserved: [0; 3] };
         assert!((health.top1_probability() - 1.0).abs() < 1e-6);
         assert!(health.is_finite());
+    }
+
+    #[test]
+    fn candidate_plan_override_validates_without_panicking() {
+        assert_eq!(parse_candidate_plan_override(None), Ok(None));
+        assert_eq!(parse_candidate_plan_override(Some("   ")), Ok(None));
+        assert_eq!(parse_candidate_plan_override(Some("0")), Ok(Some(Plan::EXACT)));
+        assert_eq!(
+            parse_candidate_plan_override(Some("0x2")),
+            Ok(Some(Plan::C_QWEN_WIDE_M4))
+        );
+        assert_eq!(
+            parse_candidate_plan_override(Some("0X10")),
+            Ok(Some(Plan::C_MOSS_D1C))
+        );
+        assert!(parse_candidate_plan_override(Some("abc")).is_err());
+        assert!(parse_candidate_plan_override(Some("0x40000000")).is_err());
+        let conflicting = (Plan::W_HOT_HI6 | Plan::W_HOT_HI4).bits().to_string();
+        assert!(parse_candidate_plan_override(Some(&conflicting)).is_err());
+        // Non-env resolve paths remain compatible when no override is set.
+        assert_eq!(
+            try_resolve(PrecisionMode::Exact, ModelKind::Qwen27, 8192, 4),
+            Ok(Plan::EXACT)
+        );
     }
 }

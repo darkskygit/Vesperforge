@@ -66,10 +66,29 @@ impl Budget {
         let needed = self.requested.saturating_add(HOST_RESERVE_BYTES);
         let mut limits = vesperforge::bench_memory::wired_limits()
             .ok_or("Could not read Metal or host memory limits for GLM")?;
+        let [recommended, _, _, wired_override] = limits;
+        if self.requested >= recommended || (wired_override > 0 && self.requested >= wired_override) {
+            admit(self.requested, limits)?;
+        }
+        if vesperforge::text::host_memory_bytes().is_some_and(|total| needed > total) {
+            return Err(format!(
+                "The GLM wired budget needs {} GiB including the 16 GiB reserve, exceeding total host memory",
+                needed / GIB,
+            )
+            .into());
+        }
         // XNU IOGPU unpins large wired pools asynchronously for ~1-3s after a prior GPU process exits.
-        for _ in 0..20 {
+        for step in 0..20 {
             if limits[1] >= needed && limits[2] == 1 {
                 break;
+            }
+            vesperforge::signal::check()?;
+            if step == 4 {
+                eprintln!(
+                    "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
+                    gib(needed),
+                    gib(limits[1]),
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
             if let Some(updated) = vesperforge::bench_memory::wired_limits() {

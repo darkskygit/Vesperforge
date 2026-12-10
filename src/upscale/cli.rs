@@ -52,6 +52,7 @@ OPTIONS:
       --quality <q>      lossy quality 0..1 (default 0.92)
       --json             print the receipt as one JSON object
   -h, --help             this help
+  -V, --version          print version
 ";
 
 #[derive(Debug, Default)]
@@ -73,6 +74,7 @@ struct Args {
     self_test: bool,
     size: u32,
     help: bool,
+    version: bool,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -84,6 +86,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => a.help = true,
+            "-V" | "--version" => a.version = true,
             "-w" | "--weights" => a.weights = Some(value(&mut it, arg)?.into()),
             "-i" | "--input" => a.input = Some(value(&mut it, arg)?.into()),
             "-o" | "--output" => a.output = Some(value(&mut it, arg)?.into()),
@@ -160,6 +163,10 @@ fn options(a: &Args) -> RunOptions {
 /// Runs the CLI with arguments after the program name.
 pub fn run(argv: &[String]) -> Result<(), String> {
     let a = parse(argv)?;
+    if a.version {
+        println!("vesperforge-upscale {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if a.help || argv.is_empty() {
         print!("{USAGE}");
         return Ok(());
@@ -187,8 +194,10 @@ pub fn run(argv: &[String]) -> Result<(), String> {
     let t_decode = t1.elapsed();
     reset_peak_memory();
     let mut yields = 0u64;
+    crate::signal::check().map_err(|e| e.to_string())?;
     let t2 = Instant::now();
     let (out, stats) = upscaler.run(frame, &options(&a), &mut || yields += 1).map_err(|e| e.to_string())?;
+    crate::signal::check().map_err(|e| e.to_string())?;
     let t_run = t2.elapsed();
     let (_, gpu_peak, _) = gpu_memory();
     let t3 = Instant::now();
@@ -310,6 +319,7 @@ fn self_test(a: &Args) -> Result<(), String> {
         K::RealCuganPro2x,
         K::RealCuganPro3x,
     ] {
+        crate::signal::check().map_err(|e| e.to_string())?;
         let arch = arch_of(kind);
         let checkpoint = synthetic_checkpoint(arch, 7, pth::DType::F16);
         let specs = pth::synth::specs_of(&checkpoint);
@@ -362,4 +372,15 @@ pub fn compare(a: &[f32], b: &[f32]) -> (f64, f64) {
     }
     let mse = sse / a.len().max(1) as f64;
     (if mse == 0.0 { f64::INFINITY } else { -10.0 * mse.log10() }, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_version_flags() {
+        assert!(parse(&["-V".into()]).unwrap().version);
+        assert!(parse(&["--version".into()]).unwrap().version);
+    }
 }

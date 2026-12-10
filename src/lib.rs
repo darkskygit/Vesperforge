@@ -36,9 +36,16 @@ pub mod sampling;
 pub mod scheduler;
 pub mod sentinel;
 pub mod session_cache;
+pub mod signal;
 pub mod stream_parser;
 pub mod text;
 pub mod text_engine;
 pub mod upscale;
 pub mod vision;
 mod weight_digest;
+
+#[cfg(test)]
+pub(crate) fn signal_test_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}

@@ -33,19 +33,27 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
 3. **`AUTO_CERTIFIED` and approved `--precision auto` exceptions:** In
    `src/precision.rs`, `AUTO_CERTIFIED` contains a single certified plan:
    `C_QWEN_WIDE_M4` for `Qwen3.8-27B` four-stream decode up to `64K` context.
-   Every other model, context length and batch width runs bit-exact (`0 ULP`)
-   fused kernels under `--precision auto`, including all `1M` and `200K`
-   headline benchmarks, with three approved exceptions: QSA sparse prefill
-   attention on NAX and non-NAX GPUs keeps bit-exact block selection and
-   chunk/cohort self-consistency while verifying attention output against stock
-   within tolerance, `MOSS-Image` `--precision auto` defaults to
+   Under `--precision auto`, concurrent streams (`W > 1`) also share ragged
+   cohort prefill tails while keeping batched decode row-exact, so exact
+   width-invariance across `W=1` and `W > 1` is only guaranteed under
+   `--precision exact`. Every other model, context length and batch width runs
+   bit-exact (`0 ULP`) fused kernels under `--precision auto`, including all
+   `1M` and `200K` headline benchmarks, with four approved exceptions: QSA
+   sparse prefill attention on NAX and non-NAX GPUs keeps bit-exact block
+   selection and chunk/cohort self-consistency while verifying attention output
+   against stock within tolerance, `MOSS-Image` `--precision auto` defaults to
    native `BF16` block projections with an `FP32` residual trunk (while
-   `--precision exact` keeps `TF32`/`FP32`), and `Ling-3.2` fused Metal kernels (paged Flash-MLA prefill,
-   block-`FP8` matrix MoE prefill and 2-pass paged MLA decode) keep bit-exact
-   single-row, batched-decode and `NextN` verify self-consistency while verifying
-   output against the `FP32` reference within tolerance. In `--precision exact`,
-   Ling-3.2 uses reference attention for long prefill chunks and keeps the
-   same row-exact decode path.
+   `--precision exact` keeps `TF32`/`FP32`), `Ling-3.2` fused Metal kernels
+   (paged Flash-MLA prefill, block-`FP8` matrix MoE prefill and 2-pass paged
+   MLA decode) keep bit-exact single-row, batched-decode and `NextN` verify
+   self-consistency while verifying output against the `FP32` reference within
+   tolerance (and in `--precision exact`, Ling-3.2 uses reference attention for
+   long prefill chunks while keeping the same row-exact decode path), and
+   `ERNIE-5.5` prefill kernels (`Plan::C_ERNIE55_PREFILL`) use Metal 4 NAX
+   4-SG Split-D prefill attention and `BF16` absorbed MLA matmul in `auto` and
+   `fast` verified within tolerance against the `FP32` reference (while
+   `--precision exact`, single-row and batched decode, and DSpark verification
+   keep bit-exact `FP32`/reference paths).
 4. **Real multi-turn sessions:** Text prompts come from long multi-turn
    engineering sessions: (1) `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`,
    `Qwen3.8-27B`, M5 Pro `Qwen4-35B-A3B` and M5 Max `Qwen4-35B-A3B` GGUF cut at
@@ -60,10 +68,12 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    `target - 256`). Each stream in a `W=4` run receives a distinct session so
    prefix caching cannot collapse the four prompts into one.
 5. **oMLX baseline configuration:** The main `oMLX` (`0.8.6rc1` on M5 Ultra `1M`
-   and M5 Pro `Qwen4-35B-A3B`, `0.8.5` on M5 Max and M5 Pro `Qwen3.8-27B`,
-   `0.8.4` at `200K`) columns run oMLX with its default server settings
-   (Lightning MTP disabled). Notes below record the separate comparison with
-   oMLX Lightning MTP enabled.
+   and M5 Pro `Qwen4-35B-A3B`, `0.8.5` on M5 Max, M5 Pro `Qwen3.8-27B`, M5 Ultra
+   `Qwen3.8-27B` `8K` to `128K` and M5 Ultra `GLM-5.3-Flash` `8K/32K/64K W=1`
+   and `128K W=4`, and `0.8.4` on M5 Ultra `200K` `GLM-5.3-Flash` and
+   `Qwen3.8-27B` plus `GLM-5.3-Flash` `8K/32K/64K W=4` and `128K W=1`) columns
+   run oMLX with its default server settings (Lightning MTP disabled). Notes
+   below record the separate comparison with oMLX Lightning MTP enabled.
 
 ## Metric definitions
 
@@ -71,8 +81,13 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
   headline text tables below measure **Offline CLI Microbench** runs via
   `vesperforge --streams W`, which closes over bounded `sibling_converge`
   alignment (`docs/runtime.md`). Multi-turn continuous-batch HTTP serving via
-  `vesperforge-serve` (no sibling hold window) is reported separately against
-  `oMLX` and `SGLang` serving baselines.
+  `vesperforge-serve` (no sibling hold window) is documented in the `0.0.4`
+  daemon batching section below rather than a separate head-to-head serving
+  table. Competitor HTTP servers (`oMLX`, `inferd`, `llama-server`,
+  `vllm-metal 0.34.0`, `SGLang-MLX`) and image pipelines (`mflux`,
+  `stable-diffusion.cpp`, `ComfyUI`, `Diffusers MPS`) use the exact versions
+  and configurations listed in the "Exact runtime commands and flags" table
+  below on the same checkpoints, prompts and greedy or fixed-seed settings.
 - **Prefill (`tok/s`):** Total prompt tokens across active streams divided by
   the prefill wall time from first admission to last first-token timestamp
   (`tools/bench_guard.py: prefill_tok_s`).
@@ -105,7 +120,9 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
   those other requests committed by that time, and it equals `native_tg_active`
   without warm-up requests. The `decode_seconds_by_width` of a request row is
   that request's even share of each call, which is a cost split and not a rate
-  denominator. Pre-`0.0.12` CLI `native_tg_active` measurements without warm-up
+  denominator. `0.0.9` introduced `"warmup": true` (`timed_native_tg_active`,
+  used in the `0.0.9` and `0.0.10` `DeepSeek-V4.1-Flash` tables below), while
+  earlier pre-`0.0.12` CLI `native_tg_active` measurements without warm-up
   isolation are omitted from steady `tg_active` summaries (`n/a` / `null`).
   Later measurements use `timed_native_tg_active`.
 - **Peak memory (`GiB`):** Maximum process `phys_footprint` (`task_vm_info`)
@@ -444,7 +461,7 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | Runtime | Version / build | Key flags and configuration |
 | --- | --- | --- |
 | Vesperforge | Release binary | Default `--precision auto`, zero `VESPERFORGE_*` overrides, `--requests <file> --streams W` for text (`--quant-cache <dir>` for GGUF), `vesperforge-image --steps 50 --cfg 3 --shift 5 --seed 42` for MOSS-Image |
-| oMLX | `0.8.6rc1` (M5 Ultra `1M`, M5 Pro `Qwen4`), `0.8.5` (M5 Max, M5 Pro `Qwen27`), `0.8.4` (`200K`) | Default continuous-batching server engine (`mtp_enabled=False`, `--max-num-seqs 4`, `--paged-ssd-cache-dir` disabled / fresh server per cell) |
+| oMLX | `0.8.6rc1` (M5 Ultra `1M`, M5 Pro `Qwen4`), `0.8.5` (M5 Max, M5 Pro `Qwen27`, M5 Ultra `Qwen27` `8K` to `128K` and `GLM` `8K/32K/64K W=1` and `128K W=4`), `0.8.4` (M5 Ultra `200K` `GLM`/`Qwen27` and `GLM` `8K/32K/64K W=4` and `128K W=1`) | Default continuous-batching server engine (`mtp_enabled=False`, `--max-num-seqs 4`, `--paged-ssd-cache-dir` disabled / fresh server per cell) |
 | oMLX Lightning | `0.8.6rc1` (M5 Ultra, M5 Pro), `0.8.5` (M5 Max) | Same oMLX server with `mtp_enabled=True` |
 | inferd exact | `0.7.3` (M5 Ultra), `0.7.0` (M5 Max) | `INFERD_PRESET=exact` (`BF16` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off`, fresh server per cell (256 GB host) |
 | inferd fast | `0.7.3` (M5 Ultra), `0.7.0` (M5 Max) | `INFERD_PRESET=fast` (`8-bit` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off`, fresh server per cell (256 GB host) |
@@ -697,22 +714,26 @@ comparison pass):
 | 128K | 4 | 50.1 | **39.6** | -10.5 GiB | -4.0% | +0.1% |
 | 1M | 1 | 62.7 | **52.3** | -10.4 GiB | -1.8% | +0.2% |
 
-### `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL`, 2 shards, `--mtp`)
+### `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL`, 2 shards, MTP)
 
 Tested directly from the two-shard Unsloth Dynamic GGUF (`IQ4_NL` on both
 `token_embd.weight` and `per_layer_token_embd.weight`, plus bundled MTP
-weights) on `Apple M5 Ultra (256 GiB)` with `--quant-cache` and `--mtp`
-(`0.0 MiB` swap delta). Cold import plus `--quant-cache` write and a 64-token
-factual TLB response completed in `10.22 s`, and warm cache reload completed in
-`2.59 s` with bit-identical output (`warm_exact = true`).
+weights) on `Apple M5 Ultra (256 GiB)` with `--quant-cache` (`0.0 MiB` swap
+delta, using `--mtp` on single-prompt runs and default MTP on `--requests`
+batch runs). Cold import plus `--quant-cache` write and a 64-token factual
+TLB response completed in `10.22 s`, and warm cache reload completed in
+`2.59 s` with bit-identical output (`warm_exact = true`). `1M` figures below
+reflect the post-`0.0.19` GGUF fusion pass (`README.md` and `site`), while
+`8K` and `128K` keep the earlier sweep:
 
 | Ctx | W | Vesperforge `UD-Q4_K_XL` PP | Vesperforge `UD-Q4_K_XL` TG | Peak GiB |
 | --- | --: | --: | --: | --: |
 | 8K | 1 | 6,632.0 | 132.2 | 39.4 |
 | 128K | 1 | 7,809.5 | 118.4 | 48.9 |
-| 1M | 1 | 4,900.4 | 96.7 | 68.7 |
+| 1M | 1 | 6,577.5 | 194.9 (202.7) | 69.0 |
 | 8K | 4 | 8,474.0 | 238.5 (238.3) | 42.2 |
 | 128K | 4 | 7,832.9 | 216.1 (218.3) | 57.9 |
+| 1M | 4 | 5,659.0 | 234.6 (237.9) | 136.7 |
 
 ## Cross-hardware comparison on Apple M5 Max (64 GiB)
 
@@ -781,7 +802,7 @@ pool footprint for each stream-width phase (`W=1` and `W=4`) rather than separat
 per-context-length memory re-measurements. `inferd-fast` ran `24.0 / 18.4 / 13.7 tok/s` at
 `8K W=1 / 64K W=1 / 8K W=4` and was stopped by the host memory pressure guard
 at `64K W=4` using `51.4 GiB`. Vesperforge sustains `40.1 tok/s` at `64K W=4`
-(`4.33x` oMLX, `23.2x` `inferd` exact) in `32.8 GiB`.
+(`4.34x` oMLX, `23.2x` `inferd` exact) in `32.8 GiB`.
 
 ### `MOSS-Image` (`1024x1024`, 50 steps, pre-`0.0.17` exact default) on 64 GiB M5 Max
 
@@ -1680,7 +1701,7 @@ delta across every run, `0` nonfinite fallbacks).
   `vesperforge-serve` drains retired leases before restoring cached snapshots
   (`read_bytes == 0` under cancelled drain), `tools/run_native_tests.py` marks
   checkpoint-only suites `COMPILE_ONLY` and fails closed on explicit `--suite`
-  invocations, and the site benchmark header lists `MiniMax-H3-Image`.
+  invocations.
 
 ## `0.0.18` Verification (`Anima` Family, Shared Qwen3 Encoder + `z16` 3D->2D VAE, and `vesperforge-serve` MOSS Conditioning Cache)
 
@@ -1790,7 +1811,7 @@ Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` swap across ever
 | `200K` (`198.8K` to `200.9K`) | 4 | `1,453.1` | `60.2 (60.3)` | `0.000 s` | `208.6` | `0.0 MiB` |
 
   Relative to `0.0.19` (`200K W=4`: `1,398.0` PP, `53.2 (58.0)` TG, `215.7 GiB`), four-stream `200K` improves union generation throughput by `+13.2%` (`53.2` to `60.2 tok/s`), prefill by `+3.9%`, and peak physical memory by `-7.1 GiB`, while `8K` to `128K` four-stream union throughput rises `+50.3%` to `+165.6%` (`spread = 0.000 s` across every depth).
-- **`GLM-5.3-Flash` (`4`-bit MLX SafeTensors, default `--precision auto` with auto-MTP, `W=2..4` `1R+1W` rank-1 KDA `step_pairs`, `max_pools=512`, `rows<=8` `glm_mla_proj`, and `sibling_converge(4096)`. The `8K` and `200K` spot-checks below verify no `200K` regression while the README and site keep the full five-stop `0.0.19` scaling curve from one consistent sweep):**
+- **`GLM-5.3-Flash` (`4`-bit MLX SafeTensors, default `--precision auto` with auto-MTP, `W=2..4` `1R+1W` rank-1 KDA `step_pairs`, `max_pools=512`, `rows<=8` `glm_mla_proj`, and `sibling_converge(4096)`. The `8K` and `200K` spot-checks below verify no `200K` regression while the README and site keep the full five-stop scaling curve from the `0.0.8` (`W=4` `8K` to `128K`) and `0.0.12` (`W=1` `8K` to `200K` and `W=4` `200K`) sweeps):**
   - `8K W=1`: `1,852.5` PP, `71.1 (71.1)` TG (`82.7%` MTP acceptance), `177.3 GiB`, `0.0 MiB` swap.
   - `8K W=4`: `1,946.5` PP (`+17.8%` vs `0.0.19`), `112.2 (112.3)` TG (`+10.1%` vs `0.0.19`, `84.3%` MTP acceptance, `0.000 s` spread), `178.0 GiB`, `0.0 MiB` swap.
   - `200K W=1`: `1,910.8` PP, `63.6 (63.6)` TG (`71.6%` MTP acceptance), `178.4 GiB` (`-0.5 GiB`), `0.0 MiB` swap.
@@ -1811,11 +1832,11 @@ Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` host swap delta 
 | `64K` (`67.9K`) | 1 | `1,414.0` | `41.5 (41.7)` | `+50.5%` | `57.3%` (`2.49`) | `211.4` | exact (`4de00feb17a2...`) |
 | `128K` (`132.3K`) | 1 | `1,392.8` | `35.2 (35.3)` | `+32.5%` | `47.4%` (`2.15`) | `212.1` | exact (`81da3044f7a4...`) |
 | `200K` (`199.8K`) | 1 | `1,355.7` | `40.5 (40.5)` | `+45.8%` | `57.6%` (`2.46`) | `212.7` | exact (`2ecdee570c80...`) |
-| `200K` (`198.8K` to `200.9K`) | 4 | `1,406.7` | `60.4 (60.4)` | `+0.3%` | n/a (`W=4`) | `216.2` | exact (`f4b3e1e6eeb2...`) |
+| `200K` (`198.8K` to `200.9K`) | 4 | `1,406.7` | `60.4 (60.4)` | `+0.3%` | n/a (`W=4`) | `208.7` (`0.0.22`) | exact (`f4b3e1e6eeb2...`) |
 
   Operator parity suites check `0 ULP` against stock MLX. Separately, all six measured decode runs produced byte-identical output text to `0.0.20`, as verified by SHA-256.
 
-  On `8K W=1` with DSpark explicitly disabled (`VESPERFORGE_DSV41_DSPARK=0`), the baseline control path measures `55.5 (55.6) tok/s` at `203.3 GiB` (`+0.5%` vs `0.0.20` `55.2 tok/s`), confirming zero regression when drafting is off. Four-stream `200K W=4` holds DSpark weights resident under the `218 GiB` zero-swap budget (`216.2 GiB`, `0.000 s` first-token spread, `0.0 MiB` swap).
+  On `8K W=1` with DSpark explicitly disabled (`VESPERFORGE_DSV41_DSPARK=0`), the baseline control path measures `55.5 (55.6) tok/s` at `203.3 GiB` (`+0.5%` vs `0.0.20` `55.2 tok/s`), confirming zero regression when drafting is off. On `0.0.21`, four-stream `200K W=4` peaked at `216.2 GiB` with DSpark weights still mapped. In `0.0.22`, `W > 1` disables DSpark by default (`VESPERFORGE_DSV41_DSPARK_BATCH_K=0`), reducing `200K W=4` peak memory by `-7.5 GiB` to `208.7 GiB` (`0.000 s` first-token spread, `0.0 MiB` swap).
 - **M5 Ultra foundation and `64`-core `MOSS-Image` guard (`0.0 MiB` swap):**
   - `Qwen4-35B-A3B` `256K W=1` (paginated KV capacity + GDN rollback replay): `8,883.9` PP, `187.2 (191.3)` TG (`86.5%` MTP acceptance), `47.1 GiB` peak.
   - `MOSS-Image` `1024x1024` (50-step Euler, `--precision auto` on `64`-core M5 Ultra): `65.4 s` total (`63.46 s` denoise total, `1.225 s/step` steady p50, `-1.18 s` denoise vs `0.0.20`) at `16.01 GiB` peak (`< 16.02 GiB` `0.0.20`), `0` nonfinite fallbacks, bit-identical PNG `SHA-256` `f1c7ec7fd1d18e10...`.
@@ -1871,7 +1892,7 @@ All rows verified on Apple M5 Ultra (`256 GiB`), Apple M5 Max (`64 GiB`) and App
     - `stable-diffusion.cpp` (`baf0da07`, `--attn-type flash --vae-on-cpu`): `39.3 / 27.2 / 43.8 / 229.8 / 438.8 s` (`4.7 / 5.1 / 8.3 / 5.2 / 5.6 GiB`, first `512^2` stop recorded a cold CPU VAE spike of `36.2 s`).
   - **`Anima Base` (`30` steps, `CFG=4`, Euler):**
     - Vesperforge: `3.2 / 7.4 / 13.5 / 37.3 / 85.0 s` (`5.0 / 5.0 / 5.1 / 5.3 / 5.9 GiB`).
-    - `mflux 0.24.0`: `5.5 / 10.1 / 17.0 / 42.0 / 93.8 s` (`24.3 / 31.6 / 50.3 / 80.0 / 142.6 GiB`, up to `24.1x` higher peak memory than Vesperforge).
+    - `mflux 0.24.0`: `5.5 / 10.1 / 17.0 / 42.0 / 93.8 s` (`24.3 / 31.6 / 50.3 / 80.0 / 142.6 GiB`, up to `24.2x` higher peak memory than Vesperforge).
     - `stable-diffusion.cpp`: `17.0 / 35.1 / 61.7 / 323.8 / 666.3 s` (`4.7 / 5.1 / 8.3 / 5.2 / 5.6 GiB`).
   - **`Krea 2` Turbo (`8` steps, `CFG=1`):**
     - Vesperforge `8-bit` (`int8_convrot`): `2.5 / 4.4 / 9.3 / 22.7 / 48.2 s` (`14.1 / 14.2 / 14.8 / 16.7 / 19.4 GiB`).

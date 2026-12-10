@@ -16,14 +16,25 @@ class Vesperforge < Formula
     # @executable_path/../lib, so bin/, lib/ and include/ stay together under
     # libexec and only symlinks enter the prefix.
     libexec.install "bin", "lib", "include"
-    bin.install_symlink Dir["#{libexec}/bin/*"]
+    %w[
+      vesperforge
+      vesperforge-serve
+      vesperforge-image
+      vesperforge-upscale
+      vesperforge-bench
+    ].each { |b| bin.install_symlink libexec/"bin"/b }
     doc.install "README.md", "THIRD_PARTY.md"
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/vesperforge --version")
+    assert_match version.to_s, shell_output("#{bin}/vesperforge-serve --version")
+    assert_match version.to_s, shell_output("#{bin}/vesperforge-image --version")
+    assert_match version.to_s, shell_output("#{bin}/vesperforge-upscale --version")
+    assert_match version.to_s, shell_output("#{bin}/vesperforge-bench --version")
     assert_match "vesperforge", shell_output("#{bin}/vesperforge --help")
     assert_match "vesperforge-serve", shell_output("#{bin}/vesperforge-serve --help")
     assert_match "vesperforge-image", shell_output("#{bin}/vesperforge-image --help")
+    refute_path_exists bin/"vesperforge-lossy-gate"
   end
 end

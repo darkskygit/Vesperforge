@@ -3,8 +3,9 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use std::{env, fs};
+use std::{env, fs, io};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -65,15 +66,17 @@ Auto-detects MOSS-Image, MiniMax-H3-Image, Anima and Krea 2 checkpoints from
   --dump-stages DIR    Save MiniMax-H3-Image, Anima or Krea 2 per-stage tensors for parity verification
   --queue FILE         Render a JSON array of {output, seed, noise?} jobs serially (MOSS-Image)
   --moss-route ROUTE   Select sequential, paired or paired-precast (MOSS-Image)
-  --precision MODE     auto (default, prescaled FP16 on MOSS-Image), exact, or fast
+  --precision MODE     auto (default, bf16_fused on MOSS-Image), exact, or fast
   --experimental-d1c-bf16  Opt in to uncertified BF16 block projections (MOSS-Image)
   --d1c-fp32-edge-steps N  Use FP32 projections for the first and last N steps (default: 0)
   --fast-cache-delta N  Opt in to experimental Newton step cache when RMS delta <= N (fast only)
   --lora PATH[:SCALE]  Apply a SafeTensors LoRA adapter (MOSS-Image, Anima and Krea 2, repeatable)
   --lora-strict        Fail on any unknown or unsupported LoRA tensor key (default)
   --skip-uncond-layer N  Skip one zero-based denoiser block in the negative pass (MOSS-Image)
+  -f, --overwrite      Overwrite an existing --output file
   --dry-run            Validate options and return token IDs plus the sigma schedule
   -h, --help           Print this help
+  -V, --version        Print version
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,10 +130,126 @@ struct Options {
     fp32_edge_steps: Option<usize>,
     cache_delta: Option<f32>,
     experimental_d1c: bool,
+    overwrite: bool,
     dry_run: bool,
     sigmas_override: Option<Vec<f32>>,
     loras: Vec<MossLoraLayer>,
     lora_strict: bool,
+}
+
+enum Command {
+    Help,
+    Version,
+    Run(Options),
+}
+
+static NEXT_PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for atomic PNG output via a hidden same-directory `.partial.*.png` file.
+///
+/// Uncommitted temporary files are removed on drop (including early errors and SIGINT).
+struct TempOutputGuard {
+    tmp: PathBuf,
+    dst: PathBuf,
+    committed: bool,
+}
+
+impl TempOutputGuard {
+    fn new(dst: &Path) -> Result<Self> {
+        let file_name = dst
+            .file_name()
+            .ok_or("Pass a PNG file name with --output")?
+            .to_string_lossy();
+        let parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let pid = std::process::id();
+        let seq = NEXT_PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{file_name}.partial.{pid}-{seq}.png"));
+        Ok(Self {
+            tmp,
+            dst: dst.to_path_buf(),
+            committed: false,
+        })
+    }
+
+    fn tmp_path(&self) -> &Path {
+        &self.tmp
+    }
+
+    fn commit(mut self, overwrite: bool) -> Result<()> {
+        if overwrite {
+            fs::rename(&self.tmp, &self.dst)
+                .map_err(|e| format!("Write {}: {e}", self.dst.display()))?;
+        } else {
+            commit_without_overwrite(&self.tmp, &self.dst, fs::hard_link(&self.tmp, &self.dst))?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+fn commit_without_overwrite(tmp: &Path, dst: &Path, hard_link_result: io::Result<()>) -> Result<()> {
+    match hard_link_result {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
+            "Output file already exists: {} (pass -f or --overwrite to replace)",
+            dst.display()
+        )
+        .into()),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            match fs::OpenOptions::new().write(true).create_new(true).open(dst) {
+                Ok(placeholder) => {
+                    drop(placeholder);
+                    if let Err(rename_err) = fs::rename(tmp, dst) {
+                        let _ = fs::remove_file(dst);
+                        return Err(format!("Write {}: {rename_err}", dst.display()).into());
+                    }
+                    Ok(())
+                }
+                Err(claim_err) if claim_err.kind() == io::ErrorKind::AlreadyExists => Err(format!(
+                    "Output file already exists: {} (pass -f or --overwrite to replace)",
+                    dst.display()
+                )
+                .into()),
+                Err(claim_err) => Err(format!("Write {}: {claim_err}", dst.display()).into()),
+            }
+        }
+        Err(e) => Err(format!("Write {}: {e}", dst.display()).into()),
+    }
+}
+
+impl Drop for TempOutputGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+fn prepare_output_path(output: &Path, overwrite: bool) -> Result<()> {
+    if output.file_name().is_none() {
+        return Err("Pass a valid PNG file path with --output".into());
+    }
+    if output.is_dir() {
+        return Err(format!("Output path is a directory: {}", output.display()).into());
+    }
+    if !overwrite && output.symlink_metadata().is_ok() {
+        return Err(format!(
+            "Output file already exists: {} (pass -f or --overwrite to replace)",
+            output.display()
+        )
+        .into());
+    }
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Create output directory {}: {e}", parent.display()))?;
+    }
+    Ok(())
 }
 
 fn parse_lora_arg(raw: &str) -> Result<MossLoraLayer> {
@@ -169,7 +288,7 @@ fn parse_sigmas_arg(raw: &str) -> Result<Vec<f32>> {
     Ok(values)
 }
 
-fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
+fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
     let mut options = Options::default();
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
@@ -184,7 +303,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
                 .map_err(|_| format!("{flag} requires UTF-8 text"))
         };
         match flag {
-            "-h" | "--help" => return Ok(None),
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
             "--model-root" => options.root = Some(PathBuf::from(value()?)),
             "--transformer" => options.transformer = Some(PathBuf::from(value()?)),
             "--text-encoder" => options.text_encoder = Some(PathBuf::from(value()?)),
@@ -244,11 +364,20 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
             "--sigmas" => options.sigmas_override = Some(parse_sigmas_arg(&text()?)?),
             "--lora" => options.loras.push(parse_lora_arg(&text()?)?),
             "--lora-strict" => options.lora_strict = true,
+            "-f" | "--overwrite" => options.overwrite = true,
             "--dry-run" => options.dry_run = true,
             _ => return Err(format!("Unknown option {flag}. See --help.").into()),
         }
     }
-    Ok(Some(options))
+    Ok(Command::Run(options))
+}
+
+#[cfg(test)]
+fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
+    match parse_command(args)? {
+        Command::Run(options) => Ok(Some(options)),
+        Command::Help | Command::Version => Ok(None),
+    }
 }
 
 fn prompt_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
@@ -282,7 +411,40 @@ struct QueueImage {
     noise: Option<PathBuf>,
 }
 
-fn read_queue(path: &Path) -> Result<Vec<QueueImage>> {
+fn resolve_queue_parent_for_dry_run(parent: Option<&Path>) -> Result<PathBuf> {
+    let Some(raw) = parent else {
+        return Ok(Path::new(".").canonicalize()?);
+    };
+    let mut resolved = if raw.is_absolute() {
+        PathBuf::new()
+    } else {
+        env::current_dir()?.canonicalize()?
+    };
+    for component in raw.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            std::path::Component::RootDir => resolved.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    return Err("The queue output parent escapes the root directory".into());
+                }
+            }
+            std::path::Component::Normal(part) => {
+                resolved.push(part);
+                if resolved.symlink_metadata().is_ok() {
+                    if !resolved.is_dir() {
+                        return Err("The queue output parent must be a directory".into());
+                    }
+                    resolved = resolved.canonicalize()?;
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn read_queue(path: &Path, overwrite: bool, dry_run: bool) -> Result<Vec<QueueImage>> {
     let images: Vec<QueueImage> = serde_json::from_reader(fs::File::open(path)?)?;
     if images.is_empty() {
         return Err("The MOSS queue requires at least one image".into());
@@ -298,12 +460,24 @@ fn read_queue(path: &Path) -> Result<Vec<QueueImage>> {
             .output
             .parent()
             .filter(|path| !path.as_os_str().is_empty());
-        let directory = parent.unwrap_or_else(|| Path::new(".")).canonicalize()?;
-        if !directory.is_dir() {
-            return Err("The queue output parent must be a directory".into());
-        }
+        let directory = if dry_run {
+            resolve_queue_parent_for_dry_run(parent)?
+        } else {
+            if let Some(dir) = parent {
+                fs::create_dir_all(dir)
+                    .map_err(|e| format!("Create output directory {}: {e}", dir.display()))?;
+            }
+            let dir = parent.unwrap_or_else(|| Path::new(".")).canonicalize()?;
+            if !dir.is_dir() {
+                return Err("The queue output parent must be a directory".into());
+            }
+            dir
+        };
         let output = directory.join(filename);
-        if output.symlink_metadata().is_ok() || !outputs.insert(output) {
+        if output.is_dir() {
+            return Err(format!("Output path is a directory: {}", image.output.display()).into());
+        }
+        if (!overwrite && output.symlink_metadata().is_ok()) || !outputs.insert(output) {
             return Err(format!(
                 "Use a new, distinct queue output path: {}",
                 image.output.display()
@@ -448,6 +622,16 @@ fn validate_krea2_cli_options(options: &Options) -> Result<()> {
 
 fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     validate_krea2_cli_options(&options)?;
+    let output_guard = if options.dry_run {
+        None
+    } else {
+        let output = options
+            .output
+            .as_ref()
+            .ok_or("Pass a PNG path with --output")?;
+        prepare_output_path(output, options.overwrite)?;
+        Some((output.clone(), TempOutputGuard::new(output)?))
+    };
     let resolved = resolve_krea2_paths(
         root,
         options.transformer.as_deref(),
@@ -539,24 +723,24 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         return Ok(());
     }
 
-    let output = options
-        .output
-        .as_ref()
-        .ok_or("Pass a PNG path with --output")?;
+    let (output, guard) = output_guard.expect("output validated before loading weights");
+    vesperforge::signal::check()?;
     let req = Krea2Request {
         paths: &resolved,
         prompt,
         negative_prompt: negative,
-        output,
+        output: guard.tmp_path(),
         options: &krea2_opts,
     };
     let receipt = generate_krea2_image(&req)?;
+    vesperforge::signal::check()?;
+    guard.commit(options.overwrite)?;
     let result = json!({
         "model": receipt.model,
         "variant": receipt.variant,
         "layout": receipt.layout,
         "lifecycle": "staged",
-        "output": receipt.output,
+        "output": output,
         "width": receipt.width,
         "height": receipt.height,
         "steps": receipt.steps,
@@ -583,6 +767,16 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
 
 fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     validate_anima_options(&options)?;
+    let output_guard = if options.dry_run {
+        None
+    } else {
+        let output = options
+            .output
+            .as_ref()
+            .ok_or("Pass a PNG path with --output")?;
+        prepare_output_path(output, options.overwrite)?;
+        Some((output.clone(), TempOutputGuard::new(output)?))
+    };
     let width = options.width.unwrap_or(1024);
     let height = options.height.unwrap_or(1024);
     let steps = options.steps.unwrap_or(30);
@@ -677,21 +871,19 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         return Ok(());
     }
 
-    let output = options
-        .output
-        .as_ref()
-        .ok_or("Pass a PNG path with --output")?;
+    let (output, guard) = output_guard.expect("output validated before loading weights");
     if let Some(noise) = &options.noise {
         if !noise.is_file() {
             return Err(format!("Missing noise file {}", noise.display()).into());
         }
     }
+    vesperforge::signal::check()?;
 
     let req = AnimaRequest {
         paths: &resolved,
         prompt,
         negative_prompt: negative,
-        output,
+        output: guard.tmp_path(),
         noise_file: options.noise.as_deref(),
         dump_stages_dir: options.dump_stages.as_deref(),
         loras: &loras,
@@ -705,6 +897,8 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         seed,
     };
     let receipt = generate_anima_image(&req)?;
+    vesperforge::signal::check()?;
+    guard.commit(options.overwrite)?;
     let result = json!({
         "model": ImageModelKind::Anima.as_str(),
         "layout": layout,
@@ -734,6 +928,16 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
 
 fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     validate_h3_options(&options)?;
+    let output_guard = if options.dry_run {
+        None
+    } else {
+        let output = options
+            .output
+            .as_ref()
+            .ok_or("Pass a PNG path with --output")?;
+        prepare_output_path(output, options.overwrite)?;
+        Some((output.clone(), TempOutputGuard::new(output)?))
+    };
     let width = options.width.unwrap_or(1024);
     let height = options.height.unwrap_or(1024);
     let seed = options.seed.unwrap_or(42);
@@ -773,10 +977,7 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         return Ok(());
     }
 
-    let output = options
-        .output
-        .as_ref()
-        .ok_or("Pass a PNG path with --output")?;
+    let (output, guard) = output_guard.expect("output validated before loading weights");
     for path in [&paths.text_encoder, &paths.transformer, &paths.vae] {
         if !path.exists() {
             return Err(format!("Missing MiniMax-H3-Image component {}", path.display()).into());
@@ -787,12 +988,13 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             return Err(format!("Missing noise file {}", noise.display()).into());
         }
     }
+    vesperforge::signal::check()?;
 
     let req = H3ImageRequest {
         text_encoder: &paths.text_encoder,
         transformer: &paths.transformer,
         vae: &paths.vae,
-        output,
+        output: guard.tmp_path(),
         noise_file: options.noise.as_deref(),
         dump_stages_dir: options.dump_stages.as_deref(),
         token_ids: &cond.token_ids,
@@ -803,6 +1005,8 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         seed,
     };
     let receipt = generate_h3_image(&req)?;
+    vesperforge::signal::check()?;
+    guard.commit(options.overwrite)?;
     let result = json!({
         "model": ImageModelKind::MinimaxH3Image.as_str(),
         "lifecycle": "staged",
@@ -882,7 +1086,11 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         None => sigmas(steps, shift),
     };
     let effective_steps = sigma_schedule.len() - 1;
-    let queue = options.queue.as_deref().map(read_queue).transpose()?;
+    let queue = options
+        .queue
+        .as_deref()
+        .map(|path| read_queue(path, options.overwrite, options.dry_run))
+        .transpose()?;
     if queue.is_some()
         && (options.output.is_some()
             || options.seed.is_some()
@@ -891,6 +1099,16 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     {
         return Err("Set each queue output, seed and noise in the queue file. The queue does not support --dump.".into());
     }
+    let single_guard = if !options.dry_run && queue.is_none() {
+        let output = options
+            .output
+            .as_ref()
+            .ok_or("Pass a PNG path with --output or use --queue")?;
+        prepare_output_path(output, options.overwrite)?;
+        Some((output.clone(), TempOutputGuard::new(output)?))
+    } else {
+        None
+    };
     let _ = options.lora_strict;
     if options.dry_run {
         let mut result = json!({
@@ -919,10 +1137,14 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     }
 
     let first = queue.as_ref().map(|images| &images[0]);
-    let output = first
-        .map(|image| &image.output)
-        .or(options.output.as_ref())
-        .ok_or("Pass a PNG path with --output or use --queue")?;
+    let mut queue_guards = if let Some(queue) = &queue {
+        queue
+            .iter()
+            .map(|image| TempOutputGuard::new(&image.output))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let vesperforge::image_manifest::MossWeightPaths {
         transformer,
         text_encoder,
@@ -936,28 +1158,30 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             return Err(format!("Missing input {}", path.display()).into());
         }
     }
+    vesperforge::signal::check()?;
     let started = Instant::now();
-    let input = ImageRequest {
-        transformer: &transformer,
-        text_encoder: &text_encoder,
-        vae: &vae,
-        output,
-        noise: first.map_or(options.noise.as_deref(), |image| image.noise.as_deref()),
-        dump: options.dump.as_deref(),
-        positive: &positive,
-        negative: &negative,
-        sigmas: &sigma_schedule,
-        width,
-        height,
-        seed: first.map_or(seed, |image| image.seed),
-        guidance,
-        skip_unconditional: options.skip,
-    };
     if let Some(queue) = &queue {
+        let input = ImageRequest {
+            transformer: &transformer,
+            text_encoder: &text_encoder,
+            vae: &vae,
+            output: queue_guards[0].tmp_path(),
+            noise: first.and_then(|image| image.noise.as_deref()),
+            dump: options.dump.as_deref(),
+            positive: &positive,
+            negative: &negative,
+            sigmas: &sigma_schedule,
+            width,
+            height,
+            seed: first.map_or(seed, |image| image.seed),
+            guidance,
+            skip_unconditional: options.skip,
+        };
         let followups: Vec<_> = queue[1..]
             .iter()
-            .map(|image| ImageOutput {
-                output: &image.output,
+            .zip(&queue_guards[1..])
+            .map(|(image, guard)| ImageOutput {
+                output: guard.tmp_path(),
                 noise: image.noise.as_deref(),
                 dump: None,
                 seed: image.seed,
@@ -965,6 +1189,10 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             .collect();
         let receipts =
             generate_with_options_and_loras(&input, &followups, denoise, &options.loras)?;
+        vesperforge::signal::check()?;
+        for guard in queue_guards.drain(..) {
+            guard.commit(options.overwrite)?;
+        }
         let first_used = receipts[0].precision_used;
         let used = if receipts.iter().all(|row| row.precision_used == first_used) {
             first_used.as_str()
@@ -1001,7 +1229,26 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         return Ok(());
     }
 
+    let (output, guard) = single_guard.expect("output validated before loading weights");
+    let input = ImageRequest {
+        transformer: &transformer,
+        text_encoder: &text_encoder,
+        vae: &vae,
+        output: guard.tmp_path(),
+        noise: options.noise.as_deref(),
+        dump: options.dump.as_deref(),
+        positive: &positive,
+        negative: &negative,
+        sigmas: &sigma_schedule,
+        width,
+        height,
+        seed,
+        guidance,
+        skip_unconditional: options.skip,
+    };
     let receipts = generate_with_options_and_loras(&input, &[], denoise, &options.loras)?;
+    vesperforge::signal::check()?;
+    guard.commit(options.overwrite)?;
     let metrics = denoise_receipt(&receipts[0], denoise.precision);
     let mut result = json!({
         "model": ImageModelKind::MossImage.as_str(),
@@ -1088,15 +1335,27 @@ fn run(options: Options) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match parse(env::args_os().skip(1)).and_then(|options| match options {
-        Some(options) => run(options),
-        None => {
+    vesperforge::signal::install();
+    match parse_command(env::args_os().skip(1)).and_then(|command| match command {
+        Command::Run(options) => run(options),
+        Command::Help => {
             print!("{HELP}");
+            Ok(())
+        }
+        Command::Version => {
+            println!("vesperforge-image {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            if vesperforge::signal::interrupted()
+                || e.downcast_ref::<vesperforge::signal::Interrupted>().is_some()
+                || e.downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == io::ErrorKind::Interrupted)
+            {
+                return ExitCode::from(130);
+            }
             eprintln!("vesperforge-image: {e}");
             ExitCode::FAILURE
         }
@@ -1471,5 +1730,155 @@ mod tests {
         assert!(
             parse(["--prompt", "test", "--variant", "unknown"].map(OsString::from)).is_err()
         );
+    }
+
+    #[test]
+    fn parses_version_and_overwrite_flags() {
+        assert!(matches!(
+            parse_command(["--version"].map(OsString::from)).unwrap(),
+            Command::Version
+        ));
+        assert!(matches!(
+            parse_command(["-V"].map(OsString::from)).unwrap(),
+            Command::Version
+        ));
+        let opts = parse(["--prompt", "test", "-f", "--output", "out.png"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert!(opts.overwrite);
+        let opts_long =
+            parse(["--prompt", "test", "--overwrite", "--output", "out.png"].map(OsString::from))
+                .unwrap()
+                .unwrap();
+        assert!(opts_long.overwrite);
+    }
+
+    #[test]
+    fn prepare_output_path_creates_parent_and_guards_existing_files() {
+        let dir = env::temp_dir().join(format!("vf-img-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let nested = dir.join("sub").join("image.png");
+        prepare_output_path(&nested, false).unwrap();
+        assert!(dir.join("sub").is_dir());
+
+        fs::write(&nested, b"existing").unwrap();
+        assert!(prepare_output_path(&nested, false).is_err());
+        assert!(prepare_output_path(&nested, true).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_output_guard_commits_atomically_and_cleans_uncommitted_files() {
+        let dir = env::temp_dir().join(format!("vf-img-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("out.png");
+
+        // Uncommitted guard removes its .partial.*.png file on drop.
+        {
+            let guard = TempOutputGuard::new(&dst).unwrap();
+            let tmp = guard.tmp_path().to_path_buf();
+            assert!(tmp.file_name().unwrap().to_str().unwrap().starts_with(".out.png.partial."));
+            assert!(tmp.extension().is_some_and(|e| e == "png"));
+            fs::write(&tmp, b"partial").unwrap();
+            assert!(tmp.exists());
+        }
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+
+        // Atomic create succeeds when destination is absent.
+        let guard = TempOutputGuard::new(&dst).unwrap();
+        fs::write(guard.tmp_path(), b"first").unwrap();
+        guard.commit(false).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"first");
+
+        // Without overwrite, hard_link fails atomically and preserves existing destination.
+        let racing = TempOutputGuard::new(&dst).unwrap();
+        let racing_tmp = racing.tmp_path().to_path_buf();
+        fs::write(&racing_tmp, b"second").unwrap();
+        assert!(racing.commit(false).is_err());
+        assert!(!racing_tmp.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"first");
+
+        // With overwrite, rename replaces atomically.
+        let replace = TempOutputGuard::new(&dst).unwrap();
+        fs::write(replace.tmp_path(), b"third").unwrap();
+        replace.commit(true).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"third");
+
+        // When hard_link returns Unsupported (e.g., exFAT/SMB), exclusive placeholder + rename
+        // still writes cleanly when absent and refuses to overwrite when present.
+        let unsupported_src = dir.join("unsupported-src.png");
+        let unsupported_dst = dir.join("unsupported-dst.png");
+        fs::write(&unsupported_src, b"fallback-bytes").unwrap();
+        commit_without_overwrite(
+            &unsupported_src,
+            &unsupported_dst,
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&unsupported_dst).unwrap(), b"fallback-bytes");
+        assert!(!unsupported_src.exists());
+
+        let race_src = dir.join("race-src.png");
+        fs::write(&race_src, b"new-bytes").unwrap();
+        let err = commit_without_overwrite(
+            &race_src,
+            &unsupported_dst,
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Output file already exists"), "unexpected: {err}");
+        assert_eq!(fs::read(&unsupported_dst).unwrap(), b"fallback-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_queue_dry_run_skips_mkdir_and_checks_directory_targets() {
+        let dir = env::temp_dir().join(format!("vf-img-queue-dry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing_parent = dir.join("never").join("created");
+        let queue_path = dir.join("queue.json");
+        let out_a = missing_parent.join("a.png");
+        let out_b = missing_parent.join("sub").join("..").join("a.png");
+        let single_queue = serde_json::json!([{"output": out_a, "seed": 1}]);
+        fs::write(&queue_path, single_queue.to_string()).unwrap();
+
+        read_queue(&queue_path, false, true).unwrap();
+        assert!(!dir.join("never").exists(), "dry-run must not create output parents");
+
+        // Duplicate canonical paths across non-existent parents are still rejected in dry-run.
+        let dup_queue = serde_json::json!([
+            {"output": out_a, "seed": 1},
+            {"output": out_b, "seed": 2}
+        ]);
+        fs::write(&queue_path, dup_queue.to_string()).unwrap();
+        assert!(read_queue(&queue_path, false, true).is_err());
+        assert!(!dir.join("never").exists());
+
+        // Existing directory outputs fail upfront even when overwrite is true.
+        let existing_dir = dir.join("existing-dir");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let dir_queue = serde_json::json!([{"output": existing_dir, "seed": 1}]);
+        fs::write(&queue_path, dir_queue.to_string()).unwrap();
+        let err = read_queue(&queue_path, true, true)
+            .err()
+            .expect("directory output must fail")
+            .to_string();
+        assert!(err.contains("Output path is a directory"), "unexpected: {err}");
+
+        // Non-dry-run creates missing parents and rejects existing files when !overwrite.
+        let real_queue = serde_json::json!([{"output": out_a, "seed": 1}]);
+        fs::write(&queue_path, real_queue.to_string()).unwrap();
+        read_queue(&queue_path, false, false).unwrap();
+        assert!(missing_parent.is_dir());
+        fs::write(&out_a, b"done").unwrap();
+        assert!(read_queue(&queue_path, false, false).is_err());
+        read_queue(&queue_path, true, false).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

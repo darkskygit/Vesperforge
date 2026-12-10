@@ -204,6 +204,8 @@ pub struct EnvKnobs {
     pub glm_prefill_chunk: Option<String>,
     /// `VESPERFORGE_CANDIDATE_PLAN` is set.
     pub candidate_plan: bool,
+    /// `VESPERFORGE_DSV41_DSPARK`.
+    pub dsv41_dspark: Option<OsString>,
 }
 
 impl EnvKnobs {
@@ -215,11 +217,23 @@ impl EnvKnobs {
             glm_sparse_nax: std::env::var_os("VESPERFORGE_GLM_SPARSE_NAX"),
             glm_prefill_chunk: std::env::var("VESPERFORGE_GLM_PREFILL_CHUNK").ok(),
             candidate_plan: std::env::var_os("VESPERFORGE_CANDIDATE_PLAN").is_some(),
+            dsv41_dspark: std::env::var_os("VESPERFORGE_DSV41_DSPARK"),
         }
     }
 
     fn mtp_disabled(&self) -> bool {
         self.mtp.as_deref() == Some(OsStr::new("0"))
+    }
+
+    fn mtp_enabled(&self) -> bool {
+        matches!(
+            self.mtp.as_deref().and_then(OsStr::to_str),
+            Some("1" | "probe")
+        )
+    }
+
+    fn dsv41_dspark_enabled(&self) -> bool {
+        self.dsv41_dspark.as_deref() != Some(OsStr::new("0"))
     }
 
     /// Long indexed NAX prefill needs a GLM prefill chunk of 1024 or 2048 (the default).
@@ -264,6 +278,17 @@ pub struct LoadPolicyInput {
 }
 
 impl LoadPolicyInput {
+    /// Tri-state CLI override: `Some(false)` for `--no-mtp`, `Some(true)` for `--mtp`, `None` when unset.
+    pub fn mtp_override(&self) -> Option<bool> {
+        if self.no_mtp {
+            Some(false)
+        } else if self.mtp {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     /// Server load policy for `precision`.
     pub fn serve_with_precision(precision: PrecisionMode) -> Self {
         Self {
@@ -324,7 +349,7 @@ impl ModelLoad {
             Self::AutoMtp { dense, flash } => {
                 TextModel::load_batch_streams_auto_mtp_with_options(path, streams, dense, flash, convert, before_weights)
             }
-            Self::Plain => TextModel::load_batch_streams_with_options(path, streams, convert, before_weights),
+            Self::Plain => TextModel::load_batch_streams_plain_with_options(path, streams, convert, before_weights),
         }
     }
 
@@ -419,7 +444,7 @@ pub struct ResolvedLoadPolicy {
 
 pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs) -> ResolvedLoadPolicy {
     if checkpoint.ernie55 {
-        let mtp = !input.no_mtp && !env.mtp_disabled() && !input.comparison;
+        let mtp = !input.no_mtp && (input.mtp || (!env.mtp_disabled() && !input.comparison));
         return ResolvedLoadPolicy {
             auto_mtp: mtp && !input.mtp,
             flash_mtp: false,
@@ -431,7 +456,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
         };
     }
     if checkpoint.inkling2 {
-        let mtp = !input.no_mtp && !env.mtp_disabled() && !input.comparison;
+        let mtp = !input.no_mtp && (input.mtp || (!env.mtp_disabled() && !input.comparison));
         return ResolvedLoadPolicy {
             auto_mtp: mtp && !input.mtp,
             flash_mtp: false,
@@ -443,10 +468,10 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
         };
     }
     if checkpoint.bailing {
-        let mtp = !input.no_mtp && !env.mtp_disabled() && match input.entry {
-            Entry::Prompt => input.mtp,
-            Entry::Batch { .. } => input.mtp || !input.comparison,
-            Entry::Serve => true,
+        let mtp = !input.no_mtp && match input.entry {
+            Entry::Prompt => input.mtp || env.mtp_enabled(),
+            Entry::Batch { .. } => input.mtp || (!env.mtp_disabled() && !input.comparison),
+            Entry::Serve => !env.mtp_disabled(),
         };
         return ResolvedLoadPolicy {
             auto_mtp: mtp && !input.mtp,
@@ -459,12 +484,25 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
         };
     }
     if checkpoint.deepseek41 {
+        let mtp = match input.mtp_override() {
+            Some(explicit) => explicit,
+            None => match input.entry {
+                Entry::Prompt => !env.mtp_disabled() && env.dsv41_dspark_enabled(),
+                Entry::Batch { streams } => {
+                    !input.comparison
+                        && !env.mtp_disabled()
+                        && env.dsv41_dspark_enabled()
+                        && deepseek41_dspark_supports_streams(streams)
+                }
+                Entry::Serve => !env.mtp_disabled() && env.dsv41_dspark_enabled(),
+            },
+        };
         return ResolvedLoadPolicy {
-            auto_mtp: false,
+            auto_mtp: mtp && !input.mtp,
             flash_mtp: false,
             glm_mtp: false,
             glm_sparse_nax: false,
-            load: ModelLoad::Plain,
+            load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
             wired_candidates_gib: &[],
             cache_limit_bytes: Some(DEEPSEEK41_PREFILL_CACHE_BYTES),
         };
@@ -475,14 +513,18 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             let defaults = auto && !input.comparison && !env.mtp_disabled();
             let auto_mtp = !input.no_mtp && defaults;
             let lanes = (1..=4).contains(&streams);
-            let flash_mtp = !input.no_mtp && switch(env.flash_mtp.as_deref()).unwrap_or(auto_mtp && lanes);
+            let flash_mtp = !input.no_mtp
+                && ((input.mtp && checkpoint.flash_next)
+                    || switch(env.flash_mtp.as_deref()).unwrap_or(auto_mtp && lanes));
             let glm_mtp = !input.no_mtp
-                && switch(env.glm_mtp.as_deref()).unwrap_or_else(|| auto_mtp && lanes && checkpoint.glm_nextn);
+                && ((input.mtp && checkpoint.glm)
+                    || switch(env.glm_mtp.as_deref())
+                        .unwrap_or_else(|| auto_mtp && lanes && checkpoint.glm_nextn));
             (defaults, auto_mtp, flash_mtp, glm_mtp, !input.no_mtp && (input.mtp || glm_mtp))
         }
         // A prompt run loads the head only when asked (`--mtp`, `--mtp-probe`, `VESPERFORGE_MTP`).
         Entry::Prompt => {
-            let mtp = !input.no_mtp && input.mtp;
+            let mtp = !input.no_mtp && (input.mtp || env.mtp_enabled());
             (auto, false, false, mtp && checkpoint.glm, mtp)
         }
         // The server always tries the head; GLM only when NextN ships and is not switched off.
@@ -494,8 +536,12 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             (auto, false, false, glm_mtp, !input.no_mtp && (!checkpoint.glm || glm_mtp))
         }
     };
-    let glm_sparse_nax = switch(env.glm_sparse_nax.as_deref())
-        .unwrap_or_else(|| input.glm_sparse_nax || (checkpoint.glm && defaults && env.sparse_nax_chunk()));
+    let glm_sparse_nax = if input.glm_sparse_nax {
+        true
+    } else {
+        switch(env.glm_sparse_nax.as_deref())
+            .unwrap_or_else(|| checkpoint.glm && defaults && env.sparse_nax_chunk())
+    };
     let load = if glm_sparse_nax {
         ModelLoad::GlmSparseNax { mtp: load_mtp }
     } else if load_mtp {
@@ -807,9 +853,28 @@ fn wired_limit_for_floor(floor: u64, limits: [u64; 4]) -> Option<u64> {
     (pressure == 1 && available >= floor).then_some(available)
 }
 
+/// Resolve whether DeepSeek DSpark should be inspected/loaded given an optional CLI override.
+pub fn deepseek41_want_dspark(want_mtp: Option<bool>, streams: usize, env: &EnvKnobs) -> bool {
+    match want_mtp {
+        Some(false) => false,
+        Some(true) => true,
+        None => !env.mtp_disabled() && env.dsv41_dspark_enabled() && deepseek41_dspark_supports_streams(streams),
+    }
+}
+
 /// Apply the host-admitted DeepSeek wired pool before loading weights.
 pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<(), TextError> {
-    let want_dspark = deepseek41_dspark_enabled_env() && deepseek41_dspark_supports_streams(streams);
+    configure_deepseek41_wired_with_mtp(path, streams, None)
+}
+
+/// Apply the host-admitted DeepSeek wired pool with an explicit CLI `--mtp`/`--no-mtp` override.
+pub fn configure_deepseek41_wired_with_mtp(
+    path: &Path,
+    streams: usize,
+    want_mtp: Option<bool>,
+) -> Result<(), TextError> {
+    let env = EnvKnobs::from_env();
+    let want_dspark = deepseek41_want_dspark(want_mtp, streams, &env);
     let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(path, want_dspark)
         .map_err(TextError::other)?;
     configure_deepseek41_wired_manifest(&manifest, streams, true)
@@ -861,13 +926,34 @@ pub(crate) fn configure_deepseek41_wired_manifest(
         && deepseek41_dspark_admitted(manifest.trunk_bytes(), manifest.mtp_bytes(), static_cap)
         && full_floor < static_cap;
     let floor = if allow_drop_mtp && !try_mtp { trunk_floor } else { full_floor };
-    if floor >= static_cap {
+    let reserve = deepseek41_host_reserve(limits[0]);
+    let effective_floor = if allow_drop_mtp
+        && try_mtp
+        && crate::text::host_memory_bytes().is_some_and(|total| total.saturating_sub(reserve) < full_floor)
+    {
+        trunk_floor
+    } else {
+        floor
+    };
+    if effective_floor >= static_cap
+        || crate::text::host_memory_bytes().is_some_and(|total| total.saturating_sub(reserve) < effective_floor)
+    {
         return Err(unavailable());
     }
     // A process can exit before IOGPU finishes unpinning its wired pool.
-    for _ in 0..120 {
-        if wired_limit_for_floor(floor, limits).is_some() {
+    for step in 0..120 {
+        if wired_limit_for_floor(effective_floor, limits).is_some() {
             break;
+        }
+        if crate::signal::interrupted() {
+            return Err(TextError::interrupted());
+        }
+        if step == 4 {
+            eprintln!(
+                "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
+                effective_floor.saturating_add(reserve) as f64 / GIB as f64,
+                limits[1] as f64 / GIB as f64,
+            );
         }
         std::thread::sleep(Duration::from_millis(250));
         if let Some(updated) = crate::bench_memory::wired_limits() {
@@ -883,8 +969,28 @@ pub(crate) fn configure_deepseek41_wired_manifest(
     }
 }
 
+std::thread_local! {
+    static CLI_MTP_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with an explicit CLI `--mtp` (`Some(true)`) or `--no-mtp` (`Some(false)`) override
+/// so internal `*_mtp_enabled()` checks respect CLI flag precedence over `VESPERFORGE_MTP=0`.
+pub fn with_cli_mtp_override<T>(override_mtp: Option<bool>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CLI_MTP_OVERRIDE.set(self.0);
+        }
+    }
+    let _reset = Reset(CLI_MTP_OVERRIDE.replace(override_mtp));
+    f()
+}
+
 /// Disable loading the ERNIE 5.5 DSpark head with `VESPERFORGE_MTP=0`.
 pub fn ernie55_mtp_enabled() -> bool {
+    if let Some(explicit) = CLI_MTP_OVERRIDE.get() {
+        return explicit;
+    }
     std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
 }
 
@@ -965,6 +1071,9 @@ pub(crate) fn configure_ernie55_wired(
 
 /// Disable loading the Inkling 2 DSpark head with `VESPERFORGE_MTP=0`.
 pub fn inkling2_mtp_enabled() -> bool {
+    if let Some(explicit) = CLI_MTP_OVERRIDE.get() {
+        return explicit;
+    }
     std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
 }
 
@@ -1051,6 +1160,9 @@ pub fn configure_inkling2_wired(
 
 /// Disable mapping the Bailing NextN weights with `VESPERFORGE_MTP=0`.
 pub fn bailing_mtp_enabled() -> bool {
+    if let Some(explicit) = CLI_MTP_OVERRIDE.get() {
+        return explicit;
+    }
     std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
 }
 
@@ -1128,7 +1240,8 @@ pub(crate) fn configure_bailing_wired_bytes(
     }
     let load_peak = manifest.load_peak_bytes();
     let host_reserve = HOST_RESERVE_BYTES.min(limits[0] / 4);
-    if crate::text::host_memory_bytes().is_some_and(|total| load_peak > total.saturating_sub(host_reserve)) {
+    let needed = floor.max(load_peak).saturating_add(host_reserve);
+    if crate::text::host_memory_bytes().is_some_and(|total| needed > total) {
         return Err(unavailable());
     }
     let admitted = |limits: [u64; 4]| {
@@ -1136,9 +1249,19 @@ pub(crate) fn configure_bailing_wired_bytes(
             .filter(|_| load_peak <= limits[1].saturating_sub(host_reserve))
     };
     // IOGPU can release a previous process's wired pool after the process exits.
-    for _ in 0..120 {
+    for step in 0..120 {
         if admitted(limits).is_some() {
             break;
+        }
+        if crate::signal::interrupted() {
+            return Err(TextError::interrupted());
+        }
+        if step == 4 {
+            eprintln!(
+                "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
+                needed as f64 / GIB as f64,
+                limits[1] as f64 / GIB as f64,
+            );
         }
         std::thread::sleep(Duration::from_millis(250));
         if let Some(updated) = crate::bench_memory::wired_limits() {
@@ -1234,22 +1357,12 @@ pub fn default_wired_for_checkpoint(
     let Some(mut limits) = crate::bench_memory::wired_limits() else {
         return Ok(None);
     };
-    let top = candidates_gib
+    let static_check = candidates_gib
         .iter()
         .filter_map(|gib| gib.checked_mul(GIB))
         .find(|&req| req < limits[0] && (limits[3] == 0 || req < limits[3]));
-    let Some(top) = top else {
+    if static_check.is_none() {
         return Ok(None);
-    };
-    let top_needed = top.saturating_add(HOST_RESERVE_BYTES);
-    for _ in 0..120 {
-        if limits[1] >= top_needed && limits[2] == 1 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-        if let Some(updated) = crate::bench_memory::wired_limits() {
-            limits = updated;
-        }
     }
     let checkpoint = if crate::gguf::is_gguf(path) {
         let checkpoint = crate::gguf::Checkpoint::open(path)?;
@@ -1257,6 +1370,39 @@ pub fn default_wired_for_checkpoint(
     } else {
         crate::text::indexed_checkpoint_bytes(path)?
     };
+    let host_total = crate::text::host_memory_bytes();
+    let top = candidates_gib
+        .iter()
+        .filter_map(|gib| gib.checked_mul(GIB))
+        .find(|&req| {
+            checkpoint <= req
+                && req < limits[0]
+                && (limits[3] == 0 || req < limits[3])
+                && host_total.is_none_or(|total| req.saturating_add(HOST_RESERVE_BYTES) <= total)
+        });
+    let Some(top) = top else {
+        return Ok(None);
+    };
+    let top_needed = top.saturating_add(HOST_RESERVE_BYTES);
+    for step in 0..120 {
+        if limits[1] >= top_needed && limits[2] == 1 {
+            break;
+        }
+        if crate::signal::interrupted() {
+            return Err(TextError::interrupted());
+        }
+        if step == 4 {
+            eprintln!(
+                "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
+                top_needed as f64 / GIB as f64,
+                limits[1] as f64 / GIB as f64,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        if let Some(updated) = crate::bench_memory::wired_limits() {
+            limits = updated;
+        }
+    }
     Ok(select_wired_bytes(candidates_gib, limits, checkpoint).map(|req| (req, checkpoint)))
 }
 
@@ -1580,6 +1726,7 @@ mod tests {
         let bailing = Checkpoint { bailing: true, ..Checkpoint::default() };
         let inkling2 = Checkpoint { inkling2: true, ..Checkpoint::default() };
         let ernie55 = Checkpoint { ernie55: true, ..Checkpoint::default() };
+        let deepseek41 = Checkpoint { deepseek41: true, ..Checkpoint::default() };
         for streams in [1, 2, 4] {
             let off = LoadPolicyInput {
                 mtp: true,
@@ -1593,6 +1740,7 @@ mod tests {
                 ("bailing", bailing, ModelLoad::Plain),
                 ("inkling2", inkling2, ModelLoad::Plain),
                 ("ernie55", ernie55, ModelLoad::Plain),
+                ("deepseek41", deepseek41, ModelLoad::Plain),
             ] {
                 let resolved = resolve(&off, &checkpoint, &env);
                 assert!(!resolved.auto_mtp, "{name} streams={streams} kept auto_mtp");
@@ -1601,6 +1749,102 @@ mod tests {
                 assert_eq!(resolved.load, expected_load, "{name} streams={streams} load mismatch");
             }
         }
+    }
+
+    #[test]
+    fn cli_flags_override_environment_knobs_across_families() {
+        let env_off = EnvKnobs {
+            mtp: os("0"),
+            flash_mtp: os("0"),
+            glm_mtp: os("0"),
+            glm_sparse_nax: os("0"),
+            dsv41_dspark: os("0"),
+            ..EnvKnobs::default()
+        };
+        let bailing = Checkpoint { bailing: true, ..Checkpoint::default() };
+        let inkling2 = Checkpoint { inkling2: true, ..Checkpoint::default() };
+        let ernie55 = Checkpoint { ernie55: true, ..Checkpoint::default() };
+        let deepseek41 = Checkpoint { deepseek41: true, ..Checkpoint::default() };
+
+        // Explicit --mtp overrides VESPERFORGE_MTP=0, VESPERFORGE_FLASH_MTP=0 and VESPERFORGE_GLM_MTP=0.
+        for entry in [Entry::Prompt, Entry::Batch { streams: 4 }] {
+            let cli_mtp = LoadPolicyInput { mtp: true, ..input(entry) };
+            for (name, checkpoint) in [
+                ("ernie55", ernie55),
+                ("inkling2", inkling2),
+                ("bailing", bailing),
+                ("deepseek41", deepseek41),
+                ("flash_next", FLASH),
+                ("dense", DENSE),
+            ] {
+                assert_eq!(
+                    resolve(&cli_mtp, &checkpoint, &env_off).load,
+                    ModelLoad::Mtp,
+                    "{name} {entry:?} failed to honor explicit --mtp over env=0"
+                );
+            }
+        }
+
+        let glm_cli = LoadPolicyInput {
+            mtp: true,
+            glm_sparse_nax: true,
+            ..input(Entry::Batch { streams: 4 })
+        };
+        let resolved_glm = resolve(&glm_cli, &GLM, &env_off);
+        assert_eq!(resolved_glm.load, ModelLoad::GlmSparseNax { mtp: true });
+        assert!(resolved_glm.glm_sparse_nax);
+        assert!(resolved_glm.glm_mtp);
+
+        // Prompt explicit --glm-sparse-nax overrides VESPERFORGE_GLM_SPARSE_NAX=0.
+        let glm_prompt = LoadPolicyInput {
+            glm_sparse_nax: true,
+            ..input(Entry::Prompt)
+        };
+        assert!(resolve(&glm_prompt, &GLM, &env_off).glm_sparse_nax);
+
+        // DeepSeek-V4.1 tri-state want_dspark check.
+        assert!(!deepseek41_want_dspark(Some(false), 1, &EnvKnobs::default()));
+        assert!(deepseek41_want_dspark(Some(true), 1, &env_off));
+        assert!(deepseek41_want_dspark(None, 1, &EnvKnobs::default()));
+        assert!(!deepseek41_want_dspark(None, 1, &env_off));
+
+        // Thread-local CLI override forces *_mtp_enabled() helpers to agree with CLI precedence.
+        with_cli_mtp_override(Some(true), || {
+            assert!(ernie55_mtp_enabled());
+            assert!(inkling2_mtp_enabled());
+            assert!(bailing_mtp_enabled());
+        });
+        with_cli_mtp_override(Some(false), || {
+            assert!(!ernie55_mtp_enabled());
+            assert!(!inkling2_mtp_enabled());
+            assert!(!bailing_mtp_enabled());
+        });
+
+        // VESPERFORGE_MTP=probe enables MTP on Entry::Prompt for dense, flash, and GLM checkpoints.
+        let env_probe = EnvKnobs {
+            mtp: os("probe"),
+            ..EnvKnobs::default()
+        };
+        for checkpoint in [DENSE, FLASH, ernie55, inkling2, bailing] {
+            assert_eq!(
+                resolve(&input(Entry::Prompt), &checkpoint, &env_probe).load,
+                ModelLoad::Mtp
+            );
+        }
+        assert_eq!(
+            resolve(
+                &LoadPolicyInput {
+                    precision: PrecisionMode::Exact,
+                    ..input(Entry::Prompt)
+                },
+                &GLM,
+                &env_probe
+            )
+            .load,
+            ModelLoad::Mtp
+        );
+        let glm_probe_nax = resolve(&input(Entry::Prompt), &GLM, &env_probe);
+        assert_eq!(glm_probe_nax.load, ModelLoad::GlmSparseNax { mtp: true });
     }
 
     #[test]

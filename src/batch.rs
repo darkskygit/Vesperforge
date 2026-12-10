@@ -2143,6 +2143,7 @@ impl Drop for BatchPhaseCache {
 }
 
 pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
+    precision::candidate_plan_override()?;
     let path = crate::model_path(options.model)?;
     let comparison = private_pipe::open("VESPERFORGE_BATCH_COMPARE_FD")?;
     let token_sink = private_pipe::open("VESPERFORGE_BATCH_TOKEN_FD")?;
@@ -2225,36 +2226,46 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             })
         })
         .transpose()?;
+    let want_mtp = if options.no_mtp {
+        Some(false)
+    } else if options.mtp {
+        Some(true)
+    } else {
+        None
+    };
     if checkpoint.deepseek41 {
-        load_policy::configure_deepseek41_wired(&path, options.streams)?;
+        load_policy::configure_deepseek41_wired_with_mtp(&path, options.streams, want_mtp)?;
     }
     let load = policy.load;
-    let mut model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
-        // A seekable request file has a known horizon. A pipe stays live and can opt into YaRN.
-        let max_requested = if matches!(input, Input::File(_)) {
-            let core = TextCore::load(&path, gguf_config.as_ref(), &chat, 0, options.stream);
-            request_file_context(BufReader::new(File::open(&options.requests)?), options.max_tokens, |request| {
-                let tools = dialect::canonical_tools(&request.tools).ok()?;
-                let (ids, _) = render_request_prompt(&chat, &core, request, &tools).ok()?;
-                Some(ids.len())
-            })?
+    let mut model = load_policy::with_cli_mtp_override(want_mtp, || -> CliResult<_> {
+        let model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
+            // A seekable request file has a known horizon. A pipe stays live and can opt into YaRN.
+            let max_requested = if matches!(input, Input::File(_)) {
+                let core = TextCore::load(&path, gguf_config.as_ref(), &chat, 0, options.stream);
+                request_file_context(BufReader::new(File::open(&options.requests)?), options.max_tokens, |request| {
+                    let tools = dialect::canonical_tools(&request.tools).ok()?;
+                    let (ids, _) = render_request_prompt(&chat, &core, request, &tools).ok()?;
+                    Some(ids.len())
+                })?
+            } else {
+                0
+            };
+            configure_cache(false)?;
+            let mtp = matches!(load, load_policy::ModelLoad::Mtp);
+            if checkpoint.ernie55 {
+                TextModel::load_ernie55_for_context(&path, options.streams, mtp, max_requested,
+                    options.glm_wired_gib.map(|gib| gib << 30))?
+            } else if checkpoint.inkling2 {
+                TextModel::load_inkling2_for_context(&path, options.streams, mtp, max_requested,
+                    options.glm_wired_gib.map(|gib| gib << 30))?
+            } else {
+                TextModel::load_bailing_for_context(&path, options.streams, mtp, max_requested, None)?
+            }
         } else {
-            0
+            load.load_batch_with_options(&path, options.streams, &options.convert, configure_cache)?
         };
-        configure_cache(false)?;
-        let mtp = matches!(load, load_policy::ModelLoad::Mtp);
-        if checkpoint.ernie55 {
-            TextModel::load_ernie55_for_context(&path, options.streams, mtp, max_requested,
-                options.glm_wired_gib.map(|gib| gib << 30))?
-        } else if checkpoint.inkling2 {
-            TextModel::load_inkling2_for_context(&path, options.streams, mtp, max_requested,
-                options.glm_wired_gib.map(|gib| gib << 30))?
-        } else {
-            TextModel::load_bailing_for_context(&path, options.streams, mtp, max_requested, None)?
-        }
-    } else {
-        load.load_batch_with_options(&path, options.streams, &options.convert, configure_cache)?
-    };
+        Ok(model)
+    })?;
     if model.is_flash_next() {
         model.enable_flash_batch_defaults()?;
     }
@@ -2311,6 +2322,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         }
     });
     loop {
+        vesperforge::signal::check()?;
         let mut live = slots.iter().flatten().count();
         if live == 0 {
             cache.prefill_after(&mut run.retired, "idle")?;
@@ -2425,6 +2437,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             1
         };
         for _ in 0..budget {
+            vesperforge::signal::check()?;
             run.release_due(&model, &slots);
             let start = Instant::now();
             if !decode_tick(&model, &mut slots, &mut run)? {

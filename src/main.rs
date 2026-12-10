@@ -41,12 +41,9 @@ Options:
   --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
   --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
   --thinking         Enable the checkpoint's reasoning mode
-  --mtp              Qwen3.8-27B, Flash-Next or GLM-5.3-Flash: draft and verify two tokens
-                     per trunk step in prompt and exact-plan batch runs (prompt env:
-                     VESPERFORGE_MTP=1). Flash batch runs enable it for --streams 1 unless
-                     VESPERFORGE_FLASH_MTP=0 (VESPERFORGE_FLASH_MTP=1 also enables it for
-                     more streams; VESPERFORGE_GLM_MTP=1 enables GLM NextN in batch runs)
-  --no-mtp           Disable Bailing NextN or Inkling 2 DSpark
+  --mtp              Enable MTP, NextN or DSpark (overrides VESPERFORGE_MTP=0; default on
+                     for DeepSeek-V4.1, Inkling 2 and ERNIE 5.5, and in batch runs)
+  --no-mtp           Disable MTP, NextN or DSpark across all model families
   --mtp-probe        Qwen3.8-27B, Flash-Next or GLM-5.3-Flash: plain greedy decode that
                      reports the MTP head's top-1 hit rate (or VESPERFORGE_MTP=probe)
   --draft-model PATH Load an external Apache-2.0/MIT DFlash2 draft model directory
@@ -86,6 +83,7 @@ struct Options {
     dry_run: bool,
     precision: PrecisionMode,
     mtp: MtpMode,
+    mtp_override: Option<bool>,
     no_mtp: bool,
     draft_model: Option<PathBuf>,
     draft_quant: Option<vesperforge::dflash2::DraftQuant>,
@@ -319,6 +317,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         if mtp == Some(MtpMode::Probe) {
             return Err("--mtp-probe applies to a single --prompt run".into());
         }
+        if json {
+            return Err("--requests already emits JSONL and cannot be combined with --json".into());
+        }
         if prompt.is_some() || prompt_file.is_some() || system.is_some() || !images.is_empty()
             || thinking || dry_run || context_cache.is_some()
         {
@@ -353,7 +354,16 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     if draft_model.is_some() && !images.is_empty() {
         return Err("--draft-model requires a text-only prompt".into());
     }
-    let no_mtp = mtp == Some(MtpMode::Off) || draft_model.is_some();
+    let mtp_override = if draft_model.is_some() {
+        Some(false)
+    } else {
+        match mtp {
+            Some(MtpMode::Off) => Some(false),
+            Some(MtpMode::Draft | MtpMode::Probe) => Some(true),
+            None => None,
+        }
+    };
+    let no_mtp = mtp_override == Some(false);
     let mtp = if draft_model.is_some() {
         MtpMode::Off
     } else {
@@ -387,6 +397,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         dry_run,
         precision,
         mtp,
+        mtp_override,
         no_mtp,
         draft_model,
         draft_quant,
@@ -402,6 +413,13 @@ fn model_path(model: Option<PathBuf>) -> CliResult<PathBuf> {
             .map(|home| PathBuf::from(home).join(DEFAULT_MODEL))
             .ok_or_else(|| "Set HOME or pass --model".into()),
     }
+}
+
+fn gguf_prompt_loads_mtp(load: load_policy::ModelLoad) -> bool {
+    matches!(
+        load,
+        load_policy::ModelLoad::Mtp | load_policy::ModelLoad::GlmSparseNax { mtp: true }
+    )
 }
 
 fn context_len(prompt_tokens: usize, max_tokens: usize) -> CliResult<usize> {
@@ -423,6 +441,7 @@ fn literal_stop_boundary(text: &str, markers: &[&str]) -> (usize, bool) {
 }
 
 fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
+    precision::candidate_plan_override()?;
     let user = match options.prompt {
         PromptInput::Text(text) => text,
         PromptInput::File(path) if path == Path::new("-") => {
@@ -480,7 +499,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     if (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55) && options.context_cache.is_some() {
         return Err("This checkpoint does not support disk snapshots".into());
     }
-    if (checkpoint.inkling2 || checkpoint.ernie55) && options.mtp == MtpMode::Probe {
+    if (checkpoint.inkling2 || checkpoint.ernie55 || checkpoint.deepseek41) && options.mtp == MtpMode::Probe {
         return Err("DSpark does not support --mtp-probe".into());
     }
     let draft_setup = if let Some(draft_dir) = &options.draft_model {
@@ -499,8 +518,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         &LoadPolicyInput {
             entry: Entry::Prompt,
             precision: options.precision,
-            mtp: options.mtp != MtpMode::Off,
-            no_mtp: options.no_mtp,
+            mtp: options.mtp_override == Some(true),
+            no_mtp: options.mtp_override == Some(false),
             glm_sparse_nax: options.glm_sparse_nax,
             comparison: false,
         },
@@ -516,7 +535,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     };
     let wired = wired.map(glm_wired::Budget::enter).transpose()?;
     if checkpoint.deepseek41 {
-        load_policy::configure_deepseek41_wired(&model_path, 1)?;
+        load_policy::configure_deepseek41_wired_with_mtp(&model_path, 1, options.mtp_override)?;
     }
     if let Some(bytes) = policy.cache_limit_bytes {
         load_policy::exchange_cache_limit(bytes)?;
@@ -537,44 +556,55 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let prompt_tokens = multimodal
         .as_ref()
         .map_or(token_ids.len(), |prompt| prompt.token_ids.len());
-    let mut model = if let Some(checkpoint) = &gguf {
-        let sparse_nax = matches!(policy.load, load_policy::ModelLoad::GlmSparseNax { .. });
-        vesperforge::text::TextModel::load_gguf_prompt_with_options(
-            &model_path, checkpoint, &options.convert, sparse_nax, options.mtp != MtpMode::Off,
-        )?
-    } else if checkpoint.ernie55 {
-        let requested = options.max_tokens.map_or(
-            Ok(prompt_tokens.saturating_add(1)), |limit| context_len(prompt_tokens, limit),
-        )?;
-        vesperforge::text::TextModel::load_ernie55_for_context(
-            &model_path, 1, !options.no_mtp && matches!(policy.load, load_policy::ModelLoad::Mtp),
-            requested, options.glm_wired_gib.map(|gib| gib << 30),
-        )?
-    } else if checkpoint.inkling2 {
-        let requested = options.max_tokens.map_or(
-            Ok(prompt_tokens.saturating_add(1)),
-            |limit| context_len(prompt_tokens, limit),
-        )?;
-        vesperforge::text::TextModel::load_inkling2_for_context(
-            &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
-            requested, options.glm_wired_gib.map(|gib| gib << 30),
-        )?
-    } else if checkpoint.bailing {
-        let requested = options.max_tokens.map_or(Ok(prompt_tokens.saturating_add(1)), |limit| context_len(prompt_tokens, limit))?;
-        vesperforge::text::TextModel::load_bailing_for_context(
-            &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
-            requested, None,
-        )?
-    } else {
-        policy.load.load_single_with_options(&model_path, &options.convert)?
-    };
+    let mut model = load_policy::with_cli_mtp_override(options.mtp_override, || -> CliResult<_> {
+        let model = if let Some(checkpoint) = &gguf {
+            let sparse_nax = matches!(policy.load, load_policy::ModelLoad::GlmSparseNax { .. });
+            vesperforge::text::TextModel::load_gguf_prompt_with_options(
+                &model_path,
+                checkpoint,
+                &options.convert,
+                sparse_nax,
+                gguf_prompt_loads_mtp(policy.load),
+            )?
+        } else if checkpoint.ernie55 {
+            let requested = options.max_tokens.map_or(
+                Ok(prompt_tokens.saturating_add(1)), |limit| context_len(prompt_tokens, limit),
+            )?;
+            vesperforge::text::TextModel::load_ernie55_for_context(
+                &model_path, 1, !options.no_mtp && matches!(policy.load, load_policy::ModelLoad::Mtp),
+                requested, options.glm_wired_gib.map(|gib| gib << 30),
+            )?
+        } else if checkpoint.inkling2 {
+            let requested = options.max_tokens.map_or(
+                Ok(prompt_tokens.saturating_add(1)),
+                |limit| context_len(prompt_tokens, limit),
+            )?;
+            vesperforge::text::TextModel::load_inkling2_for_context(
+                &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
+                requested, options.glm_wired_gib.map(|gib| gib << 30),
+            )?
+        } else if checkpoint.bailing {
+            let requested = options.max_tokens.map_or(Ok(prompt_tokens.saturating_add(1)), |limit| context_len(prompt_tokens, limit))?;
+            vesperforge::text::TextModel::load_bailing_for_context(
+                &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
+                requested, None,
+            )?
+        } else {
+            policy.load.load_single_with_options(&model_path, &options.convert)?
+        };
+        Ok(model)
+    })?;
     if let Some(routes) = model.flash_moe_routes()? {
         eprintln!("Flash MoE {routes}");
     }
     let loaded_dflash2 = draft_setup
         .map(|(manifest, quant, target_spec)| model.load_dflash2(manifest, quant, &target_spec))
         .transpose()?;
-    let mtp = if checkpoint.inkling2 || checkpoint.ernie55 || (checkpoint.bailing && !load_policy::bailing_mtp_enabled()) {
+    let mtp = if checkpoint.inkling2
+        || checkpoint.ernie55
+        || checkpoint.deepseek41
+        || (checkpoint.bailing && !matches!(policy.load, load_policy::ModelLoad::Mtp))
+    {
         MtpMode::Off
     } else {
         options.mtp
@@ -600,7 +630,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let plan = if loaded_dflash2.is_some() {
         Plan::EXACT
     } else {
-        precision::resolve(options.precision, model.kind(), plan_context, 1)
+        precision::try_resolve(options.precision, model.kind(), plan_context, 1)?
     };
     session.set_plan(plan)?;
     session.set_stop_ids(&chat.eos_ids());
@@ -670,6 +700,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         .filter_map(|marker| chat.tokenizer.token_to_id(marker)).collect();
 
     for index in 0..max_tokens {
+        vesperforge::signal::check()?;
         if chat.is_eos(next_token) || literal_stop_ids.contains(&next_token) {
             stop_reason = "eos";
             break;
@@ -814,6 +845,7 @@ fn cached_prefill(
         session.start_text_prefill(tokens.to_vec())?;
     }
     loop {
+        vesperforge::signal::check()?;
         if session.snapshot_boundary().is_some() {
             scope.capture(&domain, session, tokens)?;
         }
@@ -824,6 +856,7 @@ fn cached_prefill(
 }
 
 fn main() -> ExitCode {
+    vesperforge::signal::install();
     let result = parse_args(env::args_os().skip(1)).and_then(|command| {
         let mut output = io::stdout().lock();
         match command {
@@ -839,6 +872,15 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if vesperforge::signal::interrupted()
+                || error.downcast_ref::<vesperforge::signal::Interrupted>().is_some()
+                || error.downcast_ref::<TextError>().is_some_and(TextError::is_interrupted)
+                || error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::Interrupted)
+            {
+                return ExitCode::from(130);
+            }
             if error
                 .downcast_ref::<io::Error>()
                 .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
@@ -994,6 +1036,23 @@ mod batch_cli_tests {
     }
 
     #[test]
+    fn requests_rejects_json_and_tracks_tri_state_mtp_override() {
+        assert!(parse(&["--requests", "-", "--json"]).is_err());
+        let Command::Run(unset) = parse(&["--prompt", "hello"]).unwrap() else {
+            panic!("expected single chat");
+        };
+        assert_eq!(unset.mtp_override, None);
+        let Command::Run(explicit_on) = parse(&["--prompt", "hello", "--mtp"]).unwrap() else {
+            panic!("expected single chat");
+        };
+        assert_eq!(explicit_on.mtp_override, Some(true));
+        let Command::Run(explicit_off) = parse(&["--prompt", "hello", "--no-mtp"]).unwrap() else {
+            panic!("expected single chat");
+        };
+        assert_eq!(explicit_off.mtp_override, Some(false));
+    }
+
+    #[test]
     fn external_draft_receipt_matches_bench_guard_contract() {
         let manifest = vesperforge::dflash2::DFlash2Manifest {
             dir: PathBuf::from("/tmp/Qwen3.8-27B-DFlash2"),
@@ -1055,5 +1114,18 @@ mod batch_cli_tests {
         assert_eq!(ext["lossless_mode"], json!("greedy_0ulp_certified"));
         assert_eq!(ext["output_tokens_sha256"].as_str().map(str::len), Some(64));
         assert_eq!(ext["mean_acceptance_length"], json!(3.5));
+    }
+
+    #[test]
+    fn gguf_prompt_loads_mtp_includes_glm_sparse_nax_with_mtp() {
+        use vesperforge::load_policy::ModelLoad;
+        assert!(gguf_prompt_loads_mtp(ModelLoad::Mtp));
+        assert!(gguf_prompt_loads_mtp(ModelLoad::GlmSparseNax { mtp: true }));
+        assert!(!gguf_prompt_loads_mtp(ModelLoad::GlmSparseNax { mtp: false }));
+        assert!(!gguf_prompt_loads_mtp(ModelLoad::Plain));
+        assert!(!gguf_prompt_loads_mtp(ModelLoad::AutoMtp {
+            dense: true,
+            flash: true,
+        }));
     }
 }

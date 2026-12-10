@@ -29,9 +29,16 @@ struct Args {
     cache_limit: Option<u64>,
 }
 
+enum Command {
+    Version,
+    Run(Args),
+}
+
+#[derive(Debug)]
 enum Failure {
     Fixed(&'static str),
     Model(TextError),
+    Interrupted,
 }
 
 unsafe extern "C" {
@@ -128,16 +135,21 @@ fn monitor(progress: &Progress) -> Value {
     }
 }
 
-fn arguments() -> Result<Args, Failure> {
+fn arguments() -> Result<Command, Failure> {
+    arguments_from(env::args_os().skip(1))
+}
+
+fn arguments_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, Failure> {
     let mut model = None;
     let mut file = None;
     let mut ids = false;
     let mut decode = 512;
     let mut cache_limit = None;
-    let mut args = env::args_os().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(Failure::Fixed("missing_option_value"));
         match arg.to_str() {
+            Some("-V" | "--version") => return Ok(Command::Version),
             Some("--model") => model = Some(PathBuf::from(value()?)),
             Some("--file") => {
                 let path = value()?;
@@ -171,13 +183,13 @@ fn arguments() -> Result<Args, Failure> {
         }
     }
     let model = model.ok_or(Failure::Fixed("missing_model"))?;
-    Ok(Args {
+    Ok(Command::Run(Args {
         model,
         file,
         ids,
         decode,
         cache_limit,
-    })
+    }))
 }
 
 fn read_ids(args: &Args) -> Result<(Vec<u32>, Option<usize>), Failure> {
@@ -261,6 +273,7 @@ fn benchmark(args: &Args, progress: &Progress) -> Result<Value, Failure> {
     progress.start(3, args.decode);
     let decode_started = Instant::now();
     for step in 0..args.decode {
+        vesperforge::signal::check().map_err(|_| Failure::Interrupted)?;
         next = session.decode_greedy(next).map_err(Failure::Model)?;
         progress.done.store(step + 1, Relaxed);
     }
@@ -284,6 +297,7 @@ fn benchmark(args: &Args, progress: &Progress) -> Result<Value, Failure> {
 fn error_code(error: Failure) -> Value {
     match error {
         Failure::Fixed(code) => json!({"code": code}),
+        Failure::Interrupted => json!({"code": "interrupted"}),
         Failure::Model(err) => {
             let reason = err.to_string();
             if reason == "unsupported Flash-Next checkpoint geometry" {
@@ -305,11 +319,16 @@ fn error_code(error: Failure) -> Value {
 }
 
 fn main() -> ExitCode {
+    vesperforge::signal::install();
     std::panic::set_hook(Box::new(|_| {
         eprintln!("{{\"event\":\"error\",\"code\":\"benchmark_panic\"}}");
     }));
     let args = match arguments() {
-        Ok(args) => args,
+        Ok(Command::Version) => {
+            println!("vesperforge-bench {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Ok(Command::Run(args)) => args,
         Err(error) => {
             emit(json!({"event": "result", "status": "failed", "error": error_code(error)}));
             return ExitCode::FAILURE;
@@ -332,11 +351,39 @@ fn main() -> ExitCode {
             emit(json!({"event": "result", "metrics": data, "peak": peak}));
             ExitCode::SUCCESS
         }
+        Err(Failure::Interrupted) => {
+            emit(
+                json!({"event": "result", "status": "failed", "error": error_code(Failure::Interrupted), "peak": peak}),
+            );
+            ExitCode::from(130)
+        }
         Err(error) => {
+            let code = if vesperforge::signal::interrupted() {
+                ExitCode::from(130)
+            } else {
+                ExitCode::FAILURE
+            };
             emit(
                 json!({"event": "result", "status": "failed", "error": error_code(error), "peak": peak}),
             );
-            ExitCode::FAILURE
+            code
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_version_flags_without_model() {
+        assert!(matches!(
+            arguments_from(["-V".into()]).unwrap(),
+            Command::Version
+        ));
+        assert!(matches!(
+            arguments_from(["--version".into()]).unwrap(),
+            Command::Version
+        ));
     }
 }

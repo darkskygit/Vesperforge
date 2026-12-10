@@ -1635,12 +1635,8 @@ impl Checkpoint {
                     io::Error::last_os_error()
                 )));
             }
-            let width = if self.shards.len() == 1 {
-                LOAD_TENSORS_PER_STEP
-            } else {
-                shard.tensors.len().max(1)
-            };
-            for batch in shard.tensors.chunks(width) {
+            for batch in shard.tensors.chunks(LOAD_TENSORS_PER_STEP) {
+                crate::signal::check().map_err(|_| TextError::interrupted())?;
                 let cache = CacheLimit::for_import()?;
                 for tensor in batch {
                     if stream_ple && tensor.name == PLE_TENSOR {

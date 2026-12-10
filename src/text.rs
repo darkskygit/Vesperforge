@@ -380,6 +380,7 @@ pub fn host_memory_bytes() -> Option<u64> {
 pub struct TextError {
     kind: TextErrorKind,
     message: String,
+    interrupted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,12 +394,24 @@ impl TextError {
         self.kind
     }
 
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupted
+    }
+
     pub(crate) fn other(message: String) -> Self {
-        Self { kind: TextErrorKind::Other, message }
+        Self { kind: TextErrorKind::Other, message, interrupted: false }
     }
 
     pub(crate) fn context_limit(message: String) -> Self {
-        Self { kind: TextErrorKind::ContextLimit, message }
+        Self { kind: TextErrorKind::ContextLimit, message, interrupted: false }
+    }
+
+    pub(crate) fn interrupted() -> Self {
+        Self {
+            kind: TextErrorKind::Other,
+            message: crate::signal::Interrupted.to_string(),
+            interrupted: true,
+        }
     }
 }
 
@@ -1259,13 +1272,40 @@ impl TextModel {
         convert: &quant_convert::Options,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint_with_options(
+        Self::load_checkpoint_source_with_options(
             path.as_ref(),
             LoadMode::Batch(streams),
             false,
             AutoMtp::OFF,
-            convert,
+            TextLoadOptions::default(),
             before_weights,
+            None,
+            convert,
+            true,
+            None,
+        )
+    }
+
+    pub(crate) fn load_batch_streams_plain_with_options(
+        path: impl AsRef<Path>,
+        streams: usize,
+        convert: &quant_convert::Options,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        let gguf = gguf::is_gguf(path.as_ref())
+            .then(|| gguf::Checkpoint::open(path.as_ref()))
+            .transpose()?;
+        Self::load_checkpoint_source_with_options(
+            path.as_ref(),
+            LoadMode::Batch(streams),
+            false,
+            AutoMtp::OFF,
+            TextLoadOptions::default(),
+            before_weights,
+            gguf.as_ref(),
+            convert,
+            true,
+            Some(false),
         )
     }
 
@@ -1400,6 +1440,26 @@ impl TextModel {
         )
     }
 
+    fn checkpoint_want_mtp(mtp: bool, auto_mtp: AutoMtp) -> Option<bool> {
+        if mtp {
+            Some(true)
+        } else if auto_mtp.dense || auto_mtp.flash {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    fn served_policy_flags(load: crate::load_policy::ModelLoad) -> (bool, bool, AutoMtp) {
+        use crate::load_policy::ModelLoad;
+        match load {
+            ModelLoad::GlmSparseNax { mtp } => (true, mtp, AutoMtp::OFF),
+            ModelLoad::Mtp => (false, true, AutoMtp::OFF),
+            ModelLoad::AutoMtp { dense, flash } => (false, false, AutoMtp { dense, flash }),
+            ModelLoad::Plain => (false, false, AutoMtp::OFF),
+        }
+    }
+
     fn load_checkpoint_with_options(
         path: &Path,
         mode: LoadMode,
@@ -1409,6 +1469,7 @@ impl TextModel {
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
         let checkpoint = gguf::is_gguf(path).then(|| gguf::Checkpoint::open(path)).transpose()?;
+        let want_mtp = Self::checkpoint_want_mtp(mtp, auto_mtp);
         Self::load_checkpoint_source_with_options(
             path,
             mode,
@@ -1419,6 +1480,7 @@ impl TextModel {
             checkpoint.as_ref(),
             convert,
             true,
+            want_mtp,
         )
     }
 
@@ -1445,15 +1507,16 @@ impl TextModel {
         convert: &'a quant_convert::Options,
         options: TextLoadOptions,
     ) -> TextModelLoader<'a> {
-        use crate::load_policy::ModelLoad;
-        let (sparse_nax, mtp, auto_dense, auto_flash) = match load {
-            ModelLoad::GlmSparseNax { mtp } => (true, mtp, false, false),
-            ModelLoad::Mtp => (false, true, false, false),
-            ModelLoad::AutoMtp { dense, flash } => (false, false, dense, flash),
-            ModelLoad::Plain => (false, false, false, false),
-        };
+        let (sparse_nax, mtp, auto_mtp) = Self::served_policy_flags(load);
         TextModelLoader::new(Self::served_policy_steps(
-            path, streams, sparse_nax, mtp, auto_dense, auto_flash, convert, options,
+            path,
+            streams,
+            sparse_nax,
+            mtp,
+            auto_mtp.dense,
+            auto_mtp.flash,
+            convert,
+            options,
         ))
     }
 
@@ -1470,6 +1533,7 @@ impl TextModel {
         let mode = if sparse_nax { LoadMode::GlmSparseNax } else { LoadMode::Batch(streams) };
         let auto_mtp = AutoMtp { dense: auto_dense, flash: auto_flash };
         let checkpoint = gguf::is_gguf(path).then(|| gguf::Checkpoint::open(path)).transpose()?;
+        let want_mtp = Self::checkpoint_want_mtp(mtp, auto_mtp);
         Self::load_checkpoint_steps(
             path,
             mode,
@@ -1480,6 +1544,7 @@ impl TextModel {
             checkpoint.as_ref(),
             convert,
             false,
+            want_mtp,
         )
         .await
     }
@@ -1506,6 +1571,7 @@ impl TextModel {
         let mode = if sparse_nax { LoadMode::GlmSparseNax } else { LoadMode::Batch(1) };
         Self::load_checkpoint_source_with_options(
             path, mode, mtp, AutoMtp::OFF, TextLoadOptions::default(), |_| Ok(()), Some(checkpoint), convert, true,
+            Some(mtp),
         )
     }
 
@@ -1514,6 +1580,7 @@ impl TextModel {
         options: TextLoadOptions,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
         gguf: Option<&gguf::Checkpoint>, convert: &quant_convert::Options, clamp_glm_cache: bool,
+        want_mtp: Option<bool>,
     ) -> Result<Self, TextError> {
         finish_steps(Self::load_checkpoint_steps(
             path,
@@ -1525,6 +1592,7 @@ impl TextModel {
             gguf,
             convert,
             clamp_glm_cache,
+            want_mtp,
         ))
     }
 
@@ -1538,6 +1606,7 @@ impl TextModel {
         gguf: Option<&gguf::Checkpoint>,
         convert: &quant_convert::Options,
         clamp_glm_cache: bool,
+        want_mtp: Option<bool>,
     ) -> Result<Self, TextError> {
         let raw: serde_json::Value = match gguf {
             Some(checkpoint) => checkpoint.config()?,
@@ -1587,8 +1656,13 @@ impl TextModel {
         // DeepSeek V4.1 pins its own manifest, which may list shards without an index.
         if DeepSeek41Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
-            return Self::load_deepseek41_steps(path, mode.streams(), convert.cache.as_deref())
-                .await;
+            return Self::load_deepseek41_steps(
+                path,
+                mode.streams(),
+                convert.cache.as_deref(),
+                want_mtp,
+            )
+            .await;
         }
         let source = match gguf {
             Some(checkpoint) => PinnedSource::gguf(path, Some(checkpoint)),
@@ -1750,18 +1824,29 @@ impl TextModel {
     /// Load a DeepSeek V4.1 checkpoint using pinned file descriptors across
     /// header inspection, fingerprinting, MLX shard ingestion, WOA8 re-encoding
     /// and Engram sidecar binding.
+    /// Load a DeepSeek V4.1 checkpoint with an optional explicit MTP/DSpark override.
+    pub fn load_deepseek41_with_mtp(
+        path: &Path,
+        streams: usize,
+        cache: Option<&Path>,
+        want_mtp: Option<bool>,
+    ) -> Result<Self, TextError> {
+        finish_steps(Self::load_deepseek41_steps(path, streams, cache, want_mtp))
+    }
+
     #[cfg(test)]
     fn load_deepseek41(path: &Path, streams: usize, cache: Option<&Path>) -> Result<Self, TextError> {
-        finish_steps(Self::load_deepseek41_steps(path, streams, cache))
+        finish_steps(Self::load_deepseek41_steps(path, streams, cache, None))
     }
 
     async fn load_deepseek41_steps(
         path: &Path,
         streams: usize,
         cache: Option<&Path>,
+        want_mtp: Option<bool>,
     ) -> Result<Self, TextError> {
-        let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env()
-            && crate::load_policy::deepseek41_dspark_supports_streams(streams);
+        let env = crate::load_policy::EnvKnobs::from_env();
+        let want_dspark = crate::load_policy::deepseek41_want_dspark(want_mtp, streams, &env);
         Self::deepseek41_steps_with_hooks(
             path,
             streams,
@@ -2016,6 +2101,7 @@ impl TextModel {
         let woa8_enabled = env::var_os("VESPERFORGE_DSV41_WOA8").is_none_or(|v| v != "0");
         let mut adopted = Vec::new();
         for (file, tensors) in shards {
+            crate::signal::check().map_err(|_| TextError::interrupted())?;
             let Some(shard) = pinned_files.get(&file) else {
                 return Err(TextError::other(format!(
                     "unpinned DeepSeek shard {}",
@@ -4623,6 +4709,7 @@ impl TextSession<'_> {
         {
             self.start_text_prefill(token_ids.to_vec())?;
             loop {
+                crate::signal::check().map_err(|_| TextError::interrupted())?;
                 let more_than_one = self.pending_prefill.as_ref().is_some_and(|p| {
                     p.cursor + p.deepseek_chunk(p.cursor).len() < p.tokens.len()
                 });
@@ -4670,6 +4757,7 @@ impl TextSession<'_> {
         };
         let mut start = 0;
         while start < token_ids.len() {
+            crate::signal::check().map_err(|_| TextError::interrupted())?;
             let end = schedule.end(start, token_ids.len());
             self.probe_kv_growth(start, end)?;
             let chunk = &token_ids[start..end];
@@ -10389,5 +10477,33 @@ mod tests {
         loaded_sorted.sort();
         assert_eq!(loaded_sorted, expected);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_load_plain_resolves_explicit_false_want_mtp_for_deepseek41() {
+        use crate::load_policy::{EnvKnobs, ModelLoad, deepseek41_want_dspark};
+
+        let (_, plain_mtp, plain_auto) = TextModel::served_policy_flags(ModelLoad::Plain);
+        let plain_want = TextModel::checkpoint_want_mtp(plain_mtp, plain_auto);
+        assert_eq!(plain_want, Some(false));
+        assert!(!deepseek41_want_dspark(plain_want, 1, &EnvKnobs::default()));
+
+        let (_, auto_mtp, auto_flags) =
+            TextModel::served_policy_flags(ModelLoad::AutoMtp { dense: true, flash: false });
+        let auto_want = TextModel::checkpoint_want_mtp(auto_mtp, auto_flags);
+        assert_eq!(auto_want, None);
+        assert!(deepseek41_want_dspark(auto_want, 1, &EnvKnobs::default()));
+
+        let (_, explicit_mtp, explicit_auto) = TextModel::served_policy_flags(ModelLoad::Mtp);
+        let explicit_want = TextModel::checkpoint_want_mtp(explicit_mtp, explicit_auto);
+        assert_eq!(explicit_want, Some(true));
+        assert!(deepseek41_want_dspark(explicit_want, 4, &EnvKnobs::default()));
+
+        let (_, nax_plain, nax_auto) =
+            TextModel::served_policy_flags(ModelLoad::GlmSparseNax { mtp: false });
+        assert_eq!(
+            TextModel::checkpoint_want_mtp(nax_plain, nax_auto),
+            Some(false)
+        );
     }
 }

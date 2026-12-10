@@ -116,8 +116,11 @@ smoke() {
   for file in "${RUNTIME_METAL_HEADERS[@]}"; do
     [[ -f $root/$file ]] || die "missing bundled runtime Metal header $file"
   done
-  for binary in vesperforge vesperforge-serve vesperforge-image; do
+  for binary in vesperforge vesperforge-serve vesperforge-image vesperforge-upscale; do
     "$root/bin/$binary" --help >/dev/null || die "$binary --help failed"
+  done
+  for binary in vesperforge vesperforge-serve vesperforge-image vesperforge-upscale vesperforge-bench; do
+    "$root/bin/$binary" --version >/dev/null || die "$binary --version failed"
   done
   DYLD_PRINT_LIBRARIES=1 "$root/bin/vesperforge" --version 2>&1 \
     | grep -F "lib/libmlx.dylib" || die "vesperforge did not load bundled libmlx.dylib"
