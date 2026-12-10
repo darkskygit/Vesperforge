@@ -1,61 +1,81 @@
 //! Built-in `read`, `edit`, `write` and `bash`.
 
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::process::Command;
 use vf_harness_proto::tree::ExecClass;
 
 use crate::ext::{BoxFuture, Tool, ToolCtx, ToolOutput, ToolSpec};
+use crate::sandbox::{
+    DenialEvidence, SandboxBackend, SandboxError, SandboxKind, SandboxMode, SandboxPolicy,
+    default_backend, resolve_existing_or_lexical, with_default_denials, writable_roots,
+};
 
 /// Environment variables that carry harness credentials. `bash` never passes them on.
 pub const CREDENTIAL_ENV: [&str; 3] = ["VF_HARNESS_API_KEY", "VF_SERVE_TOKEN", "VF_SERVE_API_KEY"];
 
 pub fn core_tools() -> Vec<Arc<dyn Tool>> {
+    core_tools_with_sandbox_policy(None)
+}
+
+/// Registers core tools with an optional policy supplied by trusted host configuration.
+pub fn core_tools_with_sandbox_policy(policy: Option<SandboxPolicy>) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(Read(spec(
-            "read",
-            "Read a UTF-8 file in the workspace.",
-            ExecClass::Read,
-            json!({
-                "type": "object",
-                "properties": { "path": { "type": "string" } },
-                "required": ["path"]
-            }),
-        ))),
-        Arc::new(Edit(spec(
-            "edit",
-            "Replace one exact unique occurrence of `old` with `new` in a file.",
-            ExecClass::FsWrite,
-            json!({
-                "type": "object",
-                "properties": { "path": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" } },
-                "required": ["path", "old", "new"]
-            }),
-        ))),
-        Arc::new(Write(spec(
-            "write",
-            "Create or overwrite a file in the workspace.",
-            ExecClass::FsWrite,
-            json!({
-                "type": "object",
-                "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
-                "required": ["path", "content"]
-            }),
-        ))),
-        Arc::new(Bash(spec(
-            "bash",
-            "Run a shell command in the workspace.",
-            ExecClass::Shell,
-            json!({
-                "type": "object",
-                "properties": { "command": { "type": "string" }, "timeout_ms": { "type": "integer" } },
-                "required": ["command"]
-            }),
-        ))),
+        Arc::new(Read(
+            spec(
+                "read",
+                "Read a UTF-8 file in the workspace.",
+                ExecClass::Read,
+                json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }),
+            ),
+            policy.clone(),
+        )),
+        Arc::new(Edit(
+            spec(
+                "edit",
+                "Replace one exact unique occurrence of `old` with `new` in a file.",
+                ExecClass::FsWrite,
+                json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" } },
+                    "required": ["path", "old", "new"]
+                }),
+            ),
+            policy.clone(),
+        )),
+        Arc::new(Write(
+            spec(
+                "write",
+                "Create or overwrite a file in the workspace.",
+                ExecClass::FsWrite,
+                json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
+                    "required": ["path", "content"]
+                }),
+            ),
+            policy.clone(),
+        )),
+        Arc::new(BashTool {
+            spec: spec(
+                "bash",
+                "Run a shell command in the workspace.",
+                ExecClass::Shell,
+                json!({
+                    "type": "object",
+                    "properties": { "command": { "type": "string" }, "timeout_ms": { "type": "integer" } },
+                    "required": ["command"]
+                }),
+            ),
+            backend: default_backend(),
+            policy,
+        }),
     ]
 }
 
@@ -130,12 +150,100 @@ pub fn resolve(workspace: &Path, raw: &str) -> Result<PathBuf, ToolOutput> {
     Ok(clean)
 }
 
+fn effective_policy(
+    policy: Option<&SandboxPolicy>,
+    ctx: &ToolCtx,
+) -> Result<SandboxPolicy, SandboxError> {
+    if let Some(policy) = policy {
+        return with_default_denials(policy);
+    }
+    let workspace = std::path::absolute(&ctx.workspace)
+        .map_err(|err| SandboxError::PolicyInvalid(format!("workspace: {err}")))?;
+    let root = workspace
+        .to_str()
+        .ok_or_else(|| SandboxError::PolicyInvalid("workspace must be UTF-8".into()))?;
+    with_default_denials(&SandboxPolicy::workspace_write(root))
+}
+
+fn policy_error(err: SandboxError) -> ToolOutput {
+    ToolOutput::error(err.to_string())
+}
+
+fn filesystem_denial(policy: &SandboxPolicy, path: &Path, reason: &str) -> ToolOutput {
+    let evidence = DenialEvidence {
+        backend: default_backend().kind(),
+        mode: policy.mode,
+        denied_op: "filesystem".into(),
+        target_hint: Some(path.to_string_lossy().into_owned()),
+        exit_code: None,
+        stderr_excerpt: String::new(),
+    };
+    ToolOutput::error(format!("{reason}\n[sandbox denial] {}", json!(evidence)))
+}
+
+fn resolve_for_tool(
+    ctx: &ToolCtx,
+    raw: &str,
+    policy: Option<&SandboxPolicy>,
+    write: bool,
+) -> Result<PathBuf, ToolOutput> {
+    let policy = effective_policy(policy, ctx).map_err(policy_error)?;
+    let workspace = ctx
+        .workspace
+        .canonicalize()
+        .map_err(|err| ToolOutput::error(format!("workspace: {err}")))?;
+    let target = workspace.join(raw);
+    if write && policy.mode == SandboxMode::ReadOnly {
+        return Err(filesystem_denial(
+            &policy,
+            &target,
+            "sandbox policy is read-only",
+        ));
+    }
+
+    let mut roots = if policy.mode == SandboxMode::WorkspaceWrite {
+        writable_roots(&policy).map_err(policy_error)?
+    } else {
+        vec![workspace.clone()]
+    };
+    if !write && !roots.contains(&workspace) {
+        roots.push(workspace);
+    }
+    let target_str = target
+        .to_str()
+        .ok_or_else(|| ToolOutput::error("target path must be UTF-8"))?;
+    let path = roots
+        .iter()
+        .find_map(|root| resolve(root, target_str).ok())
+        .ok_or_else(|| {
+            filesystem_denial(&policy, &target, "target is outside the permitted roots")
+        })?;
+
+    if !policy.denied_read_paths.is_empty() {
+        let (lexical, canonical) = resolve_existing_or_lexical(&path).map_err(policy_error)?;
+        for denied in &policy.denied_read_paths {
+            let (denied_lexical, denied_canonical) =
+                resolve_existing_or_lexical(Path::new(denied)).map_err(policy_error)?;
+            if [&lexical, &canonical].into_iter().any(|path| {
+                path.starts_with(&denied_lexical) || path.starts_with(&denied_canonical)
+            }) {
+                return Err(filesystem_denial(
+                    &policy,
+                    &path,
+                    "target is denied by sandbox policy",
+                ));
+            }
+        }
+    }
+    Ok(path)
+}
+
 fn with_path(mut out: ToolOutput, path: &Path) -> ToolOutput {
     out.file_path = Some(path.to_string_lossy().into_owned());
     out
 }
 
-struct Read(ToolSpec);
+struct Read(ToolSpec, Option<SandboxPolicy>);
 
 impl Tool for Read {
     fn spec(&self) -> &ToolSpec {
@@ -144,7 +252,9 @@ impl Tool for Read {
 
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let path = match arg(&args, "path").and_then(|raw| resolve(&ctx.workspace, raw)) {
+            let path = match arg(&args, "path")
+                .and_then(|raw| resolve_for_tool(ctx, raw, self.1.as_ref(), false))
+            {
                 Ok(path) => path,
                 Err(out) => return out,
             };
@@ -156,7 +266,7 @@ impl Tool for Read {
     }
 }
 
-struct Write(ToolSpec);
+struct Write(ToolSpec, Option<SandboxPolicy>);
 
 impl Tool for Write {
     fn spec(&self) -> &ToolSpec {
@@ -166,7 +276,7 @@ impl Tool for Write {
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let (path, content) = match arg(&args, "path")
-                .and_then(|raw| resolve(&ctx.workspace, raw))
+                .and_then(|raw| resolve_for_tool(ctx, raw, self.1.as_ref(), true))
                 .and_then(|p| Ok((p, arg(&args, "content")?)))
             {
                 Ok(pair) => pair,
@@ -189,7 +299,7 @@ impl Tool for Write {
     }
 }
 
-struct Edit(ToolSpec);
+struct Edit(ToolSpec, Option<SandboxPolicy>);
 
 impl Tool for Edit {
     fn spec(&self) -> &ToolSpec {
@@ -199,7 +309,7 @@ impl Tool for Edit {
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let parsed = arg(&args, "path")
-                .and_then(|raw| resolve(&ctx.workspace, raw))
+                .and_then(|raw| resolve_for_tool(ctx, raw, self.1.as_ref(), true))
                 .and_then(|p| Ok((p, arg(&args, "old")?, arg(&args, "new")?)));
             let (path, old, new) = match parsed {
                 Ok(triple) => triple,
@@ -225,7 +335,11 @@ impl Tool for Edit {
     }
 }
 
-struct Bash(ToolSpec);
+struct BashTool {
+    spec: ToolSpec,
+    backend: Box<dyn SandboxBackend>,
+    policy: Option<SandboxPolicy>,
+}
 
 /// Process group of one `bash` call, killed with `SIGKILL` on drop.
 struct ProcessGroup(Option<u32>);
@@ -249,9 +363,9 @@ impl Drop for ProcessGroup {
     }
 }
 
-impl Tool for Bash {
+impl Tool for BashTool {
     fn spec(&self) -> &ToolSpec {
-        &self.0
+        &self.spec
     }
 
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
@@ -260,23 +374,34 @@ impl Tool for Bash {
                 Ok(command) => command,
                 Err(out) => return out,
             };
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c")
-                .arg(command)
-                .current_dir(&ctx.workspace)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            for key in CREDENTIAL_ENV {
-                cmd.env_remove(key);
-            }
-            #[cfg(unix)]
-            cmd.process_group(0);
+            let policy = match effective_policy(self.policy.as_ref(), ctx) {
+                Ok(policy) => policy,
+                Err(err) => return policy_error(err),
+            };
+            let args_for_shell = ["-c".into(), command.into()];
+            let mut cmd = match self
+                .backend
+                .prepare(
+                    Path::new("/bin/sh"),
+                    &args_for_shell,
+                    &ctx.workspace,
+                    &CREDENTIAL_ENV,
+                    &policy,
+                )
+                .and_then(|prepared| prepared.into_command())
+            {
+                Ok(cmd) => cmd,
+                Err(err) => return ToolOutput::error(err.to_string()),
+            };
             let child = match cmd.spawn() {
                 Ok(child) => child,
+                Err(err) if policy.mode != SandboxMode::DangerFullAccess => {
+                    let error = SandboxError::Unavailable(format!("start confined shell: {err}"));
+                    return ToolOutput::error(error.to_string());
+                }
                 Err(err) => return ToolOutput::error(format!("spawn: {err}")),
             };
+            drop(cmd);
             // Kills the whole process group when the call ends, times out or is cancelled, so
             // no background grandchild outlives the call.
             let _group = ProcessGroup(child.id());
@@ -299,10 +424,25 @@ impl Tool for Bash {
                         text.push_str("\n[stderr]\n");
                         text.push_str(&stderr);
                     }
-                    let code = output
-                        .status
-                        .code()
-                        .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+                    let exit_code = output.status.code();
+                    let kind = self.backend.kind();
+                    if !output.status.success()
+                        && policy.mode != SandboxMode::DangerFullAccess
+                        && kind == SandboxKind::Seatbelt
+                        && stderr.starts_with("sandbox-exec:")
+                    {
+                        let reason = stderr.lines().next().unwrap_or_default();
+                        return ToolOutput::error(
+                            SandboxError::Unavailable(reason.into()).to_string(),
+                        );
+                    }
+                    if let Some(evidence) =
+                        DenialEvidence::classify(kind, policy.mode, exit_code, &stderr)
+                        && let Ok(json) = serde_json::to_string(&evidence)
+                    {
+                        text.push_str(&format!("\n[sandbox denial] {json}"));
+                    }
+                    let code = exit_code.map_or_else(|| "signal".to_owned(), |c| c.to_string());
                     text.push_str(&format!("\n[exit {code}]"));
                     ToolOutput {
                         content: text,
