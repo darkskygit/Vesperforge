@@ -1,17 +1,25 @@
 # Text API
 
-`GET /v1/models` lists the configured model IDs and their
-`max_position_embeddings`. The token window comes from the checkpoint
-configuration. The backend accounts for the fully rendered input, history and
-output reservation within that window.
+`GET /v1/models` lists the configured model IDs with their
+`max_position_embeddings`, `kind`, `family`, `state`, `residency_tier`,
+`pinned`, byte counts and `load_count`. The token window comes from the
+checkpoint configuration. The backend accounts for the fully rendered input,
+history and output reservation within that window.
 
 ## Responses
 
 `POST /v1/responses` accepts a string or an array of input items. A backend may
 accept message text, image parts, function calls and function outputs.
-`previous_response_id` resumes a stored turn on the same model. Keep the
-returned response ID to continue a stored turn. Requests with `store: false`
-leave no durable response record. Instructions apply to the current request.
+`previous_response_id` resumes a stored turn on the same model and verifies the
+checkpoint weights digest matches. Keep the returned response ID to continue a
+stored turn. Requests default to `store: true`, `parallel_tool_calls: true`,
+`tool_choice: "auto"`, `temperature: 0.0` (greedy, valid `0..=2`), `top_p: 1.0`
+(valid `(0, 1]`) and optional `top_k`, with `max_output_tokens` bounded by
+`max_position_embeddings`. When `temperature > 0` and `seed` is omitted, the
+server chooses a random seed per request (supplying `seed` keeps sampling
+deterministic). HTTP `POST /v1/responses` rejects `generate: false`.
+Requests with `store: false` leave no durable response record. Instructions
+apply to the current request.
 
 Function definitions use `tools`. `parallel_tool_calls` controls whether the
 backend may produce more than one call. `text.format` accepts `text`,
@@ -25,13 +33,17 @@ starting at zero. Creation and in-progress events precede item additions.
 Text, reasoning and function argument deltas carry item indexes. Function
 argument completion precedes its item completion. The terminal event is
 `response.completed`, `response.incomplete` or `response.failed`. Interrupt
-terminals discard the partial output. When a memory reservation fails after
-generation starts, `response.incomplete` preserves the partial output and
-sets `incomplete_details.reason` to `memory_pressure`. The same failure
-before any output produces `response.failed` with code `memory_pressure`.
-Malformed or unclosed tool calls produce `response.failed` with code
-`output_parse_error`. The failed turn discards partial output and cannot be
-replayed. The server emits argument completion only for validated calls.
+terminals discard the partial output. When a memory reservation fails after generation starts, `response.incomplete`
+preserves the partial output and sets `incomplete_details.reason` to
+`memory_pressure` (other `incomplete_details.reason` values are
+`max_output_tokens` and `cancelled`). The same failure before any output
+produces `response.failed` with code `memory_pressure`.
+Non-truncated malformed tool calls produce `response.failed` with code
+`output_parse_error`, discarding partial output so the failed turn cannot be
+replayed. If generation hits `max_output_tokens` mid-tool-call, the turn ends
+as truncated (`incomplete_details.reason: "max_output_tokens"`, or
+`finish_reason: "length"` on Chat Completions) instead of `output_parse_error`.
+The server emits argument completion only for validated calls.
 
 Concurrent requests share batched device steps. Greedy unconstrained requests
 prefill in shared cohorts and decode or verify MTP pairs together. Sampled and
@@ -42,10 +54,11 @@ cohort prefill tails while batched decode stays row-exact.
 ## WebSocket
 
 Upgrade via `GET /v1/responses` using the same Bearer authentication as HTTP.
-A disabled upgrade returns 426. Send `response.create` with the same request
-fields at the top level. Frames carry the same event objects as SSE.
-Each connection has one executing request and a FIFO of four waiting requests.
-An idle connection holds no execution lane.
+A disabled upgrade returns 426, and exceeding `max_connections` returns 429
+with `lane_limit`. Send `response.create` with the same request fields at the
+top level. Frames carry the same event objects as SSE. Each connection has one
+executing request and a FIFO of four waiting requests (additional queued
+requests return 429 `queue_full`). An idle connection holds no execution lane.
 
 `generate: false` runs prefix prefill and completes without sampling.
 A `store: false` turn can reference the most recent temporary response on its
@@ -56,17 +69,24 @@ input when a temporary parent is unavailable.
 Send `response.interrupt` or `response.cancel` with the active `response_id`.
 The optional mode is `discard_partial_items`. The server acknowledges a
 confirmed rollback with `response.interrupt.accepted` followed by a terminal
-`response.incomplete`. Repeating the latest successful interruption
-acknowledges it again without creating another terminal. Unsupported named
-streams, steering and realtime requests return structured errors.
+`response.incomplete`, or returns `response.interrupt.failed` if the rollback
+cannot apply. Repeating the latest successful interruption acknowledges it
+again without creating another terminal. Unsupported named streams, background
+requests (`unsupported_background`), unknown events (`unsupported_event`),
+steering and realtime requests (`GET /v1/realtime` returns 501) return
+structured errors.
 
 ## Chat Completions and CLI
 
 `POST /v1/chat/completions` maps messages, tools and response formatting to
-the same text request and semantic event source. Streaming chunks include
+the same text request and semantic event source, forcing `store: false` and
+supporting `stream_options.include_usage`. Streaming chunks include
 incremental `tool_calls` and `reasoning_content` and end with `[DONE]`.
 A `memory_pressure` stop after partial output maps to `finish_reason: "length"`,
-while a failure before any output returns an error.
+while a failure before any output returns the matching HTTP status on
+non-streaming calls (such as `400 context_length_exceeded` for over-context
+prompts, `503` for admission memory pressure, or `500` for internal execution
+errors) or an `error` chunk followed by `[DONE]` once streaming has started.
 Chat history is supplied through `messages` on each call. The synchronous
 `vesperforge` CLI continues to invoke checkpoint execution directly.
 

@@ -8,17 +8,19 @@ tip block key. A missing cache tip permits reconstruction from history.
 ## Cache identities and persistence
 
 A block key covers the parent identity and committed model state. Execution
-cohort boundaries do not participate in the key. Cache rows and recurrent
+cohort boundaries do not participate in the key. When `context_store_dir` is
+configured (unset by default in `vesperforge-serve`), cache rows and recurrent
 anchors use self-describing append-only 256 MiB segments. The segment
 commits with a tail marker. Startup rebuilds the index from committed
 headers and tails.
 
 At a device fence, the owner may copy committed rows into a 512 MiB
-page-aligned write-behind ring. The writer coalesces at least 4 MiB of
-data for uncached vectored writes and computes SHA-256 checksums (or
-HMAC-SHA256 for encrypted ephemeral segments). A block
-becomes durable after its write completes. If the ring is full, the owner
-skips capture and continues inference.
+page-aligned write-behind ring. The writer coalesces up to 4 MiB of data (with
+at most a 2 ms coalesce wait, flushing earlier at 128 records or when the
+target store changes) for uncached vectored writes and computes SHA-256
+checksums (or HMAC-SHA256 for encrypted ephemeral segments). A block becomes
+durable after its write completes. If the ring is full or busy, the owner skips
+capture and continues inference.
 
 ## Residency and acquisition
 
@@ -83,9 +85,10 @@ counts only restored tokens.
 ## Metadata and retention
 
 A dedicated thread owns the bundled SQLite connection in WAL mode with
-`synchronous=NORMAL`. The daemon holds an exclusive process-owner lock in
-a sidecar file beside the database. A completed child extends retention for the ancestors
-it needs. An expired or missing parent causes a continuation error.
+`synchronous=NORMAL`. The daemon holds an exclusive process-owner `flock` lock
+in the `<database>.owner` sidecar file beside the database. A completed child
+extends retention for the ancestors it needs. An expired or missing parent
+causes a continuation error.
 Temporary response history lives in memory for the WebSocket lifetime and
 has no SQLite row. KV blocks and recurrent anchors never use SQLite.
 

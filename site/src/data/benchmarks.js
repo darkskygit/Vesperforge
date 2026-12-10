@@ -498,7 +498,7 @@ const ANIMA_TURBO_ULTRA_SCALING = {
 const ANIMA_BASE_ULTRA_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 256 GB Apple M5 Ultra at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. Vesperforge leads mflux at every resolution while using 4.9× to 24.1× less unified memory (5.9 GiB vs 142.6 GiB at 2048×2048). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading.",
+  note: "Measured on 256 GB Apple M5 Ultra at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. Vesperforge leads mflux at every resolution while using 4.9× to 24.2× less unified memory (5.9 GiB vs 142.6 GiB at 2048×2048). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading.",
   1: {
     vf: [
       { res: "512×512", seconds: 3.2, memory: 5.0 },
@@ -932,7 +932,7 @@ const ANIMA_TURBO_M5PRO_SCALING = {
 const ANIMA_BASE_M5PRO_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Pro at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. Vesperforge beats mflux across all five resolutions (1.06× to 1.25× faster) while using 5.1× to 10.1× less unified memory (4.8 GiB vs 49.1 GiB at 1024×1024). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its default Metal 3D VAE fallback: 221.8 s at 1024×1024) and exceeded the 900 s wall cap at 2048×2048.",
+  note: "Measured on 64 GB Apple M5 Pro at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. Vesperforge beats mflux across all five resolutions (1.06× to 1.25× faster) while using 5.1× to 10.2× less unified memory (4.8 GiB vs 49.1 GiB at 1024×1024). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its default Metal 3D VAE fallback: 221.8 s at 1024×1024) and exceeded the 900 s wall cap at 2048×2048.",
   1: {
     vf: [
       { res: "512×512", seconds: 11.0, memory: 4.7 },

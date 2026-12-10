@@ -11,9 +11,13 @@ close its connection after receiving 202 and collect the result later.
 `POST /vf/v1/images/upscale` wait for the same job engine. A transport
 disconnect cancels the synchronous job. Compatible responses return one
 image in `data` as `b64_json` by default or as an authenticated asset URL
-when requested. Edits accept JSON or multipart with `image` or `base` and
-an optional `mask`. The server normalizes multipart image bytes to data URLs.
-Upscale accepts one input image and a model-specific scale.
+when requested. `POST /v1/images/edits` parses JSON or multipart `image` or
+`base` and an optional `mask` (normalizing multipart image bytes to data URLs),
+but no bundled image backend supports base-image editing, masked inpainting,
+references or strength yet: `MOSS-Image` rejects those slots with `501 Not
+Implemented` (`base_image = false`), and staged families (`Anima`, `Krea 2`,
+`MiniMax-H3-Image`) reject them with `400 Bad Request`. Upscale accepts one
+input image and a model-specific scale.
 
 ## Pipeline
 
@@ -27,10 +31,11 @@ validation before decoding. An implementation resolving remote URLs must
 apply an explicit fetch policy.
 
 Image stages exchange a full device-resident `ImageFrame`. Upscale stages
-write tiles into a preallocated output frame. Real-ESRGAN uses a 349-pixel
-input halo for the exact tiled path. Real-CUGAN uses four nonoverlapping
-global squeeze-and-excitation statistic passes, with a barrier between
-passes. Jobs relinquish the device between bounded groups or tiles.
+write tiles into a preallocated output frame. Real-ESRGAN uses per-model input
+halos for the exact tiled path (`349` pixels for `x4plus`, `698` for `x2plus`,
+`94` for `anime_6B` and `34` for `realesr-general-x4v3`). Real-CUGAN uses four
+nonoverlapping global squeeze-and-excitation statistic passes, with a barrier
+between passes. Jobs relinquish the device between bounded groups or tiles.
 
 ## Adapters and distribution
 
@@ -40,5 +45,8 @@ variant is immutable while its generation has readers. Switching variants
 requires the previous readers to reach their completion fences.
 
 The implementation is AGPL-3.0-only. Checkpoint and adapter weights retain
-their own distribution terms. The standalone daemon exposes the image
-transport and accepts work when supplied a fence-capable `ImageEngineBackend`.
+their own distribution terms. The standalone daemon builds its native image
+backends directly from `vesperforge.toml`. In `vesperforge-serve`, `MOSS-Image`
+accepts up to `8` LoRA adapters and dimensions from `256` to `2048` pixels
+(multiples of `16`), while staged families follow the per-family limits in
+`docs/operations.md`.

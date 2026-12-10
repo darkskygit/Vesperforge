@@ -11,6 +11,7 @@ npm test                # after a build: the Worker's headers, the rendered numb
 npm run check           # after a build: the static gates (scripts/check.mjs)
 npm run og              # redraw public/og.png, apple-touch-icon.png, favicon.svg (needs Chrome)
 npm run serve -- 8788   # dist/ through the Worker, with its real headers and CSP
+npm run preview         # build and start wrangler dev
 npm run deploy          # build, test, check, then wrangler deploy
 ```
 
@@ -27,15 +28,16 @@ and models without script layout shift, and the expandable full table renders ev
 own `<tbody>`.
 
 A model with `scaling` gets interactive multi-runtime charts instead of bars (`src/scaling.js`):
-text models plot context lengths (`stops` with `{ ctx, prefill, decode, memory }`, `{ ctx, aborted: true, memory? }`,
-`{ ctx, stalled: true, memory }`, or `null`), while image models (`image: true`) plot output
-resolutions (`stops` with `{ res, seconds, memory }`, `{ res, aborted: true, memory? }`, or `null`).
+text models plot context lengths (`stops` with `{ ctx, prefill, decode, memory, tg_active?, e2e?, ttft_min?, ttft_max? }`,
+`{ ctx, aborted: true, memory? }`, `{ ctx, stalled: true, memory }`, or `null`), while image models
+(`image: true`) plot output resolutions (`stops` with `{ res, seconds, memory }`,
+`{ res, aborted: true, memory? }`, or `null`).
 Models with multiple formats or precisions (such as SafeTensors and GGUF) share one panel via
 `self` engine variants (`vf_gguf`) and `seriesFormat` labels. Charts draw one metric at a time
-(generation, prefill and peak memory for text, or time per image and peak memory with a
-`Lower is better` direction indicator for images), one stream beside four (or a single centered
-chart when only `1` is present), faint dotted connectors across unmeasured spans, and explicit `×`
-stop markers where a runtime halted. Each panel opens at `defaultAt(scaling)` (the configured
+(union generation, steady decode, prefill, batch E2E, TTFT and peak memory for text, or time per
+image and peak memory with a `Lower is better` direction indicator for images), one stream beside
+four (or a single centered chart when only `1` is present), faint dotted connectors across unmeasured
+spans, and explicit `×` stop markers where a runtime halted. Each panel opens at `defaultAt(scaling)` (the configured
 `defaultStop` when finished, or the last stop measured across available streams), and `runs` pulls
 each stream's headline row from that stop (falling back to the last measured stop when a format
 stops earlier). Nothing in the code names a model or counts stops: fill in `scaling` for another
@@ -78,9 +80,10 @@ and `www.vesperforge.dev` as custom domains.
 
 ## Static gates
 
-`scripts/check.mjs` fails on: a `style=` attribute, `<style>` or inline script in `dist`; a middle
-dot joining text; a link or load to anywhere but the repository and the site; a `$` prompt inside a
-copied `<code>`; implementation jargon in the page copy; a color literal outside `src/tokens.css`;
-a font weight other than 400 or 500; an animation, or a transition outside the reduced-motion gate;
-a CSP, `/healthz`, redirect or 404 that differs from the above; and a missing or stale
-`og:image`, `twitter:image`, touch icon or favicon.
+`scripts/check.mjs` fails on: a `style=` attribute, `<style>` or inline script in `dist`, a middle
+dot joining text, a link or load to anywhere but the repository and the site, a `$` prompt or markup
+inside a copied `<code>`, build-from-source instructions on the page, implementation jargon in the
+page copy, local path or address leaks in shipped files, a color literal outside `src/tokens.css`,
+a font weight other than 400 or 500, an animation or a transition outside the reduced-motion gate,
+a CSP, `/healthz`, redirect, `wrangler.jsonc` or 404 that differs from the above, and a missing or
+stale `og:image`, `twitter:image`, touch icon or favicon.

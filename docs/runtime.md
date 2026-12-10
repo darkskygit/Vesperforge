@@ -17,13 +17,14 @@ the device thread. The backend must return from each step after device
 completion. Process-wide MLX memory and math settings belong to the device
 owner.
 
-The coordinator chooses one runnable operation at each fence. All text lanes
-share one operation, the text scheduler (`src/text_engine.rs`), whose step is one
-tick. It runs as text decode while some lane can decode and as text prefill
-otherwise, ahead of image work. Image work yields after a staged model phase,
-denoise step, MOSS-Image DiT block group, upscale tile or global-statistics
-barrier. Once an operation exceeds
-`device_max_wait_ms`, it competes in arrival order ahead of the normal
+The coordinator chooses one runnable operation at each fence across text
+decode, text prefill, image steps and cooperative model load shards
+(`WorkClass::ModelLoadShard`). All text lanes share one operation, the text
+scheduler (`src/text_engine.rs`), whose step is one tick. It runs as text
+decode while some lane can decode and as text prefill otherwise, ahead of image
+work. Image work yields after a staged model phase, denoise step, MOSS-Image
+DiT block group, upscale tile or global-statistics barrier. Once an operation
+exceeds `device_max_wait_ms`, it competes in arrival order ahead of the normal
 priorities. A turn can still wait for the current fence and earlier overdue
 operations.
 
@@ -42,11 +43,15 @@ a long lead while long prompts still advance in fair rotation. There is no hold
 that keeps ready lanes waiting for a sibling in `vesperforge-serve`.
 
 In offline CLI `--streams` batch mode (`src/batch.rs`), prefill keeps
-`CohortOrder::LongestRemaining` with a bounded `sibling_converge` window
-(`4096` remaining tokens, or `8192` for MoE checkpoints with a speculative head
-loaded) to align prefill completion of nearly matched lanes so concurrent
-generation shares full-width batched decode steps instead of stranding one lane
-alone. Lanes further apart than that window proceed without unbounded blocking.
+`CohortOrder::LongestRemaining` with a bounded `sibling_converge` window to
+align prefill completion of nearly matched lanes so concurrent generation
+shares full-width batched decode steps instead of stranding one lane alone:
+`8192` remaining tokens for `Qwen3.8-Flash-Next` and `Qwen4-35B-A3B` with
+batched MTP, `4096` remaining tokens for `GLM-5.3-Flash` with NextN, `4096`
+remaining tokens always for `DeepSeek-V4.1-Flash`, `Ling-3.2`, `Inkling-2-Mini`
+and `ERNIE-5.5`, and disabled for other models (such as `Qwen3.8-27B`, or
+Flash-Next and GLM without MTP). Lanes further apart than that window proceed
+without unbounded blocking.
 
 - Decode takes the ready lanes of one precision plan, at most four per tick from
   a rotating cursor, so every lane advances when more than four are ready.
@@ -132,8 +137,8 @@ stages and retain zero device bytes while idle. A finished run can pass an
 RGB8 frame through the bounded host handoff pool to a configured upscaler.
 `ContextStoreBackend` tracks
 optional durable or connection-scoped cache tips and hands the checkpoint
-adapter the session snapshots of a request's scope. The checkpoint adapter runs
-every lane through the text scheduler and restores prompt prefixes from
-snapshots on disk (`docs/context-store.md`). Multimodal execution and
-persistent GPU prefix reuse require backends that implement those
-capabilities.
+adapter the session snapshots of a request's scope. When `context_store_dir` is
+configured, the checkpoint adapter runs every lane through the text scheduler
+and restores prompt prefixes from snapshots on disk (`docs/context-store.md`).
+Multimodal execution and persistent GPU prefix reuse require backends that
+implement those capabilities.

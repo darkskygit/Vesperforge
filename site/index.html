@@ -122,7 +122,7 @@
               <p class="eyebrow"><span class="eyebrow-num">01</span>Benchmarks</p>
               <h2 class="headline">Measured on the same Mac.</h2>
             </div>
-            <p class="lead section-lead">Same machine, same checkpoints, same prompts and greedy settings across 256 GB M5 Ultra, 64 GB M5 Max and 64 GB M5 Pro. Real multi-turn engineering sessions on M5 Ultra and public long-context source prompts on 64 GB hosts.</p>
+            <p class="lead section-lead">Same machine, same checkpoints, same prompts and greedy settings across 256 GB M5 Ultra, 64 GB M5 Max and 64 GB M5 Pro. Real multi-turn engineering sessions across all three Macs, with public long-context source prompts for Qwen3.8-27B on 64 GB hosts.</p>
           </div>
 
           <div class="panel bench">
@@ -220,7 +220,7 @@
             </li>
             <li class="reason">
               <h3 class="title">Zero-mirror 1M attention</h3>
-              <p class="body">Fused Metal kernels score sparse attention directly on BF16 blocks and keep linear-attention state in GPU registers, cutting the extra index copies that push other servers past 256 GB.</p>
+              <p class="body">Fused Metal kernels score sparse attention directly on BF16 blocks and keep linear-attention state in GPU registers, cutting the extra index copies that push other servers past the 218 GiB guard on a 256 GB Mac.</p>
             </li>
             <li class="reason">
               <h3 class="title">Interleaved ragged prefill</h3>
@@ -276,7 +276,7 @@ brew install vesperforge</code></pre></div>
               <div class="step-text">
                 <span class="step-num">02</span>
                 <h3 class="title">Ask a model</h3>
-                <p class="body">Point <code class="inline">--model</code> at a checkpoint folder or a <code class="inline">.gguf</code> file. Add <code class="inline">--image</code> to attach pictures.</p>
+                <p class="body">Point <code class="inline">--model</code> at a checkpoint folder or a <code class="inline">.gguf</code> file. Add <code class="inline">--image</code> with SafeTensors checkpoints to attach pictures.</p>
               </div>
               <div class="code">
                 <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-run" aria-label="Copy the run command"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>

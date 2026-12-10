@@ -2,7 +2,9 @@
 
 Build on Apple silicon with MLX headers and its dynamic library. Use
 `cargo build --release -p vf-serve` and run `vesperforge-serve --config
-vesperforge.toml`. Set `MLX_ROOT` to the MLX distribution. The build adds its library directory to the daemon’s loader search path.
+vesperforge.toml` (when `--config` is omitted, the daemon reads
+`./vesperforge.toml`). Set `MLX_ROOT` to the MLX distribution. The build adds
+its library directory to the daemon’s loader search path.
 
 ## Configuration
 
@@ -29,26 +31,31 @@ API token. A listener exposed beyond loopback requires a token. For remote
 access, terminate TLS before forwarding to the listener. A deployment shares
 one API namespace and should use one database per trust boundary.
 
-To serve native greedy text, configure a model table such as `[models.qwen4]` with `path`,
-`lane_base_bytes` and `lane_bytes_per_token`. Size the lane estimates for the
-selected model and plan, including transient buffers. The adapter loads the
-checkpoint on the device thread and reserves checkpoint bytes for the resident
-weights.
+To serve native greedy text, configure a model table such as `[models.qwen4]`
+with `path` and optional `lane_base_bytes` (default `64 MiB`) and
+`lane_bytes_per_token` (default `256 KiB`). Size explicit lane estimates for the
+selected model and plan, including transient buffers (`DeepSeek-V4.1-Flash`,
+`Ling-3.2`, `ERNIE-5.5` and `Inkling-2-Mini` replace these with family-specific
+estimates). The adapter loads the checkpoint on the device thread and reserves
+checkpoint bytes for the resident weights.
 Hugging Face FP8, AWQ, GPTQ, packed FP4 and single-file or split-shard `.gguf`
 checkpoints (`Q4_0` to `Q5_K` and `Q8_0` repacked to MLX affine before inference,
 `Q6_K` re-quantized to `Q8_g64`/`Q6_g32`, plus native `IQ4_NL` embedding/PLE
 lookup tables decoded directly into `BF16` without re-quantizing) avoid
 per-token runtime conversion overhead (fused MoE decode kernels activate where
 checkpoint layer bit-widths match). `convert_target`
-(`auto`, `bf16`, `q8` or `oq4`) sets the layout of SafeTensors weights that
-decode to floating point, and `quant_cache_dir` keeps converted shards for the
-next start. Full-shard SHA-256 weight digests cache in `.vf-weight-digests-v1`
-under `quant_cache_dir`, `$XDG_CACHE_HOME/vesperforge` or
-`~/Library/Caches/vesperforge`, keyed by `(dev, ino, size, mtime, ctime)`. Set
+(`auto`, `bf16`, `q8` or `oq4`) sets the layout of Hugging Face `FP8` and
+activation-order `GPTQ` SafeTensors weights, and `quant_cache_dir` keeps
+converted shards for the next start. Full-shard SHA-256 weight digests cache in
+`.vf-weight-digests-v1` under `quant_cache_dir`, `$XDG_CACHE_HOME/vesperforge`,
+`~/Library/Caches/vesperforge` on macOS or `~/.cache/vesperforge` elsewhere,
+keyed by `(dev, ino, size, start, end, mtime_ns, ctime_ns)`. Set
 `VESPERFORGE_VERIFY_WEIGHT_DIGEST=1` to bypass the sidecar and rehash every
 shard on filesystems with weaker metadata semantics such as exFAT or network
 mounts. GGUF IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables stream
-the original blocks under memory pressure or when `VESPERFORGE_ENGRAM_STREAM=1`.
+the original blocks under memory pressure or when `VESPERFORGE_ENGRAM_STREAM`
+is set to `always` or `1` (accepted values: `auto`, `always`, `never`, `1` or
+`0`).
 Ling-3.2 text checkpoints keep FP8 weights in their native layout.
 Requests beyond the native context activate the checkpoint's extended YaRN
 in single-prompt runs and JSONL request files, up to the declared checkpoint
@@ -77,17 +84,31 @@ window. Restoring a snapshot also keeps spare capacity within the current lease.
 applies to every lane. `max_stall_seconds` cancels a lane whose client stops
 reading events.
 
-Transport limits include `max_request_bytes`, `max_history_bytes`,
-`max_asset_bytes`, `max_event_count`, `max_event_bytes`, `max_preparations`
-and `max_connections`. These control bytes, buffered events, host preparation
-and WebSocket sockets. The checkpoint advertises its own token limit.
+Transport and queue limits include `max_request_bytes` (`32 MiB`),
+`max_history_bytes` (`64 MiB`), `max_asset_bytes` (`32 MiB`),
+`max_event_count`, `max_event_bytes`, `max_preparations` (`8`),
+`max_connections` (`128`), `max_queued` (`128`), `max_queue_bytes` (`64 MiB`)
+and `handoff_max_bytes` (`256 MiB`). Disk prompt snapshots and encrypted cold
+spill require `context_store_dir` (unset by default, with
+`ephemeral_cold_encrypted = true` by default). The `[defaults]` table sets
+per-model residency defaults: `preload` (`false`), `pin` (`false`),
+`idle_ttl_seconds` (`0`), `switch_aging_ms` (`15000`), `queue_wait_timeout_ms`
+(`60000`), `load_timeout_ms` (`180000`) and optional `min_residency_ms`. Each
+`[models.<id>]` table accepts `kind`, `path`, `residency_mode`, `default_for`,
+`precision`, `convert_target`, `quant_cache_dir`, `lane_base_bytes`,
+`lane_bytes_per_token`, `lane_reserve_tokens`, `lane_wired_bytes`,
+`lane_peak_bytes`, image component paths (`transformer`, `text_encoder`, `vae`,
+`tokenizer`, `t5_tokenizer`), `lora_dir`, and per-model overrides of the
+`[defaults]` keys. The checkpoint advertises its own token limit.
 
 ## Admission
 
 The device gate compares projected wired usage with `metal_cap_bytes`.
 The host gate takes the smaller margin between `policy_cap_bytes` minus
 projected peak and OS available memory minus `os_reserve_bytes` and pending
-allocations. Configured caps override host-derived defaults. An explicit Metal cap for
+allocations. Configured caps override host-derived defaults (`os_reserve =
+clamp(total / 16, 8 GiB, 20 GiB)` and `metal_cap = total - os_reserve -
+4 GiB`). An explicit Metal cap for
 the native adapter also sets the MLX wired limit at device startup.
 `mlx_cache_limit_bytes` optionally sets the process-wide MLX allocator cache limit.
 Each MOSS-Image run may lower this limit and restores the prior limit when it ends.
@@ -108,9 +129,10 @@ global buffers. With decoder-cone replay active by default (disable with
 The host peak includes the old slab that can coexist with its replacement
 during lease growth and the cold Engram read and lookahead buffers for each
 lane. The model shares one host Clock cache across lanes. Its budget comes from
-`VESPERFORGE_DSV41_ENGRAM_CACHE_MIB` (1024 MiB by default), capped at twice
-the Engram table size on disk. Evicting the Clock cache releases the host
-reservation.
+`VESPERFORGE_DSV41_ENGRAM_CACHE_MIB` (`1024 MiB` by default, scaling down to
+`256 MiB` when less than `16 GiB` of the Metal recommended working set remains
+above resident weights), capped at twice the Engram table size on disk.
+Evicting the Clock cache releases the host reservation.
 
 ## Image generation
 
@@ -138,15 +160,20 @@ are governed by the MiniMax Model License (including regional and commercial or
 hosted-service restrictions), and Vesperforge does not distribute weights (see
 the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).
 
-## Probes and shutdown
+## Probes, model controls and shutdown
 
-- `GET /healthz` reports HTTP process liveness.
+- `GET /healthz` and its alias `GET /health` report HTTP process liveness (no
+  bearer auth required).
 - `GET /readyz` checks configured backends, the device worker, metadata and
-  shutdown state.
-- `GET /metrics` reports Prometheus execution-lane and fence counters.
+  shutdown state (no bearer auth required).
+- `GET /metrics` reports Prometheus execution-lane, fence, arbiter
+  (`vf_arbiter_*`), handoff (`vf_handoff_*`) and model lifecycle (`vf_model_*`)
+  counters behind bearer auth when configured.
+- `POST /vf/v1/models/{id}/load` and `POST /vf/v1/models/{id}/unload` (with
+  optional `?drain=true|false`) load or unload a configured model behind bearer
+  auth.
 
-SIGTERM and SIGINT stop admission and close upgraded connections. Active
-work receives cancellation and unwinds at a device fence. The process waits
-up to `drain_seconds` for the HTTP server and tracked jobs. Keep the database,
-WAL and shared-memory files together and use SQLite's backup API for a live
-backup.
+The first `SIGTERM` or `SIGINT` stops admitting new work and allows in-flight
+work to drain to completion within `drain_seconds` before the server exits. A
+second `SIGTERM` or `SIGINT` exits immediately. Keep the database, WAL and
+shared-memory files together and use SQLite's backup API for a live backup.
