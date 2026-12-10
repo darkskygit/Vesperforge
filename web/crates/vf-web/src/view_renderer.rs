@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 use vf_gpui::anchor::{DomAnchor, is_safe_surface_entrypoint};
 use vf_gpui::boundary::SlotDiagnostic;
 use vf_gpui::input::{CursorKind, HitRegion};
-use vf_gpui::layout::{EdgeInsets, FlexDirection, FlexItemSpec, Rect, layout_flex_items, layout_split_panes};
+use vf_gpui::layout::{
+    EdgeInsets, FlexDirection, FlexItemSpec, Rect, layout_flex_items, layout_split_panes,
+};
 use vf_gpui::scene::{FontWeight, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
@@ -168,9 +170,10 @@ pub fn value_is_truthy(val: &Value) -> bool {
     match val {
         Value::Null => false,
         Value::Bool(b) => *b,
-        Value::Number(n) => n
-            .as_i64()
-            .map_or_else(|| n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()), |i| i != 0),
+        Value::Number(n) => n.as_i64().map_or_else(
+            || n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+            |i| i != 0,
+        ),
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
@@ -178,17 +181,18 @@ pub fn value_is_truthy(val: &Value) -> bool {
 }
 
 fn local_bool(local: &Value, key: &str, default: bool) -> bool {
-    local
-        .get(key)
-        .and_then(Value::as_bool)
-        .unwrap_or(default)
+    local.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
 fn local_str<'a>(local: &'a Value, key: &str) -> Option<&'a str> {
     local.get(key).and_then(Value::as_str)
 }
 
-fn eval_tmpl(tmpl: &str, ctx: &EvalContext<'_>, budget: &EvalBudget) -> Result<String, SlotDiagnostic> {
+fn eval_tmpl(
+    tmpl: &str,
+    ctx: &EvalContext<'_>,
+    budget: &EvalBudget,
+) -> Result<String, SlotDiagnostic> {
     eval_template(tmpl, ctx, budget).map_err(|e| eval_err_to_diag("eval_template", e))
 }
 
@@ -245,7 +249,8 @@ fn measure_node(
             let horizontal = matches!(direction, SplitDirection::Horizontal);
             if horizontal {
                 let r = ratio.unwrap_or(0.5);
-                let (a, _, b) = layout_split_panes(Rect::new(0.0, 0.0, width, 1000.0), true, r, 160.0);
+                let (a, _, b) =
+                    layout_split_panes(Rect::new(0.0, 0.0, width, 1000.0), true, r, 160.0);
                 let h1 = measure_node(first, ctx, budget, theme, measurer, a.w, slot_height)?;
                 let h2 = measure_node(second, ctx, budget, theme, measurer, b.w, slot_height)?;
                 Ok(h1.max(h2))
@@ -261,8 +266,20 @@ fn measure_node(
             let active_id = local_str(ctx.local, bind_local)
                 .or_else(|| tabs.first().map(|t| t.id.as_str()))
                 .unwrap_or("");
-            let body_h = if let Some(tab) = tabs.iter().find(|t| t.id == active_id).or_else(|| tabs.first()) {
-                measure_node(&tab.content, ctx, budget, theme, measurer, width, slot_height)?
+            let body_h = if let Some(tab) = tabs
+                .iter()
+                .find(|t| t.id == active_id)
+                .or_else(|| tabs.first())
+            {
+                measure_node(
+                    &tab.content,
+                    ctx,
+                    budget,
+                    theme,
+                    measurer,
+                    width,
+                    slot_height,
+                )?
             } else {
                 0.0
             };
@@ -283,7 +300,8 @@ fn measure_node(
             empty,
             ..
         } => {
-            let arr_val = eval_expr(items_expr, ctx, budget).map_err(|e| eval_err_to_diag("eval_list", e))?;
+            let arr_val =
+                eval_expr(items_expr, ctx, budget).map_err(|e| eval_err_to_diag("eval_list", e))?;
             let items = arr_val.as_array().ok_or_else(|| SlotDiagnostic {
                 stage: "eval_list".to_owned(),
                 code: "expr_type_mismatch".to_owned(),
@@ -305,7 +323,15 @@ fn measure_node(
                     local: ctx.local,
                     item: Some(item),
                 };
-                let rh = measure_node(item_template, &item_ctx, budget, theme, measurer, width, slot_height)?;
+                let rh = measure_node(
+                    item_template,
+                    &item_ctx,
+                    budget,
+                    theme,
+                    measurer,
+                    width,
+                    slot_height,
+                )?;
                 total += rh.max(28.0);
             }
             Ok(total)
@@ -331,9 +357,10 @@ fn measure_node(
         }
         ViewNode::Badge { .. } => Ok(18.0),
         ViewNode::Icon { .. } => Ok(16.0),
-        ViewNode::Button { .. } | ViewNode::Toggle { .. } | ViewNode::Input { .. } | ViewNode::Select { .. } => {
-            Ok(28.0)
-        }
+        ViewNode::Button { .. }
+        | ViewNode::Toggle { .. }
+        | ViewNode::Input { .. }
+        | ViewNode::Select { .. } => Ok(28.0),
         ViewNode::Progress { .. } => Ok(18.0),
         ViewNode::Markdown { content, .. } => {
             let text = eval_tmpl(content, ctx, budget)?;
@@ -345,7 +372,12 @@ fn measure_node(
             let line_count = text.lines().count().max(1);
             Ok((line_count as f32) * code_tm.line_height + 4.0 * u)
         }
-        ViewNode::Diff { before, after, path, .. } => {
+        ViewNode::Diff {
+            before,
+            after,
+            path,
+            ..
+        } => {
             let before_str = eval_tmpl(before, ctx, budget)?;
             let after_str = eval_tmpl(after, ctx, budget)?;
             let header_h = if path.is_some() { 24.0 } else { 0.0 };
@@ -395,8 +427,17 @@ fn render_node(
             let g = f32::from(gap.unwrap_or(8)).clamp(0.0, 32.0);
             let mut specs = Vec::with_capacity(children.len());
             for child in children {
-                let cw = estimate_inline_width(child, ctx, budget, env.measurer, geom.text_base, u)?;
-                let ch = measure_node(child, ctx, budget, env.theme, env.measurer, bounds.w, env.slot_height)?;
+                let cw =
+                    estimate_inline_width(child, ctx, budget, env.measurer, geom.text_base, u)?;
+                let ch = measure_node(
+                    child,
+                    ctx,
+                    budget,
+                    env.theme,
+                    env.measurer,
+                    bounds.w,
+                    env.slot_height,
+                )?;
                 let grow = match child {
                     ViewNode::Input { .. } | ViewNode::Progress { .. } => 1.0,
                     _ => 0.0,
@@ -431,7 +472,15 @@ fn render_node(
             let g = f32::from(gap.unwrap_or(6)).clamp(0.0, 32.0);
             let mut specs = Vec::with_capacity(children.len());
             for child in children {
-                let ch = measure_node(child, ctx, budget, env.theme, env.measurer, bounds.w, env.slot_height)?;
+                let ch = measure_node(
+                    child,
+                    ctx,
+                    budget,
+                    env.theme,
+                    env.measurer,
+                    bounds.w,
+                    env.slot_height,
+                )?;
                 specs.push(FlexItemSpec {
                     basis: ch,
                     min_main: ch,
@@ -526,7 +575,11 @@ fn render_node(
                 });
                 tab_x += tw + u;
             }
-            if let Some(tab) = tabs.iter().find(|t| t.id == active_id).or_else(|| tabs.first()) {
+            if let Some(tab) = tabs
+                .iter()
+                .find(|t| t.id == active_id)
+                .or_else(|| tabs.first())
+            {
                 let content_rect = Rect::new(
                     bounds.x,
                     bounds.y + 32.0 + u,
@@ -543,11 +596,24 @@ fn render_node(
                 .map_or(bounds.h, |m| f32::from(m.min(u16::MAX as u32) as u16))
                 .clamp(48.0, env.slot_height.max(48.0));
             let clip_rect = Rect::new(bounds.x, bounds.y, bounds.w, bounds.h.min(cap));
-            let child_h = measure_node(child, ctx, budget, env.theme, env.measurer, clip_rect.w, env.slot_height)?;
+            let child_h = measure_node(
+                child,
+                ctx,
+                budget,
+                env.theme,
+                env.measurer,
+                clip_rect.w,
+                env.slot_height,
+            )?;
             scene.push_clip(clip_rect);
             let res = render_node(
                 child,
-                Rect::new(clip_rect.x, clip_rect.y, clip_rect.w, child_h.max(clip_rect.h)),
+                Rect::new(
+                    clip_rect.x,
+                    clip_rect.y,
+                    clip_rect.w,
+                    child_h.max(clip_rect.h),
+                ),
                 ctx,
                 budget,
                 env,
@@ -562,7 +628,8 @@ fn render_node(
             empty,
             ..
         } => {
-            let arr_val = eval_expr(items_expr, ctx, budget).map_err(|e| eval_err_to_diag("eval_list", e))?;
+            let arr_val =
+                eval_expr(items_expr, ctx, budget).map_err(|e| eval_err_to_diag("eval_list", e))?;
             let items = arr_val.as_array().ok_or_else(|| SlotDiagnostic {
                 stage: "eval_list".to_owned(),
                 code: "expr_type_mismatch".to_owned(),
@@ -585,8 +652,16 @@ fn render_node(
                     local: ctx.local,
                     item: Some(item),
                 };
-                let rh = measure_node(item_template, &item_ctx, budget, env.theme, env.measurer, bounds.w, env.slot_height)?
-                    .max(28.0);
+                let rh = measure_node(
+                    item_template,
+                    &item_ctx,
+                    budget,
+                    env.theme,
+                    env.measurer,
+                    bounds.w,
+                    env.slot_height,
+                )?
+                .max(28.0);
                 render_node(
                     item_template,
                     Rect::new(bounds.x, y, bounds.w, rh),
@@ -658,7 +733,9 @@ fn render_node(
         ViewNode::Text { value, tone, .. } => {
             let text = eval_tmpl(value, ctx, budget)?;
             let color = env.theme.tone_color(mode, *tone);
-            let lines = env.measurer.wrap_lines(&text, bounds.w, base_tm.size, false);
+            let lines = env
+                .measurer
+                .wrap_lines(&text, bounds.w, base_tm.size, false);
             for (idx, line) in lines.iter().enumerate() {
                 scene.text(
                     bounds.x,
@@ -677,8 +754,14 @@ fn render_node(
         ViewNode::Badge { label, tone, .. } => {
             let text = eval_tmpl(label, ctx, budget)?;
             let color = env.theme.tone_color(mode, *tone);
-            let pill_w = (env.measurer.measure_width(&text, xs_tm.size, false) + 3.0 * u).min(bounds.w);
-            let pill = Rect::new(bounds.x, bounds.y + ((bounds.h - 18.0).max(0.0) * 0.5), pill_w, 18.0);
+            let pill_w =
+                (env.measurer.measure_width(&text, xs_tm.size, false) + 3.0 * u).min(bounds.w);
+            let pill = Rect::new(
+                bounds.x,
+                bounds.y + ((bounds.h - 18.0).max(0.0) * 0.5),
+                pill_w,
+                18.0,
+            );
             scene.fill_rect(pill, env.theme.color(mode, "card"), 9.0);
             scene.stroke_rect(pill, color, 1.0, 9.0, false);
             scene.text(
@@ -719,7 +802,8 @@ fn render_node(
         } => {
             let text = eval_tmpl(label, ctx, budget)?;
             let disabled = if let Some(expr) = disabled_expr {
-                let v = eval_expr(expr, ctx, budget).map_err(|e| eval_err_to_diag("eval_disabled", e))?;
+                let v = eval_expr(expr, ctx, budget)
+                    .map_err(|e| eval_err_to_diag("eval_disabled", e))?;
                 value_is_truthy(&v)
             } else {
                 false
@@ -727,8 +811,14 @@ fn render_node(
             let bw = (env.measurer.measure_width(&text, base_tm.size, false) + 5.0 * u)
                 .min(bounds.w)
                 .max(28.0);
-            let brect = Rect::new(bounds.x, bounds.y + ((bounds.h - 28.0).max(0.0) * 0.5), bw, 28.0);
-            let (fill, fg, outline) = button_colors(env.theme, mode, tone.unwrap_or(Tone::Default), disabled);
+            let brect = Rect::new(
+                bounds.x,
+                bounds.y + ((bounds.h - 28.0).max(0.0) * 0.5),
+                bw,
+                28.0,
+            );
+            let (fill, fg, outline) =
+                button_colors(env.theme, mode, tone.unwrap_or(Tone::Default), disabled);
             if let Some(bg) = fill {
                 scene.fill_rect(brect, bg, geom.radius);
             }
@@ -786,7 +876,11 @@ fn render_node(
             } else {
                 env.theme.color(mode, "background")
             };
-            scene.fill_rect(Rect::new(knob_x, track.y + 2.0, 12.0, 12.0), knob_color, 6.0);
+            scene.fill_rect(
+                Rect::new(knob_x, track.y + 2.0, 12.0, 12.0),
+                knob_color,
+                6.0,
+            );
             scene.text(
                 bounds.x + 28.0 + 2.0 * u,
                 bounds.y + 4.0,
@@ -836,7 +930,13 @@ fn render_node(
             let val = local_str(ctx.local, bind_local).unwrap_or("");
             let box_rect = Rect::new(bounds.x, bounds.y, bounds.w, 28.0);
             scene.fill_rect(box_rect, env.theme.color(mode, "background"), geom.radius);
-            scene.stroke_rect(box_rect, env.theme.color(mode, "input"), 1.0, geom.radius, false);
+            scene.stroke_rect(
+                box_rect,
+                env.theme.color(mode, "input"),
+                1.0,
+                geom.radius,
+                false,
+            );
             let (shown, color) = if val.is_empty() {
                 let ph = match placeholder {
                     Some(p) => eval_tmpl(p, ctx, budget)?,
@@ -877,10 +977,7 @@ fn render_node(
             ..
         } => {
             let cur_val = local_str(ctx.local, bind_local).unwrap_or("");
-            let cur_idx = options
-                .iter()
-                .position(|o| o.value == cur_val)
-                .unwrap_or(0);
+            let cur_idx = options.iter().position(|o| o.value == cur_val).unwrap_or(0);
             let next_val = options
                 .get((cur_idx + 1) % options.len().max(1))
                 .map_or("", |o| o.value.as_str())
@@ -892,7 +989,13 @@ fn render_node(
             let label = eval_tmpl(selected_label, ctx, budget)?;
             let box_rect = Rect::new(bounds.x, bounds.y, bounds.w.min(220.0), 28.0);
             scene.fill_rect(box_rect, env.theme.color(mode, "background"), geom.radius);
-            scene.stroke_rect(box_rect, env.theme.color(mode, "input"), 1.0, geom.radius, false);
+            scene.stroke_rect(
+                box_rect,
+                env.theme.color(mode, "input"),
+                1.0,
+                geom.radius,
+                false,
+            );
             scene.text(
                 box_rect.x + 2.0 * u,
                 box_rect.y + 4.0,
@@ -952,9 +1055,13 @@ fn render_node(
             label,
             ..
         } => {
-            let val = eval_expr(value_expr, ctx, budget).map_err(|e| eval_err_to_diag("eval_progress", e))?;
+            let val = eval_expr(value_expr, ctx, budget)
+                .map_err(|e| eval_err_to_diag("eval_progress", e))?;
             let max_val = if let Some(me) = max_expr {
-                Some(eval_expr(me, ctx, budget).map_err(|e| eval_err_to_diag("eval_progress_max", e))?)
+                Some(
+                    eval_expr(me, ctx, budget)
+                        .map_err(|e| eval_err_to_diag("eval_progress_max", e))?,
+                )
             } else {
                 None
             };
@@ -991,7 +1098,9 @@ fn render_node(
         }
         ViewNode::Markdown { content, .. } => {
             let text = eval_tmpl(content, ctx, budget)?;
-            let lines = env.measurer.wrap_lines(&text, bounds.w, base_tm.size, false);
+            let lines = env
+                .measurer
+                .wrap_lines(&text, bounds.w, base_tm.size, false);
             for (idx, line) in lines.iter().enumerate() {
                 let is_heading = line.starts_with("# ");
                 let (sz, lh, weight) = if is_heading {
@@ -1016,7 +1125,11 @@ fn render_node(
         }
         ViewNode::Code { content, .. } => {
             let text = eval_tmpl(content, ctx, budget)?;
-            scene.fill_rect(bounds, env.theme.color(mode, "code-background"), geom.radius);
+            scene.fill_rect(
+                bounds,
+                env.theme.color(mode, "code-background"),
+                geom.radius,
+            );
             let lines: Vec<&str> = text.lines().collect();
             let show_nums = lines.len() > 3;
             let gutter_w = if show_nums { 36.0 } else { 0.0 };
@@ -1056,7 +1169,10 @@ fn render_node(
             }
         }
         ViewNode::Diff {
-            before, after, path, ..
+            before,
+            after,
+            path,
+            ..
         } => {
             let before_str = eval_tmpl(before, ctx, budget)?;
             let after_str = eval_tmpl(after, ctx, budget)?;
@@ -1140,7 +1256,11 @@ fn render_node(
                             Some((r.w - 108.0).max(0.0)),
                         );
                     }
-                    DiffRow::Context { old_ln, new_ln, text } => {
+                    DiffRow::Context {
+                        old_ln,
+                        new_ln,
+                        text,
+                    } => {
                         scene.text(
                             r.x + 4.0,
                             r.y,
@@ -1196,7 +1316,13 @@ fn render_node(
             let mh = max_height.map_or(bounds.h, |v| (v as f32).clamp(16.0, 1600.0));
             let img_rect = Rect::new(bounds.x, bounds.y, bounds.w.min(mw), bounds.h.min(mh));
             scene.fill_rect(img_rect, env.theme.color(mode, "muted"), geom.radius);
-            scene.stroke_rect(img_rect, env.theme.color(mode, "border"), 1.0, geom.radius, false);
+            scene.stroke_rect(
+                img_rect,
+                env.theme.color(mode, "border"),
+                1.0,
+                geom.radius,
+                false,
+            );
             let label = match alt {
                 Some(a) => eval_tmpl(a, ctx, budget)?,
                 None => asset_id.clone(),
@@ -1217,6 +1343,7 @@ fn render_node(
         ViewNode::Host { widget, .. } => {
             let tag = match widget {
                 HostWidget::Transcript => "host:transcript",
+                HostWidget::CompareTranscript => "host:compare_transcript",
                 HostWidget::Composer => "host:composer",
                 HostWidget::TreeNav => "host:tree_nav",
                 HostWidget::ToolCardDefault => "host:tool_card_default",
@@ -1249,7 +1376,9 @@ fn render_node(
                     pointer: Some("/entrypoint".to_owned()),
                 });
             }
-            let h = height.map_or(320.0, |v| (v as f32).clamp(120.0, 1600.0)).min(bounds.h);
+            let h = height
+                .map_or(320.0, |v| (v as f32).clamp(120.0, 1600.0))
+                .min(bounds.h);
             let srect = Rect::new(bounds.x, bounds.y, bounds.w, h);
             let anchor = DomAnchor::surface(
                 format!("surface:{}:{}", env.instance_id, surface_id),
@@ -1261,7 +1390,13 @@ fn render_node(
             .with_inert(env.popover_inert);
             let bg_token = if env.approval_open { "card" } else { "muted" };
             scene.fill_rect(srect, env.theme.color(mode, bg_token), geom.radius);
-            scene.stroke_rect(srect, env.theme.color(mode, "border"), 1.0, geom.radius, false);
+            scene.stroke_rect(
+                srect,
+                env.theme.color(mode, "border"),
+                1.0,
+                geom.radius,
+                false,
+            );
             if let Some(reason) = &anchor.placeholder_reason {
                 let tm = if env.approval_open { xs_tm } else { sm_tm };
                 let wt = if env.approval_open {
@@ -1413,10 +1548,22 @@ fn node_when(node: &ViewNode) -> Option<&str> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DiffRow {
-    Context { old_ln: usize, new_ln: usize, text: String },
-    Del { old_ln: usize, text: String },
-    Add { new_ln: usize, text: String },
-    Folded { count: usize },
+    Context {
+        old_ln: usize,
+        new_ln: usize,
+        text: String,
+    },
+    Del {
+        old_ln: usize,
+        text: String,
+    },
+    Add {
+        new_ln: usize,
+        text: String,
+    },
+    Folded {
+        count: usize,
+    },
 }
 
 fn compute_folded_diff(before: &str, after: &str) -> Vec<DiffRow> {
@@ -1434,7 +1581,8 @@ fn compute_folded_diff(before: &str, after: &str) -> Vec<DiffRow> {
     let mut suffix = 0_usize;
     while suffix + prefix < old_lines.len()
         && suffix + prefix < new_lines.len()
-        && old_lines.get(old_lines.len() - 1 - suffix) == new_lines.get(new_lines.len() - 1 - suffix)
+        && old_lines.get(old_lines.len() - 1 - suffix)
+            == new_lines.get(new_lines.len() - 1 - suffix)
     {
         suffix += 1;
     }
@@ -1448,14 +1596,24 @@ fn compute_folded_diff(before: &str, after: &str) -> Vec<DiffRow> {
         });
     }
     let old_mid_end = old_lines.len().saturating_sub(suffix);
-    for (offset, line) in old_lines.get(prefix..old_mid_end).unwrap_or(&[]).iter().enumerate() {
+    for (offset, line) in old_lines
+        .get(prefix..old_mid_end)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
         raw.push(DiffRow::Del {
             old_ln: prefix + offset + 1,
             text: (*line).to_owned(),
         });
     }
     let new_mid_end = new_lines.len().saturating_sub(suffix);
-    for (offset, line) in new_lines.get(prefix..new_mid_end).unwrap_or(&[]).iter().enumerate() {
+    for (offset, line) in new_lines
+        .get(prefix..new_mid_end)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
         raw.push(DiffRow::Add {
             new_ln: prefix + offset + 1,
             text: (*line).to_owned(),
@@ -1609,7 +1767,12 @@ mod tests {
                 popover_inert: false,
                 action_sink: &mut actions,
             };
-            let res = render_view_spec(&entry.spec, Rect::new(0.0, 0.0, 760.0, 480.0), &mut env, &mut scene);
+            let res = render_view_spec(
+                &entry.spec,
+                Rect::new(0.0, 0.0, 760.0, 480.0),
+                &mut env,
+                &mut scene,
+            );
             assert!(res.is_ok(), "render failed for {tool}: {res:?}");
             let texts = collect_texts(&scene.finish());
             assert!(
@@ -1647,7 +1810,15 @@ mod tests {
             popover_inert: false,
             action_sink: &mut actions,
         };
-        assert!(render_view_spec(&spec, Rect::new(0.0, 40.0, 300.0, 300.0), &mut env, &mut scene).is_ok());
+        assert!(
+            render_view_spec(
+                &spec,
+                Rect::new(0.0, 40.0, 300.0, 300.0),
+                &mut env,
+                &mut scene
+            )
+            .is_ok()
+        );
         let frame = scene.finish();
         assert_eq!(frame.dom_anchors.len(), 1);
         assert_eq!(frame.dom_anchors.first().map(|a| a.visible), Some(false));
@@ -1687,7 +1858,12 @@ mod tests {
             popover_inert: false,
             action_sink: &mut actions,
         };
-        let res = render_view_spec(&spec, Rect::new(0.0, 40.0, 400.0, 300.0), &mut env, &mut scene);
+        let res = render_view_spec(
+            &spec,
+            Rect::new(0.0, 40.0, 400.0, 300.0),
+            &mut env,
+            &mut scene,
+        );
         assert!(res.is_err());
         assert_eq!(scene.clip_depth(), 0);
         assert!(actions.is_empty());
@@ -1722,7 +1898,12 @@ mod tests {
             popover_inert: false,
             action_sink: &mut actions,
         };
-        let res = render_view_spec(&spec, Rect::new(0.0, 40.0, 300.0, 200.0), &mut env, &mut scene);
+        let res = render_view_spec(
+            &spec,
+            Rect::new(0.0, 40.0, 300.0, 200.0),
+            &mut env,
+            &mut scene,
+        );
         assert!(matches!(res, Err(d) if d.code == "unsafe_surface_entrypoint"));
         assert!(scene.finish().dom_anchors.is_empty());
     }
@@ -1763,10 +1944,22 @@ mod tests {
             popover_inert: false,
             action_sink: &mut actions,
         };
-        assert!(render_view_spec(&spec, Rect::new(0.0, 40.0, 400.0, 200.0), &mut env, &mut scene).is_ok());
+        assert!(
+            render_view_spec(
+                &spec,
+                Rect::new(0.0, 40.0, 400.0, 200.0),
+                &mut env,
+                &mut scene
+            )
+            .is_ok()
+        );
         assert_eq!(actions.len(), 1);
         assert_eq!(
-            actions.first().and_then(|a| a.item.as_ref()).and_then(|v| v.get("id")).and_then(Value::as_str),
+            actions
+                .first()
+                .and_then(|a| a.item.as_ref())
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str),
             Some("row-42")
         );
     }
@@ -1799,7 +1992,12 @@ mod tests {
             popover_inert: false,
             action_sink: &mut actions,
         };
-        let res = render_view_spec(&spec, Rect::new(0.0, 0.0, 300.0, 100.0), &mut env, &mut scene);
+        let res = render_view_spec(
+            &spec,
+            Rect::new(0.0, 0.0, 300.0, 100.0),
+            &mut env,
+            &mut scene,
+        );
         assert!(res.is_err());
     }
 }

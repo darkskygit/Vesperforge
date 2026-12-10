@@ -20,10 +20,11 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 use vf_harness_proto::tree::{ExecClass, SessionAddr};
+use vf_harness_proto::view::PluginView;
 
 pub use vf_harness_proto::ext::{Origin, ToolDecision};
 
-use manifest::{CommandSpec, Diagnostic, PluginView};
+use manifest::{CommandSpec, Diagnostic};
 use reload::PublishedPlugin;
 
 /// Boxed future returned by tool providers.

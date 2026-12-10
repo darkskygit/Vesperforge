@@ -247,7 +247,11 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                         .unwrap_or(false),
                 });
             }
-            NodeKind::User | NodeKind::Inject | NodeKind::Summary | NodeKind::Compaction => {
+            NodeKind::User
+            | NodeKind::Inject
+            | NodeKind::Summary
+            | NodeKind::Compaction
+            | NodeKind::FileRollback => {
                 open_gen = None;
                 let steered = node
                     .meta

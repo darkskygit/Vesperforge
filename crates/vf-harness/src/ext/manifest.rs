@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use vf_harness_proto::expr::{EvalBudget, Expr, parse_expr};
 use vf_harness_proto::ext::{L0Rule, PluginCapabilities, PluginRunner, SandboxMode, ToolDecision};
-use vf_harness_proto::view::{ViewSpec, validate_view_spec};
+use vf_harness_proto::view::{PluginView, validate_view_spec, validate_view_title};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Diagnostic {
@@ -57,13 +57,6 @@ pub struct CommandSpec {
 pub struct SectionSpec {
     pub key: String,
     pub text: String,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PluginView {
-    pub id: String,
-    pub spec: ViewSpec,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -242,11 +235,14 @@ impl ValidatedManifest {
             let mut view = Table::new(decode(value, &pointer)?, pointer.clone());
             let id: String = view.required("id")?;
             check_name(&format!("{pointer}/id"), &id)?;
+            let title: String = view.required("title")?;
+            validate_view_title(&title)
+                .map_err(|code| Diagnostic::new(format!("{pointer}/title"), code))?;
             let spec = view.required("spec")?;
             validate_view_spec(&spec)
                 .map_err(|err| Diagnostic::new(format!("{pointer}/spec"), err))?;
             view.finish()?;
-            Ok(PluginView { id, spec })
+            Ok(PluginView { id, title, spec })
         })?;
         let self_tests = root.list("self_test", |value, pointer| decode(value, &pointer))?;
         let description = root.optional("description")?.unwrap_or_default();

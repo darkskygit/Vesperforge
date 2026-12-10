@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::layout::StageLayoutRef;
+use crate::rollback::{FileRollbackOutcomeEntry, FileRollbackSelection};
 use crate::tree::{ExecStatus, Node, OpId, SessionAddr};
 
 /// Lifecycle state reported for a fenced run on a branch.
@@ -92,6 +94,12 @@ pub enum ServerEvent {
         args: Value,
         principal: String,
     },
+    FileRollbackSettled {
+        session_uid: String,
+        branch_id: String,
+        node_id: i64,
+        outcomes: Vec<FileRollbackOutcomeEntry>,
+    },
     Error {
         code: String,
         message: String,
@@ -170,6 +178,18 @@ pub enum KernelCommand {
         op: OpId,
         to: i64,
         expected_rev: u64,
+    },
+    SetStageLayout {
+        addr: SessionAddr,
+        op: OpId,
+        layout: StageLayoutRef,
+    },
+    FileRollback {
+        addr: SessionAddr,
+        op: OpId,
+        plan_id: String,
+        plan_fp: String,
+        choices: Vec<FileRollbackSelection>,
     },
     Action {
         addr: SessionAddr,

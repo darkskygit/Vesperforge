@@ -245,9 +245,17 @@ pub struct ExecOverlay {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParallelCallBranchStatus {
     SettledOnActive,
-    ResultReadyOnOther { branch_name: String, duration_ms: Option<u64> },
-    RunningOnOther { branch_name: String },
-    FailedOrDeniedOnOther { branch_name: String, denied: bool },
+    ResultReadyOnOther {
+        branch_name: String,
+        duration_ms: Option<u64>,
+    },
+    RunningOnOther {
+        branch_name: String,
+    },
+    FailedOrDeniedOnOther {
+        branch_name: String,
+        denied: bool,
+    },
     NotRun,
 }
 
@@ -363,11 +371,14 @@ impl PluginRegistration {
             tier: self.tier,
             capabilities: self.capabilities.clone(),
             permissions: perms,
-            sandbox_summary: self.sandbox_summary.clone().unwrap_or_else(|| match self.tier {
-                PluginTier::B => "Runs in a JS worker.".to_owned(),
-                PluginTier::C1 => "Runs inside the OS sandbox.".to_owned(),
-                PluginTier::A | PluginTier::C2 => "Declarative or global plugin.".to_owned(),
-            }),
+            sandbox_summary: self
+                .sandbox_summary
+                .clone()
+                .unwrap_or_else(|| match self.tier {
+                    PluginTier::B => "Runs in a JS worker.".to_owned(),
+                    PluginTier::C1 => "Runs inside the OS sandbox.".to_owned(),
+                    PluginTier::A | PluginTier::C2 => "Declarative or global plugin.".to_owned(),
+                }),
             previous_trust: self.previous_trust.clone(),
         }
     }
@@ -887,43 +898,46 @@ impl ClientState {
             }
         }
         for av in snap.approvals {
-            let entry = self.execs.entry(av.approval.call_node_id).or_insert_with(|| {
-                let ui_details =
-                    synthesize_tool_ui_details(&av.tool, &av.args, "", false, None);
-                ExecOverlay {
-                    record: ExecRecord {
-                        call_node_id: av.approval.call_node_id,
-                        run_id: av.run_id,
-                        class: infer_exec_class(&av.tool),
-                        status: ExecStatus::Awaiting,
-                        final_args: Some(av.args.clone()),
-                        file_path: av
-                            .args
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        before_recipe: None,
-                        after_recipe: None,
-                        receipt_recipe: None,
-                    },
-                    tool_name: av.tool.clone(),
-                    duration_ms: None,
-                    elapsed_s: None,
-                    ui_details,
-                    raw_output: String::new(),
-                    is_error: false,
-                    needs_approval: true,
-                    denial_reason: None,
-                    sandbox_blocked: None,
-                    sandbox_failure: None,
-                    sandbox_details: None,
-                    sandbox_decision: SandboxDecisionState::None,
-                    had_approval: true,
-                    interrupted: false,
-                    adopted_from_branch: None,
-                    pending_approval: Some(av.approval.clone()),
-                }
-            });
+            let entry = self
+                .execs
+                .entry(av.approval.call_node_id)
+                .or_insert_with(|| {
+                    let ui_details =
+                        synthesize_tool_ui_details(&av.tool, &av.args, "", false, None);
+                    ExecOverlay {
+                        record: ExecRecord {
+                            call_node_id: av.approval.call_node_id,
+                            run_id: av.run_id,
+                            class: infer_exec_class(&av.tool),
+                            status: ExecStatus::Awaiting,
+                            final_args: Some(av.args.clone()),
+                            file_path: av
+                                .args
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            before_recipe: None,
+                            after_recipe: None,
+                            receipt_recipe: None,
+                        },
+                        tool_name: av.tool.clone(),
+                        duration_ms: None,
+                        elapsed_s: None,
+                        ui_details,
+                        raw_output: String::new(),
+                        is_error: false,
+                        needs_approval: true,
+                        denial_reason: None,
+                        sandbox_blocked: None,
+                        sandbox_failure: None,
+                        sandbox_details: None,
+                        sandbox_decision: SandboxDecisionState::None,
+                        had_approval: true,
+                        interrupted: false,
+                        adopted_from_branch: None,
+                        pending_approval: Some(av.approval.clone()),
+                    }
+                });
             entry.record.status = ExecStatus::Awaiting;
             entry.record.run_id = av.run_id;
             if entry.record.final_args.is_none() && !av.args.is_null() {
@@ -1152,35 +1166,38 @@ impl ClientState {
                     return;
                 }
                 let class = infer_exec_class(&tool);
-                let overlay = self.execs.entry(call_node_id).or_insert_with(|| ExecOverlay {
-                    record: ExecRecord {
-                        call_node_id,
-                        run_id,
-                        class,
-                        status,
-                        final_args: None,
-                        file_path: None,
-                        before_recipe: None,
-                        after_recipe: None,
-                        receipt_recipe: None,
-                    },
-                    tool_name: tool.clone(),
-                    duration_ms: None,
-                    elapsed_s: None,
-                    ui_details: json!({}),
-                    raw_output: String::new(),
-                    is_error: matches!(status, ExecStatus::Failed | ExecStatus::Denied),
-                    needs_approval: status == ExecStatus::Awaiting,
-                    denial_reason: None,
-                    sandbox_blocked: None,
-                    sandbox_failure: None,
-                    sandbox_details: None,
-                    sandbox_decision: SandboxDecisionState::None,
-                    had_approval: status == ExecStatus::Awaiting,
-                    interrupted: false,
-                    adopted_from_branch: None,
-                    pending_approval: None,
-                });
+                let overlay = self
+                    .execs
+                    .entry(call_node_id)
+                    .or_insert_with(|| ExecOverlay {
+                        record: ExecRecord {
+                            call_node_id,
+                            run_id,
+                            class,
+                            status,
+                            final_args: None,
+                            file_path: None,
+                            before_recipe: None,
+                            after_recipe: None,
+                            receipt_recipe: None,
+                        },
+                        tool_name: tool.clone(),
+                        duration_ms: None,
+                        elapsed_s: None,
+                        ui_details: json!({}),
+                        raw_output: String::new(),
+                        is_error: matches!(status, ExecStatus::Failed | ExecStatus::Denied),
+                        needs_approval: status == ExecStatus::Awaiting,
+                        denial_reason: None,
+                        sandbox_blocked: None,
+                        sandbox_failure: None,
+                        sandbox_details: None,
+                        sandbox_decision: SandboxDecisionState::None,
+                        had_approval: status == ExecStatus::Awaiting,
+                        interrupted: false,
+                        adopted_from_branch: None,
+                        pending_approval: None,
+                    });
                 overlay.tool_name = tool;
                 overlay.record.run_id = run_id;
                 overlay.record.class = class;
@@ -1271,6 +1288,7 @@ impl ClientState {
                     );
                 }
             }
+            ServerEvent::FileRollbackSettled { .. } => {}
             ServerEvent::Error {
                 code,
                 message,
@@ -1354,7 +1372,8 @@ impl ClientState {
         self.trusted_hashes
             .insert((plugin_id.to_owned(), content_hash.to_owned()));
         self.pending_trust_requests.remove(plugin_id);
-        self.boundary.set_needs_trust(plugin_id, content_hash, false);
+        self.boundary
+            .set_needs_trust(plugin_id, content_hash, false);
         self.boundary.clear_reload_failure(plugin_id, content_hash);
         if let Some(reg) = self.plugin_registrations.get_mut(plugin_id) {
             reg.needs_trust = false;
@@ -1590,15 +1609,17 @@ impl ClientState {
                 .find(|n| n.kind == NodeKind::ToolResult && n.call_node_id == Some(call_node_id))
             {
                 let overlay = self.execs.get(&call_node_id);
-                let is_err = overlay.is_some_and(|o| o.is_error || o.denial_reason.is_some() || o.sandbox_blocked.is_some())
-                    || res_node
-                        .meta
-                        .as_ref()
-                        .and_then(|m| m.get("is_error"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                let is_err = overlay.is_some_and(|o| {
+                    o.is_error || o.denial_reason.is_some() || o.sandbox_blocked.is_some()
+                }) || res_node
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("is_error"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if is_err {
-                    let denied = overlay.is_some_and(|o| o.denial_reason.is_some() || o.sandbox_blocked.is_some());
+                    let denied = overlay
+                        .is_some_and(|o| o.denial_reason.is_some() || o.sandbox_blocked.is_some());
                     return ParallelCallBranchStatus::FailedOrDeniedOnOther {
                         branch_name: branch.name.clone(),
                         denied,
@@ -1634,7 +1655,11 @@ impl ClientState {
     }
 
     /// Adopts a completed `exec` receipt from `source_branch` without re-executing the tool.
-    pub fn adopt_receipt(&mut self, call_node_id: i64, source_branch: &str) -> Option<ClientIntent> {
+    pub fn adopt_receipt(
+        &mut self,
+        call_node_id: i64,
+        source_branch: &str,
+    ) -> Option<ClientIntent> {
         let session_uid = self.session.as_ref()?.uid.clone();
         let branch_id = self.session.as_ref()?.active_branch.clone();
         if let Some(overlay) = self.execs.get_mut(&call_node_id) {
@@ -1769,9 +1794,7 @@ impl ClientState {
     }
 
     fn matches_session(&self, session_uid: &str) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.uid == session_uid)
+        self.session.as_ref().is_some_and(|s| s.uid == session_uid)
     }
 
     fn ensure_run_epoch(
@@ -2051,7 +2074,11 @@ impl ClientState {
                 {
                     overlay.sandbox_decision = SandboxDecisionState::AllowedOnce;
                 }
-                if meta.get("interrupted").and_then(Value::as_bool).unwrap_or(false) {
+                if meta
+                    .get("interrupted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     overlay.interrupted = true;
                 }
             }
@@ -2087,7 +2114,8 @@ fn infer_exec_class(tool_name: &str) -> ExecClass {
 }
 
 fn parse_exec_status(raw: Option<&str>) -> ExecStatus {
-    raw.and_then(ExecStatus::parse).unwrap_or(ExecStatus::Intent)
+    raw.and_then(ExecStatus::parse)
+        .unwrap_or(ExecStatus::Intent)
 }
 
 fn synthesize_tool_ui_details(
@@ -2409,10 +2437,11 @@ mod tests {
         assert!(matches!(intent, Some(ClientIntent::CheckoutBranch { .. })));
         assert_eq!(st.nodes.len(), node_count_before);
         assert_eq!(st.active_branch_id(), Some("exp"));
-        assert!(st
-            .toast
-            .as_ref()
-            .is_some_and(|t| t.text.contains("Nothing was rerun")));
+        assert!(
+            st.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Nothing was rerun"))
+        );
     }
 
     #[test]
@@ -2597,7 +2626,9 @@ mod tests {
         });
         assert_eq!(st.active_branch().and_then(|b| b.head_node_id), Some(2));
         assert_eq!(
-            st.active_runs.get("main").map(|r| r.streaming_reasoning.as_str()),
+            st.active_runs
+                .get("main")
+                .map(|r| r.streaming_reasoning.as_str()),
             Some("")
         );
 
@@ -2630,7 +2661,10 @@ mod tests {
             approvals: Vec::new(),
             plugins: Vec::new(),
         });
-        assert_eq!(st.active_runs.get("main").map(|r| r.phase), Some(RunPhase::Running));
+        assert_eq!(
+            st.active_runs.get("main").map(|r| r.phase),
+            Some(RunPhase::Running)
+        );
 
         st.apply_server_event(ServerEventEnvelope {
             seq: 2,
@@ -2648,7 +2682,9 @@ mod tests {
             },
         });
         assert_eq!(
-            st.execs.get(&10).map(|o| (o.record.status, o.needs_approval)),
+            st.execs
+                .get(&10)
+                .map(|o| (o.record.status, o.needs_approval)),
             Some((ExecStatus::Awaiting, true))
         );
 
@@ -2664,7 +2700,9 @@ mod tests {
             },
         });
         assert_eq!(
-            st.execs.get(&10).map(|o| (o.record.status, o.is_error, o.needs_approval)),
+            st.execs
+                .get(&10)
+                .map(|o| (o.record.status, o.is_error, o.needs_approval)),
             Some((ExecStatus::Denied, true, false))
         );
 
@@ -2775,7 +2813,10 @@ mod tests {
             Some("write")
         );
         assert_eq!(
-            st.execs.get(&2).and_then(|o| o.ui_details.get("path")).and_then(Value::as_str),
+            st.execs
+                .get(&2)
+                .and_then(|o| o.ui_details.get("path"))
+                .and_then(Value::as_str),
             Some("note.txt")
         );
         assert!(st.execs.get(&2).is_some_and(|o| o.needs_approval));
@@ -2793,8 +2834,8 @@ mod tests {
                 "phase": "done"
             }
         });
-        let env: Envelope = serde_json::from_value(raw_env)
-            .unwrap_or_else(|e| panic!("deserialize envelope: {e}"));
+        let env: Envelope =
+            serde_json::from_value(raw_env).unwrap_or_else(|e| panic!("deserialize envelope: {e}"));
         st.apply_server_event(ServerEventEnvelope {
             seq: env.seq.unwrap_or(0),
             event: env.ev,
@@ -2901,13 +2942,22 @@ mod tests {
         let Some(ov) = st.execs.get(&2) else {
             panic!("missing exec overlay for call node 2");
         };
-        assert_eq!(ov.ui_details.get("stdout").and_then(Value::as_str), Some(""));
+        assert_eq!(
+            ov.ui_details.get("stdout").and_then(Value::as_str),
+            Some("")
+        );
         assert_eq!(
             ov.ui_details.get("stderr").and_then(Value::as_str),
             Some("boom")
         );
-        assert_eq!(ov.ui_details.get("exit_code").and_then(Value::as_i64), Some(2));
-        assert_eq!(ov.ui_details.get("ok").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            ov.ui_details.get("exit_code").and_then(Value::as_i64),
+            Some(2)
+        );
+        assert_eq!(
+            ov.ui_details.get("ok").and_then(Value::as_bool),
+            Some(false)
+        );
         assert_eq!(
             ov.ui_details.get("has_stderr").and_then(Value::as_bool),
             Some(true)

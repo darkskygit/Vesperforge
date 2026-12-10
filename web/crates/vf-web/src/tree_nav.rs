@@ -43,7 +43,10 @@ pub fn build_tree_rows(state: &ClientState) -> Vec<TreeRowModel> {
 
     let mut children_map: BTreeMap<Option<i64>, Vec<i64>> = BTreeMap::new();
     for node in state.nodes.values() {
-        children_map.entry(node.parent_id).or_default().push(node.id);
+        children_map
+            .entry(node.parent_id)
+            .or_default()
+            .push(node.id);
     }
 
     let mut head_branches: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
@@ -166,7 +169,13 @@ pub fn render_tree_nav(
     );
 
     let fork_rect = Rect::new(header.x + header.w - 60.0, header.y + 5.0, 48.0, 22.0);
-    scene.stroke_rect(fork_rect, theme.color(mode, "sidebar-border"), 1.0, geom.radius_sm(), false);
+    scene.stroke_rect(
+        fork_rect,
+        theme.color(mode, "sidebar-border"),
+        1.0,
+        geom.radius_sm(),
+        false,
+    );
     scene.text(
         fork_rect.x + 10.0,
         fork_rect.y + 3.0,
@@ -193,9 +202,7 @@ pub fn render_tree_nav(
     }
 
     let sub_h = 26.0;
-    let active_branch_name = state
-        .active_branch()
-        .map_or("main", |b| b.name.as_str());
+    let active_branch_name = state.active_branch().map_or("main", |b| b.name.as_str());
     scene.text(
         bounds.x + 3.0 * u,
         bounds.y + 36.0,
@@ -245,12 +252,7 @@ pub fn render_tree_nav(
         return;
     }
 
-    let list_clip = Rect::new(
-        bounds.x,
-        y,
-        bounds.w,
-        (bounds.y + bounds.h - y).max(0.0),
-    );
+    let list_clip = Rect::new(bounds.x, y, bounds.w, (bounds.y + bounds.h - y).max(0.0));
     scene.push_clip(list_clip);
 
     for row in &rows {
@@ -411,6 +413,7 @@ fn summarize_node(node: &Node, state: &ClientState) -> String {
         NodeKind::Config => "config".to_owned(),
         NodeKind::Inject => "inject".to_owned(),
         NodeKind::Override => "override".to_owned(),
+        NodeKind::FileRollback => "file rollback".to_owned(),
         NodeKind::System => "system".to_owned(),
     }
 }
@@ -422,7 +425,13 @@ mod tests {
     use serde_json::json;
     use vf_harness_proto::tree::{Branch, SessionMeta};
 
-    fn make_node(id: i64, parent_id: Option<i64>, kind: NodeKind, call_node_id: Option<i64>, body: &str) -> Node {
+    fn make_node(
+        id: i64,
+        parent_id: Option<i64>,
+        kind: NodeKind,
+        call_node_id: Option<i64>,
+        body: &str,
+    ) -> Node {
         Node {
             id,
             session_uid: "s1".to_owned(),

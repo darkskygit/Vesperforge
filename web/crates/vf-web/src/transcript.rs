@@ -102,7 +102,15 @@ pub fn render_transcript(
             return (Vec::new(), bounds.h);
         }
         ConnectionStatus::LoadError { message } => {
-            render_load_error(col_x, bounds.y + 6.0 * u, col_w, message, theme, mode, scene);
+            render_load_error(
+                col_x,
+                bounds.y + 6.0 * u,
+                col_w,
+                message,
+                theme,
+                mode,
+                scene,
+            );
             return (Vec::new(), bounds.h);
         }
         _ => {}
@@ -243,8 +251,10 @@ fn build_timeline_items(state: &ClientState) -> Vec<TimelineItem> {
     let mut out = Vec::new();
     let mut seen_results = BTreeMap::<i64, &Node>::new();
     for node in &path {
-        if matches!(node.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
-            && let Some(call_id) = node.call_node_id
+        if matches!(
+            node.kind,
+            NodeKind::ToolResult | NodeKind::SkippedToolResult
+        ) && let Some(call_id) = node.call_node_id
         {
             seen_results.insert(call_id, *node);
         }
@@ -374,6 +384,12 @@ fn build_timeline_items(state: &ClientState) -> Vec<TimelineItem> {
                     label,
                 });
             }
+            NodeKind::FileRollback => {
+                out.push(TimelineItem::Divider {
+                    id: format!("rollback-{}", node.id),
+                    label: "Files rolled back".to_owned(),
+                });
+            }
             NodeKind::Override => {
                 let label = if node.body.is_empty() {
                     "Override applied".to_owned()
@@ -460,7 +476,10 @@ fn build_tool_entry(
             .get("ok")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if has_stderr && !ok && let Value::Object(map) = &mut local_state {
+        if has_stderr
+            && !ok
+            && let Value::Object(map) = &mut local_state
+        {
             map.insert("stream".to_owned(), json!("stderr"));
         }
     }
@@ -491,7 +510,8 @@ fn measure_timeline_item(
 
     match item {
         TimelineItem::User { node, .. } => {
-            let lines = measurer.wrap_lines(&node.body, (width - 4.0 * u).max(80.0), base.size, false);
+            let lines =
+                measurer.wrap_lines(&node.body, (width - 4.0 * u).max(80.0), base.size, false);
             24.0 + (lines.len().max(1) as f32) * base.line_height + 2.0 * u
         }
         TimelineItem::Reasoning { body, open, .. } => {
@@ -506,11 +526,15 @@ fn measure_timeline_item(
             let lines = measurer.wrap_lines(body, width, base.size, false);
             (lines.len().max(1) as f32) * base.line_height + 2.0 * u
         }
-        TimelineItem::ToolGroup { calls, parallel, .. } => {
+        TimelineItem::ToolGroup {
+            calls, parallel, ..
+        } => {
             let header_h = if *parallel { 28.0 } else { 0.0 };
             let mut total = header_h;
             for entry in calls {
-                total += measure_tool_entry(state, entry, width - 2.0 * u, slot_height, theme, measurer) + u;
+                total +=
+                    measure_tool_entry(state, entry, width - 2.0 * u, slot_height, theme, measurer)
+                        + u;
             }
             total + u
         }
@@ -568,9 +592,17 @@ fn measure_tool_entry(
     let sm_tm = type_metrics(geom.text_base, TypeStep::Sm);
 
     if entry.skipped {
-        return header_h + if entry.late_receipt_branch.is_some() { 48.0 } else { 28.0 };
+        return header_h
+            + if entry.late_receipt_branch.is_some() {
+                48.0
+            } else {
+                28.0
+            };
     }
-    if !matches!(entry.parallel_status, ParallelCallBranchStatus::SettledOnActive) {
+    if !matches!(
+        entry.parallel_status,
+        ParallelCallBranchStatus::SettledOnActive
+    ) {
         return header_h + 64.0;
     }
 
@@ -644,7 +676,12 @@ fn measure_tool_entry(
                     .wrap_lines(next_copy, (body_w - 96.0).max(60.0), sm_tm.size, false)
                     .len()
                     .max(1) as f32;
-                let mut h = base_tm.line_height + sm_tm.line_height + u + 24.0 + next_lines * sm_tm.line_height + u;
+                let mut h = base_tm.line_height
+                    + sm_tm.line_height
+                    + u
+                    + 24.0
+                    + next_lines * sm_tm.line_height
+                    + u;
                 if state.sandbox_details_open.contains(&entry.call_node.id) {
                     let full_diag = sandbox_failure_diag_text(*backend, message, &ov.ui_details);
                     let msg_lines = measurer
@@ -799,7 +836,8 @@ fn render_timeline_item(
                 payload: id.clone(),
             });
             if *open {
-                let lines = measurer.wrap_lines(body, (bounds.w - 4.0 * u).max(60.0), sm.size, false);
+                let lines =
+                    measurer.wrap_lines(body, (bounds.w - 4.0 * u).max(60.0), sm.size, false);
                 let tail_skip = if *streaming {
                     lines.len().saturating_sub(3)
                 } else {
@@ -890,7 +928,9 @@ fn render_timeline_item(
                 });
             }
         }
-        TimelineItem::ToolGroup { calls, parallel, .. } => {
+        TimelineItem::ToolGroup {
+            calls, parallel, ..
+        } => {
             let mut cy = bounds.y;
             if *parallel {
                 scene.stroke_rect(bounds, theme.color(mode, "border"), 1.0, geom.radius, false);
@@ -909,7 +949,14 @@ fn render_timeline_item(
                 cy += 26.0;
             }
             for entry in calls {
-                let eh = measure_tool_entry(state, entry, bounds.w - 2.0 * u, slot_height, theme, measurer);
+                let eh = measure_tool_entry(
+                    state,
+                    entry,
+                    bounds.w - 2.0 * u,
+                    slot_height,
+                    theme,
+                    measurer,
+                );
                 let card_rect = Rect::new(
                     bounds.x + if *parallel { u } else { 0.0 },
                     cy,
@@ -948,7 +995,12 @@ fn render_timeline_item(
                 1.0,
             );
             scene.fill_rect(
-                Rect::new(bounds.x + 12.0, bounds.y + 2.0, measurer.measure_width(label, xs.size, false) + 12.0, 18.0),
+                Rect::new(
+                    bounds.x + 12.0,
+                    bounds.y + 2.0,
+                    measurer.measure_width(label, xs.size, false) + 12.0,
+                    18.0,
+                ),
                 theme.color(mode, "background"),
                 0.0,
             );
@@ -1086,7 +1138,12 @@ fn render_tool_card(
     }
     if focused && focus_item == Some(CardFocusItem::Raw) {
         scene.stroke_rect(
-            Rect::new(raw_rect.x - 1.0, raw_rect.y - 1.0, raw_rect.w + 2.0, raw_rect.h + 2.0),
+            Rect::new(
+                raw_rect.x - 1.0,
+                raw_rect.y - 1.0,
+                raw_rect.w + 2.0,
+                raw_rect.h + 2.0,
+            ),
             theme.color(mode, "ring"),
             1.5,
             geom.radius_sm(),
@@ -1243,7 +1300,10 @@ fn render_tool_card(
         return;
     }
 
-    if !matches!(entry.parallel_status, ParallelCallBranchStatus::SettledOnActive) {
+    if !matches!(
+        entry.parallel_status,
+        ParallelCallBranchStatus::SettledOnActive
+    ) {
         render_unsettled_parallel_body(entry, body_rect, theme, mode, scene);
         return;
     }
@@ -1400,7 +1460,11 @@ fn render_raw_content_region(
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
 
     let Some(ov) = &entry.overlay else {
-        scene.fill_rect(content_rect, theme.color(mode, "code-background"), geom.radius);
+        scene.fill_rect(
+            content_rect,
+            theme.color(mode, "code-background"),
+            geom.radius,
+        );
         scene.text(
             content_rect.x + 2.0 * u,
             content_rect.y + u,
@@ -1595,7 +1659,11 @@ fn render_sandbox_denial_body(
     }
 
     let show_all = state.sandbox_all_denials_open.contains(&call_node_id);
-    let limit = if show_all { denials.len() } else { denials.len().min(5) };
+    let limit = if show_all {
+        denials.len()
+    } else {
+        denials.len().min(5)
+    };
     for d in denials.iter().take(limit) {
         let op_lbl = d.access.as_deref().unwrap_or_else(|| {
             if d.denied_op == "network" {
@@ -1782,7 +1850,11 @@ fn render_sandbox_denial_body(
             .collect();
         let code_h = (excerpts.len().max(1) as f32) * code_tm.line_height + 2.0 * u;
         let code_rect = Rect::new(content_rect.x, cy, content_rect.w, code_h);
-        scene.fill_rect(code_rect, theme.color(mode, "code-background"), geom.radius_sm());
+        scene.fill_rect(
+            code_rect,
+            theme.color(mode, "code-background"),
+            geom.radius_sm(),
+        );
         for (idx, line) in excerpts.iter().enumerate() {
             scene.text(
                 code_rect.x + 2.0 * u,
@@ -1888,7 +1960,8 @@ fn render_sandbox_failure_body(
         false,
         Some(88.0),
     );
-    let next_lines = measurer.wrap_lines(next_copy, (content_rect.w - 96.0).max(60.0), sm.size, false);
+    let next_lines =
+        measurer.wrap_lines(next_copy, (content_rect.w - 96.0).max(60.0), sm.size, false);
     for line in &next_lines {
         scene.text(
             content_rect.x + 96.0,
@@ -1908,10 +1981,19 @@ fn render_sandbox_failure_body(
     if state.sandbox_details_open.contains(&call_node_id) {
         cy += u;
         let full_diag = sandbox_failure_diag_text(backend, message, ui_details);
-        let lines = measurer.wrap_lines(&full_diag, (content_rect.w - 4.0 * u).max(60.0), code_tm.size, true);
+        let lines = measurer.wrap_lines(
+            &full_diag,
+            (content_rect.w - 4.0 * u).max(60.0),
+            code_tm.size,
+            true,
+        );
         let box_h = (lines.len().clamp(1, 8) as f32) * code_tm.line_height + 2.0 * u;
         let box_rect = Rect::new(content_rect.x, cy, content_rect.w, box_h);
-        scene.fill_rect(box_rect, theme.color(mode, "code-background"), geom.radius_sm());
+        scene.fill_rect(
+            box_rect,
+            theme.color(mode, "code-background"),
+            geom.radius_sm(),
+        );
         for (idx, line) in lines.iter().take(8).enumerate() {
             scene.text(
                 box_rect.x + 2.0 * u,
@@ -1941,7 +2023,10 @@ fn sandbox_failure_diag_text(
         && !pol.is_null()
     {
         let pol_str = serde_json::to_string_pretty(pol).unwrap_or_else(|_| pol.to_string());
-        format!("backend={}  {message}\npolicy: {pol_str}", backend.display_name())
+        format!(
+            "backend={}  {message}\npolicy: {pol_str}",
+            backend.display_name()
+        )
     } else {
         format!("backend={}  {message}", backend.display_name())
     }
@@ -2024,7 +2109,12 @@ fn render_card_host_footer(
         scene.fill_rect(allow_rect, theme.color(mode, "primary"), geom.radius_sm());
         if focused && focus_item == Some(CardFocusItem::AllowOnce) {
             scene.stroke_rect(
-                Rect::new(allow_rect.x - 1.0, allow_rect.y - 1.0, allow_rect.w + 2.0, allow_rect.h + 2.0),
+                Rect::new(
+                    allow_rect.x - 1.0,
+                    allow_rect.y - 1.0,
+                    allow_rect.w + 2.0,
+                    allow_rect.h + 2.0,
+                ),
                 theme.color(mode, "ring"),
                 1.5,
                 geom.radius_sm(),
@@ -2060,7 +2150,12 @@ fn render_card_host_footer(
         );
         if focused && focus_item == Some(CardFocusItem::Deny) {
             scene.stroke_rect(
-                Rect::new(deny_rect.x - 1.0, deny_rect.y - 1.0, deny_rect.w + 2.0, deny_rect.h + 2.0),
+                Rect::new(
+                    deny_rect.x - 1.0,
+                    deny_rect.y - 1.0,
+                    deny_rect.w + 2.0,
+                    deny_rect.h + 2.0,
+                ),
                 theme.color(mode, "ring"),
                 1.5,
                 geom.radius_sm(),
@@ -2104,7 +2199,13 @@ fn render_card_host_footer(
             false,
             Some((done_rect.x - footer_rect.x - 2.0 * u).max(80.0)),
         );
-        scene.stroke_rect(done_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
+        scene.stroke_rect(
+            done_rect,
+            theme.color(mode, "border"),
+            1.0,
+            geom.radius_sm(),
+            false,
+        );
         scene.text(
             done_rect.x + 6.0,
             done_rect.y + 4.0,
@@ -2125,7 +2226,13 @@ fn render_card_host_footer(
             payload: call_node_id.to_string(),
         });
 
-        scene.stroke_rect(rerun_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
+        scene.stroke_rect(
+            rerun_rect,
+            theme.color(mode, "border"),
+            1.0,
+            geom.radius_sm(),
+            false,
+        );
         scene.text(
             rerun_rect.x + 12.0,
             rerun_rect.y + 4.0,
@@ -2150,7 +2257,11 @@ fn render_card_host_footer(
 
     if let Some(sandbox) = &ov.sandbox_details {
         match sandbox {
-            SandboxUiDetails::PolicyDenied { policy, denials, grant } => {
+            SandboxUiDetails::PolicyDenied {
+                policy,
+                denials,
+                grant,
+            } => {
                 let can_elevate = grant_allows_elevation(policy, denials, grant.as_ref())
                     && ov.sandbox_decision != SandboxDecisionState::KeptDenied;
                 let mut rx = footer_rect.x + footer_rect.w;
@@ -2235,7 +2346,13 @@ fn render_card_host_footer(
                     .and_then(|b| state.active_runs.get(b))
                     .is_some_and(|r| r.phase == RunPhase::Running);
                 let rec_rect = Rect::new(footer_rect.x + footer_rect.w - 104.0, btn_y, 104.0, 24.0);
-                scene.stroke_rect(rec_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
+                scene.stroke_rect(
+                    rec_rect,
+                    theme.color(mode, "border"),
+                    1.0,
+                    geom.radius_sm(),
+                    false,
+                );
                 scene.text(
                     rec_rect.x + 10.0,
                     rec_rect.y + 4.0,
@@ -2264,7 +2381,11 @@ fn render_card_host_footer(
                 };
                 scene.fill_rect(
                     retry_rect,
-                    theme.color(mode, "secondary").with_alpha(if run_streaming { 0.5 } else { 1.0 }),
+                    theme.color(mode, "secondary").with_alpha(if run_streaming {
+                        0.5
+                    } else {
+                        1.0
+                    }),
                     geom.radius_sm(),
                 );
                 scene.text(
@@ -2383,7 +2504,9 @@ fn render_unsettled_parallel_body(
             branch_name,
             duration_ms,
         } => {
-            let dur = duration_ms.map_or(String::new(), |ms| format!(", done in {:.1} s", ms as f64 / 1000.0));
+            let dur = duration_ms.map_or(String::new(), |ms| {
+                format!(", done in {:.1} s", ms as f64 / 1000.0)
+            });
             scene.text(
                 bounds.x,
                 bounds.y,
@@ -2489,7 +2612,14 @@ fn render_unsettled_parallel_body(
                 bounds.x,
                 bounds.y,
                 format!("{kind_word} on {branch_name}. Failed receipts are never adopted."),
-                theme.color(mode, if *denied { "status-denial" } else { "status-error" }),
+                theme.color(
+                    mode,
+                    if *denied {
+                        "status-denial"
+                    } else {
+                        "status-error"
+                    },
+                ),
                 sm.size,
                 sm.line_height,
                 false,
@@ -2522,11 +2652,7 @@ struct CapsuleSpec {
     left_rule: bool,
 }
 
-fn host_status_capsule(
-    entry: &ToolEntry,
-    theme: &ThemeTokenStore,
-    mode: ThemeMode,
-) -> CapsuleSpec {
+fn host_status_capsule(entry: &ToolEntry, theme: &ThemeTokenStore, mode: ThemeMode) -> CapsuleSpec {
     if entry.skipped {
         return CapsuleSpec {
             text: "(-) Skipped".to_owned(),
@@ -2535,7 +2661,10 @@ fn host_status_capsule(
             left_rule: false,
         };
     }
-    if !matches!(entry.parallel_status, ParallelCallBranchStatus::SettledOnActive) {
+    if !matches!(
+        entry.parallel_status,
+        ParallelCallBranchStatus::SettledOnActive
+    ) {
         return CapsuleSpec {
             text: "( ) Not run".to_owned(),
             color: theme.color(mode, "muted-foreground"),
@@ -2726,7 +2855,11 @@ fn render_load_error(
     scene: &mut SceneBuilder,
 ) {
     let rect = Rect::new(x, y, w, 96.0);
-    scene.fill_rect(rect, theme.color(mode, "card"), theme.geometry().radius_lg());
+    scene.fill_rect(
+        rect,
+        theme.color(mode, "card"),
+        theme.geometry().radius_lg(),
+    );
     scene.stroke_rect(
         rect,
         theme.color(mode, "status-error"),
@@ -2761,7 +2894,13 @@ fn render_load_error(
         Some(rect.w - 32.0),
     );
     let rec_rect = Rect::new(rect.x + 16.0, rect.y + 62.0, 112.0, 24.0);
-    scene.stroke_rect(rec_rect, theme.color(mode, "border"), 1.0, theme.geometry().radius_sm(), false);
+    scene.stroke_rect(
+        rec_rect,
+        theme.color(mode, "border"),
+        1.0,
+        theme.geometry().radius_sm(),
+        false,
+    );
     scene.text(
         rec_rect.x + 10.0,
         rec_rect.y + 3.0,
@@ -2932,9 +3071,11 @@ mod tests {
             &mut scene,
         );
         let frame = scene.finish();
-        assert!(frame
-            .commands
-            .iter()
-            .any(|c| matches!(c, DrawCommand::Text { text, .. } if text.contains("boom"))));
+        assert!(
+            frame
+                .commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::Text { text, .. } if text.contains("boom")))
+        );
     }
 }

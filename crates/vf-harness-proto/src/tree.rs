@@ -60,6 +60,7 @@ pub enum NodeKind {
     Config,
     Inject,
     Override,
+    FileRollback,
 }
 
 impl NodeKind {
@@ -79,6 +80,7 @@ impl NodeKind {
             Self::Config => "config",
             Self::Inject => "inject",
             Self::Override => "override",
+            Self::FileRollback => "file_rollback",
         }
     }
 
@@ -87,7 +89,7 @@ impl NodeKind {
         Self::ALL.iter().copied().find(|kind| kind.as_str() == name)
     }
 
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::System,
         Self::User,
         Self::Assistant,
@@ -101,6 +103,7 @@ impl NodeKind {
         Self::Config,
         Self::Inject,
         Self::Override,
+        Self::FileRollback,
     ];
 }
 

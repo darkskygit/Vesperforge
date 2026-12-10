@@ -819,6 +819,12 @@ impl SessionKernel {
                 to,
                 expected_rev,
             } => self.move_head(&addr, &op, to, expected_rev),
+            KernelCommand::SetStageLayout { .. } => Err(KernelError::Unsupported(
+                "stage layouts are not available in this build".to_owned(),
+            )),
+            KernelCommand::FileRollback { .. } => Err(KernelError::Unsupported(
+                "file rollback is not available in this build".to_owned(),
+            )),
             KernelCommand::Compact { .. } => Err(KernelError::Unsupported(
                 "compact is not available in this build".to_owned(),
             )),

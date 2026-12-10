@@ -209,6 +209,23 @@ Syntax colors are fixed per theme and are not part of the semantic token set. Ev
 | `status-warning` | `popover` | 4.5 | 5.49 | 6.28 |
 | `status-error` | `popover` | 4.5 | 5.48 | 6.31 |
 | `status-success` | `popover` | 4.5 | 5.47 | 6.25 |
+| `muted-foreground` | `accent` | 4.5 | 4.41 | 3.71 |
+| `muted-foreground` | `sidebar` | 4.5 | 4.92 | 5.66 |
+| `sidebar-foreground` | `sidebar` | 4.5 | 16.74 | 17.41 |
+| `status-warning` | `sidebar` | 4.5 | 5.25 | 7.13 |
+| `status-error` | `sidebar` | 4.5 | 5.24 | 7.17 |
+| `muted-foreground` | `background` | 4.5 | 5.14 | 5.53 |
+| `primary` | `surface-elevated` | 4.5 | 6.50 | 7.80 |
+| `secondary-foreground` | `secondary` | 4.5 | 15.89 | 13.63 |
+| `diff-add-foreground` | `surface-elevated` | 4.5 | 5.17 | 5.10 |
+| `diff-del-foreground` | `surface-elevated` | 4.5 | 5.31 | 4.95 |
+| `ring` | `sidebar` | 3.0 | 4.32 | 9.27 |
+| `ring` | `surface-elevated` | 3.0 | 4.52 | 7.80 |
+| `input` | `card` | 3.0 | 3.13 | 3.13 |
+| `input` | `sidebar` | 3.0 | 3.13 | 3.41 |
+| `foreground` at 60 percent | `surface-elevated` | 3.0 | 5.05 | 6.14 |
+
+The `muted-foreground` pair on `accent` fails the text threshold. Use `accent-foreground` on `accent`.
 
 `border` and `sidebar-border` are decorative dividers. Interactive boundaries use `input` and `ring`, which meet 3.0. In dark mode, checkboxes inside `surface-elevated` use `foreground` at 60 percent alpha for the 1 px outline because `input` alone reaches 2.87 there.
 
@@ -330,14 +347,62 @@ The table restates `validate_view_spec`. Y means legal, a dash means the validat
 | `text`, `badge`, `icon`, `button`, `toggle`, `progress` | Y | Y | Y | Y | Y |
 | `input`, `select` | Y | Y | Y | Y | - |
 | `markdown`, `code`, `diff`, `image` | Y | Y | Y | Y | - |
-| `host` Transcript, TreeNav | Y | - | - | - | - |
+| `host` Transcript, TreeNav, CompareTranscript | Y | - | - | - | - |
 | `host` Composer (at most one) | Y | - | - | - | - |
 | `host` ToolCardDefault, ToolCardRawOutput | Y | - | - | Y | - |
 | `surface` | Y | Y | - | Y | - |
 
+Within `stage.main`, each of Transcript, TreeNav, CompareTranscript, Composer and ToolCardDefault may appear at most once and may not appear inside a list.
+
 Inline bar slots are single row, 24 px high in the status bar and the tool card header, and 32 px in the stage header. The host truncates overflowing items from the end and shows a `+N` overflow menu.
 
 The default shell draws the tree view in `sidebar.right` as host chrome. A plugin can move the tree only by placing `Host(TreeNav)` in a `stage.main` layout, because the validator limits that handle to `stage.main`.
+
+### 6.3 Slot panels
+
+#### 6.3.1 Panel header and tabs
+
+`sidebar.left`, `sidebar.right` and `panel.bottom` hold host tabs and plugin tabs. Every slot uses the same header.
+
+```text
++-- sidebar.right ------------------------------------------------+
+| [V] Tree | Lint (!) | Coverage | +2 v        repo.check  [...] [<] |
++-----------------------------------------------------------------+
+| (content of the active tab)                                     |
+```
+
+| Part | Spec |
+|---|---|
+| Header | 32 px, `sidebar` fill, bottom 1 px `sidebar-border`, padding 0 2u. Tab list on the left, owner label and actions on the right. |
+| Tab | 32 px high, padding 0 3u, label `sm` weight 500. Inactive label `muted-foreground` (4.92 Light, 5.66 Dark on `sidebar`). Active label `sidebar-foreground` with a 2 px `sidebar-primary` underline. Hover `sidebar-foreground`. Focus 2 px `sidebar-ring`. Min width 64 px, max 160 px, label truncates at the end with the full title in a tooltip. |
+| Host tabs | First in the list, in fixed order (`sidebar.left`: Sessions. `sidebar.right`: Tree, unless the stage layout moved it). A host tab starts with the 12 px app mark. A plugin tab can never draw that mark. |
+| Plugin tabs | After the host tabs, ordered by plugin id, then by view id, so the order is stable across reloads. The manifest requires a nonempty `title` on every `[[view]]` entry. It reports `reserved_title` when the title equals Sessions, Tree, Chat, Compare, Inspector, Default, Focused transcript, Split compare or Workbench, regardless of case. |
+| Tab health | A degraded plugin tab shows a 12 px `(!)` icon in `status-warning` after the label (5.25 Light, 7.13 Dark on `sidebar`). An isolated one shows `(x)` in `status-error` (5.24 Light, 7.17 Dark). Needs trust shows `(?)` in `muted-foreground`. The icon also carries the word in the tooltip and the accessible name ("Lint, degraded"). |
+| Owner label | Right of the tabs: the plugin id of the active tab in `xs` `muted-foreground`, max 120 px with middle truncation. Click opens the health popover at that plugin (8.3.2). Host tabs show no owner label. |
+| Actions | `[...]` 24 px ghost: "Hide this panel", "Show hidden panels (N)", "Plugin details", "Copy plugin path". Collapse `[<]` (sidebar.left), `[>]` (sidebar.right), `[v]` (panel.bottom), 24 px ghost, same as `Mod+B`, `Mod+Alt+B`, ``Ctrl+` ``. |
+| Hidden panels | "Hide this panel" removes the tab for this workspace. The plugin keeps running. "Show hidden panels" lists them with a check to show again. A slot whose tabs are all hidden collapses like a slot with no tabs. |
+| Empty slot | A slot with no visible tab and no host tab takes 0 px. Its toggle key opens it with "No panels here. Plugins can add panels to this slot." in `sm` `muted-foreground`. |
+| Content | Each tab keeps its own scroll and local state while inactive. An inactive tab stays mounted only when it holds a `surface`, so its iframe does not reload. Other inactive tabs are not evaluated. |
+
+#### 6.3.2 Overflow
+
+| Rule | Spec |
+|---|---|
+| Fit | Tabs keep their natural width while they fit. When they do not, plugin tabs shrink to 96 px before any tab leaves the strip. |
+| Overflow menu | Tabs that still do not fit move into a `+N` menu button, 32 px high, label `sm` weight 500 `muted-foreground` with a 12 px chevron. The active tab is never inside the menu. Host tabs never move into it. |
+| Menu | `popover`, rows 28 px, each row: health icon, title `sm` `foreground`, plugin id `xs` `muted-foreground`. Max 8 visible rows then scroll. |
+| Pick from menu | The picked tab becomes active and takes the last visible position. The tab that was there moves into the menu. |
+| Health in the menu | When any tab inside the menu is degraded or isolated, the `+N` label carries the most severe icon of them. |
+
+#### 6.3.3 Narrow screens
+
+| Width | Behavior |
+|---|---|
+| Under 1180 px viewport | `sidebar.right` is a drawer (section 6.1). The drawer keeps the same header, with a close `[x]` in place of the collapse button. Width min(320, viewport width - 48). |
+| Under 860 px viewport | `sidebar.left` is a drawer too, same rules. |
+| Under 860 px viewport | `panel.bottom` becomes a bottom sheet: full width, 60 percent of the height below the bar, radius-lg on the top corners, a 4 by 32 px drag handle in `input` centered in the header. Drag down 80 px or `Esc` closes it. |
+| Drawers and sheets | `overlay` scrim, open over the stage, close with `Esc` or a scrim click. Focus moves into the header on open and returns on close. Only one drawer or sheet is open at a time. |
+| Tabs in a drawer | Same fit and overflow rules with the drawer width. |
 
 ## 7. Primitive specifications
 
@@ -457,13 +522,93 @@ Health popover:
 
 ### 8.3 Slot error boundary
 
-When one contribution fails to evaluate or render, only that slot falls back to its host default view and gains a folded strip:
+#### 8.3.1 Per slot fallback strip
+
+When one contribution fails to validate, evaluate or render, only that contribution falls back. The strip below sits at the top of the fallback, inside the slot.
 
 ```text
-+ ! repo.check view failed. Showing the default card.  [Details] [Raw] -+
+1 of 3   + (!) Lint from repo.check failed. Showing the default view.   * o o  [Details] [Plugin health] +
+2 of 3   + (!) Lint from repo.check failed again. One more failure isolates it.  * * o  [Details] [Plugin health] +
+3 of 3   + (x) repo.check is isolated after 3 failures. Its views are off.       * * *  [Plugin health] +
 ```
 
-The strip is 24 px, `status-warning` icon and text on `card`, with a 2 px left rule in `status-warning`. Expanded, it shows the diagnostic (stage, code, JSON pointer) in `code`. `stage.main` failure falls back to the built in layout and keeps the transcript scroll anchor and the composer draft.
+| Part | Spec |
+|---|---|
+| Geometry | 24 px, padding 0 2u, gap 2u, `card` fill, 2 px left rule in the state color, bottom 1 px `border`. Buttons 20 px ghost. |
+| Strike 1 and 2 | `(!)` icon and the first sentence `sm` weight 500 `status-warning` (5.25 Light, 6.55 Dark on `card`), rest `sm` `foreground`. Rule `status-warning`. |
+| Strike 3 (isolated) | `(x)` icon and text in `status-error` (5.24 Light, 6.59 Dark on `card`). Rule `status-error`. `Details` moves into the popover. Every slot of that plugin hash shows this strip in place of its content. |
+| Strike meter | Three 6 px dots, gap 1u. Filled dots in the state color, empty dots as a 1 px ring in `input` (3.13 Light, 3.13 Dark on `card`). Accessible name "2 of 3 failures". Tooltip "The plugin is isolated after 3 failures in a row." The meter is part of the `Plugin health` hit area. |
+| Counting | Strikes count consecutive failed render passes for one `(plugin_id, content_hash)`. One pass that fails in many instances counts once. The count resets to 0 only when the state is not `breaker_open` and the pass evaluated at least one instance of the plugin and none failed (`evaluated > 0` and `failed == 0`). A pass that evaluated nothing (hidden tabs, `breaker_open`, `needs_trust`, `rolled_back`) leaves the count as it is. |
+| Details | Expands the strip downward (160 ms) to show the diagnostic: stage, code, JSON pointer and message in `code`, plus "First failed 12:03, last 12:04". |
+| Text width | The plugin title truncates first, then the second sentence. Icon, meter and buttons never truncate. |
+| Slot without a host default | `sidebar.*` and `panel.bottom` tabs of a plugin have no default view. Below the strip the body shows "This panel is off until the plugin renders again." in `sm` `muted-foreground`. |
+| `stage.main` | Same strip in the place of the reload strip (section 8.4), 32 px high, with `Reset layout` before `Plugin health`. The stage shows the `default` template (14.8). |
+
+Nested and repeated failures:
+
+| Case | Rule |
+|---|---|
+| Nested in one plugin | The boundary is the outermost failing node of a contribution. One strip per contribution instance. Strips never stack inside one another. |
+| Nested across plugins | A contribution inside another plugin's view (a `render.tool` card inside a plugin stage layout) falls back alone. If the outer contribution then fails, its fallback replaces the subtree and the inner strip disappears with it. |
+| One plugin failing in many instances | In list slots (`render.node`, `render.tool`, `render.blob`, `composer.dock`) the first visible instance shows the full strip with "and 12 more" after the first sentence. The other instances show only a 16 px `(!)` icon in their card header in the state color, with the same tooltip and click target. |
+| Inline bar slots | `statusbar.items`, `topbar.items` and `tool.card.actions` have no room for a strip. A failed item becomes a 16 px icon button in the state color with the tooltip "<plugin_id> failed. Open plugin health." |
+| Several plugins in one panel slot | Each tab has its own strip. The tab icons of 6.3.1 show which tabs failed. |
+
+#### 8.3.2 Jump to plugin health
+
+| Action | Result |
+|---|---|
+| `Plugin health`, the strike meter, a failed inline icon, the owner label (6.3.1) | Opens the Ring 0 health popover (section 8.2) anchored on the capsule, scrolls to the row of that `(plugin_id, content_hash)`, and highlights it with an `accent` fill that fades out over 600 ms (none under reduced motion). Focus moves to the first action of the row: `Reset` for isolated, `Details` for rolled back, `Reload` for degraded. |
+| Popover already open | It scrolls and highlights without closing. |
+| Row gone | When the plugin recovered before the click, the popover opens at the top with the toast "repo.check is healthy again." |
+| Close | `Esc` closes the popover and returns focus to the strip button that opened it. |
+
+#### 8.3.3 Data contract
+
+```json
+{"slot_panels": {
+  "sidebar.right": {
+    "open": true, "presentation": "docked", "size": 320, "active_tab": "repo.check/lint",
+    "tabs": [
+      {"tab_id": "host:tree", "owner": "host", "title": "Tree"},
+      {"tab_id": "repo.check/lint", "owner": "plugin", "plugin_id": "repo.check",
+       "content_hash": "3f9a1c2b...", "title": "Lint", "health": "degraded"},
+      {"tab_id": "cov.view/main", "owner": "plugin", "plugin_id": "cov.view",
+       "content_hash": "9d40e8a5...", "title": "Coverage", "health": "healthy"}],
+    "overflow": ["cov.view/main"], "hidden": []}},
+ "slot_fallbacks": [
+   {"slot": "sidebar.right", "tab_id": "repo.check/lint", "plugin_id": "repo.check",
+    "content_hash": "3f9a1c2b...", "strikes": 2, "max_strikes": 3, "state": "degraded",
+    "more_instances": 0,
+    "diagnostic": {"stage": "eval", "code": "eval_limit", "message": "max_ops exceeded",
+                   "pointer": "/root/children/2"},
+    "first_ms": 1796940180000, "last_ms": 1796940240000}]}
+```
+
+| Field | Values |
+|---|---|
+| `presentation` | `docked`, `drawer`, `sheet` |
+| `size` | Width in px for sidebars, height in px for `panel.bottom`, within the section 4 ranges |
+| `owner` | `host` or `plugin` |
+| `tab_id` | `host:<name>` for host tabs (`host:sessions`, `host:tree`), `<plugin_id>/<view_id>` for plugin tabs |
+| `health` | `healthy`, `degraded`, `rolled_back`, `needs_trust`, `breaker_open`, the wire names of `PluginHealthState`. The interface word for `breaker_open` is "isolated". |
+| `state` (fallback) | `degraded` or `breaker_open` |
+| `more_instances` | Count of other instances failing in the same pass (8.3.1 "and 12 more") |
+
+| Client action | Input |
+|---|---|
+| `select_slot_tab` | `{"slot", "tab_id"}` |
+| `hide_slot_tab`, `show_slot_tab` | `{"slot", "tab_id"}`, stored per workspace |
+| `toggle_slot` | `{"slot"}` |
+| `open_plugin_health` | `{"plugin_id", "content_hash"}` |
+| `toggle_fallback_details` | `{"slot", "tab_id"}` |
+
+| Key | Context | Action |
+|---|---|---|
+| `Left`, `Right` | Panel tab list | Move between tabs (section 7 `tabs`) |
+| `Home`, `End` | Panel tab list | First or last visible tab |
+| `Enter`, `Space` | `+N` button | Open the overflow menu |
+| `Mod+B`, `Mod+Alt+B`, ``Ctrl+` `` | Global | Toggle the slots |
 
 ### 8.4 Reload failed strip (last known good kept)
 
@@ -1185,7 +1330,7 @@ State machine:
 |---|---|---|
 | `Esc` | Stop the run on the active branch, close the top popover or choose the safe answer in a security dialog | Yes |
 | `Mod+Alt+S` | Toggle Safe mode | Yes |
-| `Mod+Enter` | Approve in an armed security dialog or focused approval card. Send in the composer. | Yes in dialogs |
+| `Mod+Enter` | Approve in an armed security dialog or focused approval card, send in the composer, or apply in the layout gallery or preview strip | Yes in security dialogs |
 | `Mod+K` | Command palette | No |
 | `Mod+P` | Session switcher | No |
 | `Mod+Shift+B` | Branch menu | No |
@@ -1196,6 +1341,9 @@ State machine:
 | `Mod+Up`, `Mod+Down` | Previous or next user turn | No |
 | `End` | Jump to latest | No |
 | `Mod+Z` | Undo the last head move (tree or transcript focus) | No |
+| `Mod+Alt+G` | Open the stage layout gallery | No |
+| `Mod+Alt+0` | Reset the stage layout to Default | Yes |
+| `z` | Roll back files to before the focused step | No |
 | `r` | Toggle Raw on the focused tool card | Yes, host owned |
 
 Plugin bindings that collide with a reserved key are dropped at load with a `keybinding_conflict` diagnostic naming both sources.
@@ -1204,13 +1352,13 @@ Plugin bindings that collide with a reserved key are dropped at load with a `key
 
 Each item gets a full specification in this document before its code starts.
 
-| Phase | Surface | Open questions to settle in the spec |
+| Phase | Surface | Design status |
 |---|---|---|
-| 1 | Dev mode bar | Placement under the Ring 0 bar, time remaining, which checks are relaxed, exit |
-| 1 | L4 slot panels | `sidebar.left`, `sidebar.right` and `panel.bottom` headers, tab overflow for several plugins in one slot, drawer behavior on narrow screens |
-| 1 | Per slot fallback strip | Final visuals for nested failures and repeated failures, link to the breaker state |
-| 2 | `stage.main` layout templates | Template gallery, preview before apply, moving host instances without losing scroll or draft, reset |
-| 2 | Controlled file rollback conflict dialog | Compare view for before and after images, choices per file, what happens to later edits |
+| 1 | Dev mode bar | Open. Specify placement, time remaining, relaxed checks and exit. |
+| 1 | L4 slot panels | Specified in section 6.3 |
+| 1 | Per slot fallback strip | Specified in section 8.3 |
+| 2 | `stage.main` layout templates | Specified in section 14 |
+| 2 | Controlled file rollback conflict dialog | Specified in section 15 |
 
 ## 13. Security dialogs and workspace plugin trust
 
@@ -1326,3 +1474,464 @@ Risk mapping (computed by the kernel from the manifest, the client only renders 
 | Click on the scrim | Ignored. A security dialog never closes from a stray click. |
 
 States: Default, Arming (approving button disabled with sweep), Armed, Applying (approving button shows a 12 px spinner and "Trusting", both buttons disabled, `Esc` still closes and cancels the reload), Error (reload stage error appears as a `status-error` line above the footer with the failed stage, no trust entry is written, the plugin stays in read-only preview, the footer offers "Close" and "Retry", and the capsule keeps Needs trust). `Esc` during Applying cancels the reload before stage 4, so it can never leave a persisted trust entry.
+
+## 14. `stage.main` layout templates (U3)
+
+### 14.1 Templates
+
+A template is a `ViewSpec` for `stage.main`. The host ships four built in templates. Plugins add more through `[[view]]` entries whose `spec.slot` is `{ slot = "stage_main" }`.
+
+| Template id | Title | Tree | Stage content |
+|---|---|---|---|
+| `default` | Default | `sidebar.right` (host tab) | One column: `Host(Transcript)` over `Host(Composer)`, content width at most 860 px. This is the shell of section 6.1. |
+| `focused` | Focused transcript | Hidden. `Mod+Shift+T` opens it as a drawer. | Same column as `default`. `sidebar.left`, `sidebar.right` and `panel.bottom` start closed. Their toggles still work. |
+| `split_compare` | Split compare | `sidebar.right` | Horizontal `split`, ratio 0.5. First pane: `Host(Transcript)` over `Host(Composer)`. Second pane: `Host(CompareTranscript)`, a read only transcript of another branch (14.6). |
+| `workbench` | Workbench | Moves into the stage | Three panes. `Host(TreeNav)` 280 px, then `Host(Transcript)` over `Host(Composer)`, then `Host(ToolCardDefault)` as an inspector 400 px wide that shows the focused tool call at full height (14.6). The host tree tab leaves `sidebar.right`. Plugin tabs stay there. |
+
+Eligibility. A template appears in the gallery only when `validate_view_spec` accepts it. It can be applied only when it passes the layout check, which the gallery, `SetStageLayout` and the renderer run with the same code:
+
+1. It holds exactly one `Host(Transcript)` and exactly one `Host(Composer)`.
+2. Neither of them nor any of their ancestors up to the root carries a `when`.
+3. Every ancestor of them is a `row`, `col` or `split`. They never sit inside `tabs`, `disclosure`, `list` or `scroll`, so no plugin state can hide the transcript or the composer.
+
+A template that fails the check stays in the gallery, disabled, with its reason (14.9 `ineligible_reason`). A plugin template is also disabled while its plugin is isolated, and hidden in Safe mode. Built in templates stay available in Safe mode because the host draws them.
+
+Scope. The saved choice is one value per workspace for the local user. Every session of that workspace uses it. Branch switches never change it.
+
+### 14.2 Entry points
+
+| Entry | Effect |
+|---|---|
+| Layout chip in the stage header row | Ghost chip, 24 px, left of `topbar.items` and right of the branch label: layout icon, then the effective template title, then a 12 px chevron. Label `sm` weight 500 `muted-foreground`, hover `foreground`. Click opens the gallery. When panes are folded (14.7) the chip reads "Workbench, compact". |
+| `Mod+Alt+G` | Opens the gallery. Not reserved. |
+| Command palette | "Change stage layout" opens the gallery. "Reset stage layout" resets. |
+| `Mod+Alt+0` | Reset to default. Reserved (section 11): the host handles it before any plugin keymap and it works while a plugin layout is broken. No dialog. A toast reads "Stage layout reset to Default." with an `Undo` action for 6 s. |
+| Fallback strip (8.3.1) of a failed stage layout | `Reset layout` button, same effect as `Mod+Alt+0`. |
+| `/recovery` | Section "Stage layouts" lists every workspace with a saved layout (workspace root, template title, plugin id). Each row has a "Reset" form and the section ends with "Reset all". Each form is a `POST` to `/recovery/stage-layout/reset` with the row id (or `all`) and a page nonce. No Wasm. The server refuses the request with 403 unless the nonce matches one it issued for this page (single use, 10 minutes) and the request is same origin: `Sec-Fetch-Site` is `same-origin` when present, otherwise `Origin` equals the harness origin. It never takes a path from the form. Success answers 303 to `/recovery`. |
+
+### 14.3 Gallery
+
+```text
+   +-- Stage layout ------------------------------------------------------------+
+   |  BUILT IN                                                                  |
+   |  +--------------+  +--------------+  +--------------+                      |
+   |  | [   T    ]   |  | [ T  ][ C ]  |  |[t][ T  ][ i ]|                      |
+   |  | [   c    ]   |  | [ c  ][   ]  |  |[ ][ c  ][   ]|                      |
+   |  +--------------+  +--------------+  +--------------+                      |
+   |  Default  Current   Split compare      Workbench                           |
+   |  Built in           Built in           Built in                            |
+   |  +--------------+                                                          |
+   |  | [   T    ]   |                                                          |
+   |  +--------------+                                                          |
+   |  Focused transcript                                                        |
+   |                                                                            |
+   |  FROM PLUGINS                                                              |
+   |  +--------------+  +--------------+                                        |
+   |  | [ T ][ p  ]  |  | [  p     ]   |                                        |
+   |  +--------------+  +--------------+                                        |
+   |  Review           Board                                                    |
+   |  repo.layouts 3f9a1c2   kanban.view 9d40e8a                                |
+   |                     (i) Needs a composer                                   |
+   |                                                                            |
+   |                                  [ Close ]  [ Preview ]  [ Apply  Mod+Enter ]
+   +----------------------------------------------------------------------------+
+```
+
+| Part | Spec |
+|---|---|
+| Surface | Normal dialog, not a security dialog. `surface-elevated`, radius-lg, width min(720, viewport width - 32), padding 6u, max height viewport height - 28 - 2 x 48 with the grid scrolling. Opens with the 200 ms dialog motion. `overlay` scrim from y = 28 px. Scrim click closes it. |
+| Title | "Stage layout", `lg` weight 600 `foreground`. |
+| Group label | "BUILT IN" and "FROM PLUGINS", `xs` weight 600 `muted-foreground` (5.14 Light, 4.76 Dark on `surface-elevated`), letter spacing 0.04em. The plugin group is absent when no plugin offers a template. |
+| Grid | Cards 208 px wide, gap 3u, 3 columns at the default width, fewer when the dialog is narrower. |
+| Card | Thumbnail 208 by 120, then 2u gap, then title `sm` weight 500 `foreground`, then source line `xs` `muted-foreground`: "Built in", or plugin id and the first 7 hex of `content_hash` in mono. The saved template carries a "Current" badge (`badge`, tone `accent`) after its title. |
+| Thumbnail | `muted` fill, radius `radius`, 1 px `border`, padding 2u. The host draws a schematic from the template tree without evaluating any expression: each `split` keeps its ratio, host widgets are blocks in `accent` fill with an `xs` label in `accent-foreground` (10.49 Light, 10.82 Dark), plugin nodes are blocks in `card` fill with a 1 px `border` and the `xs` label "Plugin view" in `muted-foreground`. A `surface` block shows "Canvas". Nothing from the plugin runs to draw a thumbnail. |
+| Selection | Selected card: 2 px `ring` outline with 2 px offset (4.52 Light, 7.80 Dark on `surface-elevated`). Hover: thumbnail fill 8 percent toward `foreground`. |
+| Disabled card | Thumbnail at 50 percent opacity. A reason line sits under the source line: info icon and the reason in `xs` `muted-foreground` ("Needs a composer", "Needs a transcript", "Can hide the chat", "Plugin is isolated", "Layout is invalid"). The text stays at full opacity. Not selectable for Preview or Apply. Focus still lands on it so the reason is read. |
+| Footer | `Close` (`secondary`), `Preview` (`secondary`), `Apply` (`primary` with the key hint "Mod+Enter" at 70 percent alpha, `xs`). Preview and Apply are disabled while the selected card is the current one or disabled. |
+| Keys | Arrow keys move the selection in the grid. `Enter` previews. `Mod+Enter` applies. `Esc` closes. `Tab` leaves the grid for the footer. Initial focus is the current card. |
+
+### 14.4 Preview
+
+Preview runs the selected template on the real stage before it is saved. The host moves the live widgets as in 14.5, so the user judges the real layout with the real session.
+
+```text
++ [layout] Previewing Workbench. Not saved yet.     [Back to gallery]  [Cancel]  [Apply  Mod+Enter] +
+```
+
+| Part | Spec |
+|---|---|
+| Strip | Top of `stage.main`, below the stage header row, above the reload strip of section 8.4 when both show. Height 32 px, padding 0 3u, `accent` fill, 2 px left rule `primary`, bottom 1 px `border`. Pushes the stage content down by its height. |
+| Text | Icon and "Previewing <title>." `sm` weight 500 `accent-foreground` (10.49 Light, 10.82 Dark). "Not saved yet." `sm` `accent-foreground`. Never `muted-foreground` on `accent` (4.41 Light, 3.71 Dark, fails). |
+| Buttons | 24 px. `Back to gallery` and `Cancel` ghost with `accent-foreground` label. `Apply` `primary`. |
+| Focus | On entry focus moves to `Apply`. `Esc` with focus in the strip cancels the preview. With focus elsewhere `Esc` keeps its reserved meaning (stop a run, close a popover). `Mod+Enter` with focus in the strip applies. |
+| Lifetime | Preview lives in the client only. No timer ends it. A page reload, a session switch or Safe mode ends it and shows the saved layout. Runs, sending and approvals keep working during preview. A security dialog opening during preview keeps the preview under the overlay. |
+| Cancel | Moves the widgets back to the saved layout with the same 14.5 contract. Focus returns to where it was before the gallery opened. |
+| Apply | Sends `set_stage_layout`. The strip shows a 12 px spinner and "Saving" until the harness confirms, then collapses (160 ms). On error the strip stays, turns to a 2 px `status-error` rule on `muted` with "Could not save the layout. It is still previewed." (`status-error` 4.98 Light, 5.96 Dark on `muted`) and `Retry`. |
+
+### 14.5 Moving host instances
+
+The host keeps one instance of each host widget per window: one transcript, one composer, one tree and one inspector. A layout change moves these instances to new frames. It never destroys or recreates them.
+
+| State | Rule |
+|---|---|
+| Composer DOM node | The `<textarea>` never leaves the document and is never reparented. Only its position and size change. So the draft, the caret, the selection, the undo stack and focus survive without copying. |
+| IME composition | While `isComposing` is true the host defers the move. It applies the layout on `compositionend`. `Mod+Alt+0` and Apply during composition wait the same way. |
+| Draft and attachments | The draft store of section 9.6 is keyed by session and branch, not by frame. Upload leases run in the background and are not tied to a frame, so an upload in flight keeps its progress ring and its lease. The "Queued" chip stays. |
+| Transcript scroll | Before the move the host records an anchor: the first node whose top is at or below the viewport top, and the offset in px from the viewport top to that node top. When the transcript follows the latest output it records "follow" instead. After the move it lays the transcript out at the new width and restores the anchor so that node top sits at the same offset. With "follow" it stays pinned to the end. Expanded cards, `[Raw]` toggles and reasoning folds keep their state because they live in the instance. |
+| Tree | The same anchor rule applies. Expanded turns and the selected row stay. |
+| Surfaces | `surface` iframes live in one fixed host layer and are never reparented, because moving an iframe in the DOM reloads it. A move only changes the iframe rect. While a security dialog is open the section 13 rules still hold: iframes stay `display: none` with the placeholder, and their `MessagePort` queue stays held and bounded at 64 messages. |
+| Popovers and menus | Close on move. Security dialogs and their queue are not affected. |
+| Focus | Focus inside a moved widget stays on the same element. Focus on a node that the new layout removes goes to the composer. |
+
+Transition:
+
+| Part | Spec |
+|---|---|
+| Host widgets | Each moved widget lays out at its final size on the first frame. Its clip rect then animates from the old frame to the new frame over 200 ms, ease out. Content is not relaid out per frame. |
+| New plugin panes | Show the skeleton, then fade in over 160 ms after their first successful evaluation. |
+| Removed panes | Fade out over 120 ms. |
+| Reduced motion | One frame swap, no animation. |
+| Skeleton | Only for plugin panes. Three bars of `sm` line height (18 px) in `muted` fill, radius-sm, widths 70, 90 and 50 percent, gap 2u, padding 3u. After 300 ms without a result an `xs` `muted-foreground` label "Loading <plugin_id>" appears under the bars. The label sits on the pane fill: 5.14 Light, 5.53 Dark on `background` and 4.92 Light, 5.20 Dark on `card`. A host widget never shows a skeleton because it moves live. |
+
+### 14.6 Host widgets used by the built in templates
+
+| Widget | Spec |
+|---|---|
+| `Host(CompareTranscript)` | Read only transcript of one other branch. Header 32 px: "Compare with" `sm` `muted-foreground`, then a `select` of branches from `PathSnapshot.branches` (active branch excluded). It reads the chosen branch with the existing read only `GET /v1/sessions/{session}/branches/{branch}` snapshot and never sends a command for it. After the select comes the divergence hint "3 ahead, 1 behind" in `xs` `muted-foreground`. Nodes shared with the active branch render folded as "12 shared steps" rows with the `tree-branch-ancestor` diamond. Tool cards are read only: no approval footer, no `Run here`, `[Raw]` works. `Enter` on a node checks out that branch (same as section 9.5). At most one per layout. Allowed only in `stage.main`. Default branch: the most recently active other branch. With no other branch it shows "No other branch to compare. Fork from the tree to create one." in `sm` `muted-foreground`. |
+| `Host(ToolCardDefault)` directly in `stage.main` | Inspector. It shows the tool card of the focused call (focused card in the transcript or selected call node in the tree) without the 16 line height cap of section 9.4. Header 32 px with the tool name and the `[Raw]` toggle. With no focused call it shows "Select a tool call to inspect it." in `sm` `muted-foreground`. Approval footers stay on the transcript card only, so there is one approving control per call. |
+
+### 14.7 Narrow stage
+
+The saved template never changes on a narrow screen. The host derives the effective layout from the stage width each frame.
+
+| Rule | Spec |
+|---|---|
+| Pane minimums | The pane that holds `Host(Composer)` needs 480 px. Every other pane needs 280 px. |
+| Folding | While the sum of pane minimums exceeds the stage width and more than one pane shows, the host folds the last pane in document order into a tab strip. Folded panes become tabs. The composer pane is never folded and is always the first tab, named "Chat". |
+| Tab strip | `tabs` primitive at the top of the stage, under the stage header row, 32 px. Tab names: "Chat", "Tree", "Compare", "Inspector", or the plugin view title. Selecting a folded tab shows that pane full width. The composer and its draft stay alive while hidden. |
+| Order of folding for `workbench` | Inspector folds first (stage under 1040 px), then the tree (stage under 760 px). |
+| `split_compare` | Compare folds under 760 px. |
+| Viewport under 640 px | Every template shows one pane at a time with the tab strip. |
+| Width changes | Folding and unfolding follow the 14.5 contract, so a window resize never loses scroll or draft. |
+
+### 14.8 Failure
+
+A plugin template that fails validation at load is disabled in the gallery. A plugin template that fails while it is the saved layout falls back to `default` for this window. A render pass that ends without a visible frame of at least 1 by 1 px for both the transcript and the composer counts as a failure too. The template shows the stage fallback strip (8.3.1) with `Reset layout` and `Plugin health`. The saved choice stays, so a fixed plugin hash brings the layout back after a successful reload. Each failure counts as one strike for that `(plugin_id, content_hash)`. At three strikes the template is isolated and disabled in the gallery.
+
+### 14.9 Data contract
+
+```json
+{"stage_layout": {
+  "saved": {"source": "plugin", "template_id": "review", "plugin_id": "repo.layouts",
+            "content_hash": "3f9a1c2b7e40d1aa..."},
+  "effective": {"source": "builtin", "template_id": "default", "folded_panes": [],
+                "fallback": {"plugin_id": "repo.layouts", "content_hash": "3f9a1c2b7e40d1aa...",
+                             "code": "eval_limit", "pointer": "/root/second"}},
+  "preview": null,
+  "templates": [
+    {"source": "builtin", "template_id": "default", "title": "Default", "eligible": true},
+    {"source": "builtin", "template_id": "workbench", "title": "Workbench", "eligible": true},
+    {"source": "plugin", "template_id": "board", "plugin_id": "kanban.view",
+     "content_hash": "9d40e8a5...", "title": "Board", "eligible": false,
+     "ineligible_reason": "missing_composer"}]}}
+```
+
+| Field | Values |
+|---|---|
+| `source` | `builtin` or `plugin`. |
+| `template_id` | Built in: `default`, `focused`, `split_compare`, `workbench`. Plugin: the `[[view]]` id. |
+| `saved` | The saved choice. `{"source": "builtin", "template_id": "default"}` after a reset. |
+| `effective` | What the stage shows now. `folded_panes` lists folded pane names in fold order: `tree`, `compare`, `inspector` or a plugin view id. `fallback` is null unless a plugin template failed. |
+| `preview` | Null, or the template reference being previewed. |
+| `ineligible_reason` | `missing_transcript`, `missing_composer`, `host_hidden` (a `when` or a forbidden container on the path to a host widget), `duplicate_host`, `plugin_isolated`, `invalid_view`. Present only when `eligible` is false. Safe mode hides plugin templates instead of disabling them. |
+
+| Client action | Input | Effect |
+|---|---|---|
+| `open_layout_gallery` | none | Opens 14.3. |
+| `preview_stage_layout` | template reference | Starts 14.4. |
+| `cancel_stage_layout_preview` | none | Ends 14.4 with the saved layout. |
+| `apply_stage_layout` | template reference | Sends `set_stage_layout`. |
+| `reset_stage_layout` | none | Sends `set_stage_layout` with the `default` reference. |
+
+| Kernel command | Input | Result |
+|---|---|---|
+| `KernelCommand::SetStageLayout` (`"type": "set_stage_layout"`) | `{"addr": {"session", "branch"}, "op", "layout": {"source", "template_id", "plugin_id", "content_hash"}}` | The kernel reads the workspace root of `addr.session`, normalizes it and stores the choice for that root. It never takes a path from the client. Returns the stored choice. `plugin_id` and `content_hash` are present only for `source: "plugin"`. A plugin reference whose hash is not loaded is refused with `layout_unknown`. A template that fails the layout check (14.1) is refused with `layout_ineligible`. The same `op` returns the first receipt. |
+
+`PathSnapshot` gains `stage_layout`, the saved choice of the session's workspace, so every session of that workspace reads the same value on load.
+
+| Size | Value |
+|---|---|
+| Stage header layout chip | 24 px high, max width 200 px, label truncates at the end |
+| Gallery card | 208 by 120 thumbnail, 3 columns, gap 3u |
+| Preview strip | 32 px |
+| Folded tab strip | 32 px |
+| Workbench panes | Tree 280 px, inspector 400 px, both drag resizable with the `split` divider, min 160 px |
+
+## 15. Controlled file rollback and conflict dialog
+
+### 15.1 What can roll back
+
+The kernel captures a before image and an after image for every `exec` of class `fs_write` (`edit`, `write`). It does not capture them for `shell`, `plugin` or `mcp` calls. A rollback restores files from these images only.
+
+A rollback has a range: an anchor node and a tip node on one path. It restores every file that `fs_write` calls in the range changed to its state at the anchor. For each file:
+
+| Image | Meaning |
+|---|---|
+| `before` | The before image of the earliest call in the range that touched the file. The restore target. Absent when a call in the range created the file. |
+| `after` | The after image of the latest call in the range that touched the file. What the agent left. Absent when a call in the range deleted the file. |
+| `current` | The file on disk, hashed by the kernel at preflight. Absent when the file does not exist now. |
+
+| Change | Meaning | Restore means |
+|---|---|---|
+| `modified` | Existed before and after | Write the before content |
+| `added` | Created in the range | Delete the file |
+| `deleted` | Deleted in the range | Recreate the file with the before content |
+
+| Status | Condition | Default choice |
+|---|---|---|
+| `clean` | `current` equals `after`, and every call after the first in the range found the file as the previous call left it | Restore before |
+| `conflict` | Any other case with a before image (15.4 conflict kinds) | Keep current |
+| `already_restored` | `current` equals `before` | None. Listed folded as "2 already match". |
+| `no_saved_copy` | The before image is missing (capture failed or the file exceeded the capture limit) | Keep current, locked |
+
+| Conflict kind | Condition | Shown as |
+|---|---|---|
+| `edited_after` | The file changed on disk after the last call in the range | "Changed after step 7" |
+| `edited_between` | Between two calls in the range the file changed outside them | "Changed between steps 3 and 5" |
+| `recreated` | `deleted` in the range, but the file exists now | "Created again after step 7" |
+| `removed` | `modified` or `added`, but the file is gone now | "Deleted after step 7" |
+
+Scope. A rollback touches only paths inside the normalized `workspace_root` of the session. An `fs_write` call that wrote outside it (after an allow once grant, section 10.3) is listed under `untracked` and never touched. A path under `default_denied_read_paths` is never read for compare and never written.
+
+The kernel computes the plan. The client renders it and never classifies files itself.
+
+### 15.2 Triggers
+
+| Trigger | Range |
+|---|---|
+| Tool card overflow `[...]` on an `edit` or `write` card: "Roll back files to before this step" | Anchor is the parent of the call node. Tip is the active head. |
+| `z` with a tool card or a tree node focused | Same as above for that node. On a user node the anchor is its parent. |
+| Tree node menu `[...]`: "Roll back files to before here" | Same. |
+| Toast after Move head (section 9.5) | When calls between the new head and the old tip changed files, the toast becomes "Head moved. 3 files changed after this point are still on disk. [Roll back files]". Anchor is the new head. Tip is the old tip. |
+| Command palette "Roll back files" | Uses the focused node, or asks for a node with the tree focused. |
+
+Every trigger opens the preflight first. No trigger writes a file.
+
+Blocked states. While any run of any session with the same normalized `workspace_root` is `running` or `parked`, the entries stay visible, disabled, with the tooltip "Stop the run first. A running tool can write the same files." A parked run counts because its approval can start a write at any time. When the range has no `fs_write` call, entries are hidden on that node and the toast shows no action.
+
+### 15.3 Rollback dialog
+
+The dialog is a Ring 0 security dialog and follows section 13 in full: layer from y = 28 px, iframes hidden, plugin input suspended, safe default focus, arm delay 500 ms, `Mod+Enter` only, no scrim close, focus trap and return. It writes to disk, so it gets the same protection as the other approvals.
+
+Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict it opens as the compare drawer (15.4).
+
+```text
+   +-- Roll back files? -------------------------------------------------------+
+   |  Restore 4 files to how they were before step 3.                          |
+   |                                                                           |
+   |  Range        6 steps, "Add a retry with backoff" to HEAD                 |
+   |  Restore      2 modified   1 added (delete)   1 deleted (recreate)        |
+   |  Conflicts    none                                                        |
+   |  Not tracked  1 shell command: cargo fmt                                  |
+   |                                                                           |
+   |  [x] M  src/net.rs                          +12 -40   Restore before      |
+   |  [x] M  src/lib.rs                           +1 -3    Restore before      |
+   |  [x] A  src/retry.rs                        -58       Delete              |
+   |  [x] D  tests/old_net.rs                    +31       Recreate            |
+   |  > 2 already match                                                        |
+   |                                                                           |
+   |  What happens                                                             |
+   |  Writes 4 files. Saves each file it overwrites first.                     |
+   |  The conversation stays. The 6 steps are marked Files rolled back.        |
+   |  Every branch shares this folder and sees these files.                    |
+   |  The shell command above is not undone.                                   |
+   |  The agent is told about this rollback in its next turn.                  |
+   |                                                                           |
+   |                              [ Cancel ]   [ Roll back 4 files  Mod+Enter ] |
+   +---------------------------------------------------------------------------+
+```
+
+| Part | Spec |
+|---|---|
+| Title | "Roll back files?" Queue counter as in section 13. |
+| Lead | `base` `foreground`: "Restore N files to how they were before step K." K is the step index of the anchor child in the transcript. |
+| Field grid | Section 13 grid. `Range`: step count and the summary of the first and last node. `Restore`: counts by change, with the word for what restore does. `Conflicts`: "none", or "2 files changed outside these steps" in `status-warning` (5.49 Light, 6.00 Dark on `surface-elevated`). `Not tracked`: shell, plugin and MCP calls in the range, by tool and summary, up to 3 then "+N". Row absent when there are none. |
+| File list | Rows 28 px. Checkbox 16 px (outline rule of section 10.3: `input` on Light at 3.27, `foreground` at 60 percent on Dark at 6.14). Change letter `M`, `A` or `D` in mono `xs` weight 600 `muted-foreground` in a 16 px column. Path mono `sm` `foreground`, middle truncated. Diff stat mono `xs`: added count in `diff-add-foreground`, removed count in `diff-del-foreground`, both on `surface-elevated` (see 3.5). Action word right aligned `sm` `muted-foreground`: "Restore before", "Delete", "Recreate", or "Keep current" when unchecked. Click on a row opens its diff inline below the row (unified `diff` primitive, current to before, max 240 px with scroll). |
+| Locked rows | `no_saved_copy`: checkbox disabled and unchecked, action word "No saved copy" with an info icon, tooltip "This file was not captured, so it cannot be restored." |
+| Folded rows | `already_restored` rows fold to "> N already match", `sm` `muted-foreground`. They need no write. |
+| Many files | Above 200 rows the list virtualizes. The body scrolls, the title and footer stay fixed (section 13). |
+| What happens | Section label `sm` weight 500 `foreground`. Lines `sm` `foreground`, built from the plan. Fixed sentences only, chosen by condition (15.6). |
+| Buttons | Safe: "Cancel", `secondary`. Approving: "Roll back N files", `primary`, with "Mod+Enter" at 70 percent alpha. N follows the checked rows. With N = 0 the button is disabled and reads "Nothing to roll back". |
+
+### 15.4 Compare drawer (with conflicts)
+
+```text
+   +-- Roll back files?  2 conflicts ------------------------------------------------------------ 1 of 1 --+
+   |  Restore 3 files to how they were before step 3.  2 files changed outside these steps.               |
+   +--------------------------------+---------------------------------------------------------------------+
+   | CONFLICTS                      |  src/net.rs                                    Changed after step 7  |
+   | (!) M src/net.rs        Keep   |  Before  step 3   1.8 KB  a41d0c9e  |  After  step 7  2.4 KB  71be04d9 |
+   | (!) A src/retry.rs      Keep   |  Now on disk  2.5 KB  3f9a1c2b, changed 2 min ago                     |
+   | READY                          |                                                                      |
+   | [x] M src/lib.rs     Restore   |  [ If restored ] [ Since the agent ] [ Agent's change ]               |
+   | [x] D tests/old.rs  Recreate   |  ------------------------------------------------------------------  |
+   | > 2 already match              |   41   fn fetch(url: &str) -> Result<Body> {                          |
+   |                                |   42 - let timeout = Duration::from_secs(5)                          |
+   |                                |   43 - with_retry(3, || get(url, timeout))                           |
+   |                                |   42 + get(url)                                                      |
+   |                                |                                                                      |
+   |                                |  (o) Keep current      Leave the file as it is now.                  |
+   |                                |  ( ) Restore before    Overwrite with the step 3 version.            |
+   |                                |                        The current version is saved first.           |
+   +--------------------------------+---------------------------------------------------------------------+
+   |  What happens  Writes 3 files. Keeps 1. Saves each overwritten file first.  [Details]                 |
+   |                                                       [ Cancel ]   [ Roll back 3 files  Mod+Enter ]   |
+   +------------------------------------------------------------------------------------------------------+
+```
+
+| Part | Spec |
+|---|---|
+| Surface | Same layer, scrim, padding and rules as section 13. Width min(1040, viewport width - 32). Height viewport height - 28 - 2 x 32. Title row and footer fixed. |
+| Header | Title "Roll back files?" plus "2 conflicts" in `sm` weight 500 `status-warning`. Lead line as in 15.3 with the conflict sentence in `status-warning`. |
+| File list | Left column 280 px, `card` fill, right 1 px `border`. Groups "CONFLICTS" first, then "READY", then folded "already match" and "No saved copy". Group labels as in 14.3. Rows 28 px: conflict rows carry a `status-warning` triangle and the choice word ("Keep" or "Restore") right aligned in `sm` `muted-foreground` (4.92 Light, 5.20 Dark on `card`). Selected row `accent` fill with `accent-foreground` text. Ready rows keep the checkbox of 15.3. |
+| Compare pane | Right side, `surface-elevated`, padding 3u. File path mono `base` weight 500 with the conflict kind right aligned in `sm` `status-warning`. |
+| Versions row | Three chips, 24 px, `secondary` fill, `secondary-foreground` text (15.89 Light, 13.63 Dark): "Before step K", "After step M", "Now on disk", each with size and the first 8 hex of the content hash in mono `xs`. An absent image reads "None" ("Now on disk  None" for a deleted file). Click on a chip copies its full hash. |
+| Diff tabs | `tabs` primitive. "If restored": `current` to `before`, the exact change the rollback writes. Default tab. "Since the agent": `after` to `current`, what changed outside the steps. "Agent's change": `before` to `after`, what the steps did. Each is the unified `diff` primitive. Side by side is not used in the drawer. |
+| Limits | Text diff for files up to 2 MB and 20,000 lines. Larger or binary files show "No text compare for this file." with the three sizes and hashes only. The choice still works. |
+| Choice | Radio group under the diff, 28 px rows, 16 px radio with the outline rule of the checkbox. Label `base` weight 500 `foreground`, consequence `sm` `muted-foreground` (5.14 Light, 4.76 Dark). The two options are in 15.5. |
+| Summary bar | Footer left: "What happens" plus one sentence with the counts. `Details` expands the full 15.6 sentence list above the footer (160 ms). |
+| Narrow | Under 900 px viewport the drawer fills the width minus 32 px. The file list takes the full width. Selecting a file replaces the list with the compare pane and a `Back` ghost button. |
+| Arm | The approving button arms 500 ms after open. Changing a choice does not re-arm it, because every overwrite is saved (15.5) and the kernel checks the choices against the plan on apply (15.6). |
+
+### 15.5 Choices per file
+
+Every file has exactly two choices.
+
+| Choice | Wire value | Effect on disk | Can be undone |
+|---|---|---|---|
+| Keep current | `keep_current` | Nothing. | Nothing to undo. |
+| Restore before | `restore_before` | Writes the before content, deletes an `added` file, or recreates a `deleted` file. The kernel first stores the current content (when it exists) as a blob in the rollback record. | Yes. `Undo rollback` on the record (15.6) restores the saved current content. |
+
+A third choice "Save conflict copy" (write the current content next to the file under a new name) was left out. The two choices above already lose nothing, because every overwritten version is kept in the record and can be restored or copied from it. A conflict copy would add untracked files to the workspace that the agent and the build then see. A user who wants both versions on disk uses `Restore before` and then "Save replaced version as" on the record.
+
+### 15.6 Apply, result and the record
+
+Preflight is a read. It holds the plan in harness memory for 10 minutes and returns `plan_fp`, which binds `session_uid`, `branch_id`, `anchor_node_id`, `tip_node_id`, the branch `head_node_id` at preflight, and for every file the path with its `before`, `after` and preflight `current` hashes. A plan is consumed by its first apply. An expired or unknown plan is refused with `plan_expired` and the dialog offers "Check again".
+
+Apply runs these steps in the kernel:
+
+1. It checks `plan_fp` and consumes the plan. It refuses the apply with `plan_mismatch` when a choice names a path outside the plan, when a `no_saved_copy` file has `restore_before`, or when the branch head moved since preflight.
+2. For each `restore_before` file it reads the file on disk and compares its hash with the preflight `current` hash. A file that differs gets the outcome `stale` and is not touched. For a file that matches, it stores the current content as a blob (`replaced_recipe`) when the file exists.
+3. In one `BEGIN IMMEDIATE` transaction it checks again that no run of the same normalized `workspace_root` is `running` or `parked` (else `run_active`), inserts the `file_rollback` node with the current `head_node_id` as its parent, moves the branch head to it with `cas_head`, and inserts one `file_rollback_file` row per planned file: `intent` for files to write, final rows for `kept` and `stale`. It emits `NodeCommitted` and `BranchMoved`, the same way `record_config` does. While a workspace has `intent` rows, `Prompt` for any session of that workspace is refused with `rollback_active`.
+4. Outside the transaction it writes each `intent` file. It walks from the workspace root to the parent directory with `O_NOFOLLOW` on every component and refuses a symbolic link anywhere on that path or at the target (`failed`, error `symlink`). It writes a temporary file in the same directory and renames it over the target, or unlinks an `added` file. Then it sets the row to `done` with its outcome and emits `FileRollbackSettled`. A failed write records the `failed` outcome and its error.
+5. Startup recovery (`recover_dead_runs`) sets `intent` rows of a dead owner to `unknown` in the same transaction that recovers its runs. The record card shows them as "unknown after a crash".
+
+The record moves the head forward by one node, the same as a config record. It never moves the head back, never removes nodes and never starts a run.
+
+The `file_rollback` node renders as a host card in the transcript:
+
+```text
++-- (o) Files rolled back  to before step 3 --------------------------- 12:04 ---+
+|  Restored 3   Kept 1   Not tracked 1                                           |
+|  M src/net.rs   restored      A src/retry.rs   kept (changed after step 7)     |
+|  D tests/old.rs recreated                                                      |
+|                               [Undo rollback]  [Save replaced version as] [...]|
++--------------------------------------------------------------------------------+
+```
+
+| Part | Spec |
+|---|---|
+| Capsule | Done: `(o)` in `status-success`, word "Files rolled back". Partial (any `stale` or `failed`): `(!)` in `status-warning`, word "Partly rolled back". |
+| Rows | One per file with its outcome word: `restored`, `deleted`, `recreated`, `kept`, `changed during review, not touched` (`status-warning`), `failed` with the error (`status-error`), `unknown after a crash` (`status-warning`). Rows come from `file_rollback_file`, which the snapshot carries for each record node. |
+| Undo rollback | Opens the same dialog with the reverse plan from the undo preflight: target is the saved current content, `after` is the restored content, `current` is hashed again. Conflicts are detected the same way. Undo appends its own `file_rollback` node. |
+| Save replaced version as | Lists the files that have a `saved_blob_hash` and downloads the chosen one from `GET /blob/{hash}`. The browser client never writes it into the workspace. |
+| Steps in the range | Their tool cards gain the badge "Files rolled back" (`badge`, tone `muted`) that links to the record. The steps, their results and the tree do not change. |
+| Model | The projector sends the record to the model as one short text block in the next request: the range and each file with its outcome. It is never sent while a run streams, because rollback is blocked during a run. |
+| Toast | "3 files rolled back. Undo in the transcript." with `Undo` for 6 s, same as the card button. |
+
+"What happens" sentences (15.3 and 15.4), each shown only when its condition holds:
+
+| Condition | Sentence |
+|---|---|
+| Always | "Writes N files. Saves each file it overwrites first." |
+| Any `keep_current` | "Keeps N files as they are now." |
+| Always | "The conversation stays. The K steps are marked Files rolled back." |
+| Always | "Every branch shares this folder and sees these files." |
+| Any not tracked call | "The shell command above is not undone." or "These N calls are not undone." |
+| Any `added` restored | "N files created in these steps are deleted." |
+| Always | "The agent is told about this rollback in its next turn." |
+
+### 15.7 States
+
+```text
+ IDLE --trigger--> PREFLIGHT --plan--> DIALOG --cancel / Esc / Enter--> IDLE
+                        |                 |
+                        | error           +--approve (armed)--> APPLYING --> DONE | PARTIAL
+                        v                                          |
+                   PREFLIGHT_FAILED                                +--Esc--> refused, apply is not cancellable
+```
+
+| State | Spec |
+|---|---|
+| Preflight | Spinner chip in the tool card or tree row: "Checking files". Under 300 ms no chip shows. The dialog opens when the plan arrives. |
+| Preflight failed | Toast in `status-error`: "Could not check the files: <message>." with `Retry`. |
+| Plan refused | `plan_expired`, `plan_mismatch`, `run_active` or `rollback_active` on apply: the dialog stays open, shows the reason as a `status-error` line above the footer and offers "Check again", which runs a new preflight. Nothing was written. |
+| Applying | Approving button shows a 12 px spinner and "Rolling back", both buttons disabled. `Esc` does nothing. Writes are short and each file is atomic, so a half cancelled apply is never offered. |
+| Done, Partial | Dialog closes. Focus goes to the record card. |
+
+### 15.8 Data contract
+
+```json
+{"kind": "file_rollback_plan",
+ "plan_id": "rbp_7c1e90ab", "plan_fp": "c2d40e81a7f93b55",
+ "range": {"anchor_node_id": 812, "tip_node_id": 845, "steps": 6, "first_step": 3},
+ "files": [
+   {"path": "src/net.rs", "change": "modified", "status": "conflict", "conflict": "edited_after",
+    "default_choice": "keep_current", "call_node_ids": [815, 830], "binary": false,
+    "before": {"hash": "a41d0c9e...", "bytes": 1843, "lines": 61},
+    "after": {"hash": "71be04d9...", "bytes": 2410, "lines": 79},
+    "current": {"hash": "3f9a1c2b...", "bytes": 2502, "lines": 82, "modified_ms": 1796940000000}},
+   {"path": "src/retry.rs", "change": "added", "status": "clean", "default_choice": "restore_before",
+    "call_node_ids": [818], "binary": false, "before": null,
+    "after": {"hash": "0b8e...", "bytes": 1520, "lines": 58},
+    "current": {"hash": "0b8e...", "bytes": 1520, "lines": 58, "modified_ms": 1796939000000}}],
+ "untracked": [{"call_node_id": 820, "tool": "bash", "summary": "cargo fmt"}],
+ "blocked": null}
+```
+
+| Field | Values |
+|---|---|
+| `change` | `modified`, `added`, `deleted` |
+| `status` | `clean`, `conflict`, `already_restored`, `no_saved_copy` |
+| `conflict` | `edited_after`, `edited_between`, `recreated`, `removed`. Present only when `status` is `conflict`. |
+| `default_choice` | `restore_before` or `keep_current`. Absent for `already_restored`. |
+| `before`, `after`, `current` | Image summary or null when the file does not exist in that version. |
+| `blocked` | Null, `run_active` or `no_tracked_files`. When set, `files` is empty and no dialog opens. |
+
+Reads are HTTP queries. They write nothing to `op_receipt` or `change_log`.
+
+| Read route | Query | Result |
+|---|---|---|
+| `GET /v1/sessions/{session}/branches/{branch}/rollback/preflight` | `anchor`, `tip` (node ids) | The plan above. |
+| `GET /v1/sessions/{session}/branches/{branch}/rollback/diff` | `plan`, `path`, `from`, `to` (each `before`, `after` or `current`) | An object with `lines` for the compare pane, or `{"too_large": true}`. |
+| `GET /v1/sessions/{session}/branches/{branch}/rollback/undo-preflight` | `record` (the `file_rollback` node id) | A plan in the same shape. |
+
+| Kernel command | Input | Result |
+|---|---|---|
+| `KernelCommand::FileRollback` (`"type": "file_rollback"`) | `{"addr": {"session", "branch"}, "op", "plan_id", "plan_fp", "choices": [{"path", "choice"}]}` | `{"record_node_id", "outcomes": [{"path", "outcome", "saved_blob_hash", "error"}]}`. `outcome` is `restored`, `deleted`, `recreated`, `kept`, `stale`, `failed` or `pending` (written after the reply, settled by `FileRollbackSettled`). `saved_blob_hash` is present when the kernel saved the replaced content. `error` is present only for `failed`. The same `op` returns the first receipt. |
+
+A diff line holds `kind` and `text`. A `context` line carries both `old_ln` and `new_ln`, an `add` line carries `new_ln`, and a `del` line carries `old_ln`.
+
+The `file_rollback` node `meta` holds `{"range", "plan_fp", "files": [{"path", "change", "choice", "saved_blob_hash"}]}`. The node is immutable. Outcomes live in `file_rollback_file`. Each projected row carries `node_id`, `path`, `state` and its outcome, if known. `FileRollbackSettled` carries `session_uid`, `branch_id`, `node_id` and `outcomes`.
+
+| Key | Context | Action |
+|---|---|---|
+| `z` | Focused tool card or tree node | Open rollback to before this step |
+| `Up`, `Down` | Drawer file list | Move between files |
+| `Space` | Ready row | Toggle restore |
+| `1`, `2` | Conflict file selected, focus not in a text field, no IME composition | Keep current, Restore before |
+| `Left`, `Right` | Diff tabs | Switch tab |
+| `Mod+Enter` | Dialog, armed | Roll back. Pointer click on the armed button does the same. |
+| `Enter`, `Space` | Focused approving button | Does not approve. Shows "Press Mod+Enter to confirm" for 2 s (section 13). Key repeat events are ignored. |
+| `Enter` | File row, diff tab or choice radio | Acts on that control: opens the file, picks the tab or the choice. It never cancels there, so a review is not lost to a stray key. |
+| `Esc`, `Enter` | Anywhere else outside the approving button | Cancel (section 13) |

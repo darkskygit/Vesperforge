@@ -35,6 +35,7 @@ text = "Review changed files"
 
 [[view]]
 id = "status"
+title = "Review"
 spec = { slot = { slot = "sidebar_right" }, root = { kind = "text", value = "Review" } }
 
 [[rule]]
@@ -128,6 +129,22 @@ fn static_diagnostics_identify_the_exact_declaration() {
     }
 }
 
+#[test]
+fn view_titles_are_required_and_reject_host_labels() {
+    for (title, message) in [
+        ("title = \"sPLit ComPaRe\"", Some("reserved_title")),
+        ("title = \"  \"", Some("empty_title")),
+        ("", None),
+    ] {
+        let manifest = DECLARATIVE.replace("title = \"Review\"", title);
+        let error = Manifest::parse(&manifest).unwrap_err();
+        assert_eq!(error.pointer, "/view/0/title");
+        if let Some(message) = message {
+            assert_eq!(error.message, message);
+        }
+    }
+}
+
 #[tokio::test]
 async fn preview_and_reload_publish_declarations_only_in_the_granted_workspace() {
     let workspace = TempDir::new().unwrap();
@@ -160,6 +177,7 @@ async fn preview_and_reload_publish_declarations_only_in_the_granted_workspace()
         ToolDecision::AskHuman
     );
     assert_eq!(preview.manifest.views[0].id, "status");
+    assert_eq!(preview.manifest.views[0].title, "Review");
     assert_eq!(preview.manifest.commands[0].name, "review");
 
     let error = registry
