@@ -46,8 +46,6 @@ impl StreamableTableBytes {
 pub(crate) const DEFAULT_PLE_CACHE_MIB: usize = 256;
 pub(crate) const DEFAULT_GLM_CACHE_MIB: usize = 64;
 pub(crate) const DEFAULT_LOW_WATERMARK_MIB: u64 = 20 * 1024;
-pub(crate) const BASE_SAFETY_HEADROOM_BYTES: u64 = 24 << 30;
-pub(crate) const STREAM_SAFETY_STEP_BYTES: u64 = 16 << 30;
 pub(crate) const PROBE_THROTTLE_NS: u64 = 50_000_000;
 
 const PARALLEL_TOKENS: usize = 32;
@@ -113,9 +111,11 @@ impl StreamMode {
     }
 }
 
-pub(crate) fn safety_headroom_bytes(streams: usize) -> u64 {
-    BASE_SAFETY_HEADROOM_BYTES
-        .saturating_add((streams.saturating_sub(1) as u64).saturating_mul(STREAM_SAFETY_STEP_BYTES))
+fn safety_headroom_bytes(streams: usize, recommended: u64) -> u64 {
+    let recommended = if recommended == 0 { 192 << 30 } else { recommended };
+    let base = (recommended / 8).clamp(8 << 30, 24 << 30);
+    let step = (recommended / 12).clamp(3 << 30, 16 << 30);
+    base.saturating_add((streams.saturating_sub(1) as u64).saturating_mul(step))
 }
 
 pub(crate) fn should_stream_at_load(
@@ -129,29 +129,44 @@ pub(crate) fn should_stream_at_load(
         StreamMode::Always => true,
         StreamMode::Never => false,
         StreamMode::Auto => {
-            let Some([_recommended, reclaimable_bytes, pressure, _override]) = limits else {
+            let Some([recommended, reclaimable_bytes, pressure, _override]) = limits else {
                 return false;
             };
-            let needed = backbone_bytes
-                .saturating_add(table_bytes)
-                .saturating_add(safety_headroom_bytes(streams));
-            reclaimable_bytes < needed || pressure > 1
+            let weights = backbone_bytes.saturating_add(table_bytes);
+            let headroom = safety_headroom_bytes(streams, recommended);
+            let ws_margin = (6u64 << 30)
+                .saturating_add((streams.saturating_sub(1) as u64).saturating_mul(2 << 30))
+                .min(headroom);
+            reclaimable_bytes < weights.saturating_add(headroom)
+                || ((1..(192 << 30)).contains(&recommended)
+                    && weights.saturating_add(ws_margin) > recommended)
+                || pressure > 1
         }
     }
 }
 
-/// Runtime low-watermark threshold in bytes (`VESPERFORGE_STREAM_LOW_WATERMARK_MIB`,
-/// default `20480` MiB = 20 GiB).
-pub(crate) fn low_watermark_bytes() -> u64 {
-    parse_low_watermark_bytes(std::env::var_os("VESPERFORGE_STREAM_LOW_WATERMARK_MIB").as_deref())
+/// Runtime low watermark in bytes. VESPERFORGE_STREAM_LOW_WATERMARK_MIB overrides
+/// the host-scaled default in MiB.
+pub(crate) fn low_watermark_bytes(recommended: u64) -> u64 {
+    parse_low_watermark_bytes(
+        std::env::var_os("VESPERFORGE_STREAM_LOW_WATERMARK_MIB").as_deref(),
+        recommended,
+    )
 }
 
-pub(crate) fn parse_low_watermark_bytes(value: Option<&OsStr>) -> u64 {
-    let mib = value
+fn default_low_watermark_bytes(recommended: u64) -> u64 {
+    if recommended == 0 {
+        DEFAULT_LOW_WATERMARK_MIB << 20
+    } else {
+        (recommended / 5).clamp(9 << 30, 20 << 30)
+    }
+}
+
+fn parse_low_watermark_bytes(value: Option<&OsStr>, recommended: u64) -> u64 {
+    value
         .and_then(OsStr::to_str)
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_LOW_WATERMARK_MIB);
-    mib.saturating_mul(1 << 20)
+        .map_or_else(|| default_low_watermark_bytes(recommended), |mib| mib.saturating_mul(1 << 20))
 }
 
 pub(crate) fn should_evict_at_runtime(
@@ -2649,6 +2664,79 @@ mod tests {
     }
 
     #[test]
+    fn load_policy_scales_across_working_sets_and_widths() {
+        let gib = 1_u64 << 30;
+        for (recommended, reclaimable, base, four, expected) in [
+            (48, 51, 8, 20, [[false, false], [false, false], [true, true]]),
+            (96, 100, 12, 36, [[false, false], [false, false], [false, true]]),
+            (192, 200, 24, 72, [[false, false], [false, false], [false, false]]),
+            (240, 240, 24, 72, [[false, false], [false, false], [false, false]]),
+        ] {
+            assert_eq!(safety_headroom_bytes(1, recommended * gib), base * gib);
+            assert_eq!(safety_headroom_bytes(4, recommended * gib), four * gib);
+            // Qwen4 oQ4, Qwen4 Q4_K_M and Flash-Next, respectively.
+            for ((backbone, table), streams_at_load) in [
+                ((10 * gib, 12 * gib), expected[0]),
+                ((18 * gib + 3 * gib / 5, 12 * gib), expected[1]),
+                ((42 * gib, 29 * gib), expected[2]),
+            ] {
+                for (width, stream) in [1, 4].into_iter().zip(streams_at_load) {
+                    assert_eq!(
+                        should_stream_at_load(StreamMode::Auto, backbone, table, width,
+                                              Some([recommended * gib, reclaimable * gib, 1, 0])),
+                        stream,
+                        "recommended={recommended} width={width} backbone={backbone} table={table}",
+                    );
+                }
+            }
+        }
+        // The same GGUF fits at width one with 50 GiB reclaimable.
+        for (width, stream) in [(1, false), (4, true)] {
+            assert_eq!(should_stream_at_load(StreamMode::Auto, 18 * gib + 3 * gib / 5,
+                                            12 * gib, width, Some([48 * gib, 50 * gib, 1, 0])),
+                       stream);
+        }
+        // Sufficient host RAM alone cannot make an oversized Metal working set fit.
+        assert!(should_stream_at_load(StreamMode::Auto, 35 * gib, 7 * gib + 1, 1,
+                                      Some([48 * gib, 60 * gib, 1, 0])));
+        assert!(!should_stream_at_load(StreamMode::Auto, 35 * gib, 7 * gib, 1,
+                                       Some([48 * gib, 60 * gib, 1, 0])));
+    }
+
+    #[test]
+    fn load_policy_preserves_headroom_for_large_and_unknown_working_sets() {
+        let gib = 1_u64 << 30;
+        for recommended in [0, 192 * gib, 240 * gib] {
+            for (width, reserve) in [(1, 24), (4, 72)] {
+                assert_eq!(safety_headroom_bytes(width, recommended), reserve * gib);
+                let needed = (187 + reserve) * gib;
+                for (available, streams) in [(needed - 1, true), (needed, false)] {
+                    assert_eq!(should_stream_at_load(
+                        StreamMode::Auto, 186 * gib, gib, width,
+                        Some([recommended, available, 1, 0]),
+                    ), streams);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn low_watermark_scales_and_explicit_mib_overrides_it() {
+        let gib = 1_u64 << 30;
+        for (recommended, expected) in [
+            (0, 20 * gib), (32, 9 * gib), (48, 48 * gib / 5), (96, 96 * gib / 5),
+            (192, 20 * gib), (240, 20 * gib),
+        ] {
+            let recommended = recommended * gib;
+            assert_eq!(default_low_watermark_bytes(recommended), expected);
+            assert_eq!(parse_low_watermark_bytes(None, recommended), expected);
+            assert_eq!(parse_low_watermark_bytes(Some(OsStr::new("bad")), recommended), expected);
+            assert_eq!(parse_low_watermark_bytes(Some(OsStr::new("0")), recommended), 0);
+            assert_eq!(parse_low_watermark_bytes(Some(OsStr::new("1024")), recommended), gib);
+        }
+    }
+
+    #[test]
     fn load_and_runtime_memory_policy_decisions() {
         let gib = |n: u64| n << 30;
         // Always and never ignore live limits.
@@ -2668,9 +2756,9 @@ mod tests {
         ));
 
         // Auto checks needed = backbone + table + 24 GiB + (streams - 1) * 16 GiB.
-        assert_eq!(safety_headroom_bytes(1), gib(24));
-        assert_eq!(safety_headroom_bytes(2), gib(40));
-        assert_eq!(safety_headroom_bytes(4), gib(72));
+        assert_eq!(safety_headroom_bytes(1, gib(196)), gib(24));
+        assert_eq!(safety_headroom_bytes(2, gib(196)), gib(40));
+        assert_eq!(safety_headroom_bytes(4, gib(196)), gib(72));
 
         // Qwen4 (18 GiB backbone + 12 GiB PLE + 24 GiB headroom = 54 GiB):
         // fits on 256 GiB idle host (200 GiB reclaimable), streams when co-located (40 GiB left).
@@ -2754,9 +2842,9 @@ mod tests {
         assert_eq!(parse_cache_limit_bytes(None, 256), 256 << 20);
         assert_eq!(parse_cache_limit_bytes(Some(OsStr::new("12")), 256), 12 << 20);
         assert_eq!(parse_cache_limit_bytes(Some(OsStr::new("0")), 256), 0);
-        assert_eq!(parse_low_watermark_bytes(None), 20 * (1 << 30));
+        assert_eq!(parse_low_watermark_bytes(None, 0), 20 * (1 << 30));
         assert_eq!(
-            parse_low_watermark_bytes(Some(OsStr::new("1024"))),
+            parse_low_watermark_bytes(Some(OsStr::new("1024")), 48 << 30),
             1024 << 20
         );
     }

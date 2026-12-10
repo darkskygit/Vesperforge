@@ -926,12 +926,6 @@ impl TextModel {
             ModelKind::Moss => unreachable!("MOSS has no text sessions"),
         };
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
-        let projected_tokens = pending
-            .iter()
-            .map(|p| p.cursor + rows)
-            .max()
-            .unwrap_or(0);
-        self.maybe_evict_resident_tables(false, projected_tokens)?;
         let mut layout = if order == CohortOrder::Fair {
             fair_cohort_layout(self.kind, &pending, rounds, rows, max_segment, self.is_flash_next())
         } else if self.kind == ModelKind::DeepSeek41 {
@@ -957,6 +951,19 @@ impl TextModel {
             // and ConeCohort lane identity stay aligned on every steady-state chunk.
             layout.sort_by_key(|&(lane, _)| sessions[lane].native.as_ptr() as usize);
         }
+        // On admission, account for the pending prompts as a cohort. Later calls
+        // only charge the new slabs needed by this dispatch.
+        let growth = if pending.iter().any(|p| p.cursor == 0) {
+            sessions.iter().zip(&pending)
+                .map(|(s, p)| s.projected_kv_growth(p.cursor, p.tokens.len()))
+                .sum()
+        } else {
+            layout.iter()
+                .map(|(lane, r)| sessions[*lane].projected_kv_growth(r.start, r.end))
+                .sum()
+        };
+        let projected_tokens = layout.iter().map(|(_, r)| r.end).max().unwrap_or(0);
+        self.maybe_evict_resident_tables(false, projected_tokens, growth)?;
         let segments: Vec<_> = layout.iter().map(|(lane, range)| {
             let p = pending[*lane];
             NativeCohortSegment {
@@ -1512,7 +1519,7 @@ impl TextModel {
             glm_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()),
-            low_watermark_bytes: engram_stream::low_watermark_bytes(),
+            low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: 0,
@@ -1817,7 +1824,7 @@ impl TextModel {
             glm_embedding: None,
             deepseek_engram: Some(engram),
             stream_mode: StreamMode::Always,
-            low_watermark_bytes: engram_stream::low_watermark_bytes(),
+            low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: 0,
@@ -2062,7 +2069,7 @@ impl TextModel {
             glm_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::from_env(env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref()),
-            low_watermark_bytes: engram_stream::low_watermark_bytes(),
+            low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: 0,
@@ -2640,10 +2647,12 @@ impl TextModel {
         &self,
         force_probe: bool,
         projected_tokens: usize,
+        projected_kv_growth: u64,
     ) -> Result<(), TextError> {
         self.probe_resident_tables(
             force_probe,
             projected_tokens,
+            projected_kv_growth,
             crate::bench_memory::live_memory_pressure,
             crate::bench_memory::live_metal_headroom,
         )
@@ -2653,6 +2662,7 @@ impl TextModel {
         &self,
         force_probe: bool,
         projected_tokens: usize,
+        projected_kv_growth: u64,
         memory_pressure: impl FnOnce() -> Option<(u64, u64)>,
         metal_headroom: impl FnOnce() -> Option<(u64, u64)>,
     ) -> Result<(), TextError> {
@@ -2668,6 +2678,7 @@ impl TextModel {
         let now_ns = engram_stream::monotonic_now_ns();
         let prev_ns = self.last_memory_probe_ns.load(Ordering::Relaxed);
         if !force_probe
+            && projected_kv_growth == 0
             && !bucket_grew
             && now_ns.saturating_sub(prev_ns) < engram_stream::PROBE_THROTTLE_NS
         {
@@ -2681,7 +2692,7 @@ impl TextModel {
             |(reclaimable, pressure)| {
                 engram_stream::should_evict_at_runtime(
                     if self.deepseek_engram.is_some() { StreamMode::Auto } else { self.stream_mode },
-                    reclaimable,
+                    reclaimable.saturating_sub(projected_kv_growth),
                     pressure,
                     self.low_watermark_bytes,
                 )
@@ -2690,9 +2701,10 @@ impl TextModel {
         let table_bytes = self.ple_tables.as_ref().map_or(0, |p| p.table_bytes())
             + self.glm_embedding.as_ref().map_or(0, |g| g.table_bytes());
         let metal_margin = table_bytes.clamp(8 << 30, 24 << 30);
-        let metal_tight = metal_headroom().is_some_and(
-            |(allocated, recommended)| allocated.saturating_add(metal_margin) > recommended,
-        );
+        let metal_tight = metal_headroom().is_some_and(|(allocated, recommended)| {
+            let projected_allocated = allocated.saturating_add(projected_kv_growth);
+            projected_allocated.saturating_add(metal_margin) > recommended
+        });
         if host_tight || metal_tight {
             let _ = self.evict_resident_tables()?;
         }
@@ -2951,6 +2963,7 @@ impl TextModel {
         let plan = lanes[0].0.plan;
         let mut inputs = Vec::with_capacity(lanes.len());
         let mut max_projected = 0usize;
+        let mut growth = 0;
         for (session, token) in lanes.iter() {
             if !std::ptr::eq(session.model, self) || !session.ready {
                 return Err(TextError::other("decode lanes must be ready sessions of one model".into()));
@@ -2965,13 +2978,13 @@ impl TextModel {
             session.next_position.checked_add(1)
                 .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
             max_projected = max_projected.max(session.consumed + 1);
+            growth += session.projected_kv_growth(session.consumed, session.consumed + 1);
             inputs.push(NativeDecodeLane {
                 session: session.native.as_ptr(),
                 token: *token,
                 position: session.next_position,
             });
         }
-        self.maybe_evict_resident_tables(false, max_projected)?;
         if let [(session, token)] = lanes {
             let health = health.map(|records| &mut records[0]);
             return if let Some(margins) = margins {
@@ -2983,6 +2996,7 @@ impl TextModel {
                 session.decode_greedy_observed(*token, health).map(|id| vec![id])
             };
         }
+        self.maybe_evict_resident_tables(false, max_projected, growth)?;
         let mut output = vec![0; lanes.len()];
         for (session, _) in lanes.iter_mut() {
             session.ready = false;
@@ -3050,13 +3064,11 @@ impl TextModel {
             .iter()
             .map(|(session, _, _, max_rows)| session.verify_rows(*max_rows))
             .collect::<Result<_, _>>()?;
-        let max_projected = lanes
-            .iter()
-            .zip(&rows)
-            .map(|((s, _, _, _), rows)| s.consumed + rows)
-            .max()
-            .unwrap_or(0);
-        self.maybe_evict_resident_tables(false, max_projected)?;
+        let (max_projected, growth) = lanes.iter().zip(&rows).fold((0, 0), |(max, bytes), ((s, _, _, _), rows)| {
+            let end = s.consumed + rows;
+            (max.max(end), bytes + s.projected_kv_growth(s.consumed, end))
+        });
+        self.maybe_evict_resident_tables(false, max_projected, growth)?;
         let inputs: Vec<_> = lanes.iter().zip(positions).zip(&rows).map(|(((session, token, draft, _), position), rows)| {
             NativeMtpLane {
                 session: session.native.as_ptr(),
@@ -3158,7 +3170,7 @@ impl TextModel {
                 self.max_context
             )));
         }
-        self.maybe_evict_resident_tables(true, context_len)?;
+        self.maybe_evict_resident_tables(true, 0, 0)?;
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_text_session_new_bounded(self.native.as_ptr(), context_len, &mut native, err, cap)
@@ -3167,6 +3179,7 @@ impl TextModel {
             model: self,
             native: NonNull::new(native).expect("successful native session creation"),
             context_len,
+            prior_kv_limit: Some(context_len),
             consumed: 0,
             next_position: 0,
             ready: false,
@@ -3183,7 +3196,7 @@ impl TextModel {
     /// Create a session bounded by the model's context window whose KV caches grow on demand
     /// instead of preallocating the full context upfront when `--max-tokens` is omitted.
     pub fn session_unbounded(&self) -> Result<TextSession<'_>, TextError> {
-        self.maybe_evict_resident_tables(true, 0)?;
+        self.maybe_evict_resident_tables(true, 0, 0)?;
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_text_session_new(self.native.as_ptr(), &mut native, err, cap)
@@ -3192,6 +3205,7 @@ impl TextModel {
             model: self,
             native: NonNull::new(native).expect("successful native session creation"),
             context_len: self.max_context,
+            prior_kv_limit: None,
             consumed: 0,
             next_position: 0,
             ready: false,
@@ -3364,6 +3378,7 @@ pub struct TextSession<'a> {
     model: &'a TextModel,
     native: NonNull<c_void>,
     context_len: usize,
+    prior_kv_limit: Option<usize>,
     consumed: usize,
     next_position: i32,
     ready: bool,
@@ -3875,6 +3890,11 @@ impl TextSession<'_> {
         native_call(|err, cap| unsafe {
             vf_text_session_set_context_limit(self.native.as_ptr(), context_len, self.consumed, err, cap)
         })?;
+        if self.consumed == 0 {
+            self.prior_kv_limit = self.prior_kv_limit.map(|_| context_len);
+        } else if self.prior_kv_limit.is_some_and(|limit| self.consumed > limit) {
+            self.prior_kv_limit = Some(self.context_len);
+        }
         self.context_len = context_len;
         Ok(())
     }
@@ -3942,8 +3962,7 @@ impl TextSession<'_> {
         let mut start = 0;
         while start < tokens.len() {
             let end = schedule.end(start, tokens.len());
-            self.model
-                .maybe_evict_resident_tables(false, self.consumed + end)?;
+            self.probe_kv_growth(self.consumed + start, self.consumed + end)?;
             let readout = if end == tokens.len() { Readout::Token(&mut token) } else { Readout::None };
             let remaining = tokens.len().saturating_sub(end).min(i32::MAX as usize) as i32;
             let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
@@ -4167,6 +4186,7 @@ impl TextSession<'_> {
         let (positions, next_position, _) =
             prompt_positions(tokens.len(), &[], self.model.spatial_merge_size)?;
         self.reset_prefill()?;
+        self.probe_kv_growth(0, restored)?;
         let pointers: Vec<*const u8> = blocks.iter().map(|block| block.as_ptr()).collect();
         let sizes: Vec<usize> = blocks.iter().map(|block| block.len()).collect();
         native_call(|err, cap| unsafe {
@@ -4208,6 +4228,20 @@ impl TextSession<'_> {
         })
     }
 
+    fn projected_kv_growth(&self, current: usize, projected: usize) -> u64 {
+        let limits = self.prior_kv_limit.map(|old| {
+            let allocated_limit = if current <= old { old } else { self.context_len };
+            (allocated_limit, self.context_len)
+        });
+        projected_kv_growth(self.model.kind, current, projected, limits, self.mtp)
+    }
+
+    fn probe_kv_growth(&self, current: usize, projected: usize) -> Result<(), TextError> {
+        self.model.maybe_evict_resident_tables(
+            false, projected, self.projected_kv_growth(current, projected),
+        )
+    }
+
     /// Whether the next decode step fits the session's cache buffers.
     fn decode_room(&self) -> bool {
         // SAFETY: The native handle stays valid for the life of the session.
@@ -4242,7 +4276,7 @@ impl TextSession<'_> {
         let mut p = self.pending_prefill.take()
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?;
         let end = p.schedule.end(p.cursor, p.tokens.len());
-        if let Err(err) = self.model.maybe_evict_resident_tables(false, end) {
+        if let Err(err) = self.probe_kv_growth(p.cursor, end) {
             self.pending_prefill = Some(p);
             return Err(err);
         }
@@ -4287,7 +4321,10 @@ impl TextSession<'_> {
         self.ready = false;
         self.pending_prefill = None;
         self.savepoints.clear();
-        native_call(|err, cap| unsafe { vf_text_session_reset(self.native.as_ptr(), err, cap) })
+        native_call(|err, cap| unsafe { vf_text_session_reset(self.native.as_ptr(), err, cap) })?;
+        self.consumed = 0;
+        self.prior_kv_limit = self.prior_kv_limit.map(|_| self.context_len);
+        Ok(())
     }
 
     fn prefill_schedule(&self) -> PrefillChunks {
@@ -4328,7 +4365,7 @@ impl TextSession<'_> {
             }
             let start = self.pending_prefill.take().map_or(0, |p| p.cursor);
             let mut output = self.output();
-            self.model.maybe_evict_resident_tables(false, token_ids.len())?;
+            self.probe_kv_growth(start, token_ids.len())?;
             let mode = self.prefill_schedule().forward_mode(token_ids.len(), false);
             if let Err(err) = self.forward(
                 &token_ids[start..],
@@ -4361,7 +4398,7 @@ impl TextSession<'_> {
         let mut start = 0;
         while start < token_ids.len() {
             let end = schedule.end(start, token_ids.len());
-            self.model.maybe_evict_resident_tables(false, end)?;
+            self.probe_kv_growth(start, end)?;
             let chunk = &token_ids[start..end];
             let native_spans: Vec<_> = spans
                 .iter()
@@ -4492,8 +4529,7 @@ impl TextSession<'_> {
             return Err(TextError::other("prefill is required before decode".into()));
         }
         self.check_ids(&[token_id], self.consumed)?;
-        self.model
-            .maybe_evict_resident_tables(false, self.consumed + 1)?;
+        self.probe_kv_growth(self.consumed, self.consumed + 1)?;
         self.ready = false;
         self.forward_observed(
             &[token_id],
@@ -4588,8 +4624,7 @@ impl TextSession<'_> {
         }
         let rows = self.verify_rows(max_rows)?;
         self.check_ids(&[token, draft], self.consumed)?;
-        self.model
-            .maybe_evict_resident_tables(false, self.consumed + rows)?;
+        self.probe_kv_growth(self.consumed, self.consumed + rows)?;
         let mut step = NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 };
         if self.model.kind == ModelKind::Bailing {
             if !self.plan.for_decode().is_exact() {
@@ -4700,7 +4735,7 @@ impl TextSession<'_> {
         self.check_ids(&[token], self.consumed)?;
         let native_cap = if matches!(self.model.kind, ModelKind::Inkling2 | ModelKind::Ernie55) { 8 } else { 6 };
         let cap = max_emit.min(self.context_left()).min(native_cap);
-        self.model.maybe_evict_resident_tables(false, self.consumed + cap)?;
+        self.probe_kv_growth(self.consumed, self.consumed + cap)?;
         let mut tokens = [0u32; 8];
         let mut count = 0usize;
         self.ready = false;
@@ -5676,6 +5711,56 @@ pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
         return Err(TextError::other("The --glm-wired-gib option requires a GLM-5.3 checkpoint".into()));
     }
     indexed_checkpoint_bytes(path)
+}
+
+fn recommended_working_set() -> u64 {
+    crate::bench_memory::wired_limits().map_or(0, |limits| limits[0])
+}
+
+// Use the capacity guaranteed by the initialized rows. A prior resize may have reserved more.
+fn projected_kv_growth(
+    kind: ModelKind,
+    current: usize,
+    projected: usize,
+    limits: Option<(usize, usize)>,
+    mtp: bool,
+) -> u64 {
+    let (old_limit, limit) = limits.unwrap_or((usize::MAX, usize::MAX));
+    let rounded = |end: usize| match end {
+        0 => 0,
+        1..=65536 => end.max(256).next_power_of_two(),
+        _ => end.next_multiple_of(65536),
+    };
+    let growth = |old: usize, end: usize, old_limit: usize, limit: usize| {
+        let held = rounded(old).min(old_limit);
+        let wanted = if limit < usize::MAX && end >= limit.div_ceil(2) { limit } else { rounded(end).min(limit) };
+        if end <= held { 0 } else { wanted.saturating_sub(held) as u64 }
+    };
+    let rows = growth(current, projected, old_limit, limit);
+    let mtp = u64::from(mtp);
+    match kind {
+        ModelKind::Qwen4Moe35B | ModelKind::FlashNext => {
+            let layers = if kind == ModelKind::Qwen4Moe35B { 10 } else { 12 };
+            // The QSA bank reserves one 128-wide BF16 key per four tokens.
+            let blocks = if limit == usize::MAX {
+                let bank = |end: usize| (end / 4).next_multiple_of(256);
+                bank(projected).saturating_sub(bank(current))
+            } else if current < 4 && projected >= 4 {
+                limit.div_ceil(4)
+            } else if old_limit < limit && current <= old_limit && projected > old_limit {
+                limit.div_ceil(4).saturating_sub(old_limit.div_ceil(4))
+            } else {
+                0
+            } as u64;
+            (layers + mtp) * (rows * (2 * 256 * 2 * 2) + blocks * 128 * 2)
+        }
+        ModelKind::Qwen27 => rows * (16 + mtp) * (4 * 256 * 2 * 2),
+        ModelKind::Glm53 => {
+            let pools = growth(current / 4, projected / 4, old_limit.div_ceil(4), limit.div_ceil(4));
+            (11 + mtp) * (rows * 512 * 2 + pools * 128 * 2)
+        }
+        _ => 0,
+    }
 }
 
 fn kv_capacity_bucket(end: usize) -> u64 {
@@ -7438,6 +7523,76 @@ mod tests {
     }
 
     #[test]
+    fn probe_resident_projects_kv_growth_before_either_limit_is_crossed() {
+        let gib = 1_u64 << 30;
+        let checkpoint = TableCheckpoint::new("projected-eviction");
+        for (tokens, width, evict) in [(8192, 1, false), (8192, 4, false),
+                                       (32768, 1, false), (32768, 4, false),
+                                       (131072, 1, false), (131072, 4, true)] {
+            let growth = projected_kv_growth(ModelKind::Qwen4Moe35B, 0, tokens, Some((tokens, tokens)), false) * width;
+            for (host, metal) in [(Some((18 * gib, 1)), None), (None, Some((33 * gib, 48 * gib)))] {
+                let mut model = ple_stream_model(&checkpoint, checkpoint.pin(), false);
+                model.low_watermark_bytes = 48 * gib / 5;
+                // Throttling may skip a normal poll, but must inspect a pending allocation.
+                model.last_memory_probe_ns.store(u64::MAX, Ordering::Relaxed);
+                model.last_kv_probe_bucket.store(u64::MAX, Ordering::Relaxed);
+                model.probe_resident_tables(false, tokens, growth, || host, || metal).unwrap();
+                assert_eq!(model.resident_tables_evicted.load(Ordering::Acquire), evict,
+                           "tokens={tokens} width={width} host={host:?} metal={metal:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn probe_resident_charges_only_new_slabs_with_family_geometry() {
+        for (kind, bytes, index_bytes) in [
+            (ModelKind::Qwen4Moe35B, 10 * 2048, 10 * 64),
+            (ModelKind::FlashNext, 12 * 2048, 12 * 64),
+            (ModelKind::Qwen27, 16 * 4096, 0),
+            (ModelKind::Glm53, 11 * 1024, 11 * 64),
+        ] {
+            assert_eq!(projected_kv_growth(kind, 100, 256, None, false), 0);
+            assert_eq!(projected_kv_growth(kind, 256, 257, None, false), 256 * bytes);
+            assert_eq!(projected_kv_growth(kind, 0, 131072, Some((131072, 131072)), false),
+                       131072 * (bytes + index_bytes));
+            assert_eq!(projected_kv_growth(kind, 32767, 32768, Some((65536, 65536)), false), 0);
+            let pool_growth = if kind == ModelKind::Glm53 { (30_000 - 16_384) * 128 * 2 * 11 } else { 0 };
+            assert_eq!(
+                projected_kv_growth(kind, 60_000, 68_192, Some((120_000, 120_000)), false),
+                (120_000 - 65_536) * bytes + pool_growth,
+            );
+            for (current, projected, limits) in [
+                (32_769, 32_770, (32_896, 32_896)),
+                (65_537, 65_538, (120_000, 120_000)),
+                (80, 81, (100, 300)),
+            ] {
+                assert_eq!(projected_kv_growth(kind, current, projected, Some(limits), false), 0);
+            }
+            assert_eq!(projected_kv_growth(kind, 100, 101, Some((100, 300)), false),
+                       match kind {
+                           ModelKind::Glm53 | ModelKind::Qwen27 => 156 * bytes,
+                           _ => 156 * bytes + 200 * index_bytes,
+                       });
+        }
+    }
+
+    #[test]
+    fn probe_resident_session_resets_prior_kv_limit() {
+        let checkpoint = TableCheckpoint::new("lease-watermark");
+        let model = ple_stream_model(&checkpoint, checkpoint.pin(), true);
+        let mut session = model.session(100).unwrap();
+        session.set_context_limit(300).unwrap();
+        assert_eq!(session.prior_kv_limit, Some(300));
+
+        session.consumed = 80;
+        session.set_context_limit(400).unwrap();
+        assert_eq!(session.prior_kv_limit, Some(300));
+        session.reset_prefill().unwrap();
+        assert_eq!(session.consumed, 0);
+        assert_eq!(session.prior_kv_limit, Some(400));
+    }
+
+    #[test]
     fn table_residency_records_load_and_runtime_streaming_once() {
         use crate::text_engine::{Device, ModelDevice};
         let checkpoint = TableCheckpoint::new("evict");
@@ -7450,7 +7605,7 @@ mod tests {
             assert_eq!(model.resident_table_bytes(), if at_load { 0 } else { expected_bytes });
             assert_eq!(device.take_evicted_table_bytes(), 0);
             if automatic {
-                model.probe_resident_tables(true, 1, || Some((1, 2)), || None).unwrap();
+                model.probe_resident_tables(true, 1, 0, || Some((1, 2)), || None).unwrap();
                 assert_eq!(model.resident_table_bytes(), 0);
             }
             assert_eq!(device.evict(), if at_load { 0 } else { expected_bytes });
@@ -7518,7 +7673,7 @@ mod tests {
         // The resident table still holds the loaded weights, so only the switch to the file fails.
         resident.verify_streaming_weights().unwrap();
         assert!(resident.evict_resident_tables().is_err());
-        assert!(resident.probe_resident_tables(true, 1, || Some((1, 2)), || None).is_err());
+        assert!(resident.probe_resident_tables(true, 1, 0, || Some((1, 2)), || None).is_err());
         assert_eq!(resident.resident_table_bytes(), bytes);
         resident.verify_streaming_weights().unwrap();
 
@@ -8073,6 +8228,7 @@ mod tests {
         });
         let make_session = |consumed: usize, next_position: i32| {
             ManuallyDrop::new(TextSession {
+                prior_kv_limit: Some(64),
                 model: &model,
                 native: NonNull::dangling(),
                 context_len: 64,
