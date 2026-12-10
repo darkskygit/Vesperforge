@@ -84,6 +84,7 @@ thread_local uint64_t qwen27_prefill_async_submissions = 0;
 using PrefillClock = std::chrono::steady_clock;
 // Singleton calls, trunk time, readout time, cohorts, terminal cohorts, cohort trunk and readout.
 thread_local std::array<uint64_t, 7> qwen27_prefill_phases{};
+thread_local std::vector<std::span<const uint32_t>> g_ple_prefill_lookahead;
 
 uint64_t elapsed_ns(PrefillClock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(PrefillClock::now() - start).count();
@@ -1677,6 +1678,17 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             if (layer.has_ple) {
                 flush_hc();
                 x = x + ple(weights, prefix, x, tokens, model.eos, state.ple, model.ple_source(i), decoding);
+                if (!decoding && ple_detail::early_prefetch_enabled() &&
+                    !g_ple_prefill_lookahead.empty()) {
+                    const auto next = g_ple_prefill_lookahead[0];
+                    if (next.size() > 16 &&
+                        next.size() <= ple_detail::max_chunk_prefetch_tokens) {
+                        if (const auto& src = model.ple_source(i); src && src.prefetch) {
+                            ple_detail::prefetch_chunk(weights, prefix, next, model.eos, state.ple,
+                                                       src);
+                        }
+                    }
+                }
             }
             const auto attention_prefix = prefix + ".attn_hyper_connection";
             const auto mlp_prefix = prefix + ".mlp_hyper_connection";
@@ -2181,6 +2193,19 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
                                         view.session.layers[i].ple, model.ple_source(i), false));
             }
             x = x + mx::concatenate(std::move(additions), 0);
+            if (ple_detail::early_prefetch_enabled() && !g_ple_prefill_lookahead.empty()) {
+                if (const auto& src = model.ple_source(i); src && src.prefetch) {
+                    const size_t n = std::min(views.size(), g_ple_prefill_lookahead.size());
+                    for (size_t v = 0; v < n; ++v) {
+                        const auto next = g_ple_prefill_lookahead[v];
+                        if (next.size() > 16 &&
+                            next.size() <= ple_detail::max_chunk_prefetch_tokens) {
+                            ple_detail::prefetch_chunk(weights, layer.prefix, next, model.eos,
+                                                       views[v].session.layers[i].ple, src);
+                        }
+                    }
+                }
+            }
         }
         const auto attend = [&](const Array& mixed) {
             for (size_t v = 0; v < views.size(); ++v) {
@@ -6657,6 +6682,31 @@ extern "C" void vf_text_sampled_readout(const vf::sampling::Params* params, cons
     vf::sampled_readout_mask.assign(mask, mask + (mask ? words : 0));
     vf::sampled_readout_storage = {*params, {vf::sampled_readout_mask.data(), vf::sampled_readout_mask.size()}};
     vf::sampled_readout = &vf::sampled_readout_storage;
+}
+
+extern "C" struct VfPlePrefillLookahead {
+    const uint32_t* tokens;
+    size_t rows;
+};
+
+extern "C" void vf_ple_set_prefill_lookahead(const VfPlePrefillLookahead* lanes,
+                                             size_t count) noexcept {
+    try {
+        if (!lanes || count == 0) {
+            vf::g_ple_prefill_lookahead.clear();
+            return;
+        }
+        vf::g_ple_prefill_lookahead.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (lanes[i].tokens && lanes[i].rows > 0) {
+                vf::g_ple_prefill_lookahead[i] = {lanes[i].tokens, lanes[i].rows};
+            } else {
+                vf::g_ple_prefill_lookahead[i] = {};
+            }
+        }
+    } catch (...) {
+        vf::g_ple_prefill_lookahead.clear();
+    }
 }
 
 // Clear thread-local weight/mask caches holding MLX arrays or heap buffers on unload.

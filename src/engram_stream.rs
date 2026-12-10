@@ -57,6 +57,8 @@ const MAX_CACHE_SHARDS: usize = 128;
 const PREFETCH_THREADS: usize = 4;
 const MAX_INFLIGHT_PER_LAYER: usize = 24;
 const MAX_PREFETCH_TOKENS: usize = 16;
+const MAX_CHUNK_PREFETCH_TOKENS: usize = 8192;
+const MAX_CHUNK_INFLIGHT_PER_LAYER: usize = 4;
 const DEFAULT_IO_THREADS: usize = 32;
 const MAX_IO_THREADS: usize = 128;
 
@@ -1116,6 +1118,46 @@ struct InflightPrefetch {
     slot: Arc<PrefetchSlot<Arc<PrefetchResult>>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ChunkPrefetchKey {
+    layer_idx: usize,
+    eos: u32,
+    history: [u32; 2],
+    tokens: Box<[u32]>,
+}
+
+impl ChunkPrefetchKey {
+    fn matches(&self, layer_idx: usize, eos: u32, history: [u32; 2], tokens: &[u32]) -> bool {
+        self.layer_idx == layer_idx
+            && self.eos == eos
+            && self.history == history
+            && self.tokens.as_ref() == tokens
+    }
+
+    fn prefix_compatible(
+        &self,
+        layer_idx: usize,
+        eos: u32,
+        history: [u32; 2],
+        tokens: &[u32],
+    ) -> bool {
+        self.layer_idx == layer_idx
+            && self.eos == eos
+            && self.history == history
+            && (self.tokens.starts_with(tokens) || tokens.starts_with(&self.tokens))
+    }
+}
+
+struct ChunkInflightPrefetch {
+    key: ChunkPrefetchKey,
+    slot: Arc<PrefetchSlot<Arc<PrefetchResult>>>,
+}
+
+enum ChunkPrefetchMatch {
+    Exact(Arc<PrefetchSlot<Arc<PrefetchResult>>>),
+    Prefix(usize, Arc<PrefetchSlot<Arc<PrefetchResult>>>),
+}
+
 struct PrefetchSlot<T = PrefetchResult> {
     done: Mutex<Option<io::Result<T>>>,
     cvar: Condvar,
@@ -1616,6 +1658,7 @@ struct EngramLayerTable {
     ranges: Box<[TensorRange]>,
     files: Box<[Arc<NocacheFile>]>,
     inflight: Mutex<VecDeque<InflightPrefetch>>,
+    chunk_inflight: Mutex<VecDeque<ChunkInflightPrefetch>>,
 }
 
 impl EngramLayerTable {
@@ -1748,6 +1791,7 @@ impl EngramStreamBuilder {
                     files: distinct_files(ranges.iter().map(|range| &range.file)),
                     ranges,
                     inflight: Mutex::new(VecDeque::with_capacity(MAX_INFLIGHT_PER_LAYER)),
+                    chunk_inflight: Mutex::new(VecDeque::with_capacity(MAX_CHUNK_INFLIGHT_PER_LAYER)),
                 })
             })
             .collect();
@@ -1812,6 +1856,8 @@ impl EngramStreamEngine {
         for layer in &self.layers {
             let guard = layer.inflight.lock().unwrap();
             slots.extend(guard.iter().map(|entry| entry.slot.clone()));
+            let chunk_guard = layer.chunk_inflight.lock().unwrap();
+            slots.extend(chunk_guard.iter().map(|entry| entry.slot.clone()));
         }
         for slot in slots {
             let _ = slot.wait_cloned();
@@ -2061,68 +2107,18 @@ impl EngramStreamEngine {
         Ok(())
     }
 
-    fn prefetch_async(
+    fn spawn_prefetch_job(
         &self,
         layer: Arc<EngramLayerTable>,
-        hash: &Hash,
-        tokens: &[u32],
-        eos: u32,
-        history: [u32; 2],
+        slots: Vec<(usize, usize)>,
+        slot: Arc<PrefetchSlot<Arc<PrefetchResult>>>,
+        next_history: [u32; 2],
     ) {
-        if tokens.is_empty() || tokens.len() > MAX_PREFETCH_TOKENS || self.guard.check().is_err() {
-            return;
-        }
-        let cache = self.cache.activate();
-        let slots = Self::hash_token_slots(&layer, hash, tokens, eos, history);
-        let row_keys: Box<[RowKey]> = slots
-            .iter()
-            .map(|&(shard, row)| layer.row_key(shard, row))
-            .collect();
-        if let Some(c) = cache
-            && row_keys.iter().all(|&rk| c.contains(rk))
-        {
-            return;
-        }
-        let key = PrefetchKey::new(layer.layer_idx, eos, history, tokens);
-        let slot = Arc::new(PrefetchSlot::new());
-        {
-            let mut guard = layer.inflight.lock().unwrap();
-            if guard
-                .iter()
-                .any(|entry| entry.key == key && entry.slot.is_pending_or_ok())
-            {
-                return;
-            }
-            if row_keys.iter().all(|rk| {
-                cache.is_some_and(|c| c.contains(*rk))
-                    || guard
-                        .iter()
-                        .any(|entry| entry.slot.is_pending_or_ok() && entry.row_keys.contains(rk))
-            }) {
-                return;
-            }
-            if guard.len() >= MAX_INFLIGHT_PER_LAYER {
-                if let Some(pos) = guard.iter().position(|entry| entry.slot.is_done()) {
-                    guard.remove(pos);
-                } else {
-                    guard.pop_front();
-                }
-            }
-            guard.push_back(InflightPrefetch {
-                key,
-                row_keys,
-                slot: slot.clone(),
-            });
-        }
-        self.counters
-            .prefetches_launched
-            .fetch_add(1, Ordering::Relaxed);
         let [w_bytes, s_bytes, b_bytes] = layer.layout.row_bytes();
         let total_row_bytes = w_bytes + s_bytes + b_bytes;
         let cache = Arc::clone(&self.cache);
         let guard = Arc::clone(&self.guard);
         let counters = Arc::clone(&self.counters);
-        let next_history = Self::advance_history(tokens, history);
         let slot_count = slots.len();
         PrefetchPool::global().spawn(move || {
             if let Err(err) = guard.check() {
@@ -2194,6 +2190,115 @@ impl EngramStreamEngine {
         });
     }
 
+    fn prefetch_async(
+        &self,
+        layer: Arc<EngramLayerTable>,
+        hash: &Hash,
+        tokens: &[u32],
+        eos: u32,
+        history: [u32; 2],
+    ) {
+        if tokens.is_empty() || tokens.len() > MAX_PREFETCH_TOKENS || self.guard.check().is_err() {
+            return;
+        }
+        let cache = self.cache.activate();
+        let slots = Self::hash_token_slots(&layer, hash, tokens, eos, history);
+        let row_keys: Box<[RowKey]> = slots
+            .iter()
+            .map(|&(shard, row)| layer.row_key(shard, row))
+            .collect();
+        if let Some(c) = cache
+            && row_keys.iter().all(|&rk| c.contains(rk))
+        {
+            return;
+        }
+        let key = PrefetchKey::new(layer.layer_idx, eos, history, tokens);
+        let slot = Arc::new(PrefetchSlot::new());
+        {
+            let mut guard = layer.inflight.lock().unwrap();
+            if guard
+                .iter()
+                .any(|entry| entry.key == key && entry.slot.is_pending_or_ok())
+            {
+                return;
+            }
+            if row_keys.iter().all(|rk| {
+                cache.is_some_and(|c| c.contains(*rk))
+                    || guard
+                        .iter()
+                        .any(|entry| entry.slot.is_pending_or_ok() && entry.row_keys.contains(rk))
+            }) {
+                return;
+            }
+            if guard.len() >= MAX_INFLIGHT_PER_LAYER {
+                if let Some(pos) = guard.iter().position(|entry| entry.slot.is_done()) {
+                    guard.remove(pos);
+                } else {
+                    guard.pop_front();
+                }
+            }
+            guard.push_back(InflightPrefetch {
+                key,
+                row_keys,
+                slot: slot.clone(),
+            });
+        }
+        self.counters
+            .prefetches_launched
+            .fetch_add(1, Ordering::Relaxed);
+        let next_history = Self::advance_history(tokens, history);
+        self.spawn_prefetch_job(layer, slots, slot, next_history);
+    }
+
+    fn prefetch_chunk_async(
+        &self,
+        layer: Arc<EngramLayerTable>,
+        hash: &Hash,
+        tokens: &[u32],
+        eos: u32,
+        history: [u32; 2],
+    ) {
+        if tokens.len() <= MAX_PREFETCH_TOKENS
+            || tokens.len() > MAX_CHUNK_PREFETCH_TOKENS
+            || self.guard.check().is_err()
+        {
+            return;
+        }
+        let key = ChunkPrefetchKey {
+            layer_idx: layer.layer_idx,
+            eos,
+            history,
+            tokens: tokens.into(),
+        };
+        let slot = Arc::new(PrefetchSlot::new());
+        {
+            let mut guard = layer.chunk_inflight.lock().unwrap();
+            if guard
+                .iter()
+                .any(|entry| entry.key == key && entry.slot.is_pending_or_ok())
+            {
+                return;
+            }
+            if guard.len() >= MAX_CHUNK_INFLIGHT_PER_LAYER {
+                if let Some(pos) = guard.iter().position(|entry| entry.slot.is_done()) {
+                    guard.remove(pos);
+                } else {
+                    guard.pop_front();
+                }
+            }
+            guard.push_back(ChunkInflightPrefetch {
+                key,
+                slot: slot.clone(),
+            });
+        }
+        self.counters
+            .prefetches_launched
+            .fetch_add(1, Ordering::Relaxed);
+        let slots = Self::hash_token_slots(&layer, hash, tokens, eos, history);
+        let next_history = Self::advance_history(tokens, history);
+        self.spawn_prefetch_job(layer, slots, slot, next_history);
+    }
+
     fn take_prefetched(
         &self,
         layer: &EngramLayerTable,
@@ -2233,6 +2338,126 @@ impl EngramStreamEngine {
         matched
     }
 
+    fn take_chunk_prefetched(
+        layer: &EngramLayerTable,
+        eos: u32,
+        history: [u32; 2],
+        tokens: &[u32],
+    ) -> Option<ChunkPrefetchMatch> {
+        let mut guard = layer.chunk_inflight.lock().unwrap();
+        if let Some(pos) = guard
+            .iter()
+            .position(|entry| entry.key.matches(layer.layer_idx, eos, history, tokens))
+        {
+            return Some(ChunkPrefetchMatch::Exact(guard.remove(pos).unwrap().slot));
+        }
+        let pos = guard
+            .iter()
+            .position(|entry| entry.key.prefix_compatible(layer.layer_idx, eos, history, tokens))?;
+        let entry = guard.remove(pos).unwrap();
+        let common = tokens.len().min(entry.key.tokens.len());
+        Some(ChunkPrefetchMatch::Prefix(common, entry.slot))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_and_publish_prefetched(
+        &self,
+        layer: &EngramLayerTable,
+        slot: &PrefetchSlot<Arc<PrefetchResult>>,
+    ) -> io::Result<Arc<PrefetchResult>> {
+        let [w_bytes, s_bytes, b_bytes] = layer.layout.row_bytes();
+        let row_total = w_bytes + s_bytes + b_bytes;
+        let res = match slot.wait_cloned() {
+            Ok(res) => res,
+            Err(err) => {
+                self.guard.verify(&layer.files)?;
+                return Err(err);
+            }
+        };
+        // Verify once after the prefetch reads complete and before publishing rows to cache.
+        self.guard.verify(&layer.files)?;
+        Self::insert_fetched_rows(
+            self.cache.activate(),
+            row_total,
+            &res.fetched_keys,
+            &res.fetched_staging,
+            &self.counters,
+        );
+        self.counters.prefetches_hit.fetch_add(1, Ordering::Relaxed);
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consume_prefetched_slot(
+        &self,
+        layer: &EngramLayerTable,
+        slot: &PrefetchSlot<Arc<PrefetchResult>>,
+        history: &mut [u32; 2],
+        weight: &mut [MaybeUninit<u8>],
+        scales: &mut [MaybeUninit<u8>],
+        biases: &mut [MaybeUninit<u8>],
+    ) -> io::Result<()> {
+        let res = self.wait_and_publish_prefetched(layer, slot)?;
+        copy_to_uninit(&res.weight, weight);
+        copy_to_uninit(&res.scales, scales);
+        copy_to_uninit(&res.biases, biases);
+        *history = res.next_history;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consume_chunk_prefix_slot(
+        &self,
+        layer: &EngramLayerTable,
+        hash: &Hash,
+        tokens: &[u32],
+        eos: u32,
+        common: usize,
+        slot: &PrefetchSlot<Arc<PrefetchResult>>,
+        history: &mut [u32; 2],
+        weight: &mut [MaybeUninit<u8>],
+        scales: &mut [MaybeUninit<u8>],
+        biases: &mut [MaybeUninit<u8>],
+    ) -> io::Result<()> {
+        let [w_bytes, s_bytes, b_bytes] = layer.layout.row_bytes();
+        let res = self.wait_and_publish_prefetched(layer, slot)?;
+        let common_slots = common * HEADS;
+        let common_w = common_slots * w_bytes;
+        let common_s = common_slots * s_bytes;
+        let common_b = common_slots * b_bytes;
+        copy_to_uninit(&res.weight[..common_w], &mut weight[..common_w]);
+        if s_bytes != 0 {
+            copy_to_uninit(&res.scales[..common_s], &mut scales[..common_s]);
+            copy_to_uninit(&res.biases[..common_b], &mut biases[..common_b]);
+        }
+        let mut next_history = Self::advance_history(&tokens[..common], *history);
+        if common < tokens.len() {
+            let tail_scales = if s_bytes == 0 {
+                &mut scales[..]
+            } else {
+                &mut scales[common_s..]
+            };
+            let tail_biases = if b_bytes == 0 {
+                &mut biases[..]
+            } else {
+                &mut biases[common_b..]
+            };
+            self.pack_sync(
+                layer,
+                hash,
+                &tokens[common..],
+                eos,
+                &mut next_history,
+                &mut weight[common_w..],
+                tail_scales,
+                tail_biases,
+            )?;
+        }
+        *history = next_history;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn pack_with_prefetch(
         &self,
         layer: &EngramLayerTable,
@@ -2249,28 +2474,9 @@ impl EngramStreamEngine {
         if tokens.len() <= MAX_PREFETCH_TOKENS {
             let key = PrefetchKey::new(layer.layer_idx, eos, *history, tokens);
             if let Some(slot) = self.take_prefetched(layer, &key) {
-                let res = match slot.wait_cloned() {
-                    Ok(res) => res,
-                    Err(err) => {
-                        self.guard.verify(&layer.files)?;
-                        return Err(err);
-                    }
-                };
-                // Verify once after the prefetch reads complete and before publishing rows to cache.
-                self.guard.verify(&layer.files)?;
-                Self::insert_fetched_rows(
-                    self.cache.activate(),
-                    row_total,
-                    &res.fetched_keys,
-                    &res.fetched_staging,
-                    &self.counters,
+                return self.consume_prefetched_slot(
+                    layer, &slot, history, weight, scales, biases,
                 );
-                self.counters.prefetches_hit.fetch_add(1, Ordering::Relaxed);
-                copy_to_uninit(&res.weight, weight);
-                copy_to_uninit(&res.scales, scales);
-                copy_to_uninit(&res.biases, biases);
-                *history = res.next_history;
-                return Ok(());
             }
             let requested_keys: Vec<RowKey> =
                 Self::hash_token_slots(layer, hash, tokens, eos, *history)
@@ -2304,6 +2510,17 @@ impl EngramStreamEngine {
                     layer, hash, tokens, eos, history, weight, scales, biases, &results, false,
                 );
             }
+        } else if tokens.len() <= MAX_CHUNK_PREFETCH_TOKENS
+            && let Some(matched) = Self::take_chunk_prefetched(layer, eos, *history, tokens)
+        {
+            return match matched {
+                ChunkPrefetchMatch::Exact(slot) => {
+                    self.consume_prefetched_slot(layer, &slot, history, weight, scales, biases)
+                }
+                ChunkPrefetchMatch::Prefix(common, slot) => self.consume_chunk_prefix_slot(
+                    layer, hash, tokens, eos, common, &slot, history, weight, scales, biases,
+                ),
+            };
         }
         self.pack_sync(layer, hash, tokens, eos, history, weight, scales, biases)
     }
@@ -2311,12 +2528,13 @@ impl EngramStreamEngine {
 
 impl Drop for EngramStreamEngine {
     fn drop(&mut self) {
-        let mut pending = Vec::new();
+        let mut slots = Vec::new();
         for layer in &self.layers {
-            pending.extend(layer.inflight.lock().unwrap().drain(..));
+            slots.extend(layer.inflight.lock().unwrap().drain(..).map(|e| e.slot));
+            slots.extend(layer.chunk_inflight.lock().unwrap().drain(..).map(|e| e.slot));
         }
-        for entry in pending {
-            let _ = entry.slot.wait_cloned();
+        for slot in slots {
+            let _ = slot.wait_cloned();
         }
     }
 }
@@ -2402,13 +2620,12 @@ unsafe extern "C" fn prefetch_rows(
         let engine = &*ctx.engine;
         let layer = engine.layers[ctx.layer_index_pos].clone();
         let history = *history.cast::<[u32; 2]>();
-        engine.prefetch_async(
-            layer,
-            &*hash,
-            std::slice::from_raw_parts(tokens, count),
-            eos,
-            history,
-        );
+        let tokens = std::slice::from_raw_parts(tokens, count);
+        if tokens.len() <= MAX_PREFETCH_TOKENS {
+            engine.prefetch_async(layer, &*hash, tokens, eos, history);
+        } else {
+            engine.prefetch_chunk_async(layer, &*hash, tokens, eos, history);
+        }
     }));
 }
 
@@ -3772,6 +3989,438 @@ mod tests {
         assert_eq!(engine.stats().nocache_pread_calls, preads_before);
         assert_eq!(engine.stats().prefetches_hit, hits_before + 1);
         assert!(engine.layers[0].inflight.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_prefetch_matches_sync_for_64_and_1024_tokens_and_handles_mismatch_and_bounds() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("vf-ple-chunk-prefetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ple.bin");
+        let layout = Layout::for_geometry(128, 32, 4).unwrap();
+        let [w_bytes, s_bytes, b_bytes] = layout.row_bytes();
+        let shard_rows = 16usize;
+        let total_rows = ple::SHARDS * shard_rows;
+        let payload_len = total_rows * (w_bytes + s_bytes + b_bytes);
+        let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+
+        let build_engine = |cache_bytes: usize| -> Box<EngramStreamEngine> {
+            let mut builder = EngramStreamBuilder::new(cache_bytes);
+            let shard = PinnedShard::open(&path).unwrap();
+            let file = builder.files_mut().open(&shard, payload_len).unwrap();
+            let mut ranges = Vec::with_capacity(ple::SHARDS * 3);
+            let mut offset = 0usize;
+            for _ in 0..ple::SHARDS {
+                for bytes in [w_bytes, s_bytes, b_bytes] {
+                    ranges.push(TensorRange {
+                        file: file.clone(),
+                        start: offset,
+                        row_bytes: bytes,
+                        rows: shard_rows,
+                    });
+                    offset += shard_rows * bytes;
+                }
+            }
+            for layer_idx in [0usize, 1usize] {
+                builder.add_layer(layer_idx, layout, shard_rows, ranges.clone().into_boxed_slice());
+            }
+            let engine = builder.finish().unwrap();
+            engine.activate();
+            engine
+        };
+
+        let mut sizes = [0i64; HEADS];
+        let mut offsets = [0i64; HEADS];
+        let per_head = (total_rows / HEADS) as i64;
+        for h in 0..HEADS {
+            sizes[h] = per_head;
+            offsets[h] = (h as i64) * per_head;
+        }
+        let hash = ple::Hash::new_for_test([1000003, 2000029, 3000017], sizes, offsets);
+        let eos = 248046u32;
+        let to_bytes = |v: &[MaybeUninit<u8>]| -> Vec<u8> {
+            v.iter().map(|b| unsafe { b.assume_init() }).collect()
+        };
+
+        let ref_engine = build_engine(0);
+        let engine = build_engine(4 << 20);
+        let init_hist = [eos, 99u32];
+
+        // 1) Exact hit and byte-for-byte parity for chunk sizes 64 and 1024 via FFI prefetch_rows.
+        for &len in &[64usize, 1024usize] {
+            let tokens: Vec<u32> = (0..len).map(|i| ((i * 13 + 7) % 50000) as u32).collect();
+            let mut ref_hist = init_hist;
+            let mut ref_w = vec![MaybeUninit::uninit(); len * HEADS * w_bytes];
+            let mut ref_s = vec![MaybeUninit::uninit(); len * HEADS * s_bytes];
+            let mut ref_b = vec![MaybeUninit::uninit(); len * HEADS * b_bytes];
+            ref_engine
+                .pack_sync(
+                    &ref_engine.layers[1],
+                    &hash,
+                    &tokens,
+                    eos,
+                    &mut ref_hist,
+                    &mut ref_w,
+                    &mut ref_s,
+                    &mut ref_b,
+                )
+                .unwrap();
+
+            let launched_before = engine.stats().prefetches_launched;
+            let hits_before = engine.stats().prefetches_hit;
+            let ctx_ptr = (&engine.contexts[1] as *const EngramLayerContext).cast::<c_void>();
+            unsafe {
+                prefetch_rows(
+                    ctx_ptr,
+                    &hash as *const Hash,
+                    tokens.as_ptr(),
+                    tokens.len(),
+                    eos,
+                    init_hist.as_ptr(),
+                );
+            }
+            assert!(engine.layers[1].inflight.lock().unwrap().is_empty());
+            assert_eq!(engine.layers[1].chunk_inflight.lock().unwrap().len(), 1);
+            engine.wait_for_prefetches();
+            assert_eq!(engine.stats().prefetches_launched, launched_before + 1);
+
+            let preads_before = engine.stats().nocache_pread_calls;
+            let mut got_hist = init_hist;
+            let mut got_w = vec![MaybeUninit::uninit(); len * HEADS * w_bytes];
+            let mut got_s = vec![MaybeUninit::uninit(); len * HEADS * s_bytes];
+            let mut got_b = vec![MaybeUninit::uninit(); len * HEADS * b_bytes];
+            engine
+                .pack_with_prefetch(
+                    &engine.layers[1],
+                    &hash,
+                    &tokens,
+                    eos,
+                    &mut got_hist,
+                    &mut got_w,
+                    &mut got_s,
+                    &mut got_b,
+                )
+                .unwrap();
+            assert_eq!(engine.stats().nocache_pread_calls, preads_before);
+            assert_eq!(engine.stats().prefetches_hit, hits_before + 1);
+            assert!(engine.layers[1].chunk_inflight.lock().unwrap().is_empty());
+            assert_eq!(got_hist, ref_hist);
+            assert_eq!(to_bytes(&got_w), to_bytes(&ref_w));
+            assert_eq!(to_bytes(&got_s), to_bytes(&ref_s));
+            assert_eq!(to_bytes(&got_b), to_bytes(&ref_b));
+        }
+
+        // 2) Token mismatch falls back cleanly at 0-ULP without dropping unrelated sibling slots.
+        let prefetched_tokens: Vec<u32> = (0..64u32).map(|i| i + 10).collect();
+        let sibling_tokens: Vec<u32> = (0..64u32).map(|i| i + 2000).collect();
+        let sibling_hist = [11u32, 22u32];
+        let mut actual_tokens = prefetched_tokens.clone();
+        actual_tokens[31] = 999_999;
+        let mut ref_hist = init_hist;
+        let mut ref_w = vec![MaybeUninit::uninit(); 64 * HEADS * w_bytes];
+        let mut ref_s = vec![MaybeUninit::uninit(); 64 * HEADS * s_bytes];
+        let mut ref_b = vec![MaybeUninit::uninit(); 64 * HEADS * b_bytes];
+        ref_engine
+            .pack_sync(
+                &ref_engine.layers[0],
+                &hash,
+                &actual_tokens,
+                eos,
+                &mut ref_hist,
+                &mut ref_w,
+                &mut ref_s,
+                &mut ref_b,
+            )
+            .unwrap();
+        engine.prefetch_chunk_async(
+            engine.layers[0].clone(),
+            &hash,
+            &prefetched_tokens,
+            eos,
+            init_hist,
+        );
+        engine.prefetch_chunk_async(
+            engine.layers[0].clone(),
+            &hash,
+            &sibling_tokens,
+            eos,
+            sibling_hist,
+        );
+        engine.wait_for_prefetches();
+        let hits_before = engine.stats().prefetches_hit;
+        let mut got_hist = init_hist;
+        let mut got_w = vec![MaybeUninit::uninit(); 64 * HEADS * w_bytes];
+        let mut got_s = vec![MaybeUninit::uninit(); 64 * HEADS * s_bytes];
+        let mut got_b = vec![MaybeUninit::uninit(); 64 * HEADS * b_bytes];
+        engine
+            .pack_with_prefetch(
+                &engine.layers[0],
+                &hash,
+                &actual_tokens,
+                eos,
+                &mut got_hist,
+                &mut got_w,
+                &mut got_s,
+                &mut got_b,
+            )
+            .unwrap();
+        assert_eq!(engine.stats().prefetches_hit, hits_before);
+        assert_eq!(engine.layers[0].chunk_inflight.lock().unwrap().len(), 2);
+        engine.layers[0].chunk_inflight.lock().unwrap().clear();
+        assert_eq!(got_hist, ref_hist);
+        assert_eq!(to_bytes(&got_w), to_bytes(&ref_w));
+        assert_eq!(to_bytes(&got_s), to_bytes(&ref_s));
+        assert_eq!(to_bytes(&got_b), to_bytes(&ref_b));
+
+        // 3) <= 16 keeps the decode fast path, and > 8192 is safely ignored without panic.
+        let small: Vec<u32> = (0..16u32).map(|i| i + 5000).collect();
+        let ctx0 = (&engine.contexts[0] as *const EngramLayerContext).cast::<c_void>();
+        unsafe {
+            prefetch_rows(
+                ctx0,
+                &hash as *const Hash,
+                small.as_ptr(),
+                small.len(),
+                eos,
+                init_hist.as_ptr(),
+            );
+        }
+        assert!(engine.layers[0].chunk_inflight.lock().unwrap().is_empty());
+        assert_eq!(engine.layers[0].inflight.lock().unwrap().len(), 1);
+        engine.wait_for_prefetches();
+
+        let oversized: Vec<u32> = (0..(MAX_CHUNK_PREFETCH_TOKENS + 1) as u32).collect();
+        let launched_before = engine.stats().prefetches_launched;
+        unsafe {
+            prefetch_rows(
+                ctx0,
+                &hash as *const Hash,
+                oversized.as_ptr(),
+                oversized.len(),
+                eos,
+                init_hist.as_ptr(),
+            );
+        }
+        assert_eq!(engine.stats().prefetches_launched, launched_before);
+        assert!(engine.layers[0].chunk_inflight.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_prefetch_cross_chunk_multi_lane_and_prefix_reuse_match_sync() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("vf-ple-chunk-r2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ple.bin");
+        let layout = Layout::for_geometry(128, 32, 4).unwrap();
+        let [w_bytes, s_bytes, b_bytes] = layout.row_bytes();
+        let shard_rows = 16usize;
+        let total_rows = ple::SHARDS * shard_rows;
+        let payload_len = total_rows * (w_bytes + s_bytes + b_bytes);
+        let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 41 + 9) & 0xff) as u8).collect();
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+        let build_engine = |cache_bytes: usize| -> Box<EngramStreamEngine> {
+            let mut builder = EngramStreamBuilder::new(cache_bytes);
+            let shard = PinnedShard::open(&path).unwrap();
+            let file = builder.files_mut().open(&shard, payload_len).unwrap();
+            let mut ranges = Vec::with_capacity(ple::SHARDS * 3);
+            let mut offset = 0usize;
+            for _ in 0..ple::SHARDS {
+                for bytes in [w_bytes, s_bytes, b_bytes] {
+                    ranges.push(TensorRange {
+                        file: file.clone(),
+                        start: offset,
+                        row_bytes: bytes,
+                        rows: shard_rows,
+                    });
+                    offset += shard_rows * bytes;
+                }
+            }
+            builder.add_layer(2, layout, shard_rows, ranges.into_boxed_slice());
+            let engine = builder.finish().unwrap();
+            engine.activate();
+            engine
+        };
+        let mut sizes = [0i64; HEADS];
+        let mut offsets = [0i64; HEADS];
+        let per_head = (total_rows / HEADS) as i64;
+        for h in 0..HEADS {
+            sizes[h] = per_head;
+            offsets[h] = (h as i64) * per_head;
+        }
+        let hash = ple::Hash::new_for_test([1000003, 2000029, 3000017], sizes, offsets);
+        let eos = 248046u32;
+        let to_bytes = |v: &[MaybeUninit<u8>]| -> Vec<u8> {
+            v.iter().map(|b| unsafe { b.assume_init() }).collect()
+        };
+
+        let ref_engine = build_engine(0);
+        let engine = build_engine(0);
+
+        // 1) Multi-chunk streaming (4 chunks x 64 tokens): chunk c prefetches c+1 -> >= 3 hits.
+        let chunks: Vec<Vec<u32>> = (0..4)
+            .map(|c| (0..64).map(|i| (c * 100 + i + 1) as u32).collect())
+            .collect();
+        let mut ref_hist = [eos, eos];
+        let mut got_hist = [eos, eos];
+        let hits_start = engine.stats().prefetches_hit;
+        for idx in 0..chunks.len() {
+            let mut ref_w = vec![MaybeUninit::uninit(); 64 * HEADS * w_bytes];
+            let mut ref_s = vec![MaybeUninit::uninit(); 64 * HEADS * s_bytes];
+            let mut ref_b = vec![MaybeUninit::uninit(); 64 * HEADS * b_bytes];
+            ref_engine
+                .pack_sync(
+                    &ref_engine.layers[0],
+                    &hash,
+                    &chunks[idx],
+                    eos,
+                    &mut ref_hist,
+                    &mut ref_w,
+                    &mut ref_s,
+                    &mut ref_b,
+                )
+                .unwrap();
+
+            let mut got_w = vec![MaybeUninit::uninit(); 64 * HEADS * w_bytes];
+            let mut got_s = vec![MaybeUninit::uninit(); 64 * HEADS * s_bytes];
+            let mut got_b = vec![MaybeUninit::uninit(); 64 * HEADS * b_bytes];
+            engine
+                .pack_with_prefetch(
+                    &engine.layers[0],
+                    &hash,
+                    &chunks[idx],
+                    eos,
+                    &mut got_hist,
+                    &mut got_w,
+                    &mut got_s,
+                    &mut got_b,
+                )
+                .unwrap();
+            assert_eq!(got_hist, ref_hist);
+            assert_eq!(to_bytes(&got_w), to_bytes(&ref_w));
+            assert_eq!(to_bytes(&got_s), to_bytes(&ref_s));
+            assert_eq!(to_bytes(&got_b), to_bytes(&ref_b));
+            if idx + 1 < chunks.len() {
+                engine.prefetch_chunk_async(
+                    engine.layers[0].clone(),
+                    &hash,
+                    &chunks[idx + 1],
+                    eos,
+                    got_hist,
+                );
+                engine.wait_for_prefetches();
+            }
+        }
+        assert!(engine.stats().prefetches_hit - hits_start >= 3);
+
+        // 2) W=4 concurrent slots do not overwrite each other -> all 4 hit with 0 fallback preads.
+        let lane_hists = [[eos, 1u32], [eos, 2u32], [eos, 3u32], [eos, 4u32]];
+        let lane_tokens: Vec<Vec<u32>> = (0..4)
+            .map(|lane| (0..48).map(|i| (lane * 500 + i + 10) as u32).collect())
+            .collect();
+        for (tokens, &hist) in lane_tokens.iter().zip(&lane_hists) {
+            engine.prefetch_chunk_async(engine.layers[0].clone(), &hash, tokens, eos, hist);
+        }
+        assert_eq!(engine.layers[0].chunk_inflight.lock().unwrap().len(), 4);
+        engine.wait_for_prefetches();
+        let preads_before = engine.stats().nocache_pread_calls;
+        let hits_before = engine.stats().prefetches_hit;
+        for (tokens, &hist) in lane_tokens.iter().zip(&lane_hists) {
+            let mut rh = hist;
+            let mut rw = vec![MaybeUninit::uninit(); 48 * HEADS * w_bytes];
+            let mut rs = vec![MaybeUninit::uninit(); 48 * HEADS * s_bytes];
+            let mut rb = vec![MaybeUninit::uninit(); 48 * HEADS * b_bytes];
+            ref_engine
+                .pack_sync(&ref_engine.layers[0], &hash, tokens, eos, &mut rh, &mut rw, &mut rs, &mut rb)
+                .unwrap();
+
+            let mut gh = hist;
+            let mut gw = vec![MaybeUninit::uninit(); 48 * HEADS * w_bytes];
+            let mut gs = vec![MaybeUninit::uninit(); 48 * HEADS * s_bytes];
+            let mut gb = vec![MaybeUninit::uninit(); 48 * HEADS * b_bytes];
+            engine
+                .pack_with_prefetch(
+                    &engine.layers[0], &hash, tokens, eos, &mut gh, &mut gw, &mut gs, &mut gb,
+                )
+                .unwrap();
+            assert_eq!(gh, rh);
+            assert_eq!(to_bytes(&gw), to_bytes(&rw));
+            assert_eq!(to_bytes(&gs), to_bytes(&rs));
+            assert_eq!(to_bytes(&gb), to_bytes(&rb));
+        }
+        assert_eq!(engine.stats().nocache_pread_calls, preads_before);
+        assert_eq!(engine.stats().prefetches_hit, hits_before + 4);
+
+        // 3) Prefix reuse: shorter consumer (0 preads) and longer consumer (tail-only read).
+        let base_tokens: Vec<u32> = (0..64).map(|i| i + 9000).collect();
+        let shorter = &base_tokens[..40];
+        let mut longer = base_tokens.clone();
+        longer.extend((0..24).map(|i| i + 9500));
+        let hist_short = [77u32, 88u32];
+        let hist_long = [99u32, 111u32];
+
+        engine.prefetch_chunk_async(engine.layers[0].clone(), &hash, &base_tokens, eos, hist_short);
+        engine.prefetch_chunk_async(engine.layers[0].clone(), &hash, &base_tokens, eos, hist_long);
+        engine.wait_for_prefetches();
+
+        let preads_before = engine.stats().nocache_pread_calls;
+        let hits_before = engine.stats().prefetches_hit;
+        let mut rhs = hist_short;
+        let mut rws = vec![MaybeUninit::uninit(); shorter.len() * HEADS * w_bytes];
+        let mut rss = vec![MaybeUninit::uninit(); shorter.len() * HEADS * s_bytes];
+        let mut rbs = vec![MaybeUninit::uninit(); shorter.len() * HEADS * b_bytes];
+        ref_engine
+            .pack_sync(&ref_engine.layers[0], &hash, shorter, eos, &mut rhs, &mut rws, &mut rss, &mut rbs)
+            .unwrap();
+        let mut ghs = hist_short;
+        let mut gws = vec![MaybeUninit::uninit(); shorter.len() * HEADS * w_bytes];
+        let mut gss = vec![MaybeUninit::uninit(); shorter.len() * HEADS * s_bytes];
+        let mut gbs = vec![MaybeUninit::uninit(); shorter.len() * HEADS * b_bytes];
+        engine
+            .pack_with_prefetch(
+                &engine.layers[0], &hash, shorter, eos, &mut ghs, &mut gws, &mut gss, &mut gbs,
+            )
+            .unwrap();
+        assert_eq!(engine.stats().nocache_pread_calls, preads_before);
+        assert_eq!(engine.stats().prefetches_hit, hits_before + 1);
+        assert_eq!(ghs, rhs);
+        assert_eq!(to_bytes(&gws), to_bytes(&rws));
+        assert_eq!(to_bytes(&gss), to_bytes(&rss));
+        assert_eq!(to_bytes(&gbs), to_bytes(&rbs));
+
+        let mut rhl = hist_long;
+        let mut rwl = vec![MaybeUninit::uninit(); longer.len() * HEADS * w_bytes];
+        let mut rsl = vec![MaybeUninit::uninit(); longer.len() * HEADS * s_bytes];
+        let mut rbl = vec![MaybeUninit::uninit(); longer.len() * HEADS * b_bytes];
+        ref_engine
+            .pack_sync(&ref_engine.layers[0], &hash, &longer, eos, &mut rhl, &mut rwl, &mut rsl, &mut rbl)
+            .unwrap();
+        let mut ghl = hist_long;
+        let mut gwl = vec![MaybeUninit::uninit(); longer.len() * HEADS * w_bytes];
+        let mut gsl = vec![MaybeUninit::uninit(); longer.len() * HEADS * s_bytes];
+        let mut gbl = vec![MaybeUninit::uninit(); longer.len() * HEADS * b_bytes];
+        engine
+            .pack_with_prefetch(
+                &engine.layers[0], &hash, &longer, eos, &mut ghl, &mut gwl, &mut gsl, &mut gbl,
+            )
+            .unwrap();
+        assert_eq!(engine.stats().prefetches_hit, hits_before + 2);
+        assert_eq!(ghl, rhl);
+        assert_eq!(to_bytes(&gwl), to_bytes(&rwl));
+        assert_eq!(to_bytes(&gsl), to_bytes(&rsl));
+        assert_eq!(to_bytes(&gbl), to_bytes(&rbl));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

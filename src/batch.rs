@@ -1474,31 +1474,44 @@ fn read_request(
     }
 }
 
-fn decode_tick<'model>(
-    model: &TextModel,
-    slots: &mut [Option<Lane<'model>>],
-    run: &mut Run<'_, 'model>,
-) -> CliResult<bool> {
-    // Lanes with different plans decode in plan groups that alternate 1:1 per tick.
-    let plans: Vec<Plan> = slots.iter().flatten()
-        .filter(|lane| !lane.generation.ids.is_empty())
-        .map(|lane| lane.plan)
-        .collect();
-    let Some(plan) = run.rotation.choose(&plans) else {
-        return Ok(false);
-    };
-    let mut ready = Vec::with_capacity(slots.len());
+fn select_decode_tick_slots(
+    active: &[(usize, Plan, bool)],
+    rotation: &mut Rotation,
+) -> Option<(Plan, Vec<usize>, Vec<usize>)> {
+    let raw_plans: Vec<Plan> = active.iter().map(|&(_, plan, _)| plan).collect();
+    let effective = precision::effective_decode_plans(&raw_plans);
+    let plan = rotation.choose(&effective)?;
+    let mut ready = Vec::with_capacity(active.len());
     let mut sampled = Vec::new();
-    for (slot, lane) in slots.iter().enumerate() {
-        let Some(lane) = lane else { continue };
-        if lane.plan == plan && !lane.generation.ids.is_empty() {
-            if lane.core.special {
+    for (&(slot, _, special), &eff_plan) in active.iter().zip(&effective) {
+        if eff_plan == plan {
+            if special {
                 sampled.push(slot);
             } else {
                 ready.push(slot);
             }
         }
     }
+    Some((plan, sampled, ready))
+}
+
+fn decode_tick<'model>(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'model>>],
+    run: &mut Run<'_, 'model>,
+) -> CliResult<bool> {
+    // Lanes with different plans decode in plan groups that alternate 1:1 per tick.
+    let active: Vec<(usize, Plan, bool)> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, lane)| {
+            let lane = lane.as_ref()?;
+            (!lane.generation.ids.is_empty()).then_some((slot, lane.plan, lane.core.special))
+        })
+        .collect();
+    let Some((plan, sampled, mut ready)) = select_decode_tick_slots(&active, &mut run.rotation) else {
+        return Ok(false);
+    };
     // Sampled and constrained lanes read one row each through the sampling readout.
     for slot in sampled {
         decode_sampled(slots, slot, run)?;
@@ -1862,7 +1875,9 @@ fn decode_group<'model>(
         })
         .collect();
     let observe = run.sentinel.enabled()
-        && inputs.iter().any(|(session, _)| !session.plan().for_decode().is_exact());
+        && inputs
+            .iter()
+            .any(|(session, _)| !session.plan().for_decode_width(inputs.len()).for_decode().is_exact());
     let mut health = vec![VfHealth::default(); inputs.len()];
     let start = Instant::now();
     let result = if observe {
@@ -2068,6 +2083,7 @@ const QWEN4_SHORT_TAIL_PREFILL_MIN_S: f64 = 0.15;
 const FLASH_MTP_CONVERGE_PREFILL_TOKENS: usize = 8192;
 const GLM53_CONVERGE_PREFILL_TOKENS: usize = 4096;
 const DEEPSEEK41_CONVERGE_PREFILL_TOKENS: usize = 4096;
+const QWEN27_CONVERGE_PREFILL_TOKENS: usize = 4096;
 
 /// How ready lanes wait for a sibling that is about to finish its prefill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2079,9 +2095,9 @@ struct SiblingConverge {
 }
 
 /// Flash/Qwen4 MoE with batched MTP wait up to 8192 prefill tokens, and GLM-5.3 with NextN MTP,
-/// DeepSeek-V4.1, or Ling-3.2 waits up to 4096 prefill tokens so nearby natural-length lanes
-/// converge into shared-weight batched decode instead of draining serially at width one. Slower
-/// dense/MLA models keep disjoint ready-lane decode windows.
+/// DeepSeek-V4.1, Ling-3.2, or Qwen3.8-27B waits up to 4096 prefill tokens so nearby natural-length
+/// lanes converge into shared-weight batched decode instead of draining serially at width one.
+/// Slower models keep disjoint ready-lane decode windows.
 fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool, glm_mtp: bool) -> Option<SiblingConverge> {
     use precision::ModelKind::*;
     match kind {
@@ -2095,6 +2111,10 @@ fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool, glm_mtp: bool) 
         }),
         DeepSeek41 | Bailing | Inkling2 | Ernie55 => Some(SiblingConverge {
             prefill_tokens: DEEPSEEK41_CONVERGE_PREFILL_TOKENS,
+            drain_far_short_tails: true,
+        }),
+        Qwen27 => Some(SiblingConverge {
+            prefill_tokens: QWEN27_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
         _ => None,
@@ -2265,12 +2285,60 @@ fn glm53_mtp_converges_heterogeneous_w4_siblings_within_4096_tokens() {
 #[cfg(test)]
 #[test]
 fn slow_prefill_models_do_not_hold_ready_lanes_across_prefill_chunks() {
-    for kind in [precision::ModelKind::Qwen27, precision::ModelKind::Moss] {
-        assert_eq!(sibling_converge(kind, false, false), None);
-        assert_eq!(sibling_converge(kind, true, true), None);
-    }
+    assert_eq!(sibling_converge(precision::ModelKind::Moss, false, false), None);
+    assert_eq!(sibling_converge(precision::ModelKind::Moss, true, true), None);
     assert_eq!(sibling_converge(precision::ModelKind::Glm53, false, false), None);
     assert_eq!(sibling_converge(precision::ModelKind::Glm53, true, false), None);
+
+    let qwen27 = sibling_converge(precision::ModelKind::Qwen27, false, false).unwrap();
+    assert_eq!(qwen27.prefill_tokens, 4096);
+    assert!(qwen27.drain_far_short_tails);
+    assert_eq!(sibling_converge(precision::ModelKind::Qwen27, true, true), Some(qwen27));
+}
+
+#[cfg(test)]
+#[test]
+fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
+    let mut rotation = Rotation::default();
+    let full = [
+        (0, Plan::C_QWEN_WIDE_M4, false),
+        (1, Plan::C_QWEN_WIDE_M4, false),
+        (2, Plan::C_QWEN_WIDE_M4, false),
+        (3, Plan::C_QWEN_WIDE_M4, false),
+    ];
+    let (plan, sampled, ready) = select_decode_tick_slots(&full, &mut rotation).unwrap();
+    assert_eq!(plan, Plan::C_QWEN_WIDE_M4);
+    assert!(sampled.is_empty());
+    assert_eq!(ready, [0, 1, 2, 3]);
+
+    for active in [
+        vec![(0, Plan::C_QWEN_WIDE_M4, false), (1, Plan::C_QWEN_WIDE_M4, false), (2, Plan::EXACT, false)],
+        vec![(0, Plan::C_QWEN_WIDE_M4, false), (1, Plan::EXACT, false), (2, Plan::EXACT, false)],
+        vec![
+            (0, Plan::C_QWEN_WIDE_M4, false),
+            (1, Plan::C_QWEN_WIDE_M4, false),
+            (2, Plan::C_QWEN_WIDE_M4, false),
+            (3, Plan::EXACT, false),
+        ],
+    ] {
+        let mut rot = Rotation::default();
+        let expected_ready: Vec<usize> = active.iter().map(|&(slot, _, _)| slot).collect();
+        let (plan, sampled, ready) = select_decode_tick_slots(&active, &mut rot).unwrap();
+        assert_eq!(plan, Plan::EXACT);
+        assert!(sampled.is_empty());
+        assert_eq!(ready, expected_ready);
+        assert_eq!(text_engine::decode_widths(ready.len()), &[ready.len()]);
+    }
+
+    let mut rot = Rotation::default();
+    let incompatible = [
+        (0, Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, false),
+        (1, Plan::EXACT, false),
+    ];
+    let (first_plan, _, first_ready) = select_decode_tick_slots(&incompatible, &mut rot).unwrap();
+    let (second_plan, _, second_ready) = select_decode_tick_slots(&incompatible, &mut rot).unwrap();
+    assert_eq!((first_plan, first_ready), (Plan::EXACT, vec![1]));
+    assert_eq!((second_plan, second_ready), (Plan::K_QWEN_KV_Q8, vec![0]));
 }
 
 #[cfg(test)]

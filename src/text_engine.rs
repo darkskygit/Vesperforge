@@ -67,7 +67,7 @@ pub fn decode_widths(width: usize) -> &'static [usize] {
         0 => &[],
         1 => &[1],
         2 => &[2],
-        3 => &[2, 1],
+        3 => &[3],
         4 => &[4],
         _ => unreachable!("batch width exceeds four"),
     }
@@ -790,9 +790,13 @@ impl TextEngine {
 
     fn decode_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
         let plans: Vec<Plan> = ready.iter().map(|&slot| self.device.facts(slot).plan).collect();
-        let plan = self.rotation.choose(&plans).expect("a ready lane");
+        let effective = precision::effective_decode_plans(&plans);
+        let plan = self.rotation.choose(&effective).expect("a ready lane");
         let group: Vec<usize> = rotated(ready, self.decode_cursor)
-            .filter(|&slot| self.device.facts(slot).plan == plan)
+            .filter(|&slot| {
+                let idx = ready.iter().position(|&s| s == slot).expect("ready slot");
+                effective[idx] == plan
+            })
             .take(MAX_BATCH)
             .collect();
         self.decode_cursor = group.last().expect("a ready lane") + 1;
@@ -1298,6 +1302,9 @@ mod tests {
         context_left: Option<usize>,
         /// Model deferred cohort state (no lane reports a cohort when unset).
         cohorts: Option<Cohorts>,
+        /// Optional per-mode plan override for mixed-precision decode grouping tests.
+        wide_m4_auto: bool,
+        wide_m4_fast_kv: bool,
         /// The slot whose snapshot export finds changed weights.
         fail_capture: Option<usize>,
         /// The slot whose cohort chunk fails once it reaches the cursor.
@@ -1427,8 +1434,15 @@ mod tests {
 
         fn facts(&self, slot: usize) -> Facts {
             let lane = self.lanes[slot].as_ref().unwrap();
+            let plan = match lane.mode {
+                PrecisionMode::Auto if self.wide_m4_auto => Plan::C_QWEN_WIDE_M4,
+                PrecisionMode::Fast if self.wide_m4_fast_kv => {
+                    Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8
+                }
+                _ => Plan::EXACT,
+            };
             Facts {
-                plan: Plan::EXACT,
+                plan,
                 mode: lane.mode,
                 context_left: self.context_left.unwrap_or(1 << 20),
                 prefill_remaining: lane.prompt.saturating_sub(lane.cursor),
@@ -1976,10 +1990,69 @@ mod tests {
     }
 
     #[test]
-    fn decode_widths_split_three_lanes_and_cover_the_rest_in_one_call() {
-        for (width, expected) in [(0, &[][..]), (1, &[1]), (2, &[2]), (3, &[2, 1]), (4, &[4])] {
+    fn decode_widths_cover_up_to_four_lanes_in_one_call() {
+        for (width, expected) in [(0, &[][..]), (1, &[1]), (2, &[2]), (3, &[3]), (4, &[4])] {
             assert_eq!(decode_widths(width), expected);
         }
+    }
+
+    #[test]
+    fn sub_four_wide_m4_lanes_merge_with_exact_without_mutating_lane_plan() {
+        for modes in [
+            vec![PrecisionMode::Auto, PrecisionMode::Auto, PrecisionMode::Exact],
+            vec![PrecisionMode::Auto, PrecisionMode::Exact, PrecisionMode::Exact],
+            vec![
+                PrecisionMode::Auto,
+                PrecisionMode::Auto,
+                PrecisionMode::Auto,
+                PrecisionMode::Exact,
+            ],
+        ] {
+            let expected_slots: Vec<usize> = (0..modes.len()).collect();
+            let device = Fake { wide_m4_auto: true, ..Fake::default() };
+            let (mut engine, calls) = engine_with(device);
+            let mut events = Vec::new();
+            for (slot, mode) in modes.iter().copied().enumerate() {
+                engine.admit(spec(100, 4, mode, true, false)).unwrap();
+                engine.start(slot, 1, &mut events);
+            }
+            engine.decode_step(&expected_slots, &mut events);
+            assert_eq!(*calls.borrow(), [Call::Decode(expected_slots.clone())]);
+            for (slot, mode) in modes.iter().copied().enumerate() {
+                let expected_plan = if mode == PrecisionMode::Auto {
+                    Plan::C_QWEN_WIDE_M4
+                } else {
+                    Plan::EXACT
+                };
+                assert_eq!(engine.device.facts(slot).plan, expected_plan);
+            }
+        }
+
+        // Four wide lanes still stay in their own width-4 cohort.
+        let device = Fake { wide_m4_auto: true, ..Fake::default() };
+        let (mut engine, calls) = engine_with(device);
+        let mut events = Vec::new();
+        for slot in 0..4 {
+            engine.admit(spec(100, 4, PrecisionMode::Auto, true, false)).unwrap();
+            engine.start(slot, 1, &mut events);
+        }
+        engine.admit(spec(100, 4, PrecisionMode::Exact, true, false)).unwrap();
+        engine.start(4, 1, &mut events);
+        engine.decode_step(&[0, 1, 2, 3, 4], &mut events);
+        engine.decode_step(&[0, 1, 2, 3, 4], &mut events);
+        assert_eq!(*calls.borrow(), [Call::Decode(vec![4]), Call::Decode(vec![0, 1, 2, 3])]);
+
+        // Incompatible non-wide bits stay separated even below width 4.
+        let device = Fake { wide_m4_auto: true, wide_m4_fast_kv: true, ..Fake::default() };
+        let (mut engine, calls) = engine_with(device);
+        let mut events = Vec::new();
+        engine.admit(spec(100, 4, PrecisionMode::Fast, true, false)).unwrap();
+        engine.start(0, 1, &mut events);
+        engine.admit(spec(100, 4, PrecisionMode::Exact, true, false)).unwrap();
+        engine.start(1, 1, &mut events);
+        engine.decode_step(&[0, 1], &mut events);
+        engine.decode_step(&[0, 1], &mut events);
+        assert_eq!(*calls.borrow(), [Call::Decode(vec![1]), Call::Decode(vec![0])]);
     }
 
     #[test]

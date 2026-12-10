@@ -90,7 +90,9 @@ impl Plan {
     pub const W_MASK: Self = Self(0x000f_f000);
     pub const FAST_MASK: Self = Self(0x7f00_0000);
     /// Knobs that may only act in decode. Prefill always keeps a clean exact frontier.
-    pub const DECODE_ONLY: Self = Self(Self::K_MASK.0 | Self::W_MASK.0);
+    pub const DECODE_ONLY: Self = Self(
+        Self::K_MASK.0 | Self::W_MASK.0 | Self::C_QWEN_WIDE_M4.0 | Self::C_FLASH_WIDE_QMV.0,
+    );
 
     /// Every knob this build defines, with its stable receipt name.
     pub const KNOWN: [(Self, &'static str); 12] = [
@@ -151,6 +153,15 @@ impl Plan {
     /// Strip decode-only knobs for a prefill call.
     pub const fn for_prefill(self) -> Self {
         self.without(Self::DECODE_ONLY)
+    }
+
+    /// Strip width-4-only decode knobs when fewer than four lanes decode together.
+    pub const fn for_decode_width(self, active: usize) -> Self {
+        if active < 4 {
+            self.without(Self::C_QWEN_WIDE_M4)
+        } else {
+            self
+        }
     }
 
     pub const fn for_decode(self) -> Self {
@@ -286,6 +297,25 @@ pub fn candidate_plan_override() -> Result<Option<Plan>, String> {
         .into_string()
         .map_err(|_| "invalid VESPERFORGE_CANDIDATE_PLAN: expected UTF-8".to_owned())?;
     parse_candidate_plan_override(Some(&text))
+}
+
+/// Normalize decode-step plans for a group of active lanes.
+///
+/// `Plan::C_QWEN_WIDE_M4` stays active only when at least four lanes share that exact plan.
+/// Smaller cohorts strip `C_QWEN_WIDE_M4` so mixed exact and wide lanes merge under `0-ULP`
+/// decode instead of serializing.
+pub fn effective_decode_plans(plans: &[Plan]) -> Vec<Plan> {
+    plans
+        .iter()
+        .map(|&plan| {
+            if plan.contains(Plan::C_QWEN_WIDE_M4) {
+                let matching = plans.iter().filter(|&&other| other == plan).count();
+                plan.for_decode_width(matching)
+            } else {
+                plan
+            }
+        })
+        .collect()
 }
 
 /// Resolve a request's mode to a plan, returning an error on invalid `VESPERFORGE_CANDIDATE_PLAN`.
@@ -503,9 +533,49 @@ mod tests {
 
     #[test]
     fn prefill_keeps_only_compute_and_fast_knobs() {
-        let plan = Plan::C_TF32_PREFILL | Plan::K_QWEN_KV_Q8 | Plan::W_HOT_HI6 | Plan::FAST_MOSS_NEWTON_SKIP;
+        let plan = Plan::C_TF32_PREFILL
+            | Plan::C_QWEN_WIDE_M4
+            | Plan::C_FLASH_WIDE_QMV
+            | Plan::K_QWEN_KV_Q8
+            | Plan::W_HOT_HI6
+            | Plan::FAST_MOSS_NEWTON_SKIP;
+        assert_eq!(
+            Plan::DECODE_ONLY,
+            Plan(Plan::K_MASK.0 | Plan::W_MASK.0 | Plan::C_QWEN_WIDE_M4.0 | Plan::C_FLASH_WIDE_QMV.0)
+        );
         assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::FAST_MOSS_NEWTON_SKIP);
+        assert_eq!(Plan::C_QWEN_WIDE_M4.for_prefill(), Plan::EXACT);
+        assert_eq!(Plan::C_FLASH_WIDE_QMV.for_prefill(), Plan::EXACT);
         assert_eq!(Plan::EXACT.for_prefill(), Plan::EXACT);
+    }
+
+    #[test]
+    fn for_decode_width_strips_wide_m4_below_four_and_preserves_other_bits() {
+        let wide_plus = Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8 | Plan::C_FLASH_WIDE_QMV;
+        for active in 0..4 {
+            assert_eq!(Plan::C_QWEN_WIDE_M4.for_decode_width(active), Plan::EXACT);
+            assert_eq!(
+                wide_plus.for_decode_width(active),
+                Plan::K_QWEN_KV_Q8 | Plan::C_FLASH_WIDE_QMV
+            );
+            assert_eq!(Plan::EXACT.for_decode_width(active), Plan::EXACT);
+        }
+        for active in [4, 5, 8] {
+            assert_eq!(Plan::C_QWEN_WIDE_M4.for_decode_width(active), Plan::C_QWEN_WIDE_M4);
+            assert_eq!(wide_plus.for_decode_width(active), wide_plus);
+        }
+        assert_eq!(
+            effective_decode_plans(&[Plan::C_QWEN_WIDE_M4; 4]),
+            vec![Plan::C_QWEN_WIDE_M4; 4]
+        );
+        assert_eq!(
+            effective_decode_plans(&[Plan::C_QWEN_WIDE_M4, Plan::C_QWEN_WIDE_M4, Plan::EXACT]),
+            vec![Plan::EXACT; 3]
+        );
+        assert_eq!(
+            effective_decode_plans(&[Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, Plan::EXACT]),
+            vec![Plan::K_QWEN_KV_Q8, Plan::EXACT]
+        );
     }
 
     #[test]

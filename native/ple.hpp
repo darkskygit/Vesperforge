@@ -700,6 +700,8 @@ inline void prefetch_at(const Weights& weights, const std::string& layer_prefix,
                     history.data());
 }
 
+inline constexpr size_t max_chunk_prefetch_tokens = 8192;
+
 inline void prefetch(const Weights& weights, const std::string& layer_prefix,
                      std::span<const uint32_t> tokens, uint32_t eos_id, PleCache& cache,
                      const MappedSource& source) {
@@ -708,6 +710,18 @@ inline void prefetch(const Weights& weights, const std::string& layer_prefix,
     }
     ensure_hash_tables(weights, layer_prefix + ".ple.ple_embedding", eos_id, cache, source);
     prefetch_at(weights, layer_prefix, tokens, eos_id, cache, source, cache.token_history);
+}
+
+inline void prefetch_chunk(const Weights& weights, const std::string& layer_prefix,
+                           std::span<const uint32_t> tokens, uint32_t eos_id, PleCache& cache,
+                           const MappedSource& source) {
+    if (!source || !source.prefetch || tokens.size() <= 16 ||
+        tokens.size() > max_chunk_prefetch_tokens) {
+        return;
+    }
+    ensure_hash_tables(weights, layer_prefix + ".ple.ple_embedding", eos_id, cache, source);
+    source.prefetch(source.tables, &*cache.hash_tables, tokens.data(), tokens.size(), eos_id,
+                    cache.token_history.data());
 }
 
 inline Step prepare(const Weights& weights, const std::string& prefix,

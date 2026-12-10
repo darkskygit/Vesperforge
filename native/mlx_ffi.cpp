@@ -9,11 +9,15 @@
 #include <mlx/stream.h>
 #include <os/signpost.h>
 
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 
 extern "C" bool vf_device_is_ultra() noexcept {
@@ -43,6 +47,64 @@ extern "C" bool vf_device_is_ultra() noexcept {
         return false;
     }();
     return ultra;
+}
+
+extern "C" int32_t vf_device_gpu_cores() noexcept {
+    try {
+        if (!mlx::core::is_available(mlx::core::Device::gpu)) {
+            return 0;
+        }
+        const auto& info = mlx::core::device_info(mlx::core::Device::gpu);
+        for (const char* key : {"core_count", "gpu_core_count"}) {
+            const auto it = info.find(key);
+            if (it == info.end()) {
+                continue;
+            }
+            const int32_t parsed = std::visit(
+                [](const auto& value) -> int32_t {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<T, size_t>) {
+                        const size_t capped =
+                            std::min(value, static_cast<size_t>(std::numeric_limits<int32_t>::max()));
+                        return static_cast<int32_t>(capped);
+                    } else if constexpr (std::is_same_v<T, std::string>) {
+                        int32_t out = 0;
+                        const char* begin = value.data();
+                        const char* end = begin + value.size();
+                        const auto [ptr, ec] = std::from_chars(begin, end, out);
+                        return (ec == std::errc() && ptr == end && out > 0) ? out : 0;
+                    } else {
+                        return 0;
+                    }
+                },
+                it->second);
+            if (parsed > 0) {
+                return parsed;
+            }
+        }
+        int32_t cores = 0;
+        if (auto* pipe = popen("/usr/sbin/ioreg -r -c AGXAccelerator -d 1", "r")) {
+            char line[4096];
+            constexpr std::string_view key = "\"gpu-core-count\" = ";
+            while (std::fgets(line, sizeof(line), pipe)) {
+                const std::string_view sv(line);
+                const auto pos = sv.find(key);
+                if (pos != std::string_view::npos) {
+                    const char* start = sv.data() + pos + key.size();
+                    int32_t parsed = 0;
+                    const auto [_, ec] = std::from_chars(start, sv.data() + sv.size(), parsed);
+                    if (ec == std::errc() && parsed > 0) {
+                        cores = parsed;
+                    }
+                    break;
+                }
+            }
+            pclose(pipe);
+        }
+        return cores > 0 ? cores : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 extern "C" bool vf_mlx_is_nax_available() noexcept {
@@ -115,6 +177,14 @@ extern "C" bool vf_device_clear_cache() noexcept {
         return true;
     } catch (...) {
         return false;
+    }
+}
+
+extern "C" void vf_mlx_synchronize_and_clear_cache() noexcept {
+    try {
+        vf::sync_current_thread_streams();
+        mlx::core::clear_cache();
+    } catch (...) {
     }
 }
 

@@ -271,15 +271,50 @@ impl PrefillChunks {
     }
 }
 
+fn should_evict_after_reclaim(
+    mut sample_tight: impl FnMut() -> bool,
+    mut reclaim: impl FnMut(),
+) -> bool {
+    if !sample_tight() {
+        return false;
+    }
+    reclaim();
+    sample_tight()
+}
+
+fn resolve_decode_batch_plan(plans: &[Plan]) -> Result<Plan, TextError> {
+    let effective = crate::precision::effective_decode_plans(plans);
+    let Some(&first) = effective.first() else {
+        return Err(TextError::other("decode lanes must share one precision plan".into()));
+    };
+    if effective.iter().all(|&plan| plan == first) {
+        Ok(first)
+    } else {
+        Err(TextError::other("decode lanes must share one precision plan".into()))
+    }
+}
+
+#[cfg(test)]
 fn flash_prefill_chunk(
     kind: ModelKind,
     setting: Option<&OsStr>,
     host_memory: Option<u64>,
     streams: usize,
 ) -> PrefillChunks {
+    flash_prefill_chunk_for_cores(kind, setting, host_memory, streams, 0)
+}
+
+fn flash_prefill_chunk_for_cores(
+    kind: ModelKind,
+    setting: Option<&OsStr>,
+    host_memory: Option<u64>,
+    streams: usize,
+    gpu_cores: usize,
+) -> PrefillChunks {
     let memory = host_memory.unwrap_or(0);
     match setting {
         None => PrefillChunks::Full(match kind {
+            ModelKind::Qwen4Moe35B if gpu_cores > 0 && gpu_cores < 60 => 1024,
             ModelKind::Qwen4Moe35B => 4096,
             ModelKind::FlashNext if memory >= WIDE_FLASH_NEXT_PREFILL_HOST_MEMORY && streams == 1 => 8192,
             ModelKind::FlashNext if memory >= WIDE_FLASH_NEXT_PREFILL_HOST_MEMORY => 4096,
@@ -295,6 +330,29 @@ fn flash_prefill_chunk(
         Some(value) if value == "8192" || value == "8192-wide" => PrefillChunks::Full(8192),
         _ => PrefillChunks::Full(PREFILL_CHUNK),
     }
+}
+
+fn prefill_schedule_for_cores(kind: ModelKind, gpu_cores: usize) -> PrefillChunks {
+    match kind {
+        ModelKind::Qwen4Moe35B | ModelKind::FlashNext => {
+            flash_prefill_chunk_for_cores(kind, None, host_memory_bytes(), 1, gpu_cores)
+        }
+        ModelKind::Qwen27 | ModelKind::Inkling2 | ModelKind::Ernie55 => PrefillChunks::Full(1024),
+        ModelKind::Bailing => PrefillChunks::Full(bailing_prefill_chunk(host_memory_bytes())),
+        _ => PrefillChunks::Full(PREFILL_CHUNK),
+    }
+}
+
+fn device_gpu_cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        let cores = unsafe { vf_device_gpu_cores() };
+        usize::try_from(cores).unwrap_or(0)
+    })
+}
+
+fn mlx_synchronize_and_clear_cache() {
+    unsafe { vf_mlx_synchronize_and_clear_cache() };
 }
 
 fn flash_cohort_limits(
@@ -1077,11 +1135,12 @@ impl TextModel {
                 ((4096 / seg).max(1), 4096, seg)
             }
             ModelKind::FlashNext | ModelKind::Qwen4Moe35B => flash_cohort_limits(
-                flash_prefill_chunk(
+                flash_prefill_chunk_for_cores(
                     self.kind(),
                     env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(),
                     host_memory_bytes(),
                     sessions.len(),
+                    device_gpu_cores(),
                 ),
                 env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").as_deref(),
                 env::var_os("VESPERFORGE_FLASH_COHORT_SEG").as_deref(),
@@ -1153,22 +1212,28 @@ impl TextModel {
                 .collect();
             inkling2_runtime::PrefillRemainingGuard::new(&remaining)
         });
-        let result = native_call(|error, capacity| unsafe {
-            if self.kind == ModelKind::DeepSeek41 {
-                let lookahead: Vec<_> = layout.iter().map(|(lane, range)| {
-                    let p = pending[*lane];
-                    DeepSeekLookahead {
-                        tokens: p.tokens[range.end..].as_ptr(),
-                        rows: p.deepseek_chunk(range.end).len(),
-                    }
-                }).collect();
-                vf_dsv41_cohort_prefill_p(segments.as_ptr(), lookahead.as_ptr(), segments.len(),
-                                         seeds.as_mut_ptr(), plan.for_prefill().bits(), error, capacity)
-            } else {
-                vf_text_cohort_prefill_p(segments.as_ptr(), segments.len(), seeds.as_mut_ptr(),
-                                        plan.for_prefill().bits(), error, capacity)
-            }
-        });
+        let result = {
+            let _ple_lookahead = self.is_flash_next().then(|| {
+                let lookahead = cohort_ple_lookahead(&layout, &pending, max_segment);
+                PlePrefillLookaheadGuard::new(&lookahead)
+            });
+            native_call(|error, capacity| unsafe {
+                if self.kind == ModelKind::DeepSeek41 {
+                    let lookahead: Vec<_> = layout.iter().map(|(lane, range)| {
+                        let p = pending[*lane];
+                        DeepSeekLookahead {
+                            tokens: p.tokens[range.end..].as_ptr(),
+                            rows: p.deepseek_chunk(range.end).len(),
+                        }
+                    }).collect();
+                    vf_dsv41_cohort_prefill_p(segments.as_ptr(), lookahead.as_ptr(), segments.len(),
+                                             seeds.as_mut_ptr(), plan.for_prefill().bits(), error, capacity)
+                } else {
+                    vf_text_cohort_prefill_p(segments.as_ptr(), segments.len(), seeds.as_mut_ptr(),
+                                            plan.for_prefill().bits(), error, capacity)
+                }
+            })
+        };
         if let Err(error) = result {
             if let Some(engram) = &self.deepseek_engram {
                 engram.cancel();
@@ -1201,11 +1266,11 @@ impl TextModel {
         let Some((rows, complete)) = sessions.first().and_then(|s| s.next_prefill_chunk()) else {
             return Err(TextError::other("no batch prefill chunk is available".into()));
         };
-        let plan = sessions[0].plan;
+        let plan = sessions[0].plan.for_prefill();
         if self.kind != ModelKind::Qwen27 || !(2..=4).contains(&sessions.len()) || !(2..=1024).contains(&rows)
             || sessions.iter().any(|s| {
                 !std::ptr::eq(s.model, self) || s.next_prefill_chunk() != Some((rows, complete))
-                    || s.plan != plan
+                    || s.plan.for_prefill() != plan
             })
         {
             return Err(TextError::other("batch prefill needs equal Dense Qwen chunks".into()));
@@ -2924,22 +2989,43 @@ impl TextModel {
         projected_tokens: usize,
         projected_kv_growth: u64,
     ) -> Result<(), TextError> {
-        self.probe_resident_tables(
+        self.probe_resident_tables_with_reclaim(
             force_probe,
             projected_tokens,
             projected_kv_growth,
             crate::bench_memory::live_memory_pressure,
             crate::bench_memory::live_metal_headroom,
+            mlx_synchronize_and_clear_cache,
         )
     }
 
+    #[cfg(test)]
     fn probe_resident_tables(
         &self,
         force_probe: bool,
         projected_tokens: usize,
         projected_kv_growth: u64,
-        memory_pressure: impl FnOnce() -> Option<(u64, u64)>,
-        metal_headroom: impl FnOnce() -> Option<(u64, u64)>,
+        memory_pressure: impl FnMut() -> Option<(u64, u64)>,
+        metal_headroom: impl FnMut() -> Option<(u64, u64)>,
+    ) -> Result<(), TextError> {
+        self.probe_resident_tables_with_reclaim(
+            force_probe,
+            projected_tokens,
+            projected_kv_growth,
+            memory_pressure,
+            metal_headroom,
+            || {},
+        )
+    }
+
+    fn probe_resident_tables_with_reclaim(
+        &self,
+        force_probe: bool,
+        projected_tokens: usize,
+        projected_kv_growth: u64,
+        mut memory_pressure: impl FnMut() -> Option<(u64, u64)>,
+        mut metal_headroom: impl FnMut() -> Option<(u64, u64)>,
+        reclaim: impl FnMut(),
     ) -> Result<(), TextError> {
         if self.deepseek_engram.is_none() && (!self.has_standby_tables
             || self.resident_tables_evicted.load(Ordering::Acquire)
@@ -2963,24 +3049,30 @@ impl TextModel {
         if bucket_grew {
             self.last_kv_probe_bucket.store(bucket, Ordering::Relaxed);
         }
-        let host_tight = memory_pressure().is_some_and(
-            |(reclaimable, pressure)| {
+        let stream_mode = if self.deepseek_engram.is_some() {
+            StreamMode::Auto
+        } else {
+            self.stream_mode
+        };
+        let table_bytes = self.ple_tables.as_ref().map_or(0, |p| p.table_bytes())
+            + self.glm_embedding.as_ref().map_or(0, |g| g.table_bytes());
+        let metal_margin = table_bytes.clamp(8 << 30, 24 << 30);
+        let is_tight = || {
+            let host_tight = memory_pressure().is_some_and(|(reclaimable, pressure)| {
                 engram_stream::should_evict_at_runtime(
-                    if self.deepseek_engram.is_some() { StreamMode::Auto } else { self.stream_mode },
+                    stream_mode,
                     reclaimable.saturating_sub(projected_kv_growth),
                     pressure,
                     self.low_watermark_bytes,
                 )
-            },
-        );
-        let table_bytes = self.ple_tables.as_ref().map_or(0, |p| p.table_bytes())
-            + self.glm_embedding.as_ref().map_or(0, |g| g.table_bytes());
-        let metal_margin = table_bytes.clamp(8 << 30, 24 << 30);
-        let metal_tight = metal_headroom().is_some_and(|(allocated, recommended)| {
-            let projected_allocated = allocated.saturating_add(projected_kv_growth);
-            projected_allocated.saturating_add(metal_margin) > recommended
-        });
-        if host_tight || metal_tight {
+            });
+            let metal_tight = metal_headroom().is_some_and(|(allocated, recommended)| {
+                let projected_allocated = allocated.saturating_add(projected_kv_growth);
+                projected_allocated.saturating_add(metal_margin) > recommended
+            });
+            host_tight || metal_tight
+        };
+        if should_evict_after_reclaim(is_tight, reclaim) {
             let _ = self.evict_resident_tables()?;
         }
         Ok(())
@@ -3271,16 +3363,14 @@ impl TextModel {
             ));
         }
         let glm_schedule = lanes[0].0.glm_decode_schedule;
-        let plan = lanes[0].0.plan;
+        let raw_plans: Vec<Plan> = lanes.iter().map(|(session, _)| session.plan).collect();
+        let plan = resolve_decode_batch_plan(&raw_plans)?;
         let mut inputs = Vec::with_capacity(lanes.len());
         let mut max_projected = 0usize;
         let mut growth = 0;
         for (session, token) in lanes.iter() {
             if !std::ptr::eq(session.model, self) || !session.ready {
                 return Err(TextError::other("decode lanes must be ready sessions of one model".into()));
-            }
-            if session.plan != plan {
-                return Err(TextError::other("decode lanes must share one precision plan".into()));
             }
             if session.glm_decode_schedule != glm_schedule {
                 return Err(TextError::other("GLM decode lanes must use one schedule".into()));
@@ -3571,12 +3661,16 @@ impl TextModel {
     /// host only, never on how many sessions run, so snapshot keys stay stable under load.
     fn prefill_schedule(&self) -> PrefillChunks {
         if self.is_flash_next() {
-            flash_prefill_chunk(
-                self.kind,
-                env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(),
-                host_memory_bytes(),
-                1,
-            )
+            match env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK") {
+                Some(setting) => flash_prefill_chunk_for_cores(
+                    self.kind,
+                    Some(setting.as_os_str()),
+                    host_memory_bytes(),
+                    1,
+                    device_gpu_cores(),
+                ),
+                None => prefill_schedule_for_cores(self.kind, device_gpu_cores()),
+            }
         } else if self.kind == ModelKind::Qwen27 {
             qwen27_prefill_chunk(env::var_os("VESPERFORGE_QWEN27_PREFILL_CHUNK").as_deref())
         } else if let Some(engram) = &self.deepseek_engram {
@@ -4407,6 +4501,10 @@ impl TextSession<'_> {
             let remaining = tokens.len().saturating_sub(end).min(i32::MAX as usize) as i32;
             let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
                 .then(|| inkling2_runtime::PrefillRemainingGuard::single(remaining));
+            let _ple_lookahead = (self.model.is_flash_next() && end < tokens.len()).then(|| {
+                let next_end = schedule.end(end, tokens.len());
+                PlePrefillLookaheadGuard::single(&tokens[end..next_end])
+            });
             self.forward(&tokens[start..end], &positions[start..end], &[], ForwardMode::Prefill, readout)?;
             start = end;
         }
@@ -4740,6 +4838,10 @@ impl TextSession<'_> {
         let remaining = limit.saturating_sub(end).min(i32::MAX as usize) as i32;
         let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
             .then(|| inkling2_runtime::PrefillRemainingGuard::single(remaining));
+        let _ple_lookahead = (self.model.is_flash_next() && !complete).then(|| {
+            let next_end = p.schedule.end(end, p.tokens.len());
+            PlePrefillLookaheadGuard::single(&p.tokens[end..next_end])
+        });
         match (complete, margin) {
             (true, Some(margin)) => {
                 let mut out = self.output();
@@ -4750,6 +4852,7 @@ impl TextSession<'_> {
             (true, None) => self.forward(tokens, positions, &[], mode, Readout::Token(&mut token))?,
             (false, _) => self.forward(tokens, positions, &[], mode, Readout::None)?,
         }
+        drop(_ple_lookahead);
         if complete {
             self.complete_prefill(end, p.next_position);
             Ok(Some(token))
@@ -4858,6 +4961,12 @@ impl TextSession<'_> {
             let remaining = token_ids.len().saturating_sub(end).min(i32::MAX as usize) as i32;
             let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
                 .then(|| inkling2_runtime::PrefillRemainingGuard::single(remaining));
+            let _ple_lookahead =
+                (self.model.is_flash_next() && vision.is_empty() && end < token_ids.len())
+                    .then(|| {
+                        let next_end = schedule.end(end, token_ids.len());
+                        PlePrefillLookaheadGuard::single(&token_ids[end..next_end])
+                    });
             self.forward(
                 chunk,
                 &positions[start..end],
@@ -5454,8 +5563,14 @@ impl TextSession<'_> {
         health: Option<&mut VfHealth>,
     ) -> Result<(), TextError> {
         let decoding = matches!(mode, ForwardMode::Decode);
-        // Prefill keeps a clean exact frontier for decode-only knobs.
-        let plan = if decoding { self.plan } else { self.plan.for_prefill() }.bits();
+        // Prefill keeps a clean exact frontier for decode-only knobs, and single-lane decode
+        // strips width-4-only knobs without altering the session's stored plan.
+        let plan = if decoding {
+            self.plan.for_decode_width(1)
+        } else {
+            self.plan.for_prefill()
+        }
+        .bits();
         let health = health.map_or(std::ptr::null_mut(), |record| record as *mut VfHealth);
         let (logits, count, token): (*mut f32, usize, *mut u32) = match output {
             Readout::None => (std::ptr::null_mut(), 0, std::ptr::null_mut()),
@@ -6635,6 +6750,76 @@ struct NativeDFlash2BatchStep {
     nonfinite: bool,
 }
 
+#[repr(C)]
+struct NativePleLookahead {
+    tokens: *const u32,
+    rows: usize,
+}
+
+struct PlePrefillLookaheadGuard<'a>(std::marker::PhantomData<&'a [u32]>);
+
+impl<'a> PlePrefillLookaheadGuard<'a> {
+    fn new(lanes: &[Option<&'a [u32]>]) -> Self {
+        let entries: Vec<NativePleLookahead> = lanes
+            .iter()
+            .map(|slice| match slice {
+                Some(tokens) => NativePleLookahead {
+                    tokens: tokens.as_ptr(),
+                    rows: tokens.len(),
+                },
+                None => NativePleLookahead {
+                    tokens: std::ptr::null(),
+                    rows: 0,
+                },
+            })
+            .collect();
+        // SAFETY: `entries` points into `'a` slices that stay live across the native call,
+        // and Drop clears the thread-local spans before `'a` ends.
+        unsafe { vf_ple_set_prefill_lookahead(entries.as_ptr(), entries.len()) };
+        Self(std::marker::PhantomData)
+    }
+
+    fn single(next: &'a [u32]) -> Self {
+        Self::new(&[Some(next)])
+    }
+}
+
+impl Drop for PlePrefillLookaheadGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: clearing the thread-local hint with null and zero length is always safe.
+        unsafe { vf_ple_set_prefill_lookahead(std::ptr::null(), 0) };
+    }
+}
+
+fn cohort_ple_lookahead<'a>(
+    layout: &[(usize, std::ops::Range<usize>)],
+    pending: &[&'a TextPrefill],
+    max_segment: usize,
+) -> Vec<Option<&'a [u32]>> {
+    let mut last_idx_for_lane = std::collections::HashMap::with_capacity(pending.len());
+    for (idx, &(lane, _)) in layout.iter().enumerate() {
+        last_idx_for_lane.insert(lane, idx);
+    }
+    layout
+        .iter()
+        .enumerate()
+        .map(|(idx, (lane, range))| {
+            if last_idx_for_lane.get(lane) != Some(&idx) {
+                return None;
+            }
+            let p = pending[*lane];
+            if range.end >= p.tokens.len() {
+                return None;
+            }
+            let next_end = p
+                .schedule
+                .end(range.end, p.tokens.len())
+                .min(range.end + max_segment);
+            (next_end > range.end).then(|| &p.tokens[range.end..next_end])
+        })
+        .collect()
+}
+
 unsafe extern "C" {
     fn vf_text_model_has_dflash2(model: *const c_void) -> bool;
     fn vf_text_model_load_dflash2(
@@ -6778,6 +6963,8 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_flash_model_hidden_size(model: *const c_void) -> usize;
     fn vf_device_is_ultra() -> bool;
+    fn vf_device_gpu_cores() -> i32;
+    fn vf_mlx_synchronize_and_clear_cache();
     fn vf_flash_mtp_draft_head_policy(model: *mut c_void, allowed: bool);
     fn vf_glm_mtp_set_eos(
         model: *mut c_void,
@@ -6947,6 +7134,7 @@ unsafe extern "C" {
         prefetch: ple::PrefetchRows,
         active: bool,
     );
+    fn vf_ple_set_prefill_lookahead(lanes: *const NativePleLookahead, count: usize);
     fn vf_text_evict_resident_tables(
         model: *mut c_void,
         evicted_bytes: *mut u64,
@@ -7951,6 +8139,34 @@ mod tests {
         assert!(Full(4096).qwen4_grouped() && Full(2048).qwen4_grouped() && !Full(1024).qwen4_grouped());
         assert_eq!(flash_prefill_chunk(ModelKind::Qwen4Moe35B, Some(OsStr::new("4096")), Some(256 << 30), 1), Full(4096));
         assert_eq!(flash_prefill_chunk(ModelKind::Qwen4Moe35B, Some(OsStr::new("1024")), Some(256 << 30), 1), Bounded(1024));
+        for (cores, expected) in [
+            (0, Full(4096)),
+            (10, Full(1024)),
+            (16, Full(1024)),
+            (40, Full(1024)),
+            (59, Full(1024)),
+            (60, Full(4096)),
+            (64, Full(4096)),
+            (80, Full(4096)),
+        ] {
+            assert_eq!(
+                prefill_schedule_for_cores(ModelKind::Qwen4Moe35B, cores),
+                expected,
+                "cores={cores}"
+            );
+        }
+        assert_eq!(
+            flash_prefill_chunk_for_cores(
+                ModelKind::Qwen4Moe35B,
+                Some(OsStr::new("2048")),
+                Some(256 << 30),
+                1,
+                10,
+            ),
+            Full(2048)
+        );
+        // Exercise the native GPU core-count probe FFI on this host.
+        assert!(device_gpu_cores() < 1024);
         assert_eq!(bailing_prefill_chunk(None), 1024);
         assert_eq!(bailing_prefill_chunk(Some(64 << 30)), 1024);
         assert_eq!(bailing_prefill_chunk(Some(128 << 30)), 4096);
@@ -8463,6 +8679,171 @@ mod tests {
         let after_exit = ple_stream_model(&checkpoint, checkpoint.pin(), false);
         assert_eq!(after_exit.evict_resident_tables_bytes().unwrap(), checkpoint.bytes);
         assert_eq!(after_exit.resident_table_bytes(), 0);
+    }
+
+    #[test]
+    fn runtime_ple_eviction_reclaims_mlx_cache_before_resampling() {
+        let mut reclaim_calls = 0usize;
+        let mut idx = 0usize;
+        let not_tight = should_evict_after_reclaim(
+            || {
+                idx += 1;
+                false
+            },
+            || reclaim_calls += 1,
+        );
+        assert!(!not_tight);
+        assert_eq!(reclaim_calls, 0);
+        assert_eq!(idx, 1);
+
+        let mut reclaim_calls = 0usize;
+        let mut idx = 0usize;
+        let recovered = should_evict_after_reclaim(
+            || {
+                idx += 1;
+                idx == 1
+            },
+            || reclaim_calls += 1,
+        );
+        assert!(!recovered);
+        assert_eq!(reclaim_calls, 1);
+        assert_eq!(idx, 2);
+
+        let mut reclaim_calls = 0usize;
+        let mut idx = 0usize;
+        let still_tight = should_evict_after_reclaim(
+            || {
+                idx += 1;
+                true
+            },
+            || reclaim_calls += 1,
+        );
+        assert!(still_tight);
+        assert_eq!(reclaim_calls, 1);
+        assert_eq!(idx, 2);
+
+        let checkpoint = TableCheckpoint::new("reclaim-guard");
+        let gib = 1_u64 << 30;
+        let model_relaxed = ple_stream_model(&checkpoint, checkpoint.pin(), false);
+        let mut calls = 0usize;
+        model_relaxed
+            .probe_resident_tables_with_reclaim(
+                true,
+                1,
+                0,
+                || None,
+                || Some((10 * gib, 64 * gib)),
+                || calls += 1,
+            )
+            .unwrap();
+        assert_eq!(calls, 0);
+        assert!(!model_relaxed.resident_tables_evicted.load(Ordering::Acquire));
+
+        let model_recovered = ple_stream_model(&checkpoint, checkpoint.pin(), false);
+        let reclaimed = std::cell::Cell::new(false);
+        let calls = std::cell::Cell::new(0usize);
+        model_recovered
+            .probe_resident_tables_with_reclaim(
+                true,
+                1,
+                0,
+                || None,
+                || {
+                    if reclaimed.get() {
+                        Some((20 * gib, 64 * gib))
+                    } else {
+                        Some((60 * gib, 64 * gib))
+                    }
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    reclaimed.set(true);
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(!model_recovered.resident_tables_evicted.load(Ordering::Acquire));
+        assert_eq!(model_recovered.resident_table_bytes(), checkpoint.bytes);
+
+        let model_tight = ple_stream_model(&checkpoint, checkpoint.pin(), false);
+        let mut calls = 0usize;
+        model_tight
+            .probe_resident_tables_with_reclaim(
+                true,
+                1,
+                0,
+                || None,
+                || Some((60 * gib, 64 * gib)),
+                || calls += 1,
+            )
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert!(model_tight.resident_tables_evicted.load(Ordering::Acquire));
+        assert_eq!(model_tight.resident_table_bytes(), 0);
+    }
+
+    #[test]
+    fn decode_batch_plan_merges_sub_four_wide_m4_and_rejects_incompatible_bits() {
+        assert_eq!(
+            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4; 4]).unwrap(),
+            Plan::C_QWEN_WIDE_M4
+        );
+        for plans in [
+            vec![Plan::C_QWEN_WIDE_M4, Plan::EXACT],
+            vec![Plan::C_QWEN_WIDE_M4; 3],
+            vec![Plan::C_QWEN_WIDE_M4, Plan::C_QWEN_WIDE_M4, Plan::EXACT],
+            vec![Plan::C_QWEN_WIDE_M4, Plan::EXACT, Plan::EXACT],
+            vec![
+                Plan::C_QWEN_WIDE_M4,
+                Plan::C_QWEN_WIDE_M4,
+                Plan::C_QWEN_WIDE_M4,
+                Plan::EXACT,
+            ],
+        ] {
+            assert_eq!(resolve_decode_batch_plan(&plans).unwrap(), Plan::EXACT, "{plans:?}");
+        }
+        assert!(
+            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, Plan::EXACT])
+                .is_err()
+        );
+        assert!(resolve_decode_batch_plan(&[Plan::K_QWEN_KV_Q8, Plan::EXACT]).is_err());
+    }
+
+    #[test]
+    fn cohort_ple_lookahead_assigns_next_chunk_only_to_last_segment_of_each_lane() {
+        let make = |len: usize, base: u32| TextPrefill {
+            tokens: (0..len).map(|i| base + i as u32).collect(),
+            positions: Vec::new(),
+            next_position: len as i32,
+            schedule: PrefillChunks::Full(1024),
+            cursor: 0,
+            stop: None,
+        };
+        let lanes = [make(3000, 10_000), make(2500, 20_000), make(1024, 30_000), make(2048, 40_000)];
+        let pending = [&lanes[0], &lanes[1], &lanes[2], &lanes[3]];
+
+        // Single-round W=4: lanes with remaining tokens get their next <= 1024 slice, and finished lane gets None.
+        let single_round = vec![(0, 0..1024), (1, 0..1024), (2, 0..1024), (3, 0..1024)];
+        let lookahead = cohort_ple_lookahead(&single_round, &pending, 1024);
+        assert_eq!(lookahead.len(), 4);
+        assert_eq!(lookahead[0], Some(&lanes[0].tokens[1024..2048]));
+        assert_eq!(lookahead[1], Some(&lanes[1].tokens[1024..2048]));
+        assert_eq!(lookahead[2], None);
+        assert_eq!(lookahead[3], Some(&lanes[3].tokens[1024..2048]));
+
+        // Multi-round cohort: earlier segment of lane 0/1 gets None, only final segment gets next chunk.
+        let multi_round = vec![
+            (0, 0..1024),
+            (1, 0..1024),
+            (0, 1024..2048),
+            (1, 1024..2048),
+        ];
+        let lookahead = cohort_ple_lookahead(&multi_round, &pending, 1024);
+        assert_eq!(lookahead.len(), 4);
+        assert_eq!(lookahead[0], None);
+        assert_eq!(lookahead[1], None);
+        assert_eq!(lookahead[2], Some(&lanes[0].tokens[2048..3000]));
+        assert_eq!(lookahead[3], Some(&lanes[1].tokens[2048..2500]));
     }
 
     fn overwrite_last_byte(path: &Path) {
