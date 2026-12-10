@@ -1,0 +1,514 @@
+//! Validate and publish complete plugin candidates against one registry revision.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::Value;
+use tokio::process::{Child, Command};
+use vf_harness_proto::ext::{Origin, PluginRunner, SandboxMode};
+
+use crate::sandbox::SandboxPolicy;
+
+use super::breaker::{CircuitBreaker, Health};
+use super::decl::{DeclarativeGuard, Rules, TryReport};
+use super::manifest::{Diagnostic, Manifest, SelfTest, is_guard_point};
+use super::proc::{Process, ProcessGuard, ProcessTool, RpcFailure, process_points};
+use super::trust::{PluginContent, TrustStore};
+use super::{Contribution, Item, Registry, RegistrySnapshot};
+
+/// Host-owned trust, health and sandbox policy for plugins.
+pub struct PluginHost {
+    trust: Arc<TrustStore>,
+    breaker: Arc<CircuitBreaker>,
+    policy: SandboxPolicy,
+    timeout: Duration,
+}
+
+impl PluginHost {
+    pub fn new(trust: Arc<TrustStore>, policy: SandboxPolicy) -> Self {
+        Self {
+            trust,
+            breaker: Arc::new(CircuitBreaker::default()),
+            policy,
+            timeout: Duration::from_secs(2),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.clamp(Duration::from_millis(1), Duration::from_secs(10));
+        self
+    }
+
+    pub fn breaker(&self) -> &CircuitBreaker {
+        &self.breaker
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadStage {
+    StaticValidation,
+    Handshake,
+    SelfTest,
+    Publication,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReloadRollback {
+    pub stage: ReloadStage,
+    pub retained_revision: u64,
+    pub diagnostic: Diagnostic,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Reloaded {
+    pub revision: u64,
+    pub content_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PluginDoc {
+    pub manifest: Manifest,
+    pub content_hash: String,
+    pub trusted: bool,
+    pub health: Health,
+}
+
+/// Static declarations from a workspace candidate. Preview has no registration or process access.
+pub struct PluginPreview {
+    pub manifest: Manifest,
+    pub content_hash: String,
+    rules: Rules,
+}
+
+impl PluginPreview {
+    pub fn read(workspace: &Path, directory: &Path) -> Result<Self, Diagnostic> {
+        let content = PluginContent::read(workspace, directory)?;
+        let manifest = content.validated.manifest;
+        let rules = Rules::new(
+            manifest.id.clone(),
+            manifest.rules.clone(),
+            content.validated.predicates,
+        );
+        Ok(Self {
+            manifest,
+            content_hash: content.hash,
+            rules,
+        })
+    }
+
+    pub fn plugin_try(&self, point: &str, tool: Option<&str>, input: &Value) -> TryReport {
+        self.rules.evaluate(Some(point), tool, input).0
+    }
+}
+
+pub(crate) struct PluginGate {
+    pub workspace: PathBuf,
+    pub plugin_id: String,
+    pub hash: String,
+    directory: PathBuf,
+    trust: Arc<TrustStore>,
+    breaker: Arc<CircuitBreaker>,
+}
+
+impl PluginGate {
+    pub(crate) fn active(&self) -> bool {
+        self.enabled().unwrap_or(false)
+    }
+
+    pub(crate) fn enabled(&self) -> io::Result<bool> {
+        if self.health() == Health::Quarantined {
+            return Ok(false);
+        }
+        self.trust
+            .is_trusted(&self.workspace, &self.plugin_id, &self.hash)
+    }
+
+    fn trusted(&self) -> bool {
+        self.trust
+            .is_trusted(&self.workspace, &self.plugin_id, &self.hash)
+            .unwrap_or(false)
+    }
+
+    fn health(&self) -> Health {
+        self.breaker.health(&self.plugin_id, &self.hash)
+    }
+
+    pub(crate) fn record(&self, success: bool) {
+        if success {
+            self.breaker.record_success(&self.plugin_id, &self.hash);
+        } else {
+            self.breaker.record_failure(&self.plugin_id, &self.hash);
+        }
+    }
+
+    pub(crate) fn check_source(&self) -> Result<(), RpcFailure> {
+        if !self
+            .enabled()
+            .map_err(|err| RpcFailure::Unavailable(err.to_string()))?
+        {
+            return Err(RpcFailure::Inactive);
+        }
+        let content = PluginContent::read(&self.workspace, &self.directory)
+            .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
+        if content.hash != self.hash {
+            return Err(RpcFailure::Unavailable(
+                "plugin contents changed after approval".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn spawn(&self, command: &mut Command) -> Result<Child, RpcFailure> {
+        let mut retry_delays = [1, 2, 2].into_iter();
+        loop {
+            let launch = self
+                .trust
+                .with_grant(&self.workspace, &self.plugin_id, &self.hash, |trusted| {
+                    Ok((trusted && self.health() != Health::Quarantined).then(|| command.spawn()))
+                })
+                .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
+            match launch.ok_or(RpcFailure::Inactive)? {
+                Ok(child) => return Ok(child),
+                Err(err)
+                    if cfg!(target_os = "linux")
+                        && err.kind() == io::ErrorKind::ExecutableFileBusy =>
+                {
+                    let Some(delay) = retry_delays.next() else {
+                        return Err(RpcFailure::Unavailable(format!(
+                            "start confined plugin: {err}"
+                        )));
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                Err(err) => {
+                    return Err(RpcFailure::Execution(format!(
+                        "start confined plugin: {err}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct PublishedPlugin {
+    pub gate: Arc<PluginGate>,
+    pub manifest: Manifest,
+    pub items: Vec<Contribution>,
+    pub rules: Arc<Rules>,
+}
+
+impl PublishedPlugin {
+    fn doc(&self) -> PluginDoc {
+        PluginDoc {
+            manifest: self.manifest.clone(),
+            content_hash: self.gate.hash.clone(),
+            trusted: self.gate.trusted(),
+            health: self.gate.health(),
+        }
+    }
+}
+
+impl Registry {
+    /// Stage a plugin against the current global revision and atomically replace its workspace entry.
+    pub async fn plugin_reload(
+        &self,
+        host: &PluginHost,
+        workspace: &Path,
+        directory: &Path,
+    ) -> Result<Reloaded, ReloadRollback> {
+        let base = self.global_layer();
+        let rollback = |stage, diagnostic| ReloadRollback {
+            stage,
+            diagnostic,
+            retained_revision: self.global_layer().rev,
+        };
+        let content = PluginContent::read(workspace, directory)
+            .map_err(|diagnostic| rollback(ReloadStage::StaticValidation, diagnostic))?;
+        let (candidate, process) = tokio::time::timeout(host.timeout * 3, prepare(host, content))
+            .await
+            .map_err(|_| {
+                rollback(
+                    ReloadStage::Handshake,
+                    Diagnostic::new("", "plugin handshake exceeded its budget"),
+                )
+            })?
+            .map_err(|diagnostic| rollback(ReloadStage::Handshake, diagnostic))?;
+        tokio::time::timeout(host.timeout * 3, self_test(&candidate, process.as_deref()))
+            .await
+            .map_err(|_| {
+                rollback(
+                    ReloadStage::SelfTest,
+                    Diagnostic::new("/self_test", "plugin self-test exceeded its budget"),
+                )
+            })?
+            .map_err(|diagnostic| rollback(ReloadStage::SelfTest, diagnostic))?;
+        let gate = candidate.gate.clone();
+        gate.check_source()
+            .map_err(|err| rollback(ReloadStage::Publication, Diagnostic::new("", err)))?;
+        // Hold the grant across the single publication operation so revocation cannot interleave.
+        let revision = gate
+            .trust
+            .with_grant(&gate.workspace, &gate.plugin_id, &gate.hash, |trusted| {
+                Ok(if trusted && gate.health() != Health::Quarantined {
+                    self.compare_publish_plugin(base.rev, Arc::new(candidate))
+                } else {
+                    Err(Diagnostic::new(
+                        "/capabilities",
+                        "plugin grant or health check failed",
+                    ))
+                })
+            })
+            .map_err(|err| rollback(ReloadStage::Publication, Diagnostic::new("", err)))?
+            .map_err(|diagnostic| rollback(ReloadStage::Publication, diagnostic))?;
+        Ok(Reloaded {
+            revision,
+            content_hash: gate.hash.clone(),
+        })
+    }
+
+    pub fn plugin_doc(&self, workspace: &Path, plugin_id: &str) -> Option<PluginDoc> {
+        let path = workspace.canonicalize().ok()?;
+        let layer = self.global_layer();
+        Some(layer.plugins.get(&path)?.get(plugin_id)?.doc())
+    }
+
+    /// Test declarative predicates at one point in this workspace without running providers.
+    pub fn plugin_try(
+        &self,
+        workspace: &Path,
+        point: &str,
+        tool: Option<&str>,
+        input: &Value,
+    ) -> TryReport {
+        let mut report = TryReport::empty();
+        if let Some(plugins) = workspace
+            .canonicalize()
+            .ok()
+            .and_then(|path| self.global_layer().plugins.get(&path).cloned())
+        {
+            for plugin in plugins.values().filter(|plugin| plugin.gate.active()) {
+                report.extend(plugin.rules.evaluate(Some(point), tool, input).0);
+            }
+        }
+        report
+    }
+}
+
+impl RegistrySnapshot {
+    /// Test the declarative predicates from this pinned revision without changing provider health.
+    pub fn plugin_try(&self, point: &str, tool: Option<&str>, input: &Value) -> TryReport {
+        let mut report = TryReport::empty();
+        for plugin in self.active_plugins() {
+            report.extend(plugin.rules.evaluate(Some(point), tool, input).0);
+        }
+        report
+    }
+}
+
+async fn prepare(
+    host: &PluginHost,
+    content: PluginContent,
+) -> Result<(PublishedPlugin, Option<Arc<Process>>), Diagnostic> {
+    let manifest = content.validated.manifest;
+    let gate = Arc::new(PluginGate {
+        workspace: content.workspace,
+        plugin_id: manifest.id.clone(),
+        hash: content.hash,
+        directory: content.directory,
+        trust: host.trust.clone(),
+        breaker: host.breaker.clone(),
+    });
+    if matches!(manifest.runner, PluginRunner::JsWorker { .. }) {
+        return Err(Diagnostic::new(
+            "/entry",
+            "the JavaScript carrier is unavailable",
+        ));
+    }
+    if !gate.active() {
+        return Err(Diagnostic::new(
+            "/capabilities",
+            "plugin is untrusted or quarantined and is limited to static preview",
+        ));
+    }
+
+    let rules = Arc::new(Rules::new(
+        manifest.id.clone(),
+        manifest.rules.clone(),
+        content.validated.predicates,
+    ));
+    let mut items = Vec::new();
+    let mut process = None;
+    let make = |item| Contribution {
+        origin: Origin::Project,
+        plugin_id: manifest.id.clone(),
+        order: 0,
+        item,
+    };
+    if !manifest.rules.is_empty() {
+        items.push(make(Item::Guard(Arc::new(DeclarativeGuard {
+            rules: rules.clone(),
+            gate: gate.clone(),
+        }))));
+    }
+    for section in &manifest.sections {
+        items.push(make(Item::Section {
+            key: section.key.clone(),
+            text: section.text.clone(),
+        }));
+    }
+
+    if let PluginRunner::Command { argv } = &manifest.runner {
+        for (index, point) in manifest.capabilities.points.iter().enumerate() {
+            if !is_guard_point(point) {
+                return Err(Diagnostic::new(
+                    format!("/capabilities/points/{index}"),
+                    "unsupported process guard point",
+                ));
+            }
+        }
+        if !manifest.capabilities.uses_services.is_empty()
+            || !manifest.capabilities.slots.is_empty()
+            || manifest.capabilities.sandbox == Some(SandboxMode::DangerFullAccess)
+        {
+            return Err(Diagnostic::new(
+                "/capabilities",
+                "unsupported process capability",
+            ));
+        }
+        let entry = content
+            .entry
+            .as_deref()
+            .ok_or_else(|| Diagnostic::new("/run/0", "missing pinned executable"))?;
+        let runner = Arc::new(
+            Process::new(
+                entry,
+                argv[1..].to_vec(),
+                gate.clone(),
+                &host.policy,
+                manifest.capabilities.sandbox,
+                host.timeout,
+            )
+            .map_err(|err| Diagnostic::new("/run/0", err))?,
+        );
+        let handshake = runner
+            .initialize()
+            .await
+            .map_err(|err| Diagnostic::new("/run/0", err))?;
+        let mut advertised = handshake.capabilities;
+        let mut declared = manifest.capabilities.clone();
+        for capabilities in [&mut advertised, &mut declared] {
+            capabilities.points.sort();
+            capabilities.tools.sort();
+        }
+        if advertised != declared {
+            gate.record(false);
+            return Err(Diagnostic::new(
+                "/capabilities",
+                "process capabilities differ from the manifest",
+            ));
+        }
+        let mut tools = BTreeSet::new();
+        for tool in handshake.tools {
+            let spec = tool.spec();
+            if !declared.tools.contains(&spec.name)
+                || !tools.insert(spec.name.clone())
+                || spec.parameters.get("type").and_then(Value::as_str) != Some("object")
+            {
+                gate.record(false);
+                return Err(Diagnostic::new(
+                    "/capabilities/tools",
+                    "invalid advertised tool",
+                ));
+            }
+            items.push(make(Item::Tool(Arc::new(ProcessTool {
+                runner: runner.clone(),
+                spec,
+            }))));
+        }
+        if tools.len() != declared.tools.len() {
+            gate.record(false);
+            return Err(Diagnostic::new(
+                "/capabilities/tools",
+                "process omitted a declared tool",
+            ));
+        }
+        let points = process_points(&manifest.capabilities);
+        if !points.is_empty() {
+            items.push(make(Item::Guard(Arc::new(ProcessGuard {
+                runner: runner.clone(),
+                points,
+            }))));
+        }
+        process = Some(runner);
+    }
+    Ok((
+        PublishedPlugin {
+            gate,
+            manifest,
+            items,
+            rules,
+        },
+        process,
+    ))
+}
+
+async fn self_test(plugin: &PublishedPlugin, process: Option<&Process>) -> Result<(), Diagnostic> {
+    if let Some(process) = process {
+        process
+            .probe_guard(&process_points(&plugin.manifest.capabilities))
+            .await
+            .map_err(|err| Diagnostic::new("/capabilities/points", err))?;
+    }
+    for (index, fixture) in plugin.manifest.self_tests.iter().enumerate() {
+        let pointer = format!("/self_test/{index}");
+        match fixture {
+            SelfTest::Rule {
+                point,
+                input,
+                decision,
+                tool,
+            } => {
+                let (report, failed) = plugin.rules.evaluate(Some(point), tool.as_deref(), input);
+                if !is_guard_point(point) {
+                    return Err(Diagnostic::new(
+                        format!("{pointer}/point"),
+                        "unknown guard point",
+                    ));
+                }
+                if failed || report.decision != *decision {
+                    return Err(Diagnostic::new(
+                        format!("{pointer}/decision"),
+                        "rule fixture failed",
+                    ));
+                }
+            }
+            SelfTest::Tool {
+                tool,
+                input,
+                content,
+            } => {
+                let process = process
+                    .filter(|_| plugin.manifest.capabilities.tools.contains(tool))
+                    .ok_or_else(|| {
+                        Diagnostic::new(format!("{pointer}/tool"), "unknown process tool")
+                    })?;
+                let actual = process
+                    .invoke(tool, input.clone(), true)
+                    .await
+                    .map_err(|err| Diagnostic::new(format!("{pointer}/content"), err))?;
+                if &actual != content {
+                    return Err(Diagnostic::new(
+                        format!("{pointer}/content"),
+                        "tool fixture failed",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -3,9 +3,17 @@
 //! Built-in providers register here as `Origin::Core` through the same contribution table that
 //! every other origin uses. This module knows nothing about any transport.
 
-use std::collections::HashMap;
+pub mod breaker;
+pub mod decl;
+pub mod manifest;
+pub mod reload;
+pub mod trust;
+
+mod proc;
+
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -14,6 +22,9 @@ use serde_json::Value;
 use vf_harness_proto::tree::{ExecClass, SessionAddr};
 
 pub use vf_harness_proto::ext::{Origin, ToolDecision};
+
+use manifest::{CommandSpec, Diagnostic, PluginView};
+use reload::PublishedPlugin;
 
 /// Boxed future returned by tool providers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -110,6 +121,15 @@ pub struct GuardInput<'a> {
 /// Final value approval guard. Votes merge as `Deny > AskHuman > Allow`. An error counts as `Deny`.
 pub trait ToolGuard: Send + Sync {
     fn decide(&self, input: &GuardInput<'_>) -> Result<ToolDecision, String>;
+
+    fn verdict(&self, input: &GuardInput<'_>) -> Result<Option<Verdict>, String> {
+        self.decide(input).map(|decision| {
+            Some(Verdict {
+                decision,
+                reason: String::new(),
+            })
+        })
+    }
 }
 
 /// One registered extension item.
@@ -141,12 +161,13 @@ pub struct Verdict {
 pub struct RegistrySnapshot {
     pub rev: u64,
     items: Vec<Contribution>,
+    plugins: Vec<Arc<PublishedPlugin>>,
 }
 
 impl RegistrySnapshot {
     /// The tool registered under `name` by the highest origin.
     pub fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.items.iter().rev().find_map(|c| match &c.item {
+        self.visible_items().rev().find_map(|c| match &c.item {
             Item::Tool(tool) if tool.spec().name == name => Some(tool.clone()),
             _ => None,
         })
@@ -155,7 +176,7 @@ impl RegistrySnapshot {
     /// The visible tool set, one entry per name, in registration order.
     pub fn tools(&self) -> Vec<ToolSpec> {
         let mut out: Vec<ToolSpec> = Vec::new();
-        for c in &self.items {
+        for c in self.visible_items() {
             if let Item::Tool(tool) = &c.item {
                 let spec = tool.spec().clone();
                 match out.iter_mut().find(|s| s.name == spec.name) {
@@ -170,7 +191,7 @@ impl RegistrySnapshot {
     /// Prompt sections, one per key, the highest origin winning.
     pub fn sections(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
-        for c in &self.items {
+        for c in self.visible_items() {
             if let Item::Section { key, text } = &c.item {
                 match out.iter_mut().find(|(k, _)| k == key) {
                     Some(slot) => slot.1 = text.clone(),
@@ -181,27 +202,105 @@ impl RegistrySnapshot {
         out
     }
 
+    /// Active static command metadata paired with its plugin id.
+    pub fn commands(&self) -> Vec<(String, CommandSpec)> {
+        self.active_plugins()
+            .flat_map(|plugin| {
+                plugin
+                    .manifest
+                    .commands
+                    .iter()
+                    .map(|entry| (plugin.manifest.id.clone(), entry.clone()))
+            })
+            .collect()
+    }
+
+    /// Active static view metadata paired with its plugin id.
+    pub fn views(&self) -> Vec<(String, PluginView)> {
+        self.active_plugins()
+            .flat_map(|plugin| {
+                plugin
+                    .manifest
+                    .views
+                    .iter()
+                    .map(|entry| (plugin.manifest.id.clone(), entry.clone()))
+            })
+            .collect()
+    }
+
+    fn active_plugins(&self) -> impl Iterator<Item = &PublishedPlugin> {
+        self.plugins
+            .iter()
+            .map(Arc::as_ref)
+            .filter(|plugin| plugin.gate.active())
+    }
+
+    fn visible_items(&self) -> impl DoubleEndedIterator<Item = &Contribution> {
+        if self.plugins.is_empty() {
+            return self.items.iter().chain(Vec::new());
+        }
+        let mut items: Vec<_> = self
+            .items
+            .iter()
+            .filter(|item| {
+                item.origin != Origin::Session
+                    || !matches!(item.item, Item::Tool(_))
+                    || !self
+                        .plugins
+                        .iter()
+                        .flat_map(|plugin| &plugin.items)
+                        .any(|project| items_conflict(project, item))
+            })
+            .collect();
+        for plugin in &self.plugins {
+            let enabled = plugin.gate.enabled();
+            items.extend(plugin.items.iter().filter(|candidate| {
+                let visible = match &enabled {
+                    Ok(enabled) => *enabled,
+                    // A trust store error blocks guards and hides the other contributions.
+                    Err(_) => matches!(candidate.item, Item::Guard(_)),
+                };
+                visible
+                    && !self
+                        .items
+                        .iter()
+                        .any(|item| item.origin == Origin::Core && items_conflict(candidate, item))
+            }));
+        }
+        items.sort_by(|a, b| {
+            (a.origin, a.order, &a.plugin_id).cmp(&(b.origin, b.order, &b.plugin_id))
+        });
+        self.items[..0].iter().chain(items)
+    }
+
     /// Asks every guard about the frozen call. No guard at all asks the human.
     pub fn decide(&self, input: &GuardInput<'_>) -> Verdict {
         let mut verdict = Verdict {
             decision: ToolDecision::Allow,
             reason: String::new(),
         };
-        let mut voted = false;
-        for c in &self.items {
+        let mut policy_voted = false;
+        for c in self.visible_items() {
             let Item::Guard(guard) = &c.item else {
                 continue;
             };
-            voted = true;
-            let (decision, reason) = match guard.decide(input) {
-                Ok(decision) => (decision, c.plugin_id.clone()),
-                Err(err) => (ToolDecision::Deny, format!("{}: {err}", c.plugin_id)),
+            let mut vote = match guard.verdict(input) {
+                Ok(Some(vote)) => vote,
+                Ok(None) => continue,
+                Err(err) => Verdict {
+                    decision: ToolDecision::Deny,
+                    reason: format!("{}: {err}", c.plugin_id),
+                },
             };
-            if decision > verdict.decision {
-                verdict = Verdict { decision, reason };
+            policy_voted |= c.origin != Origin::Project;
+            if vote.reason.is_empty() {
+                vote.reason = c.plugin_id.clone();
+            }
+            if vote.decision > verdict.decision {
+                verdict = vote;
             }
         }
-        if !voted {
+        if !policy_voted && verdict.decision == ToolDecision::Allow {
             return Verdict {
                 decision: ToolDecision::AskHuman,
                 reason: "no guard registered".to_owned(),
@@ -221,9 +320,12 @@ impl std::fmt::Display for OverlayError {
     }
 }
 
+type WorkspacePlugins = BTreeMap<String, Arc<PublishedPlugin>>;
+
 struct Layer {
     rev: u64,
     items: Vec<Contribution>,
+    plugins: BTreeMap<PathBuf, WorkspacePlugins>,
 }
 
 /// Global contributions plus one in-memory `Origin::Session` overlay per session branch.
@@ -240,6 +342,7 @@ impl Registry {
             global: RwLock::new(Arc::new(Layer {
                 rev: 1,
                 items: sorted(global),
+                plugins: BTreeMap::new(),
             })),
             overlays: RwLock::new(HashMap::new()),
         }
@@ -247,12 +350,73 @@ impl Registry {
 
     /// Replaces the global contributions and returns the new revision.
     pub fn publish_global(&self, contribs: Vec<Contribution>) -> u64 {
+        let mut global = self.global.write().unwrap_or_else(PoisonError::into_inner);
         let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.global.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(Layer {
+        *global = Arc::new(Layer {
             rev,
             items: sorted(contribs),
+            plugins: global.plugins.clone(),
         });
         rev
+    }
+
+    fn global_layer(&self) -> Arc<Layer> {
+        self.global
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn compare_publish_plugin(
+        &self,
+        expected: u64,
+        plugin: Arc<PublishedPlugin>,
+    ) -> Result<u64, Diagnostic> {
+        let mut global = self.global.write().unwrap_or_else(PoisonError::into_inner);
+        if global.rev != expected {
+            return Err(Diagnostic::new(
+                "",
+                "global registry changed during plugin reload",
+            ));
+        }
+        let workspace = &plugin.gate.workspace;
+        let plugin_id = &plugin.gate.plugin_id;
+        let peers = global
+            .plugins
+            .get(workspace)
+            .into_iter()
+            .flat_map(|peers| peers.iter())
+            .filter(|(id, _)| *id != plugin_id)
+            .flat_map(|(_, plugin)| &plugin.items);
+        for existing in global
+            .items
+            .iter()
+            .filter(|item| matches!(item.origin, Origin::Core | Origin::Project))
+            .chain(peers)
+        {
+            if plugin
+                .items
+                .iter()
+                .any(|item| items_conflict(item, existing))
+            {
+                return Err(Diagnostic::new(
+                    "/capabilities",
+                    "plugin contribution conflicts with an existing tool or section",
+                ));
+            }
+        }
+        let mut plugins = global.plugins.clone();
+        plugins
+            .entry(workspace.clone())
+            .or_default()
+            .insert(plugin_id.clone(), plugin);
+        let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        *global = Arc::new(Layer {
+            rev,
+            items: global.items.clone(),
+            plugins,
+        });
+        Ok(rev)
     }
 
     /// Replaces the session overlay of `addr`. Every item becomes `Origin::Session`. A session
@@ -297,6 +461,7 @@ impl Registry {
                 Arc::new(Layer {
                     rev,
                     items: sorted(items),
+                    plugins: BTreeMap::new(),
                 }),
             );
         Ok(rev)
@@ -304,11 +469,16 @@ impl Registry {
 
     /// The global snapshot merged with the overlay of `addr`.
     pub fn pin(&self, addr: &SessionAddr) -> RegistrySnapshot {
-        let global = self
-            .global
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        self.pin_inner(addr, None)
+    }
+
+    /// Pin the same base and session overlay along with the given workspace's plugins.
+    pub fn pin_for_workspace(&self, addr: &SessionAddr, workspace: &Path) -> RegistrySnapshot {
+        self.pin_inner(addr, workspace.canonicalize().ok().as_deref())
+    }
+
+    fn pin_inner(&self, addr: &SessionAddr, workspace: Option<&Path>) -> RegistrySnapshot {
+        let global = self.global_layer();
         let overlay = self
             .overlays
             .read()
@@ -321,10 +491,29 @@ impl Registry {
             items.extend(layer.items.iter().cloned());
             rev = rev.max(layer.rev);
         }
+        items.retain(|candidate| {
+            candidate.origin == Origin::Core
+                || !global
+                    .items
+                    .iter()
+                    .any(|item| item.origin == Origin::Core && items_conflict(candidate, item))
+        });
         RegistrySnapshot {
             rev,
             items: sorted(items),
+            plugins: workspace
+                .and_then(|path| global.plugins.get(path))
+                .map(|plugins| plugins.values().cloned().collect())
+                .unwrap_or_default(),
         }
+    }
+}
+
+fn items_conflict(a: &Contribution, b: &Contribution) -> bool {
+    match (&a.item, &b.item) {
+        (Item::Tool(a), Item::Tool(b)) => a.spec().name == b.spec().name,
+        (Item::Section { key: a, .. }, Item::Section { key: b, .. }) => a == b,
+        _ => false,
     }
 }
 
@@ -454,5 +643,155 @@ mod tests {
         assert_eq!(principal.label(), "root:7");
         assert!(principal.is_root());
         assert_eq!(principal.run(), 7);
+    }
+    #[tokio::test]
+    async fn declarative_guards_tighten_policy_and_quarantine_on_eval_error() {
+        use super::breaker::Health;
+        use super::reload::{PluginHost, PluginPreview};
+        use super::trust::TrustStore;
+        use crate::sandbox::SandboxPolicy;
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("plugin.toml"),
+            r#"
+id = "example"
+version = "1"
+
+[[rule]]
+point = "tool_guard"
+when = "true"
+decision = "allow"
+
+[[rule]]
+point = "pre_tool"
+when = "$doc.block"
+decision = "deny"
+reason = "project restriction"
+"#,
+        )
+        .unwrap();
+        let trust = Arc::new(TrustStore::default());
+        let host = PluginHost::new(trust.clone(), SandboxPolicy::read_only());
+        let preview = PluginPreview::read(workspace.path(), Path::new(".")).unwrap();
+        trust
+            .grant(workspace.path(), "example", &preview.content_hash)
+            .unwrap();
+        let registry = Registry::new(vec![guard(
+            Origin::Core,
+            "core",
+            Ok(ToolDecision::AskHuman),
+        )]);
+        registry
+            .plugin_reload(&host, workspace.path(), Path::new("."))
+            .await
+            .unwrap();
+        let snapshot = registry.pin_for_workspace(&addr("main"), workspace.path());
+        let principal = Principal::root(7);
+        let decide = |args: Value| {
+            snapshot.decide(&GuardInput {
+                principal: &principal,
+                tool: "write",
+                class: ExecClass::FsWrite,
+                args: &args,
+            })
+        };
+        assert_eq!(
+            decide(json!({"block": false})).decision,
+            ToolDecision::AskHuman
+        );
+        assert_eq!(
+            decide(json!({"block": true})),
+            Verdict {
+                decision: ToolDecision::Deny,
+                reason: "project restriction".into(),
+            }
+        );
+        for _ in 0..3 {
+            assert_eq!(decide(json!({})).decision, ToolDecision::Deny);
+        }
+        assert_eq!(
+            host.breaker().health("example", &preview.content_hash),
+            Health::Quarantined
+        );
+        assert_eq!(decide(json!({})).decision, ToolDecision::AskHuman);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[tokio::test]
+    async fn process_guard_denies_oversized_requests_without_counting_a_strike() {
+        use super::breaker::Health;
+        use super::reload::{PluginHost, PluginPreview};
+        use super::trust::TrustStore;
+        use crate::sandbox::SandboxPolicy;
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("plugin.toml"),
+            r#"
+id = "example"
+version = "1"
+run = ["worker"]
+
+[capabilities]
+levels = ["L1"]
+points = ["tool_guard"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.path().join("worker"),
+            r#"#!/bin/sh
+IFS= read -r frame || exit 2
+case "$frame" in
+  *initialize*)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"points":["tool_guard"]},"tools":[]}}'
+    ;;
+  *)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"decision":"allow"}}'
+    ;;
+esac
+"#,
+        ).unwrap();
+        let host_dir = tempfile::tempdir().unwrap();
+        let trust_path = host_dir.path().join("trust.json");
+        let trust = Arc::new(TrustStore::json_file(&trust_path).unwrap());
+        let host = PluginHost::new(trust.clone(), SandboxPolicy::read_only());
+        let preview = PluginPreview::read(workspace.path(), Path::new(".")).unwrap();
+        trust
+            .grant(workspace.path(), "example", &preview.content_hash)
+            .unwrap();
+        let registry = Registry::new(vec![guard(Origin::Core, "core", Ok(ToolDecision::Allow))]);
+        registry
+            .plugin_reload(&host, workspace.path(), Path::new("."))
+            .await
+            .unwrap();
+        let snapshot = registry.pin_for_workspace(&addr("main"), workspace.path());
+        let principal = Principal::root(7);
+        let decide = |args: Value| {
+            snapshot.decide(&GuardInput {
+                principal: &principal,
+                tool: "write",
+                class: ExecClass::FsWrite,
+                args: &args,
+            })
+        };
+        assert_eq!(decide(json!({})).decision, ToolDecision::Allow);
+        let verdict = decide(json!({"text": "x".repeat(256 * 1024)}));
+        assert_eq!(verdict.decision, ToolDecision::Deny);
+        assert!(verdict.reason.contains("frame limit"), "{}", verdict.reason);
+        assert_eq!(
+            host.breaker().health("example", &preview.content_hash),
+            Health::Healthy {
+                consecutive_failures: 0
+            }
+        );
+        std::fs::write(&trust_path, "invalid trust JSON").unwrap();
+        assert_eq!(decide(json!({})).decision, ToolDecision::Deny);
     }
 }

@@ -1,0 +1,703 @@
+//! Contracts for declarative plugins, atomic reload and sandboxed workers.
+
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use vf_harness::ext::breaker::{CircuitBreaker, Health};
+use vf_harness::ext::manifest::Manifest;
+use vf_harness::ext::reload::{PluginHost, PluginPreview, ReloadStage};
+use vf_harness::ext::trust::TrustStore;
+use vf_harness::ext::{
+    BoxFuture, Contribution, Item, Origin, Registry, Tool, ToolCtx, ToolDecision, ToolOutput,
+    ToolSpec,
+};
+use vf_harness::sandbox::{SandboxMode, SandboxPolicy};
+use vf_harness_proto::tree::SessionAddr;
+
+const DECLARATIVE: &str = r#"
+id = "repo.example"
+version = "1.0"
+capabilities = ["L0", "L4"]
+
+[[command]]
+name = "review"
+description = "Review the current change"
+
+[[section]]
+key = "repo.instructions"
+text = "Review changed files"
+
+[[view]]
+id = "status"
+spec = { slot = { slot = "sidebar_right" }, root = { kind = "text", value = "Review" } }
+
+[[rule]]
+id = "approved"
+point = "tool_guard"
+when = "true"
+decision = "allow"
+
+[[rule]]
+id = "needs-review"
+point = "pre_tool"
+when = "$doc.review"
+decision = "ask_human"
+reason = "Review the change"
+
+[[rule]]
+id = "restricted"
+point = "tool_guard"
+tool = "write"
+when = "$doc.block"
+decision = "deny"
+reason = "Write is restricted"
+
+[[self_test]]
+kind = "rule"
+point = "tool_guard"
+tool = "write"
+input = { review = true, block = true }
+decision = "deny"
+"#;
+
+fn addr() -> SessionAddr {
+    SessionAddr {
+        session: "test".into(),
+        branch: "main".into(),
+    }
+}
+
+fn plugin(workspace: &Path, document: &str) -> PathBuf {
+    let relative = PathBuf::from(".vf/example");
+    fs::create_dir_all(workspace.join(&relative)).unwrap();
+    fs::write(workspace.join(&relative).join("plugin.toml"), document).unwrap();
+    relative
+}
+
+fn grant(store: &TrustStore, workspace: &Path, directory: &Path) -> PluginPreview {
+    let preview = PluginPreview::read(workspace, directory).unwrap();
+    store
+        .grant(workspace, &preview.manifest.id, &preview.content_hash)
+        .unwrap();
+    preview
+}
+
+fn core(text: &str) -> Contribution {
+    Contribution {
+        origin: Origin::Core,
+        plugin_id: "core".into(),
+        order: 0,
+        item: Item::Section {
+            key: "core".into(),
+            text: text.into(),
+        },
+    }
+}
+
+#[test]
+fn static_diagnostics_identify_the_exact_declaration() {
+    for (manifest, pointer) in [
+        (
+            DECLARATIVE.replace("when = \"true\"", "when = \"(\""),
+            "/rule/0/when",
+        ),
+        (
+            DECLARATIVE.replace("decision = \"allow\"", "decision = \"maybe\""),
+            "/rule/0/decision",
+        ),
+        (
+            DECLARATIVE.replace("sidebar_right", "unknown"),
+            "/view/0/spec",
+        ),
+        (
+            DECLARATIVE.replace("slot = { slot", "version = 0, slot = { slot"),
+            "/view/0/spec",
+        ),
+        (
+            "id = \"sample\"\nversion = \"1\"\nrun = [\"../outside\"]".to_owned(),
+            "/run/0",
+        ),
+    ] {
+        assert_eq!(Manifest::parse(&manifest).unwrap_err().pointer, pointer);
+    }
+}
+
+#[tokio::test]
+async fn preview_and_reload_publish_declarations_only_in_the_granted_workspace() {
+    let workspace = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let directory = plugin(workspace.path(), DECLARATIVE);
+    let trust = Arc::new(TrustStore::default());
+    let host = PluginHost::new(trust.clone(), SandboxPolicy::read_only());
+    let registry = Registry::new(vec![
+        core("Core"),
+        Contribution {
+            origin: Origin::UserGlobal,
+            plugin_id: "user".into(),
+            order: 0,
+            item: Item::Section {
+                key: "repo.instructions".into(),
+                text: "User instructions".into(),
+            },
+        },
+    ]);
+    let preview = PluginPreview::read(workspace.path(), &directory).unwrap();
+    let input = json!({"review": true, "block": true});
+    let attempt = preview.plugin_try("tool_guard", Some("write"), &input);
+    assert_eq!(attempt.decision, ToolDecision::Deny);
+    assert_eq!(attempt.matches.len(), 2);
+    assert_eq!(attempt.matches[1].reason, "Write is restricted");
+    assert_eq!(
+        preview
+            .plugin_try("pre_tool", Some("read"), &input)
+            .decision,
+        ToolDecision::AskHuman
+    );
+    assert_eq!(preview.manifest.views[0].id, "status");
+    assert_eq!(preview.manifest.commands[0].name, "review");
+
+    let error = registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap_err();
+    assert_eq!(error.stage, ReloadStage::Handshake);
+    assert!(
+        registry
+            .pin_for_workspace(&addr(), workspace.path())
+            .views()
+            .is_empty()
+    );
+
+    grant(&trust, workspace.path(), &directory);
+    let published = registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap();
+    let pinned = registry.pin_for_workspace(&addr(), workspace.path());
+    assert_eq!(pinned.rev, published.revision);
+    assert_eq!(
+        pinned.sections(),
+        [
+            ("core".to_owned(), "Core".to_owned()),
+            (
+                "repo.instructions".to_owned(),
+                "Review changed files".to_owned()
+            )
+        ]
+    );
+    assert_eq!(pinned.views()[0].1.id, "status");
+    assert_eq!(pinned.commands()[0].1.name, "review");
+    assert_eq!(
+        pinned.plugin_try("tool_guard", Some("write"), &input),
+        attempt
+    );
+    assert_eq!(
+        registry.plugin_try(workspace.path(), "tool_guard", Some("write"), &input),
+        attempt
+    );
+    assert!(registry.pin(&addr()).commands().is_empty());
+    assert!(
+        registry
+            .pin_for_workspace(&addr(), other.path())
+            .commands()
+            .is_empty()
+    );
+    assert!(registry.plugin_doc(other.path(), "repo.example").is_none());
+
+    let doc = registry
+        .plugin_doc(workspace.path(), "repo.example")
+        .unwrap();
+    assert_eq!(doc.content_hash, published.content_hash);
+    assert!(doc.trusted);
+    assert_eq!(
+        doc.health,
+        Health::Healthy {
+            consecutive_failures: 0
+        }
+    );
+    for _ in 0..4 {
+        assert_eq!(
+            pinned
+                .plugin_try("tool_guard", Some("write"), &json!({}))
+                .decision,
+            ToolDecision::Deny
+        );
+    }
+    assert_eq!(
+        registry
+            .plugin_doc(workspace.path(), "repo.example")
+            .unwrap()
+            .health,
+        doc.health
+    );
+    trust.revoke(workspace.path(), "repo.example").unwrap();
+    assert!(pinned.views().is_empty());
+    assert!(
+        !registry
+            .plugin_doc(workspace.path(), "repo.example")
+            .unwrap()
+            .trusted
+    );
+}
+
+#[tokio::test]
+async fn reload_keeps_last_known_good_until_all_stages_pass() {
+    let workspace = TempDir::new().unwrap();
+    let trust = Arc::new(TrustStore::default());
+    let host = PluginHost::new(trust.clone(), SandboxPolicy::read_only());
+    let registry = Registry::new(vec![core("Core")]);
+    let directory = plugin(workspace.path(), DECLARATIVE);
+    grant(&trust, workspace.path(), &directory);
+    let first = registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap();
+    let pinned = registry.pin_for_workspace(&addr(), workspace.path());
+    let malformed = DECLARATIVE.replace("when = \"true\"", "when = \"(\"");
+    plugin(workspace.path(), &malformed);
+    let err = registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap_err();
+    assert_eq!(err.stage, ReloadStage::StaticValidation);
+    assert_eq!(err.diagnostic.pointer, "/rule/0/when");
+    assert_eq!(err.retained_revision, first.revision);
+
+    let changed = DECLARATIVE.replace("Review changed files", "Review staged changes");
+    let failing = changed.replace("block = true }", "block = false }");
+    plugin(workspace.path(), &failing);
+    grant(&trust, workspace.path(), &directory);
+    let err = registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap_err();
+    assert_eq!(err.stage, ReloadStage::SelfTest);
+    assert_eq!(err.diagnostic.pointer, "/self_test/0/decision");
+    assert_eq!(
+        registry
+            .pin_for_workspace(&addr(), workspace.path())
+            .sections(),
+        pinned.sections()
+    );
+
+    let conflicting = changed.replace("repo.instructions", "core");
+    plugin(workspace.path(), &conflicting);
+    grant(&trust, workspace.path(), &directory);
+    let err = registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap_err();
+    assert_eq!(err.stage, ReloadStage::Publication);
+    assert_eq!(err.retained_revision, first.revision);
+
+    plugin(workspace.path(), &changed);
+    grant(&trust, workspace.path(), &directory);
+    let second = registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap();
+    let latest = registry.pin_for_workspace(&addr(), workspace.path());
+    assert!(second.revision > first.revision);
+    assert_eq!(
+        latest.sections(),
+        [
+            ("core".to_owned(), "Core".to_owned()),
+            (
+                "repo.instructions".to_owned(),
+                "Review staged changes".to_owned()
+            )
+        ]
+    );
+    assert_eq!(pinned.sections()[1].1, "Review changed files");
+
+    registry.publish_global(vec![core("Updated core")]);
+    assert_eq!(
+        registry
+            .pin_for_workspace(&addr(), workspace.path())
+            .sections()[0]
+            .1,
+        "Updated core"
+    );
+    assert_eq!(
+        registry
+            .plugin_doc(workspace.path(), "repo.example")
+            .unwrap()
+            .content_hash,
+        second.content_hash
+    );
+}
+
+#[test]
+fn trust_is_persisted_and_pinned_to_workspace_manifest_and_entry_bytes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let workspace = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let host_directory = TempDir::new().unwrap();
+    let path = host_directory.path().join("trust.json");
+    let store = TrustStore::json_file(&path).unwrap();
+    let directory = plugin(
+        workspace.path(),
+        "id = \"repo.example\"\nversion = \"1\"\nrun = [\"worker\"]",
+    );
+    let entry = workspace.path().join(&directory).join("worker");
+    fs::write(&entry, "original executable").unwrap();
+    let original = grant(&store, workspace.path(), &directory);
+    let readback = TrustStore::json_file(&path).unwrap();
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        readback
+            .is_trusted(workspace.path(), "repo.example", &original.content_hash)
+            .unwrap()
+    );
+    assert!(
+        !readback
+            .is_trusted(other.path(), "repo.example", &original.content_hash)
+            .unwrap()
+    );
+
+    fs::write(&entry, "changed executable").unwrap();
+    let changed = PluginPreview::read(workspace.path(), &directory).unwrap();
+    assert_ne!(changed.content_hash, original.content_hash);
+    assert!(
+        !readback
+            .is_trusted(workspace.path(), "repo.example", &changed.content_hash)
+            .unwrap()
+    );
+
+    fs::remove_file(&entry).unwrap();
+    let outside = other.path().join("worker");
+    fs::write(&outside, "outside").unwrap();
+    symlink(&outside, &entry).unwrap();
+    assert_eq!(
+        PluginPreview::read(workspace.path(), &directory)
+            .err()
+            .unwrap()
+            .pointer,
+        "/run/0"
+    );
+    readback.revoke(workspace.path(), "repo.example").unwrap();
+    assert!(
+        !store
+            .is_trusted(workspace.path(), "repo.example", &original.content_hash)
+            .unwrap()
+    );
+}
+
+#[test]
+fn breaker_requires_consecutive_failures_and_quarantine_requires_reset_or_new_hash() {
+    let breaker = CircuitBreaker::default();
+    breaker.record_failure("example", "first");
+    breaker.record_failure("example", "first");
+    breaker.record_success("example", "first");
+    for count in 1..=2 {
+        breaker.record_failure("example", "first");
+        assert_eq!(
+            breaker.health("example", "first"),
+            Health::Healthy {
+                consecutive_failures: count
+            }
+        );
+    }
+    breaker.record_failure("example", "first");
+    breaker.record_success("example", "first");
+    assert_eq!(breaker.health("example", "first"), Health::Quarantined);
+    assert_eq!(
+        breaker.health("example", "second"),
+        Health::Healthy {
+            consecutive_failures: 0
+        }
+    );
+    assert_eq!(
+        breaker.health("other", "first"),
+        Health::Healthy {
+            consecutive_failures: 0
+        }
+    );
+    breaker.reset("example", "first");
+    assert_eq!(
+        breaker.health("example", "first"),
+        Health::Healthy {
+            consecutive_failures: 0
+        }
+    );
+}
+
+const PROCESS: &str = r#"
+id = "repo.process"
+version = "1"
+run = ["./worker"]
+
+[capabilities]
+levels = ["L0", "L1"]
+tools = ["repo.check"]
+sandbox = "workspace-write"
+
+[[section]]
+key = "process.hint"
+text = "Use the check tool"
+
+[[self_test]]
+kind = "tool"
+tool = "repo.check"
+input = { mode = "probe" }
+content = "confined"
+"#;
+
+const WORKER: &str = r#"#!/bin/sh
+IFS= read -r request || exit 2
+case "$request" in
+  *initialize*)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":["repo.check"],"sandbox":"workspace-write"},"tools":[{"name":"repo.check","description":"Check the project","parameters":{"type":"object"}}]}}'
+    ;;
+  *probe*)
+    if ( : > probe-write ) 2>/dev/null; then exit 3; fi
+    if [ "${VF_HARNESS_API_KEY+x}" ] || [ "${HOME+x}" ]; then exit 4; fi
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":"confined"}}'
+    ;;
+  *timeout*)
+    /bin/sleep 30 &
+    printf '%s\n' "$!" > child-pid
+    wait
+    ;;
+  *broken*)
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":"wrong id"}}'
+    ;;
+  *)
+    if [ "${VF_HARNESS_API_KEY+x}" ] || [ "${HOME+x}" ]; then exit 4; fi
+    [ -n "${TMPDIR:-}" ] || exit 5
+    : > "$TMPDIR/tool-write" || exit 5
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":"checked"}}'
+    ;;
+esac
+"#;
+
+fn process_plugin(workspace: &Path, script: &str) -> PathBuf {
+    let directory = plugin(workspace, PROCESS);
+    fs::write(workspace.join(&directory).join("worker"), script).unwrap();
+    directory
+}
+
+#[test]
+fn sandboxed_worker_strips_credentials_times_out_and_quarantines() {
+    const KEY: &str = "VF_HARNESS_API_KEY";
+    const SENTINEL: &str = "plugin-contract-synthetic-key";
+    if std::env::var(KEY).as_deref() != Ok(SENTINEL) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandboxed_worker_strips_credentials_times_out_and_quarantines",
+                "--nocapture",
+            ])
+            .env(KEY, SENTINEL)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(process_contract());
+}
+
+async fn process_contract() {
+    let workspace = TempDir::new().unwrap();
+    let directory = process_plugin(workspace.path(), WORKER);
+    let trust = Arc::new(TrustStore::default());
+    let policy = SandboxPolicy {
+        mode: SandboxMode::WorkspaceWrite,
+        ..SandboxPolicy::read_only()
+    };
+    let host = PluginHost::new(trust.clone(), policy).with_timeout(Duration::from_secs(1));
+    let registry = Registry::new(vec![core("Core")]);
+    let untrusted = registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap_err();
+    assert_eq!(untrusted.stage, ReloadStage::Handshake);
+    assert!(untrusted.diagnostic.message.contains("untrusted"));
+    assert!(
+        registry
+            .pin_for_workspace(&addr(), workspace.path())
+            .tool("repo.check")
+            .is_none()
+    );
+
+    let mismatch = WORKER.replace(r#""tools":["repo.check"]"#, r#""tools":["other"]"#);
+    process_plugin(workspace.path(), &mismatch);
+    grant(&trust, workspace.path(), &directory);
+    let error = registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap_err();
+    assert_eq!(error.stage, ReloadStage::Handshake);
+    assert_eq!(error.diagnostic.pointer, "/capabilities");
+
+    process_plugin(workspace.path(), WORKER);
+    let approved = grant(&trust, workspace.path(), &directory);
+    registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap();
+    let snap = registry.pin_for_workspace(&addr(), workspace.path());
+    let tool = snap.tool("repo.check").unwrap();
+    struct OverlayTool(ToolSpec);
+
+    impl Tool for OverlayTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.0
+        }
+
+        fn call<'a>(&'a self, _args: Value, _ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+            Box::pin(async { ToolOutput::ok("overlay") })
+        }
+    }
+
+    let overlay = Arc::new(OverlayTool(tool.spec().clone()));
+    registry
+        .publish_overlay(
+            &addr(),
+            vec![Contribution {
+                origin: Origin::Session,
+                plugin_id: "host".into(),
+                order: 0,
+                item: Item::Tool(overlay),
+            }],
+        )
+        .unwrap();
+    let scoped = registry.pin_for_workspace(&addr(), workspace.path());
+    assert!(Arc::ptr_eq(&scoped.tool("repo.check").unwrap(), &tool));
+    assert!(!Arc::ptr_eq(
+        &registry.pin(&addr()).tool("repo.check").unwrap(),
+        &tool
+    ));
+    let ctx = ToolCtx {
+        workspace: workspace.path().into(),
+    };
+    let success = tool.call(json!({}), &ctx).await;
+    assert!(!success.is_error, "{}", success.content);
+    assert_eq!(success.content, "checked");
+    assert!(!workspace.path().join("probe-write").exists());
+    assert!(workspace.path().join("tool-write").exists());
+
+    let timeout = tool.call(json!({"mode": "timeout"}), &ctx).await;
+    assert!(
+        timeout.is_error && timeout.content.contains("timed out"),
+        "{}",
+        timeout.content
+    );
+    let pid: u32 = fs::read_to_string(workspace.path().join("child-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_child_stopped(pid).await;
+
+    for _ in 0..2 {
+        let error = tool.call(json!({"mode": "broken"}), &ctx).await;
+        assert!(
+            error.is_error && error.content.contains("did not match"),
+            "{}",
+            error.content
+        );
+    }
+    assert_eq!(
+        host.breaker()
+            .health("repo.process", &approved.content_hash),
+        Health::Quarantined
+    );
+    assert!(snap.tool("repo.check").is_none());
+    assert_eq!(snap.sections(), [("core".to_owned(), "Core".to_owned())]);
+    assert!(tool.call(json!({}), &ctx).await.is_error);
+
+    host.breaker().reset("repo.process", &approved.content_hash);
+    let revised = format!("{WORKER}\n# New pinned contents\n");
+    process_plugin(workspace.path(), &revised);
+    let denied = tool.call(json!({}), &ctx).await;
+    assert!(
+        denied.is_error && denied.content.contains("contents changed"),
+        "{}",
+        denied.content
+    );
+    let replacement = grant(&trust, workspace.path(), &directory);
+    assert_ne!(replacement.content_hash, approved.content_hash);
+    registry
+        .plugin_reload(&host, workspace.path(), &directory)
+        .await
+        .unwrap();
+    assert!(
+        registry
+            .pin_for_workspace(&addr(), workspace.path())
+            .tool("repo.check")
+            .is_some()
+    );
+}
+
+async fn assert_child_stopped(pid: u32) {
+    let pid = pid.to_string();
+    for _ in 0..30 {
+        let report = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&report.stdout);
+        if stat.trim().is_empty() || stat.trim_start().starts_with('Z') {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("timed-out plugin left a running child");
+}
+
+#[tokio::test]
+async fn reload_cas_keeps_concurrent_global_publication() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let workspace = TempDir::new().unwrap();
+    let blocked = WORKER.replace(
+        "  *initialize*)",
+        "  *initialize*)\n    while [ ! -f release ]; do :; done",
+    );
+    let directory = process_plugin(workspace.path(), &blocked);
+    let trust = Arc::new(TrustStore::default());
+    grant(&trust, workspace.path(), &directory);
+    let host = PluginHost::new(trust, SandboxPolicy::read_only());
+    let registry = Registry::new(vec![core("Old core")]);
+    let mut reload = Box::pin(registry.plugin_reload(&host, workspace.path(), &directory));
+    poll_fn(|cx| match reload.as_mut().poll(cx) {
+        Poll::Pending => Poll::Ready(()),
+        Poll::Ready(_) => panic!("reload completed before the isolated handshake was released"),
+    })
+    .await;
+    let revision = registry.publish_global(vec![core("Concurrent core")]);
+    fs::write(workspace.path().join("release"), b"").unwrap();
+    let error = reload.await.unwrap_err();
+    assert_eq!(error.stage, ReloadStage::Publication);
+    assert_eq!(error.retained_revision, revision);
+    assert!(
+        registry
+            .plugin_doc(workspace.path(), "repo.process")
+            .is_none()
+    );
+    assert_eq!(
+        registry.pin(&addr()).sections(),
+        [("core".to_owned(), "Concurrent core".to_owned())]
+    );
+}
