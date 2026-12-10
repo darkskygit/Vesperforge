@@ -14,6 +14,7 @@
 // compares the fused dots with the MLX product at several widths before the route is used.
 
 #include "device_verdicts.hpp"
+#include "glm_kda_prefill.hpp"
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_qsa/decode_select_source.hpp"
@@ -581,6 +582,13 @@ inline constexpr int prefill_score_threads = 32 * prefill_column_group_count * p
 inline constexpr int prefill_topk = 512;
 inline constexpr int prefill_slc_band_rows = 512;
 
+inline constexpr int default_prefill_slc_band_rows(int cores, uint64_t memory) {
+    if (cores > 0 && cores <= 20) {
+        return 256;
+    }
+    return memory >= (uint64_t{192} << 30) ? 1024 : prefill_slc_band_rows;
+}
+
 inline int effective_prefill_slc_band_rows() {
     static const int band = [] {
         if (const auto* value = std::getenv("VESPERFORGE_QSA_SLC_BAND_ROWS")) {
@@ -594,8 +602,11 @@ inline int effective_prefill_slc_band_rows() {
         }
         uint64_t memory = 0;
         size_t size = sizeof(memory);
-        return sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0 &&
-               size == sizeof(memory) && memory >= (uint64_t{192} << 30) ? 1024 : prefill_slc_band_rows;
+        if (sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) != 0 || size != sizeof(memory)) {
+            memory = 0;
+        }
+        const int cores = mx::is_available(mx::Device::gpu) ? glm_kda_prefill::gpu_core_count() : 0;
+        return default_prefill_slc_band_rows(cores, memory);
     }();
     return band;
 }

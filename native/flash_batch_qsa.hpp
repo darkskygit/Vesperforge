@@ -451,7 +451,7 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
     const int heads = q[0].shape(1);
     const int gqa = heads / qid::kv_heads;
     const bool in_place = packed && packed->shape() == mx::Shape{lanes, token_slots} &&
-                          packed->dtype() == mx::int32;
+                          packed->dtype() == mx::int32 && packed->flags().row_contiguous;
     std::vector<int32_t> counts(lanes);
     std::vector<array> padded;
     for (int r = 0; r < lanes; ++r) {
@@ -465,7 +465,7 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
             : mx::concatenate({row, mx::zeros({1, token_slots - count}, mx::int32)}, 1));
     }
     std::vector<array> inputs{mx::contiguous(mx::concatenate(std::vector<array>(q.begin(), q.end()), 0)),
-                              in_place ? *packed : mx::contiguous(mx::concatenate(padded, 0)),
+                              in_place ? mx::contiguous(*packed) : mx::contiguous(mx::concatenate(padded, 0)),
                               array(counts.data(), {lanes}, mx::int32)};
     for (const auto* group : {&k, &v}) {
         for (int r = 0; r < max_lanes; ++r) {
@@ -473,6 +473,35 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
         }
     }
     inputs.push_back(array(rpl));
+    if (qid::stock_single_pass()) {
+        static const auto single = vf::metal_kernel(
+            "vf_flash_batch_qsa_single_pass",
+            {"queries_all", "indices_all", "counts", "keys0", "keys1", "keys2", "keys3",
+             "values0", "values1", "values2", "values3", "rpl"},
+            {"out"}, std::string(R"metal(
+                const uint head = threadgroup_position_in_grid.x;
+                const uint row = threadgroup_position_in_grid.y;
+                const uint cache = row / uint(rpl);
+                const auto query_row = queries_all + size_t(row) * (2 * GQA) * 256;
+                constexpr int query_stride = 256;
+                const auto token_row = indices_all + size_t(row) * SLOTS;
+                constexpr int token_stride = 1;
+                const int count = counts[row];
+                const auto key_bank = cache == 0 ? keys0 : cache == 1 ? keys1 : cache == 2 ? keys2 : keys3;
+                const auto value_bank = cache == 0 ? values0 : cache == 1 ? values1 : cache == 2 ? values2 : values3;
+                const auto ks = cache == 0 ? keys0_strides : cache == 1 ? keys1_strides
+                    : cache == 2 ? keys2_strides : keys3_strides;
+                const auto vs = cache == 0 ? values0_strides : cache == 1 ? values1_strides
+                    : cache == 2 ? values2_strides : values3_strides;
+                const auto key_head_stride = ks[0], key_token_stride = ks[1];
+                const auto value_head_stride = vs[0], value_token_stride = vs[1];
+                auto output_row = out + size_t(row) * (2 * GQA) * 256;
+            )metal") + qid::single_pass_source, "", false);
+        return single(inputs, {{lanes, heads, qid::head_dim}}, {q[0].dtype()},
+                      {qid::single_pass_threads * heads, lanes, 1}, {qid::single_pass_threads, 1, 1},
+                      {{"T", q[0].dtype()}, {"GQA", gqa}, {"SLOTS", token_slots}},
+                      std::nullopt, false, {})[0];
+    }
     const mx::Shape sums_shape{lanes * heads, qid::blocks};
     const auto partial = first(
         inputs, {{lanes * heads, qid::blocks, qid::head_dim}, sums_shape, sums_shape},
@@ -486,24 +515,32 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
     return mx::reshape(out, {lanes, heads, qid::head_dim});
 }
 
-// Four zero queries of `heads` heads that share one cache, for the launch check.
-inline array warm(int heads) {
-    namespace qid = qsa_indexed_decode;
-    constexpr int keys = token_slots - 3;
-    constexpr int rows = 4;
-    const auto q = mx::zeros({1, heads, qid::head_dim}, mx::bfloat16);
-    const std::array<array, 1> cache{mx::zeros({qid::kv_heads, keys, qid::head_dim}, mx::bfloat16)};
-    const auto ids = mx::reshape(mx::arange(keys, mx::int32), {1, keys});
-    const std::vector<array> queries(rows, q), indices(rows, ids);
-    return launch(queries, cache, cache, indices, rows);
-}
-
-// The batched passes launch on this GPU for `heads` query heads, checked once per head
-// count on four queries. Both passes are the same for every row count.
-// Otherwise each lane takes the one-lane path.
+// Verify four ragged queries over two distinct caches before enabling the batch route.
 inline bool launches(int heads) {
+    namespace qid = qsa_indexed_decode;
+    if (!qid::matches_stock_plan() || !qid::supported_query_heads(heads)) {
+        return false;
+    }
     const auto probe = [](int h) {
-        return vf::launches("batched indexed QSA decode", [h] { mx::eval(warm(h)); });
+        bool exact = false;
+        const bool runnable = vf::launches("batched indexed QSA decode", [&] {
+            constexpr int rpl = 2;
+            constexpr int keys = 2 * token_slots;
+            std::vector<array> q, k, v, ids, expected;
+            for (int lane = 0; lane < 2; ++lane) {
+                k.push_back(qid::probe_input({qid::kv_heads, keys, qid::head_dim}, 7 + lane));
+                v.push_back(qid::probe_input({qid::kv_heads, keys, qid::head_dim}, 9 + lane));
+                for (int r = 0; r < rpl; ++r) {
+                    const int row = lane * rpl + r;
+                    const int count = token_slots - 3 + row;
+                    q.push_back(qid::probe_input({1, h, qid::head_dim}, 11 + row));
+                    ids.push_back(mx::reshape(mx::arange(r, r + 2 * count, 2, mx::int32), {1, count}));
+                    expected.push_back(qid::stock_attention(q.back(), k.back(), v.back(), ids.back()));
+                }
+            }
+            exact = qid::same_bits(launch(q, k, v, ids, rpl), mx::concatenate(expected, 0));
+        });
+        return runnable && exact;
     };
     if (heads == 24) {
         static const bool ok = probe(24);
@@ -524,7 +561,7 @@ inline std::optional<std::vector<array>> attention(std::span<const array> q, std
                                                    const array* packed = nullptr) {
     const int lanes = static_cast<int>(q.size());
     const int kv_lanes = static_cast<int>(k.size());
-    if (!enabled() || kv_lanes < 1 || kv_lanes > max_lanes || lanes != kv_lanes * rpl ||
+    if (!enabled() || rpl < 1 || kv_lanes < 1 || kv_lanes > max_lanes || lanes != kv_lanes * rpl ||
         (kv_lanes == 1 && rpl != 4 && rpl != 6 && rpl != 8) ||
         static_cast<int>(v.size()) != kv_lanes || static_cast<int>(indices.size()) != lanes ||
         !(qsa_indexed_decode::enabled() || qsa_indexed_decode::batch_enabled()) ||

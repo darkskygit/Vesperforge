@@ -2,6 +2,7 @@
 
 #include "metal_kernel.hpp"
 #include "flash_prefill_moe.hpp"
+#include "glm_kda_prefill.hpp"
 #include "glm_prefill_phases.hpp"
 #include "vendor/omlx_moe/seg_nax.hpp"
 
@@ -368,8 +369,21 @@ struct Plan {
 inline constexpr int seg_gx = 32;
 inline constexpr Plan seg128{0, 128, 128, seg_gx, 8192};
 inline constexpr Plan seg96{0, 96, 128, seg_gx, 0};
+inline constexpr Plan seg64{0, 64, 128, seg_gx, 0};
 
-inline Plan plan_for(int routes, int experts, int k, int n) {
+inline int gpu_cores() {
+    return mx::is_available(mx::Device::gpu) ? glm_kda_prefill::gpu_core_count() : 0;
+}
+
+inline constexpr Plan cap_tile_rows(Plan plan, int cores) {
+    if (cores > 0 && cores < 60 && plan.bm > 64) {
+        plan.bm = 64;
+        plan.pad = 0;
+    }
+    return plan;
+}
+
+inline Plan uncapped_plan_for(int routes, int experts, int k, int n) {
     if (k % 64 || n % 64) {
         return {0, 64, 64, 0, 0};
     }
@@ -389,22 +403,26 @@ inline Plan plan_for(int routes, int experts, int k, int n) {
     return seg128;
 }
 
+inline Plan plan_for(int routes, int experts, int k, int n) {
+    return cap_tile_rows(uncapped_plan_for(routes, experts, k, n), gpu_cores());
+}
+
 inline Plan gate_up_plan_for(int routes, int experts, int k, int n) {
-    const auto stock = plan_for(routes, experts, k, n);
+    const auto stock = uncapped_plan_for(routes, experts, k, n);
     if (stock != seg128 && k == hidden && n == 2 * intermediate &&
         routes >= 80 * experts) {
-        return seg96;
+        return cap_tile_rows(seg96, gpu_cores());
     }
-    return stock;
+    return cap_tile_rows(stock, gpu_cores());
 }
 
 inline Plan down_plan_for(int routes, int experts, int k, int n, Quant quant) {
-    const auto stock = plan_for(routes, experts, k, n);
+    const auto stock = uncapped_plan_for(routes, experts, k, n);
     if (stock != seg128 && k == intermediate && n == hidden &&
         quant.group_size == 64 && quant.bits == 4 && routes >= 80 * experts) {
-        return seg96;
+        return cap_tile_rows(seg96, gpu_cores());
     }
-    return stock;
+    return cap_tile_rows(stock, gpu_cores());
 }
 
 inline bool seg_requested() {
@@ -765,37 +783,32 @@ inline bool seg_probe(Plan plan, mx::Stream stream, int group = 64) {
     return same(activated, expected) && same(projected, stock);
 }
 
-inline bool seg_available(Plan plan, int group = 64) {
-    if (!seg_requested() || !available(group)) {
-        return false;
-    }
-    const auto probe = [](Plan candidate, int gs) {
+template<Plan plan>
+bool seg_qualified(int group) {
+    const auto probe = [](int gs) {
         try {
             glm_prefill_phases::ScopedPause pause;
-            return seg_probe(candidate, mx::new_stream(mx::default_device()), gs);
+            return seg_probe(plan, mx::new_stream(mx::default_device()), gs);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: GLM prefill MoE seg probe failed: %s\n", error.what());
             return false;
         }
     };
-    bool passed = false;
-    if (plan == seg128) {
-        if (group == 32) {
-            static const bool ready32 = probe(seg128, 32);
-            passed = ready32;
-        } else {
-            static const bool ready64 = probe(seg128, 64);
-            passed = ready64;
-        }
-    } else if (plan == seg96) {
-        if (group == 32) {
-            static const bool ready32 = probe(seg96, 32);
-            passed = ready32;
-        } else {
-            static const bool ready64 = probe(seg96, 64);
-            passed = ready64;
-        }
+    if (group == 32) {
+        static const bool ready = probe(32);
+        return ready;
     }
+    static const bool ready = probe(64);
+    return ready;
+}
+
+inline bool seg_available(Plan plan, int group = 64) {
+    if ((plan != seg64 && plan != seg96 && plan != seg128) || !seg_requested() || !available(group)) {
+        return false;
+    }
+    const bool passed = plan == seg128 ? seg_qualified<seg128>(group)
+        : plan == seg96 ? seg_qualified<seg96>(group)
+        : plan == seg64 && seg_qualified<seg64>(group);
     usage.seg_probe_passed = passed;
     return passed;
 }
@@ -850,7 +863,7 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     }
     const auto gate_plan = gate_up_plan_for(routes, experts, k, n * 2);
     const auto down_plan = down_plan_for(routes, experts, n, d.weight.shape(1), dq);
-    if ((gate_plan != seg128 && gate_plan != seg96) || !seg_available(gate_plan, group)) {
+    if (!seg_available(gate_plan, group)) {
         ++usage.seg_fallbacks;
         return std::nullopt;
     }

@@ -238,6 +238,11 @@ array launch_tg_wide(const array& x, const array& w, const array& scales, const 
         std::nullopt, false, {})[0];
 }
 
+inline bool use_tg_wide(int rows, int outputs) {
+    return (rows == 3 || rows == 4 || rows == 5 || rows == 6 || rows == 8) &&
+           outputs >= 512 && outputs % 8 == 0;
+}
+
 template<int Group, int Bits>
 array launch(const array& x, const array& w, const array& scales, const array& biases,
              int rows_per_tile) {
@@ -246,9 +251,7 @@ array launch(const array& x, const array& w, const array& scales, const array& b
             return launch_rows<Group, Bits>(x, w, scales, biases);
         }
     }
-    if (rows_per_tile == x.shape(0) &&
-        (rows_per_tile == 4 || rows_per_tile == 5 || rows_per_tile == 8) &&
-        w.shape(0) >= 512 && w.shape(0) % 8 == 0) {
+    if (rows_per_tile == x.shape(0) && use_tg_wide(rows_per_tile, w.shape(0))) {
         return launch_tg_wide<Group, Bits>(x, w, scales, biases);
     }
     static const auto kernel = [] {
@@ -295,7 +298,7 @@ inline std::optional<array> project(const array& x, const array& w, const array&
     }
     const int rows = x.shape(0);
     const bool paired = pair_four && rows == 4;
-    const bool tg_wide = (rows == 4 || rows == 5 || rows == 8) && w.shape(0) >= 512 && w.shape(0) % 8 == 0;
+    const bool tg_wide = use_tg_wide(rows, w.shape(0));
     const int rows_per_tile = tg_wide ? rows
         : (paired || rows >= 6) ? 2
         : rows;

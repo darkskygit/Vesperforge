@@ -54,6 +54,22 @@ int main() {
                 }
             }
         }
+        for (const auto dtype : {mx::bfloat16, mx::float16}) {
+            for (int group : {32, 64, 128}) {
+                for (int bits : {2, 3, 4, 5, 6, 8}) {
+                    for (int rows : {3, 6}) {
+                        if (!row_exact_qmv::use_tg_wide(rows, 512) ||
+                            !verify(rows, 512, 512, group, bits, dtype)) {
+                            std::printf("{\"status\":\"fail\",\"width\":%d,\"group\":%d,"
+                                        "\"bits\":%d,\"k\":512,\"n\":512,\"bf16\":%s}\n",
+                                        rows, group, bits, dtype == mx::bfloat16 ? "true" : "false");
+                            return 1;
+                        }
+                        ++cases;
+                    }
+                }
+            }
+        }
         for (int k : {2560, 5120}) {
             for (int bits : {4, 5, 6, 8}) {
                 for (int rows : {2, 4, 5, 6}) {

@@ -1,7 +1,7 @@
 // Verify 0-ULP parity and measure bandwidth of the two-pass Split-K causal pair
 // GQA SDPA kernel with fused sigmoid gate for Qwen3.8-27B MTP verification
 // (24 query heads, 4 KV heads, head_dim 256, BF16, inside a larger KV buffer)
-// across single-stream (W=1) and batched multi-stream (W=2..4) lengths up to 200K.
+// across single-stream (W=1) and batched multi-stream (W=2..4) lengths around the stock one-pass and two-pass boundary.
 //
 //   c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_qwen27_pair_sdpa.cpp \
@@ -15,6 +15,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
+#include <sys/sysctl.h>
 #include <string>
 #include <vector>
 
@@ -72,23 +74,42 @@ double min_milliseconds(F&& f, int repeats) {
     return best;
 }
 
-bool check_w1() {
+mx::array evaluated_kv(int capacity, const mx::array& parts, int index) {
+    // Generate normal samples directly into BF16 storage without full-size RNG scratch.
+    static const auto fill = vf::metal_kernel(
+        "vf_test_pair_sdpa_kv", {"seed"}, {"kv"}, R"metal(
+            const uint i = thread_position_in_grid.x;
+            const float u = float((mix(i ^ seed[0]) >> 9) + 1) * 0x1p-23f;
+            const float v = float(mix(i ^ seed[1] ^ 0x9e3779b9u) >> 9) * 0x1p-23f;
+            kv[i] = bfloat16_t(sqrt(-2.f * log(u)) * cos(6.283185307f * v));
+        )metal", R"metal(
+            inline uint mix(uint n) {
+                n = (n ^ (n >> 16)) * 0x7feb352du;
+                n = (n ^ (n >> 15)) * 0x846ca68bu;
+                return n ^ (n >> 16);
+            }
+        )metal");
+    const auto key = mx::take(parts, mx::array(index), 0);
+    auto kv = fill({key}, {{kv_heads, capacity, dim}}, {mx::bfloat16},
+                   {kv_heads * capacity * dim, 1, 1}, {256, 1, 1},
+                   {}, std::nullopt, false, {})[0];
+    mx::eval(kv);
+    return kv;
+}
+
+bool check_w1(bool full) {
     bool all_ok = true;
-    const std::vector<int> lengths = {
-        255, 1022, 1023, 1024, 4095, 8191, 8192,
-        16382, 16383, 16384, 32767, 32768,
-        65534, 65535, 65536, 131071, 200391
+    std::vector<int> lengths = {
+        255, 512, 1022, 1023, 1024, 2048, 4094, 4095, 4096, 4097, 8190, 8191, 8192,
+        16382, 16383, 16384, 32767, 32768, 65534, 65535, 65536
     };
+    if (full) {
+        lengths.insert(lengths.end(), {131071, 200391});
+    }
     const int max_cap = lengths.back() + 66;
     auto base_parts = mx::random::split(mx::random::key(0x270001u), 4);
-    auto all_keys = mx::astype(
-        mx::random::normal({kv_heads, max_cap, dim}, mx::float32, 0.0f, 1.0f,
-                           mx::take(base_parts, mx::array(0), 0)),
-        mx::bfloat16);
-    auto all_values = mx::astype(
-        mx::random::normal({kv_heads, max_cap, dim}, mx::float32, 0.0f, 1.0f,
-                           mx::take(base_parts, mx::array(1), 0)),
-        mx::bfloat16);
+    const auto all_keys = evaluated_kv(max_cap, base_parts, 0);
+    const auto all_values = evaluated_kv(max_cap, base_parts, 1);
     auto q = mx::astype(
         mx::random::normal({2, heads, dim}, mx::float32, 0.0f, 1.0f,
                            mx::take(base_parts, mx::array(2), 0)),
@@ -104,7 +125,7 @@ bool check_w1() {
     cache.values = all_values;
 
     for (const int past : lengths) {
-        const int blocks = pair_sdpa::shared_two_pass_blocks(past);
+        const int blocks = pair_sdpa::shared_plan_blocks(past);
         const uint64_t calls_before = pair_sdpa::counts.calls;
         auto ref = stock_split_gated(q, qg, all_keys, all_values, past);
         auto stock_c = stock_causal_gated(q, qg, all_keys, all_values, past);
@@ -118,10 +139,9 @@ bool check_w1() {
         const bool ok = (diff_ours == 0) && (kernel_used == expected_kernel);
         all_ok &= ok;
 
-        const bool bench = (past == 255 || past == 4095 || past == 16383 ||
-                            past == 65536 || past == 200391);
+        const bool bench = past == 512 || past == 4096 || past == 16384;
         if (bench) {
-            const int reps = past >= 100000 ? 6 : 10;
+            constexpr int reps = 10;
             const double split_ms = min_milliseconds(
                 [&] { return stock_split_gated(q, qg, all_keys, all_values, past); }, reps);
             const double causal_ms = min_milliseconds(
@@ -150,22 +170,24 @@ bool check_w1() {
     // Verify VESPERFORGE_QWEN_PAIR_SDPA_KERNEL=0 fallback control.
     setenv("VESPERFORGE_QWEN_PAIR_SDPA_KERNEL", "0", 1);
     const uint64_t calls_before_off = pair_sdpa::counts.calls;
-    auto off_out = vf::qwen35::full_state_pair_attend(q, qg, cache, 200391, true);
-    auto off_ref = stock_split_gated(q, qg, all_keys, all_values, 200391);
+    const int last_past = lengths.back();
+    auto off_out = vf::qwen35::full_state_pair_attend(q, qg, cache, last_past, true);
+    auto off_ref = stock_split_gated(q, qg, all_keys, all_values, last_past);
     mx::eval(off_out, off_ref);
     const int off_diff = count_diff_bits(off_ref, off_out);
     const bool off_bypassed = pair_sdpa::counts.calls == calls_before_off;
     unsetenv("VESPERFORGE_QWEN_PAIR_SDPA_KERNEL");
-    std::printf("{\"mode\":\"W1_env_off\",\"past\":200391,\"bypassed\":%s,\"differing_values\":%d}\n",
-                off_bypassed ? "true" : "false", off_diff);
+    std::printf("{\"mode\":\"W1_env_off\",\"past\":%d,\"bypassed\":%s,\"differing_values\":%d}\n",
+                last_past, off_bypassed ? "true" : "false", off_diff);
     all_ok &= (off_diff == 0 && off_bypassed);
     return all_ok;
 }
 
-bool check_multi_stream() {
+bool check_multi_stream(bool full) {
     bool all_ok = true;
     constexpr int W = 4;
-    const std::array<int, W> max_pasts = {200391, 200100, 199800, 199500};
+    const std::array<int, W> medium_pasts{16384, 16500, 16600, 16700};
+    const std::array<int, W> max_pasts = full ? std::array{200391, 200100, 199800, 199500} : medium_pasts;
     auto parts = mx::random::split(mx::random::key(0x270004u), 2 * W + 2);
     std::vector<mx::array> ks;
     std::vector<mx::array> vs;
@@ -173,14 +195,8 @@ bool check_multi_stream() {
     vs.reserve(W);
     for (int s = 0; s < W; ++s) {
         const int cap = max_pasts[s] + 66;
-        ks.push_back(mx::astype(
-            mx::random::normal({kv_heads, cap, dim}, mx::float32, 0.0f, 1.0f,
-                               mx::take(parts, mx::array(2 * s), 0)),
-            mx::bfloat16));
-        vs.push_back(mx::astype(
-            mx::random::normal({kv_heads, cap, dim}, mx::float32, 0.0f, 1.0f,
-                               mx::take(parts, mx::array(2 * s + 1), 0)),
-            mx::bfloat16));
+        ks.push_back(evaluated_kv(cap, parts, 2 * s));
+        vs.push_back(evaluated_kv(cap, parts, 2 * s + 1));
     }
     auto q_all = mx::astype(
         mx::random::normal({2 * W, heads, dim}, mx::float32, 0.0f, 1.0f,
@@ -190,8 +206,6 @@ bool check_multi_stream() {
         mx::random::normal({2 * W, 2 * query_width}, mx::float32, 0.0f, 2.5f,
                            mx::take(parts, mx::array(2 * W + 1), 0)),
         mx::bfloat16);
-    mx::eval(ks);
-    mx::eval(vs);
     mx::eval(q_all, qg_all);
 
     struct BatchCase {
@@ -199,14 +213,17 @@ bool check_multi_stream() {
         std::array<int, W> pasts;
         bool bench;
     };
-    const std::vector<BatchCase> cases = {
+    std::vector<BatchCase> cases = {
+        {2, {512, 768, 0, 0}, false},
         {2, {4095, 4120, 0, 0}, false},
-        {3, {16384, 16500, 16600, 0}, false},
+        {3, {4096, 4100, 4110, 0}, false},
         {4, {4095, 4100, 4110, 4120}, false},
-        {4, {16384, 16500, 16600, 16700}, false},
-        {4, {65536, 65600, 65700, 65800}, false},
-        {4, max_pasts, true},
     };
+    if (full) {
+        cases.insert(cases.end(), {{3, medium_pasts, false}, {4, medium_pasts, false},
+                                   {4, {65536, 65600, 65700, 65800}, false}});
+    }
+    cases.push_back({4, max_pasts, true});
 
     for (const auto& c : cases) {
         auto q = mx::slice(q_all, {0, 0, 0}, {2 * c.width, heads, dim});
@@ -287,15 +304,40 @@ bool check_multi_stream() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string_view mode = argc == 2 ? argv[1] : "";
+    if (argc > 2 || (argc == 2 && mode != "--compact" && mode != "--full")) {
+        return 2;
+    }
+    uint64_t memory = 0;
+    size_t size = sizeof(memory);
+    const bool large_host = sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0 &&
+                            memory >= (uint64_t{48} << 30);
+    const bool full = mode == "--full" || (mode != "--compact" && large_host);
+    std::printf("{\"coverage\":\"%s\"}\n", full ? "full" : "compact");
     mx::set_default_device(mx::Device::gpu);
+    mx::set_cache_limit(0);
     const auto& info = mx::device_info();
     const auto arch_it = info.find("architecture");
     const std::string arch = arch_it != info.end() ? std::get<std::string>(arch_it->second) : "unknown";
     std::printf("{\"architecture\":\"%s\"}\n", arch.c_str());
 
-    const bool w1_ok = check_w1();
-    const bool multi_ok = check_multi_stream();
+    const bool available = pair_sdpa::available();
+    std::printf("{\"available\":%s}\n", available ? "true" : "false");
+    if (!available) {
+        return 1;
+    }
+    for (const char tail : {'p', 'g'}) {
+        for (const int keys : {512, 1024, 2048, 4095, 4096, 4097, 8192, 16384, 32768, 65536, 131072}) {
+            if (pair_sdpa::stock_plan_blocks(keys, tail) != (keys < 4096 ? 32 : 64)) {
+                return 1;
+            }
+        }
+    }
+    const bool w1_ok = check_w1(full);
+    mx::synchronize();
+    mx::clear_cache();
+    const bool multi_ok = check_multi_stream(full);
     const bool all_ok = w1_ok && multi_ok;
     std::printf("{\"status\":\"%s\",\"kernel_calls\":%llu,\"batch_calls\":%llu,\"lanes\":%llu}\n",
                 all_ok ? "equal" : "different",

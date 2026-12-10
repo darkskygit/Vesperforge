@@ -61,7 +61,7 @@ void qmv_cases() {
         for (int bits : {4, 6, 8}) {
             auto w = mx::quantize(random_bf16({n, k}, 10), group, bits);
             mx::eval(w);
-            for (int rows : {1, 2, 3, 5, 7, 8, 15, 16, 24, 31, 32}) {
+            for (int rows : {1, 2, 3, 5, 6, 7, 8, 15, 16, 24, 31, 32}) {
                 auto x = random_bf16({rows, k}, 12);
                 auto actual = row_exact_qmv::project(x, w[0], w[1], w[2], group, bits);
                 const auto tag = "QMV M=" + std::to_string(rows) + " group=" + std::to_string(group)
@@ -78,13 +78,34 @@ void qmv_cases() {
     }
     std::printf("QMV %d layouts, 0 bit differences\n", cases);
     constexpr int hidden = 5120, out = 17408, group = 64, bits = 4;
-    auto w = mx::quantize(random_bf16({out, hidden}, 15), group, bits);
-    mx::eval(w);
-    for (int rows : {8, 16, 32}) {
+    const auto w = [&] {
+        constexpr int chunk_rows = 1024;
+        std::array<std::vector<Array>, 3> tiles;
+        for (int first = 0; first < out; first += chunk_rows) {
+            const int rows = std::min(chunk_rows, out - first);
+            auto dense = mx::random::normal({rows, hidden}, mx::bfloat16, 0.f, 1.f,
+                                            mx::random::key(15 + first));
+            auto packed = mx::quantize(dense, group, bits);
+            mx::eval(packed);
+            for (size_t i = 0; i < tiles.size(); ++i) {
+                tiles[i].push_back(std::move(packed[i]));
+            }
+        }
+        std::vector<Array> packed;
+        for (auto& tile : tiles) {
+            packed.push_back(mx::concatenate(std::move(tile), 0));
+        }
+        mx::eval(packed);
+        return packed;
+    }();
+    mx::synchronize();
+    mx::clear_cache();
+    std::printf("Wide QMV out=%d hidden=%d\n", out, hidden);
+    for (int rows : {3, 6, 8, 16, 32}) {
         auto x = random_bf16({rows, hidden}, 19);
         mx::eval(x);
         same_bits(*row_exact_qmv::project(x, w[0], w[1], w[2], group, bits),
-                  serial_qmv(x, w, group, bits), "model-size QMV " + std::to_string(rows));
+                  serial_qmv(x, w, group, bits), "wide QMV " + std::to_string(rows));
         const auto shared = median_ms([&] { return *row_exact_qmv::project(x, w[0], w[1], w[2], group, bits); });
         const auto serial = median_ms([&] { return serial_qmv(x, w, group, bits); });
         const auto stock = median_ms([&] { return mx::quantized_matmul(x, w[0], w[1], w[2], true, group, bits); });
@@ -687,6 +708,7 @@ void driver_cases() {
 int main() {
     try {
         mx::set_default_device(mx::Device::gpu);
+        mx::set_cache_limit(0);
         qmv_cases();
         sdpa_cases();
         driver_cases();

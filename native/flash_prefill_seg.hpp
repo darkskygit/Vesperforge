@@ -87,7 +87,8 @@ inline Array reference_gate_up(const Array& tokens, const Packed& gate, const Pa
 inline Plan down_plan_for(int routes, int experts, int inner, int hidden) {
     if (inner >= 512 && inner % 64 == 0 && hidden % 64 == 0 && routes >= 64 * experts) {
         const int bm = routes >= 96 * experts ? 128 : 96;
-        return {0, bm, inner % 128 == 0 ? 128 : 64, gp::seg_gx, 0};
+        return gp::cap_tile_rows({0, bm, inner % 128 == 0 ? 128 : 64, gp::seg_gx, 0},
+                                 gp::gpu_cores());
     }
     return gp::plan_for(routes, experts, inner, hidden);
 }

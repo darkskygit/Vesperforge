@@ -1305,6 +1305,7 @@ static void bench_decode(int blocks, int width, int layers, int rpl) {
 int main(int argc, char** argv) {
     bool parity = argc == 1, bench = false, bench_sweep = false, prefill = false, standalone = false;
     bool tiled = false, tiled_bench = false, growth = false, mtp = false, fused = false;
+    bool band_parity = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         parity |= arg == "--parity";
@@ -1317,6 +1318,7 @@ int main(int argc, char** argv) {
         growth |= arg == "--growth";
         mtp |= arg == "--mtp";
         fused |= arg == "--fused";
+        band_parity |= arg == "--band-parity";
     }
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -1405,6 +1407,15 @@ int main(int argc, char** argv) {
             }
         }
         if (mtp) check_mtp_index_k();
+        if (band_parity) {
+            std::printf("QSA score band rows=%d\n", keys::effective_prefill_slc_band_rows());
+            mx::set_cache_limit(0);
+            for (int rows : {255, 256, 257, 513}) {
+                check_tiled_prefill(rows, 4096, 0, mx::bfloat16, 8192);
+                mx::synchronize();
+                mx::clear_cache();
+            }
+        }
         if (tiled) {
             for (int blocks : {600, 4096, 32768, 32769, 65536, 131072, 260000, 262145}) {
                 for (int rows : {1, 64, 1024}) {

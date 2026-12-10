@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/sysctl.h>
 #include <vector>
 
 namespace {
@@ -119,7 +120,8 @@ bool same_bits(const Array& a, const Array& b) {
 // probed one in any key field, finds nothing and leaves the probe count unchanged.
 int reuse_only() {
     const auto& g = geometries[0];
-    const seg::Pair base{gp::seg128, {0, 128, 128, gp::seg_gx, 0}, g.hidden, g.inner, 64, 64, 4, 4};
+    const auto base_plan = gp::cap_tile_rows(gp::seg128, gp::gpu_cores());
+    const seg::Pair base{base_plan, {0, base_plan.bm, 128, gp::seg_gx, 0}, g.hidden, g.inner, 64, 64, 4, 4};
     const auto probes = seg::usage.probes;
     const bool verdict = seg::qualify(base);
     check(seg::usage.probes == probes + 1, "the first qualification did not probe");
@@ -132,7 +134,7 @@ int reuse_only() {
     };
     check(vary([](seg::Pair& p) { p.gu_bits = 6; }) && vary([](seg::Pair& p) { p.group = 128; }) &&
               vary([](seg::Pair& p) { p.down_bits = 5; }) && vary([](seg::Pair& p) { p.down_group = 32; }) &&
-              vary([](seg::Pair& p) { p.down.bm = 96; }),
+              vary([](seg::Pair& p) { p.down.bm = p.down.bm == 96 ? 128 : 96; }),
           "a key field does not separate verdicts");
     // Rows whose plan pair was not probed decline without probing.
     const int routes = 1500 * g.top_k;
@@ -161,8 +163,11 @@ int reuse_only() {
 }
 
 // The seg route on rows off the 64 grid, with its prewarmed pairs, equals the stock route.
-int verify_rows() {
-    for (const auto& g : geometries) {
+int verify_rows(bool full) {
+    constexpr Geometry small[] = {{"aligned", 64, 4, 1024, 512}, {"tail", 64, 4, 1280, 640}};
+    const auto row_counts = full ? std::array{1025, 1970, 3072, 3438, 4096}
+                                 : std::array{1025, 1153, 1301, 1537, 2049};
+    const auto verify = [&](const Geometry& g) {
         const auto gate = pack(g.experts, g.inner, g.hidden, 33253u);
         const auto up = pack(g.experts, g.inner, g.hidden, 1013904223u);
         const auto down = pack(g.experts, g.hidden, g.inner, 2654435761u);
@@ -170,7 +175,7 @@ int verify_rows() {
         seg::Pair pair{{}, {}, g.hidden, g.inner, 64, 64, 4, 4};
         seg::prewarm(g.experts, g.top_k, pair);
         const auto probes = seg::usage.probes;
-        for (const int rows : {1025, 1970, 3072, 3438, 4096}) {
+        for (const int rows : row_counts) {
             const auto x = tokens_of(rows, g.hidden);
             const auto [ids, row_map] = route(g, rows, true);
             const int routes = ids.shape(0);
@@ -184,10 +189,16 @@ int verify_rows() {
                                         "affine", std::nullopt, true);
             check(same_bits(activated, expected) && same_bits(projected, stock),
                   std::string(g.name) + " seg route differs at rows " + std::to_string(rows));
-            std::cout << "{\"geometry\":\"" << g.name << "\",\"rows\":" << rows << ",\"gate_bm\":" << found->gate.bm
+            std::cout << "{\"geometry\":\"" << g.name << "\",\"experts\":" << g.experts << ",\"rows\":" << rows
+                      << ",\"gate_bm\":" << found->gate.bm
                       << ",\"down_bm\":" << found->down.bm << ",\"ulp\":0}\n";
         }
         check(seg::usage.probes == probes, "a row count probed after the prewarm");
+    };
+    for (const auto& g : full ? geometries : small) {
+        verify(g);
+        mx::synchronize();
+        mx::clear_cache();
     }
     return 0;
 }
@@ -237,10 +248,20 @@ int bench_skew() {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        return 2;
+    std::string_view mode, coverage;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto& slot = arg == "--compact" || arg == "--full" ? coverage : mode;
+        if (!slot.empty()) {
+            return 2;
+        }
+        slot = arg;
     }
-    const std::string_view mode(argv[1]);
+    uint64_t memory = 0;
+    size_t size = sizeof(memory);
+    const bool large_host = sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0 &&
+                            memory >= (uint64_t{48} << 30);
+    const bool full = coverage == "--full" || (coverage != "--compact" && large_host);
     try {
         if (mode == "--check-headers") {
             mx::set_default_device(mx::Device::cpu);
@@ -252,6 +273,9 @@ int main(int argc, char** argv) {
             return ready ? 0 : 1;
         }
         mx::set_default_device(mx::Device::gpu);
+        if (mode != "--bench-skew") {
+            mx::set_cache_limit(0);
+        }
         if (mode == "--reuse-only") {
             return reuse_only();
         }
@@ -267,7 +291,7 @@ int main(int argc, char** argv) {
                 std::cerr << "this mode needs a GPU with NAX\n";
                 return 1;
             }
-            return mode == "--verify-rows" ? verify_rows() : bench_skew();
+            return mode == "--verify-rows" ? verify_rows(full) : bench_skew();
         }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

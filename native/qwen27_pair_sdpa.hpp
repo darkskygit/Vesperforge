@@ -1,6 +1,6 @@
 #pragma once
 
-// Two-pass Split-K causal pair GQA SDPA with fused sigmoid gate for Qwen3.8-27B
+// Split-K causal pair GQA SDPA with fused sigmoid gate for Qwen3.8-27B
 // MTP verification (24 query heads, 4 KV heads, GQA 6, head_dim 256, BF16).
 //
 // Each MTP verification step attends two consecutive query rows (lengths past+1
@@ -9,9 +9,9 @@
 // the two rows across separate threadgroups and breaks 0-ULP at partition-count
 // boundaries. This kernel keeps both query rows in registers inside one 6-simdgroup
 // threadgroup (one simdgroup per GQA query head), loads each K/V vector once with
-// 128-bit coalesced reads, matches MLX 0.32.5 sdpa_vector_2pass partition counts
-// and online-softmax reduction order at 0 ULP, and fuses the output sigmoid gate
-// into the reduction pass. Multi-stream batches (W = 1..4) sharing the same
+// 128-bit coalesced reads, and fuses the output sigmoid gate into the reduction.
+// The short context path keeps 32 FP32 partials. The long context path matches the
+// MLX 0.32.5 two-pass partition count and uses BF16 partials. Multi-stream batches (W = 1..4) sharing the same
 // partition count launch in a single grid.
 //
 // Environment controls:
@@ -63,7 +63,7 @@ inline bool env_enabled() {
 inline char gpu_arch_tail() {
     static const char tail = []() -> char {
         try {
-            const auto& info = mx::device_info();
+            const auto& info = mx::device_info(mx::Device::gpu);
             const auto it = info.find("architecture");
             const auto* arch = it == info.end() ? nullptr : std::get_if<std::string>(&it->second);
             if (arch && !arch->empty()) {
@@ -76,11 +76,16 @@ inline char gpu_arch_tail() {
     return tail;
 }
 
+// MLX 0.32.5 uses 32 FP32 partitions in its single Metal dispatch.
+inline int rows_two_pass_threshold(char arch) {
+    return arch == 's' || arch == 'd' ? two_pass_min_len : 4096;
+}
+
 // Match MLX 0.32.5 sdpa_vector / sdpa_vector_2pass partition count for q_len=1,
-// gqa_factor=6 (q_groups=6). Returns 1 for single-pass lengths (< 1024).
+// gqa_factor=6 (q_groups=6). A single pass is represented by 32 FP32 partitions.
 inline int stock_plan_blocks(int kv_len, char arch_tail = gpu_arch_tail()) {
-    if (kv_len < two_pass_min_len) {
-        return 1;
+    if (kv_len < rows_two_pass_threshold(arch_tail)) {
+        return 32;
     }
     if (arch_tail == 'd') {
         if (kv_len >= 65536) {
@@ -106,18 +111,19 @@ inline int stock_plan_blocks(int kv_len, char arch_tail = gpu_arch_tail()) {
         }
         return 1024;
     }
+    // Base and Pro use 64 BF16 partitions at every two-pass length for GQA 6.
     return 64;
 }
 
-// Return the shared two-pass partition count when both causal lengths (past+1
-// and past+2) map to the same MLX two-pass schedule, or 0 otherwise.
-inline int shared_two_pass_blocks(int past, char arch_tail = gpu_arch_tail()) {
-    if (past < 0) {
+// Return the shared partition count when both causal lengths (past+1
+// and past+2) map to the same MLX schedule, or 0 otherwise.
+inline int shared_plan_blocks(int past, char arch_tail = gpu_arch_tail()) {
+    if (past < 0 || past > INT32_MAX - 2) {
         return 0;
     }
     const int b0 = stock_plan_blocks(past + 1, arch_tail);
     const int b1 = stock_plan_blocks(past + 2, arch_tail);
-    if (b0 != b1 || b0 < 32) {
+    if (b0 != b1) {
         return 0;
     }
     return b0;
@@ -126,11 +132,12 @@ inline int shared_two_pass_blocks(int past, char arch_tail = gpu_arch_tail()) {
 // True when stock MLX causal two-query SDPA matches split single-query decode
 // at 0 ULP (both rows use the same 1-pass or 2-pass partition plan).
 inline bool causal_stock_exact(int past, char arch_tail = gpu_arch_tail()) {
-    if (past < 0) {
+    if (past < 0 || past > INT32_MAX - 2) {
         return false;
     }
     if (std::getenv("MLX_SDPA_BLOCKS")) {
-        return past + 1 >= two_pass_min_len || past + 2 < two_pass_min_len;
+        const int threshold = rows_two_pass_threshold(arch_tail);
+        return past + 1 >= threshold || past + 2 < threshold;
     }
     return stock_plan_blocks(past + 1, arch_tail) == stock_plan_blocks(past + 2, arch_tail);
 }
@@ -426,146 +433,6 @@ inline Array launch_gated(const Array& q, const Array& qg,
         {{"BLOCKS", blocks}}, std::nullopt, false, stream)[0];
 }
 
-inline bool available() {
-    if (!env_enabled() || mx::default_device() != mx::Device::gpu ||
-        std::getenv("MLX_SDPA_BLOCKS")) {
-        return false;
-    }
-    static std::atomic<bool> done{false};
-    static bool passed = false;
-    if (done.load(std::memory_order_acquire)) {
-        return passed;
-    }
-    static std::mutex mutex;
-    std::lock_guard lock(mutex);
-    if (done.load(std::memory_order_relaxed)) {
-        return passed;
-    }
-    try {
-        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
-        mx::StreamContext context(probe_stream);
-        constexpr int past0 = 1024;
-        constexpr int past1 = 1028;
-        const int blocks = shared_two_pass_blocks(past0);
-        if (blocks < 32 || shared_two_pass_blocks(past1) != blocks) {
-            passed = false;
-        } else {
-            auto keys = mx::random::split(mx::random::key(0x71323770u), 6);
-            auto k = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
-            auto k0 = mx::astype(
-                mx::random::normal({kv_heads, past0 + 2, head_dim}, mx::float32, 0.f, 1.f, k(0), probe_stream),
-                mx::bfloat16, probe_stream);
-            auto v0 = mx::astype(
-                mx::random::normal({kv_heads, past0 + 2, head_dim}, mx::float32, 0.f, 1.f, k(1), probe_stream),
-                mx::bfloat16, probe_stream);
-            auto k1 = mx::astype(
-                mx::random::normal({kv_heads, past1 + 2, head_dim}, mx::float32, 0.f, 1.f, k(2), probe_stream),
-                mx::bfloat16, probe_stream);
-            auto v1 = mx::astype(
-                mx::random::normal({kv_heads, past1 + 2, head_dim}, mx::float32, 0.f, 1.f, k(3), probe_stream),
-                mx::bfloat16, probe_stream);
-            auto q = mx::astype(
-                mx::random::normal({4, query_heads, head_dim}, mx::float32, 0.f, 1.f, k(4), probe_stream),
-                mx::bfloat16, probe_stream);
-            auto qg = mx::astype(
-                mx::random::normal({4, 2 * query_width}, mx::float32, 0.f, 2.5f, k(5), probe_stream),
-                mx::bfloat16, probe_stream);
-            mx::eval(k0, v0, k1, v1, q, qg);
-
-            const auto stock_lane = [&](const Array& ql, const Array& qgl, const Array& kl,
-                                        const Array& vl, int past) {
-                std::vector<Array> rows;
-                rows.reserve(2);
-                for (int r = 0; r < 2; ++r) {
-                    const int end = past + r + 1;
-                    auto qr = mx::slice(ql, {r, 0, 0}, {r + 1, query_heads, head_dim}, probe_stream);
-                    auto kr = mx::slice(kl, {0, 0, 0}, {kv_heads, end, head_dim}, probe_stream);
-                    auto vr = mx::slice(vl, {0, 0, 0}, {kv_heads, end, head_dim}, probe_stream);
-                    auto out = mx::fast::scaled_dot_product_attention(
-                        mx::expand_dims(mx::transpose(qr, {1, 0, 2}, probe_stream), 0, probe_stream),
-                        mx::expand_dims(kr, 0, probe_stream),
-                        mx::expand_dims(vr, 0, probe_stream), 1.0f / 16.0f, -1, "", {}, {}, false, probe_stream);
-                    rows.push_back(mx::transpose(mx::squeeze(out, 0, probe_stream), {1, 0, 2}, probe_stream));
-                }
-                auto att = mx::concatenate(std::move(rows), 0, probe_stream);
-                auto gate = mx::slice(mx::reshape(qgl, {2, query_heads, 2 * head_dim}, probe_stream),
-                                      {0, 0, head_dim}, {2, query_heads, 2 * head_dim}, probe_stream);
-                return mx::reshape(mx::multiply(att, mx::sigmoid(gate, probe_stream), probe_stream),
-                                   {2, query_width}, probe_stream);
-            };
-
-            auto exp0 = stock_lane(mx::slice(q, {0, 0, 0}, {2, query_heads, head_dim}, probe_stream),
-                                   mx::slice(qg, {0, 0}, {2, 2 * query_width}, probe_stream),
-                                   k0, v0, past0);
-            auto exp1 = stock_lane(mx::slice(q, {2, 0, 0}, {4, query_heads, head_dim}, probe_stream),
-                                   mx::slice(qg, {2, 0}, {4, 2 * query_width}, probe_stream),
-                                   k1, v1, past1);
-            auto expected = mx::concatenate({exp0, exp1}, 0, probe_stream);
-
-            const std::array<const Array*, 2> ks_arr{&k0, &k1};
-            const std::array<const Array*, 2> vs_arr{&v0, &v1};
-            const std::array<int, 2> pasts_arr{past0, past1};
-            auto actual_batch = launch_gated(q, qg, ks_arr, vs_arr, pasts_arr, blocks, probe_stream);
-
-            const std::array<const Array*, 1> k0_arr{&k0};
-            const std::array<const Array*, 1> v0_arr{&v0};
-            const std::array<int, 1> p0_arr{past0};
-            auto actual_single = launch_gated(
-                mx::slice(q, {0, 0, 0}, {2, query_heads, head_dim}, probe_stream),
-                mx::slice(qg, {0, 0}, {2, 2 * query_width}, probe_stream),
-                k0_arr, v0_arr, p0_arr, blocks, probe_stream);
-
-            const bool batch_ok = mx::array_equal(mx::view(actual_batch, mx::uint16, probe_stream),
-                                                  mx::view(expected, mx::uint16, probe_stream),
-                                                  probe_stream)
-                                      .item<bool>();
-            const bool single_ok = mx::array_equal(mx::view(actual_single, mx::uint16, probe_stream),
-                                                   mx::view(exp0, mx::uint16, probe_stream),
-                                                   probe_stream)
-                                       .item<bool>();
-            passed = batch_ok && single_ok;
-        }
-    } catch (...) {
-        passed = false;
-    }
-    done.store(true, std::memory_order_release);
-    return passed;
-}
-
-inline std::optional<Array> attend_gated_batch(const Array& q, const Array& qg,
-                                               std::span<const Array* const> ks,
-                                               std::span<const Array* const> vs,
-                                               std::span<const int> pasts) {
-    const int width = static_cast<int>(ks.size());
-    if (width < 1 || width > max_lanes ||
-        static_cast<int>(vs.size()) != width || static_cast<int>(pasts.size()) != width) {
-        return std::nullopt;
-    }
-    const int total_rows = 2 * width;
-    if (q.dtype() != mx::bfloat16 || qg.dtype() != mx::bfloat16 ||
-        q.shape() != mx::Shape{total_rows, query_heads, head_dim} ||
-        qg.shape() != mx::Shape{total_rows, 2 * query_width} ||
-        !available()) {
-        return std::nullopt;
-    }
-    const int blocks = shared_two_pass_blocks(pasts[0]);
-    if (blocks < 32) {
-        return std::nullopt;
-    }
-    for (int s = 0; s < width; ++s) {
-        if (!ks[s] || !vs[s] || !supports_kv(*ks[s], *vs[s], pasts[s]) ||
-            shared_two_pass_blocks(pasts[s]) != blocks) {
-            return std::nullopt;
-        }
-    }
-    ++counts.calls;
-    if (width > 1) {
-        ++counts.batch_calls;
-    }
-    counts.lanes += static_cast<uint64_t>(width);
-    return launch_gated(q, qg, ks, vs, pasts, blocks);
-}
-
 inline constexpr auto rows_partials_source = R"metal(
     const int block = int(threadgroup_position_in_grid.x);
     const int z = int(threadgroup_position_in_grid.z);
@@ -711,49 +578,104 @@ inline Array launch_gated_rows(const Array& q, const Array& qg,
         {{"BLOCKS", blocks}}, std::nullopt, false, stream)[0];
 }
 
-// The stock single dispatch reduces 32 FP32 accumulators. Larger GPUs
-// switch to BF16 partials at 1024 tokens. Base and Pro GPUs switch at 4096.
-inline int rows_two_pass_threshold(char arch) {
-    return arch == 's' || arch == 'd' ? two_pass_min_len : 4096;
-}
-
-inline int rows_plan_blocks(int length, char arch = gpu_arch_tail()) {
-    return length < rows_two_pass_threshold(arch) ? 32 : stock_plan_blocks(length, arch);
-}
-
-inline bool rows_probe_case(int past, int rows, int blocks, mx::Stream stream) {
+inline bool rows_probe_case(int past, int rows, int blocks, mx::Stream stream, int width = 1) {
     uint32_t seed = 0x71323772u + static_cast<uint32_t>(past);
     const auto input = [&](const mx::Shape& shape, float scale) {
         return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
                                              mx::random::key(seed++), stream), mx::bfloat16, stream);
     };
-    auto k = input({kv_heads, past + rows, head_dim}, 1.f);
-    auto v = input({kv_heads, past + rows, head_dim}, 1.f);
-    auto q = input({rows, query_heads, head_dim}, 1.f);
-    auto qg = input({rows, 2 * query_width}, 2.5f);
-    const std::array<const Array*, 1> ks{&k}, vs{&v};
-    const std::array<int, 1> pasts{past};
-    auto actual = launch_gated_rows(q, qg, ks, vs, pasts, rows, blocks, stream);
-
-    std::vector<Array> attended;
-    attended.reserve(rows);
-    for (int row = 0; row < rows; ++row) {
-        const int end = past + row + 1;
-        auto qr = mx::slice(q, {row, 0, 0}, {row + 1, query_heads, head_dim}, stream);
-        auto kr = mx::slice(k, {0, 0, 0}, {kv_heads, end, head_dim}, stream);
-        auto vr = mx::slice(v, {0, 0, 0}, {kv_heads, end, head_dim}, stream);
-        auto out = mx::fast::scaled_dot_product_attention(
-            mx::expand_dims(mx::transpose(qr, {1, 0, 2}, stream), 0, stream),
-            mx::expand_dims(kr, 0, stream), mx::expand_dims(vr, 0, stream),
-            1.f / 16.f, -1, "", {}, {}, false, stream);
-        attended.push_back(mx::transpose(mx::squeeze(out, 0, stream), {1, 0, 2}, stream));
+    std::vector<Array> keys, values;
+    std::vector<int> pasts;
+    for (int lane = 0; lane < width; ++lane) {
+        const int lane_past = past + 4 * lane;
+        pasts.push_back(lane_past);
+        keys.push_back(input({kv_heads, lane_past + rows, head_dim}, 1.f));
+        values.push_back(input({kv_heads, lane_past + rows, head_dim}, 1.f));
     }
-    auto gate = mx::slice(mx::reshape(qg, {rows, query_heads, 2 * head_dim}, stream),
-                         {0, 0, head_dim}, {rows, query_heads, 2 * head_dim}, stream);
+    const int total_rows = width * rows;
+    auto q = input({total_rows, query_heads, head_dim}, 1.f);
+    auto qg = input({total_rows, 2 * query_width}, 2.5f);
+    std::vector<const Array*> ks, vs;
+    std::vector<Array> attended;
+    for (int lane = 0; lane < width; ++lane) {
+        ks.push_back(&keys[lane]);
+        vs.push_back(&values[lane]);
+        for (int row = 0; row < rows; ++row) {
+            const int end = pasts[lane] + row + 1;
+            const int qr_index = lane * rows + row;
+            auto qr = mx::slice(q, {qr_index, 0, 0}, {qr_index + 1, query_heads, head_dim}, stream);
+            auto kr = mx::slice(keys[lane], {0, 0, 0}, {kv_heads, end, head_dim}, stream);
+            auto vr = mx::slice(values[lane], {0, 0, 0}, {kv_heads, end, head_dim}, stream);
+            auto out = mx::fast::scaled_dot_product_attention(
+                mx::expand_dims(mx::transpose(qr, {1, 0, 2}, stream), 0, stream),
+                mx::expand_dims(kr, 0, stream), mx::expand_dims(vr, 0, stream),
+                1.f / 16.f, -1, "", {}, {}, false, stream);
+            attended.push_back(mx::transpose(mx::squeeze(out, 0, stream), {1, 0, 2}, stream));
+        }
+    }
+    auto actual = launch_gated_rows(q, qg, ks, vs, pasts, rows, blocks, stream);
+    auto gate = mx::slice(mx::reshape(qg, {total_rows, query_heads, 2 * head_dim}, stream),
+                         {0, 0, head_dim}, {total_rows, query_heads, 2 * head_dim}, stream);
     auto expected = mx::reshape(mx::concatenate(std::move(attended), 0, stream) *
-                                mx::sigmoid(gate, stream), {rows, query_width}, stream);
+                                mx::sigmoid(gate, stream), {total_rows, query_width}, stream);
     return mx::array_equal(mx::view(actual, mx::uint16, stream),
                           mx::view(expected, mx::uint16, stream), stream).item<bool>();
+}
+
+inline bool available() {
+    if (!env_enabled() || mx::default_device() != mx::Device::gpu ||
+        std::getenv("MLX_SDPA_BLOCKS")) {
+        return false;
+    }
+    static const bool passed = [] {
+        try {
+            const auto stream = mx::new_stream(mx::Device::gpu);
+            const mx::StreamContext context(stream);
+            const int threshold = rows_two_pass_threshold(gpu_arch_tail());
+            const int short_past = std::min(1024, threshold - 8);
+            return rows_probe_case(short_past, 2, 32, stream) &&
+                   rows_probe_case(short_past, 2, 32, stream, 2) &&
+                   rows_probe_case(threshold, 2, stock_plan_blocks(threshold + 1), stream) &&
+                   rows_probe_case(threshold, 2, stock_plan_blocks(threshold + 1), stream, 2);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return passed;
+}
+
+inline std::optional<Array> attend_gated_batch(const Array& q, const Array& qg,
+                                               std::span<const Array* const> ks,
+                                               std::span<const Array* const> vs,
+                                               std::span<const int> pasts) {
+    const int width = static_cast<int>(ks.size());
+    if (width < 1 || width > max_lanes ||
+        static_cast<int>(vs.size()) != width || static_cast<int>(pasts.size()) != width) {
+        return std::nullopt;
+    }
+    const int total_rows = 2 * width;
+    if (q.dtype() != mx::bfloat16 || qg.dtype() != mx::bfloat16 ||
+        q.shape() != mx::Shape{total_rows, query_heads, head_dim} ||
+        qg.shape() != mx::Shape{total_rows, 2 * query_width} ||
+        !available()) {
+        return std::nullopt;
+    }
+    const int blocks = shared_plan_blocks(pasts[0]);
+    if (blocks < 32) {
+        return std::nullopt;
+    }
+    for (int s = 0; s < width; ++s) {
+        if (!ks[s] || !vs[s] || !supports_kv(*ks[s], *vs[s], pasts[s]) ||
+            shared_plan_blocks(pasts[s]) != blocks) {
+            return std::nullopt;
+        }
+    }
+    ++counts.calls;
+    if (width > 1) {
+        ++counts.batch_calls;
+    }
+    counts.lanes += static_cast<uint64_t>(width);
+    return launch_gated_rows(q, qg, ks, vs, pasts, 2, blocks);
 }
 
 inline bool rows_available() {
@@ -772,7 +694,7 @@ inline bool rows_available() {
             // Stop the boundary block one row before the partition plan changes.
             passed = rows_probe_case(64, 5, 32, probe_stream) &&
                      rows_probe_case(threshold - 8, 7, 32, probe_stream) &&
-                     rows_probe_case(threshold, 8, rows_plan_blocks(threshold + 1), probe_stream);
+                     rows_probe_case(threshold, 8, stock_plan_blocks(threshold + 1), probe_stream);
         } catch (...) {
             passed = false;
         }
@@ -799,12 +721,12 @@ inline std::optional<Array> attend_gated_rows_batch(
     if (pasts[0] < 0 || pasts[0] > INT32_MAX - rows_per_lane) {
         return std::nullopt;
     }
-    const int blocks = rows_plan_blocks(pasts[0] + 1);
+    const int blocks = stock_plan_blocks(pasts[0] + 1);
     for (int n = 0; n < width; ++n) {
         const int past = pasts[n];
         if (past < 0 || past > INT32_MAX - rows_per_lane || !ks[n] || !vs[n] ||
             !supports_kv(*ks[n], *vs[n], past + rows_per_lane - 2) ||
-            rows_plan_blocks(past + 1) != blocks || rows_plan_blocks(past + rows_per_lane) != blocks) {
+            stock_plan_blocks(past + 1) != blocks || stock_plan_blocks(past + rows_per_lane) != blocks) {
             return std::nullopt;
         }
     }
