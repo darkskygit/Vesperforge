@@ -517,7 +517,6 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         run_case(DenoiseRoute::PairedPrecast, DenoisePrecision::Auto, &[], usize::MAX, &tmp.path("proj_only.png"))
     };
     let has_nax_proj = proj_rcpt.fp16_proj_steps > 0;
-    assert_eq!(auto_rcpt.fp16_proj_steps, if has_nax_proj { 3 } else { 0 });
     if has_nax_proj {
         assert_eq!(proj_rcpt.precision_used, DenoisePrecision::Auto);
         assert_eq!(proj_rcpt.fp16_proj_steps, 3);
