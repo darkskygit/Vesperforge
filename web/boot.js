@@ -1,0 +1,676 @@
+import init, { WasmClient } from "./pkg/vf_web.js";
+
+const canvas = document.getElementById("vf-stage");
+const ctx = canvas.getContext("2d");
+const textarea = document.getElementById("vf-composer");
+const surfacesRoot = document.getElementById("vf-surfaces");
+const bootRing0 = document.getElementById("vf-boot-ring0");
+const bootStatus = document.getElementById("vf-boot-status");
+
+const params = new URLSearchParams(window.location.search);
+const safeMode = params.get("safe") === "1";
+const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+let client = null;
+let eventSource = null;
+let reconnectTimer = null;
+let reconnectSeconds = 1;
+let scheduled = false;
+let imeComposing = false;
+const surfaceFrames = new Map();
+const measuredKeys = new Set();
+
+function isSafeSurfaceEntrypoint(ep) {
+  if (typeof ep !== "string" || ep.length === 0 || ep.length > 512) return false;
+  if (/[\x00-\x1f\x7f]/.test(ep)) return false;
+  if (
+    ep.startsWith("/v1/") ||
+    ep.startsWith("/blob") ||
+    ep.startsWith("/recovery") ||
+    ep.includes(":") ||
+    ep.includes("//") ||
+    ep.includes("..") ||
+    ep.includes("\\")
+  ) {
+    return false;
+  }
+  if (!ep.startsWith("/plugins/")) return false;
+  const rest = ep.slice("/plugins/".length);
+  const idx = rest.indexOf("/surfaces/");
+  return idx > 0 && !rest.slice(0, idx).includes("/") && rest.slice(idx + "/surfaces/".length).length > 0;
+}
+
+function scheduleRender() {
+  if (scheduled || !client) return;
+  scheduled = true;
+  window.requestAnimationFrame(() => {
+    scheduled = false;
+    renderFrame();
+  });
+}
+
+function renderFrame() {
+  if (!client || !ctx) return;
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+
+  let frame;
+  try {
+    const rawFrame = client.render_frame_json(w, h, dpr);
+    frame = JSON.parse(rawFrame);
+  } catch (err) {
+    console.error("render_frame failed", err);
+    return;
+  }
+  document.title = frame.title || "VF Harness";
+
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const missingWidths = [];
+  for (const cmd of frame.scene.commands) {
+    drawCommand(ctx, cmd, missingWidths);
+  }
+  ctx.restore();
+
+  if (missingWidths.length > 0) {
+    try {
+      client.set_measured_widths_json(JSON.stringify(missingWidths.slice(0, 64)));
+    } catch (_) {}
+  }
+
+  canvas.style.cursor = frame.scene.cursor || "default";
+  syncDomAnchors(frame);
+}
+
+function drawRoundedRect(c, rect, radius) {
+  const r = Math.min(radius, rect.w * 0.5, rect.h * 0.5);
+  c.beginPath();
+  if (r <= 0) {
+    c.rect(rect.x, rect.y, rect.w, rect.h);
+  } else {
+    c.roundRect(rect.x, rect.y, rect.w, rect.h, r);
+  }
+}
+
+function drawCommand(c, cmd, missingWidths) {
+  switch (cmd.op) {
+    case "push_clip":
+      c.save();
+      c.beginPath();
+      c.rect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h);
+      c.clip();
+      break;
+    case "pop_clip":
+      c.restore();
+      break;
+    case "fill_rect":
+      c.fillStyle = cmd.color;
+      drawRoundedRect(c, cmd.rect, cmd.radius);
+      c.fill();
+      break;
+    case "stroke_rect":
+      c.save();
+      c.strokeStyle = cmd.color;
+      c.lineWidth = cmd.width;
+      if (cmd.dashed) c.setLineDash([4, 3]);
+      drawRoundedRect(c, cmd.rect, cmd.radius);
+      c.stroke();
+      c.restore();
+      break;
+    case "line":
+      c.strokeStyle = cmd.color;
+      c.lineWidth = cmd.width;
+      c.beginPath();
+      c.moveTo(cmd.x1, cmd.y1);
+      c.lineTo(cmd.x2, cmd.y2);
+      c.stroke();
+      break;
+    case "text": {
+      const fam = cmd.mono
+        ? 'ui-monospace, "SF Mono", Menlo, Consolas, monospace'
+        : 'system-ui, -apple-system, "Segoe UI", sans-serif';
+      const style = cmd.italic ? "italic " : "";
+      c.font = `${style}${cmd.weight} ${cmd.size}px ${fam}`;
+      c.fillStyle = cmd.color;
+      c.textBaseline = "top";
+      if (cmd.max_width != null) {
+        c.fillText(cmd.text, cmd.x, cmd.y, cmd.max_width);
+      } else {
+        c.fillText(cmd.text, cmd.x, cmd.y);
+      }
+      if (cmd.text.length > 0 && cmd.text.length < 120) {
+        const key = `${cmd.size}|${cmd.mono ? 1 : 0}|${cmd.text}`;
+        if (!measuredKeys.has(key)) {
+          if (measuredKeys.size >= 2048) {
+            measuredKeys.clear();
+          }
+          measuredKeys.add(key);
+          missingWidths.push({
+            text: cmd.text,
+            size_px: cmd.size,
+            mono: cmd.mono,
+            width: c.measureText(cmd.text).width,
+          });
+        }
+      }
+      break;
+    }
+    case "spinner": {
+      c.save();
+      c.strokeStyle = cmd.color;
+      c.lineWidth = 1.5;
+      const start = (cmd.phase_deg * Math.PI) / 180;
+      c.beginPath();
+      c.arc(cmd.cx, cmd.cy, cmd.radius, start, start + Math.PI * 1.4);
+      c.stroke();
+      c.restore();
+      break;
+    }
+  }
+}
+
+function syncDomAnchors(frame) {
+  let composerAnchor = null;
+  const activeSurfaceIds = new Set();
+
+  for (const anchor of frame.scene.dom_anchors) {
+    if (anchor.kind.kind === "composer_textarea") {
+      composerAnchor = anchor;
+    } else if (anchor.kind.kind === "surface_iframe") {
+      const ep = anchor.kind.entrypoint;
+      if (!isSafeSurfaceEntrypoint(ep)) continue;
+      const top = Math.max(28, anchor.rect.y);
+      const bottom = anchor.rect.y + anchor.rect.h;
+      const height = Math.max(0, bottom - top);
+      const visible = anchor.visible && anchor.rect.w > 0 && height >= 16;
+
+      activeSurfaceIds.add(anchor.id);
+      let iframe = surfaceFrames.get(anchor.id);
+      if (!iframe && visible) {
+        iframe = document.createElement("iframe");
+        iframe.className = "vf-surface-frame";
+        iframe.setAttribute("sandbox", "allow-scripts");
+        iframe.referrerPolicy = "no-referrer";
+        iframe.src = ep;
+        surfacesRoot.appendChild(iframe);
+        surfaceFrames.set(anchor.id, iframe);
+      }
+      if (iframe) {
+        iframe.style.display = visible ? "block" : "none";
+        iframe.style.left = `${anchor.rect.x}px`;
+        iframe.style.top = `${top}px`;
+        iframe.style.width = `${anchor.rect.w}px`;
+        iframe.style.height = `${height}px`;
+      }
+    }
+  }
+
+  for (const [id, iframe] of surfaceFrames.entries()) {
+    if (!activeSurfaceIds.has(id)) {
+      iframe.remove();
+      surfaceFrames.delete(id);
+    }
+  }
+
+  if (composerAnchor && composerAnchor.visible && !frame.composer_disabled) {
+    const top = Math.max(28, composerAnchor.rect.y);
+    const height = Math.max(0, composerAnchor.rect.y + composerAnchor.rect.h - top);
+    if (height >= 16) {
+      textarea.style.display = "block";
+      textarea.style.left = `${composerAnchor.rect.x}px`;
+      textarea.style.top = `${top}px`;
+      textarea.style.width = `${composerAnchor.rect.w}px`;
+      textarea.style.height = `${height}px`;
+      textarea.style.color = frame.composer_theme.foreground;
+      textarea.style.fontFamily = frame.composer_theme.font_sans;
+      textarea.style.fontSize = `${frame.composer_theme.font_size_px}px`;
+      textarea.style.lineHeight = `${frame.composer_theme.line_height_px}px`;
+      textarea.placeholder = frame.composer_placeholder;
+      textarea.disabled = false;
+      if (!imeComposing && textarea.value !== frame.composer_text) {
+        textarea.value = frame.composer_text;
+      }
+      return;
+    }
+  }
+  textarea.disabled = true;
+  textarea.style.display = "none";
+}
+
+async function dispatchAndExecute(uiEvent) {
+  if (!client) return;
+  let intents = [];
+  try {
+    const rawIntents = client.dispatch_ui_event_json(JSON.stringify(uiEvent));
+    intents = JSON.parse(rawIntents);
+  } catch (err) {
+    console.error("dispatch_ui_event failed", err);
+    return;
+  }
+  scheduleRender();
+  for (const intent of intents) {
+    await executeIntent(intent);
+  }
+}
+
+async function sendCommand(command) {
+  const resp = await postJson("/v1/commands", command);
+  if (resp && client) {
+    try {
+      client.handle_action_response_json(JSON.stringify(resp));
+      scheduleRender();
+    } catch (err) {
+      console.error("handle_action_response failed", err);
+    }
+  }
+  return resp;
+}
+
+async function loadBranchSnapshot(sessionUid, branchId) {
+  if (!client || !sessionUid) return false;
+  const branch = branchId || "main";
+  try {
+    const resp = await fetch(
+      `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branch)}`,
+    );
+    if (resp.ok) {
+      const snapText = await resp.text();
+      client.load_snapshot_json(snapText);
+      const uid = client.active_session_uid() || sessionUid;
+      const bid = client.active_branch_id() || branch;
+      connectEventStream(uid, bid);
+      scheduleRender();
+      return true;
+    }
+    client.set_connection_error(`HTTP ${resp.status}`);
+  } catch (err) {
+    console.error("loadBranchSnapshot failed", err);
+    client.set_connection_error(String(err));
+  }
+  scheduleRender();
+  return false;
+}
+
+async function executeIntent(intent) {
+  const activeSid = client ? client.active_session_uid() : "";
+  const activeBid = client ? client.active_branch_id() : "main";
+  const viewRev = client ? client.view_revision() : 1;
+
+  switch (intent.kind) {
+    case "navigate_url":
+      if (typeof intent.url === "string" && /^\/(?![\/\\])/.test(intent.url)) {
+        window.location.assign(intent.url);
+      }
+      break;
+    case "open_target":
+      if (intent.target_kind === "url" && typeof intent.target === "string") {
+        try {
+          const u = new URL(intent.target);
+          if (u.protocol === "https:" || u.protocol === "http:") {
+            window.open(u.href, "_blank", "noopener,noreferrer");
+          }
+        } catch (_) {}
+      }
+      break;
+    case "copy_text":
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(intent.text).catch(() => {});
+      }
+      break;
+    case "send_message": {
+      const content = [];
+      if (intent.text) {
+        content.push({ type: "text", text: intent.text });
+      }
+      for (const blob of intent.attachment_blobs || []) {
+        if (blob && blob.hash) {
+          content.push({
+            type: "blob",
+            hash: blob.hash,
+            mime: blob.mime || "application/octet-stream",
+          });
+        }
+      }
+      await sendCommand({
+        type: "prompt",
+        addr: { session: intent.session_uid, branch: intent.branch_id },
+        op: intent.op_id,
+        content,
+        expected_head: intent.head_node_id,
+      });
+      break;
+    }
+    case "stop_run":
+      await sendCommand({
+        type: "cancel",
+        addr: { session: intent.session_uid, branch: intent.branch_id },
+      });
+      break;
+    case "checkout_branch":
+      await loadBranchSnapshot(intent.session_uid, intent.branch_id);
+      break;
+    case "fork_branch":
+      await sendCommand({
+        type: "fork",
+        addr: { session: intent.session_uid, branch: activeBid },
+        op: intent.op_id,
+        at: intent.node_id,
+        name: intent.new_branch_name,
+      });
+      break;
+    case "move_head":
+      await sendCommand({
+        type: "move_head",
+        addr: { session: intent.session_uid, branch: intent.branch_id },
+        op: intent.op_id,
+        to: intent.target_node_id,
+        expected_rev: intent.expected_rev || 0,
+      });
+      break;
+    case "adopt_receipt":
+    case "run_tool_here":
+    case "mark_tool_skipped":
+    case "resolve_unknown_exec":
+    case "retry_plugin":
+    case "toggle_plugin_disabled":
+      if (activeSid) {
+        await sendCommand({
+          type: "action",
+          addr: { session: intent.session_uid || activeSid, branch: intent.branch_id || activeBid },
+          op: intent.op_id || `host-${Date.now()}`,
+          instance: "host",
+          view_revision: viewRev,
+          action_id: intent.kind,
+          input: intent,
+        });
+      }
+      break;
+    case "dispatch_action":
+      await sendCommand({
+        type: "action",
+        addr: { session: activeSid, branch: activeBid },
+        op: intent.op_id,
+        instance: intent.instance,
+        view_revision: intent.view_revision,
+        action_id: intent.action_id,
+        input: intent.input,
+      });
+      break;
+  }
+}
+
+async function postJson(url, body) {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok && res.status !== 409) return null;
+    const text = await res.text();
+    return text ? JSON.parse(text) : null;
+  } catch (err) {
+    console.error("postJson failed", url, err);
+    return null;
+  }
+}
+
+function connectEventStream(sessionUid, branchId) {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  const branch = branchId || "main";
+  const after = client ? client.last_seq() : 0;
+  const url = `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branch)}/events?after=${after}`;
+  eventSource = new EventSource(url);
+  eventSource.onopen = () => {
+    reconnectSeconds = 1;
+    if (client) {
+      client.set_connection_connected();
+      scheduleRender();
+    }
+  };
+  eventSource.onmessage = (ev) => {
+    if (!client) return;
+    try {
+      client.ingest_event_json(ev.data);
+      scheduleRender();
+    } catch (err) {
+      console.error("ingest_event failed", err);
+    }
+  };
+  eventSource.onerror = () => {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    if (!client) return;
+    client.set_connection_reconnecting(reconnectSeconds);
+    scheduleRender();
+    const waitMs = reconnectSeconds * 1000;
+    reconnectSeconds = Math.min(reconnectSeconds * 2, 16);
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = window.setTimeout(() => connectEventStream(sessionUid, branch), waitMs);
+  };
+}
+
+function normalizeShortcutKey(ev) {
+  if (ev.altKey && /^Key[A-Z]$/.test(ev.code)) {
+    return ev.code.slice(3).toLowerCase();
+  }
+  return ev.key;
+}
+
+async function dispatchShortcutEvent(ev, modPrimary) {
+  if (!client) return false;
+  try {
+    const res = JSON.parse(
+      client.try_key_shortcut_json(
+        JSON.stringify({
+          mod_primary: modPrimary,
+          ctrl: ev.ctrlKey,
+          alt: ev.altKey,
+          shift: ev.shiftKey,
+          key: normalizeShortcutKey(ev),
+        }),
+      ),
+    );
+    if (res.handled) {
+      ev.preventDefault();
+      scheduleRender();
+      for (const intent of res.intents || []) {
+        await executeIntent(intent);
+      }
+      return true;
+    }
+  } catch (err) {
+    console.error("shortcut routing failed", err);
+  }
+  return false;
+}
+
+function wireDomListeners() {
+  window.addEventListener("resize", scheduleRender);
+  darkQuery.addEventListener("change", (ev) => {
+    if (!client) return;
+    client.set_dark_mode(ev.matches);
+    scheduleRender();
+  });
+
+  canvas.addEventListener("mousemove", (ev) => {
+    dispatchAndExecute({ type: "pointer_move", x: ev.clientX, y: ev.clientY });
+  });
+  canvas.addEventListener("pointerdown", (ev) => {
+    dispatchAndExecute({ type: "pointer_down", x: ev.clientX, y: ev.clientY });
+  });
+  canvas.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    dispatchAndExecute({ type: "wheel", x: ev.clientX, y: ev.clientY, delta_y: ev.deltaY });
+  }, { passive: false });
+
+  window.addEventListener("keydown", async (ev) => {
+    if (document.activeElement === textarea) return;
+    const modPrimary = navigator.platform.includes("Mac") ? ev.metaKey : ev.ctrlKey;
+    await dispatchShortcutEvent(ev, modPrimary);
+  });
+
+  textarea.addEventListener("focus", () => {
+    dispatchAndExecute({ type: "composer_focus", focused: true });
+  });
+  textarea.addEventListener("blur", () => {
+    dispatchAndExecute({ type: "composer_focus", focused: false });
+  });
+  textarea.addEventListener("compositionstart", () => {
+    imeComposing = true;
+    dispatchAndExecute({ type: "composer_composition", active: true });
+  });
+  textarea.addEventListener("compositionend", () => {
+    imeComposing = false;
+    dispatchAndExecute({ type: "composer_composition", active: false });
+    dispatchAndExecute({ type: "composer_input", text: textarea.value });
+  });
+  textarea.addEventListener("input", () => {
+    dispatchAndExecute({ type: "composer_input", text: textarea.value });
+  });
+  textarea.addEventListener("keydown", async (ev) => {
+    if (ev.isComposing || ev.keyCode === 229 || imeComposing) {
+      return;
+    }
+    const modPrimary = navigator.platform.includes("Mac") ? ev.metaKey : ev.ctrlKey;
+    const lowerKey = ev.key.toLowerCase();
+    const isNativeEdit =
+      modPrimary && !ev.altKey && !ev.shiftKey && ["a", "c", "v", "x", "z", "y"].includes(lowerKey);
+    if ((modPrimary || ev.ctrlKey || ev.altKey) && !isNativeEdit) {
+      if (await dispatchShortcutEvent(ev, modPrimary)) {
+        return;
+      }
+    }
+
+    if ((ev.key === "Enter" && !ev.shiftKey) || ev.key === "Tab") {
+      ev.preventDefault();
+    }
+    dispatchAndExecute({
+      type: "composer_key_down",
+      key: ev.key,
+      shift: ev.shiftKey,
+      key_code: ev.keyCode || 0,
+      is_composing: Boolean(ev.isComposing),
+    });
+  });
+
+  textarea.addEventListener("paste", (ev) => {
+    const files = Array.from(ev.clipboardData?.files || []);
+    if (files.length === 0) return;
+    ev.preventDefault();
+    uploadAndAttachFiles(files, "composer_paste_files");
+  });
+
+  window.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+    dispatchAndExecute({ type: "stage_drag_over", active: true });
+  });
+  window.addEventListener("dragleave", (ev) => {
+    if (
+      !ev.relatedTarget ||
+      ev.clientX <= 0 ||
+      ev.clientY <= 0 ||
+      ev.clientX >= window.innerWidth ||
+      ev.clientY >= window.innerHeight
+    ) {
+      dispatchAndExecute({ type: "stage_drag_over", active: false });
+    }
+  });
+  window.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    const files = Array.from(ev.dataTransfer?.files || []);
+    uploadAndAttachFiles(files, "stage_drop_files");
+  });
+}
+
+async function uploadAndAttachFiles(files, eventType) {
+  const metas = files.map((file, idx) => ({
+    id: `att-${Date.now()}-${idx}`,
+    name: file.name || "attachment",
+    mime: file.type || "application/octet-stream",
+    byte_len: file.size || 0,
+  }));
+  await dispatchAndExecute({ type: eventType, files: metas });
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const meta = metas[i];
+    try {
+      const res = await fetch("/blob", {
+        method: "POST",
+        headers: {
+          "content-type": meta.mime,
+          "x-file-name": encodeURIComponent(meta.name),
+        },
+        body: file,
+      });
+      if (!res.ok) {
+        await dispatchAndExecute({
+          type: "composer_attachment_updated",
+          id: meta.id,
+          state: { status: "failed", message: `HTTP ${res.status}` },
+        });
+        continue;
+      }
+      const data = await res.json();
+      await dispatchAndExecute({
+        type: "composer_attachment_updated",
+        id: meta.id,
+        state: { status: "ready", recipe_hash: data.hash || "" },
+      });
+    } catch (err) {
+      await dispatchAndExecute({
+        type: "composer_attachment_updated",
+        id: meta.id,
+        state: { status: "failed", message: String(err) },
+      });
+    }
+  }
+}
+
+async function boot() {
+  try {
+    await init();
+    client = new WasmClient(darkQuery.matches, safeMode);
+    if (bootRing0) {
+      bootRing0.style.display = "none";
+    }
+    wireDomListeners();
+
+    let sessionParam = params.get("session");
+    let branchParam = params.get("branch") || "main";
+    if (!sessionParam) {
+      const opened = await postJson("/v1/sessions", {
+        cwd: params.get("cwd") || ".",
+      });
+      if (opened && opened.session) {
+        sessionParam = opened.session;
+        branchParam = opened.branch || branchParam;
+      }
+    }
+    if (sessionParam) {
+      await loadBranchSnapshot(sessionParam, branchParam);
+    } else {
+      client.set_connection_error("Unable to open session");
+      scheduleRender();
+    }
+  } catch (err) {
+    if (bootStatus) {
+      bootStatus.textContent = `Client failed to boot (${err}). Open Recovery.`;
+    }
+  }
+}
+
+boot();

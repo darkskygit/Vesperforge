@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/vf-gpui", "crates/vf-web"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.29"
+edition = "2024"
+rust-version = "1.92"
+license = "AGPL-3.0-only"
+publish = false
+
+[profile.wasm-release-size]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1

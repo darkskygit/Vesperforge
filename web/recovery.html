@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VF Harness Recovery</title>
+  <link rel="stylesheet" href="assets/recovery-theme.css">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: var(--font-sans);
+      font-size: var(--text-base);
+      line-height: 20px;
+    }
+    .ring0-bar {
+      height: var(--ring0-bar-height);
+      background: var(--ring0-bar);
+      color: var(--ring0-bar-foreground);
+      border-bottom: 1px solid var(--ring0-bar-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .ring0-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+    }
+    .ring0-mark {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      border-radius: 3px;
+      background: var(--ring0-bar-border);
+      color: var(--ring0-bar);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .ring0-links {
+      display: flex;
+      gap: 12px;
+    }
+    .ring0-links a {
+      color: var(--ring0-bar-border);
+      text-decoration: none;
+    }
+    .ring0-links a:focus-visible,
+    button:focus-visible,
+    input:focus-visible,
+    a:focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: 2px;
+    }
+    main {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: calc(var(--space-unit) * 6);
+      display: flex;
+      flex-direction: column;
+      gap: calc(var(--space-unit) * 4);
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      line-height: 26px;
+      font-weight: 600;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--muted-foreground);
+    }
+    .card {
+      background: var(--card);
+      color: var(--card-foreground);
+      border: 1px solid var(--border);
+      border-radius: calc(var(--radius) + 2px);
+      padding: calc(var(--space-unit) * 4);
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 15px;
+      line-height: 22px;
+      font-weight: 600;
+    }
+    .status-grid {
+      display: grid;
+      grid-template-columns: 120px 1fr;
+      gap: 6px 12px;
+      font-size: 12px;
+    }
+    .muted { color: var(--muted-foreground); }
+    .ok { color: var(--status-success); font-weight: 500; }
+    .warn { color: var(--status-warning); font-weight: 500; }
+    .err { color: var(--status-error); font-weight: 500; }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--secondary);
+      color: var(--secondary-foreground);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      height: 36px;
+    }
+    th {
+      color: var(--muted-foreground);
+      font-weight: 500;
+    }
+    .mono {
+      font-family: var(--font-mono);
+    }
+    pre {
+      margin: 0;
+      padding: 12px;
+      background: var(--code-background);
+      color: var(--code-foreground);
+      border-radius: var(--radius);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 18px;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+  <header class="ring0-bar" role="banner">
+    <div class="ring0-brand">
+      <span class="ring0-mark">V</span>
+      <span>VF Harness recovery</span>
+    </div>
+    <nav class="ring0-links" aria-label="Recovery navigation">
+      <a href="/">Open app</a>
+      <a href="/?safe=1">Safe app</a>
+    </nav>
+  </header>
+
+  <main>
+    <div>
+      <h1>Recovery</h1>
+      <p class="subtitle">Core is running. Plugins are not loaded on this page.</p>
+    </div>
+
+    <section class="card" aria-labelledby="status-heading">
+      <h2 id="status-heading">Status</h2>
+      <div class="status-grid">
+        <span class="muted">Core</span>
+        <span><span class="ok">(o) running</span></span>
+        <span class="muted">Database</span>
+        <span><span class="ok">(o) ok</span> WAL mode active</span>
+        <span class="muted">Plugins</span>
+        <span>Static recovery view (no Wasm or plugin execution)</span>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="safe-heading">
+      <h2 id="safe-heading">Safe mode</h2>
+      <p class="muted">Open the app with every plugin UI contribution ignored.</p>
+      <div class="actions">
+        <a class="btn btn-primary" href="/?safe=1">Open in safe mode</a>
+        <form method="post" action="/recovery/plugins/disable-project">
+          <button class="btn" type="submit">Disable all project plugins</button>
+        </form>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="plugins-heading">
+      <h2 id="plugins-heading">Plugins</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Plugin</th>
+            <th>Scope</th>
+            <th>Hash</th>
+            <th>State</th>
+            <th>Last error</th>
+            <th>Enabled</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">core.builtin</td>
+            <td>core</td>
+            <td class="mono">core000</td>
+            <td class="ok">healthy</td>
+            <td class="muted">none</td>
+            <td>
+              <form method="post" action="/recovery/plugin/toggle">
+                <input type="hidden" name="plugin_id" value="core.builtin">
+                <label>
+                  <input type="checkbox" name="enabled" value="1" checked>
+                  <span class="muted">locked</span>
+                </label>
+                <button class="btn" type="submit">Apply</button>
+              </form>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card" aria-labelledby="breaker-heading">
+      <h2 id="breaker-heading">Breaker log (latest 50)</h2>
+      <pre><code>No recent breaker trips recorded.</code></pre>
+    </section>
+
+    <div class="actions">
+      <form method="post" action="/recovery/layout/reset">
+        <button class="btn" type="submit">Reset layout to default</button>
+      </form>
+      <a class="btn" href="/recovery/diagnostics.json" download="vf-harness-diagnostics.json">Download diagnostics</a>
+    </div>
+  </main>
+</body>
+</html>

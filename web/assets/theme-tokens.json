@@ -1,0 +1,3425 @@
+{
+  "$schema_version": 1,
+  "name": "vf-harness-theme",
+  "anchor": {
+    "name": "Cerulean",
+    "pantone": "PANTONE 15-4020",
+    "year": 2000,
+    "hex": "#9BB7D4",
+    "oklch": "oklch(0.768 0.052 249.4)",
+    "placement": {
+      "ramp": "cerulean",
+      "step": 400,
+      "dark.primary": true,
+      "dark.ring": true,
+      "ring0-bar-border": true
+    },
+    "note": "Pantone and the color names are trademarks of Pantone LLC. The hex value is the published sRGB approximation and is used here only as a color reference."
+  },
+  "anchor_candidates": [
+    {
+      "name": "Cerulean",
+      "code": "PANTONE 15-4020",
+      "year": 2000,
+      "hex": "#9BB7D4",
+      "oklch": "oklch(0.768 0.052 249.4)",
+      "contrast_vs_white": 2.08,
+      "contrast_vs_dark_background": 9.06,
+      "contrast_with_dark_label": 7.6,
+      "nearest_semantic_hue": {
+        "role": "syntax-type",
+        "distance_deg": 49.4
+      },
+      "selected": true
+    },
+    {
+      "name": "Aqua Sky",
+      "code": "PANTONE 14-4811",
+      "year": 2003,
+      "hex": "#7BC4C4",
+      "oklch": "oklch(0.773 0.073 195.7)",
+      "contrast_vs_white": 1.99,
+      "contrast_vs_dark_background": 9.43,
+      "contrast_with_dark_label": 7.92,
+      "nearest_semantic_hue": {
+        "role": "syntax-type",
+        "distance_deg": 4.3
+      },
+      "selected": false
+    },
+    {
+      "name": "Serenity",
+      "code": "PANTONE 15-3919",
+      "year": 2016,
+      "hex": "#92A8D1",
+      "oklch": "oklch(0.729 0.065 262.7)",
+      "contrast_vs_white": 2.4,
+      "contrast_vs_dark_background": 7.83,
+      "contrast_with_dark_label": 6.57,
+      "nearest_semantic_hue": {
+        "role": "syntax-keyword",
+        "distance_deg": 37.3
+      },
+      "selected": false
+    },
+    {
+      "name": "Blue Turquoise",
+      "code": "PANTONE 15-5217",
+      "year": 2005,
+      "hex": "#53B0AE",
+      "oklch": "oklch(0.701 0.088 193.4)",
+      "contrast_vs_white": 2.56,
+      "contrast_vs_dark_background": 7.33,
+      "contrast_with_dark_label": 6.15,
+      "nearest_semantic_hue": {
+        "role": "syntax-type",
+        "distance_deg": 6.6
+      },
+      "selected": false
+    },
+    {
+      "name": "Turquoise",
+      "code": "PANTONE 15-5519",
+      "year": 2010,
+      "hex": "#45B5AA",
+      "oklch": "oklch(0.707 0.102 186.1)",
+      "contrast_vs_white": 2.49,
+      "contrast_vs_dark_background": 7.56,
+      "contrast_with_dark_label": 6.35,
+      "nearest_semantic_hue": {
+        "role": "syntax-type",
+        "distance_deg": 13.9
+      },
+      "selected": false
+    }
+  ],
+  "ramps": {
+    "cerulean": {
+      "50": {
+        "hex": "#F1F8FF",
+        "oklch": "oklch(0.976 0.012 247.9)"
+      },
+      "100": {
+        "hex": "#E3EFFC",
+        "oklch": "oklch(0.947 0.022 250.2)"
+      },
+      "200": {
+        "hex": "#CDE0F5",
+        "oklch": "oklch(0.899 0.035 250.9)"
+      },
+      "300": {
+        "hex": "#B4CEE8",
+        "oklch": "oklch(0.841 0.046 248.4)"
+      },
+      "400": {
+        "hex": "#9BB7D4",
+        "oklch": "oklch(0.768 0.052 249.4)"
+      },
+      "500": {
+        "hex": "#6C96C2",
+        "oklch": "oklch(0.660 0.081 250.3)"
+      },
+      "600": {
+        "hex": "#477AAC",
+        "oklch": "oklch(0.566 0.095 249.4)"
+      },
+      "700": {
+        "hex": "#2C6192",
+        "oklch": "oklch(0.480 0.097 249.0)"
+      },
+      "800": {
+        "hex": "#1A4A76",
+        "oklch": "oklch(0.400 0.090 249.6)"
+      },
+      "900": {
+        "hex": "#11375A",
+        "oklch": "oklch(0.329 0.075 249.7)"
+      },
+      "950": {
+        "hex": "#0A243C",
+        "oklch": "oklch(0.254 0.055 249.4)"
+      }
+    },
+    "neutral": {
+      "50": {
+        "hex": "#F9FAFB",
+        "oklch": "oklch(0.985 0.002 247.8)"
+      },
+      "100": {
+        "hex": "#F3F4F6",
+        "oklch": "oklch(0.967 0.003 264.5)"
+      },
+      "200": {
+        "hex": "#E4E6E9",
+        "oklch": "oklch(0.924 0.005 258.3)"
+      },
+      "300": {
+        "hex": "#D1D5D9",
+        "oklch": "oklch(0.871 0.007 247.9)"
+      },
+      "400": {
+        "hex": "#9DA2A8",
+        "oklch": "oklch(0.710 0.010 252.8)"
+      },
+      "500": {
+        "hex": "#6E747A",
+        "oklch": "oklch(0.556 0.012 248.0)"
+      },
+      "600": {
+        "hex": "#52575D",
+        "oklch": "oklch(0.454 0.012 252.9)"
+      },
+      "700": {
+        "hex": "#3C4247",
+        "oklch": "oklch(0.375 0.012 243.1)"
+      },
+      "800": {
+        "hex": "#262B30",
+        "oklch": "oklch(0.286 0.012 248.2)"
+      },
+      "900": {
+        "hex": "#161A1E",
+        "oklch": "oklch(0.215 0.010 248.3)"
+      },
+      "950": {
+        "hex": "#0B0F13",
+        "oklch": "oklch(0.166 0.011 248.5)"
+      }
+    }
+  },
+  "semantic_order": [
+    "background",
+    "foreground",
+    "card",
+    "card-foreground",
+    "popover",
+    "popover-foreground",
+    "primary",
+    "primary-foreground",
+    "secondary",
+    "secondary-foreground",
+    "muted",
+    "muted-foreground",
+    "accent",
+    "accent-foreground",
+    "destructive",
+    "destructive-foreground",
+    "border",
+    "input",
+    "ring",
+    "sidebar",
+    "sidebar-foreground",
+    "sidebar-primary",
+    "sidebar-primary-foreground",
+    "sidebar-accent",
+    "sidebar-accent-foreground",
+    "sidebar-border",
+    "sidebar-ring",
+    "surface-elevated",
+    "overlay",
+    "ring0-bar",
+    "ring0-bar-foreground",
+    "ring0-bar-border",
+    "status-success",
+    "status-running",
+    "status-warning",
+    "status-denial",
+    "status-error",
+    "status-skipped",
+    "tree-branch-active",
+    "tree-branch-ancestor",
+    "code-background",
+    "code-foreground",
+    "diff-add",
+    "diff-add-foreground",
+    "diff-del",
+    "diff-del-foreground"
+  ],
+  "themes": {
+    "light": {
+      "background": {
+        "hex": "#FFFFFF",
+        "oklch": "oklch(1.000 0.000 0.0)"
+      },
+      "foreground": {
+        "hex": "#0B0F13",
+        "oklch": "oklch(0.166 0.011 248.5)"
+      },
+      "card": {
+        "hex": "#F9FAFB",
+        "oklch": "oklch(0.985 0.002 247.8)"
+      },
+      "card-foreground": {
+        "hex": "#0B0F13",
+        "oklch": "oklch(0.166 0.011 248.5)"
+      },
+      "popover": {
+        "hex": "#FFFFFF",
+        "oklch": "oklch(1.000 0.000 0.0)"
+      },
+      "popover-foreground": {
+        "hex": "#0B0F13",
+        "oklch": "oklch(0.166 0.011 248.5)"
+      },
+      "primary": {
+        "hex": "#2C6192",
+        "oklch": "oklch(0.480 0.097 249.0)"
+      },
+      "primary-foreground": {
+        "hex": "#FFFFFF",
+        "oklch": "oklch(1.000 0.000 0.0)"
+      },
+      "secondary": {
+        "hex": "#F3F4F6",
+        "oklch": "oklch(0.967 0.003 264.5)"
+      },
+      "secondary-foreground": {
+        "hex": "#161A1E",
+        "oklch": "oklch(0.215 0.010 248.3)"
+      },
+      "muted": {
+        "hex": "#F3F4F6",
+        "oklch": "oklch(0.967 0.003 264.5)"
+      },
+      "muted-foreground": {
+        "hex": "#696E75",
+        "oklch": "oklch(0.536 0.013 256.7)"
+      },
+      "accent": {
+        "hex": "#E3EFFC",
+        "oklch": "oklch(0.947 0.022 250.2)"
+      },
+      "accent-foreground": {
+        "hex": "#11375A",
+        "oklch": "oklch(0.329 0.075 249.7)"
+      },
+      "destructive": {
+        "hex": "#D1383A",
+        "oklch": "oklch(0.574 0.190 24.9)"
+      },
+      "destructive-foreground": {
+        "hex": "#FFFFFF",
+        "oklch": "oklch(1.000 0.000 0.0)"
+      },
+      "border": {
+        "hex": "#E4E6E9",
+        "oklch": "oklch(0.924 0.005 258.3)"
+      },
+      "input": {
+        "hex": "#898F95",
+        "oklch": "oklch(0.647 0.011 248.0)"
+      },
+      "ring": {
+        "hex": "#477AAC",
+        "oklch": "oklch(0.566 0.095 249.4)"
+      },
+      "sidebar": {
+        "hex": "#F9FAFB",
+        "oklch": "oklch(0.985 0.002 247.8)"
+      },
+      "sidebar-foreground": {
+        "hex": "#161A1E",
+        "oklch": "oklch(0.215 0.010 248.3)"
+      },
+      "sidebar-primary": {
+        "hex": "#2C6192",
+        "oklch": "oklch(0.480 0.097 249.0)"
+      },
+      "sidebar-primary-foreground": {
+        "hex": "#FFFFFF",
+        "oklch": "oklch(1.000 0.000 0.0)"
+      },
+      "sidebar-accent": {
+        "hex": "#E3EFFC",
+        "oklch": "oklch(0.947 0.022 250.2)"
+      },
+      "sidebar-accent-foreground": {
+        "hex": "#11375A",
+        "oklch": "oklch(0.329 0.075 249.7)"
+      },
+      "sidebar-border": {
+        "hex": "#E4E6E9",
+        "oklch": "oklch(0.924 0.005 258.3)"
+      },
+      "sidebar-ring": {
+        "hex": "#477AAC",
+        "oklch": "oklch(0.566 0.095 249.4)"
+      },
+      "surface-elevated": {
+        "hex": "#FFFFFF",
+        "oklch": "oklch(1.000 0.000 0.0)"
+      },
+      "overlay": {
+        "rgba": "rgba(11, 15, 19, 0.45)"
+      },
+      "ring0-bar": {
+        "hex": "#0A243C",
+        "oklch": "oklch(0.254 0.055 249.4)"
+      },
+      "ring0-bar-foreground": {
+        "hex": "#F1F8FF",
+        "oklch": "oklch(0.976 0.012 247.9)"
+      },
+      "ring0-bar-border": {
+        "hex": "#9BB7D4",
+        "oklch": "oklch(0.768 0.052 249.4)"
+      },
+      "status-success": {
+        "hex": "#007A36",
+        "oklch": "oklch(0.507 0.139 150.0)"
+      },
+      "status-running": {
+        "hex": "#386DA1",
+        "oklch": "oklch(0.523 0.100 249.9)"
+      },
+      "status-warning": {
+        "hex": "#945D00",
+        "oklch": "oklch(0.527 0.114 70.0)"
+      },
+      "status-denial": {
+        "hex": "#A84097",
+        "oklch": "oklch(0.544 0.170 334.6)"
+      },
+      "status-error": {
+        "hex": "#BE3939",
+        "oklch": "oklch(0.542 0.170 24.8)"
+      },
+      "status-skipped": {
+        "hex": "#696E75",
+        "oklch": "oklch(0.536 0.013 256.7)"
+      },
+      "tree-branch-active": {
+        "hex": "#2C6192",
+        "oklch": "oklch(0.480 0.097 249.0)"
+      },
+      "tree-branch-ancestor": {
+        "hex": "#81878E",
+        "oklch": "oklch(0.621 0.013 252.1)"
+      },
+      "code-background": {
+        "hex": "#F3F4F6",
+        "oklch": "oklch(0.967 0.003 264.5)"
+      },
+      "code-foreground": {
+        "hex": "#161A1E",
+        "oklch": "oklch(0.215 0.010 248.3)"
+      },
+      "diff-add": {
+        "hex": "#E3FAE6",
+        "oklch": "oklch(0.963 0.036 149.1)"
+      },
+      "diff-add-foreground": {
+        "hex": "#0B7E3A",
+        "oklch": "oklch(0.520 0.139 150.1)"
+      },
+      "diff-del": {
+        "hex": "#FFECEA",
+        "oklch": "oklch(0.958 0.021 24.8)"
+      },
+      "diff-del-foreground": {
+        "hex": "#C13B3B",
+        "oklch": "oklch(0.549 0.171 24.7)"
+      }
+    },
+    "dark": {
+      "background": {
+        "hex": "#0E1216",
+        "oklch": "oklch(0.180 0.010 248.4)"
+      },
+      "foreground": {
+        "hex": "#F1F4F6",
+        "oklch": "oklch(0.965 0.004 236.5)"
+      },
+      "card": {
+        "hex": "#15191D",
+        "oklch": "oklch(0.211 0.010 248.3)"
+      },
+      "card-foreground": {
+        "hex": "#F1F4F6",
+        "oklch": "oklch(0.965 0.004 236.5)"
+      },
+      "popover": {
+        "hex": "#191D22",
+        "oklch": "oklch(0.229 0.011 254.1)"
+      },
+      "popover-foreground": {
+        "hex": "#F1F4F6",
+        "oklch": "oklch(0.965 0.004 236.5)"
+      },
+      "primary": {
+        "hex": "#9BB7D4",
+        "oklch": "oklch(0.768 0.052 249.4)"
+      },
+      "primary-foreground": {
+        "hex": "#0A243C",
+        "oklch": "oklch(0.254 0.055 249.4)"
+      },
+      "secondary": {
+        "hex": "#22272C",
+        "oklch": "oklch(0.270 0.012 248.3)"
+      },
+      "secondary-foreground": {
+        "hex": "#F1F4F6",
+        "oklch": "oklch(0.965 0.004 236.5)"
+      },
+      "muted": {
+        "hex": "#1E2227",
+        "oklch": "oklch(0.250 0.011 254.0)"
+      },
+      "muted-foreground": {
+        "hex": "#868C92",
+        "oklch": "oklch(0.637 0.011 248.0)"
+      },
+      "accent": {
+        "hex": "#1E354B",
+        "oklch": "oklch(0.321 0.049 248.6)"
+      },
+      "accent-foreground": {
+        "hex": "#E3EFFC",
+        "oklch": "oklch(0.947 0.022 250.2)"
+      },
+      "destructive": {
+        "hex": "#B02A2D",
+        "oklch": "oklch(0.501 0.170 24.9)"
+      },
+      "destructive-foreground": {
+        "hex": "#FFFFFF",
+        "oklch": "oklch(1.000 0.000 0.0)"
+      },
+      "border": {
+        "hex": "#2F3338",
+        "oklch": "oklch(0.319 0.011 254.0)"
+      },
+      "input": {
+        "hex": "#62686E",
+        "oklch": "oklch(0.514 0.012 248.1)"
+      },
+      "ring": {
+        "hex": "#9BB7D4",
+        "oklch": "oklch(0.768 0.052 249.4)"
+      },
+      "sidebar": {
+        "hex": "#0B0F13",
+        "oklch": "oklch(0.166 0.011 248.5)"
+      },
+      "sidebar-foreground": {
+        "hex": "#F1F4F6",
+        "oklch": "oklch(0.965 0.004 236.5)"
+      },
+      "sidebar-primary": {
+        "hex": "#9BB7D4",
+        "oklch": "oklch(0.768 0.052 249.4)"
+      },
+      "sidebar-primary-foreground": {
+        "hex": "#0A243C",
+        "oklch": "oklch(0.254 0.055 249.4)"
+      },
+      "sidebar-accent": {
+        "hex": "#1E354B",
+        "oklch": "oklch(0.321 0.049 248.6)"
+      },
+      "sidebar-accent-foreground": {
+        "hex": "#E3EFFC",
+        "oklch": "oklch(0.947 0.022 250.2)"
+      },
+      "sidebar-border": {
+        "hex": "#25292E",
+        "oklch": "oklch(0.279 0.011 254.0)"
+      },
+      "sidebar-ring": {
+        "hex": "#9BB7D4",
+        "oklch": "oklch(0.768 0.052 249.4)"
+      },
+      "surface-elevated": {
+        "hex": "#1D2126",
+        "oklch": "oklch(0.246 0.011 254.0)"
+      },
+      "overlay": {
+        "rgba": "rgba(0, 0, 0, 0.60)"
+      },
+      "ring0-bar": {
+        "hex": "#0A243C",
+        "oklch": "oklch(0.254 0.055 249.4)"
+      },
+      "ring0-bar-foreground": {
+        "hex": "#F1F8FF",
+        "oklch": "oklch(0.976 0.012 247.9)"
+      },
+      "ring0-bar-border": {
+        "hex": "#9BB7D4",
+        "oklch": "oklch(0.768 0.052 249.4)"
+      },
+      "status-success": {
+        "hex": "#56AF6D",
+        "oklch": "oklch(0.682 0.130 150.1)"
+      },
+      "status-running": {
+        "hex": "#7BA1C7",
+        "oklch": "oklch(0.695 0.070 248.9)"
+      },
+      "status-warning": {
+        "hex": "#CF9143",
+        "oklch": "oklch(0.703 0.120 69.7)"
+      },
+      "status-denial": {
+        "hex": "#D482C3",
+        "oklch": "oklch(0.714 0.130 334.8)"
+      },
+      "status-error": {
+        "hex": "#EE7D76",
+        "oklch": "oklch(0.715 0.140 24.9)"
+      },
+      "status-skipped": {
+        "hex": "#868C92",
+        "oklch": "oklch(0.637 0.011 248.0)"
+      },
+      "tree-branch-active": {
+        "hex": "#9BB7D4",
+        "oklch": "oklch(0.768 0.052 249.4)"
+      },
+      "tree-branch-ancestor": {
+        "hex": "#797F85",
+        "oklch": "oklch(0.593 0.012 248.0)"
+      },
+      "code-background": {
+        "hex": "#080C10",
+        "oklch": "oklch(0.152 0.011 247.7)"
+      },
+      "code-foreground": {
+        "hex": "#F1F4F6",
+        "oklch": "oklch(0.965 0.004 236.5)"
+      },
+      "diff-add": {
+        "hex": "#152D1A",
+        "oklch": "oklch(0.271 0.046 149.2)"
+      },
+      "diff-add-foreground": {
+        "hex": "#49A261",
+        "oklch": "oklch(0.641 0.129 150.1)"
+      },
+      "diff-del": {
+        "hex": "#3B1C1A",
+        "oklch": "oklch(0.269 0.049 24.7)"
+      },
+      "diff-del-foreground": {
+        "hex": "#DC6D66",
+        "oklch": "oklch(0.664 0.140 25.3)"
+      }
+    }
+  },
+  "ring0_scope": {
+    "rule": "The Ring 0 bar renders with the same values in both themes. Health lights and pills inside the bar use the dark theme status values.",
+    "health_lights": {
+      "success": {
+        "hex": "#56AF6D",
+        "oklch": "oklch(0.682 0.130 150.1)"
+      },
+      "warning": {
+        "hex": "#CF9143",
+        "oklch": "oklch(0.703 0.120 69.7)"
+      },
+      "error": {
+        "hex": "#EE7D76",
+        "oklch": "oklch(0.715 0.140 24.9)"
+      }
+    }
+  },
+  "tone_map": {
+    "default": "foreground",
+    "muted": "muted-foreground",
+    "accent": "primary",
+    "success": "status-success",
+    "warning": "status-warning",
+    "danger": "status-error"
+  },
+  "syntax": {
+    "light": {
+      "keyword": {
+        "hex": "#7B5BAF",
+        "oklch": "oklch(0.542 0.130 299.6)"
+      },
+      "string": {
+        "hex": "#1B7B3C",
+        "oklch": "oklch(0.514 0.130 149.9)"
+      },
+      "number": {
+        "hex": "#A15900",
+        "oklch": "oklch(0.537 0.126 60.3)"
+      },
+      "function": {
+        "hex": "#396EA2",
+        "oklch": "oklch(0.526 0.100 249.9)"
+      },
+      "type": {
+        "hex": "#00777C",
+        "oklch": "oklch(0.517 0.088 199.9)"
+      },
+      "property": {
+        "hex": "#AE4C48",
+        "oklch": "oklch(0.542 0.129 24.7)"
+      },
+      "comment": {
+        "hex": "#656C74",
+        "oklch": "oklch(0.528 0.015 251.7)"
+      },
+      "punctuation": {
+        "hex": "#666C72",
+        "oklch": "oklch(0.528 0.012 248.1)"
+      }
+    },
+    "dark": {
+      "keyword": {
+        "hex": "#9E84CD",
+        "oklch": "oklch(0.665 0.109 299.8)"
+      },
+      "string": {
+        "hex": "#58A069",
+        "oklch": "oklch(0.644 0.110 150.0)"
+      },
+      "number": {
+        "hex": "#C48249",
+        "oklch": "oklch(0.663 0.110 60.0)"
+      },
+      "function": {
+        "hex": "#6F94BA",
+        "oklch": "oklch(0.654 0.070 249.6)"
+      },
+      "type": {
+        "hex": "#00A1A7",
+        "oklch": "oklch(0.644 0.110 199.5)"
+      },
+      "property": {
+        "hex": "#D07972",
+        "oklch": "oklch(0.669 0.110 25.3)"
+      },
+      "comment": {
+        "hex": "#8A929A",
+        "oklch": "oklch(0.656 0.015 248.1)"
+      },
+      "punctuation": {
+        "hex": "#8C9298",
+        "oklch": "oklch(0.657 0.011 248.0)"
+      }
+    }
+  },
+  "geometry": {
+    "radius": {
+      "default": 6,
+      "min": 0,
+      "max": 12,
+      "unit": "px",
+      "note": "Base corner radius. radius-sm = max(radius - 2, 0), radius-lg = radius + 2. Pills always use a full radius."
+    },
+    "space-unit": {
+      "default": 4,
+      "min": 3,
+      "max": 6,
+      "unit": "px",
+      "note": "All paddings and gaps are multiples of this unit."
+    },
+    "font-sans": {
+      "default": "system-ui, -apple-system, \"Segoe UI\", sans-serif",
+      "unit": "font stack",
+      "note": "At most 8 families. The host always appends system-ui, sans-serif."
+    },
+    "font-mono": {
+      "default": "ui-monospace, \"SF Mono\", Menlo, Consolas, monospace",
+      "unit": "font stack",
+      "note": "At most 8 families. The host always appends ui-monospace, monospace."
+    },
+    "text-base": {
+      "default": 13,
+      "min": 12,
+      "max": 16,
+      "unit": "px",
+      "note": "Body size. xs = base - 2, sm = base - 1, lg = base + 2, xl = base + 5. Line height = 2 * ceil(size * 0.7)."
+    },
+    "ring0-bar-height": {
+      "default": 28,
+      "min": 28,
+      "max": 28,
+      "unit": "px",
+      "note": "Locked. The Ring 0 bar is never resized by an override."
+    },
+    "sidebar-left-width": {
+      "default": 260,
+      "min": 200,
+      "max": 420,
+      "unit": "px",
+      "note": "Default width of sidebar.left. User drag is clamped to the same range."
+    },
+    "sidebar-right-width": {
+      "default": 320,
+      "min": 240,
+      "max": 560,
+      "unit": "px",
+      "note": "Default width of sidebar.right. User drag is clamped to the same range."
+    },
+    "panel-bottom-height": {
+      "default": 220,
+      "min": 120,
+      "unit": "px",
+      "note": "Max is 60 percent of (viewport height - ring0-bar-height).",
+      "max_expr": "0.6 * (viewport_height - 28)"
+    }
+  },
+  "type_scale": {
+    "xs": {
+      "size": 11,
+      "line": 16
+    },
+    "sm": {
+      "size": 12,
+      "line": 18
+    },
+    "base": {
+      "size": 13,
+      "line": 20
+    },
+    "lg": {
+      "size": 15,
+      "line": 22
+    },
+    "xl": {
+      "size": 18,
+      "line": 26
+    },
+    "code": {
+      "size": 12,
+      "line": 18,
+      "family": "font-mono"
+    },
+    "ring0": {
+      "size": 12,
+      "line": 16,
+      "locked": true
+    }
+  },
+  "contrast": {
+    "standard": "WCAG 2.1 relative luminance contrast ratio",
+    "text_min": 4.5,
+    "ui_min": 3.0,
+    "checks": {
+      "light": [
+        {
+          "fg": "foreground",
+          "bg": "background",
+          "fg_hex": "#0B0F13",
+          "bg_hex": "#FFFFFF",
+          "ratio": 19.23,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "background",
+          "fg_hex": "#696E75",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.14,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "card",
+          "fg_hex": "#0B0F13",
+          "bg_hex": "#F9FAFB",
+          "ratio": 18.4,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "card",
+          "fg_hex": "#696E75",
+          "bg_hex": "#F9FAFB",
+          "ratio": 4.92,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "popover",
+          "fg_hex": "#0B0F13",
+          "bg_hex": "#FFFFFF",
+          "ratio": 19.23,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "popover",
+          "fg_hex": "#696E75",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.14,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "surface-elevated",
+          "fg_hex": "#0B0F13",
+          "bg_hex": "#FFFFFF",
+          "ratio": 19.23,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "surface-elevated",
+          "fg_hex": "#696E75",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.14,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "muted",
+          "fg_hex": "#0B0F13",
+          "bg_hex": "#F3F4F6",
+          "ratio": 17.47,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "muted",
+          "fg_hex": "#696E75",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.67,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "sidebar",
+          "fg_hex": "#0B0F13",
+          "bg_hex": "#F9FAFB",
+          "ratio": 18.4,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "sidebar",
+          "fg_hex": "#696E75",
+          "bg_hex": "#F9FAFB",
+          "ratio": 4.92,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "card-foreground",
+          "bg": "card",
+          "fg_hex": "#0B0F13",
+          "bg_hex": "#F9FAFB",
+          "ratio": 18.4,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "popover-foreground",
+          "bg": "popover",
+          "fg_hex": "#0B0F13",
+          "bg_hex": "#FFFFFF",
+          "ratio": 19.23,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "code-background",
+          "fg_hex": "#696E75",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.67,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "primary-foreground",
+          "bg": "primary",
+          "fg_hex": "#FFFFFF",
+          "bg_hex": "#2C6192",
+          "ratio": 6.5,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "secondary-foreground",
+          "bg": "secondary",
+          "fg_hex": "#161A1E",
+          "bg_hex": "#F3F4F6",
+          "ratio": 15.89,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "accent-foreground",
+          "bg": "accent",
+          "fg_hex": "#11375A",
+          "bg_hex": "#E3EFFC",
+          "ratio": 10.49,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "destructive-foreground",
+          "bg": "destructive",
+          "fg_hex": "#FFFFFF",
+          "bg_hex": "#D1383A",
+          "ratio": 4.84,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "sidebar-foreground",
+          "bg": "sidebar",
+          "fg_hex": "#161A1E",
+          "bg_hex": "#F9FAFB",
+          "ratio": 16.74,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "sidebar-primary-foreground",
+          "bg": "sidebar-primary",
+          "fg_hex": "#FFFFFF",
+          "bg_hex": "#2C6192",
+          "ratio": 6.5,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "sidebar-accent-foreground",
+          "bg": "sidebar-accent",
+          "fg_hex": "#11375A",
+          "bg_hex": "#E3EFFC",
+          "ratio": 10.49,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "ring0-bar-foreground",
+          "bg": "ring0-bar",
+          "fg_hex": "#F1F8FF",
+          "bg_hex": "#0A243C",
+          "ratio": 14.74,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "code-foreground",
+          "bg": "code-background",
+          "fg_hex": "#161A1E",
+          "bg_hex": "#F3F4F6",
+          "ratio": 15.89,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "code-foreground",
+          "bg": "diff-add",
+          "fg_hex": "#161A1E",
+          "bg_hex": "#E3FAE6",
+          "ratio": 15.89,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "code-foreground",
+          "bg": "diff-del",
+          "fg_hex": "#161A1E",
+          "bg_hex": "#FFECEA",
+          "ratio": 15.36,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "diff-add-foreground",
+          "bg": "diff-add",
+          "fg_hex": "#0B7E3A",
+          "bg_hex": "#E3FAE6",
+          "ratio": 4.7,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "diff-del-foreground",
+          "bg": "diff-del",
+          "fg_hex": "#C13B3B",
+          "bg_hex": "#FFECEA",
+          "ratio": 4.66,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "primary",
+          "bg": "background",
+          "fg_hex": "#2C6192",
+          "bg_hex": "#FFFFFF",
+          "ratio": 6.5,
+          "min": 4.5,
+          "role": "text (Tone accent, links)",
+          "pass": true
+        },
+        {
+          "fg": "primary",
+          "bg": "card",
+          "fg_hex": "#2C6192",
+          "bg_hex": "#F9FAFB",
+          "ratio": 6.22,
+          "min": 4.5,
+          "role": "text (Tone accent, links)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "background",
+          "fg_hex": "#007A36",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.47,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "card",
+          "fg_hex": "#007A36",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.24,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "popover",
+          "fg_hex": "#007A36",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.47,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "surface-elevated",
+          "fg_hex": "#007A36",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.47,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "muted",
+          "fg_hex": "#007A36",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.97,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "background",
+          "fg_hex": "#386DA1",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.43,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "card",
+          "fg_hex": "#386DA1",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.19,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "popover",
+          "fg_hex": "#386DA1",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.43,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "surface-elevated",
+          "fg_hex": "#386DA1",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.43,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "muted",
+          "fg_hex": "#386DA1",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.93,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "background",
+          "fg_hex": "#945D00",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.49,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "card",
+          "fg_hex": "#945D00",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.25,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "popover",
+          "fg_hex": "#945D00",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.49,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "surface-elevated",
+          "fg_hex": "#945D00",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.49,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "muted",
+          "fg_hex": "#945D00",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.99,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "background",
+          "fg_hex": "#A84097",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.46,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "card",
+          "fg_hex": "#A84097",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.23,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "popover",
+          "fg_hex": "#A84097",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.46,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "surface-elevated",
+          "fg_hex": "#A84097",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.46,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "muted",
+          "fg_hex": "#A84097",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.96,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "background",
+          "fg_hex": "#BE3939",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.48,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "card",
+          "fg_hex": "#BE3939",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.24,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "popover",
+          "fg_hex": "#BE3939",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.48,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "surface-elevated",
+          "fg_hex": "#BE3939",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.48,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "muted",
+          "fg_hex": "#BE3939",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.98,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "background",
+          "fg_hex": "#696E75",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.14,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "card",
+          "fg_hex": "#696E75",
+          "bg_hex": "#F9FAFB",
+          "ratio": 4.92,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "popover",
+          "fg_hex": "#696E75",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.14,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "surface-elevated",
+          "fg_hex": "#696E75",
+          "bg_hex": "#FFFFFF",
+          "ratio": 5.14,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "muted",
+          "fg_hex": "#696E75",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.67,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "ring",
+          "bg": "background",
+          "fg_hex": "#477AAC",
+          "bg_hex": "#FFFFFF",
+          "ratio": 4.52,
+          "min": 3.0,
+          "role": "ui (focus ring)",
+          "pass": true
+        },
+        {
+          "fg": "input",
+          "bg": "background",
+          "fg_hex": "#898F95",
+          "bg_hex": "#FFFFFF",
+          "ratio": 3.27,
+          "min": 3.0,
+          "role": "ui (input boundary)",
+          "pass": true
+        },
+        {
+          "fg": "ring",
+          "bg": "card",
+          "fg_hex": "#477AAC",
+          "bg_hex": "#F9FAFB",
+          "ratio": 4.32,
+          "min": 3.0,
+          "role": "ui (focus ring)",
+          "pass": true
+        },
+        {
+          "fg": "input",
+          "bg": "card",
+          "fg_hex": "#898F95",
+          "bg_hex": "#F9FAFB",
+          "ratio": 3.13,
+          "min": 3.0,
+          "role": "ui (input boundary)",
+          "pass": true
+        },
+        {
+          "fg": "sidebar-ring",
+          "bg": "sidebar",
+          "fg_hex": "#477AAC",
+          "bg_hex": "#F9FAFB",
+          "ratio": 4.32,
+          "min": 3.0,
+          "role": "ui (focus ring)",
+          "pass": true
+        },
+        {
+          "fg": "tree-branch-active",
+          "bg": "sidebar",
+          "fg_hex": "#2C6192",
+          "bg_hex": "#F9FAFB",
+          "ratio": 6.22,
+          "min": 4.5,
+          "role": "text (active branch label and rail)",
+          "pass": true
+        },
+        {
+          "fg": "tree-branch-active",
+          "bg": "accent",
+          "fg_hex": "#2C6192",
+          "bg_hex": "#E3EFFC",
+          "ratio": 5.57,
+          "min": 3.0,
+          "role": "ui (rail on selected row)",
+          "pass": true
+        },
+        {
+          "fg": "tree-branch-ancestor",
+          "bg": "sidebar",
+          "fg_hex": "#81878E",
+          "bg_hex": "#F9FAFB",
+          "ratio": 3.47,
+          "min": 3.0,
+          "role": "ui (ancestor marker)",
+          "pass": true
+        },
+        {
+          "fg": "tree-branch-ancestor",
+          "bg": "accent",
+          "fg_hex": "#81878E",
+          "bg_hex": "#E3EFFC",
+          "ratio": 3.11,
+          "min": 3.0,
+          "role": "ui (ancestor marker on selected row)",
+          "pass": true
+        },
+        {
+          "fg": "ring0 light: dark status-success",
+          "bg": "ring0-bar",
+          "fg_hex": "#56AF6D",
+          "bg_hex": "#0A243C",
+          "ratio": 5.82,
+          "min": 3.0,
+          "role": "ui (health light)",
+          "pass": true
+        },
+        {
+          "fg": "ring0 light: dark status-warning",
+          "bg": "ring0-bar",
+          "fg_hex": "#CF9143",
+          "bg_hex": "#0A243C",
+          "ratio": 5.85,
+          "min": 3.0,
+          "role": "ui (health light)",
+          "pass": true
+        },
+        {
+          "fg": "ring0 light: dark status-error",
+          "bg": "ring0-bar",
+          "fg_hex": "#EE7D76",
+          "bg_hex": "#0A243C",
+          "ratio": 5.89,
+          "min": 3.0,
+          "role": "ui (health light)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-keyword",
+          "bg": "code-background",
+          "fg_hex": "#7B5BAF",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.82,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-keyword",
+          "bg": "diff-add",
+          "fg_hex": "#7B5BAF",
+          "bg_hex": "#E3FAE6",
+          "ratio": 4.82,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-keyword",
+          "bg": "diff-del",
+          "fg_hex": "#7B5BAF",
+          "bg_hex": "#FFECEA",
+          "ratio": 4.66,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-keyword",
+          "bg": "card",
+          "fg_hex": "#7B5BAF",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.08,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-string",
+          "bg": "code-background",
+          "fg_hex": "#1B7B3C",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.84,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-string",
+          "bg": "diff-add",
+          "fg_hex": "#1B7B3C",
+          "bg_hex": "#E3FAE6",
+          "ratio": 4.84,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-string",
+          "bg": "diff-del",
+          "fg_hex": "#1B7B3C",
+          "bg_hex": "#FFECEA",
+          "ratio": 4.67,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-string",
+          "bg": "card",
+          "fg_hex": "#1B7B3C",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.09,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-number",
+          "bg": "code-background",
+          "fg_hex": "#A15900",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.84,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-number",
+          "bg": "diff-add",
+          "fg_hex": "#A15900",
+          "bg_hex": "#E3FAE6",
+          "ratio": 4.84,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-number",
+          "bg": "diff-del",
+          "fg_hex": "#A15900",
+          "bg_hex": "#FFECEA",
+          "ratio": 4.67,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-number",
+          "bg": "card",
+          "fg_hex": "#A15900",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.09,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-function",
+          "bg": "code-background",
+          "fg_hex": "#396EA2",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.86,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-function",
+          "bg": "diff-add",
+          "fg_hex": "#396EA2",
+          "bg_hex": "#E3FAE6",
+          "ratio": 4.86,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-function",
+          "bg": "diff-del",
+          "fg_hex": "#396EA2",
+          "bg_hex": "#FFECEA",
+          "ratio": 4.7,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-function",
+          "bg": "card",
+          "fg_hex": "#396EA2",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.12,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-type",
+          "bg": "code-background",
+          "fg_hex": "#00777C",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.86,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-type",
+          "bg": "diff-add",
+          "fg_hex": "#00777C",
+          "bg_hex": "#E3FAE6",
+          "ratio": 4.86,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-type",
+          "bg": "diff-del",
+          "fg_hex": "#00777C",
+          "bg_hex": "#FFECEA",
+          "ratio": 4.69,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-type",
+          "bg": "card",
+          "fg_hex": "#00777C",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.11,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-property",
+          "bg": "code-background",
+          "fg_hex": "#AE4C48",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.86,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-property",
+          "bg": "diff-add",
+          "fg_hex": "#AE4C48",
+          "bg_hex": "#E3FAE6",
+          "ratio": 4.86,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-property",
+          "bg": "diff-del",
+          "fg_hex": "#AE4C48",
+          "bg_hex": "#FFECEA",
+          "ratio": 4.7,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-property",
+          "bg": "card",
+          "fg_hex": "#AE4C48",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.12,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-comment",
+          "bg": "code-background",
+          "fg_hex": "#656C74",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.83,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-comment",
+          "bg": "diff-add",
+          "fg_hex": "#656C74",
+          "bg_hex": "#E3FAE6",
+          "ratio": 4.83,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-comment",
+          "bg": "diff-del",
+          "fg_hex": "#656C74",
+          "bg_hex": "#FFECEA",
+          "ratio": 4.67,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-comment",
+          "bg": "card",
+          "fg_hex": "#656C74",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.09,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-punctuation",
+          "bg": "code-background",
+          "fg_hex": "#666C72",
+          "bg_hex": "#F3F4F6",
+          "ratio": 4.83,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-punctuation",
+          "bg": "diff-add",
+          "fg_hex": "#666C72",
+          "bg_hex": "#E3FAE6",
+          "ratio": 4.83,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-punctuation",
+          "bg": "diff-del",
+          "fg_hex": "#666C72",
+          "bg_hex": "#FFECEA",
+          "ratio": 4.66,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-punctuation",
+          "bg": "card",
+          "fg_hex": "#666C72",
+          "bg_hex": "#F9FAFB",
+          "ratio": 5.08,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        }
+      ],
+      "dark": [
+        {
+          "fg": "foreground",
+          "bg": "background",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#0E1216",
+          "ratio": 17.02,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "background",
+          "fg_hex": "#868C92",
+          "bg_hex": "#0E1216",
+          "ratio": 5.53,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "card",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#15191D",
+          "ratio": 15.99,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "card",
+          "fg_hex": "#868C92",
+          "bg_hex": "#15191D",
+          "ratio": 5.2,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "popover",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#191D22",
+          "ratio": 15.33,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "popover",
+          "fg_hex": "#868C92",
+          "bg_hex": "#191D22",
+          "ratio": 4.98,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "surface-elevated",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#1D2126",
+          "ratio": 14.65,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "surface-elevated",
+          "fg_hex": "#868C92",
+          "bg_hex": "#1D2126",
+          "ratio": 4.76,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "muted",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#1E2227",
+          "ratio": 14.48,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "muted",
+          "fg_hex": "#868C92",
+          "bg_hex": "#1E2227",
+          "ratio": 4.71,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "foreground",
+          "bg": "sidebar",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#0B0F13",
+          "ratio": 17.41,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "sidebar",
+          "fg_hex": "#868C92",
+          "bg_hex": "#0B0F13",
+          "ratio": 5.66,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "card-foreground",
+          "bg": "card",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#15191D",
+          "ratio": 15.99,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "popover-foreground",
+          "bg": "popover",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#191D22",
+          "ratio": 15.33,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "muted-foreground",
+          "bg": "code-background",
+          "fg_hex": "#868C92",
+          "bg_hex": "#080C10",
+          "ratio": 5.77,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "primary-foreground",
+          "bg": "primary",
+          "fg_hex": "#0A243C",
+          "bg_hex": "#9BB7D4",
+          "ratio": 7.6,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "secondary-foreground",
+          "bg": "secondary",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#22272C",
+          "ratio": 13.63,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "accent-foreground",
+          "bg": "accent",
+          "fg_hex": "#E3EFFC",
+          "bg_hex": "#1E354B",
+          "ratio": 10.82,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "destructive-foreground",
+          "bg": "destructive",
+          "fg_hex": "#FFFFFF",
+          "bg_hex": "#B02A2D",
+          "ratio": 6.53,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "sidebar-foreground",
+          "bg": "sidebar",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#0B0F13",
+          "ratio": 17.41,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "sidebar-primary-foreground",
+          "bg": "sidebar-primary",
+          "fg_hex": "#0A243C",
+          "bg_hex": "#9BB7D4",
+          "ratio": 7.6,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "sidebar-accent-foreground",
+          "bg": "sidebar-accent",
+          "fg_hex": "#E3EFFC",
+          "bg_hex": "#1E354B",
+          "ratio": 10.82,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "ring0-bar-foreground",
+          "bg": "ring0-bar",
+          "fg_hex": "#F1F8FF",
+          "bg_hex": "#0A243C",
+          "ratio": 14.74,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "code-foreground",
+          "bg": "code-background",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#080C10",
+          "ratio": 17.76,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "code-foreground",
+          "bg": "diff-add",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#152D1A",
+          "ratio": 13.37,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "code-foreground",
+          "bg": "diff-del",
+          "fg_hex": "#F1F4F6",
+          "bg_hex": "#3B1C1A",
+          "ratio": 13.91,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "diff-add-foreground",
+          "bg": "diff-add",
+          "fg_hex": "#49A261",
+          "bg_hex": "#152D1A",
+          "ratio": 4.66,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "diff-del-foreground",
+          "bg": "diff-del",
+          "fg_hex": "#DC6D66",
+          "bg_hex": "#3B1C1A",
+          "ratio": 4.7,
+          "min": 4.5,
+          "role": "text",
+          "pass": true
+        },
+        {
+          "fg": "primary",
+          "bg": "background",
+          "fg_hex": "#9BB7D4",
+          "bg_hex": "#0E1216",
+          "ratio": 9.06,
+          "min": 4.5,
+          "role": "text (Tone accent, links)",
+          "pass": true
+        },
+        {
+          "fg": "primary",
+          "bg": "card",
+          "fg_hex": "#9BB7D4",
+          "bg_hex": "#15191D",
+          "ratio": 8.51,
+          "min": 4.5,
+          "role": "text (Tone accent, links)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "background",
+          "fg_hex": "#56AF6D",
+          "bg_hex": "#0E1216",
+          "ratio": 6.94,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "card",
+          "fg_hex": "#56AF6D",
+          "bg_hex": "#15191D",
+          "ratio": 6.52,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "popover",
+          "fg_hex": "#56AF6D",
+          "bg_hex": "#191D22",
+          "ratio": 6.25,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "surface-elevated",
+          "fg_hex": "#56AF6D",
+          "bg_hex": "#1D2126",
+          "ratio": 5.97,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-success",
+          "bg": "muted",
+          "fg_hex": "#56AF6D",
+          "bg_hex": "#1E2227",
+          "ratio": 5.9,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "background",
+          "fg_hex": "#7BA1C7",
+          "bg_hex": "#0E1216",
+          "ratio": 6.95,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "card",
+          "fg_hex": "#7BA1C7",
+          "bg_hex": "#15191D",
+          "ratio": 6.53,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "popover",
+          "fg_hex": "#7BA1C7",
+          "bg_hex": "#191D22",
+          "ratio": 6.26,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "surface-elevated",
+          "fg_hex": "#7BA1C7",
+          "bg_hex": "#1D2126",
+          "ratio": 5.98,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-running",
+          "bg": "muted",
+          "fg_hex": "#7BA1C7",
+          "bg_hex": "#1E2227",
+          "ratio": 5.91,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "background",
+          "fg_hex": "#CF9143",
+          "bg_hex": "#0E1216",
+          "ratio": 6.97,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "card",
+          "fg_hex": "#CF9143",
+          "bg_hex": "#15191D",
+          "ratio": 6.55,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "popover",
+          "fg_hex": "#CF9143",
+          "bg_hex": "#191D22",
+          "ratio": 6.28,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "surface-elevated",
+          "fg_hex": "#CF9143",
+          "bg_hex": "#1D2126",
+          "ratio": 6.0,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-warning",
+          "bg": "muted",
+          "fg_hex": "#CF9143",
+          "bg_hex": "#1E2227",
+          "ratio": 5.93,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "background",
+          "fg_hex": "#D482C3",
+          "bg_hex": "#0E1216",
+          "ratio": 6.97,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "card",
+          "fg_hex": "#D482C3",
+          "bg_hex": "#15191D",
+          "ratio": 6.55,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "popover",
+          "fg_hex": "#D482C3",
+          "bg_hex": "#191D22",
+          "ratio": 6.27,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "surface-elevated",
+          "fg_hex": "#D482C3",
+          "bg_hex": "#1D2126",
+          "ratio": 6.0,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-denial",
+          "bg": "muted",
+          "fg_hex": "#D482C3",
+          "bg_hex": "#1E2227",
+          "ratio": 5.92,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "background",
+          "fg_hex": "#EE7D76",
+          "bg_hex": "#0E1216",
+          "ratio": 7.01,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "card",
+          "fg_hex": "#EE7D76",
+          "bg_hex": "#15191D",
+          "ratio": 6.59,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "popover",
+          "fg_hex": "#EE7D76",
+          "bg_hex": "#191D22",
+          "ratio": 6.31,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "surface-elevated",
+          "fg_hex": "#EE7D76",
+          "bg_hex": "#1D2126",
+          "ratio": 6.03,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-error",
+          "bg": "muted",
+          "fg_hex": "#EE7D76",
+          "bg_hex": "#1E2227",
+          "ratio": 5.96,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "background",
+          "fg_hex": "#868C92",
+          "bg_hex": "#0E1216",
+          "ratio": 5.53,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "card",
+          "fg_hex": "#868C92",
+          "bg_hex": "#15191D",
+          "ratio": 5.2,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "popover",
+          "fg_hex": "#868C92",
+          "bg_hex": "#191D22",
+          "ratio": 4.98,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "surface-elevated",
+          "fg_hex": "#868C92",
+          "bg_hex": "#1D2126",
+          "ratio": 4.76,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "status-skipped",
+          "bg": "muted",
+          "fg_hex": "#868C92",
+          "bg_hex": "#1E2227",
+          "ratio": 4.71,
+          "min": 4.5,
+          "role": "text (status capsule)",
+          "pass": true
+        },
+        {
+          "fg": "ring",
+          "bg": "background",
+          "fg_hex": "#9BB7D4",
+          "bg_hex": "#0E1216",
+          "ratio": 9.06,
+          "min": 3.0,
+          "role": "ui (focus ring)",
+          "pass": true
+        },
+        {
+          "fg": "input",
+          "bg": "background",
+          "fg_hex": "#62686E",
+          "bg_hex": "#0E1216",
+          "ratio": 3.34,
+          "min": 3.0,
+          "role": "ui (input boundary)",
+          "pass": true
+        },
+        {
+          "fg": "ring",
+          "bg": "card",
+          "fg_hex": "#9BB7D4",
+          "bg_hex": "#15191D",
+          "ratio": 8.51,
+          "min": 3.0,
+          "role": "ui (focus ring)",
+          "pass": true
+        },
+        {
+          "fg": "input",
+          "bg": "card",
+          "fg_hex": "#62686E",
+          "bg_hex": "#15191D",
+          "ratio": 3.13,
+          "min": 3.0,
+          "role": "ui (input boundary)",
+          "pass": true
+        },
+        {
+          "fg": "sidebar-ring",
+          "bg": "sidebar",
+          "fg_hex": "#9BB7D4",
+          "bg_hex": "#0B0F13",
+          "ratio": 9.27,
+          "min": 3.0,
+          "role": "ui (focus ring)",
+          "pass": true
+        },
+        {
+          "fg": "tree-branch-active",
+          "bg": "sidebar",
+          "fg_hex": "#9BB7D4",
+          "bg_hex": "#0B0F13",
+          "ratio": 9.27,
+          "min": 4.5,
+          "role": "text (active branch label and rail)",
+          "pass": true
+        },
+        {
+          "fg": "tree-branch-active",
+          "bg": "accent",
+          "fg_hex": "#9BB7D4",
+          "bg_hex": "#1E354B",
+          "ratio": 6.07,
+          "min": 3.0,
+          "role": "ui (rail on selected row)",
+          "pass": true
+        },
+        {
+          "fg": "tree-branch-ancestor",
+          "bg": "sidebar",
+          "fg_hex": "#797F85",
+          "bg_hex": "#0B0F13",
+          "ratio": 4.75,
+          "min": 3.0,
+          "role": "ui (ancestor marker)",
+          "pass": true
+        },
+        {
+          "fg": "tree-branch-ancestor",
+          "bg": "accent",
+          "fg_hex": "#797F85",
+          "bg_hex": "#1E354B",
+          "ratio": 3.11,
+          "min": 3.0,
+          "role": "ui (ancestor marker on selected row)",
+          "pass": true
+        },
+        {
+          "fg": "ring0 light: dark status-success",
+          "bg": "ring0-bar",
+          "fg_hex": "#56AF6D",
+          "bg_hex": "#0A243C",
+          "ratio": 5.82,
+          "min": 3.0,
+          "role": "ui (health light)",
+          "pass": true
+        },
+        {
+          "fg": "ring0 light: dark status-warning",
+          "bg": "ring0-bar",
+          "fg_hex": "#CF9143",
+          "bg_hex": "#0A243C",
+          "ratio": 5.85,
+          "min": 3.0,
+          "role": "ui (health light)",
+          "pass": true
+        },
+        {
+          "fg": "ring0 light: dark status-error",
+          "bg": "ring0-bar",
+          "fg_hex": "#EE7D76",
+          "bg_hex": "#0A243C",
+          "ratio": 5.89,
+          "min": 3.0,
+          "role": "ui (health light)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-keyword",
+          "bg": "code-background",
+          "fg_hex": "#9E84CD",
+          "bg_hex": "#080C10",
+          "ratio": 6.2,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-keyword",
+          "bg": "diff-add",
+          "fg_hex": "#9E84CD",
+          "bg_hex": "#152D1A",
+          "ratio": 4.67,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-keyword",
+          "bg": "diff-del",
+          "fg_hex": "#9E84CD",
+          "bg_hex": "#3B1C1A",
+          "ratio": 4.85,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-keyword",
+          "bg": "card",
+          "fg_hex": "#9E84CD",
+          "bg_hex": "#15191D",
+          "ratio": 5.58,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-string",
+          "bg": "code-background",
+          "fg_hex": "#58A069",
+          "bg_hex": "#080C10",
+          "ratio": 6.21,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-string",
+          "bg": "diff-add",
+          "fg_hex": "#58A069",
+          "bg_hex": "#152D1A",
+          "ratio": 4.67,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-string",
+          "bg": "diff-del",
+          "fg_hex": "#58A069",
+          "bg_hex": "#3B1C1A",
+          "ratio": 4.86,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-string",
+          "bg": "card",
+          "fg_hex": "#58A069",
+          "bg_hex": "#15191D",
+          "ratio": 5.59,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-number",
+          "bg": "code-background",
+          "fg_hex": "#C48249",
+          "bg_hex": "#080C10",
+          "ratio": 6.2,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-number",
+          "bg": "diff-add",
+          "fg_hex": "#C48249",
+          "bg_hex": "#152D1A",
+          "ratio": 4.67,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-number",
+          "bg": "diff-del",
+          "fg_hex": "#C48249",
+          "bg_hex": "#3B1C1A",
+          "ratio": 4.85,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-number",
+          "bg": "card",
+          "fg_hex": "#C48249",
+          "bg_hex": "#15191D",
+          "ratio": 5.58,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-function",
+          "bg": "code-background",
+          "fg_hex": "#6F94BA",
+          "bg_hex": "#080C10",
+          "ratio": 6.19,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-function",
+          "bg": "diff-add",
+          "fg_hex": "#6F94BA",
+          "bg_hex": "#152D1A",
+          "ratio": 4.66,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-function",
+          "bg": "diff-del",
+          "fg_hex": "#6F94BA",
+          "bg_hex": "#3B1C1A",
+          "ratio": 4.84,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-function",
+          "bg": "card",
+          "fg_hex": "#6F94BA",
+          "bg_hex": "#15191D",
+          "ratio": 5.57,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-type",
+          "bg": "code-background",
+          "fg_hex": "#00A1A7",
+          "bg_hex": "#080C10",
+          "ratio": 6.22,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-type",
+          "bg": "diff-add",
+          "fg_hex": "#00A1A7",
+          "bg_hex": "#152D1A",
+          "ratio": 4.68,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-type",
+          "bg": "diff-del",
+          "fg_hex": "#00A1A7",
+          "bg_hex": "#3B1C1A",
+          "ratio": 4.87,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-type",
+          "bg": "card",
+          "fg_hex": "#00A1A7",
+          "bg_hex": "#15191D",
+          "ratio": 5.6,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-property",
+          "bg": "code-background",
+          "fg_hex": "#D07972",
+          "bg_hex": "#080C10",
+          "ratio": 6.22,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-property",
+          "bg": "diff-add",
+          "fg_hex": "#D07972",
+          "bg_hex": "#152D1A",
+          "ratio": 4.68,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-property",
+          "bg": "diff-del",
+          "fg_hex": "#D07972",
+          "bg_hex": "#3B1C1A",
+          "ratio": 4.87,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-property",
+          "bg": "card",
+          "fg_hex": "#D07972",
+          "bg_hex": "#15191D",
+          "ratio": 5.6,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-comment",
+          "bg": "code-background",
+          "fg_hex": "#8A929A",
+          "bg_hex": "#080C10",
+          "ratio": 6.22,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-comment",
+          "bg": "diff-add",
+          "fg_hex": "#8A929A",
+          "bg_hex": "#152D1A",
+          "ratio": 4.68,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-comment",
+          "bg": "diff-del",
+          "fg_hex": "#8A929A",
+          "bg_hex": "#3B1C1A",
+          "ratio": 4.87,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-comment",
+          "bg": "card",
+          "fg_hex": "#8A929A",
+          "bg_hex": "#15191D",
+          "ratio": 5.6,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-punctuation",
+          "bg": "code-background",
+          "fg_hex": "#8C9298",
+          "bg_hex": "#080C10",
+          "ratio": 6.24,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-punctuation",
+          "bg": "diff-add",
+          "fg_hex": "#8C9298",
+          "bg_hex": "#152D1A",
+          "ratio": 4.7,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-punctuation",
+          "bg": "diff-del",
+          "fg_hex": "#8C9298",
+          "bg_hex": "#3B1C1A",
+          "ratio": 4.89,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        },
+        {
+          "fg": "syntax-punctuation",
+          "bg": "card",
+          "fg_hex": "#8C9298",
+          "bg_hex": "#15191D",
+          "ratio": 5.62,
+          "min": 4.5,
+          "role": "text (syntax)",
+          "pass": true
+        }
+      ]
+    },
+    "summary": {
+      "light": {
+        "count": 104,
+        "failures": 0,
+        "min_ratio": 3.11
+      },
+      "dark": {
+        "count": 104,
+        "failures": 0,
+        "min_ratio": 3.11
+      }
+    },
+    "status_distinctness_closest_pairs": {
+      "light": [
+        {
+          "a": "status-running",
+          "b": "status-skipped",
+          "delta_e_ok": 0.089
+        },
+        {
+          "a": "status-warning",
+          "b": "status-error",
+          "delta_e_ok": 0.121
+        },
+        {
+          "a": "status-warning",
+          "b": "status-skipped",
+          "delta_e_ok": 0.127
+        }
+      ],
+      "dark": [
+        {
+          "a": "status-running",
+          "b": "status-skipped",
+          "delta_e_ok": 0.083
+        },
+        {
+          "a": "status-warning",
+          "b": "status-error",
+          "delta_e_ok": 0.102
+        },
+        {
+          "a": "status-denial",
+          "b": "status-error",
+          "delta_e_ok": 0.115
+        }
+      ]
+    }
+  },
+  "override_clamp": {
+    "scope": "Applies to every U0 ThemeTokenStore override from any plugin origin.",
+    "locked": {
+      "all_origins": [
+        "ring0-bar",
+        "ring0-bar-foreground",
+        "ring0-bar-border",
+        "ring0-bar-height",
+        "overlay"
+      ],
+      "project_and_session_origins": [
+        "status-success",
+        "status-running",
+        "status-warning",
+        "status-denial",
+        "status-error",
+        "status-skipped",
+        "destructive",
+        "destructive-foreground"
+      ],
+      "user_global_hue_band_deg": 20,
+      "note": "A user global theme may retune status and destructive colors for color vision needs but must keep the hue within 20 degrees of the default and must pass every contrast constraint."
+    },
+    "color": {
+      "alpha": "Every color token except overlay must be fully opaque. Alpha below 1 is rejected.",
+      "gamut": "Values outside sRGB are mapped into sRGB by reducing OKLCH chroma at fixed lightness and hue.",
+      "algorithm": [
+        "Parse the value as hex or oklch. Reject anything else with code invalid_color.",
+        "Evaluate every constraint that names the token as fg or as against.",
+        "If a constraint fails, move OKLCH lightness of the foreground token of that pair away from its background in steps of 0.005 until the ratio meets min + 0.05. Keep hue. Reduce chroma only if the gamut requires it.",
+        "If both tokens of a pair come from the override, adjust the foreground. If only the background comes from the override, adjust the background toward the opposite end instead.",
+        "Apply the adjusted value and emit a diagnostic with code contrast_clamped, the token, the requested value, the applied value, the pair and both ratios."
+      ],
+      "termination": "Black or white always reaches at least 4.58 against any opaque background, so the search always ends.",
+      "constraints": {
+        "foreground": [
+          {
+            "against": "background",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "popover",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "surface-elevated",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "muted",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "sidebar",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "muted-foreground": [
+          {
+            "against": "background",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "popover",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "surface-elevated",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "muted",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "sidebar",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "code-background",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "card-foreground": [
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "popover-foreground": [
+          {
+            "against": "popover",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "primary-foreground": [
+          {
+            "against": "primary",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "secondary-foreground": [
+          {
+            "against": "secondary",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "accent-foreground": [
+          {
+            "against": "accent",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "destructive-foreground": [
+          {
+            "against": "destructive",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "sidebar-foreground": [
+          {
+            "against": "sidebar",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "sidebar-primary-foreground": [
+          {
+            "against": "sidebar-primary",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "sidebar-accent-foreground": [
+          {
+            "against": "sidebar-accent",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "ring0-bar-foreground": [
+          {
+            "against": "ring0-bar",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "code-foreground": [
+          {
+            "against": "code-background",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "diff-add",
+            "min": 4.5,
+            "role": "text"
+          },
+          {
+            "against": "diff-del",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "diff-add-foreground": [
+          {
+            "against": "diff-add",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "diff-del-foreground": [
+          {
+            "against": "diff-del",
+            "min": 4.5,
+            "role": "text"
+          }
+        ],
+        "primary": [
+          {
+            "against": "background",
+            "min": 4.5,
+            "role": "text (Tone accent, links)"
+          },
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text (Tone accent, links)"
+          }
+        ],
+        "status-success": [
+          {
+            "against": "background",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "popover",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "surface-elevated",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "muted",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          }
+        ],
+        "status-running": [
+          {
+            "against": "background",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "popover",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "surface-elevated",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "muted",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          }
+        ],
+        "status-warning": [
+          {
+            "against": "background",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "popover",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "surface-elevated",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "muted",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          }
+        ],
+        "status-denial": [
+          {
+            "against": "background",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "popover",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "surface-elevated",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "muted",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          }
+        ],
+        "status-error": [
+          {
+            "against": "background",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "popover",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "surface-elevated",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "muted",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          }
+        ],
+        "status-skipped": [
+          {
+            "against": "background",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "card",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "popover",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "surface-elevated",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          },
+          {
+            "against": "muted",
+            "min": 4.5,
+            "role": "text (status capsule)"
+          }
+        ],
+        "ring": [
+          {
+            "against": "background",
+            "min": 3.0,
+            "role": "ui (focus ring)"
+          },
+          {
+            "against": "card",
+            "min": 3.0,
+            "role": "ui (focus ring)"
+          }
+        ],
+        "input": [
+          {
+            "against": "background",
+            "min": 3.0,
+            "role": "ui (input boundary)"
+          },
+          {
+            "against": "card",
+            "min": 3.0,
+            "role": "ui (input boundary)"
+          }
+        ],
+        "sidebar-ring": [
+          {
+            "against": "sidebar",
+            "min": 3.0,
+            "role": "ui (focus ring)"
+          }
+        ],
+        "tree-branch-active": [
+          {
+            "against": "sidebar",
+            "min": 4.5,
+            "role": "text (active branch label and rail)"
+          },
+          {
+            "against": "accent",
+            "min": 3.0,
+            "role": "ui (rail on selected row)"
+          }
+        ],
+        "tree-branch-ancestor": [
+          {
+            "against": "sidebar",
+            "min": 3.0,
+            "role": "ui (ancestor marker)"
+          },
+          {
+            "against": "accent",
+            "min": 3.0,
+            "role": "ui (ancestor marker on selected row)"
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "rule": "Numeric values outside [min, max] are clamped to the nearest bound and emit geometry_clamped. Non numeric values are rejected with invalid_value. Locked tokens emit token_locked and keep the default."
+    },
+    "viewspec_props": {
+      "row.gap": {
+        "min": 0,
+        "max": 32,
+        "unit": "px"
+      },
+      "col.gap": {
+        "min": 0,
+        "max": 32,
+        "unit": "px"
+      },
+      "split.ratio": {
+        "min_pane_px": 160,
+        "note": "The validator already requires 0 < ratio < 1. The host also keeps each pane at least 160 px wide or tall."
+      },
+      "scroll.max_height": {
+        "min": 48,
+        "max_expr": "slot height",
+        "unit": "px"
+      },
+      "image.max_width": {
+        "min": 16,
+        "max_expr": "slot width",
+        "unit": "px"
+      },
+      "image.max_height": {
+        "min": 16,
+        "max": 1600,
+        "unit": "px"
+      },
+      "surface.height": {
+        "min": 120,
+        "max": 1600,
+        "default": 320,
+        "unit": "px"
+      }
+    },
+    "diagnostic_shape": {
+      "code": "contrast_clamped",
+      "token": "muted-foreground",
+      "theme": "dark",
+      "requested": "#4A5056",
+      "applied": "#868C92",
+      "pair": "muted-foreground on card",
+      "ratio_before": 2.1,
+      "ratio_after": 4.62,
+      "plugin_id": "example.theme"
+    }
+  }
+}

@@ -1,0 +1,1747 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use vf_gpui::boundary::{SlotBoundaryRegistry, SlotDiagnostic};
+use vf_harness_proto::events::{
+    ActionRequest, ActionResponse, ApprovalId, RunPhase, ServerEvent, ServerEventEnvelope,
+};
+use vf_harness_proto::ext::Origin;
+use vf_harness_proto::tree::{
+    Branch, ExecClass, ExecRecord, ExecStatus, Node, NodeKind, SessionAddr, SessionMeta,
+};
+use vf_harness_proto::view::{Tone, ViewSlot, ViewSpec, validate_view_spec};
+
+use crate::builtins::{BuiltinCardRegistry, RegisteredViewSpec};
+
+/// Transport and history synchronization state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    LoadingHistory,
+    Connected,
+    Reconnecting { retry_in_s: u32 },
+    LoadError { message: String },
+}
+
+/// Branch head pointer state machine (`IDLE -> SWITCHING -> IDLE | CONFLICT`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HeadState {
+    Idle,
+    Switching { target_branch: String },
+    Conflict { message: String },
+}
+
+/// Transient feedback toast rendered above the bottom status bar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToastMessage {
+    pub text: String,
+    pub tone: Tone,
+}
+
+/// Active or recently stopped run fenced by `(run_id, epoch)` on one branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveRunState {
+    pub run_id: i64,
+    pub epoch: u64,
+    pub phase: RunPhase,
+    pub started_ms: i64,
+    pub elapsed_s: u32,
+    pub streaming_text: String,
+    pub streaming_reasoning: String,
+    pub reasoning_collapsed: bool,
+    pub active_tool_count: usize,
+}
+
+/// Combined execution ledger and UI display details for one tool call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecOverlay {
+    pub record: ExecRecord,
+    pub tool_name: String,
+    pub duration_ms: Option<u64>,
+    pub elapsed_s: Option<u32>,
+    pub ui_details: Value,
+    pub raw_output: String,
+    pub is_error: bool,
+    pub needs_approval: bool,
+    pub denial_reason: Option<String>,
+    pub sandbox_blocked: Option<String>,
+    pub sandbox_failure: Option<String>,
+    pub interrupted: bool,
+    pub adopted_from_branch: Option<String>,
+    pub pending_approval: Option<ApprovalId>,
+}
+
+/// Status of an unsettled parallel tool call relative to other branches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParallelCallBranchStatus {
+    SettledOnActive,
+    ResultReadyOnOther { branch_name: String, duration_ms: Option<u64> },
+    RunningOnOther { branch_name: String },
+    FailedOrDeniedOnOther { branch_name: String, denied: bool },
+    NotRun,
+}
+
+/// Undo record for `Mod+Z` head restoration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadUndoEntry {
+    pub branch_id: String,
+    pub previous_head_node_id: Option<i64>,
+    pub expected_current_head: Option<i64>,
+}
+
+/// Snapshot payload pushed into `ClientState` on initial session load or reload.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub session: SessionMeta,
+    #[serde(default)]
+    pub branches: Vec<Branch>,
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub execs: Vec<ExecRecord>,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub view_revision: u64,
+    #[serde(default)]
+    pub plugins: Vec<PluginRegistration>,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+/// Wire snapshot returned by `GET /v1/sessions/{session}/branches/{branch}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PathSnapshot {
+    pub addr: SessionAddr,
+    pub head: Option<i64>,
+    pub rev: u64,
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub run: Option<PathRunView>,
+    #[serde(default)]
+    pub approvals: Vec<PathApprovalView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathRunView {
+    pub id: i64,
+    pub epoch: i64,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PathApprovalView {
+    pub approval: ApprovalId,
+    pub run_id: i64,
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentBlobRef {
+    pub hash: String,
+    pub mime: String,
+}
+
+/// Plugin metadata and declared views loaded from the harness registry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginRegistration {
+    pub plugin_id: String,
+    pub content_hash: String,
+    pub origin: Origin,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub views: Vec<ViewSpec>,
+}
+
+/// Outbound command emitted by UI interactions for `boot.js` or server transport.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClientIntent {
+    SendMessage {
+        session_uid: String,
+        branch_id: String,
+        head_node_id: Option<i64>,
+        text: String,
+        model: String,
+        attachment_blobs: Vec<AttachmentBlobRef>,
+        op_id: String,
+    },
+    StopRun {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+    },
+    CheckoutBranch {
+        session_uid: String,
+        branch_id: String,
+    },
+    ForkBranch {
+        session_uid: String,
+        node_id: i64,
+        new_branch_id: String,
+        new_branch_name: String,
+        op_id: String,
+    },
+    MoveHead {
+        session_uid: String,
+        branch_id: String,
+        expected_head: Option<i64>,
+        expected_rev: u64,
+        target_node_id: i64,
+        op_id: String,
+    },
+    AdoptReceipt {
+        session_uid: String,
+        branch_id: String,
+        call_node_id: i64,
+        source_branch: String,
+        op_id: String,
+    },
+    RunToolHere {
+        session_uid: String,
+        branch_id: String,
+        call_node_id: i64,
+        op_id: String,
+    },
+    MarkToolSkipped {
+        session_uid: String,
+        branch_id: String,
+        call_node_id: i64,
+        op_id: String,
+    },
+    ResolveUnknownExec {
+        session_uid: String,
+        branch_id: String,
+        call_node_id: i64,
+        mark_done: bool,
+        op_id: String,
+    },
+    DispatchAction(ActionRequest),
+    OpenTarget {
+        target_kind: String,
+        target: String,
+    },
+    CopyText {
+        text: String,
+    },
+    NavigateUrl {
+        url: String,
+    },
+    RetryPlugin {
+        plugin_id: String,
+        content_hash: String,
+    },
+    TogglePluginDisabled {
+        plugin_id: String,
+        disabled: bool,
+    },
+}
+
+/// Core client state machine synchronizing causal tree, runs, execs, and UI slots.
+#[derive(Clone, Debug)]
+pub struct ClientState {
+    pub session: Option<SessionMeta>,
+    pub branches: BTreeMap<String, Branch>,
+    pub nodes: BTreeMap<i64, Node>,
+    pub execs: BTreeMap<i64, ExecOverlay>,
+    pub active_runs: BTreeMap<String, ActiveRunState>,
+    pub plugin_docs: BTreeMap<(String, String, Option<String>, Option<String>), Value>,
+    pub plugin_views: BTreeMap<String, Vec<RegisteredViewSpec>>,
+    pub local_states: BTreeMap<String, Value>,
+    pub raw_toggles: BTreeSet<i64>,
+    pub card_expand_overrides: BTreeMap<i64, bool>,
+    pub reasoning_expand_overrides: BTreeMap<i64, bool>,
+    pub show_original_overrides: BTreeSet<i64>,
+    pub last_seq: u64,
+    pub view_revision: u64,
+    pub usage: Option<(u64, Option<u64>)>,
+    pub connection: ConnectionStatus,
+    pub head_state: HeadState,
+    pub undo_head_stack: Vec<HeadUndoEntry>,
+    pub toast: Option<ToastMessage>,
+    pub safe_mode: bool,
+    pub boundary: SlotBoundaryRegistry,
+    pub builtins: BuiltinCardRegistry,
+    next_op_counter: u64,
+    next_branch_counter: u64,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl ClientState {
+    pub fn new(safe_mode: bool) -> Self {
+        Self {
+            session: None,
+            branches: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            execs: BTreeMap::new(),
+            active_runs: BTreeMap::new(),
+            plugin_docs: BTreeMap::new(),
+            plugin_views: BTreeMap::new(),
+            local_states: BTreeMap::new(),
+            raw_toggles: BTreeSet::new(),
+            card_expand_overrides: BTreeMap::new(),
+            reasoning_expand_overrides: BTreeMap::new(),
+            show_original_overrides: BTreeSet::new(),
+            last_seq: 0,
+            view_revision: 1,
+            usage: None,
+            connection: ConnectionStatus::LoadingHistory,
+            head_state: HeadState::Idle,
+            undo_head_stack: Vec::new(),
+            toast: None,
+            safe_mode,
+            boundary: SlotBoundaryRegistry::new(),
+            builtins: BuiltinCardRegistry::new(),
+            next_op_counter: 1,
+            next_branch_counter: 1,
+        }
+    }
+
+    pub fn next_op_id(&mut self) -> String {
+        let id = self.next_op_counter;
+        self.next_op_counter = self.next_op_counter.saturating_add(1);
+        format!("op-{id}")
+    }
+
+    pub fn active_branch_id(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.active_branch.as_str())
+    }
+
+    pub fn active_branch(&self) -> Option<&Branch> {
+        let bid = self.active_branch_id()?;
+        self.branches.get(bid)
+    }
+
+    /// Loads a full session snapshot (resets tree & branch views cleanly).
+    pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
+        self.session = Some(snap.session);
+        self.branches = snap
+            .branches
+            .into_iter()
+            .map(|b| (b.id.clone(), b))
+            .collect();
+        self.nodes.clear();
+        self.execs.clear();
+        self.active_runs.clear();
+        self.plugin_docs.clear();
+        self.local_states.clear();
+        self.raw_toggles.clear();
+        self.card_expand_overrides.clear();
+        self.reasoning_expand_overrides.clear();
+        self.show_original_overrides.clear();
+        self.undo_head_stack.clear();
+        self.usage = None;
+        self.toast = None;
+        self.boundary = SlotBoundaryRegistry::new();
+
+        for node in snap.nodes {
+            self.ingest_node_metadata(&node);
+            self.nodes.insert(node.id, node);
+        }
+        for rec in snap.execs {
+            self.ingest_exec_record(rec);
+        }
+        self.last_seq = snap.last_seq;
+        self.view_revision = snap.view_revision.max(1);
+        self.connection = ConnectionStatus::Connected;
+        self.head_state = HeadState::Idle;
+
+        self.plugin_views.clear();
+        for plugin in snap.plugins {
+            self.boundary
+                .register_plugin(&plugin.plugin_id, &plugin.content_hash);
+            if plugin.disabled {
+                self.boundary.set_disabled(&plugin.plugin_id, true);
+            }
+            for spec in plugin.views {
+                if let Err(err) = validate_view_spec(&spec) {
+                    self.boundary.record_failure(
+                        &plugin.plugin_id,
+                        &plugin.content_hash,
+                        SlotDiagnostic {
+                            stage: "validate".to_owned(),
+                            code: "invalid_view_spec".to_owned(),
+                            message: err.to_string(),
+                            pointer: None,
+                        },
+                    );
+                    continue;
+                }
+                let slot_key = slot_storage_key(&spec.slot);
+                self.plugin_views
+                    .entry(slot_key)
+                    .or_default()
+                    .push(RegisteredViewSpec {
+                        plugin_id: plugin.plugin_id.clone(),
+                        content_hash: plugin.content_hash.clone(),
+                        origin: plugin.origin,
+                        spec,
+                    });
+            }
+        }
+    }
+
+    /// Loads a branch path snapshot returned by `GET /v1/sessions/{s}/branches/{b}`.
+    pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
+        let session_uid = snap.addr.session.clone();
+        let branch_id = snap.addr.branch.clone();
+        self.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: session_uid.clone(),
+                workspace_root: String::new(),
+                title: session_uid.clone(),
+                active_branch: branch_id.clone(),
+                created_ms: 0,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid,
+                id: branch_id.clone(),
+                name: branch_id.clone(),
+                head_node_id: snap.head,
+                rev: snap.rev,
+                updated_ms: 0,
+            }],
+            nodes: snap.nodes,
+            execs: Vec::new(),
+            last_seq: 0,
+            view_revision: 1,
+            plugins: Vec::new(),
+            models: Vec::new(),
+        });
+        if let Some(run) = snap.run {
+            let phase = match run.status.as_str() {
+                "running" => RunPhase::Running,
+                "parked" => RunPhase::Parked,
+                "aborted" => RunPhase::Aborted,
+                "interrupted" => RunPhase::Interrupted,
+                "failed" => RunPhase::Failed,
+                "fenced" => RunPhase::Fenced,
+                _ => RunPhase::Done,
+            };
+            if matches!(phase, RunPhase::Running | RunPhase::Parked) {
+                self.active_runs.insert(
+                    branch_id,
+                    ActiveRunState {
+                        run_id: run.id,
+                        epoch: run.epoch.max(0) as u64,
+                        phase,
+                        started_ms: 0,
+                        elapsed_s: 0,
+                        streaming_text: String::new(),
+                        streaming_reasoning: String::new(),
+                        reasoning_collapsed: false,
+                        active_tool_count: 0,
+                    },
+                );
+            }
+        }
+        for av in snap.approvals {
+            let entry = self.execs.entry(av.approval.call_node_id).or_insert_with(|| ExecOverlay {
+                record: ExecRecord {
+                    call_node_id: av.approval.call_node_id,
+                    run_id: av.run_id,
+                    class: infer_exec_class(&av.tool),
+                    status: ExecStatus::Awaiting,
+                    final_args: Some(av.args.clone()),
+                    file_path: None,
+                    before_recipe: None,
+                    after_recipe: None,
+                    receipt_recipe: None,
+                },
+                tool_name: av.tool.clone(),
+                duration_ms: None,
+                elapsed_s: None,
+                ui_details: av.args.clone(),
+                raw_output: String::new(),
+                is_error: false,
+                needs_approval: true,
+                denial_reason: None,
+                sandbox_blocked: None,
+                sandbox_failure: None,
+                interrupted: false,
+                adopted_from_branch: None,
+                pending_approval: Some(av.approval.clone()),
+            });
+            entry.record.status = ExecStatus::Awaiting;
+            entry.needs_approval = true;
+            entry.pending_approval = Some(av.approval);
+        }
+    }
+
+    /// Applies an ordered `ServerEventEnvelope` with epoch fencing and zero panics.
+    pub fn apply_server_event(&mut self, env: ServerEventEnvelope) {
+        if env.seq > 0 && env.seq <= self.last_seq {
+            return;
+        }
+        if env.seq > 0 {
+            self.last_seq = env.seq;
+        }
+        self.connection = ConnectionStatus::Connected;
+
+        match env.event {
+            ServerEvent::TokenDelta {
+                session_uid,
+                branch_id,
+                run_id,
+                epoch,
+                delta,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                let run = self.ensure_run_epoch(&branch_id, run_id, epoch);
+                if let Some(active) = run {
+                    active.streaming_text.push_str(&delta);
+                    active.reasoning_collapsed = true;
+                }
+            }
+            ServerEvent::ReasoningDelta {
+                session_uid,
+                branch_id,
+                run_id,
+                epoch,
+                delta,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                let run = self.ensure_run_epoch(&branch_id, run_id, epoch);
+                if let Some(active) = run {
+                    active.streaming_reasoning.push_str(&delta);
+                    active.reasoning_collapsed = false;
+                }
+            }
+            ServerEvent::NodeCommitted {
+                session_uid,
+                branch_id,
+                node,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                self.ingest_node_metadata(&node);
+                let node_id = node.id;
+                let parent_id = node.parent_id;
+                let kind = node.kind;
+                self.nodes.insert(node_id, node);
+                if let Some(branch) = self.branches.get_mut(&branch_id) {
+                    let should_advance =
+                        branch.head_node_id.is_none() || parent_id == branch.head_node_id;
+                    if should_advance {
+                        branch.head_node_id = Some(node_id);
+                    }
+                }
+                if let Some(run) = self.active_runs.get_mut(&branch_id) {
+                    if matches!(
+                        kind,
+                        NodeKind::Reasoning | NodeKind::ToolCall | NodeKind::Assistant
+                    ) {
+                        run.streaming_reasoning.clear();
+                    }
+                    if kind == NodeKind::Assistant {
+                        run.streaming_text.clear();
+                    }
+                }
+            }
+            ServerEvent::BranchMoved {
+                session_uid,
+                branch_id,
+                head_node_id,
+                rev,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                if let Some(branch) = self.branches.get_mut(&branch_id)
+                    && rev >= branch.rev
+                {
+                    branch.head_node_id = head_node_id;
+                    branch.rev = rev;
+                }
+                if matches!(&self.head_state, HeadState::Switching { target_branch } if target_branch == &branch_id)
+                {
+                    self.head_state = HeadState::Idle;
+                }
+            }
+            ServerEvent::DocPatch {
+                session_uid,
+                scope,
+                plugin_id,
+                branch_id,
+                key,
+                value,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                if scope == "tool_live"
+                    && let Some(call_id_str) = &key
+                    && let Ok(call_node_id) = call_id_str.parse::<i64>()
+                    && let Some(overlay) = self.execs.get_mut(&call_node_id)
+                {
+                    merge_json_object(&mut overlay.ui_details, &value);
+                    return;
+                }
+                self.plugin_docs
+                    .insert((scope, plugin_id, branch_id, key), value);
+            }
+            ServerEvent::UiRegistryUpdated {
+                view_revision,
+                slots: _,
+            } => {
+                self.view_revision = view_revision;
+            }
+            ServerEvent::RunState {
+                session_uid,
+                branch_id,
+                run_id,
+                epoch,
+                phase,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                if let Some(active) = self.ensure_run_epoch(&branch_id, run_id, epoch) {
+                    active.phase = phase;
+                    if matches!(phase, RunPhase::Done | RunPhase::Failed | RunPhase::Fenced) {
+                        active.streaming_text.clear();
+                        active.streaming_reasoning.clear();
+                    } else if matches!(phase, RunPhase::Aborted | RunPhase::Interrupted) {
+                        active.streaming_reasoning.clear();
+                    }
+                }
+                if matches!(phase, RunPhase::Done | RunPhase::Fenced) {
+                    self.active_runs.remove(&branch_id);
+                }
+            }
+            ServerEvent::ToolCallUpdated {
+                session_uid,
+                branch_id: _,
+                run_id,
+                call_node_id,
+                tool,
+                status,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                let class = infer_exec_class(&tool);
+                let overlay = self.execs.entry(call_node_id).or_insert_with(|| ExecOverlay {
+                    record: ExecRecord {
+                        call_node_id,
+                        run_id,
+                        class,
+                        status,
+                        final_args: None,
+                        file_path: None,
+                        before_recipe: None,
+                        after_recipe: None,
+                        receipt_recipe: None,
+                    },
+                    tool_name: tool.clone(),
+                    duration_ms: None,
+                    elapsed_s: None,
+                    ui_details: json!({}),
+                    raw_output: String::new(),
+                    is_error: matches!(status, ExecStatus::Failed | ExecStatus::Denied),
+                    needs_approval: status == ExecStatus::Awaiting,
+                    denial_reason: None,
+                    sandbox_blocked: None,
+                    sandbox_failure: None,
+                    interrupted: false,
+                    adopted_from_branch: None,
+                    pending_approval: None,
+                });
+                overlay.tool_name = tool;
+                overlay.record.run_id = run_id;
+                overlay.record.class = class;
+                overlay.record.status = status;
+                overlay.needs_approval = status == ExecStatus::Awaiting;
+                overlay.is_error = matches!(status, ExecStatus::Failed | ExecStatus::Denied);
+                if status != ExecStatus::Awaiting {
+                    overlay.pending_approval = None;
+                }
+            }
+            ServerEvent::UsageUpdated {
+                session_uid,
+                branch_id: _,
+                used,
+                size,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                self.usage = Some((used, size));
+            }
+            ServerEvent::ApprovalRequested {
+                session_uid,
+                branch_id: _,
+                run_id,
+                approval,
+                tool,
+                args,
+                principal: _,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                let class = infer_exec_class(&tool);
+                let overlay = self.execs.entry(approval.call_node_id).or_insert_with(|| ExecOverlay {
+                    record: ExecRecord {
+                        call_node_id: approval.call_node_id,
+                        run_id,
+                        class,
+                        status: ExecStatus::Awaiting,
+                        final_args: Some(args.clone()),
+                        file_path: None,
+                        before_recipe: None,
+                        after_recipe: None,
+                        receipt_recipe: None,
+                    },
+                    tool_name: tool.clone(),
+                    duration_ms: None,
+                    elapsed_s: None,
+                    ui_details: args.clone(),
+                    raw_output: String::new(),
+                    is_error: false,
+                    needs_approval: true,
+                    denial_reason: None,
+                    sandbox_blocked: None,
+                    sandbox_failure: None,
+                    interrupted: false,
+                    adopted_from_branch: None,
+                    pending_approval: Some(approval.clone()),
+                });
+                overlay.tool_name = tool;
+                overlay.record.run_id = run_id;
+                overlay.record.class = class;
+                overlay.record.status = ExecStatus::Awaiting;
+                overlay.needs_approval = true;
+                overlay.pending_approval = Some(approval);
+                if !args.is_null() {
+                    overlay.ui_details = args;
+                }
+            }
+            ServerEvent::Error {
+                code,
+                message,
+                pointer: _,
+            } => {
+                if code == "cas_conflict" || code == "stale_head" {
+                    self.head_state = HeadState::Conflict {
+                        message: message.clone(),
+                    };
+                    self.toast = Some(ToastMessage {
+                        text: "This branch moved elsewhere. The tree is up to date.".to_owned(),
+                        tone: Tone::Warning,
+                    });
+                } else {
+                    self.toast = Some(ToastMessage {
+                        text: message,
+                        tone: Tone::Danger,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Handles server `ActionResponse` including `stale_view` feedback.
+    pub fn handle_action_response(&mut self, resp: ActionResponse) {
+        match resp {
+            ActionResponse::Accepted { op_id: _, rev } => {
+                self.view_revision = self.view_revision.max(rev);
+            }
+            ActionResponse::StaleView {
+                expected_revision,
+                current_revision,
+            } => {
+                self.view_revision = current_revision;
+                self.toast = Some(ToastMessage {
+                    text: format!(
+                        "View updated (rev {expected_revision} -> {current_revision}). Refresh and retry."
+                    ),
+                    tone: Tone::Warning,
+                });
+            }
+            ActionResponse::Rejected { code: _, message } => {
+                self.toast = Some(ToastMessage {
+                    text: message,
+                    tone: Tone::Danger,
+                });
+            }
+        }
+    }
+
+    /// Walks the causal path `root -> head_node_id` for `branch_id` in $O(\text{depth})$.
+    pub fn branch_path(&self, branch_id: &str) -> Vec<&Node> {
+        let Some(head_id) = self.branches.get(branch_id).and_then(|b| b.head_node_id) else {
+            return Vec::new();
+        };
+        self.path_to_node(head_id)
+    }
+
+    /// Walks the causal path `root -> node_id` with a cycle guard.
+    pub fn path_to_node(&self, node_id: i64) -> Vec<&Node> {
+        let mut rev_path = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut cur = Some(node_id);
+        while let Some(id) = cur {
+            if !seen.insert(id) {
+                break;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            rev_path.push(node);
+            cur = node.parent_id;
+        }
+        rev_path.reverse();
+        rev_path
+    }
+
+    pub fn active_branch_path(&self) -> Vec<&Node> {
+        let Some(bid) = self.active_branch_id() else {
+            return Vec::new();
+        };
+        self.branch_path(bid)
+    }
+
+    /// Switches `session.active_branch` in O(1) without inserting nodes or starting runs.
+    pub fn checkout_branch(&mut self, branch_id: &str) -> Option<ClientIntent> {
+        let branch_name = self.branches.get(branch_id)?.name.clone();
+        let session = self.session.as_mut()?;
+        session.active_branch = branch_id.to_owned();
+        let session_uid = session.uid.clone();
+        self.head_state = HeadState::Idle;
+        self.toast = Some(ToastMessage {
+            text: format!("On {branch_name}. Nothing was rerun."),
+            tone: Tone::Default,
+        });
+        Some(ClientIntent::CheckoutBranch {
+            session_uid,
+            branch_id: branch_id.to_owned(),
+        })
+    }
+
+    /// Creates a new branch pointer at `node_id` and activates it (0 nodes, 0 runs).
+    pub fn fork_at_node(&mut self, node_id: i64) -> Option<ClientIntent> {
+        let session_uid = self.session.as_ref()?.uid.clone();
+        let mut idx = self.next_branch_counter;
+        while self.branches.contains_key(&format!("branch-{idx}")) {
+            idx = idx.saturating_add(1);
+        }
+        self.next_branch_counter = idx.saturating_add(1);
+        let new_id = format!("branch-{idx}");
+        let new_name = new_id.clone();
+
+        self.branches.insert(
+            new_id.clone(),
+            Branch {
+                session_uid: session_uid.clone(),
+                id: new_id.clone(),
+                name: new_name.clone(),
+                head_node_id: Some(node_id),
+                rev: 1,
+                updated_ms: 0,
+            },
+        );
+        if let Some(s) = self.session.as_mut() {
+            s.active_branch = new_id.clone();
+        }
+        let op_id = self.next_op_id();
+        self.toast = Some(ToastMessage {
+            text: format!("Forked {new_name}. Nothing was rerun."),
+            tone: Tone::Accent,
+        });
+        Some(ClientIntent::ForkBranch {
+            session_uid,
+            node_id,
+            new_branch_id: new_id,
+            new_branch_name: new_name,
+            op_id,
+        })
+    }
+
+    /// Moves the active branch head to `target_node_id` with CAS `expected_head` (0 nodes, 0 runs).
+    pub fn move_active_head(&mut self, target_node_id: i64) -> Option<ClientIntent> {
+        let session_uid = self.session.as_ref()?.uid.clone();
+        let branch_id = self.session.as_ref()?.active_branch.clone();
+        let expected_head = self.branches.get(&branch_id)?.head_node_id;
+        let expected_rev = self.branches.get(&branch_id)?.rev;
+        self.undo_head_stack.push(HeadUndoEntry {
+            branch_id: branch_id.clone(),
+            previous_head_node_id: expected_head,
+            expected_current_head: Some(target_node_id),
+        });
+        if let Some(b) = self.branches.get_mut(&branch_id) {
+            b.head_node_id = Some(target_node_id);
+        }
+        self.head_state = HeadState::Switching {
+            target_branch: branch_id.clone(),
+        };
+        self.toast = Some(ToastMessage {
+            text: "Head moved. The previous tip is kept in the tree. Mod+Z to undo.".to_owned(),
+            tone: Tone::Default,
+        });
+        let op_id = self.next_op_id();
+        Some(ClientIntent::MoveHead {
+            session_uid,
+            branch_id,
+            expected_head,
+            expected_rev,
+            target_node_id,
+            op_id,
+        })
+    }
+
+    /// Restores the previous head pushed by `move_active_head` (`Mod+Z`).
+    pub fn undo_last_head_move(&mut self) -> Option<ClientIntent> {
+        let entry = self.undo_head_stack.pop()?;
+        let session_uid = self.session.as_ref()?.uid.clone();
+        let target = entry.previous_head_node_id?;
+        let expected_rev = self.branches.get(&entry.branch_id).map_or(0, |b| b.rev);
+        if let Some(b) = self.branches.get_mut(&entry.branch_id) {
+            b.head_node_id = Some(target);
+        }
+        self.toast = Some(ToastMessage {
+            text: "Head restored.".to_owned(),
+            tone: Tone::Default,
+        });
+        let op_id = self.next_op_id();
+        Some(ClientIntent::MoveHead {
+            session_uid,
+            branch_id: entry.branch_id,
+            expected_head: entry.expected_current_head,
+            expected_rev,
+            target_node_id: target,
+            op_id,
+        })
+    }
+
+    /// Checks whether a `ToolCall` on the active path is settled or waiting across sibling branches.
+    pub fn parallel_call_status(&self, call_node_id: i64) -> ParallelCallBranchStatus {
+        let active_path = self.active_branch_path();
+        if active_path.iter().any(|n| {
+            matches!(n.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
+                && n.call_node_id == Some(call_node_id)
+        }) {
+            return ParallelCallBranchStatus::SettledOnActive;
+        }
+
+        let active_bid = self.active_branch_id().unwrap_or("");
+        for (bid, branch) in &self.branches {
+            if bid == active_bid {
+                continue;
+            }
+            let path = self.branch_path(bid);
+            if let Some(res_node) = path
+                .iter()
+                .find(|n| n.kind == NodeKind::ToolResult && n.call_node_id == Some(call_node_id))
+            {
+                let overlay = self.execs.get(&call_node_id);
+                let is_err = overlay.is_some_and(|o| o.is_error || o.denial_reason.is_some() || o.sandbox_blocked.is_some())
+                    || res_node
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("is_error"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                if is_err {
+                    let denied = overlay.is_some_and(|o| o.denial_reason.is_some() || o.sandbox_blocked.is_some());
+                    return ParallelCallBranchStatus::FailedOrDeniedOnOther {
+                        branch_name: branch.name.clone(),
+                        denied,
+                    };
+                }
+                return ParallelCallBranchStatus::ResultReadyOnOther {
+                    branch_name: branch.name.clone(),
+                    duration_ms: overlay.and_then(|o| o.duration_ms),
+                };
+            }
+            if path.iter().any(|n| n.id == call_node_id)
+                && self
+                    .active_runs
+                    .get(bid)
+                    .is_some_and(|r| r.phase == RunPhase::Running)
+            {
+                return ParallelCallBranchStatus::RunningOnOther {
+                    branch_name: branch.name.clone(),
+                };
+            }
+        }
+
+        ParallelCallBranchStatus::NotRun
+    }
+
+    /// Adopts a completed `exec` receipt from `source_branch` without re-executing the tool.
+    pub fn adopt_receipt(&mut self, call_node_id: i64, source_branch: &str) -> Option<ClientIntent> {
+        let session_uid = self.session.as_ref()?.uid.clone();
+        let branch_id = self.session.as_ref()?.active_branch.clone();
+        if let Some(overlay) = self.execs.get_mut(&call_node_id) {
+            overlay.adopted_from_branch = Some(source_branch.to_owned());
+        }
+        let op_id = self.next_op_id();
+        self.toast = Some(ToastMessage {
+            text: format!("Adopted result from {source_branch}. 0 reruns."),
+            tone: Tone::Success,
+        });
+        Some(ClientIntent::AdoptReceipt {
+            session_uid,
+            branch_id,
+            call_node_id,
+            source_branch: source_branch.to_owned(),
+            op_id,
+        })
+    }
+
+    /// Returns any late completed `ToolResult` branch name if `call_node_id` was skipped on active.
+    pub fn late_receipt_branch(&self, call_node_id: i64) -> Option<String> {
+        let active_bid = self.active_branch_id().unwrap_or("");
+        for (bid, branch) in &self.branches {
+            if bid == active_bid {
+                continue;
+            }
+            if self
+                .branch_path(bid)
+                .iter()
+                .any(|n| n.kind == NodeKind::ToolResult && n.call_node_id == Some(call_node_id))
+            {
+                return Some(branch.name.clone());
+            }
+        }
+        None
+    }
+
+    /// Computes sibling user nodes sharing the same parent as `user_node_id` for `< i / N >`.
+    pub fn inline_fork_info(&self, user_node_id: i64) -> Option<(usize, usize, Vec<i64>)> {
+        let node = self.nodes.get(&user_node_id)?;
+        let parent_id = node.parent_id;
+        let siblings: Vec<i64> = self
+            .nodes
+            .values()
+            .filter(|n| n.kind == NodeKind::User && n.parent_id == parent_id)
+            .map(|n| n.id)
+            .collect();
+        if siblings.len() <= 1 {
+            return None;
+        }
+        let pos = siblings.iter().position(|&id| id == user_node_id)?;
+        Some((pos + 1, siblings.len(), siblings))
+    }
+
+    /// Finds a branch whose causal path contains `target_node_id` and checks it out.
+    pub fn checkout_branch_containing_node(&mut self, target_node_id: i64) -> Option<ClientIntent> {
+        let matching_id = self
+            .branches
+            .keys()
+            .find(|bid| self.branch_path(bid).iter().any(|n| n.id == target_node_id))
+            .cloned();
+        if let Some(bid) = matching_id {
+            return self.checkout_branch(&bid);
+        }
+        None
+    }
+
+    /// Updates a `$local` key for `instance_id` at zero network round-trip latency.
+    pub fn set_local_value(&mut self, instance_id: &str, key: &str, value: Value) {
+        let entry = self
+            .local_states
+            .entry(instance_id.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(map) = entry {
+            map.insert(key.to_owned(), value);
+        } else {
+            let mut map = Map::new();
+            map.insert(key.to_owned(), value);
+            *entry = Value::Object(map);
+        }
+    }
+
+    pub fn toggle_local_bool(&mut self, instance_id: &str, key: &str, default_val: bool) {
+        let cur = self
+            .local_states
+            .get(instance_id)
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(default_val);
+        self.set_local_value(instance_id, key, json!(!cur));
+    }
+
+    /// Resolves the active `ViewSpec` for `render.tool:<name>`, honoring Safe Mode and breaker state.
+    pub fn resolve_tool_card_spec(&self, tool_name: &str) -> Option<&RegisteredViewSpec> {
+        if !self.safe_mode {
+            let key = format!("render.tool:{tool_name}");
+            if let Some(entries) = self.plugin_views.get(&key)
+                && let Some(plugin_entry) = entries
+                    .iter()
+                    .rev()
+                    .find(|e| !self.boundary.is_blocked(&e.plugin_id, &e.content_hash))
+            {
+                return Some(plugin_entry);
+            }
+        }
+        self.builtins.tool_card(tool_name)
+    }
+
+    pub fn record_slot_failure(
+        &mut self,
+        plugin_id: &str,
+        content_hash: &str,
+        diag: SlotDiagnostic,
+    ) {
+        self.boundary.record_failure(plugin_id, content_hash, diag);
+    }
+
+    fn matches_session(&self, session_uid: &str) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.uid == session_uid)
+    }
+
+    fn ensure_run_epoch(
+        &mut self,
+        branch_id: &str,
+        run_id: i64,
+        epoch: u64,
+    ) -> Option<&mut ActiveRunState> {
+        if let Some(existing) = self.active_runs.get(branch_id)
+            && existing.epoch > epoch
+        {
+            return None;
+        }
+        let entry = self
+            .active_runs
+            .entry(branch_id.to_owned())
+            .or_insert_with(|| ActiveRunState {
+                run_id,
+                epoch,
+                phase: RunPhase::Running,
+                started_ms: 0,
+                elapsed_s: 0,
+                streaming_text: String::new(),
+                streaming_reasoning: String::new(),
+                reasoning_collapsed: false,
+                active_tool_count: 0,
+            });
+        if epoch > entry.epoch || run_id != entry.run_id {
+            entry.run_id = run_id;
+            entry.epoch = epoch;
+            entry.phase = RunPhase::Running;
+            entry.streaming_text.clear();
+            entry.streaming_reasoning.clear();
+            entry.reasoning_collapsed = false;
+        }
+        Some(entry)
+    }
+
+    fn ingest_exec_record(&mut self, rec: ExecRecord) {
+        let call_id = rec.call_node_id;
+        let tool_name = match rec.class {
+            ExecClass::Read => "read",
+            ExecClass::FsWrite => "edit",
+            ExecClass::Shell => "bash",
+            ExecClass::Plugin => "plugin",
+            ExecClass::Mcp => "mcp",
+        }
+        .to_owned();
+        let entry = self.execs.entry(call_id).or_insert_with(|| ExecOverlay {
+            record: rec.clone(),
+            tool_name,
+            duration_ms: None,
+            elapsed_s: None,
+            ui_details: rec.final_args.clone().unwrap_or_else(|| json!({})),
+            raw_output: String::new(),
+            is_error: matches!(rec.status, ExecStatus::Failed | ExecStatus::Denied),
+            needs_approval: rec.status == ExecStatus::Awaiting,
+            denial_reason: None,
+            sandbox_blocked: None,
+            sandbox_failure: None,
+            interrupted: false,
+            adopted_from_branch: None,
+            pending_approval: None,
+        });
+        entry.record = rec;
+    }
+
+    fn ingest_node_metadata(&mut self, node: &Node) {
+        let Some(meta) = &node.meta else {
+            return;
+        };
+        match node.kind {
+            NodeKind::ToolCall => {
+                let tool_name = meta
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                let args = meta
+                    .get("ui_details")
+                    .cloned()
+                    .or_else(|| serde_json::from_str::<Value>(&node.body).ok())
+                    .unwrap_or_else(|| json!({}));
+                let status = parse_exec_status(meta.get("status").and_then(Value::as_str));
+                let entry = self.execs.entry(node.id).or_insert_with(|| ExecOverlay {
+                    record: ExecRecord {
+                        call_node_id: node.id,
+                        run_id: 0,
+                        class: infer_exec_class(&tool_name),
+                        status,
+                        final_args: Some(args.clone()),
+                        file_path: args
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        before_recipe: None,
+                        after_recipe: None,
+                        receipt_recipe: None,
+                    },
+                    tool_name: tool_name.clone(),
+                    duration_ms: meta.get("duration_ms").and_then(Value::as_u64),
+                    elapsed_s: meta
+                        .get("elapsed_s")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
+                    ui_details: args,
+                    raw_output: String::new(),
+                    is_error: false,
+                    needs_approval: meta
+                        .get("needs_approval")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    denial_reason: meta
+                        .get("denial_reason")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    sandbox_blocked: meta
+                        .get("sandbox_blocked")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    sandbox_failure: meta
+                        .get("sandbox_failure")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    interrupted: meta
+                        .get("interrupted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    adopted_from_branch: meta
+                        .get("adopted_from")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    pending_approval: None,
+                });
+                entry.tool_name = tool_name;
+                entry.record.status = status;
+                if let Some(d) = meta.get("duration_ms").and_then(Value::as_u64) {
+                    entry.duration_ms = Some(d);
+                }
+                if let Some(e) = meta.get("elapsed_s").and_then(Value::as_u64) {
+                    entry.elapsed_s = Some(e as u32);
+                }
+            }
+            NodeKind::ToolResult => {
+                let Some(call_id) = node.call_node_id else {
+                    return;
+                };
+                let overlay = self.execs.entry(call_id).or_insert_with(|| ExecOverlay {
+                    record: ExecRecord {
+                        call_node_id: call_id,
+                        run_id: 0,
+                        class: ExecClass::Plugin,
+                        status: ExecStatus::Done,
+                        final_args: None,
+                        file_path: None,
+                        before_recipe: None,
+                        after_recipe: None,
+                        receipt_recipe: None,
+                    },
+                    tool_name: meta
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_owned(),
+                    duration_ms: None,
+                    elapsed_s: None,
+                    ui_details: json!({}),
+                    raw_output: String::new(),
+                    is_error: false,
+                    needs_approval: false,
+                    denial_reason: None,
+                    sandbox_blocked: None,
+                    sandbox_failure: None,
+                    interrupted: false,
+                    adopted_from_branch: None,
+                    pending_approval: None,
+                });
+                overlay.raw_output = node.body.clone();
+                overlay.is_error = meta
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                overlay.record.status = if meta.get("denial_reason").is_some()
+                    || meta.get("status").and_then(Value::as_str) == Some("denied")
+                {
+                    ExecStatus::Denied
+                } else if overlay.is_error {
+                    ExecStatus::Failed
+                } else {
+                    ExecStatus::Done
+                };
+                if let Some(ui) = meta.get("ui_details") {
+                    overlay.ui_details = ui.clone();
+                }
+                if let Some(d) = meta.get("duration_ms").and_then(Value::as_u64) {
+                    overlay.duration_ms = Some(d);
+                }
+                if let Some(branch) = meta.get("adopted_from").and_then(Value::as_str) {
+                    overlay.adopted_from_branch = Some(branch.to_owned());
+                }
+                if let Some(r) = meta.get("denial_reason").and_then(Value::as_str) {
+                    overlay.denial_reason = Some(r.to_owned());
+                }
+                if let Some(r) = meta.get("sandbox_blocked").and_then(Value::as_str) {
+                    overlay.sandbox_blocked = Some(r.to_owned());
+                }
+                if let Some(r) = meta.get("sandbox_failure").and_then(Value::as_str) {
+                    overlay.sandbox_failure = Some(r.to_owned());
+                }
+                if meta.get("interrupted").and_then(Value::as_bool).unwrap_or(false) {
+                    overlay.interrupted = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn slot_storage_key(slot: &ViewSlot) -> String {
+    match slot {
+        ViewSlot::SidebarLeft => "sidebar.left".to_owned(),
+        ViewSlot::SidebarRight => "sidebar.right".to_owned(),
+        ViewSlot::PanelBottom => "panel.bottom".to_owned(),
+        ViewSlot::ComposerDock => "composer.dock".to_owned(),
+        ViewSlot::StatusbarItems => "statusbar.items".to_owned(),
+        ViewSlot::TopbarItems => "topbar.items".to_owned(),
+        ViewSlot::StageMain => "stage.main".to_owned(),
+        ViewSlot::RenderNode { kind } => format!("render.node:{kind}"),
+        ViewSlot::RenderTool { name } => format!("render.tool:{name}"),
+        ViewSlot::ToolCardActions { name } => format!("tool.card.actions:{name}"),
+        ViewSlot::RenderBlob { ext } => format!("render.blob:{ext}"),
+    }
+}
+
+fn infer_exec_class(tool_name: &str) -> ExecClass {
+    match tool_name {
+        "read" => ExecClass::Read,
+        "edit" | "write" => ExecClass::FsWrite,
+        "bash" => ExecClass::Shell,
+        name if name.starts_with("mcp__") || name == "mcp" => ExecClass::Mcp,
+        _ => ExecClass::Plugin,
+    }
+}
+
+fn parse_exec_status(raw: Option<&str>) -> ExecStatus {
+    raw.and_then(ExecStatus::parse).unwrap_or(ExecStatus::Intent)
+}
+
+fn merge_json_object(target: &mut Value, patch: &Value) {
+    if let (Value::Object(dst), Value::Object(src)) = (target, patch) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_node(id: i64, parent_id: Option<i64>, kind: NodeKind, body: &str) -> Node {
+        Node {
+            id,
+            session_uid: "s1".to_owned(),
+            parent_id,
+            gen_id: Some(1),
+            kind,
+            call_node_id: None,
+            call_id: None,
+            body: body.to_owned(),
+            meta: None,
+            blobs: Vec::new(),
+            created_ms: id * 1000,
+        }
+    }
+
+    #[test]
+    fn epoch_fencing_drops_stale_deltas_and_checkout_is_zero_rerun() {
+        let mut st = ClientState::new(false);
+        st.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s1".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Fix fetch".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![
+                Branch {
+                    session_uid: "s1".to_owned(),
+                    id: "main".to_owned(),
+                    name: "main".to_owned(),
+                    head_node_id: Some(1),
+                    rev: 1,
+                    updated_ms: 1,
+                },
+                Branch {
+                    session_uid: "s1".to_owned(),
+                    id: "exp".to_owned(),
+                    name: "exp".to_owned(),
+                    head_node_id: Some(1),
+                    rev: 1,
+                    updated_ms: 1,
+                },
+            ],
+            nodes: vec![sample_node(1, None, NodeKind::User, "Hello")],
+            execs: Vec::new(),
+            last_seq: 1,
+            view_revision: 1,
+            plugins: Vec::new(),
+            models: vec!["qwen4".to_owned()],
+        });
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::ReasoningDelta {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 10,
+                epoch: 2,
+                delta: "thinking...".to_owned(),
+            },
+        });
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::TokenDelta {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 9,
+                epoch: 1,
+                delta: "STALE".to_owned(),
+            },
+        });
+        let run = st.active_runs.get("main");
+        assert_eq!(run.map(|r| r.streaming_text.as_str()), Some(""));
+        assert_eq!(run.map(|r| r.reasoning_collapsed), Some(false));
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 4,
+            event: ServerEvent::TokenDelta {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 10,
+                epoch: 2,
+                delta: "Done.".to_owned(),
+            },
+        });
+        let run = st.active_runs.get("main");
+        assert_eq!(run.map(|r| r.streaming_text.as_str()), Some("Done."));
+        assert_eq!(run.map(|r| r.reasoning_collapsed), Some(true));
+
+        let node_count_before = st.nodes.len();
+        let intent = st.checkout_branch("exp");
+        assert!(matches!(intent, Some(ClientIntent::CheckoutBranch { .. })));
+        assert_eq!(st.nodes.len(), node_count_before);
+        assert_eq!(st.active_branch_id(), Some("exp"));
+        assert!(st
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("Nothing was rerun")));
+    }
+
+    #[test]
+    fn tree_move_head_and_undo_preserve_nodes_and_emit_cas_expected_head() {
+        let mut st = ClientState::new(false);
+        st.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s1".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Tree".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s1".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: Some(3),
+                rev: 1,
+                updated_ms: 1,
+            }],
+            nodes: vec![
+                sample_node(1, None, NodeKind::User, "Turn 1"),
+                sample_node(2, Some(1), NodeKind::Assistant, "Reply 1"),
+                sample_node(3, Some(2), NodeKind::User, "Turn 2"),
+            ],
+            execs: Vec::new(),
+            last_seq: 1,
+            view_revision: 1,
+            plugins: Vec::new(),
+            models: Vec::new(),
+        });
+
+        let move_intent = st.move_active_head(1);
+        assert!(matches!(
+            move_intent,
+            Some(ClientIntent::MoveHead {
+                expected_head: Some(3),
+                target_node_id: 1,
+                ..
+            })
+        ));
+        assert_eq!(st.active_branch().and_then(|b| b.head_node_id), Some(1));
+        assert_eq!(st.nodes.len(), 3);
+
+        let undo_intent = st.undo_last_head_move();
+        assert!(matches!(
+            undo_intent,
+            Some(ClientIntent::MoveHead {
+                expected_head: Some(1),
+                target_node_id: 3,
+                ..
+            })
+        ));
+        assert_eq!(st.active_branch().and_then(|b| b.head_node_id), Some(3));
+    }
+
+    #[test]
+    fn load_snapshot_clears_transient_state_and_validates_plugin_views() {
+        let mut st = ClientState::new(false);
+        st.raw_toggles.insert(99);
+        st.set_local_value("inst", "k", json!(1));
+        st.undo_head_stack.push(HeadUndoEntry {
+            branch_id: "main".to_owned(),
+            previous_head_node_id: Some(1),
+            expected_current_head: Some(2),
+        });
+
+        let invalid_spec: ViewSpec = serde_json::from_value(json!({
+            "version": 1,
+            "slot": {"slot": "statusbar_items"},
+            "local": {},
+            "root": {"kind": "col", "children": []}
+        }))
+        .unwrap_or_else(|e| panic!("bad spec: {e}"));
+
+        st.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s2".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Session 2".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 2,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s2".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: None,
+                rev: 1,
+                updated_ms: 2,
+            }],
+            nodes: Vec::new(),
+            execs: Vec::new(),
+            last_seq: 0,
+            view_revision: 1,
+            plugins: vec![PluginRegistration {
+                plugin_id: "bad.bar".to_owned(),
+                content_hash: "abc1234".to_owned(),
+                origin: Origin::Project,
+                disabled: false,
+                views: vec![invalid_spec],
+            }],
+            models: Vec::new(),
+        });
+
+        assert!(st.raw_toggles.is_empty());
+        assert!(st.local_states.is_empty());
+        assert!(st.undo_head_stack.is_empty());
+        assert!(st.plugin_views.is_empty());
+        assert_eq!(st.boundary.summary().degraded, 1);
+    }
+
+    #[test]
+    fn node_committed_checks_parent_and_clears_reasoning_stream_and_fork_skips_existing() {
+        let mut st = ClientState::new(false);
+        st.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s1".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Consistency".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![
+                Branch {
+                    session_uid: "s1".to_owned(),
+                    id: "main".to_owned(),
+                    name: "main".to_owned(),
+                    head_node_id: Some(1),
+                    rev: 1,
+                    updated_ms: 1,
+                },
+                Branch {
+                    session_uid: "s1".to_owned(),
+                    id: "branch-1".to_owned(),
+                    name: "branch-1".to_owned(),
+                    head_node_id: Some(1),
+                    rev: 1,
+                    updated_ms: 1,
+                },
+            ],
+            nodes: vec![sample_node(1, None, NodeKind::User, "hi")],
+            execs: Vec::new(),
+            last_seq: 1,
+            view_revision: 1,
+            plugins: Vec::new(),
+            models: Vec::new(),
+        });
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::ReasoningDelta {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                epoch: 1,
+                delta: "draft thought".to_owned(),
+            },
+        });
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::NodeCommitted {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                node: sample_node(99, Some(777), NodeKind::Assistant, "other branch"),
+            },
+        });
+        assert_eq!(st.active_branch().and_then(|b| b.head_node_id), Some(1));
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 4,
+            event: ServerEvent::NodeCommitted {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                node: sample_node(2, Some(1), NodeKind::Reasoning, "committed thought"),
+            },
+        });
+        assert_eq!(st.active_branch().and_then(|b| b.head_node_id), Some(2));
+        assert_eq!(
+            st.active_runs.get("main").map(|r| r.streaming_reasoning.as_str()),
+            Some("")
+        );
+
+        let fork_intent = st.fork_at_node(1);
+        assert!(matches!(
+            fork_intent,
+            Some(ClientIntent::ForkBranch { ref new_branch_id, .. }) if new_branch_id == "branch-2"
+        ));
+        assert!(st.branches.contains_key("branch-1"));
+        assert!(st.branches.contains_key("branch-2"));
+    }
+
+    #[test]
+    fn handles_h0c_tool_call_updated_approval_usage_and_fenced_events() {
+        let mut st = ClientState::new(false);
+        st.load_path_snapshot(PathSnapshot {
+            addr: SessionAddr {
+                session: "s1".to_owned(),
+                branch: "main".to_owned(),
+            },
+            head: Some(1),
+            rev: 4,
+            nodes: vec![sample_node(1, None, NodeKind::Config, "model=qwen4")],
+            run: Some(PathRunView {
+                id: 7,
+                epoch: 2,
+                status: "running".to_owned(),
+            }),
+            approvals: Vec::new(),
+        });
+        assert_eq!(st.active_runs.get("main").map(|r| r.phase), Some(RunPhase::Running));
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::ApprovalRequested {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 7,
+                approval: ApprovalId {
+                    call_node_id: 10,
+                    fingerprint: "fp1".to_owned(),
+                },
+                tool: "bash".to_owned(),
+                args: json!({"command": "rm -rf /tmp/x"}),
+                principal: "agent".to_owned(),
+            },
+        });
+        assert_eq!(
+            st.execs.get(&10).map(|o| (o.record.status, o.needs_approval)),
+            Some((ExecStatus::Awaiting, true))
+        );
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::ToolCallUpdated {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 7,
+                call_node_id: 10,
+                tool: "bash".to_owned(),
+                status: ExecStatus::Denied,
+            },
+        });
+        assert_eq!(
+            st.execs.get(&10).map(|o| (o.record.status, o.is_error, o.needs_approval)),
+            Some((ExecStatus::Denied, true, false))
+        );
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 4,
+            event: ServerEvent::UsageUpdated {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                used: 1200,
+                size: Some(8192),
+            },
+        });
+        assert_eq!(st.usage, Some((1200, Some(8192))));
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 5,
+            event: ServerEvent::RunState {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 7,
+                epoch: 2,
+                phase: RunPhase::Fenced,
+            },
+        });
+        assert!(!st.active_runs.contains_key("main"));
+    }
+}

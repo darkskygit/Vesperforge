@@ -1,0 +1,1755 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+use vf_gpui::boundary::SlotDiagnostic;
+use vf_gpui::input::{CursorKind, HitRegion};
+use vf_gpui::layout::Rect;
+use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
+use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
+use vf_gpui::virtual_list::{VirtualItemMetrics, VirtualListState};
+use vf_harness_proto::events::RunPhase;
+use vf_harness_proto::tree::{ExecStatus, Node, NodeKind};
+
+use crate::state::{ClientState, ConnectionStatus, ExecOverlay, ParallelCallBranchStatus};
+use crate::view_renderer::{
+    ViewButtonAction, ViewRenderEnv, measure_view_spec, merge_local_defaults, render_view_spec,
+};
+
+#[derive(Clone, Debug)]
+enum TimelineItem {
+    User {
+        node: Node,
+        fork_info: Option<(usize, usize, Vec<i64>)>,
+    },
+    Reasoning {
+        id: String,
+        body: String,
+        streaming: bool,
+        open: bool,
+    },
+    Assistant {
+        id: String,
+        body: String,
+        streaming: bool,
+        interrupted: bool,
+        edited_original: Option<(i64, String)>,
+    },
+    ToolGroup {
+        id: String,
+        calls: Vec<ToolEntry>,
+        parallel: bool,
+    },
+    Divider {
+        id: String,
+        label: String,
+    },
+    RunFooter {
+        elapsed_s: u32,
+        tool_count: usize,
+        stopped: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ToolEntry {
+    call_node: Node,
+    overlay: Option<ExecOverlay>,
+    skipped: bool,
+    late_receipt_branch: Option<String>,
+    parallel_status: ParallelCallBranchStatus,
+    raw_on: bool,
+    local_state: Value,
+}
+
+/// Renders the virtualized `Host(Transcript)` panel inside `bounds` and returns real row metrics.
+#[allow(clippy::too_many_arguments)]
+pub fn render_transcript(
+    state: &mut ClientState,
+    vlist: &mut VirtualListState,
+    focused_node_id: Option<i64>,
+    bounds: Rect,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    measurer: &dyn TextMeasurer,
+    approval_open: bool,
+    action_sink: &mut Vec<ViewButtonAction>,
+    scene: &mut SceneBuilder,
+) -> (Vec<VirtualItemMetrics>, f32) {
+    let geom = theme.geometry().clone();
+    let u = geom.space_unit;
+    let col_w = (bounds.w - 8.0 * u).clamp(240.0, 860.0);
+    let col_x = bounds.x + ((bounds.w - col_w) * 0.5).max(0.0);
+
+    match &state.connection {
+        ConnectionStatus::LoadingHistory => {
+            render_loading_skeleton(col_x, bounds.y + 4.0 * u, col_w, theme, mode, scene);
+            return (Vec::new(), bounds.h);
+        }
+        ConnectionStatus::LoadError { message } => {
+            render_load_error(col_x, bounds.y + 6.0 * u, col_w, message, theme, mode, scene);
+            return (Vec::new(), bounds.h);
+        }
+        _ => {}
+    }
+
+    let mut top_offset = 0.0_f32;
+    if matches!(state.connection, ConnectionStatus::Reconnecting { .. }) {
+        let strip = Rect::new(bounds.x, bounds.y, bounds.w, 28.0);
+        scene.fill_rect(strip, theme.color(mode, "card"), 0.0);
+        scene.line(
+            strip.x,
+            strip.y + 27.0,
+            strip.x + strip.w,
+            strip.y + 27.0,
+            theme.color(mode, "status-warning"),
+            1.0,
+        );
+        let sm = type_metrics(geom.text_base, TypeStep::Sm);
+        scene.text(
+            strip.x + 4.0 * u,
+            strip.y + 5.0,
+            "Reconnecting. Events resume from where they stopped.",
+            theme.color(mode, "status-warning"),
+            sm.size,
+            sm.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some((strip.w - 8.0 * u).max(0.0)),
+        );
+        top_offset = 28.0;
+    }
+
+    let list_bounds = Rect::new(
+        bounds.x,
+        bounds.y + top_offset,
+        bounds.w,
+        (bounds.h - top_offset).max(0.0),
+    );
+    let items = build_timeline_items(state);
+
+    if items.is_empty() {
+        render_empty_session(col_x, list_bounds.y + 48.0, col_w, theme, mode, scene);
+        return (Vec::new(), list_bounds.h);
+    }
+
+    let mut metrics = Vec::with_capacity(items.len());
+    let mut item_heights = Vec::with_capacity(items.len());
+    for item in &items {
+        let h = measure_timeline_item(state, item, col_w, list_bounds.h, theme, measurer);
+        metrics.push(VirtualItemMetrics {
+            id: timeline_item_id(item),
+            height: h + 2.0 * u,
+        });
+        item_heights.push(h);
+    }
+
+    let win = vlist.visible_window(&metrics, list_bounds.h, 80.0);
+    scene.push_clip(list_bounds);
+
+    for idx in win.start_idx..win.end_idx {
+        let Some(item) = items.get(idx) else {
+            continue;
+        };
+        let Some(&top_abs) = win.item_tops.get(idx) else {
+            continue;
+        };
+        let h = item_heights.get(idx).copied().unwrap_or(40.0);
+        let y = list_bounds.y + (top_abs - win.scroll_y);
+        let item_rect = Rect::new(col_x, y, col_w, h);
+        render_timeline_item(
+            state,
+            item,
+            focused_node_id,
+            item_rect,
+            list_bounds.h,
+            theme,
+            mode,
+            measurer,
+            approval_open,
+            action_sink,
+            scene,
+        );
+    }
+
+    scene.pop_clip();
+
+    if win.show_jump_to_latest {
+        let pill_w = 144.0;
+        let pill = Rect::new(
+            col_x + (col_w - pill_w) * 0.5,
+            list_bounds.y + list_bounds.h - 36.0,
+            pill_w,
+            26.0,
+        );
+        scene.fill_rect(pill, theme.color(mode, "secondary"), 13.0);
+        scene.stroke_rect(pill, theme.color(mode, "border"), 1.0, 13.0, false);
+        let sm = type_metrics(geom.text_base, TypeStep::Sm);
+        scene.text(
+            pill.x + 14.0,
+            pill.y + 4.0,
+            "Jump to latest  v",
+            theme.color(mode, "secondary-foreground"),
+            sm.size,
+            sm.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(pill_w - 20.0),
+        );
+        scene.push_hit(HitRegion {
+            id: "transcript:jump_latest".to_owned(),
+            rect: pill,
+            cursor: CursorKind::Pointer,
+            action: "transcript:jump_latest".to_owned(),
+            payload: String::new(),
+        });
+    }
+
+    (metrics, list_bounds.h)
+}
+
+fn timeline_item_id(item: &TimelineItem) -> String {
+    match item {
+        TimelineItem::User { node, .. } => format!("u-{}", node.id),
+        TimelineItem::Reasoning { id, .. }
+        | TimelineItem::Assistant { id, .. }
+        | TimelineItem::ToolGroup { id, .. }
+        | TimelineItem::Divider { id, .. } => id.clone(),
+        TimelineItem::RunFooter { .. } => "run-footer".to_owned(),
+    }
+}
+
+fn build_timeline_items(state: &ClientState) -> Vec<TimelineItem> {
+    let path = state.active_branch_path();
+    let mut out = Vec::new();
+    let mut seen_results = BTreeMap::<i64, &Node>::new();
+    for node in &path {
+        if matches!(node.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
+            && let Some(call_id) = node.call_node_id
+        {
+            seen_results.insert(call_id, *node);
+        }
+    }
+
+    let mut consumed_calls = BTreeSet::<i64>::new();
+    let mut idx = 0_usize;
+    while idx < path.len() {
+        let Some(&node) = path.get(idx) else {
+            break;
+        };
+        match node.kind {
+            NodeKind::System => {}
+            NodeKind::User => {
+                let fork_info = state.inline_fork_info(node.id);
+                out.push(TimelineItem::User {
+                    node: node.clone(),
+                    fork_info,
+                });
+            }
+            NodeKind::Reasoning => {
+                let open = state
+                    .reasoning_expand_overrides
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or(false);
+                out.push(TimelineItem::Reasoning {
+                    id: format!("reason-{}", node.id),
+                    body: node.body.clone(),
+                    streaming: false,
+                    open,
+                });
+            }
+            NodeKind::Assistant => {
+                let interrupted = node
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("interrupted"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let orig = node
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("original_body"))
+                    .and_then(Value::as_str)
+                    .map(|s| (node.id, s.to_owned()));
+                out.push(TimelineItem::Assistant {
+                    id: format!("asst-{}", node.id),
+                    body: node.body.clone(),
+                    streaming: false,
+                    interrupted,
+                    edited_original: orig,
+                });
+            }
+            NodeKind::ToolCall => {
+                if consumed_calls.contains(&node.id) {
+                    idx += 1;
+                    continue;
+                }
+                let gen_id = node.gen_id;
+                let mut entries = Vec::new();
+                for &cand in path.iter().skip(idx) {
+                    if cand.kind == NodeKind::ToolCall
+                        && gen_id.is_some()
+                        && cand.gen_id == gen_id
+                        && !consumed_calls.contains(&cand.id)
+                    {
+                        consumed_calls.insert(cand.id);
+                        entries.push(build_tool_entry(state, cand, &seen_results));
+                    } else if cand.kind == NodeKind::User || cand.kind == NodeKind::Assistant {
+                        break;
+                    }
+                }
+                if entries.is_empty() {
+                    consumed_calls.insert(node.id);
+                    entries.push(build_tool_entry(state, node, &seen_results));
+                }
+                let parallel = entries.len() > 1;
+                out.push(TimelineItem::ToolGroup {
+                    id: format!("tg-{}", node.id),
+                    calls: entries,
+                    parallel,
+                });
+            }
+            NodeKind::ToolResult | NodeKind::SkippedToolResult => {}
+            NodeKind::Compaction | NodeKind::Summary => {
+                out.push(TimelineItem::Divider {
+                    id: format!("div-{}", node.id),
+                    label: if node.body.is_empty() {
+                        "Compacted earlier nodes".to_owned()
+                    } else {
+                        format!("Compacted: {}", truncate_middle(&node.body, 56))
+                    },
+                });
+            }
+            NodeKind::PluginStatePatch => {
+                let label = node
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("summary").and_then(Value::as_str))
+                    .unwrap_or("Context updated")
+                    .to_owned();
+                out.push(TimelineItem::Divider {
+                    id: format!("patch-{}", node.id),
+                    label,
+                });
+            }
+            NodeKind::Config => {
+                let label = if node.body.is_empty() {
+                    "Context config updated".to_owned()
+                } else {
+                    format!("Config: {}", truncate_middle(&node.body, 56))
+                };
+                out.push(TimelineItem::Divider {
+                    id: format!("cfg-{}", node.id),
+                    label,
+                });
+            }
+            NodeKind::Inject => {
+                let label = if node.body.is_empty() {
+                    "Context injected".to_owned()
+                } else {
+                    format!("Injected: {}", truncate_middle(&node.body, 56))
+                };
+                out.push(TimelineItem::Divider {
+                    id: format!("inj-{}", node.id),
+                    label,
+                });
+            }
+            NodeKind::Override => {
+                let label = if node.body.is_empty() {
+                    "Override applied".to_owned()
+                } else {
+                    format!("Override: {}", truncate_middle(&node.body, 56))
+                };
+                out.push(TimelineItem::Divider {
+                    id: format!("ovr-{}", node.id),
+                    label,
+                });
+            }
+        }
+        idx += 1;
+    }
+
+    if let Some(bid) = state.active_branch_id()
+        && let Some(run) = state.active_runs.get(bid)
+    {
+        if !run.streaming_reasoning.is_empty() {
+            out.push(TimelineItem::Reasoning {
+                id: format!("stream-reason-{}", run.run_id),
+                body: run.streaming_reasoning.clone(),
+                streaming: run.phase == RunPhase::Running,
+                open: !run.reasoning_collapsed,
+            });
+        }
+        if !run.streaming_text.is_empty() {
+            out.push(TimelineItem::Assistant {
+                id: format!("stream-text-{}", run.run_id),
+                body: run.streaming_text.clone(),
+                streaming: run.phase == RunPhase::Running,
+                interrupted: run.phase == RunPhase::Interrupted,
+                edited_original: None,
+            });
+        }
+        if matches!(
+            run.phase,
+            RunPhase::Running | RunPhase::Aborted | RunPhase::Interrupted
+        ) {
+            out.push(TimelineItem::RunFooter {
+                elapsed_s: run.elapsed_s,
+                tool_count: run.active_tool_count,
+                stopped: run.phase != RunPhase::Running,
+            });
+        }
+    }
+
+    out
+}
+
+fn build_tool_entry(
+    state: &ClientState,
+    call_node: &Node,
+    seen_results: &BTreeMap<i64, &Node>,
+) -> ToolEntry {
+    let overlay = state.execs.get(&call_node.id).cloned();
+    let res_node = seen_results.get(&call_node.id).copied();
+    let skipped = res_node.is_some_and(|n| n.kind == NodeKind::SkippedToolResult);
+    let late_receipt_branch = if skipped {
+        state.late_receipt_branch(call_node.id)
+    } else {
+        None
+    };
+    let parallel_status = state.parallel_call_status(call_node.id);
+    let raw_on = state.raw_toggles.contains(&call_node.id);
+    let instance_key = format!("tool-{}", call_node.id);
+    let mut local_state = state
+        .local_states
+        .get(&instance_key)
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    if let Some(ov) = &overlay
+        && ov.tool_name == "bash"
+        && local_state.get("stream").is_none()
+    {
+        let has_stderr = ov
+            .ui_details
+            .get("has_stderr")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ok = ov
+            .ui_details
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if has_stderr && !ok && let Value::Object(map) = &mut local_state {
+            map.insert("stream".to_owned(), json!("stderr"));
+        }
+    }
+
+    ToolEntry {
+        call_node: call_node.clone(),
+        overlay,
+        skipped,
+        late_receipt_branch,
+        parallel_status,
+        raw_on,
+        local_state,
+    }
+}
+
+fn measure_timeline_item(
+    state: &ClientState,
+    item: &TimelineItem,
+    width: f32,
+    slot_height: f32,
+    theme: &ThemeTokenStore,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    let geom = theme.geometry();
+    let u = geom.space_unit;
+    let base = type_metrics(geom.text_base, TypeStep::Base);
+    let sm = type_metrics(geom.text_base, TypeStep::Sm);
+
+    match item {
+        TimelineItem::User { node, .. } => {
+            let lines = measurer.wrap_lines(&node.body, (width - 4.0 * u).max(80.0), base.size, false);
+            24.0 + (lines.len().max(1) as f32) * base.line_height + 2.0 * u
+        }
+        TimelineItem::Reasoning { body, open, .. } => {
+            if *open {
+                let lines = measurer.wrap_lines(body, (width - 6.0 * u).max(80.0), sm.size, false);
+                26.0 + (lines.len().clamp(1, 6) as f32) * sm.line_height + u
+            } else {
+                26.0
+            }
+        }
+        TimelineItem::Assistant { body, .. } => {
+            let lines = measurer.wrap_lines(body, width, base.size, false);
+            (lines.len().max(1) as f32) * base.line_height + 2.0 * u
+        }
+        TimelineItem::ToolGroup { calls, parallel, .. } => {
+            let header_h = if *parallel { 28.0 } else { 0.0 };
+            let mut total = header_h;
+            for entry in calls {
+                total += measure_tool_entry(state, entry, width - 2.0 * u, slot_height, theme, measurer) + u;
+            }
+            total + u
+        }
+        TimelineItem::Divider { .. } => 24.0,
+        TimelineItem::RunFooter { .. } => 28.0,
+    }
+}
+
+fn measure_tool_entry(
+    state: &ClientState,
+    entry: &ToolEntry,
+    width: f32,
+    slot_height: f32,
+    theme: &ThemeTokenStore,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    let header_h = 32.0;
+    let u = theme.geometry().space_unit;
+    let body_w = (width - 6.0 * u).max(80.0);
+
+    if entry.skipped {
+        return header_h + if entry.late_receipt_branch.is_some() { 48.0 } else { 28.0 };
+    }
+    if !matches!(entry.parallel_status, ParallelCallBranchStatus::SettledOnActive) {
+        return header_h + 64.0;
+    }
+
+    let collapsed = state
+        .card_expand_overrides
+        .get(&entry.call_node.id)
+        .copied()
+        .unwrap_or(false);
+    if collapsed {
+        return header_h;
+    }
+
+    let body_h = if entry.raw_on {
+        let raw_lines = entry
+            .overlay
+            .as_ref()
+            .map_or(1, |o| o.raw_output.lines().count().clamp(1, 16));
+        (raw_lines as f32) * 18.0 + 4.0 * u
+    } else if let Some(ov) = &entry.overlay
+        && let Some(reg) = state.resolve_tool_card_spec(&ov.tool_name)
+    {
+        measure_view_spec(
+            &reg.spec,
+            &ov.ui_details,
+            &entry.local_state,
+            reg.origin,
+            theme,
+            measurer,
+            (body_w, slot_height),
+        )
+        .unwrap_or(72.0)
+    } else {
+        56.0
+    };
+
+    let unknown_extra = if entry
+        .overlay
+        .as_ref()
+        .is_some_and(|o| o.record.status == ExecStatus::Unknown)
+    {
+        40.0
+    } else {
+        0.0
+    };
+    header_h + body_h + 4.0 * u + unknown_extra
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_timeline_item(
+    state: &mut ClientState,
+    item: &TimelineItem,
+    focused_node_id: Option<i64>,
+    bounds: Rect,
+    slot_height: f32,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    measurer: &dyn TextMeasurer,
+    approval_open: bool,
+    action_sink: &mut Vec<ViewButtonAction>,
+    scene: &mut SceneBuilder,
+) {
+    let geom = theme.geometry().clone();
+    let u = geom.space_unit;
+    let base = type_metrics(geom.text_base, TypeStep::Base);
+    let sm = type_metrics(geom.text_base, TypeStep::Sm);
+    let xs = type_metrics(geom.text_base, TypeStep::Xs);
+
+    match item {
+        TimelineItem::User { node, fork_info } => {
+            if focused_node_id == Some(node.id) {
+                scene.stroke_rect(bounds, theme.color(mode, "ring"), 1.0, geom.radius, false);
+            }
+            scene.text(
+                bounds.x,
+                bounds.y,
+                "You",
+                theme.color(mode, "muted-foreground"),
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Semibold,
+                false,
+                Some(64.0),
+            );
+            if let Some((pos, total, _)) = fork_info {
+                let pointer_label = format!("< {pos} / {total} >");
+                let px = bounds.x + bounds.w - 160.0;
+                scene.text(
+                    px,
+                    bounds.y,
+                    pointer_label,
+                    theme.color(mode, "tree-branch-active"),
+                    xs.size,
+                    xs.line_height,
+                    true,
+                    FontWeight::Medium,
+                    false,
+                    Some(96.0),
+                );
+                scene.push_hit(HitRegion {
+                    id: format!("fork_prev:{}", node.id),
+                    rect: Rect::new(px, bounds.y, 32.0, 20.0),
+                    cursor: CursorKind::Pointer,
+                    action: "transcript:fork_prev".to_owned(),
+                    payload: node.id.to_string(),
+                });
+                scene.push_hit(HitRegion {
+                    id: format!("fork_next:{}", node.id),
+                    rect: Rect::new(px + 64.0, bounds.y, 32.0, 20.0),
+                    cursor: CursorKind::Pointer,
+                    action: "transcript:fork_next".to_owned(),
+                    payload: node.id.to_string(),
+                });
+            }
+            let lines = measurer.wrap_lines(&node.body, bounds.w, base.size, false);
+            for (idx, line) in lines.iter().enumerate() {
+                scene.text(
+                    bounds.x,
+                    bounds.y + 22.0 + (idx as f32) * base.line_height,
+                    line,
+                    theme.color(mode, "foreground"),
+                    base.size,
+                    base.line_height,
+                    false,
+                    FontWeight::Regular,
+                    false,
+                    Some(bounds.w),
+                );
+            }
+        }
+        TimelineItem::Reasoning {
+            id,
+            body,
+            streaming,
+            open,
+        } => {
+            let hdr = if *streaming {
+                "~ Thinking (streaming)"
+            } else if *open {
+                "v Thinking"
+            } else {
+                "> Thinking"
+            };
+            scene.text(
+                bounds.x,
+                bounds.y + 2.0,
+                hdr,
+                theme.color(mode, "muted-foreground"),
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Medium,
+                *streaming,
+                Some(bounds.w),
+            );
+            scene.push_hit(HitRegion {
+                id: format!("reason_toggle:{id}"),
+                rect: Rect::new(bounds.x, bounds.y, bounds.w, 24.0),
+                cursor: CursorKind::Pointer,
+                action: "transcript:toggle_reasoning".to_owned(),
+                payload: id.clone(),
+            });
+            if *open {
+                let lines = measurer.wrap_lines(body, (bounds.w - 4.0 * u).max(60.0), sm.size, false);
+                let tail_skip = if *streaming {
+                    lines.len().saturating_sub(3)
+                } else {
+                    0
+                };
+                for (idx, line) in lines.iter().skip(tail_skip).take(6).enumerate() {
+                    scene.text(
+                        bounds.x + 3.0 * u,
+                        bounds.y + 24.0 + (idx as f32) * sm.line_height,
+                        line,
+                        theme.color(mode, "muted-foreground"),
+                        sm.size,
+                        sm.line_height,
+                        false,
+                        FontWeight::Regular,
+                        true,
+                        Some((bounds.w - 4.0 * u).max(60.0)),
+                    );
+                }
+            }
+        }
+        TimelineItem::Assistant {
+            body,
+            streaming,
+            interrupted,
+            edited_original,
+            ..
+        } => {
+            let mut text_to_draw = body.clone();
+            if *streaming {
+                text_to_draw.push('|');
+            }
+            let lines = measurer.wrap_lines(&text_to_draw, bounds.w, base.size, false);
+            for (idx, line) in lines.iter().enumerate() {
+                scene.text(
+                    bounds.x,
+                    bounds.y + (idx as f32) * base.line_height,
+                    line,
+                    theme.color(mode, "foreground"),
+                    base.size,
+                    base.line_height,
+                    false,
+                    FontWeight::Regular,
+                    false,
+                    Some(bounds.w),
+                );
+            }
+            if *interrupted {
+                scene.text(
+                    bounds.x,
+                    bounds.y + bounds.h - 18.0,
+                    "Interrupted",
+                    theme.color(mode, "status-warning"),
+                    xs.size,
+                    xs.line_height,
+                    false,
+                    FontWeight::Medium,
+                    false,
+                    Some(100.0),
+                );
+            }
+            if let Some((nid, orig_text)) = edited_original {
+                let show_orig = state.show_original_overrides.contains(nid);
+                let label = if show_orig {
+                    format!("Original: {}", truncate_middle(orig_text, 48))
+                } else {
+                    "Edited by you  [Show original]".to_owned()
+                };
+                let rect = Rect::new(bounds.x, bounds.y + bounds.h - 18.0, 260.0, 18.0);
+                scene.text(
+                    rect.x,
+                    rect.y,
+                    label,
+                    theme.color(mode, "muted-foreground"),
+                    xs.size,
+                    xs.line_height,
+                    false,
+                    FontWeight::Medium,
+                    false,
+                    Some(rect.w),
+                );
+                scene.push_hit(HitRegion {
+                    id: format!("show_orig:{nid}"),
+                    rect,
+                    cursor: CursorKind::Pointer,
+                    action: "transcript:toggle_original".to_owned(),
+                    payload: nid.to_string(),
+                });
+            }
+        }
+        TimelineItem::ToolGroup { calls, parallel, .. } => {
+            let mut cy = bounds.y;
+            if *parallel {
+                scene.stroke_rect(bounds, theme.color(mode, "border"), 1.0, geom.radius, false);
+                scene.text(
+                    bounds.x + 3.0 * u,
+                    cy + 5.0,
+                    format!("Tool calls  {} parallel", calls.len()),
+                    theme.color(mode, "muted-foreground"),
+                    sm.size,
+                    sm.line_height,
+                    false,
+                    FontWeight::Medium,
+                    false,
+                    Some(bounds.w - 6.0 * u),
+                );
+                cy += 26.0;
+            }
+            for entry in calls {
+                let eh = measure_tool_entry(state, entry, bounds.w - 2.0 * u, slot_height, theme, measurer);
+                let card_rect = Rect::new(
+                    bounds.x + if *parallel { u } else { 0.0 },
+                    cy,
+                    bounds.w - if *parallel { 2.0 * u } else { 0.0 },
+                    eh,
+                );
+                render_tool_card(
+                    state,
+                    entry,
+                    focused_node_id == Some(entry.call_node.id),
+                    card_rect,
+                    slot_height,
+                    theme,
+                    mode,
+                    measurer,
+                    approval_open,
+                    action_sink,
+                    scene,
+                );
+                cy += eh + u;
+            }
+        }
+        TimelineItem::Divider { label, .. } => {
+            scene.line(
+                bounds.x,
+                bounds.y + 12.0,
+                bounds.x + bounds.w,
+                bounds.y + 12.0,
+                theme.color(mode, "border"),
+                1.0,
+            );
+            scene.fill_rect(
+                Rect::new(bounds.x + 12.0, bounds.y + 2.0, measurer.measure_width(label, xs.size, false) + 12.0, 18.0),
+                theme.color(mode, "background"),
+                0.0,
+            );
+            scene.text(
+                bounds.x + 18.0,
+                bounds.y + 3.0,
+                label,
+                theme.color(mode, "muted-foreground"),
+                xs.size,
+                xs.line_height,
+                false,
+                FontWeight::Regular,
+                false,
+                Some((bounds.w - 36.0).max(0.0)),
+            );
+        }
+        TimelineItem::RunFooter {
+            elapsed_s,
+            tool_count,
+            stopped,
+        } => {
+            let (msg, col) = if *stopped {
+                (
+                    "Stopped. Partial text kept.".to_owned(),
+                    theme.color(mode, "status-warning"),
+                )
+            } else {
+                (
+                    format!("(~) Running  {elapsed_s} s  {tool_count} tools   Esc to stop"),
+                    theme.color(mode, "status-running"),
+                )
+            };
+            scene.text(
+                bounds.x,
+                bounds.y + 4.0,
+                msg,
+                col,
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                Some(bounds.w),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_card(
+    state: &mut ClientState,
+    entry: &ToolEntry,
+    focused: bool,
+    bounds: Rect,
+    slot_height: f32,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    measurer: &dyn TextMeasurer,
+    approval_open: bool,
+    action_sink: &mut Vec<ViewButtonAction>,
+    scene: &mut SceneBuilder,
+) {
+    let geom = theme.geometry().clone();
+    let u = geom.space_unit;
+    let sm = type_metrics(geom.text_base, TypeStep::Sm);
+    let xs = type_metrics(geom.text_base, TypeStep::Xs);
+    let code_tm = type_metrics(geom.text_base, TypeStep::Code);
+
+    scene.fill_rect(bounds, theme.color(mode, "card"), geom.radius);
+    let outline_col = if focused {
+        theme.color(mode, "ring")
+    } else {
+        theme.color(mode, "border")
+    };
+    scene.stroke_rect(bounds, outline_col, 1.0, geom.radius, false);
+
+    let capsule = host_status_capsule(entry, theme, mode);
+    if capsule.left_rule {
+        scene.fill_rect(
+            Rect::new(bounds.x, bounds.y + 2.0, 2.0, (bounds.h - 4.0).max(0.0)),
+            capsule.color,
+            0.0,
+        );
+    }
+
+    let hdr = Rect::new(bounds.x, bounds.y, bounds.w, 32.0);
+    scene.line(
+        hdr.x + 2.0,
+        hdr.y + 31.0,
+        hdr.x + hdr.w - 2.0,
+        hdr.y + 31.0,
+        theme.color(mode, "border"),
+        1.0,
+    );
+
+    let tool_name = entry
+        .overlay
+        .as_ref()
+        .map_or("tool", |o| o.tool_name.as_str());
+    let arg_summary = primary_arg_summary(entry);
+    let hdr_left = format!("{tool_name}  {}", truncate_middle(&arg_summary, 38));
+    scene.text(
+        hdr.x + 3.0 * u,
+        hdr.y + 7.0,
+        hdr_left,
+        theme.color(mode, "card-foreground"),
+        sm.size,
+        sm.line_height,
+        true,
+        FontWeight::Medium,
+        false,
+        Some((hdr.w - 260.0).max(80.0)),
+    );
+
+    let raw_w = 46.0;
+    let raw_rect = Rect::new(hdr.x + hdr.w - raw_w - 2.0 * u, hdr.y + 6.0, raw_w, 20.0);
+    if entry.raw_on {
+        scene.fill_rect(raw_rect, theme.color(mode, "accent"), geom.radius_sm());
+    }
+    scene.stroke_rect(
+        raw_rect,
+        theme.color(mode, "border"),
+        1.0,
+        geom.radius_sm(),
+        false,
+    );
+    scene.text(
+        raw_rect.x + 6.0,
+        raw_rect.y + 2.0,
+        "Raw",
+        theme.color(mode, "muted-foreground"),
+        xs.size,
+        xs.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some(raw_w - 8.0),
+    );
+    scene.push_hit(HitRegion {
+        id: format!("card:raw:{}", entry.call_node.id),
+        rect: raw_rect,
+        cursor: CursorKind::Pointer,
+        action: "card:toggle_raw".to_owned(),
+        payload: entry.call_node.id.to_string(),
+    });
+
+    let cap_w = (measurer.measure_width(&capsule.text, xs.size, false) + 4.0 * u).max(68.0);
+    let cap_rect = Rect::new(raw_rect.x - cap_w - 2.0 * u, hdr.y + 6.0, cap_w, 20.0);
+    scene.fill_rect(cap_rect, theme.color(mode, "card"), 10.0);
+    scene.stroke_rect(cap_rect, capsule.color, 1.0, 10.0, capsule.dashed);
+    scene.text(
+        cap_rect.x + 2.0 * u,
+        cap_rect.y + 2.0,
+        capsule.text,
+        capsule.color,
+        xs.size,
+        xs.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some(cap_w - 2.0 * u),
+    );
+
+    if let Some(actions_spec) = state.builtins.tool_actions(tool_name).cloned()
+        && let Some(ov) = &entry.overlay
+    {
+        let act_rect = Rect::new(cap_rect.x - 104.0, hdr.y + 4.0, 96.0, 24.0);
+        let act_instance_id = format!("act-{}", entry.call_node.id);
+        let mut act_env = ViewRenderEnv {
+            instance_id: &act_instance_id,
+            origin: actions_spec.origin,
+            doc: &ov.ui_details,
+            local: &entry.local_state,
+            theme,
+            mode,
+            measurer,
+            slot_height: 24.0,
+            approval_open,
+            action_sink,
+        };
+        let _ = render_view_spec(&actions_spec.spec, act_rect, &mut act_env, scene);
+    }
+
+    let body_rect = Rect::new(
+        bounds.x + 3.0 * u,
+        bounds.y + 32.0 + 2.0 * u,
+        (bounds.w - 6.0 * u).max(40.0),
+        (bounds.h - 32.0 - 4.0 * u).max(20.0),
+    );
+
+    if entry.skipped {
+        scene.text(
+            body_rect.x,
+            body_rect.y,
+            "Skipped: the user branched before execution.",
+            theme.color(mode, "status-skipped"),
+            sm.size,
+            sm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            Some(body_rect.w),
+        );
+        if let Some(other_branch) = &entry.late_receipt_branch {
+            let line = format!(
+                "A result arrived on {other_branch} after this branch skipped it. [View on {other_branch}]"
+            );
+            let link_rect = Rect::new(body_rect.x, body_rect.y + 20.0, body_rect.w, 18.0);
+            scene.text(
+                link_rect.x,
+                link_rect.y,
+                line,
+                theme.color(mode, "muted-foreground"),
+                xs.size,
+                xs.line_height,
+                false,
+                FontWeight::Regular,
+                false,
+                Some(link_rect.w),
+            );
+            scene.push_hit(HitRegion {
+                id: format!("card:view_branch:{}", entry.call_node.id),
+                rect: link_rect,
+                cursor: CursorKind::Pointer,
+                action: "tree:checkout_by_name".to_owned(),
+                payload: other_branch.clone(),
+            });
+        }
+        return;
+    }
+
+    if !matches!(entry.parallel_status, ParallelCallBranchStatus::SettledOnActive) {
+        render_unsettled_parallel_body(entry, body_rect, theme, mode, scene);
+        return;
+    }
+
+    if entry.raw_on {
+        let raw = entry
+            .overlay
+            .as_ref()
+            .map_or("(no raw output)", |o| o.raw_output.as_str());
+        scene.fill_rect(body_rect, theme.color(mode, "code-background"), geom.radius);
+        for (idx, line) in raw.lines().take(16).enumerate() {
+            scene.text(
+                body_rect.x + 2.0 * u,
+                body_rect.y + u + (idx as f32) * code_tm.line_height,
+                line,
+                theme.color(mode, "code-foreground"),
+                code_tm.size,
+                code_tm.line_height,
+                true,
+                FontWeight::Regular,
+                false,
+                Some((body_rect.w - 4.0 * u).max(0.0)),
+            );
+        }
+        return;
+    }
+
+    if let Some(ov) = &entry.overlay
+        && let Some(reg) = state.resolve_tool_card_spec(&ov.tool_name).cloned()
+    {
+        let instance_id = format!("tool-{}", entry.call_node.id);
+        let merged_local = merge_local_defaults(&reg.spec.local, &entry.local_state);
+        let mut env = ViewRenderEnv {
+            instance_id: &instance_id,
+            origin: reg.origin,
+            doc: &ov.ui_details,
+            local: &merged_local,
+            theme,
+            mode,
+            measurer,
+            slot_height,
+            approval_open,
+            action_sink,
+        };
+        if let Err(diag) = render_view_spec(&reg.spec, body_rect, &mut env, scene) {
+            render_slot_fallback(state, &reg.plugin_id, &reg.content_hash, diag, ov, body_rect, theme, mode, scene);
+        }
+        if ov.record.status == ExecStatus::Unknown {
+            let fy = body_rect.y + body_rect.h - 28.0;
+            scene.text(
+                body_rect.x,
+                fy,
+                "This call may have run before the restart. Check its effects.",
+                theme.color(mode, "status-warning"),
+                xs.size,
+                xs.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                Some((body_rect.w - 190.0).max(80.0)),
+            );
+            let done_rect = Rect::new(body_rect.x + body_rect.w - 180.0, fy - 2.0, 88.0, 22.0);
+            let rerun_rect = Rect::new(body_rect.x + body_rect.w - 86.0, fy - 2.0, 82.0, 22.0);
+            scene.stroke_rect(done_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
+            scene.text(done_rect.x + 6.0, done_rect.y + 3.0, "Mark as done", theme.color(mode, "foreground"), xs.size, xs.line_height, false, FontWeight::Medium, false, None);
+            scene.push_hit(HitRegion {
+                id: format!("exec:mark_done:{}", entry.call_node.id),
+                rect: done_rect,
+                cursor: CursorKind::Pointer,
+                action: "exec:mark_done".to_owned(),
+                payload: entry.call_node.id.to_string(),
+            });
+            scene.stroke_rect(rerun_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
+            scene.text(rerun_rect.x + 8.0, rerun_rect.y + 3.0, "Run again", theme.color(mode, "foreground"), xs.size, xs.line_height, false, FontWeight::Medium, false, None);
+            scene.push_hit(HitRegion {
+                id: format!("exec:run_again:{}", entry.call_node.id),
+                rect: rerun_rect,
+                cursor: CursorKind::Pointer,
+                action: "exec:run_again".to_owned(),
+                payload: entry.call_node.id.to_string(),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_slot_fallback(
+    state: &mut ClientState,
+    plugin_id: &str,
+    content_hash: &str,
+    diag: SlotDiagnostic,
+    ov: &ExecOverlay,
+    body_rect: Rect,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    scene: &mut SceneBuilder,
+) {
+    let u = theme.geometry().space_unit;
+    let xs = type_metrics(theme.geometry().text_base, TypeStep::Xs);
+    let sm = type_metrics(theme.geometry().text_base, TypeStep::Sm);
+
+    state.record_slot_failure(plugin_id, content_hash, diag.clone());
+
+    let strip = Rect::new(body_rect.x, body_rect.y, body_rect.w, 24.0);
+    scene.fill_rect(strip, theme.color(mode, "card"), 0.0);
+    scene.fill_rect(
+        Rect::new(strip.x, strip.y, 2.0, strip.h),
+        theme.color(mode, "status-warning"),
+        0.0,
+    );
+    scene.text(
+        strip.x + 2.0 * u,
+        strip.y + 4.0,
+        format!(
+            "! {plugin_id} view failed ({}). Showing the default card.",
+            diag.code
+        ),
+        theme.color(mode, "status-warning"),
+        xs.size,
+        xs.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some((strip.w - 4.0 * u).max(0.0)),
+    );
+    scene.text(
+        body_rect.x,
+        body_rect.y + 28.0,
+        truncate_middle(&ov.raw_output, 160),
+        theme.color(mode, "muted-foreground"),
+        sm.size,
+        sm.line_height,
+        true,
+        FontWeight::Regular,
+        false,
+        Some(body_rect.w),
+    );
+}
+
+fn render_unsettled_parallel_body(
+    entry: &ToolEntry,
+    bounds: Rect,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    scene: &mut SceneBuilder,
+) {
+    let sm = type_metrics(theme.geometry().text_base, TypeStep::Sm);
+    let xs = type_metrics(theme.geometry().text_base, TypeStep::Xs);
+    let r = theme.geometry().radius_sm();
+    match &entry.parallel_status {
+        ParallelCallBranchStatus::ResultReadyOnOther {
+            branch_name,
+            duration_ms,
+        } => {
+            let dur = duration_ms.map_or(String::new(), |ms| format!(", done in {:.1} s", ms as f64 / 1000.0));
+            scene.text(
+                bounds.x,
+                bounds.y,
+                format!("Result ready on {branch_name}{dur}. If you send a message now, this call is recorded as Skipped."),
+                theme.color(mode, "foreground"),
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Regular,
+                false,
+                Some(bounds.w),
+            );
+            let adopt_rect = Rect::new(bounds.x, bounds.y + 24.0, 108.0, 22.0);
+            scene.fill_rect(adopt_rect, theme.color(mode, "primary"), r);
+            scene.text(
+                adopt_rect.x + 10.0,
+                adopt_rect.y + 3.0,
+                "Adopt result",
+                theme.color(mode, "primary-foreground"),
+                xs.size,
+                xs.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                None,
+            );
+            scene.push_hit(HitRegion {
+                id: format!("parallel:adopt:{}", entry.call_node.id),
+                rect: adopt_rect,
+                cursor: CursorKind::Pointer,
+                action: "parallel:adopt".to_owned(),
+                payload: serde_json::json!({
+                    "call_node_id": entry.call_node.id,
+                    "source_branch": branch_name,
+                })
+                .to_string(),
+            });
+
+            let run_rect = Rect::new(bounds.x + 116.0, bounds.y + 24.0, 84.0, 22.0);
+            scene.stroke_rect(run_rect, theme.color(mode, "border"), 1.0, r, false);
+            scene.text(
+                run_rect.x + 12.0,
+                run_rect.y + 3.0,
+                "Run here",
+                theme.color(mode, "foreground"),
+                xs.size,
+                xs.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                None,
+            );
+            scene.push_hit(HitRegion {
+                id: format!("parallel:run_here:{}", entry.call_node.id),
+                rect: run_rect,
+                cursor: CursorKind::Pointer,
+                action: "parallel:run_here".to_owned(),
+                payload: entry.call_node.id.to_string(),
+            });
+
+            let skip_rect = Rect::new(bounds.x + 208.0, bounds.y + 24.0, 64.0, 22.0);
+            scene.stroke_rect(skip_rect, theme.color(mode, "border"), 1.0, r, false);
+            scene.text(
+                skip_rect.x + 14.0,
+                skip_rect.y + 3.0,
+                "Skip",
+                theme.color(mode, "muted-foreground"),
+                xs.size,
+                xs.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                None,
+            );
+            scene.push_hit(HitRegion {
+                id: format!("parallel:skip:{}", entry.call_node.id),
+                rect: skip_rect,
+                cursor: CursorKind::Pointer,
+                action: "parallel:skip".to_owned(),
+                payload: entry.call_node.id.to_string(),
+            });
+        }
+        ParallelCallBranchStatus::RunningOnOther { branch_name } => {
+            scene.text(
+                bounds.x,
+                bounds.y,
+                format!("Running on {branch_name}. Not run on this branch."),
+                theme.color(mode, "status-running"),
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                Some(bounds.w),
+            );
+        }
+        ParallelCallBranchStatus::FailedOrDeniedOnOther {
+            branch_name,
+            denied,
+        } => {
+            let kind_word = if *denied { "Denied" } else { "Failed" };
+            scene.text(
+                bounds.x,
+                bounds.y,
+                format!("{kind_word} on {branch_name}. Failed receipts are never adopted."),
+                theme.color(mode, if *denied { "status-denial" } else { "status-error" }),
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                Some(bounds.w),
+            );
+        }
+        ParallelCallBranchStatus::NotRun | ParallelCallBranchStatus::SettledOnActive => {
+            scene.text(
+                bounds.x,
+                bounds.y,
+                "Not run on this branch.",
+                theme.color(mode, "muted-foreground"),
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Regular,
+                false,
+                Some(bounds.w),
+            );
+        }
+    }
+}
+
+struct CapsuleSpec {
+    text: String,
+    color: Color,
+    dashed: bool,
+    left_rule: bool,
+}
+
+fn host_status_capsule(
+    entry: &ToolEntry,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+) -> CapsuleSpec {
+    if entry.skipped {
+        return CapsuleSpec {
+            text: "(-) Skipped".to_owned(),
+            color: theme.color(mode, "status-skipped"),
+            dashed: true,
+            left_rule: false,
+        };
+    }
+    if !matches!(entry.parallel_status, ParallelCallBranchStatus::SettledOnActive) {
+        return CapsuleSpec {
+            text: "( ) Not run".to_owned(),
+            color: theme.color(mode, "muted-foreground"),
+            dashed: true,
+            left_rule: false,
+        };
+    }
+    let Some(ov) = &entry.overlay else {
+        return CapsuleSpec {
+            text: "(~) Running".to_owned(),
+            color: theme.color(mode, "status-running"),
+            dashed: false,
+            left_rule: false,
+        };
+    };
+    if ov.needs_approval {
+        return CapsuleSpec {
+            text: "(!) Needs approval".to_owned(),
+            color: theme.color(mode, "status-warning"),
+            dashed: false,
+            left_rule: false,
+        };
+    }
+    if ov.sandbox_blocked.is_some() {
+        return CapsuleSpec {
+            text: "(#) Blocked by sandbox".to_owned(),
+            color: theme.color(mode, "status-denial"),
+            dashed: false,
+            left_rule: true,
+        };
+    }
+    if ov.denial_reason.is_some() {
+        return CapsuleSpec {
+            text: "(#) Denied".to_owned(),
+            color: theme.color(mode, "status-denial"),
+            dashed: false,
+            left_rule: true,
+        };
+    }
+    if ov.sandbox_failure.is_some() {
+        return CapsuleSpec {
+            text: "(x) Sandbox failed".to_owned(),
+            color: theme.color(mode, "status-error"),
+            dashed: false,
+            left_rule: true,
+        };
+    }
+    if ov.interrupted {
+        return CapsuleSpec {
+            text: "(!) Interrupted".to_owned(),
+            color: theme.color(mode, "status-warning"),
+            dashed: false,
+            left_rule: false,
+        };
+    }
+    match ov.record.status {
+        ExecStatus::Awaiting => CapsuleSpec {
+            text: "(!) Awaiting approval".to_owned(),
+            color: theme.color(mode, "status-warning"),
+            dashed: false,
+            left_rule: false,
+        },
+        ExecStatus::Approved => CapsuleSpec {
+            text: format!("(~) Approved {} s", ov.elapsed_s.unwrap_or(0)),
+            color: theme.color(mode, "status-running"),
+            dashed: false,
+            left_rule: false,
+        },
+        ExecStatus::Intent => CapsuleSpec {
+            text: format!("(~) Running {} s", ov.elapsed_s.unwrap_or(0)),
+            color: theme.color(mode, "status-running"),
+            dashed: false,
+            left_rule: false,
+        },
+        ExecStatus::Done if !ov.is_error => CapsuleSpec {
+            text: match &ov.adopted_from_branch {
+                Some(branch) => format!("(v) Done  Adopted from {branch}"),
+                None => "(v) Done".to_owned(),
+            },
+            color: theme.color(mode, "status-success"),
+            dashed: false,
+            left_rule: false,
+        },
+        ExecStatus::Denied => CapsuleSpec {
+            text: "(!) Denied".to_owned(),
+            color: theme.color(mode, "status-error"),
+            dashed: false,
+            left_rule: true,
+        },
+        ExecStatus::Done | ExecStatus::Failed => CapsuleSpec {
+            text: "(x) Failed".to_owned(),
+            color: theme.color(mode, "status-error"),
+            dashed: false,
+            left_rule: true,
+        },
+        ExecStatus::Unknown => CapsuleSpec {
+            text: "(!) Unknown, verify".to_owned(),
+            color: theme.color(mode, "status-warning"),
+            dashed: false,
+            left_rule: true,
+        },
+    }
+}
+
+fn primary_arg_summary(entry: &ToolEntry) -> String {
+    if let Some(ov) = &entry.overlay {
+        if let Some(path) = ov.ui_details.get("path").and_then(Value::as_str) {
+            return path.to_owned();
+        }
+        if let Some(cmd) = ov.ui_details.get("command").and_then(Value::as_str) {
+            return cmd.to_owned();
+        }
+    }
+    entry.call_node.body.clone()
+}
+
+fn render_empty_session(
+    x: f32,
+    y: f32,
+    w: f32,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    scene: &mut SceneBuilder,
+) {
+    let xl = type_metrics(theme.geometry().text_base, TypeStep::Xl);
+    let sm = type_metrics(theme.geometry().text_base, TypeStep::Sm);
+    scene.text(
+        x,
+        y,
+        "Start with a task",
+        theme.color(mode, "foreground"),
+        xl.size,
+        xl.line_height,
+        false,
+        FontWeight::Semibold,
+        false,
+        Some(w),
+    );
+    scene.text(
+        x,
+        y + 34.0,
+        "Enter send   / commands   Mod+Shift+T tree",
+        theme.color(mode, "muted-foreground"),
+        sm.size,
+        sm.line_height,
+        false,
+        FontWeight::Regular,
+        false,
+        Some(w),
+    );
+}
+
+fn render_loading_skeleton(
+    x: f32,
+    y: f32,
+    w: f32,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    scene: &mut SceneBuilder,
+) {
+    let heights = [20.0_f32, 64.0, 20.0, 120.0, 20.0, 48.0];
+    let mut cy = y;
+    for h in heights {
+        scene.fill_rect(
+            Rect::new(x, cy, w, h),
+            theme.color(mode, "muted"),
+            theme.geometry().radius,
+        );
+        cy += h + 12.0;
+    }
+}
+
+fn render_load_error(
+    x: f32,
+    y: f32,
+    w: f32,
+    message: &str,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    scene: &mut SceneBuilder,
+) {
+    let rect = Rect::new(x, y, w, 96.0);
+    scene.fill_rect(rect, theme.color(mode, "card"), theme.geometry().radius_lg());
+    scene.stroke_rect(
+        rect,
+        theme.color(mode, "status-error"),
+        1.0,
+        theme.geometry().radius_lg(),
+        false,
+    );
+    let base = type_metrics(theme.geometry().text_base, TypeStep::Base);
+    let sm = type_metrics(theme.geometry().text_base, TypeStep::Sm);
+    scene.text(
+        rect.x + 16.0,
+        rect.y + 14.0,
+        "This session could not be loaded.",
+        theme.color(mode, "status-error"),
+        base.size,
+        base.line_height,
+        false,
+        FontWeight::Semibold,
+        false,
+        Some(rect.w - 32.0),
+    );
+    scene.text(
+        rect.x + 16.0,
+        rect.y + 38.0,
+        message,
+        theme.color(mode, "muted-foreground"),
+        sm.size,
+        sm.line_height,
+        false,
+        FontWeight::Regular,
+        false,
+        Some(rect.w - 32.0),
+    );
+    let rec_rect = Rect::new(rect.x + 16.0, rect.y + 62.0, 112.0, 24.0);
+    scene.stroke_rect(rec_rect, theme.color(mode, "border"), 1.0, theme.geometry().radius_sm(), false);
+    scene.text(
+        rec_rect.x + 10.0,
+        rec_rect.y + 3.0,
+        "Open recovery",
+        theme.color(mode, "foreground"),
+        sm.size,
+        sm.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        None,
+    );
+    scene.push_hit(HitRegion {
+        id: "load_error:recovery".to_owned(),
+        rect: rec_rect,
+        cursor: CursorKind::Pointer,
+        action: "ring0:open_recovery".to_owned(),
+        payload: "/recovery".to_owned(),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{PluginRegistration, SessionSnapshot};
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::text::CachedTextMeasurer;
+    use vf_harness_proto::ext::Origin;
+    use vf_harness_proto::tree::{Branch, SessionMeta};
+    use vf_harness_proto::view::ViewSpec;
+
+    #[test]
+    fn broken_plugin_card_trips_breaker_and_falls_back_to_core_preserving_raw_and_status() {
+        let mut st = ClientState::new(false);
+        let bad_spec: ViewSpec = serde_json::from_value(json!({
+            "version": 1,
+            "slot": {"slot": "render_tool", "name": "bash"},
+            "local": {},
+            "root": {"kind": "text", "value": "${len($doc.missing)}"}
+        }))
+        .unwrap_or_else(|e| panic!("bad spec: {e}"));
+
+        st.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s1".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Breaker test".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s1".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: Some(2),
+                rev: 1,
+                updated_ms: 1,
+            }],
+            nodes: vec![
+                Node {
+                    id: 1,
+                    session_uid: "s1".to_owned(),
+                    parent_id: None,
+                    gen_id: Some(1),
+                    kind: NodeKind::ToolCall,
+                    call_node_id: None,
+                    call_id: Some("c1".to_owned()),
+                    body: "cargo test".to_owned(),
+                    meta: Some(json!({
+                        "tool_name": "bash",
+                        "status": "intent",
+                    })),
+                    blobs: Vec::new(),
+                    created_ms: 1000,
+                },
+                Node {
+                    id: 2,
+                    session_uid: "s1".to_owned(),
+                    parent_id: Some(1),
+                    gen_id: Some(1),
+                    kind: NodeKind::ToolResult,
+                    call_node_id: Some(1),
+                    call_id: Some("c1".to_owned()),
+                    body: "test failed".to_owned(),
+                    meta: Some(json!({
+                        "tool_name": "bash",
+                        "is_error": true,
+                        "ui_details": {
+                            "command": "cargo test",
+                            "cwd": "/repo",
+                            "exit_code": 1,
+                            "ok": false,
+                            "duration_ms": 200,
+                            "stdout": "",
+                            "stderr": "boom",
+                            "has_stderr": true,
+                            "truncated": false,
+                            "policy": "workspace-write"
+                        }
+                    })),
+                    blobs: Vec::new(),
+                    created_ms: 2000,
+                },
+            ],
+            execs: Vec::new(),
+            last_seq: 2,
+            view_revision: 1,
+            plugins: vec![PluginRegistration {
+                plugin_id: "broken.bash".to_owned(),
+                content_hash: "deadbeef".to_owned(),
+                origin: Origin::Project,
+                disabled: false,
+                views: vec![bad_spec],
+            }],
+            models: Vec::new(),
+        });
+
+        let theme = ThemeTokenStore::from_embedded();
+        let measurer = CachedTextMeasurer::new();
+        let mut vlist = VirtualListState::new();
+        for _ in 0..3 {
+            let mut scene = SceneBuilder::new(900.0, 600.0, 1.0);
+            let mut actions = Vec::new();
+            render_transcript(
+                &mut st,
+                &mut vlist,
+                None,
+                Rect::new(0.0, 0.0, 900.0, 600.0),
+                &theme,
+                ThemeMode::Dark,
+                &measurer,
+                false,
+                &mut actions,
+                &mut scene,
+            );
+            let frame = scene.finish();
+            let has_raw = frame
+                .commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "Raw"));
+            let has_failed = frame
+                .commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "(x) Failed"));
+            assert!(has_raw);
+            assert!(has_failed);
+        }
+
+        assert!(st.boundary.is_blocked("broken.bash", "deadbeef"));
+        let mut scene = SceneBuilder::new(900.0, 600.0, 1.0);
+        let mut actions = Vec::new();
+        render_transcript(
+            &mut st,
+            &mut vlist,
+            None,
+            Rect::new(0.0, 0.0, 900.0, 600.0),
+            &theme,
+            ThemeMode::Dark,
+            &measurer,
+            false,
+            &mut actions,
+            &mut scene,
+        );
+        let frame = scene.finish();
+        assert!(frame
+            .commands
+            .iter()
+            .any(|c| matches!(c, DrawCommand::Text { text, .. } if text.contains("boom"))));
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "vf-gpui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Minimal slotted layout, token store, virtual list, and scene engine for the browser client"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vf-harness-proto = { path = "../../../crates/vf-harness-proto" }
