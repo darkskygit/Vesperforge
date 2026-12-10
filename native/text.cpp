@@ -164,7 +164,7 @@ struct Model {
     // Flash head geometry from config.json (`mtp_num_experts{,_per_tok}`) and its tensor names.
     int flash_mtp_experts = experts;
     int flash_mtp_top_k = 0;
-    bool flash_draft_head_allowed = true;
+    bool flash_draft_head_allowed = false;
     std::optional<flash_mtp::Layout> flash_mtp;
     std::shared_ptr<const dflash2::DFlash2Model> dflash2_model;
     std::vector<Qwen27DFlash2Driver::Layer> dflash2_qwen27_layers;
