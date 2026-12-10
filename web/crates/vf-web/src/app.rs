@@ -8,7 +8,7 @@ use vf_gpui::scene::{FontWeight, SceneBuilder, SceneFrame};
 use vf_gpui::text::{CachedTextMeasurer, TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 use vf_gpui::virtual_list::{VirtualItemMetrics, VirtualListState};
-use vf_harness_proto::events::{ActionRequest, RunPhase, ServerEventEnvelope};
+use vf_harness_proto::events::{ActionRequest, ApprovalDecision, RunPhase, ServerEventEnvelope};
 use vf_harness_proto::expr::{EvalBudget, EvalContext, eval_expr};
 use vf_harness_proto::tree::NodeKind;
 use vf_harness_proto::view::{Tone, ViewAction};
@@ -580,7 +580,7 @@ impl VfWebApp {
         };
         let ctx = KeyContext {
             in_text_input: self.composer.focused,
-            approval_dialog_open: self.approval_dialog_open,
+            approval_dialog_open: self.approval_dialog_open || self.state.has_pending_approval(),
             focused_tool_card: self
                 .focused_node_id
                 .is_some_and(|id| self.state.execs.contains_key(&id)),
@@ -619,7 +619,27 @@ impl VfWebApp {
                 }
                 true
             }
-            KeyRouteResult::Reserved(ReservedAction::ApprovalAllowOnce) => true,
+            KeyRouteResult::Reserved(ReservedAction::ApprovalAllowOnce) => {
+                let approval = self
+                    .focused_node_id
+                    .and_then(|id| self.state.execs.get(&id))
+                    .filter(|ov| ov.needs_approval)
+                    .and_then(|ov| ov.pending_approval.clone())
+                    .or_else(|| {
+                        self.state.execs.values().find_map(|ov| {
+                            ov.needs_approval
+                                .then(|| ov.pending_approval.clone())
+                                .flatten()
+                        })
+                    });
+                if let Some(approval) = approval {
+                    intents.push(ClientIntent::ResolveApproval {
+                        approval,
+                        decision: ApprovalDecision::Allow,
+                    });
+                }
+                true
+            }
             KeyRouteResult::Host(HostAction::FocusTree | HostAction::BranchMenu) => {
                 self.focus_tree();
                 true
@@ -895,6 +915,22 @@ impl VfWebApp {
                         call_node_id: cid,
                         mark_done: action == "exec:mark_done",
                         op_id,
+                    });
+                }
+            }
+            "exec:approve" | "exec:deny" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && let Some(ov) = self.state.execs.get(&cid)
+                    && ov.needs_approval
+                    && let Some(approval) = ov.pending_approval.clone()
+                {
+                    intents.push(ClientIntent::ResolveApproval {
+                        approval,
+                        decision: if action == "exec:approve" {
+                            ApprovalDecision::Allow
+                        } else {
+                            ApprovalDecision::Deny
+                        },
                     });
                 }
             }
@@ -1869,5 +1905,278 @@ mod tests {
             key: "ArrowUp".to_owned(),
         });
         assert_eq!(app.focused_node_id, Some(29));
+    }
+
+    #[test]
+    fn path_snapshot_synthesizes_builtin_cards_and_routes_approval_actions() {
+        use vf_gpui::scene::DrawCommand;
+        use vf_harness_proto::events::ApprovalId;
+
+        let raw_snapshot = json!({
+            "addr": { "session": "s-cards", "branch": "main" },
+            "head": 10,
+            "rev": 5,
+            "nodes": [
+                {
+                    "id": 1,
+                    "session_uid": "s-cards",
+                    "parent_id": null,
+                    "gen_id": null,
+                    "kind": "user",
+                    "call_node_id": null,
+                    "call_id": null,
+                    "body": "inspect and update",
+                    "meta": null,
+                    "blobs": [],
+                    "created_ms": 10
+                },
+                {
+                    "id": 2,
+                    "session_uid": "s-cards",
+                    "parent_id": 1,
+                    "gen_id": 1,
+                    "kind": "tool_call",
+                    "call_node_id": null,
+                    "call_id": "c-read",
+                    "body": "{\"path\":\"src/lib.rs\"}",
+                    "meta": { "tool": "read", "args": { "path": "src/lib.rs" }, "thought": null },
+                    "blobs": [],
+                    "created_ms": 11
+                },
+                {
+                    "id": 3,
+                    "session_uid": "s-cards",
+                    "parent_id": 2,
+                    "gen_id": null,
+                    "kind": "tool_result",
+                    "call_node_id": 2,
+                    "call_id": "c-read",
+                    "body": "pub fn a() {}\npub fn b() {}\n",
+                    "meta": { "tool": "read", "is_error": false },
+                    "blobs": [],
+                    "created_ms": 12
+                },
+                {
+                    "id": 4,
+                    "session_uid": "s-cards",
+                    "parent_id": 3,
+                    "gen_id": 2,
+                    "kind": "tool_call",
+                    "call_node_id": null,
+                    "call_id": "c-bash",
+                    "body": "{\"command\":\"cargo test -q\"}",
+                    "meta": { "tool": "bash", "args": { "command": "cargo test -q" }, "thought": null },
+                    "blobs": [],
+                    "created_ms": 13
+                },
+                {
+                    "id": 5,
+                    "session_uid": "s-cards",
+                    "parent_id": 4,
+                    "gen_id": null,
+                    "kind": "tool_result",
+                    "call_node_id": 4,
+                    "call_id": "c-bash",
+                    "body": "3 passed\n[stderr]\nwarning: unused\n[exit 0]",
+                    "meta": { "tool": "bash", "is_error": false },
+                    "blobs": [],
+                    "created_ms": 14
+                },
+                {
+                    "id": 6,
+                    "session_uid": "s-cards",
+                    "parent_id": 5,
+                    "gen_id": 3,
+                    "kind": "tool_call",
+                    "call_node_id": null,
+                    "call_id": "c-write",
+                    "body": "{\"path\":\"out.txt\",\"content\":\"hello world\"}",
+                    "meta": { "tool": "write", "args": { "path": "out.txt", "content": "hello world" }, "thought": null },
+                    "blobs": [],
+                    "created_ms": 15
+                },
+                {
+                    "id": 7,
+                    "session_uid": "s-cards",
+                    "parent_id": 6,
+                    "gen_id": null,
+                    "kind": "tool_result",
+                    "call_node_id": 6,
+                    "call_id": "c-write",
+                    "body": "wrote 11 bytes",
+                    "meta": { "tool": "write", "is_error": false },
+                    "blobs": [],
+                    "created_ms": 16
+                },
+                {
+                    "id": 8,
+                    "session_uid": "s-cards",
+                    "parent_id": 7,
+                    "gen_id": 4,
+                    "kind": "tool_call",
+                    "call_node_id": null,
+                    "call_id": "c-edit",
+                    "body": "{\"path\":\"src/lib.rs\",\"old\":\"pub fn a() {}\",\"new\":\"pub fn a() -> i32 { 1 }\"}",
+                    "meta": {
+                        "tool": "edit",
+                        "args": {
+                            "path": "src/lib.rs",
+                            "old": "pub fn a() {}",
+                            "new": "pub fn a() -> i32 { 1 }"
+                        },
+                        "thought": null
+                    },
+                    "blobs": [],
+                    "created_ms": 17
+                },
+                {
+                    "id": 9,
+                    "session_uid": "s-cards",
+                    "parent_id": 8,
+                    "gen_id": null,
+                    "kind": "tool_result",
+                    "call_node_id": 8,
+                    "call_id": "c-edit",
+                    "body": "edited 1 occurrence",
+                    "meta": { "tool": "edit", "is_error": false },
+                    "blobs": [],
+                    "created_ms": 18
+                },
+                {
+                    "id": 10,
+                    "session_uid": "s-cards",
+                    "parent_id": 9,
+                    "gen_id": 5,
+                    "kind": "tool_call",
+                    "call_node_id": null,
+                    "call_id": "c-ask",
+                    "body": "{\"command\":\"touch ok.txt\"}",
+                    "meta": { "tool": "bash", "args": { "command": "touch ok.txt" }, "thought": null },
+                    "blobs": [],
+                    "created_ms": 19
+                }
+            ],
+            "run": { "id": 1, "epoch": 1, "status": "parked", "turn_key": "t1", "owner": "p1" },
+            "approvals": [{
+                "approval": { "call_node_id": 10, "fingerprint": "fp-10" },
+                "run_id": 1,
+                "tool": "bash",
+                "args": { "command": "touch ok.txt" }
+            }],
+            "steer": []
+        });
+
+        let snap: PathSnapshot = match serde_json::from_value(raw_snapshot) {
+            Ok(s) => s,
+            Err(e) => panic!("invalid path snapshot json: {e}"),
+        };
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_path_snapshot(snap);
+
+        let frame = app.render_frame(1280.0, 2400.0, 1.0);
+        let texts: Vec<&str> = frame
+            .scene
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert!(!texts.iter().any(|t| t.contains("view failed")));
+        for expected in [
+            "L1-2 of 2",
+            "$ cargo test -q",
+            "exit 0",
+            "3 passed",
+            "out.txt",
+            "created",
+            "11 bytes",
+            "+1",
+            "-1",
+            "pub fn a() -> i32 { 1 }",
+            "$ touch ok.txt",
+            "Allow once",
+            "Deny",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "missing rendered text {expected:?} in {texts:?}"
+            );
+        }
+
+        let Some(allow_region) = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "exec:approve" && r.payload == "10")
+            .cloned()
+        else {
+            panic!("missing exec:approve hit region");
+        };
+        let Some(deny_region) = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "exec:deny" && r.payload == "10")
+            .cloned()
+        else {
+            panic!("missing exec:deny hit region");
+        };
+
+        let expected_id = ApprovalId {
+            call_node_id: 10,
+            fingerprint: "fp-10".to_owned(),
+        };
+        let allow_intents = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: allow_region.rect.x + 2.0,
+            y: allow_region.rect.y + 2.0,
+        });
+        assert_eq!(
+            allow_intents.first(),
+            Some(&ClientIntent::ResolveApproval {
+                approval: expected_id.clone(),
+                decision: ApprovalDecision::Allow,
+            })
+        );
+        if let Some(first) = allow_intents.first() {
+            let wire = serde_json::to_value(first);
+            assert_eq!(
+                wire.ok(),
+                Some(json!({
+                    "kind": "resolve_approval",
+                    "approval": { "call_node_id": 10, "fingerprint": "fp-10" },
+                    "decision": "allow"
+                }))
+            );
+        }
+
+        let deny_intents = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: deny_region.rect.x + 2.0,
+            y: deny_region.rect.y + 2.0,
+        });
+        assert_eq!(
+            deny_intents.first(),
+            Some(&ClientIntent::ResolveApproval {
+                approval: expected_id.clone(),
+                decision: ApprovalDecision::Deny,
+            })
+        );
+
+        let key_intents = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+        });
+        assert_eq!(
+            key_intents.first(),
+            Some(&ClientIntent::ResolveApproval {
+                approval: expected_id,
+                decision: ApprovalDecision::Allow,
+            })
+        );
     }
 }

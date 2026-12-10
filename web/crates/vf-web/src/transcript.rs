@@ -562,7 +562,16 @@ fn measure_tool_entry(
     } else {
         0.0
     };
-    header_h + body_h + 4.0 * u + unknown_extra
+    let approval_extra = if entry
+        .overlay
+        .as_ref()
+        .is_some_and(|o| o.needs_approval && o.pending_approval.is_some())
+    {
+        40.0
+    } else {
+        0.0
+    };
+    header_h + body_h + 4.0 * u + unknown_extra + approval_extra
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1084,58 +1093,128 @@ fn render_tool_card(
         return;
     }
 
-    if let Some(ov) = &entry.overlay
-        && let Some(reg) = state.resolve_tool_card_spec(&ov.tool_name).cloned()
-    {
-        let instance_id = format!("tool-{}", entry.call_node.id);
-        let merged_local = merge_local_defaults(&reg.spec.local, &entry.local_state);
-        let mut env = ViewRenderEnv {
-            instance_id: &instance_id,
-            origin: reg.origin,
-            doc: &ov.ui_details,
-            local: &merged_local,
-            theme,
-            mode,
-            measurer,
-            slot_height,
-            approval_open,
-            action_sink,
-        };
-        if let Err(diag) = render_view_spec(&reg.spec, body_rect, &mut env, scene) {
-            render_slot_fallback(state, &reg.plugin_id, &reg.content_hash, diag, ov, body_rect, theme, mode, scene);
+    if let Some(ov) = &entry.overlay {
+        if let Some(reg) = state.resolve_tool_card_spec(&ov.tool_name).cloned() {
+            let instance_id = format!("tool-{}", entry.call_node.id);
+            let merged_local = merge_local_defaults(&reg.spec.local, &entry.local_state);
+            let mut env = ViewRenderEnv {
+                instance_id: &instance_id,
+                origin: reg.origin,
+                doc: &ov.ui_details,
+                local: &merged_local,
+                theme,
+                mode,
+                measurer,
+                slot_height,
+                approval_open,
+                action_sink,
+            };
+            if let Err(diag) = render_view_spec(&reg.spec, body_rect, &mut env, scene) {
+                render_slot_fallback(state, &reg.plugin_id, &reg.content_hash, diag, ov, body_rect, theme, mode, scene);
+            }
+            if ov.record.status == ExecStatus::Unknown {
+                let fy = body_rect.y + body_rect.h - 28.0;
+                scene.text(
+                    body_rect.x,
+                    fy,
+                    "This call may have run before the restart. Check its effects.",
+                    theme.color(mode, "status-warning"),
+                    xs.size,
+                    xs.line_height,
+                    false,
+                    FontWeight::Medium,
+                    false,
+                    Some((body_rect.w - 190.0).max(80.0)),
+                );
+                let done_rect = Rect::new(body_rect.x + body_rect.w - 180.0, fy - 2.0, 88.0, 22.0);
+                let rerun_rect = Rect::new(body_rect.x + body_rect.w - 86.0, fy - 2.0, 82.0, 22.0);
+                scene.stroke_rect(done_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
+                scene.text(done_rect.x + 6.0, done_rect.y + 3.0, "Mark as done", theme.color(mode, "foreground"), xs.size, xs.line_height, false, FontWeight::Medium, false, None);
+                scene.push_hit(HitRegion {
+                    id: format!("exec:mark_done:{}", entry.call_node.id),
+                    rect: done_rect,
+                    cursor: CursorKind::Pointer,
+                    action: "exec:mark_done".to_owned(),
+                    payload: entry.call_node.id.to_string(),
+                });
+                scene.stroke_rect(rerun_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
+                scene.text(rerun_rect.x + 8.0, rerun_rect.y + 3.0, "Run again", theme.color(mode, "foreground"), xs.size, xs.line_height, false, FontWeight::Medium, false, None);
+                scene.push_hit(HitRegion {
+                    id: format!("exec:run_again:{}", entry.call_node.id),
+                    rect: rerun_rect,
+                    cursor: CursorKind::Pointer,
+                    action: "exec:run_again".to_owned(),
+                    payload: entry.call_node.id.to_string(),
+                });
+            }
+        } else if !ov.raw_output.is_empty() {
+            scene.text(
+                body_rect.x,
+                body_rect.y,
+                truncate_middle(&ov.raw_output, 160),
+                theme.color(mode, "muted-foreground"),
+                sm.size,
+                sm.line_height,
+                true,
+                FontWeight::Regular,
+                false,
+                Some(body_rect.w),
+            );
         }
-        if ov.record.status == ExecStatus::Unknown {
+        if ov.needs_approval && ov.pending_approval.is_some() {
             let fy = body_rect.y + body_rect.h - 28.0;
             scene.text(
                 body_rect.x,
                 fy,
-                "This call may have run before the restart. Check its effects.",
+                "Approval required before running this tool.",
                 theme.color(mode, "status-warning"),
                 xs.size,
                 xs.line_height,
                 false,
                 FontWeight::Medium,
                 false,
-                Some((body_rect.w - 190.0).max(80.0)),
+                Some((body_rect.w - 176.0).max(80.0)),
             );
-            let done_rect = Rect::new(body_rect.x + body_rect.w - 180.0, fy - 2.0, 88.0, 22.0);
-            let rerun_rect = Rect::new(body_rect.x + body_rect.w - 86.0, fy - 2.0, 82.0, 22.0);
-            scene.stroke_rect(done_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
-            scene.text(done_rect.x + 6.0, done_rect.y + 3.0, "Mark as done", theme.color(mode, "foreground"), xs.size, xs.line_height, false, FontWeight::Medium, false, None);
+            let allow_rect = Rect::new(body_rect.x + body_rect.w - 166.0, fy - 2.0, 92.0, 22.0);
+            let deny_rect = Rect::new(body_rect.x + body_rect.w - 68.0, fy - 2.0, 64.0, 22.0);
+            scene.fill_rect(allow_rect, theme.color(mode, "primary"), geom.radius_sm());
+            scene.text(
+                allow_rect.x + 10.0,
+                allow_rect.y + 3.0,
+                "Allow once",
+                theme.color(mode, "primary-foreground"),
+                xs.size,
+                xs.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                None,
+            );
             scene.push_hit(HitRegion {
-                id: format!("exec:mark_done:{}", entry.call_node.id),
-                rect: done_rect,
+                id: format!("exec:approve:{}", entry.call_node.id),
+                rect: allow_rect,
                 cursor: CursorKind::Pointer,
-                action: "exec:mark_done".to_owned(),
+                action: "exec:approve".to_owned(),
                 payload: entry.call_node.id.to_string(),
             });
-            scene.stroke_rect(rerun_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
-            scene.text(rerun_rect.x + 8.0, rerun_rect.y + 3.0, "Run again", theme.color(mode, "foreground"), xs.size, xs.line_height, false, FontWeight::Medium, false, None);
+            scene.stroke_rect(deny_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
+            scene.text(
+                deny_rect.x + 14.0,
+                deny_rect.y + 3.0,
+                "Deny",
+                theme.color(mode, "foreground"),
+                xs.size,
+                xs.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                None,
+            );
             scene.push_hit(HitRegion {
-                id: format!("exec:run_again:{}", entry.call_node.id),
-                rect: rerun_rect,
+                id: format!("exec:deny:{}", entry.call_node.id),
+                rect: deny_rect,
                 cursor: CursorKind::Pointer,
-                action: "exec:run_again".to_owned(),
+                action: "exec:deny".to_owned(),
                 payload: entry.call_node.id.to_string(),
             });
         }

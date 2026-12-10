@@ -1,6 +1,7 @@
 //! Thin HTTP front end: POST commands, Server-Sent Events, blobs and the zero-Wasm recovery page.
 //! It keeps no state. Everything it shows comes from the kernel.
 
+mod assets;
 mod recovery;
 
 use std::convert::Infallible;
@@ -32,15 +33,23 @@ const INLINE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image
 struct AppState {
     kernel: SessionKernel,
     started: Instant,
+    web_dir: Option<PathBuf>,
 }
 
-/// Builds the router. Recovery routes do not depend on any plugin.
+/// Builds the router without static web shell assets.
 pub fn router(kernel: SessionKernel) -> Router {
+    router_with_web_dir(kernel, None)
+}
+
+/// Builds the router with optional static web shell asset hosting from `web_dir`.
+pub fn router_with_web_dir(kernel: SessionKernel, web_dir: Option<PathBuf>) -> Router {
+    let has_web_dir = web_dir.is_some();
     let state = AppState {
         kernel,
         started: Instant::now(),
+        web_dir,
     };
-    Router::new()
+    let mut app = Router::new()
         .route("/recovery", get(recovery::page))
         .route("/recovery/theme.css", get(recovery::theme))
         .route("/recovery/diagnostics", get(recovery::diagnostics))
@@ -55,8 +64,11 @@ pub fn router(kernel: SessionKernel) -> Router {
             "/blob",
             post(put_blob).layer(DefaultBodyLimit::max(MAX_BLOB_BYTES)),
         )
-        .route("/blob/{hash}", get(get_blob))
-        .with_state(state)
+        .route("/blob/{hash}", get(get_blob));
+    if has_web_dir {
+        app = app.merge(assets::routes());
+    }
+    app.with_state(state)
 }
 
 fn error(err: KernelError) -> Response {
@@ -84,11 +96,18 @@ struct OpenBody {
 }
 
 async fn open_session(State(state): State<AppState>, Json(body): Json<OpenBody>) -> Response {
+    if body.cwd.trim().is_empty() {
+        return error(KernelError::Invalid("cwd must not be empty".to_owned()));
+    }
+    let cwd = match std::path::absolute(PathBuf::from(&body.cwd)) {
+        Ok(path) => path,
+        Err(err) => return error(KernelError::Invalid(format!("invalid cwd: {err}"))),
+    };
     let host = HostInjection {
         system_prompt: body.system_prompt,
         contributions: Vec::new(),
     };
-    match state.kernel.open(PathBuf::from(body.cwd), host).await {
+    match state.kernel.open(cwd, host).await {
         Ok(addr) => Json(addr).into_response(),
         Err(err) => error(err),
     }

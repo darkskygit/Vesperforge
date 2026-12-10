@@ -353,18 +353,29 @@ async function executeIntent(intent) {
         addr: { session: intent.session_uid, branch: intent.branch_id },
       });
       break;
+    case "resolve_approval":
+      await sendCommand({
+        type: "resolve",
+        approval: intent.approval,
+        decision: intent.decision,
+      });
+      break;
     case "checkout_branch":
       await loadBranchSnapshot(intent.session_uid, intent.branch_id);
       break;
-    case "fork_branch":
-      await sendCommand({
+    case "fork_branch": {
+      const forkResp = await sendCommand({
         type: "fork",
         addr: { session: intent.session_uid, branch: activeBid },
         op: intent.op_id,
         at: intent.node_id,
         name: intent.new_branch_name,
       });
+      if (forkResp && forkResp.branch) {
+        await loadBranchSnapshot(intent.session_uid, forkResp.branch);
+      }
       break;
+    }
     case "move_head":
       await sendCommand({
         type: "move_head",
@@ -413,7 +424,7 @@ async function postJson(url, body) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok && res.status !== 409) return null;
+    if (!res.ok && ![400, 404, 409, 501].includes(res.status)) return null;
     const text = await res.text();
     return text ? JSON.parse(text) : null;
   } catch (err) {

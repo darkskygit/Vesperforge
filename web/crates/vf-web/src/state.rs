@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vf_gpui::boundary::{SlotBoundaryRegistry, SlotDiagnostic};
 use vf_harness_proto::events::{
-    ActionRequest, ActionResponse, ApprovalId, RunPhase, ServerEvent, ServerEventEnvelope,
+    ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, RunPhase, ServerEvent,
+    ServerEventEnvelope,
 };
 use vf_harness_proto::ext::Origin;
 use vf_harness_proto::tree::{
@@ -222,6 +223,10 @@ pub enum ClientIntent {
         mark_done: bool,
         op_id: String,
     },
+    ResolveApproval {
+        approval: ApprovalId,
+        decision: ApprovalDecision,
+    },
     DispatchAction(ActionRequest),
     OpenTarget {
         target_kind: String,
@@ -321,6 +326,12 @@ impl ClientState {
     pub fn active_branch(&self) -> Option<&Branch> {
         let bid = self.active_branch_id()?;
         self.branches.get(bid)
+    }
+
+    pub fn has_pending_approval(&self) -> bool {
+        self.execs
+            .values()
+            .any(|ov| ov.needs_approval && ov.pending_approval.is_some())
     }
 
     /// Loads a full session snapshot (resets tree & branch views cleanly).
@@ -448,33 +459,52 @@ impl ClientState {
             }
         }
         for av in snap.approvals {
-            let entry = self.execs.entry(av.approval.call_node_id).or_insert_with(|| ExecOverlay {
-                record: ExecRecord {
-                    call_node_id: av.approval.call_node_id,
-                    run_id: av.run_id,
-                    class: infer_exec_class(&av.tool),
-                    status: ExecStatus::Awaiting,
-                    final_args: Some(av.args.clone()),
-                    file_path: None,
-                    before_recipe: None,
-                    after_recipe: None,
-                    receipt_recipe: None,
-                },
-                tool_name: av.tool.clone(),
-                duration_ms: None,
-                elapsed_s: None,
-                ui_details: av.args.clone(),
-                raw_output: String::new(),
-                is_error: false,
-                needs_approval: true,
-                denial_reason: None,
-                sandbox_blocked: None,
-                sandbox_failure: None,
-                interrupted: false,
-                adopted_from_branch: None,
-                pending_approval: Some(av.approval.clone()),
+            let entry = self.execs.entry(av.approval.call_node_id).or_insert_with(|| {
+                let ui_details =
+                    synthesize_tool_ui_details(&av.tool, &av.args, "", false, None);
+                ExecOverlay {
+                    record: ExecRecord {
+                        call_node_id: av.approval.call_node_id,
+                        run_id: av.run_id,
+                        class: infer_exec_class(&av.tool),
+                        status: ExecStatus::Awaiting,
+                        final_args: Some(av.args.clone()),
+                        file_path: av
+                            .args
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        before_recipe: None,
+                        after_recipe: None,
+                        receipt_recipe: None,
+                    },
+                    tool_name: av.tool.clone(),
+                    duration_ms: None,
+                    elapsed_s: None,
+                    ui_details,
+                    raw_output: String::new(),
+                    is_error: false,
+                    needs_approval: true,
+                    denial_reason: None,
+                    sandbox_blocked: None,
+                    sandbox_failure: None,
+                    interrupted: false,
+                    adopted_from_branch: None,
+                    pending_approval: Some(av.approval.clone()),
+                }
             });
             entry.record.status = ExecStatus::Awaiting;
+            entry.record.run_id = av.run_id;
+            if entry.record.final_args.is_none() && !av.args.is_null() {
+                entry.record.final_args = Some(av.args.clone());
+                entry.ui_details = synthesize_tool_ui_details(
+                    &entry.tool_name,
+                    &av.args,
+                    &entry.raw_output,
+                    entry.is_error,
+                    entry.duration_ms,
+                );
+            }
             entry.needs_approval = true;
             entry.pending_approval = Some(av.approval);
         }
@@ -622,6 +652,38 @@ impl ClientState {
                         active.streaming_reasoning.clear();
                     }
                 }
+                if matches!(
+                    phase,
+                    RunPhase::Done
+                        | RunPhase::Aborted
+                        | RunPhase::Interrupted
+                        | RunPhase::Failed
+                        | RunPhase::Fenced
+                ) {
+                    for overlay in self.execs.values_mut() {
+                        if overlay.record.run_id == run_id
+                            && (overlay.needs_approval
+                                || overlay.record.status == ExecStatus::Awaiting)
+                        {
+                            overlay.needs_approval = false;
+                            overlay.pending_approval = None;
+                            overlay.record.status = match phase {
+                                RunPhase::Aborted | RunPhase::Interrupted | RunPhase::Fenced => {
+                                    ExecStatus::Denied
+                                }
+                                RunPhase::Failed => ExecStatus::Failed,
+                                RunPhase::Done => ExecStatus::Done,
+                                RunPhase::Running | RunPhase::Parked => ExecStatus::Awaiting,
+                            };
+                            if matches!(
+                                overlay.record.status,
+                                ExecStatus::Failed | ExecStatus::Denied
+                            ) {
+                                overlay.is_error = true;
+                            }
+                        }
+                    }
+                }
                 if matches!(phase, RunPhase::Done | RunPhase::Fenced) {
                     self.active_runs.remove(&branch_id);
                 }
@@ -698,31 +760,37 @@ impl ClientState {
                     return;
                 }
                 let class = infer_exec_class(&tool);
-                let overlay = self.execs.entry(approval.call_node_id).or_insert_with(|| ExecOverlay {
-                    record: ExecRecord {
-                        call_node_id: approval.call_node_id,
-                        run_id,
-                        class,
-                        status: ExecStatus::Awaiting,
-                        final_args: Some(args.clone()),
-                        file_path: None,
-                        before_recipe: None,
-                        after_recipe: None,
-                        receipt_recipe: None,
-                    },
-                    tool_name: tool.clone(),
-                    duration_ms: None,
-                    elapsed_s: None,
-                    ui_details: args.clone(),
-                    raw_output: String::new(),
-                    is_error: false,
-                    needs_approval: true,
-                    denial_reason: None,
-                    sandbox_blocked: None,
-                    sandbox_failure: None,
-                    interrupted: false,
-                    adopted_from_branch: None,
-                    pending_approval: Some(approval.clone()),
+                let overlay = self.execs.entry(approval.call_node_id).or_insert_with(|| {
+                    let ui_details = synthesize_tool_ui_details(&tool, &args, "", false, None);
+                    ExecOverlay {
+                        record: ExecRecord {
+                            call_node_id: approval.call_node_id,
+                            run_id,
+                            class,
+                            status: ExecStatus::Awaiting,
+                            final_args: Some(args.clone()),
+                            file_path: args
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            before_recipe: None,
+                            after_recipe: None,
+                            receipt_recipe: None,
+                        },
+                        tool_name: tool.clone(),
+                        duration_ms: None,
+                        elapsed_s: None,
+                        ui_details,
+                        raw_output: String::new(),
+                        is_error: false,
+                        needs_approval: true,
+                        denial_reason: None,
+                        sandbox_blocked: None,
+                        sandbox_failure: None,
+                        interrupted: false,
+                        adopted_from_branch: None,
+                        pending_approval: Some(approval.clone()),
+                    }
                 });
                 overlay.tool_name = tool;
                 overlay.record.run_id = run_id;
@@ -731,7 +799,14 @@ impl ClientState {
                 overlay.needs_approval = true;
                 overlay.pending_approval = Some(approval);
                 if !args.is_null() {
-                    overlay.ui_details = args;
+                    overlay.record.final_args = Some(args.clone());
+                    overlay.ui_details = synthesize_tool_ui_details(
+                        &overlay.tool_name,
+                        &args,
+                        &overlay.raw_output,
+                        overlay.is_error,
+                        overlay.duration_ms,
+                    );
                 }
             }
             ServerEvent::Error {
@@ -941,6 +1016,18 @@ impl ClientState {
         }
 
         let active_bid = self.active_branch_id().unwrap_or("");
+        if let Some(ov) = self.execs.get(&call_node_id) {
+            let active_run_owns = self.active_runs.get(active_bid).is_some_and(|r| {
+                r.run_id == ov.record.run_id
+                    && matches!(r.phase, RunPhase::Running | RunPhase::Parked)
+            });
+            if (ov.needs_approval && ov.pending_approval.is_some())
+                || active_run_owns
+                || matches!(ov.record.status, ExecStatus::Unknown)
+            {
+                return ParallelCallBranchStatus::SettledOnActive;
+            }
+        }
         for (bid, branch) in &self.branches {
             if bid == active_bid {
                 continue;
@@ -1183,14 +1270,20 @@ impl ClientState {
             NodeKind::ToolCall => {
                 let tool_name = meta
                     .get("tool_name")
+                    .or_else(|| meta.get("tool"))
                     .and_then(Value::as_str)
                     .unwrap_or("tool")
                     .to_owned();
+                let explicit_ui = meta.get("ui_details").cloned();
                 let args = meta
-                    .get("ui_details")
+                    .get("args")
                     .cloned()
                     .or_else(|| serde_json::from_str::<Value>(&node.body).ok())
                     .unwrap_or_else(|| json!({}));
+                let duration_ms = meta.get("duration_ms").and_then(Value::as_u64);
+                let ui_details = explicit_ui.clone().unwrap_or_else(|| {
+                    synthesize_tool_ui_details(&tool_name, &args, "", false, duration_ms)
+                });
                 let status = parse_exec_status(meta.get("status").and_then(Value::as_str));
                 let entry = self.execs.entry(node.id).or_insert_with(|| ExecOverlay {
                     record: ExecRecord {
@@ -1198,9 +1291,14 @@ impl ClientState {
                         run_id: 0,
                         class: infer_exec_class(&tool_name),
                         status,
-                        final_args: Some(args.clone()),
+                        final_args: if explicit_ui.is_some() {
+                            meta.get("args").cloned()
+                        } else {
+                            Some(args.clone())
+                        },
                         file_path: args
                             .get("path")
+                            .or_else(|| ui_details.get("path"))
                             .and_then(Value::as_str)
                             .map(ToOwned::to_owned),
                         before_recipe: None,
@@ -1208,12 +1306,12 @@ impl ClientState {
                         receipt_recipe: None,
                     },
                     tool_name: tool_name.clone(),
-                    duration_ms: meta.get("duration_ms").and_then(Value::as_u64),
+                    duration_ms,
                     elapsed_s: meta
                         .get("elapsed_s")
                         .and_then(Value::as_u64)
                         .map(|v| v as u32),
-                    ui_details: args,
+                    ui_details: ui_details.clone(),
                     raw_output: String::new(),
                     is_error: false,
                     needs_approval: meta
@@ -1244,22 +1342,32 @@ impl ClientState {
                 });
                 entry.tool_name = tool_name;
                 entry.record.status = status;
-                if let Some(d) = meta.get("duration_ms").and_then(Value::as_u64) {
+                if let Some(d) = duration_ms {
                     entry.duration_ms = Some(d);
                 }
                 if let Some(e) = meta.get("elapsed_s").and_then(Value::as_u64) {
                     entry.elapsed_s = Some(e as u32);
+                }
+                if explicit_ui.is_some() {
+                    entry.ui_details = ui_details;
+                } else if entry.record.final_args.is_none() {
+                    entry.record.final_args = Some(args);
+                    entry.ui_details = ui_details;
                 }
             }
             NodeKind::ToolResult => {
                 let Some(call_id) = node.call_node_id else {
                     return;
                 };
+                let meta_tool = meta
+                    .get("tool_name")
+                    .or_else(|| meta.get("tool"))
+                    .and_then(Value::as_str);
                 let overlay = self.execs.entry(call_id).or_insert_with(|| ExecOverlay {
                     record: ExecRecord {
                         call_node_id: call_id,
                         run_id: 0,
-                        class: ExecClass::Plugin,
+                        class: infer_exec_class(meta_tool.unwrap_or("tool")),
                         status: ExecStatus::Done,
                         final_args: None,
                         file_path: None,
@@ -1267,11 +1375,7 @@ impl ClientState {
                         after_recipe: None,
                         receipt_recipe: None,
                     },
-                    tool_name: meta
-                        .get("tool_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_owned(),
+                    tool_name: meta_tool.unwrap_or("tool").to_owned(),
                     duration_ms: None,
                     elapsed_s: None,
                     ui_details: json!({}),
@@ -1285,6 +1389,12 @@ impl ClientState {
                     adopted_from_branch: None,
                     pending_approval: None,
                 });
+                if overlay.tool_name == "tool"
+                    && let Some(t) = meta_tool
+                {
+                    overlay.tool_name = t.to_owned();
+                    overlay.record.class = infer_exec_class(t);
+                }
                 overlay.raw_output = node.body.clone();
                 overlay.is_error = meta
                     .get("is_error")
@@ -1299,11 +1409,33 @@ impl ClientState {
                 } else {
                     ExecStatus::Done
                 };
-                if let Some(ui) = meta.get("ui_details") {
-                    overlay.ui_details = ui.clone();
-                }
+                overlay.needs_approval = false;
+                overlay.pending_approval = None;
                 if let Some(d) = meta.get("duration_ms").and_then(Value::as_u64) {
                     overlay.duration_ms = Some(d);
+                }
+                if let Some(ui) = meta.get("ui_details") {
+                    overlay.ui_details = ui.clone();
+                } else if let Some(args) = meta
+                    .get("args")
+                    .cloned()
+                    .or_else(|| overlay.record.final_args.clone())
+                {
+                    overlay.ui_details = synthesize_tool_ui_details(
+                        &overlay.tool_name,
+                        &args,
+                        &overlay.raw_output,
+                        overlay.is_error,
+                        overlay.duration_ms,
+                    );
+                } else if overlay.ui_details == json!({}) {
+                    overlay.ui_details = synthesize_tool_ui_details(
+                        &overlay.tool_name,
+                        &json!({}),
+                        &overlay.raw_output,
+                        overlay.is_error,
+                        overlay.duration_ms,
+                    );
                 }
                 if let Some(branch) = meta.get("adopted_from").and_then(Value::as_str) {
                     overlay.adopted_from_branch = Some(branch.to_owned());
@@ -1354,6 +1486,129 @@ fn infer_exec_class(tool_name: &str) -> ExecClass {
 
 fn parse_exec_status(raw: Option<&str>) -> ExecStatus {
     raw.and_then(ExecStatus::parse).unwrap_or(ExecStatus::Intent)
+}
+
+fn synthesize_tool_ui_details(
+    tool_name: &str,
+    args: &Value,
+    body: &str,
+    is_error: bool,
+    duration_ms: Option<u64>,
+) -> Value {
+    match tool_name {
+        "read" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let total_lines = body.lines().count();
+            json!({
+                "path": path,
+                "language": infer_language_from_path(path),
+                "start": 1,
+                "end": total_lines,
+                "total_lines": total_lines,
+                "content": body,
+                "truncated": false
+            })
+        }
+        "bash" => {
+            let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+            let policy = args
+                .get("policy")
+                .and_then(Value::as_str)
+                .unwrap_or("workspace-write");
+            let (trimmed_body, parsed_exit) = parse_bash_exit(body);
+            let (stdout, stderr) = parse_bash_streams(trimmed_body);
+            let exit_code = parsed_exit.unwrap_or(if is_error { 1 } else { 0 });
+            let ok = !is_error && exit_code == 0;
+            json!({
+                "command": command,
+                "exit_code": exit_code,
+                "ok": ok,
+                "duration_ms": duration_ms.unwrap_or(0),
+                "stdout": stdout,
+                "stderr": stderr,
+                "has_stderr": !stderr.is_empty(),
+                "truncated": false,
+                "policy": policy
+            })
+        }
+        "write" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let after = args.get("content").and_then(Value::as_str).unwrap_or("");
+            json!({
+                "path": path,
+                "language": infer_language_from_path(path),
+                "created": true,
+                "bytes": after.len(),
+                "before": "",
+                "after": after
+            })
+        }
+        "edit" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let before = args.get("old").and_then(Value::as_str).unwrap_or("");
+            let after = args.get("new").and_then(Value::as_str).unwrap_or("");
+            json!({
+                "path": path,
+                "language": infer_language_from_path(path),
+                "before": before,
+                "after": after,
+                "added": after.lines().count(),
+                "removed": before.lines().count()
+            })
+        }
+        _ => {
+            if args.is_null() {
+                json!({})
+            } else {
+                args.clone()
+            }
+        }
+    }
+}
+
+fn parse_bash_exit(body: &str) -> (&str, Option<i64>) {
+    if let Some((rest, tail)) = body.rsplit_once("\n[exit ")
+        && let Some(code_str) = tail.strip_suffix(']')
+    {
+        return (rest, code_str.parse::<i64>().ok());
+    }
+    if let Some(tail) = body.strip_prefix("[exit ")
+        && let Some(code_str) = tail.strip_suffix(']')
+    {
+        return ("", code_str.parse::<i64>().ok());
+    }
+    (body, None)
+}
+
+fn parse_bash_streams(body: &str) -> (&str, &str) {
+    if let Some((out, err)) = body.split_once("\n[stderr]\n") {
+        return (out, err);
+    }
+    if let Some(err) = body.strip_prefix("[stderr]\n") {
+        return ("", err);
+    }
+    (body, "")
+}
+
+fn infer_language_from_path(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("");
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => "rust",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "py" => "python",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" => "markdown",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "sh" | "bash" | "zsh" => "shell",
+        "sql" => "sql",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "hpp" => "cpp",
+        _ => "text",
+    }
 }
 
 fn merge_json_object(target: &mut Value, patch: &Value) {
@@ -1743,5 +1998,225 @@ mod tests {
             },
         });
         assert!(!st.active_runs.contains_key("main"));
+    }
+
+    #[test]
+    fn parses_kernel_path_snapshot_and_envelope_wire_json() {
+        use vf_harness_proto::events::{Envelope, ServerEventEnvelope};
+
+        let raw_snapshot = json!({
+            "addr": { "session": "s-wire", "branch": "main" },
+            "head": 4,
+            "rev": 3,
+            "nodes": [
+                {
+                    "id": 1,
+                    "session_uid": "s-wire",
+                    "parent_id": null,
+                    "gen_id": null,
+                    "kind": "user",
+                    "call_node_id": null,
+                    "call_id": null,
+                    "body": "write note",
+                    "meta": null,
+                    "blobs": [],
+                    "created_ms": 10
+                },
+                {
+                    "id": 2,
+                    "session_uid": "s-wire",
+                    "parent_id": 1,
+                    "gen_id": 1,
+                    "kind": "tool_call",
+                    "call_node_id": null,
+                    "call_id": "call_1",
+                    "body": "{\"content\":\"hi\",\"path\":\"note.txt\"}",
+                    "meta": { "tool": "write", "args": { "path": "note.txt", "content": "hi" }, "thought": null },
+                    "blobs": [],
+                    "created_ms": 11
+                },
+                {
+                    "id": 3,
+                    "session_uid": "s-wire",
+                    "parent_id": 2,
+                    "gen_id": null,
+                    "kind": "tool_result",
+                    "call_node_id": 2,
+                    "call_id": "call_1",
+                    "body": "wrote 2 bytes",
+                    "meta": { "tool": "write", "is_error": false },
+                    "blobs": [],
+                    "created_ms": 12
+                },
+                {
+                    "id": 4,
+                    "session_uid": "s-wire",
+                    "parent_id": 3,
+                    "gen_id": 2,
+                    "kind": "assistant",
+                    "call_node_id": null,
+                    "call_id": null,
+                    "body": "done",
+                    "meta": null,
+                    "blobs": [],
+                    "created_ms": 13
+                }
+            ],
+            "run": { "id": 1, "epoch": 1, "status": "parked", "turn_key": "t1", "owner": "proc1" },
+            "approvals": [{
+                "approval": { "call_node_id": 2, "fingerprint": "ab" },
+                "run_id": 1,
+                "tool": "write",
+                "args": { "path": "note.txt", "content": "hi" }
+            }],
+            "steer": []
+        });
+
+        let snap: PathSnapshot = serde_json::from_value(raw_snapshot)
+            .unwrap_or_else(|e| panic!("deserialize path snapshot: {e}"));
+        let mut st = ClientState::new(false);
+        st.load_path_snapshot(snap);
+
+        assert_eq!(st.active_branch_id(), Some("main"));
+        assert_eq!(
+            st.execs.get(&2).map(|o| o.tool_name.as_str()),
+            Some("write")
+        );
+        assert_eq!(
+            st.execs.get(&2).and_then(|o| o.ui_details.get("path")).and_then(Value::as_str),
+            Some("note.txt")
+        );
+        assert!(st.execs.get(&2).is_some_and(|o| o.needs_approval));
+
+        let raw_env = json!({
+            "addr": { "session": "s-wire", "branch": "main" },
+            "run": 1,
+            "seq": 9,
+            "ev": {
+                "type": "run_state",
+                "session_uid": "s-wire",
+                "branch_id": "main",
+                "run_id": 1,
+                "epoch": 1,
+                "phase": "done"
+            }
+        });
+        let env: Envelope = serde_json::from_value(raw_env)
+            .unwrap_or_else(|e| panic!("deserialize envelope: {e}"));
+        st.apply_server_event(ServerEventEnvelope {
+            seq: env.seq.unwrap_or(0),
+            event: env.ev,
+        });
+        assert_eq!(st.last_seq, 9);
+        assert!(!st.active_runs.contains_key("main"));
+    }
+
+    #[test]
+    fn terminal_run_state_clears_stale_pending_approvals_on_replay() {
+        let mut st = ClientState::new(false);
+        st.load_path_snapshot(PathSnapshot {
+            addr: SessionAddr {
+                session: "s-replay".to_owned(),
+                branch: "main".to_owned(),
+            },
+            head: None,
+            rev: 0,
+            nodes: Vec::new(),
+            run: None,
+            approvals: Vec::new(),
+        });
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 1,
+            event: ServerEvent::NodeCommitted {
+                session_uid: "s-replay".to_owned(),
+                branch_id: "main".to_owned(),
+                node: Node {
+                    id: 2,
+                    session_uid: "s-replay".to_owned(),
+                    parent_id: None,
+                    gen_id: Some(1),
+                    kind: NodeKind::ToolCall,
+                    call_node_id: None,
+                    call_id: Some("c1".to_owned()),
+                    body: "{\"command\":\"false\"}".to_owned(),
+                    meta: Some(json!({ "tool": "bash", "args": { "command": "false" } })),
+                    blobs: Vec::new(),
+                    created_ms: 100,
+                },
+            },
+        });
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::ApprovalRequested {
+                session_uid: "s-replay".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 7,
+                approval: ApprovalId {
+                    call_node_id: 2,
+                    fingerprint: "fp-aborted".to_owned(),
+                },
+                tool: "bash".to_owned(),
+                args: json!({ "command": "false" }),
+                principal: "root:7".to_owned(),
+            },
+        });
+        assert!(st.has_pending_approval());
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::RunState {
+                session_uid: "s-replay".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 7,
+                epoch: 1,
+                phase: RunPhase::Aborted,
+            },
+        });
+        assert!(!st.has_pending_approval());
+        assert_eq!(
+            st.execs.get(&2).map(|o| (
+                o.needs_approval,
+                o.pending_approval.is_some(),
+                o.record.status,
+                o.is_error
+            )),
+            Some((false, false, ExecStatus::Denied, true))
+        );
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 4,
+            event: ServerEvent::NodeCommitted {
+                session_uid: "s-replay".to_owned(),
+                branch_id: "main".to_owned(),
+                node: Node {
+                    id: 3,
+                    session_uid: "s-replay".to_owned(),
+                    parent_id: Some(2),
+                    gen_id: Some(1),
+                    kind: NodeKind::ToolResult,
+                    call_node_id: Some(2),
+                    call_id: Some("c1".to_owned()),
+                    body: "\n[stderr]\nboom\n[exit 2]".to_owned(),
+                    meta: Some(json!({ "tool": "bash", "is_error": true })),
+                    blobs: Vec::new(),
+                    created_ms: 101,
+                },
+            },
+        });
+        let Some(ov) = st.execs.get(&2) else {
+            panic!("missing exec overlay for call node 2");
+        };
+        assert_eq!(ov.ui_details.get("stdout").and_then(Value::as_str), Some(""));
+        assert_eq!(
+            ov.ui_details.get("stderr").and_then(Value::as_str),
+            Some("boom")
+        );
+        assert_eq!(ov.ui_details.get("exit_code").and_then(Value::as_i64), Some(2));
+        assert_eq!(ov.ui_details.get("ok").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            ov.ui_details.get("has_stderr").and_then(Value::as_bool),
+            Some(true)
+        );
     }
 }
