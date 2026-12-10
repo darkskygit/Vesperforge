@@ -1,6 +1,6 @@
 [package]
 name = "vf-harness"
-version = "0.0.30"
+version = "0.0.31"
 edition = "2024"
 rust-version = "1.92"
 description = "Transport independent agent harness kernel with web and stdio front ends"
