@@ -155,16 +155,28 @@ def summarize_teacher(records):
     nll_exact = nll_cand = 0.0
     steps = agreements = 0
     dflash_complete = True
+    transitions_complete = True
     for record in records:
         rows_val = record.get("dflash_verify_rows")
         steps_val = record.get("dflash_verify_steps")
-        if rows_val is not None or steps_val is not None:
+        is_dflash = "dflash_verify_rows" in record or "dflash_verify_steps" in record
+        valid_dflash = (
+            type(rows_val) is int and 2 <= rows_val <= 8
+            and type(steps_val) is int and steps_val > 0
+            and _valid_dflash_teacher_record(record, rows_val, steps_val)
+        )
+        if is_dflash and not valid_dflash:
+            dflash_complete = False
+        if "requested_transitions" in record or "evaluated_transitions" in record:
+            requested = record.get("requested_transitions")
+            evaluated = record.get("evaluated_transitions")
+            step_count = len(record["steps"])
+            expected = (step_count,) if is_dflash else (step_count, step_count - 1)
             if not (
-                type(rows_val) is int and 2 <= rows_val <= 8
-                and type(steps_val) is int and steps_val > 0
-                and _valid_dflash_teacher_record(record, rows_val, steps_val)
+                type(requested) is int and type(evaluated) is int and requested == evaluated > 0
+                and evaluated in expected and (not is_dflash or valid_dflash)
             ):
-                dflash_complete = False
+                transitions_complete = False
         for step in record["steps"]:
             stats = step["stats"]
             steps += 1
@@ -197,6 +209,7 @@ def summarize_teacher(records):
         "flip_rate": flips / high if high else 0.0,
         "delta_nll": (nll_cand - nll_exact) / nll_exact if nll_exact > 0 else 0.0,
         "dflash_complete": dflash_complete,
+        "transitions_complete": transitions_complete,
     }
 
     if rows:
@@ -343,7 +356,9 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
         teacher = summary.get("teacher")
         present = teacher is not None and teacher["steps"] > 0 and teacher.get("dflash_complete", True)
         get = (lambda key: teacher[key]) if present else (lambda key: None)
+        complete = teacher and teacher.get("transitions_complete", True)
         checks += [
+            check("teacher_transitions_complete", complete, True, present and complete),
             check("nonfinite_steps", get("nonfinite"), 0, present and teacher["nonfinite"] == 0),
             check("mean_kl", get("mean_kl"), limits["mean_kl"],
                   present and teacher["mean_kl"] <= limits["mean_kl"]),

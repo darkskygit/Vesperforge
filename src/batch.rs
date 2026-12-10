@@ -939,9 +939,15 @@ impl Stats {
         self.dflash2_output_streams.push((seq, ids.to_vec()));
     }
 
-    fn dflash2_output_tokens(&self) -> Option<Vec<u32>> {
-        (!self.dflash2_output_streams.is_empty())
-            .then(|| self.dflash2_output_streams.iter().flat_map(|(_, ids)| ids.iter().copied()).collect())
+    fn dflash2_output_streams(&self) -> Option<Vec<(u64, &[u32])>> {
+        if self.dflash2_output_streams.is_empty() {
+            return None;
+        }
+        let mut streams: Vec<_> = self.dflash2_output_streams.iter()
+            .map(|(seq, ids)| (*seq, ids.as_slice()))
+            .collect();
+        streams.sort_unstable_by_key(|(seq, _)| *seq);
+        Some(streams)
     }
 
     fn timed_rate(&self) -> Option<f64> {
@@ -2928,7 +2934,6 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     unsafe { vf_qwen27_batch_modes(qwen_modes.as_mut_ptr()) };
     let mut prefill = [0u64; 8];
     unsafe { vf_qwen27_prefill_timing(prefill.as_mut_ptr()) };
-    run.stats.dflash2_output_streams.sort_by_key(|(seq, _)| *seq);
     let stats = &run.stats;
     let failed = stats.failed;
     let completed = stats.completed;
@@ -3184,7 +3189,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if let Some(memory) = glm_post_load_memory {
         summary["glm_post_load_memory"] = json!(memory);
     }
-    if let (Some(loaded), Some(dflash2_output_tokens)) = (&loaded_dflash2, stats.dflash2_output_tokens()) {
+    if let (Some(loaded), Some(output_streams)) = (&loaded_dflash2, stats.dflash2_output_streams()) {
         summary["external_draft"] = json!(vesperforge::dflash2::ExternalDraftReceipt::from_run(
             &loaded.manifest,
             loaded.quant,
@@ -3194,7 +3199,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             stats.dflash2_accepted,
             stats.dflash2_committed,
             stats.dflash2_sentinel_disabled_steps,
-            &dflash2_output_tokens,
+            &output_streams,
             stats.dflash2_sampling_active,
             stats.dflash2_verify_plan,
         ));
@@ -3269,15 +3274,15 @@ mod tests {
     }
 
     #[test]
-    fn dflash2_receipt_excludes_lanes_that_yielded_to_wide_decode() {
+    fn dflash2_receipt_keeps_enabled_lanes_in_admission_order() {
         let mut stats = Stats::default();
         stats.record_dflash2(None, 1, &[7], false);
         assert!(stats.dflash2_output_streams.is_empty());
-        assert_eq!(stats.dflash2_output_tokens(), None);
-        stats.record_dflash2(Some(DFlash2Stats::default()), 2, &[9, 10], false);
+        assert_eq!(stats.dflash2_output_streams(), None);
+        stats.record_dflash2(Some(DFlash2Stats::default()), 4, &[12], false);
         stats.record_dflash2(None, 3, &[11], false);
-        assert_eq!(stats.dflash2_output_streams, [(2, vec![9, 10])]);
-        assert_eq!(stats.dflash2_output_tokens(), Some(vec![9, 10]));
+        stats.record_dflash2(Some(DFlash2Stats::default()), 2, &[9, 10], false);
+        assert_eq!(stats.dflash2_output_streams(), Some(vec![(2, &[9, 10][..]), (4, &[12][..])]));
     }
 
     #[test]

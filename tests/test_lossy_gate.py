@@ -115,6 +115,37 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(summary["r1_to_r0_kl_ratio"], 3)
         self.assertEqual(summary["r1_top1_agree"], 0.5)
 
+    def test_teacher_checks_transition_counts(self):
+        cases = (
+            ({"requested_transitions": 8, "evaluated_transitions": 8}, True, True),
+            ({"requested_transitions": 7, "evaluated_transitions": 7}, True, False),
+            ({"requested_transitions": 15, "evaluated_transitions": 8}, False, False),
+            ({"requested_transitions": 9, "evaluated_transitions": 9}, False, False),
+            ({"requested_transitions": 0, "evaluated_transitions": 0}, False, False),
+            ({"requested_transitions": -1, "evaluated_transitions": -1}, False, False),
+            ({"requested_transitions": 8, "evaluated_transitions": 8.0}, False, False),
+            ({"requested_transitions": True, "evaluated_transitions": True}, False, False),
+            ({"requested_transitions": 8}, False, False),
+            ({"evaluated_transitions": 8}, False, False),
+        )
+        for counts, ordinary_pass, dflash_pass in cases:
+            with self.subTest(counts=counts):
+                for plan, records, expected in (
+                    (1, [teacher([0.0] * 8)], ordinary_pass),
+                    (0x80, dflash_suite_records(teacher_blocks=1), dflash_pass),
+                ):
+                    record = next(row for row in records if row["op"] == "teacher")
+                    record.update(counts)
+                    receipt = gate.receipt(plan, "C", records, required=("teacher",))
+                    self.assertEqual(receipt["summary"]["teacher"]["transitions_complete"], expected)
+                    self.assertEqual(receipt["pass"], expected)
+
+        records = dflash_suite_records(teacher_blocks=1)
+        records[1].update(requested_transitions=8, evaluated_transitions=8, dflash_verify_steps=2)
+        receipt = gate.receipt(0x80, "C", records, required=("teacher",))
+        self.assertFalse(receipt["summary"]["teacher"]["transitions_complete"])
+        self.assertFalse(receipt["pass"])
+
     def test_dflash_rejects_unexercised_probes(self):
         records = suite_records()
         self.assertTrue(gate.receipt(1, "C", records)["pass"])

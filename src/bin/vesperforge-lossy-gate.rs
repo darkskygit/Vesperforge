@@ -135,12 +135,35 @@ enum Probe {
         raw: bool,
         #[serde(default)]
         thinking: bool,
+        /// Requested target transitions. DFlash2 rounds up to a full block.
         #[serde(default)]
         teacher_steps: usize,
     },
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn teacher_transitions(target_count: usize, draft_rows: Option<usize>) -> Result<usize> {
+    let transitions = target_count.saturating_sub(1);
+    if let Some(rows) = draft_rows {
+        if transitions == 0 || !transitions.is_multiple_of(rows) {
+            return Err(format!(
+                "DFlash2 teacher needs a positive multiple of {rows} block rows, got {transitions} transitions"
+            ).into());
+        }
+    } else if transitions == 0 {
+        return Err("teacher needs at least two target tokens".into());
+    }
+    Ok(transitions)
+}
+
+fn encode_transitions(teacher_steps: usize, draft_rows: Option<usize>) -> Result<usize> {
+    match draft_rows.filter(|&rows| rows > 0) {
+        Some(rows) => teacher_steps.div_ceil(rows).checked_mul(rows)
+            .ok_or_else(|| "teacher step count exceeds the supported range".into()),
+        None => Ok(teacher_steps),
+    }
+}
 
 struct Gate {
     model_path: PathBuf,
@@ -300,11 +323,8 @@ impl Gate {
     }
 
     fn teacher(&self, id: &str, prompt: &[u32], targets: &[u32]) -> Result<Value> {
-        if self.draft.is_some() && targets.len() <= self.rows {
-            return Err("teacher needs at least dflash block rows + 1 target tokens".into());
-        } else if targets.len() < 2 {
-            return Err("teacher needs at least two target tokens".into());
-        }
+        let requested_transitions =
+            teacher_transitions(targets.len(), self.draft.is_some().then_some(self.rows))?;
         let ctx = prompt.len() + targets.len() + 1;
         if self.prefill_differs() {
             let mut exact = self.session(ctx, Plan::EXACT)?;
@@ -321,13 +341,17 @@ impl Gate {
                 let stats = TextSession::compare_captured(&mut exact, &mut cand, Some(pair[1]))?;
                 steps.push(json!({"depth": depth, "stats": stats}));
             }
-            return Ok(json!({"id": id, "op": "teacher", "steps": steps}));
+            // The seed scores the prefill readout before the first target transition.
+            return Ok(json!({
+                "id": id, "op": "teacher", "steps": steps,
+                "requested_transitions": requested_transitions, "evaluated_transitions": steps.len() - 1,
+            }));
         }
         let mut session = self.session(ctx, Plan::EXACT)?;
         session.prefill(prompt)?;
+        let mut steps = Vec::with_capacity(requested_transitions);
         if self.draft.is_some() {
-            let mut steps = Vec::new();
-            for (block, ids) in targets[..targets.len() - 1].chunks_exact(self.rows).enumerate() {
+            for (block, ids) in targets[..requested_transitions].chunks_exact(self.rows).enumerate() {
                 let offset = block * self.rows;
                 let (_, stats) = session.qwen27_dflash2_dual_block(
                     ids, &targets[offset + 1..offset + 1 + self.rows], self.rows, self.plan,
@@ -337,15 +361,17 @@ impl Gate {
                     steps.push(json!({"depth": prompt.len() + offset + row_idx, "row_idx": row_idx, "stats": stats}));
                 }
             }
-            return Ok(json!({"id": id, "op": "teacher", "steps": steps}));
+        } else {
+            for (index, pair) in targets.windows(2).enumerate() {
+                let depth = prompt.len() + index;
+                let (_, stats) = session.dual_decode(pair[0], self.plan, Some(pair[1]))?;
+                steps.push(json!({"depth": depth, "stats": stats}));
+            }
         }
-        let mut steps = Vec::with_capacity(targets.len() - 1);
-        for (index, pair) in targets.windows(2).enumerate() {
-            let depth = prompt.len() + index;
-            let (_, stats) = session.dual_decode(pair[0], self.plan, Some(pair[1]))?;
-            steps.push(json!({"depth": depth, "stats": stats}));
-        }
-        Ok(json!({"id": id, "op": "teacher", "steps": steps}))
+        Ok(json!({
+            "id": id, "op": "teacher", "steps": steps,
+            "requested_transitions": requested_transitions, "evaluated_transitions": steps.len(),
+        }))
     }
 
     fn fr256(&self, id: &str, prompt: &[u32], steps: usize, every: usize) -> Result<Value> {
@@ -991,11 +1017,14 @@ impl Gate {
             chat.prompt(text, None, 0, thinking).map_err(|e| e.to_string())?.1
         };
         let mut targets = Vec::new();
-        if teacher_steps > 0 && !ids.is_empty() {
-            let mut session = self.session(ids.len() + teacher_steps + 2, Plan::EXACT)?;
+        let transitions = encode_transitions(teacher_steps, self.draft.is_some().then_some(self.rows))?;
+        if transitions > 0 && !ids.is_empty() {
+            let ctx = (ids.len() + 2).checked_add(transitions)
+                .ok_or("teacher context length exceeds the supported range")?;
+            let mut session = self.session(ctx, Plan::EXACT)?;
             let mut tok = session.prefill(&ids)?.token_id;
             targets.push(tok);
-            for _ in 1..teacher_steps {
+            for _ in 0..transitions {
                 tok = session.decode_greedy(tok)?;
                 targets.push(tok);
             }
@@ -1159,6 +1188,31 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_rounds_teacher_targets_to_complete_dflash_blocks() {
+        for (requested, expected) in [(0, 0), (1, 8), (8, 8), (15, 16), (16, 16), (128, 128)] {
+            assert_eq!(encode_transitions(requested, None).unwrap(), requested);
+            let transitions = encode_transitions(requested, Some(8)).unwrap();
+            assert_eq!(transitions, expected);
+            if requested > 0 {
+                assert_eq!(teacher_transitions(transitions + 1, Some(8)).unwrap(), expected);
+            }
+        }
+        assert!(encode_transitions(usize::MAX, Some(8)).is_err());
+    }
+
+    #[test]
+    fn dflash_teacher_requires_complete_transition_blocks() {
+        for (target_count, transitions) in [(0, 0), (1, 0), (16, 15)] {
+            let error = teacher_transitions(target_count, Some(8)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("DFlash2 teacher needs a positive multiple of 8 block rows, got {transitions} transitions")
+            );
+        }
+        assert_eq!(teacher_transitions(17, Some(8)).unwrap(), 16);
+    }
 
     #[test]
     fn dflash_qmm_requires_draft_before_model_load() {

@@ -917,11 +917,30 @@ class ReceiptGuardrailTest(unittest.TestCase):
             "committed_tokens": 4918,
             "mean_acceptance_length": 4.8027,
             "lossless_mode": "greedy_0ulp_certified",
+            "output_hash_version": 2,
             "output_tokens_sha256": "b" * 64,
             "baseline_output_tokens_sha256": "b" * 64,
         }
         good = _valid_offline_receipt(external_draft=base_ext)
         ok, violations = bench_guard.validate_benchmark_receipt(good)
+        self.assertTrue(ok, violations)
+
+        for version in (1, 0, "bad", True, 2.0):
+            with self.subTest(output_hash_version=version):
+                ok, violations = bench_guard.check_external_draft(
+                    {"external_draft": dict(base_ext, output_hash_version=version)}
+                )
+                self.assertFalse(ok)
+                self.assertTrue(any(v.startswith("INVALID_EXTERNAL_DRAFT_OUTPUT_HASH_VERSION:") for v in violations))
+
+        legacy = base_ext.copy()
+        del legacy["output_hash_version"]
+        receipt = _valid_offline_receipt(external_draft=legacy)
+        ok, violations = bench_guard.check_external_draft(receipt)
+        self.assertFalse(ok)
+        self.assertTrue(any(v.startswith("INVALID_EXTERNAL_DRAFT_OUTPUT_HASH_VERSION:") for v in violations))
+        receipt["requests"][1]["warmup"] = True
+        ok, violations = bench_guard.check_external_draft(receipt)
         self.assertTrue(ok, violations)
 
         mit_ext = dict(base_ext, license_spdx="MIT")

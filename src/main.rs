@@ -1659,7 +1659,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             stats.accepted,
             stats.committed,
             stats.sentinel_disabled_steps,
-            &generated,
+            &[(0, &generated)],
             sampling_active,
             if stats.verify_steps > 0 { plan } else { Plan::EXACT },
         )
@@ -2001,7 +2001,7 @@ mod batch_cli_tests {
             5,
             12,
             4,
-            &tokens,
+            &[(0, &tokens)],
             false,
             Plan::EXACT,
         );
@@ -2019,6 +2019,7 @@ mod batch_cli_tests {
         assert_eq!(ext["committed_tokens"], json!(7));
         assert_eq!(ext["sentinel_disabled_steps"], json!(4));
         assert_eq!(ext["lossless_mode"], json!("greedy_0ulp_certified"));
+        assert_eq!(ext["output_hash_version"], json!(2));
         assert_eq!(ext["output_tokens_sha256"].as_str().map(str::len), Some(64));
         assert_eq!(ext["mean_acceptance_length"], json!(3.5));
     }

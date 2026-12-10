@@ -1413,6 +1413,12 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
             f"must be one of {sorted(ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES)}"
         )
 
+    hash_version = ext.get("output_hash_version")
+    if hash_version is not None and (type(hash_version) is not int or hash_version != 2):
+        violations.append(
+            f"INVALID_EXTERNAL_DRAFT_OUTPUT_HASH_VERSION: output_hash_version={hash_version!r} must be integer 2"
+        )
+
     verify_plan = ext.get("verify_plan")
     plan_ok, plan_bits, plan_err = _parse_verify_plan(verify_plan)
     kind_val = ext.get("kind")
@@ -1496,6 +1502,15 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
             )
 
     if lossless_mode == "greedy_0ulp_certified":
+        if hash_version is None:
+            try:
+                reqs = _successful_requests(receipt)
+            except ValueError:
+                reqs = None
+            if reqs is not None and len(reqs) > 1:
+                violations.append(
+                    "INVALID_EXTERNAL_DRAFT_OUTPUT_HASH_VERSION: multiple successful requests require output_hash_version 2"
+                )
         out_hash = ext.get("output_tokens_sha256")
         base_hash = ext.get("baseline_output_tokens_sha256")
         if base_hash is None:

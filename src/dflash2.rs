@@ -368,6 +368,10 @@ pub struct ExternalDraftReceipt {
     pub lossless_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_plan: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_plan_bits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_hash_version: Option<u32>,
     pub output_tokens_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_output_tokens_sha256: Option<String>,
@@ -377,10 +381,26 @@ fn default_external_draft_kind() -> String {
     "dflash2".to_string()
 }
 
+/// Hash a flat token sequence in the legacy receipt format.
 pub fn hash_output_tokens_sha256(tokens: &[u32]) -> String {
     let mut hasher = Sha256::new();
     for &token in tokens {
         hasher.update(&token.to_le_bytes());
+    }
+    hex_sha256(&hasher.finalize())
+}
+
+/// Hash output streams in admission order, including each stream's sequence and token count.
+pub fn output_streams_sha256(streams: &[(u64, &[u32])]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"dflash2-output-v2\0");
+    hasher.update(&(streams.len() as u64).to_le_bytes());
+    for &(seq, tokens) in streams {
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(&(tokens.len() as u64).to_le_bytes());
+        for &token in tokens {
+            hasher.update(&token.to_le_bytes());
+        }
     }
     hex_sha256(&hasher.finalize())
 }
@@ -396,7 +416,7 @@ impl ExternalDraftReceipt {
         accepted: u64,
         _committed_tokens: u64,
         sentinel_disabled_steps: u64,
-        output_tokens: &[u32],
+        output_streams: &[(u64, &[u32])],
         sampling_active: bool,
         plan: Plan,
     ) -> Self {
@@ -438,7 +458,9 @@ impl ExternalDraftReceipt {
             lossless_mode: lossless_mode.into(),
             verify_plan: (!decode_plan.is_exact())
                 .then(|| format!("{:#x} ({})", decode_plan.bits(), decode_plan.names().join("|"))),
-            output_tokens_sha256: hash_output_tokens_sha256(output_tokens),
+            verify_plan_bits: Some(decode_plan.bits()),
+            output_hash_version: Some(2),
+            output_tokens_sha256: output_streams_sha256(output_streams),
             baseline_output_tokens_sha256: None,
         }
     }
@@ -1406,8 +1428,10 @@ mod tests {
             sentinel_disabled_steps: 0,
             lossless_mode: "greedy_0ulp_certified".into(),
             verify_plan: None,
-            output_tokens_sha256: hash_output_tokens_sha256(&[10, 20, 30]),
-            baseline_output_tokens_sha256: Some(hash_output_tokens_sha256(&[10, 20, 30])),
+            verify_plan_bits: Some(0),
+            output_hash_version: Some(2),
+            output_tokens_sha256: output_streams_sha256(&[(0, &[10, 20, 30])]),
+            baseline_output_tokens_sha256: Some(output_streams_sha256(&[(0, &[10, 20, 30])])),
         };
         let encoded = serde_json::to_string(&receipt).unwrap();
         let decoded: ExternalDraftReceipt = serde_json::from_str(&encoded).unwrap();
@@ -1415,17 +1439,32 @@ mod tests {
 
         let mut old_val = serde_json::to_value(&receipt).unwrap();
         let obj = old_val.as_object_mut().unwrap();
+        obj.remove("verify_plan_bits");
+        obj.remove("output_hash_version");
+        obj.insert("output_tokens_sha256".into(), json!(hash_output_tokens_sha256(&[10, 20, 30])));
         obj.remove("baseline_output_tokens_sha256");
         obj.remove("kind");
         obj.remove("draft_tokens");
         obj.remove("accepted");
         obj.remove("sentinel_disabled_steps");
         let compat: ExternalDraftReceipt = serde_json::from_value(old_val).unwrap();
+        assert_eq!(compat.verify_plan_bits, None);
+        assert_eq!(compat.output_hash_version, None);
         assert_eq!(compat.baseline_output_tokens_sha256, None);
         assert_eq!(compat.kind, "dflash2");
         assert_eq!(compat.draft_tokens, 0);
         assert_eq!(compat.accepted, 0);
         assert_eq!(compat.sentinel_disabled_steps, 0);
+    }
+
+    #[test]
+    fn output_streams_sha256_preserves_lane_boundaries() {
+        let digest = output_streams_sha256(&[(0, &[1]), (1, &[2, 3])]);
+        assert_eq!(
+            digest,
+            "e7f938efc87a5eef2616d8e264d837d194d74570b4c2f13f67421a3ce7a5893e"
+        );
+        assert_ne!(digest, output_streams_sha256(&[(0, &[1, 2]), (1, &[3])]));
     }
 
     #[test]
@@ -1532,7 +1571,7 @@ mod tests {
             0,
             9,
             3,
-            &[1, 2, 3],
+            &[(0, &[1, 2, 3])],
             false,
             Plan::EXACT,
         );
@@ -1541,18 +1580,19 @@ mod tests {
         assert_eq!(receipt.mean_acceptance_length, 0.0);
 
         let candidate = Plan::C_QWEN_DFLASH_QMM;
-        for (plan, sampled, expected_mode, expected_plan) in [
-            (Plan::EXACT, false, "greedy_0ulp_certified", None),
-            (Plan::EXACT, true, "stochastic_unbiased_certified", None),
-            (candidate, false, "lossy_plan_verify", Some("0x80 (C_QWEN_DFLASH_QMM)")),
-            (candidate, true, "lossy_plan_verify", Some("0x80 (C_QWEN_DFLASH_QMM)")),
+        for (plan, sampled, expected_mode, expected_plan, expected_bits) in [
+            (Plan::EXACT, false, "greedy_0ulp_certified", None, 0),
+            (Plan::EXACT, true, "stochastic_unbiased_certified", None, 0),
+            (candidate, false, "lossy_plan_verify", Some("0x80 (C_QWEN_DFLASH_QMM)"), 0x80),
+            (candidate, true, "lossy_plan_verify", Some("0x80 (C_QWEN_DFLASH_QMM)"), 0x80),
         ] {
             let receipt = ExternalDraftReceipt::from_run(
-                &manifest, DraftQuant::Q4, 1_000_000, 1, 7, 0, 1, 0, &[1], sampled, plan,
+                &manifest, DraftQuant::Q4, 1_000_000, 1, 7, 0, 1, 0, &[(0, &[1])], sampled, plan,
             );
             assert_eq!(receipt.lossless_mode, expected_mode);
             assert_eq!(receipt.verify_plan.as_deref(), expected_plan);
             let encoded = serde_json::to_value(&receipt).unwrap();
+            assert_eq!(encoded["verify_plan_bits"], json!(expected_bits));
             assert_eq!(encoded.get("verify_plan").and_then(Value::as_str), expected_plan);
             assert_eq!(serde_json::from_value::<ExternalDraftReceipt>(encoded).unwrap(), receipt);
         }
