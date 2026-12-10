@@ -193,9 +193,15 @@ struct SyntheticDsparkFixture {
     SyntheticDsparkFixture() : embed_tokens(Array(0.0f)) {}
 };
 
-SyntheticDsparkFixture make_fixture(uint32_t seed) {
+SyntheticDsparkFixture make_fixture(uint32_t seed, bool fp8 = false) {
     SyntheticDsparkFixture f;
     f.cfg = make_mini_dspark_config();
+    if (fp8) {
+        f.cfg.q_lora_rank = 128;
+        f.cfg.o_lora_rank = 128;
+        f.cfg.moe_latent_size = f.cfg.moe_intermediate_size = 128;
+        f.cfg.validate();
+    }
     const auto& cfg = f.cfg;
 
     f.embed_tokens = make_bf16({cfg.vocab_size, cfg.hidden_size}, seed + 100, 0.4f);
@@ -238,6 +244,17 @@ SyntheticDsparkFixture make_fixture(uint32_t seed) {
         st.mlp_mhc = make_mhc_weights(cfg, sb + 50);
         st.post_attention_layernorm = make_pos_bf16({cfg.hidden_size}, sb + 60);
         st.moe = make_latent_moe(cfg, sb + 70);
+        if (fp8) {
+            for (auto* w : {&sa.linear_q_down_proj, &sa.linear_kv_proj, &st.moe.fc1_latent_proj,
+                            &st.moe.shared_w1, &st.moe.shared_w3}) {
+                const auto [weight, scale] = vf::bailing::quantize_fp8_block_128(w->dequantize_f32());
+                *w = LinearWeight::make_fp8_block(weight, scale);
+            }
+            const auto [weight, scale] = vf::bailing::quantize_fp8_block_128(
+                make_f32({cfg.hca_o_group_total_out_dim(), cfg.hca_o_group_in_dim()}, sb + 38, 0.12f));
+            sa.linear_o_group_proj = GroupedLinearWeight::make_from_stacked(
+                LinearWeight::make_fp8_block(weight, scale), cfg.o_groups);
+        }
     }
 
     f.dspark.mhc_contract = make_mhc_contract(cfg, seed + 5000);
@@ -777,6 +794,19 @@ void test_markov_multimax_confidence_parity() {
         }
     }
 
+    f.dspark.confidence_proj = LinearWeight::make_dense(mx::full(
+        {1, cfg.hidden_size + cfg.dspark_markov_rank}, std::numeric_limits<float>::quiet_NaN()));
+    for (float temperature : {0.0f, 0.8f}) {
+        auto nan_opts = opts;
+        nan_opts.temperature = temperature;
+        nan_opts.confidence_threshold = 0.01f;
+        const auto nan_prop = propose_dspark_block(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, anchor, nan_opts);
+        check(nan_prop.raw_block_size == gamma && nan_prop.draft_tokens.empty() &&
+              !nan_prop.confidence_probs.empty() && std::isnan(nan_prop.confidence_probs.front()),
+              "NaN confidence truncates both greedy and sampled drafts");
+    }
+
     std::cout << "[PASS] test_markov_multimax_confidence_parity\n";
 }
 
@@ -1102,37 +1132,55 @@ void test_greedy_and_sampled_verify() {
               "test4: sampled K==0 verify failed");
     }
 
-    // Verify pretransposed mHC weights preserve 0-ULP DSpark draft tokens and step logits.
-    {
-        auto f_pt = make_fixture(2026);
-        Ernie55DsparkState s_raw(f_pt.cfg);
-        Ernie55DsparkState s_pt(f_pt.cfg);
-        Array cap = make_bf16({16, 3 * f_pt.cfg.hidden_size}, 2027, 0.35f);
-        commit_context(f_pt.cfg, f_pt.dspark, s_raw, cap, 0, true);
-        DsparkProposeOptions p_opts;
-        p_opts.return_step_logits = true;
-        auto prop_raw = propose_dspark_block(
-            f_pt.cfg, f_pt.dspark, f_pt.embed_tokens, f_pt.lm_head, &f_pt.multimax, s_raw, 9u, p_opts);
+    std::cout << "[PASS] test_greedy_and_sampled_verify\n";
+}
 
-        f_pt.dspark.mhc_contract.hc_head_fn_t =
-            mx::contiguous(mx::transpose(f_pt.dspark.mhc_contract.hc_head_fn));
-        f_pt.dspark.mhc_contract.hc_head_fn = Array(0.0f);
-        for (auto& st : f_pt.dspark.stages) {
-            st.attn_mhc.mapping_proj_t = mx::contiguous(mx::transpose(st.attn_mhc.mapping_proj));
-            st.attn_mhc.mapping_proj = Array(0.0f);
-            st.mlp_mhc.mapping_proj_t = mx::contiguous(mx::transpose(st.mlp_mhc.mapping_proj));
-            st.mlp_mhc.mapping_proj = Array(0.0f);
-        }
-        commit_context(f_pt.cfg, f_pt.dspark, s_pt, cap, 0, true);
-        auto prop_pt = propose_dspark_block(
-            f_pt.cfg, f_pt.dspark, f_pt.embed_tokens, f_pt.lm_head, &f_pt.multimax, s_pt, 9u, p_opts);
-        check(prop_raw.draft_tokens == prop_pt.draft_tokens,
-              "dspark pretransposed mHC draft_tokens 0-ULP");
-        check(to_host_bf16_bits(*prop_raw.step_logits) == to_host_bf16_bits(*prop_pt.step_logits),
-              "dspark pretransposed mHC step_logits 0-ULP");
+void test_finish_weights_parity() {
+    auto f = make_fixture(2026, true);
+    auto packed = f.dspark;
+    for (auto& stage : f.dspark.stages) {
+        stage.attn.linear_o_group_proj.stacked = LinearWeight{};
+    }
+    packed.finish_weights();
+    check(packed.nbytes() == f.dspark.nbytes(), "DSpark packing preserves resident bytes");
+    for (const auto& stage : packed.stages) {
+        check(stage.attn.packed_qkv.out_dim == f.cfg.q_lora_rank + f.cfg.head_dim &&
+              stage.moe.packed_latent_shared.out_dim == 3 * f.cfg.moe_latent_size &&
+              stage.attn_mhc.mapping_proj_t && stage.mlp_mhc.mapping_proj_t &&
+              stage.attn_mhc.mapping_proj.ndim() == 0 && stage.mlp_mhc.mapping_proj.ndim() == 0,
+              "DSpark finish packs the three stages and releases original mHC weights");
     }
 
-    std::cout << "[PASS] test_greedy_and_sampled_verify\n";
+    Ernie55DsparkState raw_state(f.cfg);
+    Ernie55DsparkState packed_state(f.cfg);
+    auto captures = make_bf16({16, 3 * f.cfg.hidden_size}, 2027, 0.35f);
+    commit_context(f.cfg, f.dspark, raw_state, captures, 0, true);
+    commit_context(f.cfg, packed, packed_state, captures, 0, true);
+    for (int stage = 0; stage < f.cfg.dspark_num_stages; ++stage) {
+        const auto index = static_cast<size_t>(stage);
+        check(to_host_bf16_bits(raw_state.stage_rings[index].read_recent_chronological(16)) ==
+              to_host_bf16_bits(packed_state.stage_rings[index].read_recent_chronological(16)),
+              "DSpark packed KV commit is 0 ULP");
+    }
+    DsparkProposeOptions opts;
+    opts.return_step_logits = true;
+    auto raw = propose_dspark_block(
+        f.cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, raw_state, 9u, opts);
+    auto fused = propose_dspark_block(
+        f.cfg, packed, f.embed_tokens, f.lm_head, &f.multimax, packed_state, 9u, opts);
+    check(raw.draft_tokens.size() == static_cast<size_t>(f.cfg.dspark_block_size) &&
+          raw.draft_tokens == fused.draft_tokens && raw.step_logits && fused.step_logits,
+          "DSpark packed draft tokens match across all Markov steps");
+    const auto raw_logits = to_host_f32(*raw.step_logits);
+    const auto fused_logits = to_host_f32(*fused.step_logits);
+    check(raw_logits.size() == fused_logits.size() &&
+          std::memcmp(raw_logits.data(), fused_logits.data(), raw_logits.size() * sizeof(float)) == 0,
+          "DSpark packed FP32 step logits match at 0 ULP");
+    check(raw.confidence_logits.size() == fused.confidence_logits.size() &&
+          std::memcmp(raw.confidence_logits.data(), fused.confidence_logits.data(),
+                      raw.confidence_logits.size() * sizeof(float)) == 0,
+          "DSpark packed FP32 confidence matches at 0 ULP");
+    std::cout << "[PASS] test_finish_weights_parity\n";
 }
 
 }  // namespace
@@ -1143,6 +1191,7 @@ int main() {
         test_markov_multimax_confidence_parity();
         test_ring_isolation_and_rollback();
         test_greedy_and_sampled_verify();
+        test_finish_weights_parity();
         std::cout << "ALL ERNIE 5.5 DSPARK TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

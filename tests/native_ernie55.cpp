@@ -4,8 +4,10 @@
 
 #include "../native/ernie55.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <string_view>
@@ -250,9 +252,11 @@ void identical(const Array& a, const Array& b, std::string_view label) {
 void test_trunk() {
     auto model = fixture();
     const auto& hca0 = std::get<Ernie55HcaWeights>(model.layers[0].attention);
-    check(hca0.linear_o_group_proj.out_dim == 0 &&
+    check(hca0.linear_o_group_proj.out_dim == model.config.hca_o_group_total_out_dim() &&
+          hca0.linear_o_group_proj.weight.flags().row_contiguous &&
+          hca0.linear_o_group_proj.scales.flags().row_contiguous &&
           static_cast<int>(hca0.cached_o_groups.size()) == model.config.o_groups,
-          "HCA linear_o_group_proj releases stacked handle after building group views");
+          "HCA keeps contiguous checkpoint buffers and per-group prefill views");
     check(model.contract.hc_head_fn_t.has_value() && model.contract.hc_head_fn.ndim() == 0 &&
           model.layers[0].attention_mix.mapping_proj_t.has_value() &&
           model.layers[0].attention_mix.mapping_proj.ndim() == 0 &&
@@ -416,14 +420,15 @@ void test_dspark_end_to_end() {
     std::vector<uint32_t> dspark_gen{dspark_tok};
     while (static_cast<int>(dspark_gen.size()) < gen_steps) {
         const int remaining = gen_steps - static_cast<int>(dspark_gen.size());
-        const int draft_limit = std::min({model.config.dspark_block_size, remaining, kDefaultSwaSlack - 1});
+        const int draft_limit = std::min({model.config.dspark_block_size, remaining - 1, kDefaultSwaSlack - 1});
         DsparkProposeOptions opts;
         opts.gamma = draft_limit;
         opts.exact_lanes = true;
         opts.eval_confidence = false;
-        const auto proposal = propose_dspark_block(
-            model.config, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax,
-            *dspark_sess.dspark_state, dspark_tok, opts);
+        const auto proposal = draft_limit > 0
+            ? propose_dspark_block(model.config, *model.dspark, model.embed_tokens, model.lm_head,
+                                   &model.multimax, *dspark_sess.dspark_state, dspark_tok, opts)
+            : DsparkProposal{};
         std::vector<int32_t> verify_ids;
         verify_ids.reserve(1 + proposal.draft_tokens.size());
         verify_ids.push_back(static_cast<int32_t>(dspark_tok));
@@ -449,6 +454,53 @@ void test_dspark_end_to_end() {
     identical(forward_decode_batch(model, {&plain_lane, 1}, {&tail_plain, 1}),
               forward_decode_batch(model, {&dspark_lane, 1}, {&tail_dspark, 1}),
               "post-dspark decode logits 0-ULP vs plain");
+
+    // Exercise production draft options with the target still in exact decode mode.
+    dspark_sess.restore_mark(saved_mark);
+    std::vector<uint32_t> auto_gen{plain_gen[0]};
+    bool ran_verify = false;
+    bool ran_conf_fallback = false;
+    setenv("VESPERFORGE_ERNIE55_DSPARK_CONF", "0", 1);
+    setenv("VESPERFORGE_ERNIE55_DSPARK_K", "999999999999999999999999", 1);
+    const auto tail_opts = dspark_probe_options(3, false);
+    check(tail_opts.gamma == 3 && !tail_opts.eval_confidence && tail_opts.confidence_threshold == 0.0f,
+          "DSpark clamps oversized K to the available tail and disables confidence at zero");
+    setenv("VESPERFORGE_ERNIE55_DSPARK_CONF", "2", 1);
+    const auto clamped_opts = dspark_probe_options(3, false);
+    check(clamped_opts.eval_confidence && clamped_opts.confidence_threshold == 1.0f,
+          "DSpark caps positive confidence thresholds at one");
+    for (const char* threshold : {"0.0001", "1"}) {
+        setenv("VESPERFORGE_ERNIE55_DSPARK_K", "4", 1);
+        setenv("VESPERFORGE_ERNIE55_DSPARK_CONF", threshold, 1);
+        const auto opts = dspark_probe_options(model.config.dspark_block_size, false);
+        unsetenv("VESPERFORGE_ERNIE55_DSPARK_K");
+        unsetenv("VESPERFORGE_ERNIE55_DSPARK_CONF");
+        check(opts.gamma == 4 && opts.eval_confidence && !opts.exact_lanes &&
+              opts.confidence_threshold == std::strtof(threshold, nullptr),
+              "DSpark probe options select K and confidence independently of target precision");
+        const auto proposal = propose_dspark_block(
+            model.config, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax,
+            *dspark_sess.dspark_state, auto_gen.back(), opts);
+        check(proposal.raw_block_size == 4, "DSpark honors the K override");
+        const int32_t anchor = static_cast<int32_t>(auto_gen.back());
+        if (proposal.draft_tokens.empty()) {
+            check(opts.confidence_threshold == 1.0f, "low threshold keeps drafts for target verification");
+            auto_gen.push_back(greedy_id(forward_decode_batch(
+                model, {&dspark_lane, 1}, {&anchor, 1}, vf::precision::exact, opts.exact_lanes)));
+            ran_conf_fallback = true;
+        } else {
+            std::vector<int32_t> ids{anchor};
+            ids.insert(ids.end(), proposal.draft_tokens.begin(), proposal.draft_tokens.end());
+            const auto verify = forward_dspark_verify(
+                model, dspark_sess, ids, vf::precision::exact, {}, opts.exact_lanes);
+            auto_gen.insert(auto_gen.end(), verify.emitted_tokens.begin(), verify.emitted_tokens.end());
+            ran_verify = true;
+        }
+    }
+    check(ran_verify && ran_conf_fallback && std::equal(auto_gen.begin(), auto_gen.end(), plain_gen.begin()) &&
+          dspark_sess.position() == static_cast<int>(prompt.size() + auto_gen.size() - 1) &&
+          dspark_sess.dspark_state->committed_length() == dspark_sess.position(),
+          "DSpark auto draft with K and confidence matches the plain W=1 greedy prefix at 0 bit diff");
 
     // 2. Restore savepoint and verify stop-token truncation leaves trunk and DSpark aligned.
     dspark_sess.restore_mark(saved_mark);

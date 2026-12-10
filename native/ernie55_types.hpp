@@ -8,6 +8,7 @@
 
 #include <mlx/mlx.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -29,6 +30,29 @@ inline Array ernie55_linear(const Array& x, const LinearWeight& w, bool exact_la
         return vf::bailing::dense_linear_exact_metal(x, w.weight, out_dtype);
     }
     return vf::bailing::linear_project(x, w, exact_lanes, out_dtype);
+}
+
+inline std::array<Array, 2> ernie55_project_qkv(const Array& x, const LinearWeight& packed,
+                                               const LinearWeight& query, const LinearWeight& kv,
+                                               int first_width, bool exact_lanes) {
+    if (packed.out_dim == 0) {
+        return {ernie55_linear(x, query, exact_lanes, mx::bfloat16),
+                ernie55_linear(x, kv, exact_lanes, mx::bfloat16)};
+    }
+    if (!exact_lanes && x.shape(0) >= 16) {
+        return {ernie55_linear(x, vf::bailing::fp8_part_view(packed, 0, first_width),
+                              false, mx::bfloat16),
+                ernie55_linear(x, vf::bailing::fp8_part_view(packed, first_width, packed.out_dim),
+                              false, mx::bfloat16)};
+    }
+    return vf::bailing::fp8_block_split2_metal(x, packed.weight, packed.scales, first_width);
+}
+
+inline Array ernie55_project_kv(const Array& x, const LinearWeight& packed,
+                                const LinearWeight& kv, int first_width, bool exact_lanes) {
+    if (packed.out_dim == 0) return ernie55_linear(x, kv, exact_lanes, mx::bfloat16);
+    return ernie55_linear(x, vf::bailing::fp8_part_view(packed, first_width, packed.out_dim),
+                          exact_lanes, mx::bfloat16);
 }
 
 inline constexpr int kFp8BlockSize = vf::bailing::kFp8BlockSize;
@@ -329,6 +353,7 @@ struct GroupedLinearWeight {
     int group_out_dim = 0;
     int group_in_dim = 0;
     std::vector<LinearWeight> groups;
+    LinearWeight stacked;  // Shares the backing buffers of the group views
 
     static GroupedLinearWeight make_from_stacked(const LinearWeight& stacked, int num_groups) {
         if (num_groups <= 0 || stacked.out_dim <= 0 || (stacked.out_dim % num_groups) != 0) {
@@ -346,6 +371,7 @@ struct GroupedLinearWeight {
         gw.group_in_dim = g_in;
         gw.groups.reserve(static_cast<size_t>(num_groups));
 
+        gw.stacked = stacked;
         const int sb_rows = g_out / kFp8BlockSize;
         for (int g = 0; g < num_groups; ++g) {
             const int r0 = g * g_out;
@@ -438,6 +464,12 @@ struct MhcWeights {
           alpha_res(Array(0.0f)),
           bias(Array(0.0f)) {}
 
+    void pretranspose(std::vector<Array>& roots) {
+        if (mapping_proj_t) return;
+        mapping_proj_t = mx::contiguous(mx::transpose(mx::astype(mapping_proj, mx::float32)));
+        roots.push_back(*mapping_proj_t);
+    }
+
     size_t nbytes() const {
         const size_t proj_bytes = mapping_proj_t ? mapping_proj_t->nbytes() : mapping_proj.nbytes();
         return proj_bytes + alpha_pre.nbytes() + alpha_post.nbytes() +
@@ -456,6 +488,12 @@ struct MhcContractWeights {
         : hc_head_fn(Array(0.0f)),
           hc_head_base(Array(0.0f)),
           hc_head_scale(Array(0.0f)) {}
+
+    void pretranspose(std::vector<Array>& roots) {
+        if (hc_head_fn_t) return;
+        hc_head_fn_t = mx::contiguous(mx::transpose(mx::astype(hc_head_fn, mx::float32)));
+        roots.push_back(*hc_head_fn_t);
+    }
 
     size_t nbytes() const {
         const size_t fn_bytes = hc_head_fn_t ? hc_head_fn_t->nbytes() : hc_head_fn.nbytes();
@@ -478,9 +516,10 @@ struct DenseSituMlpWeights {
     LinearWeight gate_proj;  // FP8 [14336, 4096]
     LinearWeight up_proj;    // FP8 [14336, 4096]
     LinearWeight down_proj;  // FP8 [4096, 14336]
+    LinearWeight packed_gate_up;
 
     size_t nbytes() const {
-        return gate_proj.nbytes() + up_proj.nbytes() + down_proj.nbytes();
+        return gate_proj.nbytes() + up_proj.nbytes() + down_proj.nbytes() + packed_gate_up.nbytes();
     }
 };
 
@@ -504,18 +543,25 @@ struct LatentMoeWeights {
     LinearWeight shared_w1;  // FP8 [2048, 4096] (gate)
     LinearWeight shared_w2;  // FP8 [4096, 2048] (down)
     LinearWeight shared_w3;  // FP8 [2048, 4096] (up)
+    LinearWeight packed_latent_shared;
 
     LatentMoeWeights()
         : e_score_correction_bias(Array(0.0f)),
           routed_scaling_factor_param(Array(0.0f)),
           latent_norm(Array(0.0f)) {}
 
+    void pack_shared_projections() {
+        vf::bailing::pack_fp8_parts(packed_latent_shared,
+                                    std::array{&fc1_latent_proj, &shared_w1, &shared_w3});
+    }
+
     size_t nbytes() const {
         return gate.nbytes() + gate_1.nbytes() +
                e_score_correction_bias.nbytes() + routed_scaling_factor_param.nbytes() +
                fc1_latent_proj.nbytes() + fc2_latent_proj.nbytes() + latent_norm.nbytes() +
                w1_bank.nbytes() + w2_bank.nbytes() + w3_bank.nbytes() +
-               shared_w1.nbytes() + shared_w2.nbytes() + shared_w3.nbytes();
+               shared_w1.nbytes() + shared_w2.nbytes() + shared_w3.nbytes() +
+               packed_latent_shared.nbytes();
     }
 };
 

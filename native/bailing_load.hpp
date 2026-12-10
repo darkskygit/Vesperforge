@@ -279,25 +279,6 @@ inline void load_expert_bank(BailingModel& model, int layer, int projection, int
     throw std::invalid_argument("invalid Bailing expert bank layout");
 }
 
-template <size_t N>
-void pack_fp8_parts(LinearWeight& dst, const std::array<LinearWeight*, N>& parts) {
-    const auto& first = *parts.front();
-    if (first.out_dim <= 0 || first.out_dim % 128 != 0) return;
-    std::vector<Array> weights;
-    std::vector<Array> scales;
-    for (auto* part : parts) {
-        if (part->format != WeightFormat::fp8_block_128 || part->out_dim != first.out_dim ||
-            part->in_dim != first.in_dim) return;
-        weights.push_back(part->weight);
-        scales.push_back(part->scales);
-    }
-    auto packed = LinearWeight::make_fp8_block(mx::concatenate(weights, 0), mx::concatenate(scales, 0));
-    mx::eval(packed.weight, packed.scales);
-    mx::synchronize();
-    for (auto* part : parts) *part = LinearWeight{};
-    dst = std::move(packed);
-}
-
 inline LinearWeight make_q3_draft_head(const LinearWeight& head) {
     constexpr int group = 64;
     constexpr int bits = 3;

@@ -4,6 +4,7 @@
 //   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_bailing_quant
 
 #include "bailing_load.hpp"
+#include "ernie55_types.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -138,6 +139,59 @@ void packed_projection_parity(int width, const char* name) {
     }
     std::cout << "PASS " << name << " M=1..8 0 ULP, packing peak "
               << peak_bytes / (1024.0 * 1024.0) << " MiB\n";
+}
+
+void split_projection_parity() {
+    constexpr int k = 4096;
+    constexpr int first_width = 1024;
+    auto x = bf16({8, k}, 310);
+    for (int second_width : {576, 512}) {
+        std::array parts{
+            LinearWeight::make_fp8_block(fp8({first_width, k}, 311), scales({8, 32}, 312)),
+            LinearWeight::make_fp8_block(fp8({second_width, k}, 313),
+                                         scales({(second_width + 127) / 128, 32}, 314)),
+        };
+        const auto unpacked = parts;
+        LinearWeight packed;
+        pack_fp8_parts(packed, std::array{&parts[0], &parts[1]}, false);
+        check(packed.nbytes() == unpacked[0].nbytes() + unpacked[1].nbytes() &&
+              parts[0].out_dim == 0 && parts[1].out_dim == 0,
+              "split packing retains only the original FP8 bytes");
+        for (int m : {1, 4, 7, 8}) {
+            auto input = rows(x, 0, m);
+            const auto split = fp8_block_split2_metal(input, packed.weight, packed.scales, first_width);
+            for (size_t i = 0; i < split.size(); ++i) {
+                const auto& w = unpacked[i];
+                check(bits_equal(split[i], fp8_block_linear_metal(input, w.weight, w.scales)),
+                      "unequal FP8 split is 0 ULP");
+                check(split[i].flags().row_contiguous, "unequal FP8 split output has contiguous rows");
+            }
+        }
+        if (second_width == 576) {
+            auto reversed = unpacked;
+            LinearWeight rejected;
+            pack_fp8_parts(rejected, std::array{&reversed[1], &reversed[0]}, false);
+            check(rejected.out_dim == 0 && reversed[1].out_dim == 576 && reversed[0].out_dim == first_width,
+                  "packing rejects an unaligned leading FP8 scale block");
+
+            bool rejected_width = false;
+            try {
+                fp8_block_split2_metal(x, packed.weight, packed.scales, second_width);
+            } catch (const std::invalid_argument&) {
+                rejected_width = true;
+            }
+            check(rejected_width, "split rejects an unaligned FP8 split point");
+
+            auto input = bf16({16, k}, 315);
+            const auto prefill = vf::ernie55::ernie55_project_qkv(
+                input, packed, parts[0], parts[1], first_width, false);
+            for (size_t i = 0; i < prefill.size(); ++i) {
+                check(bits_equal(prefill[i], linear_project(input, unpacked[i], false)),
+                      "unequal FP8 prefill preserves independent projections at 0 ULP");
+            }
+        }
+    }
+    std::cout << "PASS unequal FP8 split for HCA and MLA 0 ULP\n";
 }
 
 void decode() {
@@ -493,6 +547,7 @@ int main() {
     dequant();
     packed_projection_parity<5>(4096, "packed KDA qkvfg");
     packed_projection_parity<2>(768, "packed shared gate/up");
+    split_projection_parity();
     decode();
     prefill();
     packed_routes();

@@ -8,6 +8,7 @@
 //     softmax_offset sink, VHA)
 //   - Exact prefix commit and rollback across block and window boundaries
 
+#include "ernie55_blocks.hpp"
 #include "ernie55_types.hpp"
 #include "ernie55_indexer.hpp"
 #include "ernie55_prefill_attn.hpp"
@@ -191,6 +192,7 @@ struct Ernie55AttnConfig {
 // ---------------------------------------------------------------------------
 
 struct Ernie55HcaWeights {
+    LinearWeight packed_qkv;
     LinearWeight linear_q_down_proj;       // [q_lora_rank, hidden_size]
     Array q_layernorm;                     // [q_lora_rank] BF16
     LinearWeight linear_q_up_proj;         // [num_attention_heads * head_dim, q_lora_rank]
@@ -265,6 +267,7 @@ struct Ernie55HcaWeights {
 };
 
 struct Ernie55MlaDsaWeights {
+    LinearWeight packed_qkv;
     LinearWeight q_a_proj;               // [mla_q_lora_rank, hidden_size]
     Array q_a_layernorm;                 // [mla_q_lora_rank] BF16
     LinearWeight q_b_proj;               // [H * (nope + rope), mla_q_lora_rank]
@@ -1326,121 +1329,6 @@ inline Array run_hca_swa_merge(const Array& q, const Array& sink, const Array& p
                   {{"T", q.dtype()}, {"HEAD_DIM", head_dim}}, std::nullopt, false, {})[0];
 }
 
-// Single-launch grid.z=o_groups 3D FP8 projection using cached per-group views.
-// Works even after Ernie55HcaWeights::linear_o_group_proj is released at load.
-inline Array grouped_o_proj_3d(const Array& o_mixed,
-                               const std::vector<LinearWeight>& groups,
-                               int o_groups,
-                               int g_out,
-                               int g_in,
-                               bool exact_lanes) {
-    constexpr int kMaxGroups = 8;
-    const int seq = o_mixed.shape(0);
-    if (o_groups <= 0 || o_groups > kMaxGroups ||
-        static_cast<int>(groups.size()) != o_groups ||
-        mx::default_device() != mx::Device::gpu ||
-        (g_out % vf::bailing::kFp8BlockSize) != 0) {
-        return Array(0.0f);
-    }
-    for (int g = 0; g < o_groups; ++g) {
-        if (groups[static_cast<size_t>(g)].format != vf::bailing::WeightFormat::fp8_block_128 ||
-            groups[static_cast<size_t>(g)].out_dim != g_out ||
-            groups[static_cast<size_t>(g)].in_dim != g_in) {
-            return Array(0.0f);
-        }
-    }
-    Array xc = mx::contiguous(o_mixed);
-    if (!exact_lanes && seq >= 16 &&
-        size_t(o_groups) * size_t(g_out) * size_t(g_in) * sizeof(uint16_t) <= vf::bailing::fp8_prefill_budget) {
-        std::vector<Array> w_deq;
-        w_deq.reserve(static_cast<size_t>(o_groups));
-        for (int g = 0; g < o_groups; ++g) {
-            w_deq.push_back(vf::bailing::dequantize_fp8_block_128_bf16_metal(
-                groups[static_cast<size_t>(g)].weight, groups[static_cast<size_t>(g)].scales));
-        }
-        Array w3 = mx::transpose(mx::stack(w_deq, 0), {0, 2, 1});
-        Array x3 = mx::transpose(mx::reshape(mx::astype(xc, mx::bfloat16), {seq, o_groups, g_in}), {1, 0, 2});
-        return mx::reshape(mx::transpose(mx::matmul(x3, w3), {1, 0, 2}), {seq, o_groups * g_out});
-    }
-
-    static const auto fp8_3d = vf::metal_kernel(
-        "vf_ernie55_ogroup_fp8_3d",
-        []() {
-            std::vector<std::string> in{"x", "scales", "dims"};
-            for (int i = 0; i < kMaxGroups; ++i) in.push_back("w" + std::to_string(i));
-            return in;
-        }(),
-        {"y"},
-        R"metal(
-        const int m_rows = dims[0], g_out = dims[1], g_in = dims[2], kb = dims[3], o_groups = dims[4], sb_g = dims[5];
-        const int lid = int(thread_index_in_simdgroup);
-        const int first = int(threadgroup_position_in_grid.x) * W_LANES;
-        const int row = int(threadgroup_position_in_grid.y) * SG + int(simdgroup_index_in_threadgroup);
-        const int grp = int(threadgroup_position_in_grid.z);
-        const bool valid_row = row < g_out && grp < o_groups;
-        constexpr bool staged = W_LANES >= 4 && metal::is_same_v<T, bfloat16_t>;
-        if (!staged && !valid_row) return;
-        const int count = FULL_ROWS ? W_LANES : min(W_LANES, m_rows - first);
-        const int safe_row = min(row, g_out - 1);
-        const device uint8_t* ws[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
-        device const uint8_t* w_row = ws[grp] + size_t(safe_row) * g_in;
-        const size_t s_base = size_t(grp * sb_g + safe_row / 128) * kb;
-        threadgroup ushort4 tile[staged ? 2 * W_LANES * 32 : 1];
-
-        float acc[W_LANES] = {};
-        for (int b = 0; b < kb; ++b) {
-            const int block = b * 128, end = min(block + 128, g_in);
-            const float s256 = scales[s_base + b] * 256.0f;
-            const int k = block + lid * 4, slot = (b & 1) * W_LANES * 32 + lid;
-            if constexpr (staged) {
-                for (int m = int(simdgroup_index_in_threadgroup); m < count; m += SG) {
-                    if (FULL_BLOCKS || k < end) {
-                        const auto src = x + (size_t(first + m) * o_groups + grp) * g_in + k;
-                        tile[slot + m * 32] = ushort4(*reinterpret_cast<device const packed_ushort4*>(src));
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            if (valid_row && (FULL_BLOCKS || k < end)) {
-                const float4 weight = fp8_quad(w_row + k);
-                #pragma unroll
-                for (int m = 0; m < W_LANES; ++m) {
-                    if (m >= count) break;
-                    const float4 input = staged
-                        ? as_type<float4>(uint4(tile[slot + m * 32]) << 16)
-                        : read_quad(x + (size_t(first + m) * o_groups + grp) * g_in + k);
-                    acc[m] += accumulate_quad(0.0f, input, weight) * s256;
-                }
-            }
-        }
-        if (!valid_row) return;
-        const int total_out = o_groups * g_out;
-        #pragma unroll
-        for (int m = 0; m < W_LANES; ++m) {
-            if (m >= count) break;
-            const float total = simd_sum(acc[m]);
-            if (lid == 0) y[size_t(first + m) * total_out + grp * g_out + row] = static_cast<bfloat16_t>(total);
-        }
-        )metal", vf::bailing::fp8_projection_header, true);
-
-    if ((g_in % 4) != 0) return Array(0.0f);
-    const int lanes = std::clamp(seq, 1, 8);
-    const int sg = lanes >= 4 && xc.dtype() == mx::bfloat16 && g_out >= 8 * vf::bailing::kFp8BlockSize ? 8 : 4;
-    const int sb_g = groups[0].scales.shape(0), kb = groups[0].scales.shape(1);
-    std::vector<Array> sc_parts;
-    sc_parts.reserve(static_cast<size_t>(o_groups));
-    for (int i = 0; i < o_groups; ++i) sc_parts.push_back(groups[static_cast<size_t>(i)].scales);
-    const int32_t dims[] = {seq, g_out, g_in, kb, o_groups, sb_g};
-    std::vector<Array> args{xc, mx::concatenate(sc_parts, 0), make_int32_array(dims, {6})};
-    for (int i = 0; i < kMaxGroups; ++i) args.push_back(groups[static_cast<size_t>(i < o_groups ? i : 0)].weight);
-    return fp8_3d(args, {{seq, o_groups * g_out}}, {mx::bfloat16},
-                  {32 * ((seq + lanes - 1) / lanes), ((g_out + sg - 1) / sg) * sg, o_groups},
-                  {32, sg, 1},
-                  {{"T", xc.dtype()}, {"SG", sg}, {"W_LANES", lanes},
-                   {"FULL_BLOCKS", (g_in % 128) == 0}, {"FULL_ROWS", (seq % lanes) == 0}},
-                  std::nullopt, false, {})[0];
-}
-
 }  // namespace detail
 
 struct HcaSwaSource {
@@ -1689,7 +1577,8 @@ inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
         cfg.qk_rope_head_dim, cfg.compress_rope_theta,
         cfg.original_max_position_embeddings, cfg.yarn_factor,
         cfg.yarn_beta_fast, cfg.yarn_beta_slow);
-    Array raw_kv_proj = ernie55_linear(x_bf16, w.linear_kv_proj, exact_lanes, mx::bfloat16);
+    Array raw_kv_proj = ernie55_project_kv(x_bf16, w.packed_qkv, w.linear_kv_proj,
+                                           cfg.q_lora_rank, exact_lanes);
     Array raw_kv = rms_norm(raw_kv_proj, w.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array swa_kv = apply_partial_rope_range(
         raw_kv, yarn_freqs, start_pos, 1,
@@ -1714,7 +1603,7 @@ inline Array hca_output_from_mixed(const Ernie55AttnConfig& cfg,
     const int g_in = cfg.hca_o_group_in_dim();
     const auto& groups = w.o_group_weights(cfg);
     Array wo_a = detail::grouped_o_proj_3d(
-        o_mixed, groups, cfg.o_groups, cfg.o_lora_rank, g_in, exact_lanes);
+        o_mixed, w.linear_o_group_proj, groups, cfg.o_groups, cfg.o_lora_rank, g_in, exact_lanes);
     if (wo_a.ndim() != 2) {
         Array grouped = mx::reshape(o_mixed, {seq, cfg.o_groups, g_in});
         std::vector<Array> group_outs;
@@ -1758,7 +1647,8 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
         throw std::invalid_argument("ERNIE 5.5 attention cohort row count mismatch");
     }
     Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
-    Array q_down = ernie55_linear(x_bf16, w.linear_q_down_proj, exact_lanes, mx::bfloat16);
+    auto [q_down, kv] = ernie55_project_qkv(x_bf16, w.packed_qkv, w.linear_q_down_proj,
+                                            w.linear_kv_proj, cfg.q_lora_rank, exact_lanes);
     Array qr = rms_norm(q_down, w.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array q_up = ernie55_linear(qr, w.linear_q_up_proj, exact_lanes, mx::bfloat16);
     Array q_heads = mx::reshape(q_up, {rows, cfg.num_attention_heads, cfg.head_dim});
@@ -1776,7 +1666,7 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
     Array v_all = ernie55_linear(x_bf16, w.compressor_linear_wkv, exact_lanes, mx::float32);
     Array g_all = ernie55_linear(x_bf16, w.compressor_linear_wgate, exact_lanes, mx::float32);
     Array raw_kv_all = rms_norm(
-        ernie55_linear(x_bf16, w.linear_kv_proj, exact_lanes, mx::bfloat16),
+        kv,
         w.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array swa_kv_all = apply_partial_rope_positions(
         raw_kv_all, yarn_freqs, positions,
@@ -2633,7 +2523,8 @@ inline Array mla_dsa_core_attention(const Ernie55AttnConfig& cfg,
     const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.mla_qk_rope_head_dim, cfg.mla_rope_theta);
     const Array idx_freqs = detail::plain_inv_freqs_gpu(cfg.index_rope_dim, cfg.mla_rope_theta);
 
-    Array kv_a = ernie55_linear(x_bf16, w.kv_a_proj_with_mqa, exact_lanes, mx::bfloat16);
+    Array kv_a = ernie55_project_kv(x_bf16, w.packed_qkv, w.kv_a_proj_with_mqa,
+                                    cfg.mla_q_lora_rank, exact_lanes);
     Array c_kv = rms_norm(mx::slice(kv_a, {0, 0}, {seq, cfg.mla_kv_lora_rank}),
                           w.kv_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array k_rope = apply_partial_rope_range(
@@ -2714,7 +2605,9 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
         throw std::invalid_argument("ERNIE 5.5 attention cohort row count mismatch");
     }
     Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
-    Array q_a = ernie55_linear(x_bf16, w.q_a_proj, exact_lanes, mx::bfloat16);
+    auto [q_a, kv_a_all] = ernie55_project_qkv(x_bf16, w.packed_qkv, w.q_a_proj,
+                                                w.kv_a_proj_with_mqa, cfg.mla_q_lora_rank,
+                                                exact_lanes);
     Array qr = rms_norm(q_a, w.q_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array q_b = ernie55_linear(qr, w.q_b_proj, exact_lanes, mx::bfloat16);
     const int q_head_dim = cfg.mla_qk_nope_head_dim + cfg.mla_qk_rope_head_dim;
@@ -2729,7 +2622,6 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
 
     // Hoist lane-independent KV, indexer, W_uk, and W_uv_t projections out of the lane loop.
     const Array idx_freqs = detail::plain_inv_freqs_gpu(cfg.index_rope_dim, cfg.mla_rope_theta);
-    Array kv_a_all = ernie55_linear(x_bf16, w.kv_a_proj_with_mqa, exact_lanes, mx::bfloat16);
     Array c_kv_all = rms_norm(mx::slice(kv_a_all, {0, 0}, {rows, cfg.mla_kv_lora_rank}),
                               w.kv_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array k_rope_all = apply_partial_rope_positions(

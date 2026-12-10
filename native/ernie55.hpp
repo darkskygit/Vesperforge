@@ -91,10 +91,12 @@ Array forward_prefill_cohort(const Ernie55Model& model, std::span<const PrefillL
                              precision::Plan plan = precision::exact, bool full_logits = false,
                              bool exact_prefill = false);
 Array forward_decode_batch(const Ernie55Model& model, std::span<Ernie55Session* const> sessions,
-                           std::span<const int32_t> tokens, precision::Plan plan = precision::exact);
+                           std::span<const int32_t> tokens, precision::Plan plan = precision::exact,
+                           bool draft_exact_lanes = true);
 DsparkVerifyResult forward_dspark_verify(const Ernie55Model& model, Ernie55Session& session,
                                          std::span<const int32_t> tokens,
                                          precision::Plan plan = precision::exact,
-                                         std::span<const uint32_t> stop_ids = {});
+                                         std::span<const uint32_t> stop_ids = {},
+                                         bool draft_exact_lanes = true);
 
 }  // namespace vf::ernie55

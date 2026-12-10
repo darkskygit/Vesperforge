@@ -182,9 +182,13 @@ void Ernie55Model::finish_weights() {
             linear(core + "compressor.linear_wkv.weight", w->compressor_linear_wkv);
             load(core + "compressor.norm.weight", w->compressor_norm);
             linear(attn + "linear_o_group_proj", w->linear_o_group_proj);
+            vf::bailing::pack_fp8_parts(w->packed_qkv,
+                                        std::array{&w->linear_q_down_proj, &w->linear_kv_proj}, false);
+            w->linear_o_group_proj.weight = mx::contiguous(w->linear_o_group_proj.weight);
+            w->linear_o_group_proj.scales = mx::contiguous(w->linear_o_group_proj.scales);
             const auto& groups = w->o_group_weights(attention_configs[l]);
-            std::vector<Array> group_views;
-            group_views.reserve(groups.size() * 2);
+            std::vector<Array> group_views{w->linear_o_group_proj.weight, w->linear_o_group_proj.scales};
+            group_views.reserve(2 + groups.size() * 2);
             for (const auto& g : groups) {
                 group_views.push_back(g.weight);
                 if (g.format == WeightFormat::fp8_block_128) {
@@ -192,7 +196,6 @@ void Ernie55Model::finish_weights() {
                 }
             }
             mx::eval(group_views);
-            w->linear_o_group_proj = LinearWeight{};
         } else {
             auto& mla = std::get<Ernie55MlaDsaWeights>(block.attention);
             linear(attn + "q_a_proj.weight", mla.q_a_proj);
@@ -207,6 +210,9 @@ void Ernie55Model::finish_weights() {
             load(core + "indexer.k_norm.weight", mla.indexer_k_norm_weight);
             load(core + "indexer.k_norm.bias", mla.indexer_k_norm_bias);
             linear(core + "indexer.weights_proj.weight", mla.indexer_weights_proj);
+            // The query ends on a scale block boundary. Keep the KV tail last.
+            vf::bailing::pack_fp8_parts(mla.packed_qkv,
+                                        std::array{&mla.q_a_proj, &mla.kv_a_proj_with_mqa}, false);
             const auto [uk, uv] = mla.decompose_kv_b(attention_configs[l]);
             const auto sink = mla.softmax_offset_f32();
             mx::eval(uk, uv, sink);
@@ -219,8 +225,11 @@ void Ernie55Model::finish_weights() {
             linear(prefix + "mlp.gate_proj.weight", w->gate_proj);
             linear(prefix + "mlp.up_proj.weight", w->up_proj);
             linear(prefix + "mlp.down_proj.weight", w->down_proj);
+            vf::bailing::pack_fp8_parts(w->packed_gate_up, std::array{&w->gate_proj, &w->up_proj});
         } else {
-            load_moe(prefix, std::get<LatentMoeWeights>(block.mlp));
+            auto& moe = std::get<LatentMoeWeights>(block.mlp);
+            load_moe(prefix, moe);
+            moe.pack_shared_projections();
         }
     }
     if (dspark) {
@@ -253,57 +262,34 @@ void Ernie55Model::finish_weights() {
             load(attn + "vha_postmix_V", sa.vha_postmix_V);
             LinearWeight o_group_stacked;
             linear(attn + "linear_o_group_proj", o_group_stacked);
+            o_group_stacked.weight = mx::contiguous(o_group_stacked.weight);
+            o_group_stacked.scales = mx::contiguous(o_group_stacked.scales);
+            mx::eval(o_group_stacked.weight, o_group_stacked.scales);
             sa.linear_o_group_proj =
                 GroupedLinearWeight::make_from_stacked(o_group_stacked, config.o_groups);
             linear(attn + "gate_proj.weight", sa.gate_proj);
             linear(attn + "o_proj.weight", sa.o_proj);
             load_moe(prefix, st.moe);
         }
+        dspark->finish_weights();
     }
     if (!tensors_.empty()) {
         throw std::invalid_argument("unexpected ERNIE 5.5 tensor " + tensors_.begin()->first);
     }
 
     std::vector<Array> mhc_transposed;
-    mhc_transposed.reserve(layers.size() * 2 + 1 + (dspark ? dspark->stages.size() * 2 + 1 : 0));
-    const auto pretranspose_mix = [&](MhcWeights& mix) {
-        Array mp = mix.mapping_proj.dtype() == mx::float32
-            ? mix.mapping_proj
-            : mx::astype(mix.mapping_proj, mx::float32);
-        mix.mapping_proj_t = mx::contiguous(mx::transpose(mp));
-        mhc_transposed.push_back(*mix.mapping_proj_t);
-    };
-    const auto pretranspose_contract = [&](MhcContractWeights& c) {
-        Array fn = c.hc_head_fn.dtype() == mx::float32
-            ? c.hc_head_fn
-            : mx::astype(c.hc_head_fn, mx::float32);
-        c.hc_head_fn_t = mx::contiguous(mx::transpose(fn));
-        mhc_transposed.push_back(*c.hc_head_fn_t);
-    };
-    pretranspose_contract(contract);
+    mhc_transposed.reserve(layers.size() * 2 + 1);
+    contract.pretranspose(mhc_transposed);
     for (auto& block : layers) {
-        pretranspose_mix(block.attention_mix);
-        pretranspose_mix(block.mlp_mix);
-    }
-    if (dspark) {
-        pretranspose_contract(dspark->mhc_contract);
-        for (auto& st : dspark->stages) {
-            pretranspose_mix(st.attn_mhc);
-            pretranspose_mix(st.mlp_mhc);
-        }
+        block.attention_mix.pretranspose(mhc_transposed);
+        block.mlp_mix.pretranspose(mhc_transposed);
     }
     mx::eval(mhc_transposed);
+    mx::synchronize();
     contract.hc_head_fn = Array(0.0f);
     for (auto& block : layers) {
         block.attention_mix.mapping_proj = Array(0.0f);
         block.mlp_mix.mapping_proj = Array(0.0f);
-    }
-    if (dspark) {
-        dspark->mhc_contract.hc_head_fn = Array(0.0f);
-        for (auto& st : dspark->stages) {
-            st.attn_mhc.mapping_proj = Array(0.0f);
-            st.mlp_mhc.mapping_proj = Array(0.0f);
-        }
     }
 }
 
@@ -414,7 +400,7 @@ Array join(const std::vector<Array>& rows) {
 }
 
 Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, bool full_logits,
-                bool exact_prefill, bool defer_dspark_commit = false,
+                bool exact_prefill, bool draft_exact_lanes, bool defer_dspark_commit = false,
                 Array* verify_capture = nullptr) {
     const auto& cfg = model.config;
     std::vector<int32_t> tokens;
@@ -432,6 +418,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     }
     const int rows = offsets.back();
     const bool exact_lanes = exact_prefill || (rows <= 16);
+    const bool exact_mhc = exact_prefill || rows < 16;
     const auto ids = Array(tokens.data(), {rows}, mx::int32);
     auto x = mhc_expand_streams(mx::take(model.embed_tokens, ids, 0), cfg.hc_mult);
     std::vector<std::optional<Array>> captures(cfg.dspark_target_layer_ids.size());
@@ -439,7 +426,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     for (size_t l = 0; l < model.layers.size(); ++l) {
         const auto& block = model.layers[l];
         const auto& attn = model.attention_configs[l];
-        const auto mix = mhc_compute_mixes(x, block.attention_mix, cfg, exact_lanes);
+        const auto mix = mhc_compute_mixes(x, block.attention_mix, cfg, exact_mhc);
         const auto input = mhc_pre_norm(x, mix.pre, block.attention_norm, cfg.rms_norm_eps);
         const auto run_attention = [&]<class State>(const auto& weights, auto cohort) {
             std::vector<State*> states;
@@ -452,7 +439,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
             : run_attention.template operator()<Ernie55HcaState>(
                 std::get<Ernie55HcaWeights>(block.attention), hca_forward_cohort);
         x = mhc_post_combine(x, attention, mix.post, mix.comb);
-        const auto mlp_mix = mhc_compute_mixes(x, block.mlp_mix, cfg, exact_lanes);
+        const auto mlp_mix = mhc_compute_mixes(x, block.mlp_mix, cfg, exact_mhc);
         const auto mlp_input = mhc_pre_norm(x, mlp_mix.pre, block.mlp_norm, cfg.rms_norm_eps);
         const auto mlp = cfg.is_moe_layer(l)
             ? latent_moe_forward(mlp_input, std::get<LatentMoeWeights>(block.mlp), cfg, exact_lanes)
@@ -499,7 +486,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
                     mx::slice(features, {offsets[i], 0}, {offsets[i + 1], features.shape(1)});
                 if (stream_dspark) {
                     commit_context(cfg, *model.dspark, *sess.dspark_state, next, positions[i],
-                                   exact_lanes);
+                                   draft_exact_lanes);
                 }
                 if (sess.capture_targets) {
                     if (sess.dspark_state) {
@@ -527,10 +514,9 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     return logits;
 }
 
-}  // namespace
-
-Array forward_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane> lanes,
-                             precision::Plan plan, bool full_logits, bool exact_prefill) {
+Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane> lanes,
+                         precision::Plan plan, bool full_logits, bool exact_prefill,
+                         bool draft_exact_lanes) {
     if (plan != precision::exact || lanes.empty() || lanes.size() > 4) {
         throw std::invalid_argument("invalid ERNIE 5.5 precision plan or cohort width");
     }
@@ -565,7 +551,7 @@ Array forward_prefill_cohort(const Ernie55Model& model, std::span<const PrefillL
             chunk.push_back({lane.session, lane.tokens.subspan(offset, count)});
             active.push_back(i);
         }
-        const auto logits = run_chunk(model, chunk, full_logits, exact_prefill);
+        const auto logits = run_chunk(model, chunk, full_logits, exact_prefill, draft_exact_lanes);
         int start = 0;
         std::vector<Array> roots;
         for (size_t i = 0; i < chunk.size(); ++i) {
@@ -590,6 +576,13 @@ Array forward_prefill_cohort(const Ernie55Model& model, std::span<const PrefillL
     return join(result);
 }
 
+}  // namespace
+
+Array forward_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane> lanes,
+                             precision::Plan plan, bool full_logits, bool exact_prefill) {
+    return run_prefill_cohort(model, lanes, plan, full_logits, exact_prefill, exact_prefill);
+}
+
 Array forward_prefill(const Ernie55Model& model, Ernie55Session& session,
                       std::span<const int32_t> tokens, precision::Plan plan, bool full_logits,
                       bool exact_prefill) {
@@ -598,16 +591,18 @@ Array forward_prefill(const Ernie55Model& model, Ernie55Session& session,
 }
 
 Array forward_decode_batch(const Ernie55Model& model, std::span<Ernie55Session* const> sessions,
-                           std::span<const int32_t> tokens, precision::Plan plan) {
+                           std::span<const int32_t> tokens, precision::Plan plan,
+                           bool draft_exact_lanes) {
     if (sessions.size() != tokens.size()) throw std::invalid_argument("invalid ERNIE 5.5 decode width");
     std::vector<PrefillLane> lanes;
     for (size_t i = 0; i < sessions.size(); ++i) lanes.push_back({sessions[i], tokens.subspan(i, 1)});
-    return forward_prefill_cohort(model, lanes, plan, false, true);
+    return run_prefill_cohort(model, lanes, plan, false, true, draft_exact_lanes);
 }
 
 DsparkVerifyResult forward_dspark_verify(const Ernie55Model& model, Ernie55Session& session,
                                          std::span<const int32_t> tokens, precision::Plan plan,
-                                         std::span<const uint32_t> stop_ids) {
+                                         std::span<const uint32_t> stop_ids,
+                                         bool draft_exact_lanes) {
     if (plan != precision::exact || &session.model != &model || !model.dspark ||
         !session.dspark_ready() || tokens.empty() ||
         tokens.size() > static_cast<size_t>(model.config.dspark_block_size + 1) ||
@@ -621,7 +616,7 @@ DsparkVerifyResult forward_dspark_verify(const Ernie55Model& model, Ernie55Sessi
     const int base_pos = session.position();
     const PrefillLane lane{&session, tokens};
     Array verify_capture(0.0f);
-    const auto logits = run_chunk(model, {&lane, 1}, true, true, true, &verify_capture);
+    const auto logits = run_chunk(model, {&lane, 1}, true, true, draft_exact_lanes, true, &verify_capture);
     std::vector<uint32_t> draft_tokens;
     draft_tokens.reserve(tokens.size() - 1);
     for (size_t i = 1; i < tokens.size(); ++i) {
@@ -643,7 +638,7 @@ DsparkVerifyResult forward_dspark_verify(const Ernie55Model& model, Ernie55Sessi
     }
     session.truncate(res.new_committed_len);
     commit_accepted_prefix(model.config, *model.dspark, *session.dspark_state, verify_capture,
-                           base_pos, res, true);
+                           base_pos, res, draft_exact_lanes);
     std::vector<Array> roots;
     session.collect_roots(roots);
     mx::async_eval(roots);

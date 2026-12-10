@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <random>
@@ -31,6 +32,7 @@ namespace vf::ernie55 {
 // Per-stage SWA + VHA + grouped WO-A + gated WO-B attention weights for
 // model.mtp.{0,1,2}. No compressor and no indexer are used by draft stages.
 struct Ernie55DsparkAttnWeights {
+    LinearWeight packed_qkv;
     LinearWeight linear_q_down_proj;          // [q_lora_rank, hidden_size]
     Array q_layernorm;                        // [q_lora_rank] BF16
     LinearWeight linear_q_up_proj;            // [num_attention_heads * head_dim, q_lora_rank]
@@ -51,7 +53,7 @@ struct Ernie55DsparkAttnWeights {
           vha_postmix_V(Array(0.0f)) {}
 
     size_t nbytes() const {
-        return linear_q_down_proj.nbytes() + q_layernorm.nbytes() +
+        return packed_qkv.nbytes() + linear_q_down_proj.nbytes() + q_layernorm.nbytes() +
                linear_q_up_proj.nbytes() + linear_kv_proj.nbytes() +
                kv_layernorm.nbytes() + attn_sink.nbytes() +
                vha_postmix_U.nbytes() + vha_postmix_V.nbytes() +
@@ -96,6 +98,29 @@ struct Ernie55DsparkWeights {
         : feature_norm(Array(0.0f)),
           norm(Array(0.0f)),
           markov_w1(Array(0.0f)) {}
+
+    void finish_weights() {
+        std::vector<Array> roots;
+        roots.reserve(stages.size() * 2 + 1);
+        mhc_contract.pretranspose(roots);
+        for (auto& stage : stages) {
+            auto& attn = stage.attn;
+            vf::bailing::pack_fp8_parts(attn.packed_qkv,
+                                        std::array{&attn.linear_q_down_proj, &attn.linear_kv_proj}, false);
+            stage.moe.pack_shared_projections();
+            stage.attn_mhc.pretranspose(roots);
+            stage.mlp_mhc.pretranspose(roots);
+        }
+        if (!roots.empty()) {
+            mx::eval(roots);
+            mx::synchronize();
+        }
+        mhc_contract.hc_head_fn = Array(0.0f);
+        for (auto& stage : stages) {
+            stage.attn_mhc.mapping_proj = Array(0.0f);
+            stage.mlp_mhc.mapping_proj = Array(0.0f);
+        }
+    }
 
     size_t nbytes() const {
         size_t total = feature_projection.nbytes() + feature_norm.nbytes() +
@@ -301,7 +326,8 @@ inline void commit_context(const Ernie55Config& cfg,
 
     for (int s = 0; s < cfg.dspark_num_stages; ++s) {
         const auto& sa = w.stages[static_cast<size_t>(s)].attn;
-        Array kv_proj = ernie55_linear(feat, sa.linear_kv_proj, exact_lanes, mx::bfloat16);
+        Array kv_proj = ernie55_project_kv(feat, sa.packed_qkv, sa.linear_kv_proj,
+                                           cfg.q_lora_rank, exact_lanes);
         Array kv_norm = rms_norm(kv_proj, sa.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
         Array kv_rot = apply_partial_rope_range(
             kv_norm, plain_freqs, pos_base, 1,
@@ -380,6 +406,31 @@ struct DsparkProposeOptions {
     float temperature = 0.0f;          // <= 0 greedy readout, > 0 deterministic sampling
     uint64_t sample_seed = 0;
 };
+
+inline DsparkProposeOptions dspark_probe_options(int draft_limit, bool exact_lanes) {
+    DsparkProposeOptions opts;
+    opts.gamma = draft_limit;
+    opts.exact_lanes = exact_lanes;
+    // VESPERFORGE_ERNIE55_DSPARK_K sets the draft length up to draft_limit.
+    if (const char* value = std::getenv("VESPERFORGE_ERNIE55_DSPARK_K"); value && *value) {
+        char* end = nullptr;
+        const long k = std::strtol(value, &end, 10);
+        if (end != value && *end == '\0' && k >= 1) {
+            opts.gamma = static_cast<int>(std::min<long>(k, draft_limit));
+        }
+    }
+    // VESPERFORGE_ERNIE55_DSPARK_CONF sets the minimum draft probability.
+    // A zero threshold disables the confidence head.
+    if (const char* value = std::getenv("VESPERFORGE_ERNIE55_DSPARK_CONF"); value && *value) {
+        char* end = nullptr;
+        const float conf = std::strtof(value, &end);
+        if (end != value && *end == '\0' && std::isfinite(conf) && conf >= 0.0f) {
+            opts.confidence_threshold = std::clamp(conf, 0.0f, 1.0f);
+        }
+    }
+    opts.eval_confidence = opts.confidence_threshold > 0.0f;
+    return opts;
+}
 
 struct DsparkProposal {
     std::vector<uint32_t> draft_tokens;
@@ -496,7 +547,8 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
         MhcMixes attn_mix = mhc_compute_mixes(x, st.attn_mhc, cfg, opts.exact_lanes);
         Array x_attn = mhc_pre_norm(x, attn_mix.pre, st.input_layernorm, cfg.rms_norm_eps);
 
-        Array q_down = ernie55_linear(x_attn, sa.linear_q_down_proj, opts.exact_lanes, mx::bfloat16);
+        auto [q_down, kv_proj] = ernie55_project_qkv(x_attn, sa.packed_qkv, sa.linear_q_down_proj,
+                                                    sa.linear_kv_proj, cfg.q_lora_rank, opts.exact_lanes);
         Array qr = rms_norm(q_down, sa.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
         Array q_up = ernie55_linear(qr, sa.linear_q_up_proj, opts.exact_lanes, mx::bfloat16);
         Array q_heads = mx::reshape(q_up, {gamma, cfg.num_attention_heads, cfg.head_dim});
@@ -506,7 +558,6 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
             cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, false);
 
         // Staging draft KV is never written into the committed stage ring.
-        Array kv_proj = ernie55_linear(x_attn, sa.linear_kv_proj, opts.exact_lanes, mx::bfloat16);
         Array kv_norm = rms_norm(kv_proj, sa.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
         Array kv_blk = apply_partial_rope_range(
             kv_norm, plain_freqs, block_start_pos, 1,
@@ -640,7 +691,7 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
                 proposal.confidence_logits[static_cast<size_t>(j)] = logit;
                 proposal.confidence_probs[static_cast<size_t>(j)] = prob;
                 if (!truncated && opts.confidence_threshold > 0.0f &&
-                    prob < opts.confidence_threshold) {
+                    (!std::isfinite(prob) || prob < opts.confidence_threshold)) {
                     keep_count = j;
                     truncated = true;
                 }
@@ -703,7 +754,7 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
                 proposal.confidence_logits[static_cast<size_t>(j)] = logit;
                 proposal.confidence_probs[static_cast<size_t>(j)] = prob;
                 if (!truncated && opts.confidence_threshold > 0.0f &&
-                    prob < opts.confidence_threshold) {
+                    (!std::isfinite(prob) || prob < opts.confidence_threshold)) {
                     keep_count = j;
                     truncated = true;
                 }

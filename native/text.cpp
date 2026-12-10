@@ -1368,7 +1368,8 @@ void ernie55_forward(Session& state, std::span<const uint32_t> ids, const int32_
     std::vector<ernie55::Ernie55Session*> sessions{&*state.ernie55};
     const auto& model = *state.model.ernie55;
     const auto scores = decoding
-        ? ernie55::forward_decode_batch(model, sessions, tokens, precision::for_phase(plan, precision::Phase::decode))
+        ? ernie55::forward_decode_batch(model, sessions, tokens, precision::for_phase(plan, precision::Phase::decode),
+                                        (precision::current().plan & precision::c_ernie55_prefill) == 0)
         : ernie55::forward_prefill(model, *state.ernie55, tokens,
                                   plan & ~precision::c_ernie55_prefill, false,
                                   !(plan & precision::c_ernie55_prefill));
@@ -2628,7 +2629,9 @@ void decode_ernie55_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t>
         sessions.push_back(&*state->ernie55);
         tokens[i] = static_cast<int32_t>(lane.token);
     }
-    auto scores = ernie55::forward_decode_batch(*model.ernie55, sessions, {tokens.data(), lanes.size()}, plan);
+    auto scores = ernie55::forward_decode_batch(
+        *model.ernie55, sessions, {tokens.data(), lanes.size()}, plan,
+        (precision::current().plan & precision::c_ernie55_prefill) == 0);
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.ernie55->config.vocab_size, "ERNIE 5.5", sample);
 }
@@ -7038,11 +7041,9 @@ extern "C" int vf_ernie55_dspark_step(void* handle, uint32_t token, int32_t max_
             capacity_rows - session.position() - 1, vf::ernie55::kDefaultSwaSlack - 1, 7});
         std::array<int32_t, 8> tokens{static_cast<int32_t>(token)};
         size_t rows = 1;
+        const bool draft_exact_lanes = (plan & vf::precision::c_ernie55_prefill) == 0;
         if (draft_limit > 0) {
-            vf::ernie55::DsparkProposeOptions opts;
-            opts.gamma = draft_limit;
-            opts.exact_lanes = true;
-            opts.eval_confidence = false;
+            const auto opts = vf::ernie55::dspark_probe_options(draft_limit, draft_exact_lanes);
             const auto draft = vf::ernie55::propose_dspark_block(
                 model.config, *model.dspark, model.embed_tokens, model.lm_head,
                 model.config.use_multimax ? &model.multimax : nullptr,
@@ -7055,11 +7056,12 @@ extern "C" int vf_ernie55_dspark_step(void* handle, uint32_t token, int32_t max_
         auto& stats = state.ernie55_dspark_stats;
         if (rows == 1) {
             std::vector<vf::ernie55::Ernie55Session*> lanes{&session};
-            out[0] = vf::read_scores(vf::ernie55::forward_decode_batch(model, lanes, {tokens.data(), 1}, decode_plan), {});
+            out[0] = vf::read_scores(vf::ernie55::forward_decode_batch(
+                model, lanes, {tokens.data(), 1}, decode_plan, draft_exact_lanes), {});
             *count = 1;
         } else {
             const auto result = vf::ernie55::forward_dspark_verify(
-                model, session, {tokens.data(), rows}, decode_plan, state.stop_ids);
+                model, session, {tokens.data(), rows}, decode_plan, state.stop_ids, draft_exact_lanes);
             for (size_t i = 0; i < result.emitted_tokens.size(); ++i) out[i] = result.emitted_tokens[i];
             *count = result.emitted_tokens.size();
             stats.accepted += static_cast<uint64_t>(result.accepted_drafts);

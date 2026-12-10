@@ -4,18 +4,22 @@
 //   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_ernie55_blocks
 
 #include "ernie55_blocks.hpp"
+#include <mlx/config.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -447,6 +451,12 @@ void test_situ_glu_and_dense_mlp() {
     Array x = make_bf16({4, cfg.hidden_size}, 307, 0.5f);
     Array out = dense_situ_mlp_forward(x, mlp, cfg, true);
     mx::eval(out);
+    auto packed = mlp;
+    vf::bailing::pack_fp8_parts(packed.packed_gate_up, std::array{&packed.gate_proj, &packed.up_proj});
+    check(packed.nbytes() == mlp.nbytes() && packed.packed_gate_up.out_dim == 2 * cfg.intermediate_size,
+          "dense gate and up pack without increasing resident bytes");
+    check(bits_equal(dense_situ_mlp_forward(x, packed, cfg, true), out),
+          "dense packed gate and up projections match at 0 ULP");
     for (int i = 0; i < 4; ++i) {
         Array single = dense_situ_mlp_forward(slice_rows(x, i, i + 1), mlp, cfg, true);
         check(bits_equal(slice_rows(out, i, i + 1), single), "dense SiTU MLP row exactness");
@@ -536,6 +546,26 @@ void test_latent_moe_mxfp4() {
     w.shared_w3 = LinearWeight::make_fp8_block(
         make_fp8_bytes({cfg.moe_intermediate_size, cfg.hidden_size}, 417),
         make_fp8_scales({1, 2}, 418));
+
+    auto packed = w;
+    packed.pack_shared_projections();
+    check(packed.packed_latent_shared.out_dim == 384 && packed.nbytes() == w.nbytes(),
+          "latent and shared FP8 weights pack without increasing resident bytes");
+    const char* previous_sort = std::getenv("VESPERFORGE_ERNIE55_SORT_ROUTES");
+    const std::optional<std::string> original_sort =
+        previous_sort ? std::optional<std::string>(previous_sort) : std::nullopt;
+    for (int m : {4, 8}) {
+        auto x = make_bf16({m, cfg.hidden_size}, static_cast<uint32_t>(420 + m), 0.5f);
+        setenv("VESPERFORGE_ERNIE55_SORT_ROUTES", "0", 1);
+        const auto unsorted = latent_moe_forward(x, w, cfg, true);
+        setenv("VESPERFORGE_ERNIE55_SORT_ROUTES", "1", 1);
+        check(bits_equal(latent_moe_forward(x, w, cfg, true), unsorted),
+              "exact sorted routes match unsorted routes at 0 ULP");
+        check(bits_equal(latent_moe_forward(x, packed, cfg, true), unsorted),
+              "packed latent and shared projections match separate projections at 0 ULP");
+    }
+    if (original_sort) setenv("VESPERFORGE_ERNIE55_SORT_ROUTES", original_sort->c_str(), 1);
+    else unsetenv("VESPERFORGE_ERNIE55_SORT_ROUTES");
 
     // Pre-dequantize the small synthetic MXFP4 banks once for reference comparison.
     Array w1_deq = mx::dequantize(
@@ -678,6 +708,13 @@ void test_grouped_wo_a_and_tail_fp8() {
     Array y_3d = grouped_wo_a_project(x_hca, gw_from_3d, true, mx::float32);
     check(bits_equal(y_stacked, y_3d), "grouped WO-A stacked vs 3D 0-ULP");
 
+    for (int m : {1, 4, 7, 8}) {
+        const auto x = make_bf16({m, heads, v_dim}, static_cast<uint32_t>(603 + m), 0.3f);
+        check(bits_equal(grouped_wo_a_project(x, gw_from_stacked, true, mx::bfloat16),
+                         grouped_wo_a_project(x, gw_from_3d, true, mx::bfloat16)),
+              "grouped 3D Metal WO-A matches separate FP8 projections at 0 ULP");
+    }
+
     // Verify against explicit per-group FP8 dequantization.
     Array x_g = mx::reshape(mx::astype(x_hca, mx::float32), {4, o_groups, group_in_dim});
     std::vector<Array> ref_parts;
@@ -719,6 +756,60 @@ void test_grouped_wo_a_and_tail_fp8() {
     }
     std::cout << "PASS 576x4096 tail-block FP8 (err=" << tail_err
               << ", 5th_block_err=" << fifth_block_err << ")\n";
+}
+
+void test_mhc_compute_mixes() {
+    const Ernie55Config cfg;
+    MhcWeights w;
+    w.mapping_proj = make_f32({cfg.mhc_flat_dim(), cfg.mhc_proj_dim()}, 1901, 0.025f);
+    w.alpha_pre = Array({0.8f});
+    w.alpha_post = Array({1.1f});
+    w.alpha_res = Array({0.9f});
+    w.bias = make_f32({cfg.mhc_proj_dim()}, 1902, 0.1f);
+    std::vector<Array> roots;
+    w.pretranspose(roots);
+
+    for (int n : {1, 4, 7, 8, 65}) {
+        auto x = make_bf16({n, cfg.hc_mult, cfg.hidden_size}, static_cast<uint32_t>(1903 + n), 0.4f);
+        const auto fused = mhc_compute_mixes(x, w, cfg, true);
+        const auto stock = mhc_compute_mixes_stock(x, w, cfg, true);
+        check(bits_equal(fused.pre, stock.pre) && bits_equal(fused.post, stock.post) &&
+              bits_equal(fused.comb, stock.comb), "mHC exact decode and prefill match FP32 reference at 0 ULP");
+    }
+
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    auto x = make_bf16({65, cfg.hc_mult, cfg.hidden_size}, 1970, 0.4f);
+    const auto full = mhc_compute_mixes(x, w, cfg, false);
+    for (int n : {16, 65}) {
+        const auto input = slice_rows(x, 0, n);
+        const auto fused = n == 65 ? full : mhc_compute_mixes(input, w, cfg, false);
+        const auto stock = mhc_compute_mixes_stock(input, w, cfg, false);
+        check(max_abs_diff(fused.pre, stock.pre) < 2e-5f &&
+              max_abs_diff(fused.post, stock.post) < 2e-5f &&
+              max_abs_diff(fused.comb, stock.comb) < 2e-5f, "mHC fused prefill matches FP32 reference");
+    }
+    const auto moved = mx::concatenate({slice_rows(x, 64, 65), slice_rows(x, 0, 64)}, 0);
+    const auto reordered = mhc_compute_mixes(moved, w, cfg, false);
+    check(bits_equal(slice_rows(full.pre, 64, 65), slice_rows(reordered.pre, 0, 1)) &&
+          bits_equal(slice_rows(full.post, 64, 65), slice_rows(reordered.post, 0, 1)) &&
+          bits_equal(slice_rows(full.comb, 64, 65), slice_rows(reordered.comb, 0, 1)),
+          "mHC prefill tail row is independent of threadgroup position");
+    check(bits_equal(slice_rows(full.pre, 0, 64), slice_rows(reordered.pre, 1, 65)) &&
+          bits_equal(slice_rows(full.post, 0, 64), slice_rows(reordered.post, 1, 65)) &&
+          bits_equal(slice_rows(full.comb, 0, 64), slice_rows(reordered.comb, 1, 65)),
+          "mHC prefill rows are independent at 0 ULP");
+
+    const auto old_device = mx::default_device();
+    const auto first = slice_rows(x, 0, 1);
+    const auto gpu = mhc_compute_mixes(first, w, cfg);
+    mx::eval(gpu.pre, gpu.post, gpu.comb);
+    mx::set_default_device(mx::Device::cpu);
+    const auto cpu = mhc_compute_mixes(first, w, cfg);
+    const bool cpu_matches = max_abs_diff(cpu.pre, gpu.pre) < 2e-5f &&
+                             max_abs_diff(cpu.post, gpu.post) < 2e-5f &&
+                             max_abs_diff(cpu.comb, gpu.comb) < 2e-5f;
+    mx::set_default_device(old_device);
+    check(cpu_matches, "mHC CPU fallback matches GPU reference within tolerance");
 }
 
 void test_fused_spine_and_moe_zero_ulp() {
@@ -851,6 +942,7 @@ int main() {
     test_config_validation();
     test_mhc_asymmetric_and_eps();
     test_mhc_contract_dual_mode();
+    test_mhc_compute_mixes();
     test_situ_glu_and_dense_mlp();
     test_multimax_real_bf16();
     test_latent_moe_mxfp4();

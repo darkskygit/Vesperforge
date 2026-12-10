@@ -238,12 +238,7 @@ inline const std::string fp8_projection_header = std::string(fp8_decode_source) 
 
 // Each SIMD lane owns four adjacent K elements and reuses their weights
 // across input rows without changing any one row's reduction.
-inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8,
-                                    const Array& scale_inv,
-                                    mx::Dtype out_dtype = mx::bfloat16, int parts = 1) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_bailing_fp8_block_linear", {"x", "w", "scales", "dims"}, {"y"},
-        R"metal(
+inline constexpr char fp8_projection_body[] = R"metal(
         const int m_rows = dims[0];
         const int n_out = dims[1];
         const int k_in = dims[2];
@@ -314,10 +309,30 @@ inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8,
             if (m >= count) break;
             const float total = simd_sum(acc[m]);
             if (lid == 0) {
+        )metal";
+
+inline std::vector<Array> fp8_block_project_metal(const Array& x, const Array& w_u8,
+                                                  const Array& scale_inv, mx::Dtype out_dtype,
+                                                  int parts, int split) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_fp8_block_linear", {"x", "w", "scales", "dims"}, {"y"},
+        std::string(fp8_projection_body) + R"metal(
                 const size_t offset = PACKED
                     ? (size_t(row / width) * m_rows + first + m) * width + row % width
                     : size_t(first + m) * n_out + row;
                 y[offset] = static_cast<OUT_T>(total);
+            }
+        }
+        )metal", fp8_projection_header, true);
+    static const auto split_kernel = vf::metal_kernel(
+        "vf_bailing_fp8_block_split2", {"x", "w", "scales", "dims"}, {"y0", "y1"},
+        std::string(fp8_projection_body) + R"metal(
+                const size_t m_idx = size_t(first + m);
+                if (row < width) {
+                    y0[m_idx * width + row] = static_cast<OUT_T>(total);
+                } else {
+                    y1[m_idx * (n_out - width) + row - width] = static_cast<OUT_T>(total);
+                }
             }
         }
         )metal", fp8_projection_header, true);
@@ -337,13 +352,34 @@ inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8,
     const bool vector = k_in % 4 == 0;
     // Wider groups reuse each loaded tile across eight output rows on large projections.
     const int sg = lanes >= 4 && vector && x.dtype() == mx::bfloat16 && n_out >= 8 * kFp8BlockSize ? 8 : 4;
-    const int32_t dims[] = {m_rows, n_out, k_in, kb, n_out / parts};
-    const auto shape = parts == 1 ? mx::Shape{m_rows, n_out} : mx::Shape{parts, m_rows, n_out / parts};
-    return kernel({x, w_u8, scale_inv, Array(dims, {5}, mx::int32)}, {shape}, {out_dtype},
-                  {32 * ((m_rows + lanes - 1) / lanes), ((n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
-                  {{"T", x.dtype()}, {"OUT_T", out_dtype}, {"SG", sg}, {"W_LANES", lanes},
-                   {"VECTOR", vector}, {"FULL_BLOCKS", k_in % 128 == 0},
-                   {"FULL_ROWS", m_rows % lanes == 0}, {"PACKED", parts != 1 && m_rows > 1}}, std::nullopt, false, {})[0];
+    const int width = split != 0 ? split : n_out / parts;
+    const int32_t dims[] = {m_rows, n_out, k_in, kb, width};
+    const std::vector<mx::Shape> shapes = split != 0
+        ? std::vector<mx::Shape>{{m_rows, width}, {m_rows, n_out - width}}
+        : std::vector<mx::Shape>{parts == 1 ? mx::Shape{m_rows, n_out}
+                                           : mx::Shape{parts, m_rows, width}};
+    const auto& project = split != 0 ? split_kernel : kernel;
+    return project({x, w_u8, scale_inv, Array(dims, {5}, mx::int32)}, shapes,
+                   std::vector<mx::Dtype>(shapes.size(), out_dtype),
+                   {32 * ((m_rows + lanes - 1) / lanes), ((n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
+                   {{"T", x.dtype()}, {"OUT_T", out_dtype}, {"SG", sg}, {"W_LANES", lanes},
+                    {"VECTOR", vector}, {"FULL_BLOCKS", k_in % 128 == 0},
+                    {"FULL_ROWS", m_rows % lanes == 0}, {"PACKED", parts != 1 && m_rows > 1}},
+                   std::nullopt, false, {});
+}
+
+inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8, const Array& scale_inv,
+                                    mx::Dtype out_dtype = mx::bfloat16, int parts = 1) {
+    return fp8_block_project_metal(x, w_u8, scale_inv, out_dtype, parts, 0)[0];
+}
+
+inline std::array<Array, 2> fp8_block_split2_metal(const Array& x, const Array& w_u8,
+                                                  const Array& scale_inv, int first_width) {
+    if (first_width <= 0 || first_width >= w_u8.shape(0) || first_width % kFp8BlockSize != 0) {
+        throw std::invalid_argument("FP8 split must start on a scale block boundary");
+    }
+    auto out = fp8_block_project_metal(x, w_u8, scale_inv, mx::bfloat16, 1, first_width);
+    return {std::move(out[0]), std::move(out[1])};
 }
 
 inline constexpr int fp8_max_bucket_experts = 2048;
@@ -1024,14 +1060,45 @@ inline Array linear_project(const Array& x, const LinearWeight& w,
     return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
 }
 
+// Keep each original scale block intact. Only the final projection may
+// have a partial output block.
+template <size_t N>
+void pack_fp8_parts(LinearWeight& dst, const std::array<LinearWeight*, N>& parts,
+                    bool equal_width = true) {
+    if (dst.out_dim != 0) return;
+    const auto& first = *parts.front();
+    std::vector<Array> weights;
+    std::vector<Array> scales;
+    for (size_t i = 0; i < N; ++i) {
+        const auto& part = *parts[i];
+        if (part.format != WeightFormat::fp8_block_128 || part.out_dim <= 0 ||
+            part.in_dim != first.in_dim || (equal_width && part.out_dim != first.out_dim) ||
+            ((equal_width || i + 1 < N) && part.out_dim % kFp8BlockSize != 0)) return;
+        weights.push_back(part.weight);
+        scales.push_back(part.scales);
+    }
+    auto packed = LinearWeight::make_fp8_block(mx::concatenate(weights, 0), mx::concatenate(scales, 0));
+    mx::eval(packed.weight, packed.scales);
+    mx::synchronize();
+    for (auto* part : parts) *part = LinearWeight{};
+    dst = std::move(packed);
+}
+
+inline LinearWeight fp8_part_view(const LinearWeight& packed, int start, int end) {
+    auto w = mx::slice(packed.weight, {start, 0}, {end, packed.in_dim});
+    auto scale = mx::slice(packed.scales, {start / kFp8BlockSize, 0},
+                           {(end + kFp8BlockSize - 1) / kFp8BlockSize, packed.scales.shape(1)});
+    return LinearWeight::make_fp8_block(w, scale);
+}
+
 // All matrix rows in the packed weight retain their original 128-row scale block.
 template <size_t N>
 std::array<Array, N> project_fp8_parts(const Array& x, const LinearWeight& packed,
                                        const std::array<const LinearWeight*, N>& parts,
-                                       bool exact_lanes) {
+                                       bool exact_lanes, mx::Dtype out_dtype = mx::bfloat16) {
     if (packed.out_dim == 0) {
         return [&]<size_t... I>(std::index_sequence<I...>) {
-            return std::array{linear_project(x, *parts[I], exact_lanes)...};
+            return std::array{linear_project(x, *parts[I], exact_lanes, out_dtype)...};
         }(std::make_index_sequence<N>{});
     }
     const int width = packed.out_dim / static_cast<int>(N);
@@ -1039,18 +1106,14 @@ std::array<Array, N> project_fp8_parts(const Array& x, const LinearWeight& packe
         size_t(width) * packed.in_dim * sizeof(uint16_t) <= fp8_prefill_budget) {
         // Preserve each original MLX matmul shape and prefill allocation budget.
         const auto project = [&](int part) {
-            const int start = part * width;
-            const int end = start + width;
-            auto w = mx::slice(packed.weight, {start, 0}, {end, packed.in_dim});
-            auto scale = mx::slice(packed.scales, {start / 128, 0},
-                                   {end / 128, packed.scales.shape(1)});
-            return linear_project(x, LinearWeight::make_fp8_block(w, scale), false);
+            return linear_project(x, fp8_part_view(packed, part * width, (part + 1) * width),
+                                  false, out_dtype);
         };
         return [&]<size_t... I>(std::index_sequence<I...>) {
             return std::array{project(static_cast<int>(I))...};
         }(std::make_index_sequence<N>{});
     }
-    const auto out = fp8_block_linear_metal(x, packed.weight, packed.scales, mx::bfloat16,
+    const auto out = fp8_block_linear_metal(x, packed.weight, packed.scales, out_dtype,
                                            static_cast<int>(N));
     return [&]<size_t... I>(std::index_sequence<I...>) {
         return std::array{mx::squeeze(mx::slice(out, {static_cast<int>(I), 0, 0},

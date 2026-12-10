@@ -71,7 +71,9 @@ projection, and MultiMax. Ragged prefill and decode share the trunk across
 up to four independent sessions. Prefill evaluates at chunk boundaries with
 up to 1,024 total rows. In-memory savepoints include the optional target
 captures used by speculation. Disk prompt snapshots are unavailable for this family. The 3-stage DSpark drafter loads by default and
-can be disabled with `--no-mtp` or `VESPERFORGE_MTP=0`.
+can be disabled with `--no-mtp` or `VESPERFORGE_MTP=0`. The ERNIE prefill
+precision plan also enables matrix routing in the drafter. The target
+verifies every proposed token with the exact decode path.
 
 DeepSeek-V4.1-Flash batches decode across up to four lanes and prefills in
 1,024-token chunks (`<= 4,096` ragged cohort rows) with phase-aware MLX buffer
