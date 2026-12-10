@@ -371,14 +371,89 @@ def _is_failed_request(req: Mapping[str, Any]) -> bool:
             return True
         if status == "incomplete":
             details = req.get("incomplete_details")
+            if details is not None and not isinstance(details, Mapping):
+                return True
             nested_reason = details.get("reason") if isinstance(details, Mapping) else None
             token_limits = {"max_output_tokens", "max_tokens", "length"}
-            if not any(
-                isinstance(reason, str) and reason.lower() in token_limits
-                for reason in (req.get("reason"), nested_reason)
-            ):
+            reasons = [r for r in (req.get("reason"), nested_reason) if r is not None]
+            if not reasons:
+                return True
+            normalized: list[str] = []
+            for reason in reasons:
+                if not isinstance(reason, str):
+                    return True
+                norm = reason.strip().lower()
+                if norm not in token_limits:
+                    return True
+                normalized.append(norm)
+            if len(normalized) == 2 and normalized[0] != normalized[1]:
                 return True
     return req.get("error") is not None
+
+
+def _resolve_output_tokens_pair(
+    first_key: str,
+    first_val: Any,
+    second_key: str,
+    second_val: Any,
+    retok_val: Any,
+    *,
+    label: str,
+    invalid_code: str,
+    allow_missing: bool,
+    check_retokenized_zero: bool,
+) -> tuple[int | None, str | None]:
+    present = [(k, v) for k, v in ((first_key, first_val), (second_key, second_val)) if v is not None]
+    if not present:
+        if check_retokenized_zero and retok_val is not None:
+            if not _is_non_negative_int(retok_val):
+                return (None, f"INVALID_RETOKENIZED_TOKENS: {label} retokenized_tokens={retok_val!r}")
+            if int(retok_val) == 0:
+                return (None, f"ZERO_OUTPUT_TOKENS: {label} completed with retokenized_tokens=0")
+        if allow_missing:
+            return (None, None)
+        return (None, f"MISSING_OUTPUT_TOKENS: {label} missing integer {first_key}")
+    for key, val in present:
+        if not _is_non_negative_int(val):
+            return (None, f"{invalid_code}: {label} {key}={val!r}")
+    if len(present) == 2 and int(present[0][1]) != int(present[1][1]):
+        return (
+            None,
+            f"CONFLICTING_OUTPUT_TOKENS: {label} has {present[0][0]}={int(present[0][1])} != "
+            f"{present[1][0]}={int(present[1][1])}",
+        )
+    tok = int(present[0][1])
+    if check_retokenized_zero and retok_val is not None:
+        if not _is_non_negative_int(retok_val):
+            return (None, f"INVALID_RETOKENIZED_TOKENS: {label} retokenized_tokens={retok_val!r}")
+        if (tok == 0) != (int(retok_val) == 0):
+            return (
+                None,
+                f"CONFLICTING_OUTPUT_TOKENS: {label} has {present[0][0]}={tok} vs "
+                f"retokenized_tokens={int(retok_val)}",
+            )
+    return (tok, None)
+
+
+def _resolve_request_output_tokens(
+    req: Mapping[str, Any],
+    idx: int,
+    *,
+    invalid_code: str = "INVALID_REQUEST_OUTPUT_TOKENS",
+    allow_missing: bool = False,
+    check_retokenized_zero: bool = True,
+) -> tuple[int | None, str | None]:
+    return _resolve_output_tokens_pair(
+        "output_tokens",
+        req.get("output_tokens"),
+        "completion_tokens",
+        req.get("completion_tokens"),
+        req.get("retokenized_tokens"),
+        label=f"request {idx}",
+        invalid_code=invalid_code,
+        allow_missing=allow_missing,
+        check_retokenized_zero=check_retokenized_zero,
+    )
 
 
 def _validated_requests(receipt: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
@@ -556,14 +631,13 @@ def check_conservation(
             req_sum = 0
             reqs_valid = True
             for idx, r in enumerate(online_reqs):
-                out_tok = _pick_first(r, "output_tokens", "completion_tokens")
-                if not _is_non_negative_int(out_tok):
-                    violations.append(
-                        f"INVALID_REQUEST_OUTPUT_TOKENS: request {idx} missing valid output_tokens"
-                    )
+                out_tok, err = _resolve_request_output_tokens(r, idx)
+                if err is not None:
+                    violations.append(err)
                     reqs_valid = False
                     break
-                req_sum += int(out_tok)
+                assert out_tok is not None
+                req_sum += out_tok
             if reqs_valid and total_out is not None and _is_finite_number(total_out):
                 if float(req_sum) != float(total_out):
                     violations.append(
@@ -590,8 +664,12 @@ def check_conservation(
                 for idx, r in enumerate(reqs):
                     ft = r.get("first_token_s")
                     lt = r.get("last_token_s")
-                    out_tok = _pick_first(r, "output_tokens", "completion_tokens")
-                    if not (_is_finite_number(ft) and _is_finite_number(lt) and _is_non_negative_int(out_tok)):
+                    out_tok, err = _resolve_request_output_tokens(r, idx)
+                    if err is not None:
+                        violations.append(err)
+                        timing_valid = False
+                        break
+                    if not (_is_finite_number(ft) and _is_finite_number(lt) and out_tok is not None):
                         violations.append(
                             f"INCOMPLETE_REQUEST_TIMINGS: request {idx} missing valid "
                             "first_token_s, last_token_s or output_tokens"
@@ -785,18 +863,26 @@ def check_token_counting(
             f"SSE_CHUNK_TOKEN_ESTIMATE: token_count_source={top_source!r} is disallowed"
         )
 
-    top_comp = _pick_first(receipt, "completion_tokens", "total_output_tokens")
+    top_comp, top_err = _resolve_output_tokens_pair(
+        "completion_tokens",
+        receipt.get("completion_tokens"),
+        "total_output_tokens",
+        receipt.get("total_output_tokens"),
+        receipt.get("retokenized_tokens"),
+        label="receipt",
+        invalid_code="INVALID_COMPLETION_TOKENS",
+        allow_missing=True,
+        check_retokenized_zero=True,
+    )
     top_retok = receipt.get("retokenized_tokens")
-    if top_retok is not None:
+    if top_err is not None:
+        violations.append(top_err)
+    elif top_retok is not None:
         if not _is_non_negative_int(top_retok):
             violations.append(f"INVALID_RETOKENIZED_TOKENS: retokenized_tokens={top_retok!r}")
         elif top_comp is None:
             violations.append(
                 "MISSING_COMPLETION_TOKENS: retokenized_tokens requires completion_tokens or total_output_tokens"
-            )
-        elif not _is_non_negative_int(top_comp):
-            violations.append(
-                f"INVALID_COMPLETION_TOKENS: completion_tokens={top_comp!r}"
             )
         else:
             comp_i, retok_i = int(top_comp), int(top_retok)
@@ -823,11 +909,15 @@ def check_token_counting(
             violations.append(
                 f"SSE_CHUNK_TOKEN_ESTIMATE: request {idx} uses token_count_source={src!r}"
             )
-        comp = _pick_first(req, "completion_tokens", "output_tokens")
-        if comp is not None and not _is_non_negative_int(comp):
-            violations.append(
-                f"INVALID_COMPLETION_TOKENS: request {idx} completion_tokens={comp!r}"
-            )
+        comp, comp_err = _resolve_request_output_tokens(
+            req,
+            idx,
+            invalid_code="INVALID_COMPLETION_TOKENS",
+            allow_missing=True,
+            check_retokenized_zero=True,
+        )
+        if comp_err is not None:
+            violations.append(comp_err)
             continue
         if comp is not None and "sse_chunks" in req and req["sse_chunks"] is not None:
             if not _is_non_negative_int(req["sse_chunks"]):
@@ -878,7 +968,12 @@ def check_output_lengths(
             violations.append("NO_SUCCESSFUL_REQUESTS: requests has zero non-failed entries")
             return (False, violations)
         for idx, req in enumerate(reqs):
-            out_tok = _pick_first(req, "output_tokens", "completion_tokens")
+            out_tok, tok_err = _resolve_request_output_tokens(
+                req,
+                idx,
+                allow_missing=True,
+                check_retokenized_zero=True,
+            )
             req_ignore_eos = (
                 req["ignore_eos"] if req.get("ignore_eos") is not None else top_ignore_eos
             ) is True
@@ -886,6 +981,9 @@ def check_output_lengths(
             if req_target is None:
                 req_target = top_target
 
+            if tok_err is not None:
+                violations.append(tok_err)
+                continue
             if out_tok is None:
                 if req_ignore_eos and (not _is_non_negative_int(req_target) or int(req_target) <= 0):
                     violations.append(
@@ -895,11 +993,6 @@ def check_output_lengths(
                     violations.append(
                         f"MISSING_OUTPUT_TOKENS: request {idx} missing integer output_tokens"
                     )
-                continue
-            if not _is_non_negative_int(out_tok):
-                violations.append(
-                    f"INVALID_REQUEST_OUTPUT_TOKENS: request {idx} output_tokens={out_tok!r} is not a non-negative integer"
-                )
                 continue
             if int(out_tok) == 0:
                 violations.append(
@@ -932,20 +1025,32 @@ def check_output_lengths(
                                 f"outside [{min_ratio:.2f}, {max_ratio:.2f}]"
                             )
     else:
-        total_out = receipt.get("total_output_tokens")
-        zero_total = _is_non_negative_int(total_out) and int(total_out) == 0
+        total_out, top_err = _resolve_output_tokens_pair(
+            "total_output_tokens",
+            receipt.get("total_output_tokens"),
+            "completion_tokens",
+            receipt.get("completion_tokens"),
+            receipt.get("retokenized_tokens"),
+            label="receipt",
+            invalid_code="INVALID_COMPLETION_TOKENS",
+            allow_missing=True,
+            check_retokenized_zero=True,
+        )
+        if top_err is not None:
+            violations.append(top_err)
+        zero_total = total_out is not None and total_out == 0
         if zero_total:
             violations.append("ZERO_OUTPUT_TOKENS: total_output_tokens=0")
-        if top_ignore_eos is True:
+        if top_ignore_eos is True and top_err is None:
             if not _is_non_negative_int(top_target) or int(top_target) <= 0:
                 violations.append(
                     f"MISSING_TARGET_MAX_TOKENS: ignore_eos=True requires positive target_max_tokens, got {top_target!r}"
                 )
             elif not zero_total:
                 completed = _pick_first(receipt, "completed", "num_prompts")
-                if _is_non_negative_int(completed) and int(completed) > 0 and _is_non_negative_int(total_out):
+                if _is_non_negative_int(completed) and int(completed) > 0 and total_out is not None:
                     expected_total = int(completed) * int(top_target)
-                    if int(total_out) != expected_total:
+                    if total_out != expected_total:
                         violations.append(
                             f"OUTPUT_LENGTH_MISMATCH: total_output_tokens={total_out} != "
                             f"{completed} * {top_target} ({expected_total}) under ignore_eos=True"
@@ -954,8 +1059,12 @@ def check_output_lengths(
     if top_ignore_eos is not True and top_ref is not None:
         total_out = receipt.get("total_output_tokens")
         if total_out is None and reqs:
-            if all(_is_non_negative_int(_pick_first(r, "output_tokens", "completion_tokens")) for r in reqs):
-                total_out = sum(int(_pick_first(r, "output_tokens", "completion_tokens")) for r in reqs)
+            resolved = [
+                _resolve_request_output_tokens(r, i, allow_missing=False)[0]
+                for i, r in enumerate(reqs)
+            ]
+            if all(v is not None for v in resolved):
+                total_out = sum(v for v in resolved if v is not None)
         if not _is_finite_number(top_ref) or float(top_ref) <= 0.0:
             violations.append(
                 f"INVALID_REFERENCE_OUTPUT_TOKENS: reference_output_tokens={top_ref!r}"

@@ -1535,9 +1535,18 @@ unsafe extern "C" {
         error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_gguf_cache_load_free(handle: *mut c_void, done: bool);
-    fn vf_gguf_cache_save(
-        model: *mut c_void, path: *const c_char, error: *mut c_char, capacity: usize,
+    fn vf_gguf_cache_save_open(
+        model: *mut c_void, output: *mut *mut c_void, error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_gguf_cache_save_write(
+        handle: *mut c_void,
+        path: *const c_char,
+        cancelled: extern "C" fn(*const c_void) -> bool,
+        cancel_ctx: *const c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_gguf_cache_save_free(handle: *mut c_void);
     fn vf_gguf_load_i64(
         model: *mut c_void,
         name: *const c_char,
@@ -1791,8 +1800,37 @@ impl Checkpoint {
     }
 }
 
-pub(crate) async fn load_cache_steps(model: *mut c_void, path: &Path, skip_ple: bool) -> Result<(), TextError> {
-    use crate::text::{native_call, record_loaded_bytes, yield_load_step};
+#[derive(Debug)]
+pub(crate) enum CacheLoadError {
+    Corrupt,
+    Fatal(TextError),
+}
+
+fn cache_load_call(call: impl FnOnce(*mut c_char, usize) -> i32) -> Result<(), CacheLoadError> {
+    let mut buf = [0u8; 512];
+    let rc = call(buf.as_mut_ptr().cast::<c_char>(), buf.len());
+    if rc == 0 {
+        return Ok(());
+    }
+    if rc == 2 {
+        return Err(CacheLoadError::Corrupt);
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let msg = String::from_utf8_lossy(&buf[..len]).into_owned();
+    let err = TextError::other(if msg.is_empty() {
+        format!("GGUF cache load failed with status {rc}")
+    } else {
+        msg
+    });
+    Err(CacheLoadError::Fatal(err))
+}
+
+pub(crate) async fn load_cache_steps(
+    model: *mut c_void,
+    path: &Path,
+    skip_ple: bool,
+) -> Result<(), CacheLoadError> {
+    use crate::text::{record_loaded_bytes, yield_load_step};
 
     struct CacheLoad {
         handle: *mut c_void,
@@ -1805,15 +1843,15 @@ pub(crate) async fn load_cache_steps(model: *mut c_void, path: &Path, skip_ple: 
         }
     }
 
-    let path = cache_filename(path)?;
+    let path = cache_filename(path).map_err(CacheLoadError::Fatal)?;
     let mut handle = std::ptr::null_mut();
-    native_call(|error, cap| unsafe {
+    cache_load_call(|error, cap| unsafe {
         vf_gguf_cache_load_open(path.as_ptr(), skip_ple, &mut handle, error, cap)
     })?;
     let mut load = CacheLoad { handle, done: false };
     loop {
         let mut bytes = 0;
-        native_call(|error, cap| unsafe {
+        cache_load_call(|error, cap| unsafe {
             vf_gguf_cache_load_step(model, load.handle, &mut load.done, &mut bytes, error, cap)
         })?;
         record_loaded_bytes(bytes);
@@ -1824,21 +1862,62 @@ pub(crate) async fn load_cache_steps(model: *mut c_void, path: &Path, skip_ple: 
     }
 }
 
-/// Write the converted tensors of `model` to `path` through a temporary file. `commit` runs
-/// after the temporary file is synced and before the rename publishes it. An error from
-/// `commit` removes the temporary file, so a cache never names bytes that changed under it.
-pub(crate) fn save_cache(
+/// Write the converted tensors of `model` to `path` through a temporary file on the
+/// cooperative background worker when loading asynchronously. `commit` runs after the temporary
+/// file is synced and before the rename publishes it. Any error or cancellation removes the
+/// temporary file, so a cache never names partial bytes or bytes that changed under it.
+pub(crate) async fn save_cache_steps(
     model: *mut c_void,
     path: &Path,
-    commit: impl FnOnce() -> Result<(), TextError>,
+    commit: impl FnOnce() -> Result<(), TextError> + Send + 'static,
 ) -> Result<(), TextError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct CacheSaveHandle(*mut c_void);
+    // SAFETY: `CacheSave` holds an immutable snapshot of evaluated contiguous arrays.
+    unsafe impl Send for CacheSaveHandle {}
+    unsafe impl Sync for CacheSaveHandle {}
+    impl Drop for CacheSaveHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { vf_gguf_cache_save_free(self.0) };
+            }
+        }
+    }
+
+    struct TempFile(Option<PathBuf>);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    extern "C" fn is_cancelled(ctx: *const c_void) -> bool {
+        if ctx.is_null() {
+            return false;
+        }
+        // SAFETY: `ctx` points to `load_io`'s `AtomicBool` for the duration of the worker call.
+        unsafe { &*ctx.cast::<AtomicBool>() }.load(Ordering::Relaxed)
+    }
+
+    let mut raw = std::ptr::null_mut();
+    crate::text::native_call(|error, cap| unsafe {
+        vf_gguf_cache_save_open(model, &mut raw, error, cap)
+    })?;
+    let snapshot = Arc::new(CacheSaveHandle(raw));
+    let worker_snapshot = snapshot.clone();
+
     let parent = path.parent().expect("GGUF cache directory");
     fs::create_dir_all(parent).map_err(|err| TextError::other(err.to_string()))?;
     let temporary = loop {
         let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".gguf-{}-{serial}.safetensors", std::process::id()));
+        let candidate = parent.join(format!(".gguf-{}-{serial}.safetensors.tmp", std::process::id()));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1849,16 +1928,54 @@ pub(crate) fn save_cache(
             Err(err) => return Err(TextError::other(err.to_string())),
         }
     };
-    let result = cache_filename(&temporary)
-        .and_then(|path| crate::text::native_call(|error, cap| unsafe {
-            vf_gguf_cache_save(model, path.as_ptr(), error, cap)
-        }))
-        .and_then(|()| commit())
-        .and_then(|()| fs::rename(&temporary, path).map_err(|err| TextError::other(err.to_string())));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    let temp_c = cache_filename(&temporary)?;
+    let dest = path.to_path_buf();
+    let temp_guard = TempFile(Some(temporary));
+
+    crate::text::load_io(crate::text::cooperative_load(), move |cancel| {
+        let worker_snapshot = worker_snapshot;
+        let mut temp_guard = temp_guard;
+        let cancel_ctx = cancel
+            .map(|flag| std::ptr::from_ref(flag).cast::<c_void>())
+            .unwrap_or(std::ptr::null());
+        crate::text::native_call(|error, cap| unsafe {
+            vf_gguf_cache_save_write(
+                worker_snapshot.0,
+                temp_c.as_ptr(),
+                is_cancelled,
+                cancel_ctx,
+                error,
+                cap,
+            )
+        })
+        .map_err(|err| {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                io::Error::new(io::ErrorKind::Interrupted, err.to_string())
+            } else {
+                io::Error::other(err.to_string())
+            }
+        })?;
+        crate::weight_digest::check_cancelled(cancel)?;
+        commit().map_err(|err| io::Error::other(err.to_string()))?;
+        crate::weight_digest::check_cancelled(cancel)?;
+        let temp_path = temp_guard.0.as_ref().expect("temp file still held");
+        fs::rename(temp_path, &dest)?;
+        temp_guard.0 = None;
+        Ok(())
+    })
+    .await
+    .map_err(|err| TextError::other(err.to_string()))?;
+    drop(snapshot);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn save_cache(
+    model: *mut c_void,
+    path: &Path,
+    commit: impl FnOnce() -> Result<(), TextError> + Send + 'static,
+) -> Result<(), TextError> {
+    crate::text::finish_steps(save_cache_steps(model, path, commit))
 }
 
 fn cache_filename(path: &Path) -> Result<CString, TextError> {
@@ -2474,5 +2591,128 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cooperative_save_cache_yields_to_device_and_cleans_temp_on_cancel() {
+        use std::sync::mpsc::sync_channel;
+
+        unsafe extern "C" {
+            fn vf_text_model_new(
+                layers: *const u8,
+                layer_count: usize,
+                eos: u32,
+                experts_per_tok: usize,
+                norm_topk_prob: bool,
+                group_size: i32,
+                bits: i32,
+                mode: i32,
+                yarn_4x: bool,
+                dense_27b: bool,
+                model: *mut *mut c_void,
+                error: *mut c_char,
+                capacity: usize,
+            ) -> i32;
+            fn vf_text_model_free(model: *mut c_void);
+        }
+
+        let dir = std::env::temp_dir().join(format!("vf-gguf-coop-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_model = || {
+            let plan = [0u8; 4];
+            let mut handle = std::ptr::null_mut();
+            let mut err = [0 as c_char; 256];
+            let rc = unsafe {
+                vf_text_model_new(
+                    plan.as_ptr(),
+                    plan.len(),
+                    0,
+                    0,
+                    false,
+                    64,
+                    4,
+                    0,
+                    false,
+                    true,
+                    &mut handle,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(rc, 0);
+            let vals = [1i64; 8];
+            let name = CString::new("tensor.weight").unwrap();
+            crate::text::native_call(|e, c| unsafe {
+                vf_gguf_load_i64(handle, name.as_ptr(), vals.as_ptr(), vals.len() as i32, e, c)
+            })
+            .unwrap();
+            handle
+        };
+
+        let model = make_model();
+        let dest = dir.join("saved.safetensors");
+        let (entered_tx, entered_rx) = sync_channel(0);
+        let (release_tx, release_rx) = sync_channel(0);
+
+        let mut loader = crate::text::TextModelLoader::new_for_test({
+            let dest = dest.clone();
+            async move {
+                save_cache_steps(model, &dest, move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await?;
+                unreachable!("cancelled save must not complete")
+            }
+        });
+        let (poll, waiting_io) = crate::text::poll_load_io(|| loader.step());
+        assert!(poll.is_pending() && waiting_io, "save_cache_steps must yield with waiting_io=true");
+        entered_rx.recv().unwrap();
+        assert!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "tmp")),
+            "temporary file must exist before cancellation"
+        );
+
+        drop(loader);
+        release_tx.send(()).unwrap();
+        // Wait for the detached save worker to unlink the .tmp file on cancellation.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fs::read_dir(&dir).unwrap().next().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled save left temporary file behind"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!dest.exists());
+
+        // Normal cooperative save yields with waiting_io=true and publishes atomically.
+        let mut ok_loader = crate::text::TextModelLoader::new_for_test({
+            let dest = dest.clone();
+            async move {
+                save_cache_steps(model, &dest, || Ok(())).await?;
+                Err(TextError::other("done".into()))
+            }
+        });
+        let mut saw_waiting = false;
+        loop {
+            let (poll, waiting) = crate::text::poll_load_io(|| ok_loader.step());
+            saw_waiting |= waiting;
+            if poll.is_ready() {
+                break;
+            }
+        }
+        assert!(saw_waiting);
+        assert!(dest.is_file());
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(entries, vec![dest]);
+
+        unsafe { vf_text_model_free(model) };
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -5,6 +5,7 @@
 #include "ple.hpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -955,11 +957,108 @@ void uncached_writer_crosses_buffer_boundary() {
             "uncached writer preserves bytes across a buffer boundary and through the EOF tail");
 }
 
+void cache_save_snapshot_and_cancellation() {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf-gguf-cache-save-" + std::to_string(getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() { std::filesystem::remove_all(dir); }
+    } guard{dir};
+
+    // 1. Background snapshot write preserves weights even after the source map is cleared,
+    // covers multiple dtypes and escaped metadata, and creates zero foreign-thread MLX streams.
+    vf::Weights weights;
+    auto big = mx::full({5 << 20}, Array(uint8_t(0x5a), mx::uint8));
+    auto u32_t = Array({0x12345678u, 0xdeadbeefu}, {1, 2}, mx::uint32);
+    auto bf16_t = Array({1.5f, -2.25f}, {2}, mx::bfloat16);
+    auto f32_t = Array({0.125f, -3.5f}, {2}, mx::float32);
+    auto f16_t = Array({0.5f, 4.0f}, {2}, mx::float16);
+    auto i64_t = Array({int64_t(-7), int64_t(42)}, {2}, mx::int64);
+    mx::eval({big, u32_t, bf16_t, f32_t, f16_t, i64_t});
+    weights.tensors.emplace("blob.weight", big);
+    weights.tensors.emplace("u32.weight", u32_t);
+    weights.tensors.emplace("bf16.weight", bf16_t);
+    weights.tensors.emplace("f32.weight", f32_t);
+    weights.tensors.emplace("f16.weight", f16_t);
+    weights.tensors.emplace("i64.weight", i64_t);
+    weights.tensors.emplace("esc\"key\\\n\t.weight", f32_t);
+    weights.overrides.emplace("u32", vf::Quant{32, 4});
+    weights.modes.emplace("u32", vf::QuantMode::mxfp4);
+    weights.iq4_nl.insert("esc\"key\\\n\t");
+    gguf::CacheSave snapshot(weights);
+    weights.tensors.clear();
+
+    const size_t streams_before = mx::get_streams().size();
+    const auto out_path = dir / "snapshot.safetensors";
+    std::exception_ptr worker_err;
+    std::thread writer([&] {
+        try {
+            snapshot.write(out_path.c_str());
+        } catch (...) {
+            worker_err = std::current_exception();
+        }
+    });
+    const auto gpu_check = mx::add(Array({1.0f, 2.0f}, {2}), Array({3.0f, 4.0f}, {2}), mx::Device::gpu);
+    mx::eval(gpu_check);
+    writer.join();
+    if (worker_err) std::rethrow_exception(worker_err);
+    const size_t streams_after = mx::get_streams().size();
+    require(streams_before == streams_after,
+            "background CacheSave snapshot creates zero foreign-thread MLX streams");
+
+    auto [loaded, meta] = mx::load_safetensors(out_path.string(), mx::Device::cpu);
+    require(mx::array_equal(loaded.at("blob.weight"), big).item<bool>() &&
+                same(loaded.at("u32.weight"), u32_t) &&
+                same(loaded.at("bf16.weight"), bf16_t) &&
+                same(loaded.at("f32.weight"), f32_t) &&
+                same(loaded.at("f16.weight"), f16_t) &&
+                same(loaded.at("i64.weight"), i64_t) &&
+                same(loaded.at("esc\"key\\\n\t.weight"), f32_t) &&
+                meta.at("vesperforge_iq4_nl") == "esc\"key\\\n\t\n" &&
+                meta.at("vesperforge_mxfp4") == "u32\n",
+            "background CacheSave snapshot writes multi-dtype and escaped metadata 0-ULP");
+
+    // 2. CacheLoad distinguishes corrupt cache errors from transient OS / OOM errors.
+    require(gguf::is_corrupt_cache_exception(gguf::CacheCorruptError("invalid GGUF weight cache")),
+            "CacheCorruptError classified as corrupt");
+    require(gguf::is_corrupt_cache_exception(
+                std::runtime_error("[load_safetensors] Invalid json header length")),
+            "SafeTensors header failure classified as corrupt");
+    require(!gguf::is_corrupt_cache_exception(
+                std::system_error(EACCES, std::generic_category(), "failed to open GGUF weight cache")),
+            "EACCES open error classified as non-corrupt");
+    require(!gguf::is_corrupt_cache_exception(std::bad_alloc()),
+            "std::bad_alloc classified as non-corrupt");
+
+    // 3. Cancelling mid-write aborts inside UncachedFileWriter before writing the full payload.
+    struct CancelAfterFirstCheck {
+        std::atomic<int> polls{0};
+    } state;
+    const auto cancel_fn = [](const void* ctx) -> bool {
+        auto* s = const_cast<CancelAfterFirstCheck*>(static_cast<const CancelAfterFirstCheck*>(ctx));
+        return s->polls.fetch_add(1, std::memory_order_relaxed) >= 2;
+    };
+    const auto cancel_path = dir / "cancelled.safetensors.tmp";
+    bool cancelled = false;
+    try {
+        snapshot.write(cancel_path.c_str(), cancel_fn, &state);
+    } catch (const std::system_error& err) {
+        cancelled = err.code() == std::errc::operation_canceled;
+    }
+    require(cancelled, "CacheSave aborts with ECANCELED when cancelled mid-write");
+    require(!std::filesystem::exists(cancel_path) ||
+                std::filesystem::file_size(cancel_path) < (5u << 20),
+            "cancelled CacheSave stops before writing full payload");
+}
+
 int main(int argc, char**) {
     try {
         mx::set_default_device(mx::Device::gpu);
         pinned_fd_aligned_nocache_parity();
         uncached_writer_crosses_buffer_boundary();
+        cache_save_snapshot_and_cancellation();
         skip_ple_rejects_invalid_cache_metadata();
         mxfp4_blocks();
         mxfp4_glm_nextn_alias();

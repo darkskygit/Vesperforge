@@ -2,6 +2,7 @@
 
 #include "metal_kernel.hpp"
 #include "pinned_fd_reader.hpp"
+#include "stream_sync.hpp"
 #include "text_weights.hpp"
 
 #include <mlx/mlx.h>
@@ -521,17 +522,31 @@ inline void tie_output(Weights& weights, const std::string& head, const std::str
 
 // Aggregate the header and tensor writes so macOS can bypass the page cache.
 class UncachedFileWriter final : public mx::io::Writer {
+public:
+    using CancelFn = bool (*)(const void*);
+
+private:
     static constexpr size_t capacity = 4u << 20;
     static constexpr size_t page = vf::PinnedFdReader::kPage;
     std::string path_;
     std::unique_ptr<void, decltype(&std::free)> buffer_{nullptr, &std::free};
     int fd_ = -1;
     size_t written_ = 0, buffered_ = 0;
+    CancelFn cancel_ = nullptr;
+    const void* cancel_ctx_ = nullptr;
+
+    void check_cancelled() const {
+        if (cancel_ && cancel_(cancel_ctx_)) {
+            throw std::system_error(ECANCELED, std::generic_category(), "cache save cancelled");
+        }
+    }
 
     void flush() {
+        check_cancelled();
         const auto* data = static_cast<const char*>(buffer_.get());
         size_t done = 0, furthest = 0;
         while (done < buffered_) {
+            check_cancelled();
             const auto n = ::write(fd_, data + done, buffered_ - done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) fail("write ", n < 0 ? errno : EIO);
@@ -551,7 +566,9 @@ class UncachedFileWriter final : public mx::io::Writer {
         throw std::system_error(error, std::generic_category(), action + path_);
     }
 public:
-    explicit UncachedFileWriter(const char* path) : path_(path) {
+    explicit UncachedFileWriter(const char* path, CancelFn cancel = nullptr,
+                                const void* cancel_ctx = nullptr)
+        : path_(path), cancel_(cancel), cancel_ctx_(cancel_ctx) {
         void* buffer = nullptr;
         if (::posix_memalign(&buffer, page, capacity) != 0) throw std::bad_alloc();
         buffer_.reset(buffer);
@@ -572,6 +589,7 @@ public:
     std::string label() const override { return path_; }
     void seek(int64_t off, std::ios_base::seekdir way = std::ios_base::beg) override {
         flush();
+        check_cancelled();
         const int origin = way == std::ios_base::beg ? SEEK_SET :
                            way == std::ios_base::cur ? SEEK_CUR : SEEK_END;
         const auto pos = ::lseek(fd_, off, origin);
@@ -580,6 +598,7 @@ public:
     }
     void write(const char* data, size_t n) override {
         if (!is_open()) throw std::runtime_error("write to closed file " + path_);
+        check_cancelled();
         while (n > 0) {
             const size_t count = std::min(n, capacity - buffered_);
             std::memcpy(static_cast<char*>(buffer_.get()) + buffered_, data, count);
@@ -591,12 +610,13 @@ public:
     }
     void finish() {
         flush();
+        check_cancelled();
         if (::fsync(fd_) != 0) fail("sync ", errno);
         if (::close(std::exchange(fd_, -1)) != 0) fail("close ", errno);
     }
 };
 
-inline void save_cache_weights(const Weights& weights, const char* path) {
+inline std::unordered_map<std::string, std::string> cache_metadata(const Weights& weights) {
     std::ostringstream specs, mxfp4;
     for (const auto& [key, q] : weights.overrides) {
         if (weights.mode(key) == QuantMode::mxfp4) {
@@ -614,9 +634,217 @@ inline void save_cache_weights(const Weights& weights, const char* path) {
         }
         meta.emplace("vesperforge_iq4_nl", iq4.str());
     }
-    auto writer = std::make_shared<UncachedFileWriter>(path);
-    mx::save_safetensors(writer, weights.tensors, meta);
-    writer->finish();
+    return meta;
+}
+
+inline const char* safetensors_dtype(mx::Dtype dtype) {
+    switch (dtype) {
+    case mx::bool_: return "BOOL";
+    case mx::uint8: return "U8";
+    case mx::uint16: return "U16";
+    case mx::uint32: return "U32";
+    case mx::uint64: return "U64";
+    case mx::int8: return "I8";
+    case mx::int16: return "I16";
+    case mx::int32: return "I32";
+    case mx::int64: return "I64";
+    case mx::float16: return "F16";
+    case mx::bfloat16: return "BF16";
+    case mx::float32: return "F32";
+    case mx::float64: return "F64";
+    default: break;
+    }
+    throw std::runtime_error("unsupported SafeTensors dtype");
+}
+
+inline void append_json_string(std::string& out, std::string_view value) {
+    static constexpr char hex[] = "0123456789abcdef";
+    out.push_back('"');
+    for (unsigned char ch : value) {
+        switch (ch) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (ch < 0x20) {
+                out += "\\u00";
+                out.push_back(hex[(ch >> 4) & 0xf]);
+                out.push_back(hex[ch & 0xf]);
+            } else {
+                out.push_back(static_cast<char>(ch));
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+}
+
+// Hold a refcounted snapshot of evaluated contiguous weights so background serialization
+// writes pure CPU SafeTensors through UncachedFileWriter with zero MLX calls on worker threads.
+class CacheSave {
+    std::unordered_map<std::string, Array> tensors;
+    std::unordered_map<std::string, std::string> meta;
+
+public:
+    explicit CacheSave(const Weights& weights)
+        : tensors(weights.tensors), meta(cache_metadata(weights)) {
+        std::vector<Array> pending;
+        for (auto& [_, tensor] : tensors) {
+            if (!tensor.flags().row_contiguous) {
+                tensor = mx::contiguous(tensor);
+            }
+            if (!tensor.is_available() || tensor.has_primitive()) {
+                pending.push_back(tensor);
+            }
+        }
+        if (!pending.empty()) {
+            mx::eval(pending);
+        }
+        vf::sync_current_thread_streams();
+    }
+
+    void write(const char* path, UncachedFileWriter::CancelFn cancel = nullptr,
+               const void* cancel_ctx = nullptr) const {
+        if (cancel && cancel(cancel_ctx)) {
+            throw std::system_error(ECANCELED, std::generic_category(), "cache save cancelled");
+        }
+        std::vector<std::pair<std::string_view, const Array*>> ordered;
+        ordered.reserve(tensors.size());
+        for (const auto& [name, tensor] : tensors) {
+            ordered.emplace_back(name, &tensor);
+        }
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        std::string header;
+        header.reserve(4096);
+        header.push_back('{');
+        bool first = true;
+        if (!meta.empty()) {
+            std::vector<std::pair<std::string_view, std::string_view>> ordered_meta;
+            ordered_meta.reserve(meta.size());
+            for (const auto& [k, v] : meta) {
+                ordered_meta.emplace_back(k, v);
+            }
+            std::sort(ordered_meta.begin(), ordered_meta.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            append_json_string(header, "__metadata__");
+            header += ":{";
+            for (size_t i = 0; i < ordered_meta.size(); ++i) {
+                if (i > 0) header.push_back(',');
+                append_json_string(header, ordered_meta[i].first);
+                header.push_back(':');
+                append_json_string(header, ordered_meta[i].second);
+            }
+            header.push_back('}');
+            first = false;
+        }
+
+        uint64_t offset = 0;
+        for (const auto& [name, tensor] : ordered) {
+            if (!first) header.push_back(',');
+            first = false;
+            const char* dtype = safetensors_dtype(tensor->dtype());
+            const uint64_t bytes = static_cast<uint64_t>(tensor->nbytes());
+            if (bytes > std::numeric_limits<uint64_t>::max() - offset) {
+                throw std::overflow_error("SafeTensors payload offset overflow");
+            }
+            const uint64_t end = offset + bytes;
+            append_json_string(header, name);
+            header += ":{\"dtype\":\"";
+            header += dtype;
+            header += "\",\"shape\":[";
+            for (size_t dim = 0; dim < tensor->ndim(); ++dim) {
+                if (dim > 0) header.push_back(',');
+                header += std::to_string(tensor->shape(static_cast<int>(dim)));
+            }
+            header += "],\"data_offsets\":[";
+            header += std::to_string(offset);
+            header.push_back(',');
+            header += std::to_string(end);
+            header += "]}";
+            offset = end;
+        }
+        header.push_back('}');
+        while ((header.size() & 7u) != 0) {
+            header.push_back(' ');
+        }
+
+        const uint64_t header_len = static_cast<uint64_t>(header.size());
+        char len_bytes[8];
+        for (int i = 0; i < 8; ++i) {
+            len_bytes[i] = static_cast<char>((header_len >> (8 * i)) & 0xffu);
+        }
+
+        UncachedFileWriter writer(path, cancel, cancel_ctx);
+        writer.write(len_bytes, sizeof(len_bytes));
+        writer.write(header.data(), header.size());
+        for (const auto& [_, tensor] : ordered) {
+            const size_t nbytes = tensor->nbytes();
+            if (nbytes > 0) {
+                writer.write(tensor->data<const char>(), nbytes);
+            }
+        }
+        writer.finish();
+    }
+};
+
+inline void save_cache_weights(const Weights& weights, const char* path) {
+    CacheSave(weights).write(path);
+}
+
+struct CacheCorruptError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+inline bool is_corrupt_cache_exception(const std::exception& e) noexcept {
+    if (dynamic_cast<const CacheCorruptError*>(&e) != nullptr) {
+        return true;
+    }
+    if (dynamic_cast<const std::bad_alloc*>(&e) != nullptr ||
+        dynamic_cast<const std::system_error*>(&e) != nullptr) {
+        return false;
+    }
+    const std::string_view msg(e.what());
+    for (std::string_view non_corrupt : {
+             "failed to open GGUF weight cache",
+             "failed to duplicate shard descriptor",
+             "failed to stat shard descriptor",
+             "failed to disable cache",
+             "failed to read shard descriptor",
+             "Failed to open",
+             "out of memory",
+             "std::bad_alloc",
+             "allocate",
+         }) {
+        if (msg.find(non_corrupt) != std::string_view::npos) {
+            return false;
+        }
+    }
+    for (std::string_view corrupt : {
+             "unexpected EOF",
+             "invalid GGUF",
+             "[load_safetensors]",
+             "[safetensor]",
+             "JSON",
+             "json",
+             "header",
+             "dtype",
+             "shape",
+             "offset",
+             "truncated",
+             "corrupt",
+             "parse",
+         }) {
+        if (msg.find(corrupt) != std::string_view::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Keep the cache separate from the destination until every tensor has loaded.
@@ -631,7 +859,9 @@ public:
     explicit CacheLoad(const char* path, bool skip_ple = false) {
         const int cache_fd = ::open(path, O_RDONLY);
         if (cache_fd < 0) {
-            throw std::runtime_error(std::string("failed to open GGUF weight cache: ") + path);
+            const int err = errno;
+            throw std::system_error(err, std::generic_category(),
+                                    std::string("failed to open GGUF weight cache: ") + path);
         }
         std::shared_ptr<vf::PinnedFdReader> reader;
         try {
@@ -644,7 +874,7 @@ public:
         auto [source, metadata] = mx::load_safetensors(std::move(reader), mx::Device::cpu);
         tensors = std::move(source);
         const auto specs = metadata.find("vesperforge_affine");
-        if (specs == metadata.end()) throw std::runtime_error("invalid GGUF weight cache");
+        if (specs == metadata.end()) throw CacheCorruptError("invalid GGUF weight cache");
         std::istringstream entries(specs->second);
         std::string key;
         Quant q{};
@@ -653,10 +883,10 @@ public:
                 (q.bits != 4 && q.bits != 5 && q.bits != 6 && q.bits != 8) ||
                 !tensors.contains(key + ".weight") || !tensors.contains(key + ".scales") ||
                 !tensors.contains(key + ".biases") || !overrides.emplace(key, q).second) {
-                throw std::runtime_error("invalid GGUF cache affine tensor");
+                throw CacheCorruptError("invalid GGUF cache affine tensor");
             }
         }
-        if (!entries.eof()) throw std::runtime_error("invalid GGUF cache quantization table");
+        if (!entries.eof()) throw CacheCorruptError("invalid GGUF cache quantization table");
         if (const auto meta = metadata.find("vesperforge_mxfp4"); meta != metadata.end()) {
             std::istringstream entries(meta->second);
             while (entries >> key) {
@@ -669,7 +899,7 @@ public:
                     !std::equal(w->second.shape().begin(), w->second.shape().end() - 1,
                                 s->second.shape().begin()) ||
                     !overrides.emplace(key, Quant{32, 4}).second) {
-                    throw std::runtime_error("invalid GGUF cache MXFP4 tensor");
+                    throw CacheCorruptError("invalid GGUF cache MXFP4 tensor");
                 }
                 modes.emplace(key, QuantMode::mxfp4);
             }
@@ -683,10 +913,10 @@ public:
                     it->second.ndim() != 2 || it->second.dtype() != mx::uint8 ||
                     it->second.shape(1) <= 0 || it->second.shape(1) % iq4_nl::block_bytes != 0 ||
                     !iq4_nl.insert(iq4_key).second) {
-                    throw std::runtime_error("invalid GGUF cache IQ4_NL tensor");
+                    throw CacheCorruptError("invalid GGUF cache IQ4_NL tensor");
                 }
             }
-            if (!iq4_entries.eof()) throw std::runtime_error("invalid GGUF cache IQ4_NL table");
+            if (!iq4_entries.eof()) throw CacheCorruptError("invalid GGUF cache IQ4_NL table");
         }
         if (skip_ple) {
             const auto is_ple_shard = [](const std::string& name) {

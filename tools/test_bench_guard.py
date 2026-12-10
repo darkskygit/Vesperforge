@@ -390,8 +390,16 @@ class ReceiptGuardrailTest(unittest.TestCase):
             ({"incomplete_details": {"reason": "cancelled"}}, False),
             ({"incomplete_details": {"reason": "memory_pressure"}}, False),
             ({}, False),
+            ({"reason": "length", "incomplete_details": {"reason": "cancelled"}}, False),
+            ({"reason": "cancelled", "incomplete_details": {"reason": "max_output_tokens"}}, False),
+            ({"reason": "length", "incomplete_details": {"reason": "max_output_tokens"}}, False),
+            ({"reason": "length", "incomplete_details": {"reason": ""}}, False),
+            ({"reason": "length", "incomplete_details": "cancelled"}, False),
+            ({"incomplete_details": "cancelled"}, False),
+            ({"reason": "length", "incomplete_details": []}, False),
             ({"reason": "max_tokens"}, True),
             ({"reason": "length"}, True),
+            ({"reason": "length", "incomplete_details": {"reason": "length"}}, True),
             ({"incomplete_details": {"reason": "max_output_tokens"}}, True),
         ):
             with self.subTest(details=details):
@@ -701,6 +709,39 @@ class ReceiptGuardrailTest(unittest.TestCase):
         ok, violations = bench_guard.check_output_lengths(zero_aggregate)
         self.assertFalse(ok)
         self.assertTrue(any("ZERO_OUTPUT_TOKENS" in v for v in violations), violations)
+
+        for conflicting_req in (
+            {"output_tokens": 128, "completion_tokens": 0},
+            {"output_tokens": 0, "completion_tokens": 128},
+            {"output_tokens": 128, "completion_tokens": 64},
+            {"output_tokens": 128, "retokenized_tokens": 0},
+            {"output_tokens": 0, "retokenized_tokens": 128},
+        ):
+            with self.subTest(conflicting_req=conflicting_req):
+                receipt = _valid_online_receipt(ignore_eos=False, requests=[conflicting_req])
+                for checker in (
+                    bench_guard.check_conservation,
+                    bench_guard.check_token_counting,
+                    bench_guard.check_output_lengths,
+                ):
+                    ok, violations = checker(receipt)
+                    self.assertFalse(ok, (checker.__name__, conflicting_req))
+                    self.assertTrue(any("CONFLICTING_OUTPUT_TOKENS" in v for v in violations), violations)
+
+        consistent_req = _valid_online_receipt(
+            ignore_eos=False,
+            total_output_tokens=128,
+            bench_wall_seconds=1.0,
+            output_throughput_tok_s=128.0,
+            requests=[{"output_tokens": 128, "completion_tokens": 128, "retokenized_tokens": 128}],
+        )
+        for checker in (
+            bench_guard.check_conservation,
+            bench_guard.check_token_counting,
+            bench_guard.check_output_lengths,
+        ):
+            ok, violations = checker(consistent_req)
+            self.assertTrue(ok, (checker.__name__, violations))
 
     def test_guardrail_6_prefix_cache_transparency(self) -> None:
         ok, violations = bench_guard.check_prefix_cache(

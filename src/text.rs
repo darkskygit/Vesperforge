@@ -79,6 +79,13 @@ impl<'a> TextModelLoader<'a> {
         Self { load: Box::pin(load) }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        load: impl std::future::Future<Output = Result<TextModel, TextError>> + 'a,
+    ) -> Self {
+        Self::new(load)
+    }
+
     /// Complete a synchronous load on the device owner.
     pub fn finish(self) -> Result<TextModel, TextError> {
         finish_steps(self.load)
@@ -594,15 +601,12 @@ impl DeepSeekEngram {
         }
     }
 
-    fn open_pinned(
+    fn open_pinned_with_hasher(
         path: &Path,
         manifest: &DeepSeek41Manifest,
         pinned_files: &BTreeMap<PathBuf, PinnedShard>,
+        hasher: DeepSeek41EngramHasher,
     ) -> Result<Self, TextError> {
-        let tokenizer_path = path.join("tokenizer.json");
-        let hasher = DeepSeek41EngramHasher::from_tokenizer(
-            &tokenizer_path, manifest.config.vocab_size, manifest.config.engram_compressed_vocab_size,
-        ).map_err(|err| file_error(&tokenizer_path, err))?;
         let budget = crate::load_policy::deepseek41_engram_cache_bytes(manifest);
         let rows = RowTableReader::with_cache_budget_with_opener(
             &manifest.engram_table_specs(),
@@ -1734,25 +1738,41 @@ impl TextModel {
 
         // Set VESPERFORGE_DSV41_CONE=0 to disable decoder-cone replay.
         let cone = crate::load_policy::deepseek41_cone_enabled();
-        let engram = Box::new(DeepSeekEngram::open_pinned(path, &manifest, &pinned_files)?);
-        let engram_digest = engram.hasher.table_digest();
+        let tokenizer_path = path.join("tokenizer.json");
+        let vocab_size = manifest.config.vocab_size;
+        let compressed_vocab_size = manifest.config.engram_compressed_vocab_size;
         // Hash each shard under its name in the checkpoint through its pinned descriptor.
         let digest_files: Vec<_> = shard_names
             .iter()
             .map(|(name, resolved)| (name.clone(), pinned_files[resolved].file.clone()))
             .collect();
         let cache = cache.map(Path::to_path_buf);
-        let (source, regions) = load_io(cooperative_load(), move |cancel| {
+        let (hasher, engram_digest, source, regions) = load_io(cooperative_load(), move |cancel| {
+            let hasher = DeepSeek41EngramHasher::from_tokenizer_cancellable(
+                &tokenizer_path, vocab_size, compressed_vocab_size, cancel,
+            )
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    err
+                } else {
+                    std::io::Error::new(err.kind(), format!("{}: {err}", tokenizer_path.display()))
+                }
+            })?;
+            let engram_digest = hasher.table_digest();
             let refs: Vec<_> = digest_files.iter()
                 .map(|(name, file)| (name.as_path(), file.as_ref()))
                 .collect();
-            crate::session_cache::deepseek_weights_fingerprint_from_files(
+            let (source, regions) = crate::session_cache::deepseek_weights_fingerprint_from_files(
                 &root, cache.as_deref(), &config_bytes, index_bytes.as_deref(),
                 engram_digest, &refs, cancel,
-            )
+            )?;
+            Ok((hasher, engram_digest, source, regions))
         })
         .await
         .map_err(|err| file_error(path, err))?;
+        let engram = Box::new(DeepSeekEngram::open_pinned_with_hasher(
+            path, &manifest, &pinned_files, hasher,
+        )?);
         // With no digest set yet, this check accepts no metadata change, so each digest
         // covers the bytes that the shard held when it was pinned.
         for ((_, resolved), region) in shard_names.iter().zip(regions) {
@@ -2167,21 +2187,31 @@ impl TextModel {
             Some(dir) => Some(checkpoint.cache_path_steps(dir, self.mtp).await?),
             None => None,
         };
-        let mut loaded = false;
+        let mut hit_cache: Option<PathBuf> = None;
         if let Some(full_cache) = full_cache.as_deref() {
             let stream_cache = stream_at_load.then(|| full_cache.with_extension("stream.safetensors"));
             for path in std::iter::once(full_cache).chain(stream_cache.as_deref()) {
                 if path.is_file() {
                     yield_load_step().await;
-                    loaded = gguf::load_cache_steps(model, path, stream_at_load).await.is_ok();
+                    match gguf::load_cache_steps(model, path, stream_at_load).await {
+                        Ok(()) => {
+                            hit_cache = Some(path.to_path_buf());
+                        }
+                        Err(gguf::CacheLoadError::Corrupt) => {
+                            let _ = fs::remove_file(path);
+                        }
+                        Err(gguf::CacheLoadError::Fatal(err)) => {
+                            return Err(err);
+                        }
+                    }
                     yield_load_step().await;
-                    if loaded {
+                    if hit_cache.is_some() {
                         break;
                     }
                 }
             }
         }
-        if !loaded {
+        if hit_cache.is_none() {
             checkpoint
                 .load_weight_steps(model, self.mtp, stream_at_load)
                 .await?;
@@ -2197,12 +2227,27 @@ impl TextModel {
         }
         self.resident_tables_evicted
             .store(!self.has_standby_tables, Ordering::Release);
+        let mut loaded = hit_cache.is_some();
         if check_model {
             self.apply_flash_draft_head_policy();
-            native_call(|err, cap| unsafe { vf_text_model_check(model, err, cap) })?;
+            if let Err(err) = native_call(|err, cap| unsafe { vf_text_model_check(model, err, cap) }) {
+                if let Some(bad_cache) = hit_cache.take() {
+                    unsafe { vf_text_model_clear_weights(model) };
+                    let _ = fs::remove_file(&bad_cache);
+                    loaded = false;
+                    checkpoint
+                        .load_weight_steps(model, self.mtp, stream_at_load)
+                        .await?;
+                    self.apply_flash_draft_head_policy();
+                    native_call(|err, cap| unsafe { vf_text_model_check(model, err, cap) })?;
+                } else {
+                    return Err(err);
+                }
+            }
         }
         let actual_resident = unsafe { vf_text_model_weight_bytes(model) };
         self.loaded_weight_bytes = actual_resident.saturating_add(self.streamed_table_bytes);
+        let source = Arc::new(source);
         if !loaded
             && let (Some(dir), Some(full_cache)) = (dir, full_cache)
             && checkpoint.cache_path_steps(dir, self.mtp).await? == full_cache
@@ -2210,13 +2255,14 @@ impl TextModel {
             // A shard written after its header was read must not reach the persistent cache.
             let stream_cache = full_cache.with_extension("stream.safetensors");
             let path = if stream_at_load { &stream_cache } else { &full_cache };
-            gguf::save_cache(model, path, || verify_unchanged(&source))?;
+            let source_check = source.clone();
+            gguf::save_cache_steps(model, path, move || verify_unchanged(&source_check)).await?;
             if !stream_at_load {
                 let _ = fs::remove_file(&stream_cache);
             }
         }
         verify_unchanged(&source)?;
-        self.source = Some(Arc::new(source));
+        self.source = Some(source);
         Ok(self)
     }
 
@@ -6052,6 +6098,7 @@ unsafe extern "C" {
         error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_shard_load_free(handle: *mut c_void);
+    fn vf_text_model_clear_weights(model: *mut c_void);
     fn vf_text_model_check(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_model_weight_bytes(model: *const c_void) -> u64;
     fn vf_text_session_new(
@@ -7190,6 +7237,25 @@ mod tests {
         drop(loader);
         release_tx.send(()).unwrap();
         assert_eq!(result_rx.recv().unwrap(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn deepseek41_cooperative_load_runs_tokenizer_and_digest_in_background() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let root = &fixture.0;
+        let mut loader = TextModelLoader::new(TextModel::deepseek41_steps_with_hooks(
+            root, 1, None, false, None, || Ok(()), || Ok(()),
+        ));
+        let mut saw_waiting_io = false;
+        let loaded = loop {
+            let (poll, waiting_io) = poll_load_io(|| loader.step());
+            saw_waiting_io |= waiting_io;
+            if let std::task::Poll::Ready(result) = poll {
+                break result.unwrap();
+            }
+        };
+        assert!(saw_waiting_io, "cooperative DeepSeek load must yield while building Engram tokenizer map and digest");
+        assert!(loaded.deepseek_engram.is_some());
     }
 
     #[test]
@@ -9260,6 +9326,309 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(cache_files(), vec![published]);
+    }
+
+    #[test]
+    fn gguf_corrupt_cache_missing_norm_self_heals_and_rebuilds() {
+        use std::io::Write;
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "vf-gguf-cache-heal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let gguf_path = dir.join("glm.gguf");
+
+        // Write a minimal valid glm5-next GGUF with MXFP4 token_embd (tied lm_head) and F32 output_norm.
+        let vocab = 154_880usize;
+        let hidden = 4096usize;
+        let embd_bytes = (vocab * (hidden / 32)) * 17;
+        let norm_bytes = hidden * 4;
+        {
+            let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+            let push_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+            let push_str = |out: &mut Vec<u8>, s: &str| {
+                push_u64(out, s.len() as u64);
+                out.extend_from_slice(s.as_bytes());
+            };
+            let mut hdr = b"GGUF".to_vec();
+            push_u32(&mut hdr, 3);
+            push_u64(&mut hdr, 2);
+            push_u64(&mut hdr, 2);
+            push_str(&mut hdr, "general.architecture");
+            push_u32(&mut hdr, 8);
+            push_str(&mut hdr, "glm5-next");
+            push_str(&mut hdr, "glm5-next.block_count");
+            push_u32(&mut hdr, 4);
+            push_u32(&mut hdr, 1);
+
+            let embd_aligned = embd_bytes.next_multiple_of(32);
+            push_str(&mut hdr, "token_embd.weight");
+            push_u32(&mut hdr, 2);
+            push_u64(&mut hdr, hidden as u64);
+            push_u64(&mut hdr, vocab as u64);
+            push_u32(&mut hdr, 39); // MXFP4
+            push_u64(&mut hdr, 0);
+
+            push_str(&mut hdr, "output_norm.weight");
+            push_u32(&mut hdr, 1);
+            push_u64(&mut hdr, hidden as u64);
+            push_u32(&mut hdr, 0); // F32
+            push_u64(&mut hdr, embd_aligned as u64);
+
+            hdr.resize(hdr.len().next_multiple_of(32), 0);
+            let mut file = fs::File::create(&gguf_path).unwrap();
+            file.write_all(&hdr).unwrap();
+            let mut mxfp4_block = vec![0u8; 17];
+            mxfp4_block[0] = 127;
+            let row = mxfp4_block.repeat(hidden / 32);
+            for _ in 0..vocab {
+                file.write_all(&row).unwrap();
+            }
+            let pad = embd_aligned - embd_bytes;
+            if pad > 0 {
+                file.write_all(&vec![0u8; pad]).unwrap();
+            }
+            let norm = vec![0u8; norm_bytes];
+            file.write_all(&norm).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        let new_glm_shell = || -> TextModel {
+            let mut native = std::ptr::null_mut();
+            native_call(|err, cap| unsafe { vf_glm_model_new_managed(64, 4, 0, true, &mut native, err, cap) })
+                .unwrap();
+            TextModel {
+                native: NonNull::new(native).unwrap(),
+                routing: KernelRouting::from_env(),
+                vocab_size: vocab,
+                max_context: 1024,
+                spatial_merge_size: 2,
+                kind: ModelKind::Glm53,
+                ple_tables: None,
+                glm_embedding: None,
+                deepseek_engram: None,
+                stream_mode: StreamMode::Never,
+                low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                has_standby_tables: false,
+                resident_tables_evicted: Arc::new(AtomicBool::new(true)),
+                loaded_weight_bytes: 0,
+                streamed_table_bytes: 0,
+                evicted_table_bytes: AtomicU64::new(0),
+                last_memory_probe_ns: AtomicU64::new(0),
+                last_kv_probe_bucket: AtomicU64::new(0),
+                glm_prefill_width: None,
+                streams: 1,
+                mtp: false,
+                policy_cap_bytes: None,
+                source_weight_fingerprint: None,
+                source: None,
+                effective_weight_fingerprint: [0; 32],
+            }
+        };
+
+        let cp = gguf::Checkpoint::open(&gguf_path).unwrap();
+        let published = cp.cache_path(&cache_dir, false).unwrap();
+
+        // Seed a structurally valid safetensors cache that lacks the required non-quantized norm.
+        {
+            let w_bytes = vocab * (hidden / 8) * 4;
+            let s_bytes = vocab * (hidden / 32);
+            let header = serde_json::json!({
+                "__metadata__": {
+                    "vesperforge_affine": "",
+                    "vesperforge_mxfp4": "model.language_model.embed_tokens\nlm_head\n",
+                },
+                "model.language_model.embed_tokens.weight": {
+                    "dtype": "U32", "shape": [vocab, hidden / 8], "data_offsets": [0, w_bytes],
+                },
+                "model.language_model.embed_tokens.scales": {
+                    "dtype": "U8", "shape": [vocab, hidden / 32], "data_offsets": [w_bytes, w_bytes + s_bytes],
+                },
+                "lm_head.weight": {
+                    "dtype": "U32", "shape": [vocab, hidden / 8], "data_offsets": [0, w_bytes],
+                },
+                "lm_head.scales": {
+                    "dtype": "U8", "shape": [vocab, hidden / 32], "data_offsets": [w_bytes, w_bytes + s_bytes],
+                },
+            });
+            let hdr_bytes = serde_json::to_vec(&header).unwrap();
+            let mut file = fs::File::create(&published).unwrap();
+            file.write_all(&(hdr_bytes.len() as u64).to_le_bytes()).unwrap();
+            file.write_all(&hdr_bytes).unwrap();
+            let zeros = vec![0u8; 4 << 20];
+            let mut left = w_bytes + s_bytes;
+            while left > 0 {
+                let n = left.min(zeros.len());
+                file.write_all(&zeros[..n]).unwrap();
+                left -= n;
+            }
+            file.sync_all().unwrap();
+        }
+
+        // First load hits the corrupt cache, fails vf_text_model_check, clears weights, removes the
+        // corrupt cache, rebuilds from source GGUF, and writes a complete valid cache.
+        let source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
+        let healed = new_glm_shell()
+            .finish_gguf_with_check(source, &cp, Some(&cache_dir), true)
+            .unwrap();
+        drop(healed);
+        assert!(published.is_file(), "rebuilt cache must be written after self-healing");
+
+        let rebuilt_raw = fs::File::open(&published).unwrap();
+        let rebuilt_hdr = crate::moss_lora::SafetensorsHeader::read_from_fd(&rebuilt_raw, &published).unwrap();
+        assert!(rebuilt_hdr.tensors.contains_key("model.language_model.norm.weight"));
+        assert!(rebuilt_hdr.tensors.contains_key("model.language_model.embed_tokens.weight"));
+        assert!(rebuilt_hdr.tensors.contains_key("lm_head.weight"));
+
+        // Second load hits the repaired cache directly and passes vf_text_model_check.
+        let source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
+        let reloaded = new_glm_shell()
+            .finish_gguf_with_check(source, &cp, Some(&cache_dir), true)
+            .unwrap();
+        drop(reloaded);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gguf_non_corrupt_cache_error_preserves_cache_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(entries) = fs::read_dir(&self.0) {
+                    for entry in entries.flatten() {
+                        let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o644));
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "vf-gguf-cache-perm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let gguf_path = dir.join("tiny.gguf");
+
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            push_u64(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        };
+        let payload = vec![0u8; 64 * 256 * 2];
+        let mut bytes = b"GGUF".to_vec();
+        push_u32(&mut bytes, 3);
+        push_u64(&mut bytes, 1);
+        push_u64(&mut bytes, 2);
+        push_str(&mut bytes, "general.architecture");
+        push_u32(&mut bytes, 8);
+        push_str(&mut bytes, "qwen35");
+        push_str(&mut bytes, "qwen35.block_count");
+        push_u32(&mut bytes, 4);
+        push_u32(&mut bytes, 4);
+        push_str(&mut bytes, "token_embd.weight");
+        push_u32(&mut bytes, 2);
+        push_u64(&mut bytes, 256);
+        push_u64(&mut bytes, 64);
+        push_u32(&mut bytes, 30);
+        push_u64(&mut bytes, 0);
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+        bytes.extend_from_slice(&payload);
+        fs::write(&gguf_path, bytes).unwrap();
+
+        let make_shell = || -> TextModel {
+            let plan = [0u8; 4];
+            let mut native = std::ptr::null_mut();
+            native_call(|err, cap| unsafe {
+                vf_text_model_new(plan.as_ptr(), plan.len(), 0, 0, false, 64, 4, 0, false, true, &mut native, err, cap)
+            })
+            .unwrap();
+            TextModel {
+                native: NonNull::new(native).unwrap(),
+                routing: KernelRouting::from_env(),
+                vocab_size: 256,
+                max_context: 1024,
+                spatial_merge_size: 2,
+                kind: ModelKind::Qwen27,
+                ple_tables: None,
+                glm_embedding: None,
+                deepseek_engram: None,
+                stream_mode: StreamMode::Never,
+                low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                has_standby_tables: false,
+                resident_tables_evicted: Arc::new(AtomicBool::new(true)),
+                loaded_weight_bytes: 0,
+                streamed_table_bytes: 0,
+                evicted_table_bytes: AtomicU64::new(0),
+                last_memory_probe_ns: AtomicU64::new(0),
+                last_kv_probe_bucket: AtomicU64::new(0),
+                glm_prefill_width: None,
+                streams: 1,
+                mtp: false,
+                policy_cap_bytes: None,
+                source_weight_fingerprint: None,
+                source: None,
+                effective_weight_fingerprint: [0; 32],
+            }
+        };
+
+        let cp = gguf::Checkpoint::open(&gguf_path).unwrap();
+        let published = cp.cache_path(&cache_dir, false).unwrap();
+        let source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
+        drop(
+            make_shell()
+                .finish_gguf_with_check(source, &cp, Some(&cache_dir), false)
+                .unwrap(),
+        );
+        assert!(published.is_file());
+
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&published, fs::Permissions::from_mode(0o000)).unwrap();
+            let source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
+            let err = make_shell()
+                .finish_gguf_with_check(source, &cp, Some(&cache_dir), false)
+                .err()
+                .expect("unreadable cache must propagate transient error without deleting cache");
+            assert!(err.to_string().contains("failed to open GGUF weight cache"), "{err}");
+            assert!(published.is_file(), "non-corrupt cache error must not delete cache file");
+            fs::set_permissions(&published, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Truncating the cache triggers CacheLoadError::Corrupt, deletes it, and rebuilds cleanly.
+        fs::write(&published, b"corrupt").unwrap();
+        let source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
+        drop(
+            make_shell()
+                .finish_gguf_with_check(source, &cp, Some(&cache_dir), false)
+                .unwrap(),
+        );
+        assert!(published.is_file());
+        assert!(fs::metadata(&published).unwrap().len() > 16);
     }
 
     /// One shard of a rotated bank (2 experts, 4 rows, 256 input columns in one block), the

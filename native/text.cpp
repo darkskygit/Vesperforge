@@ -4498,6 +4498,20 @@ int call(char* error, size_t capacity, Operation&& operation) noexcept {
     return 1;
 }
 
+template <typename Operation>
+int call_cache_load(char* error, size_t capacity, Operation&& operation) noexcept {
+    try {
+        operation();
+        return 0;
+    } catch (const std::exception& failure) {
+        std::snprintf(error, capacity, "%s", failure.what());
+        return vf::gguf::is_corrupt_cache_exception(failure) ? 2 : 1;
+    } catch (...) {
+        std::snprintf(error, capacity, "unknown native text error");
+        return 1;
+    }
+}
+
 // Per-call precision context. `lanes` is the number of health records the caller provided.
 precision::Context call_context(const Model* model, precision::Plan plan, precision::Phase phase,
                                 precision::Health* health, size_t lanes, Session* session = nullptr) {
@@ -5303,12 +5317,14 @@ int vf_gguf_load_i64(void* handle, const char* name, const int64_t* values,
 
 int vf_gguf_cache_load_open(const char* path, bool skip_ple, void** output, char* error,
                             size_t capacity) noexcept {
-    return vf::call(error, capacity, [&] { *output = new vf::gguf::CacheLoad(path, skip_ple); });
+    return vf::call_cache_load(error, capacity, [&] {
+        *output = new vf::gguf::CacheLoad(path, skip_ple);
+    });
 }
 
 int vf_gguf_cache_load_step(void* model, void* handle, bool* done, uint64_t* bytes,
                             char* error, size_t capacity) noexcept {
-    return vf::call(error, capacity, [&] {
+    return vf::call_cache_load(error, capacity, [&] {
         *done = static_cast<vf::gguf::CacheLoad*>(handle)->step(
             static_cast<vf::Model*>(model)->weights, *bytes);
     });
@@ -5332,6 +5348,68 @@ int vf_gguf_cache_save(void* handle, const char* path, char* error, size_t capac
     return vf::call(error, capacity, [&] {
         vf::gguf::save_cache_weights(static_cast<vf::Model*>(handle)->weights, path);
     });
+}
+
+int vf_gguf_cache_save_open(void* handle, void** output, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        *output = new vf::gguf::CacheSave(static_cast<vf::Model*>(handle)->weights);
+    });
+}
+
+int vf_gguf_cache_save_write(void* handle, const char* path, bool (*cancelled)(const void*),
+                             const void* cancel_ctx, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        static_cast<const vf::gguf::CacheSave*>(handle)->write(path, cancelled, cancel_ctx);
+    });
+}
+
+void vf_gguf_cache_save_free(void* handle) noexcept {
+    delete static_cast<vf::gguf::CacheSave*>(handle);
+}
+
+void vf_text_model_clear_weights(void* handle) noexcept {
+    if (!handle) {
+        return;
+    }
+    try {
+        vf::sync_current_thread_streams();
+    } catch (...) {
+    }
+    auto& model = *static_cast<vf::Model*>(handle);
+    const uint64_t gen = model.weights.generation;
+    vf::glm_kda_prefill::erase_generation(gen);
+    vf::glm_kda_decode::erase_generation(gen);
+    vf::glm_hc_prefill::erase_generation(gen);
+    vf::glm_hc_decode::erase_generation(gen);
+    vf::glm53::erase_mla_hoist_generation(gen);
+    vf::Weights fresh;
+    fresh.defaults = model.weights.defaults;
+    fresh.default_mode = model.weights.default_mode;
+    fresh.pair_exact_four = model.weights.pair_exact_four;
+    model.weights = std::move(fresh);
+    if (model.glm) {
+        if (model.glm->generation != gen) {
+            vf::glm_kda_prefill::erase_generation(model.glm->generation);
+            vf::glm_kda_decode::erase_generation(model.glm->generation);
+            vf::glm_hc_prefill::erase_generation(model.glm->generation);
+            vf::glm_hc_decode::erase_generation(model.glm->generation);
+            vf::glm53::erase_mla_hoist_generation(model.glm->generation);
+        }
+        model.glm->conv.fill(std::nullopt);
+        model.glm->absorb_key.fill(std::nullopt);
+        model.glm->absorb_value.fill(std::nullopt);
+        model.glm->kda_pair_constants.fill(std::nullopt);
+        model.glm->experts_ready.fill(false);
+        model.glm->generation = model.weights.generation;
+    }
+    model.mtp_norm_repairs = 0;
+    model.glm_nextn.reset();
+    model.flash_mtp.reset();
+    model.prefill_gate_up = false;
+    try {
+        vf::mx::clear_cache();
+    } catch (...) {
+    }
 }
 
 extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {

@@ -7,7 +7,7 @@ import { machine, machines, engines, abortGiB, models, catalogExtras, hero } fro
 import { brandMark, MARK, OG_THEME } from "./brand.js";
 
 import { esc, num, gain, leadTag } from "./format.js";
-import { scalePanel, isSelf, seriesLabel } from "./scaling.js";
+import { scalePanel, isSelf, seriesLabel, timeoutText } from "./scaling.js";
 
 export { num, gain };
 
@@ -45,12 +45,12 @@ function metricsFor(model, hw) {
 function metricBlock(model, m, hw) {
   const run = model.runs[m.streams];
   const ids = Object.keys(run);
-  const values = ids.map((id) => (run[id].aborted || (run[id].stalled && m.key !== "memory") ? null : run[id][m.key]));
+  const values = ids.map((id) => (run[id].aborted || ((run[id].stalled || run[id].timeout) && m.key !== "memory") ? null : run[id][m.key]));
   const max = m.scale ?? Math.max(...values.filter((v) => v != null));
   const self = run.vf[m.key];
-  const others = ids.filter((id) => !isSelf(id) && !run[id].aborted && !run[id].stalled && run[id][m.key] != null).map((id) => run[id][m.key]);
-  const anyStopped = ids.some((id) => !isSelf(id) && (run[id].aborted || run[id].stalled));
-  const anyRivalFinished = ids.some((id) => !isSelf(id) && !run[id].aborted && !run[id].stalled);
+  const others = ids.filter((id) => !isSelf(id) && !run[id].aborted && !run[id].stalled && !run[id].timeout && run[id][m.key] != null).map((id) => run[id][m.key]);
+  const anyStopped = ids.some((id) => !isSelf(id) && (run[id].aborted || run[id].stalled || run[id].timeout));
+  const anyRivalFinished = ids.some((id) => !isSelf(id) && !run[id].aborted && !run[id].stalled && !run[id].timeout);
   const best = others.length ? (m.lowerWins ? Math.min(...others) : Math.max(...others)) : null;
   const lead = self != null && best != null ? leadTag(self, best, m.lowerWins) : self != null && anyStopped && !anyRivalFinished ? `<span class="lead-tag">Others stopped</span>` : "";
 
@@ -67,6 +67,11 @@ function metricBlock(model, m, hw) {
       if (r.stalled) {
         const bar = m.key === "memory" && r.memory != null ? svgBar(pct(r.memory, max), "bar-fill bar-stopped") : svgBar("0%", "bar-fill");
         const val = m.key === "memory" && r.memory != null ? num(r.memory) : "Stalled";
+        return `<div class="bar-row is-stopped"><span class="bar-name">${name}</span>${bar}<span class="bar-value">${val}</span></div>`;
+      }
+      if (r.timeout) {
+        const bar = m.key === "memory" && r.memory != null ? svgBar(pct(r.memory, max), "bar-fill bar-stopped") : svgBar("0%", "bar-fill");
+        const val = m.key === "memory" && r.memory != null ? num(r.memory) : esc(timeoutText(r.timeout));
         return `<div class="bar-row is-stopped"><span class="bar-name">${name}</span>${bar}<span class="bar-value">${val}</span></div>`;
       }
       const v = r[m.key];
@@ -146,6 +151,7 @@ export function fullTable() {
                 return `<tr${first}>${label}${who}<td class="na" colspan="3">${msg}</td></tr>`;
               }
               if (r.stalled) return `<tr${first}>${label}${who}<td class="na" colspan="2">Stalled (0% GPU)</td>${cell(r.memory)}</tr>`;
+              if (r.timeout) return `<tr${first}>${label}${who}<td class="na" colspan="2">${esc(timeoutText(r.timeout))}</td>${cell(r.memory)}</tr>`;
               const speed = m.image ? `<td class="na">n/a</td>${cell(r.seconds)}` : `${cell(r.prefill)}${cell(r.decode)}`;
               return `<tr${first}>${label}${who}${speed}${cell(r.memory)}</tr>`;
             });

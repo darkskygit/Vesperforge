@@ -36,9 +36,9 @@ for (const hw of machines) {
         assert.ok(bucket?.vf, `${hw.id}/${m.id} W=${w} missing vf`);
         const defIdx = m.scaling.defaultStop ? stops.indexOf(m.scaling.defaultStop) : -1;
         let lastVf = defIdx;
-        if (lastVf < 0 || !bucket.vf[lastVf] || bucket.vf[lastVf].aborted || bucket.vf[lastVf].stalled) {
+        if (lastVf < 0 || !bucket.vf[lastVf] || bucket.vf[lastVf].aborted || bucket.vf[lastVf].stalled || bucket.vf[lastVf].timeout) {
           lastVf = stops.length - 1;
-          while (lastVf > 0 && (!bucket.vf[lastVf] || bucket.vf[lastVf].aborted || bucket.vf[lastVf].stalled)) lastVf--;
+          while (lastVf > 0 && (!bucket.vf[lastVf] || bucket.vf[lastVf].aborted || bucket.vf[lastVf].stalled || bucket.vf[lastVf].timeout)) lastVf--;
         }
         assert.ok(bucket.vf[lastVf] && !bucket.vf[lastVf].aborted, `${hw.id}/${m.id} W=${w} vf finished`);
 
@@ -47,7 +47,7 @@ for (const hw of machines) {
           pts.forEach((p, i) => {
             if (!p) return;
             assert.equal(p[stopKey], stops[i], `${hw.id}/${m.id} W=${w}/${id} point ${i}`);
-            if (!p.aborted && !p.stalled) {
+            if (!p.aborted && !p.stalled && !p.timeout) {
               if (m.image) assert.ok(p.seconds > 0, `${hw.id}/${m.id} W=${w}/${id} ${p[stopKey]} seconds`);
               else assert.ok(p.prefill > 0 && p.decode > 0, `${hw.id}/${m.id} W=${w}/${id} ${p[stopKey]} speeds`);
               assert.ok(p.memory === null || p.memory > 0, `${hw.id}/${m.id} W=${w}/${id} ${p[stopKey]} memory`);
@@ -62,7 +62,7 @@ for (const hw of machines) {
             for (let j = lastVf - 1; j >= 0; j--) {
               const prev = pts[j];
               if (!prev) continue;
-              if (engines[id]?.self || prev.aborted || prev.stalled) {
+              if (engines[id]?.self || prev.aborted || prev.stalled || prev.timeout) {
                 headPt = prev;
                 headIdx = j;
               }
@@ -71,7 +71,11 @@ for (const hw of machines) {
           }
           if (headPt) {
             const expected = strip(headPt);
-            const want = expected.aborted ? (expected.memory != null ? { aborted: true, memory: expected.memory } : { aborted: true }) : expected;
+            const want = expected.aborted
+              ? (expected.memory != null ? { aborted: true, memory: expected.memory } : { aborted: true })
+              : expected.timeout
+                ? { timeout: expected.timeout, ...(expected.memory != null ? { memory: expected.memory } : {}) }
+                : expected;
             if (headIdx !== lastVf) want[stopKey] = stops[headIdx];
             assert.deepEqual(m.runs[w][id], want, `${hw.id}/${m.id} W=${w}/${id} runs`);
           } else {
@@ -125,6 +129,11 @@ test("a series handles sparse stops, aborts and stalls inside the plot", () => {
   const stalledPts = [{ decode: 50, memory: 24 }, { stalled: true, memory: 122.7 }];
   assert.equal(series(stalledPts, "decode", 100).coords[1], null);
   assert.ok(series(stalledPts, "memory", 256).coords[1] !== null);
+
+  const timeoutPts = [{ decode: 50, memory: 186.9 }, { timeout: 1800, memory: 188.9 }];
+  assert.equal(series(timeoutPts, "decode", 100).coords[1], null);
+  assert.ok(series(timeoutPts, "memory", 256).coords[1] !== null);
+  assert.equal(firstStop(timeoutPts), 1);
 });
 
 test("leads are signed, and a trailing lead is not drawn as a win", () => {
@@ -417,7 +426,7 @@ test("transparency metrics (tg_active, e2e, ttft_max) render cleanly and show em
       for (const [id, pts] of Object.entries(mod.scaling[w] ?? {})) {
         if (!Array.isArray(pts)) continue;
         for (const p of pts) {
-          if (!p || p.aborted || p.stalled) continue;
+          if (!p || p.aborted || p.stalled || p.timeout) continue;
           if (p.tg_active != null) assert.ok(p.decode <= p.tg_active, `${mod.id} W=${w} ${id} ${p.ctx}: decode ${p.decode} > tg_active ${p.tg_active}`);
           if (p.ttft_min != null && p.ttft_max != null) assert.ok(p.ttft_min <= p.ttft_max, `${mod.id} W=${w} ${id} ${p.ctx}: ttft_min ${p.ttft_min} > ttft_max ${p.ttft_max}`);
           if (p.ttft_max != null && p.e2e != null) assert.ok(p.ttft_max <= p.e2e, `${mod.id} W=${w} ${id} ${p.ctx}: ttft_max ${p.ttft_max} > e2e ${p.e2e}`);
@@ -435,14 +444,14 @@ test("transparency metrics (tg_active, e2e, ttft_max) render cleanly and show em
           const self = pts.vf?.[i];
           const anyRivalFinished = rivals.some((id) => {
             const rp = pts[id]?.[i];
-            return Boolean(rp && !rp.aborted && !rp.stalled);
+            return Boolean(rp && !rp.aborted && !rp.stalled && !rp.timeout);
           });
           for (const metric of metricsForScaling(mod)) {
-            const selfVal = self && !self.aborted && !self.stalled ? self[metric.key] : null;
+            const selfVal = self && !self.aborted && !self.stalled && !self.timeout ? self[metric.key] : null;
             if (selfVal == null || anyRivalFinished) {
               const html = readout(mod, w, metric.key, i, hw);
               assert.ok(
-                !html.includes("Others stopped") && !html.includes("Other stalled"),
+                !html.includes("Others stopped") && !html.includes("Other stalled") && !html.includes("Others timed out"),
                 `${hw.id}/${mod.id} W=${w} stop=${mod.scaling.stops[i]} metric=${metric.key} must not show stopped/stalled badge`,
               );
             }
@@ -451,4 +460,18 @@ test("transparency metrics (tg_active, e2e, ttft_max) render cleanly and show em
       }
     }
   }
+});
+
+test("timeout state renders cleanly in readouts and the summary table for inferd 1M W=4", () => {
+  const ultra = machines[0];
+  const q = ultra.models[0];
+  const last = defaultAt(q.scaling);
+  const fourDecode = readout(q, "4", "decode", last, ultra);
+  assert.ok(fourDecode.includes(">timeout (1,800 s)<"));
+  const fourMem = readout(q, "4", "memory", last, ultra);
+  assert.ok(fourMem.includes(">188.9 timeout<"));
+
+  const table = fullTable();
+  assert.match(table, /inferd exact \(SafeTensors\)<\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>188\.9<\/td>/);
+  assert.match(table, /inferd fast \(SafeTensors\)<\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>183\.4<\/td>/);
 });

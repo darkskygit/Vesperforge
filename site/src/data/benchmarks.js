@@ -22,7 +22,8 @@ export const engines = {
 
 /**
  * One measurement: a number, `{ aborted: true, memory? }` when the run hit the host memory guard
- * and was stopped, or `{ stalled: true, memory }` when a runtime stalled with 0% GPU utilization.
+ * and was stopped, `{ stalled: true, memory }` when a runtime stalled with 0% GPU utilization, or
+ * `{ timeout: seconds, memory? }` when a runtime exceeded its event timeout.
  * `null` at a scaling stop means that runtime was not swept at that intermediate context length.
  * Rows: `prefill` and `decode` in tok/s (or `seconds` per image), `memory` in GiB (peak process
  * physical footprint). `streams` is the number of concurrent sessions.
@@ -53,9 +54,9 @@ export function headlineRuns(scaling, extraRuns = {}) {
     if (!bucket?.vf) continue;
     const defIdx = scaling.defaultStop ? scaling.stops.indexOf(scaling.defaultStop) : -1;
     let idx = defIdx;
-    if (idx < 0 || !bucket.vf[idx] || bucket.vf[idx].aborted || bucket.vf[idx].stalled) {
+    if (idx < 0 || !bucket.vf[idx] || bucket.vf[idx].aborted || bucket.vf[idx].stalled || bucket.vf[idx].timeout) {
       idx = scaling.stops.length - 1;
-      while (idx > 0 && (!bucket.vf[idx] || bucket.vf[idx].aborted || bucket.vf[idx].stalled)) idx--;
+      while (idx > 0 && (!bucket.vf[idx] || bucket.vf[idx].aborted || bucket.vf[idx].stalled || bucket.vf[idx].timeout)) idx--;
     }
     runs[streams] = {};
     for (const [id, points] of Object.entries(bucket)) {
@@ -65,7 +66,7 @@ export function headlineRuns(scaling, extraRuns = {}) {
         for (let j = idx - 1; j >= 0; j--) {
           const prev = points[j];
           if (!prev) continue;
-          if (engines[id]?.self || prev.aborted || prev.stalled) {
+          if (engines[id]?.self || prev.aborted || prev.stalled || prev.timeout) {
             pt = prev;
             ptIdx = j;
           }
@@ -74,7 +75,11 @@ export function headlineRuns(scaling, extraRuns = {}) {
       }
       if (!pt) continue;
       const { ctx, res, ...rest } = pt;
-      const entry = rest.aborted ? (rest.memory != null ? { aborted: true, memory: rest.memory } : { aborted: true }) : { ...rest };
+      const entry = rest.aborted
+        ? (rest.memory != null ? { aborted: true, memory: rest.memory } : { aborted: true })
+        : rest.timeout
+          ? { timeout: rest.timeout, ...(rest.memory != null ? { memory: rest.memory } : {}) }
+          : { ...rest };
       if (ptIdx !== idx) {
         if (ctx) entry.ctx = ctx;
         else if (res) entry.res = res;
@@ -191,7 +196,7 @@ const QWEN4_ULTRA_SCALING = {
       { ctx: "128K", prefill: 5128.5, decode: 6.4, memory: 186.9, tg_active: null, e2e: 103.3, ttft_min: 24.2, ttft_max: 102.2 },
       null,
       null,
-      null,
+      { ctx: "1M", timeout: 1800, memory: 188.9 },
     ],
     llama: [
       { ctx: "8K", prefill: 2617.4, decode: 55.6, memory: 23.8, tg_active: null, e2e: 14.5, ttft_min: 5.4, ttft_max: 12.5 },
@@ -1003,6 +1008,7 @@ export const machines = [
         scaling: QWEN4_ULTRA_SCALING,
         runs: headlineRuns(QWEN4_ULTRA_SCALING, {
           1: { inferd_fast: { prefill: 2214.9, decode: 114.8, memory: 181.7, tg_active: null, e2e: 470.7, ttft_min: 469.6, ttft_max: 469.6 } },
+          4: { inferd_fast: { timeout: 1800, memory: 183.4 } },
         }),
       },
       {

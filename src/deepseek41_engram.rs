@@ -1,6 +1,11 @@
 //! Token compression and row addressing for the DeepSeek V4.1 Engram tables.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    io,
+    path::Path,
+    sync::atomic::AtomicBool,
+};
 
 use tokenizers::{
     NormalizedString, Normalizer,
@@ -95,13 +100,33 @@ impl DeepSeek41EngramHasher {
     pub(crate) fn from_tokenizer(
         path: &Path, vocabulary: usize, compressed: u32,
     ) -> Result<Self, String> {
-        let tokenizer = tokenizers::Tokenizer::from_file(path).map_err(|err| err.to_string())?;
-        let pieces = (0..vocabulary as u32).map(|id| {
-            let raw = tokenizer.id_to_token(id).ok_or_else(|| format!("missing Engram token {id}"))?;
-            let text = tokenizer.decode(&[id], false).map_err(|err| err.to_string())?;
-            Ok((id, raw, text))
-        }).collect::<Result<Vec<_>, String>>()?;
-        Self::from_geometry(&pieces, vocabulary, compressed)
+        Self::from_tokenizer_cancellable(path, vocabulary, compressed, None)
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn from_tokenizer_cancellable(
+        path: &Path,
+        vocabulary: usize,
+        compressed: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Self> {
+        crate::weight_digest::check_cancelled(cancel)?;
+        let tokenizer = tokenizers::Tokenizer::from_file(path)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        let mut pieces = Vec::with_capacity(vocabulary);
+        for id in 0..vocabulary as u32 {
+            if id.is_multiple_of(1024) {
+                crate::weight_digest::check_cancelled(cancel)?;
+            }
+            let raw = tokenizer.id_to_token(id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("missing Engram token {id}"))
+            })?;
+            let text = tokenizer
+                .decode(&[id], false)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            pieces.push((id, raw, text));
+        }
+        Self::from_geometry_cancellable(&pieces, vocabulary, compressed, cancel)
     }
 
     /// Identity of the token compression map and row address calculation.
@@ -125,8 +150,20 @@ impl DeepSeek41EngramHasher {
     pub(crate) fn from_geometry(
         pieces: &[(u32, String, String)], vocabulary: usize, compressed: u32,
     ) -> Result<Self, String> {
+        Self::from_geometry_cancellable(pieces, vocabulary, compressed, None)
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn from_geometry_cancellable(
+        pieces: &[(u32, String, String)],
+        vocabulary: usize,
+        compressed: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Self> {
+        crate::weight_digest::check_cancelled(cancel)?;
+        let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
         if pieces.len() != vocabulary {
-            return Err(format!("expected {vocabulary} Engram tokenizer pieces"));
+            return Err(invalid(format!("expected {vocabulary} Engram tokenizer pieces")));
         }
         let mut ordered: Vec<_> = pieces.iter().collect();
         ordered.sort_unstable_by_key(|piece| piece.0);
@@ -135,7 +172,7 @@ impl DeepSeek41EngramHasher {
             .enumerate()
             .any(|(i, piece)| piece.0 as usize != i)
         {
-            return Err("Engram tokenizer IDs must be dense and unique".into());
+            return Err(invalid("Engram tokenizer IDs must be dense and unique".into()));
         }
         let normalizer = Sequence::new(vec![
             NFKC.into(),
@@ -155,14 +192,17 @@ impl DeepSeek41EngramHasher {
         ]);
         let mut keys = HashMap::new();
         let mut token_map = Vec::with_capacity(vocabulary);
-        for (_, raw, text) in ordered {
+        for (idx, (_, raw, text)) in ordered.into_iter().enumerate() {
+            if idx.is_multiple_of(1024) {
+                crate::weight_digest::check_cancelled(cancel)?;
+            }
             let key = if text.contains('\u{fffd}') {
                 raw.clone()
             } else {
                 let mut normalized = NormalizedString::from(text.as_str());
                 normalizer
                     .normalize(&mut normalized)
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| invalid(err.to_string()))?;
                 if normalized.get().is_empty() {
                     text.clone()
                 } else {
@@ -173,11 +213,11 @@ impl DeepSeek41EngramHasher {
             token_map.push(*keys.entry(key).or_insert(next));
         }
         if keys.len() as u32 != compressed || token_map[PAD_ID as usize] != PAD_ID {
-            return Err(format!(
+            return Err(invalid(format!(
                 "unexpected Engram compression size {} or pad mapping {}",
                 keys.len(),
                 token_map[PAD_ID as usize]
-            ));
+            )));
         }
         Ok(Self { token_map })
     }
@@ -250,5 +290,27 @@ mod tests {
         let blocked = hasher.hash_rows(1, &[5], [None; 3], &[]);
         let after_image = hasher.hash_rows(1, &[5], [Some(6), Some(7), Some(IMAGE_ID)], &[]);
         assert_eq!(blocked, after_image);
+    }
+
+    #[test]
+    fn tokenizer_and_geometry_decode_observe_cancellation() {
+        let cancel = AtomicBool::new(true);
+        let pieces: Vec<(u32, String, String)> = (0..8)
+            .map(|id| (id, format!("t{id}"), format!("t{id}")))
+            .collect();
+        let err = DeepSeek41EngramHasher::from_geometry_cancellable(&pieces, 8, 8, Some(&cancel))
+            .err()
+            .expect("cancelled geometry build must abort");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+        let err = DeepSeek41EngramHasher::from_tokenizer_cancellable(
+            Path::new("/nonexistent/tokenizer.json"),
+            VOCAB_SIZE,
+            COMPRESSED_VOCAB_SIZE,
+            Some(&cancel),
+        )
+        .err()
+        .expect("cancelled tokenizer decode must abort before reading file");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 }

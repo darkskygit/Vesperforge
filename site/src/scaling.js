@@ -85,7 +85,10 @@ export function toneClass(id) {
   return "tone-1";
 }
 
-const isFinished = (p) => Boolean(p && !p.aborted && !p.stalled);
+export const timeoutText = (t) =>
+  typeof t === "number" && Number.isFinite(t) ? `timeout (${t.toLocaleString("en-US")} s)` : "timeout";
+
+const isFinished = (p) => Boolean(p && !p.aborted && !p.stalled && !p.timeout);
 
 /** The stop a panel opens on: configured `defaultStop` if finished, else last stop where `vf` ran in all available streams. */
 export function defaultAt(scaling) {
@@ -128,10 +131,10 @@ export const stopAt = (fraction, n) => Math.max(0, Math.min(n - 1, Math.round(fr
 
 const r1 = (n) => Math.round(n * 10) / 10;
 
-/** Numeric value for a runtime point under one metric, or null when missing, aborted or stalled. */
+/** Numeric value for a runtime point under one metric, or null when missing, aborted, stalled or timed out. */
 function pointValue(p, key) {
   if (!p || p.aborted) return null;
-  if (p.stalled && key !== "memory") return null;
+  if ((p.stalled || p.timeout) && key !== "memory") return null;
   return typeof p[key] === "number" && Number.isFinite(p[key]) ? p[key] : null;
 }
 
@@ -164,16 +167,16 @@ export function series(points, key, top) {
   return { coords, line, solid, gap, area };
 }
 
-/** The first stop a runtime aborted or stalled at, or -1. */
-export const firstStop = (points) => points.findIndex((p) => Boolean(p && (p.aborted || p.stalled)));
+/** The first stop a runtime aborted, stalled or timed out at, or -1. */
+export const firstStop = (points) => points.findIndex((p) => Boolean(p && (p.aborted || p.stalled || p.timeout)));
 
 /** The first stop where a runtime aborted on the memory guard, or -1. */
 const firstAbort = (points) => points.findIndex((p) => Boolean(p?.aborted));
 
 /**
- * First trailing stop where every rival present at that stop failed (aborted or stalled) and no
- * rival finished at or after that stop. Keeps the shaded "Stopped" zone accurate when multiple
- * runtimes share a chart.
+ * First trailing stop where every rival present at that stop failed (aborted, stalled or timed out)
+ * and no rival finished at or after that stop. Keeps the shaded "Stopped" zone accurate when
+ * multiple runtimes share a chart.
  */
 function allRivalsStoppedAt(pts, stopsLen) {
   const rivals = Object.keys(pts).filter((id) => !isSelf(id));
@@ -182,7 +185,7 @@ function allRivalsStoppedAt(pts, stopsLen) {
   for (let i = stopsLen - 1; i >= 0; i--) {
     const entries = rivals.map((id) => pts[id]?.[i]).filter(Boolean);
     if (!entries.length) break;
-    if (entries.every((p) => p.aborted || p.stalled)) zoneStart = i;
+    if (entries.every((p) => p.aborted || p.stalled || p.timeout)) zoneStart = i;
     else break;
   }
   return zoneStart;
@@ -253,6 +256,11 @@ function figureRow(id, p, m, hw, model) {
     const unit = m.key === "memory" && p.memory != null ? esc(m.unit) : "";
     return `<span class="scale-fig${rowCls} is-stopped"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${val}</span><span class="scale-fig-unit">${unit}</span></span>`;
   }
+  if (p.timeout) {
+    const val = m.key === "memory" && p.memory != null ? `${num(p.memory)} timeout` : timeoutText(p.timeout);
+    const unit = m.key === "memory" && p.memory != null ? esc(m.unit) : "";
+    return `<span class="scale-fig${rowCls} is-stopped"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${val}</span><span class="scale-fig-unit">${unit}</span></span>`;
+  }
   const fmt = formatMetricCell(p, m);
   return `<span class="scale-fig${rowCls}${fmt.missing ? " is-untested" : ""}"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${fmt.text}</span><span class="scale-fig-unit">${fmt.unit}</span></span>`;
 }
@@ -273,7 +281,7 @@ export function readout(model, streams, key, i, hw = DEFAULT_HW()) {
   const title = streamTitle(model, streams);
   const self = pts.vf?.[i] ?? null;
 
-  if (!self || self.aborted || self.stalled) {
+  if (!self || self.aborted || self.stalled || self.timeout) {
     const otherMarkup = others.map((id) => figureRow(id, pts[id]?.[i] ?? null, m, hw, model)).join("");
     const singleNote = model?.image ? "Measured on single image only" : "Measured on single session only";
     return `<span class="scale-head"><span class="scale-head-main"><span class="scale-title">${title}</span>${dirHint}</span><span class="lead-tag is-behind">Not run at ${esc(stops[i])}</span></span>
@@ -291,7 +299,7 @@ export function readout(model, streams, key, i, hw = DEFAULT_HW()) {
     .map((p) => p[m.key]);
   const anyStopped = rivals.some((id) => {
     const p = pts[id]?.[i];
-    return Boolean(p && (p.aborted || p.stalled));
+    return Boolean(p && (p.aborted || p.stalled || p.timeout));
   });
   const anyRivalFinished = rivals.some((id) => isFinished(pts[id]?.[i]));
   let lead = "";
@@ -299,8 +307,9 @@ export function readout(model, streams, key, i, hw = DEFAULT_HW()) {
     const best = m.lowerWins ? Math.min(...rivalValues) : Math.max(...rivalValues);
     lead = leadTag(selfVal, best, m.lowerWins);
   } else if (selfVal != null && anyStopped && !anyRivalFinished) {
-    const allStalledOnly = rivals.every((id) => !pts[id]?.[i]?.aborted);
-    lead = `<span class="lead-tag">${allStalledOnly ? "Other stalled" : "Others stopped"}</span>`;
+    const allStalledOnly = rivals.every((id) => !pts[id]?.[i]?.aborted && !pts[id]?.[i]?.timeout);
+    const allTimedOutOnly = rivals.every((id) => !pts[id]?.[i]?.aborted && !pts[id]?.[i]?.stalled);
+    lead = `<span class="lead-tag">${allStalledOnly ? "Other stalled" : allTimedOutOnly ? "Others timed out" : "Others stopped"}</span>`;
   }
 
   const selfFmt = formatMetricCell(self, m);
@@ -380,7 +389,7 @@ export function scaleChart(model, streams, hw = DEFAULT_HW()) {
     const stopMarks = rivals
       .flatMap((id) =>
         (pts[id] ?? []).map((p, i) => {
-          if (!p || (!p.aborted && !p.stalled)) return "";
+          if (!p || (!p.aborted && !p.stalled && !p.timeout)) return "";
           if (zoneStop >= 0 && i >= zoneStop) return "";
           const x = r1(xAt(i, n));
           const y =
@@ -416,9 +425,11 @@ export function scaleChart(model, streams, hw = DEFAULT_HW()) {
   const cursors = stops.map((_, i) => `<line class="scale-cursor${at(i, sel)}" data-i="${i}" x1="${r1(xAt(i, n))}" x2="${r1(xAt(i, n))}" y1="0" y2="${VB.h}" />`).join("");
   const zoneWord =
     zoneStop >= 0
-      ? rivals.every((id) => !pts[id]?.[zoneStop]?.aborted)
+      ? rivals.every((id) => !pts[id]?.[zoneStop]?.aborted && !pts[id]?.[zoneStop]?.timeout)
         ? "Stalled"
-        : "Stopped"
+        : rivals.every((id) => !pts[id]?.[zoneStop]?.aborted && !pts[id]?.[zoneStop]?.stalled)
+          ? "Timed out"
+          : "Stopped"
       : "";
   const stoppedLabel = zoneStop >= 0 ? `<span class="scale-zone-label">${zoneWord}</span>` : "";
   const xs = stops.map((s, i) => `<span class="tick${at(i, sel)}" data-i="${i}">${esc(model?.image ? shortStop(s) : s)}</span>`).join("");
@@ -461,7 +472,7 @@ export function scalePanel(model, hw = DEFAULT_HW()) {
     if (!pts) return false;
     const zoneStop = allRivalsStoppedAt(pts, stops.length);
     return rivals.some((id) =>
-      (pts[id] ?? []).some((p, i) => Boolean(p && (p.aborted || p.stalled) && (zoneStop < 0 || i < zoneStop))),
+      (pts[id] ?? []).some((p, i) => Boolean(p && (p.aborted || p.stalled || p.timeout) && (zoneStop < 0 || i < zoneStop))),
     );
   });
   const legendItems = ids.map((id) => `<li class="${toneClass(id)}"><span class="legend-line" aria-hidden="true"></span>${esc(seriesLabel(model, id))}</li>`);
