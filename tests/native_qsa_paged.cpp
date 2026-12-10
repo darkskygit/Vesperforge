@@ -1,0 +1,447 @@
+// Synthetic snapshot and QSA parity on CPU and Metal.
+//
+// c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
+//   -isystem "$MLX_ROOT/include/metal_cpp" native/deepseek41.cpp native/bailing.cpp \
+//   native/inkling2.cpp native/ernie55.cpp tests/native_qsa_paged.cpp -L"$MLX_ROOT/lib" \
+//   -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -framework Foundation -framework Metal \
+//   -o target/native_qsa_paged
+
+#include "text.cpp"
+
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+const mlx::core::array& vf_vision_embedding_array(const void*) {
+    throw std::logic_error("no vision embeddings in this test");
+}
+
+namespace {
+
+namespace mx = mlx::core;
+namespace paged = vf::qsa_paged;
+namespace snapshot = vf::snapshot;
+using vf::Array;
+
+constexpr int length = 2304;
+constexpr int layers = 2;
+constexpr int cells_per_block = layers * paged::pages_per_block;
+
+void expect(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+Array noise(const mx::Shape& shape, uint64_t seed) {
+    return mx::astype(mx::random::normal(shape, mx::float32, 0.0f, 0.5f, mx::random::key(seed)),
+                      mx::bfloat16);
+}
+
+void same(const Array& a, const Array& b, const char* message) {
+    const auto aa = snapshot::readable(a);
+    const auto bb = snapshot::readable(b);
+    expect(aa.shape() == bb.shape() && aa.dtype() == bb.dtype() &&
+           std::memcmp(aa.data<uint8_t>(), bb.data<uint8_t>(), aa.nbytes()) == 0, message);
+}
+
+Array rows(const Array& a, int start, int end) {
+    return mx::slice(a, {0, start, 0}, {a.shape(0), end, a.shape(2)});
+}
+
+void fill(vf::AttentionCache& cache, int count, uint64_t seed) {
+    cache.kv_length = count;
+    cache.keys = noise({2, count, 256}, seed);
+    cache.values = noise({2, count, 256}, seed + 1);
+    cache.index_keys = noise({count / 4, 128}, seed + 2);
+}
+
+struct Record {
+    std::vector<uint8_t> bytes;
+    uint32_t cells;
+    bool operator==(const Record&) const = default;
+};
+
+struct Store {
+    std::vector<Record> blocks;
+    std::vector<uint8_t> anchor;
+    size_t calls = 0;
+    size_t largest_batch = 0;
+    bool corrupt = false;
+
+    static bool fault(void* context, const paged::CellRequest* requests, size_t count,
+                      uint8_t* const* outputs) {
+        auto& store = *static_cast<Store*>(context);
+        ++store.calls;
+        store.largest_batch = std::max(store.largest_batch, count);
+        if (store.corrupt) {
+            if (count) std::memset(outputs[0], 0xff, paged::cell_bytes);
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto [block, cell] = requests[i];
+            if (block >= store.blocks.size() || cell >= store.blocks[block].cells) return false;
+            const auto& record = store.blocks[block];
+            const size_t hot = record.bytes.size() - record.cells * paged::cell_bytes;
+            std::memcpy(outputs[i], record.bytes.data() + hot + cell * paged::cell_bytes, paged::cell_bytes);
+        }
+        return true;
+    }
+
+    void capture(vf::Session& session) {
+        std::vector<uint64_t> ends;
+        for (int end = 256; end <= length; end += 256) ends.push_back(end);
+        snapshot::export_session(session, length, ends, true,
+            [&](bool is_anchor, uint64_t end, std::span<const uint8_t> data, uint32_t cells) {
+                if (is_anchor) {
+                    expect(cells == 0 && end == length, "anchor layout");
+                    anchor.assign(data.begin(), data.end());
+                } else {
+                    expect(cells == cells_per_block && end == (blocks.size() + 1) * 256, "cell count or order");
+                    const size_t hot = data.size() - cells * paged::cell_bytes;
+                    expect(hot && hot % snapshot::hot_alignment == 0, "hot block alignment");
+                    blocks.push_back({{data.begin(), data.end()}, cells});
+                }
+                return true;
+            });
+    }
+
+    void restore(vf::Session& session, int pages, bool hot_only, int threshold = 512) {
+        std::vector<std::span<const uint8_t>> records;
+        for (const auto& record : blocks) {
+            records.emplace_back(record.bytes.data(),
+                                 record.bytes.size() - (hot_only ? record.cells * paged::cell_bytes : 0));
+        }
+        session.flash_mtp.emplace(session.context_len);
+        const snapshot::Paging paging{pages ? fault : nullptr, this, pages, threshold};
+        snapshot::import_session(session, length, records, anchor, session.context_len, paging);
+    }
+};
+
+void check_snapshot(const vf::Model& model, vf::Session& source, Store& store) {
+    store.capture(source);
+    expect(store.blocks.size() == length / 256, "snapshot block count");
+    const auto& first = store.blocks.front();
+    const size_t hot = first.bytes.size() - first.cells * paged::cell_bytes;
+    for (int layer = 0; layer < layers; ++layer) {
+        const auto& cache = source.layers[layer].attention;
+        const auto keys = snapshot::readable(*cache.keys);
+        const auto values = snapshot::readable(*cache.values);
+        for (int sub = 0; sub < paged::pages_per_block; ++sub) {
+            const size_t offset = hot + (layer * paged::pages_per_block + sub) * paged::cell_bytes;
+            for (int h = 0; h < 2; ++h) {
+                const int token = sub * paged::page_rows;
+                const auto* k = keys.data<uint8_t>() + (h * length + token) * paged::row_bytes;
+                const auto* v = values.data<uint8_t>() + (h * length + token) * paged::row_bytes;
+                const size_t head_bytes = paged::page_rows * paged::row_bytes;
+                expect(std::memcmp(first.bytes.data() + offset + h * head_bytes, k, head_bytes) == 0 &&
+                       std::memcmp(first.bytes.data() + offset + paged::plane_bytes + h * head_bytes,
+                                   v, head_bytes) == 0, "cell plane or head order");
+            }
+        }
+    }
+
+    for (const int pages : {0, 3}) {
+        vf::Session resident(model, 4096);
+        store.restore(resident, pages, false, 4096);
+        expect(!resident.layers[0].attention.paged, "small snapshot should stay resident");
+        Store replay;
+        replay.capture(resident);
+        expect(replay.blocks == store.blocks && replay.anchor == store.anchor, "resident snapshot round trip");
+    }
+
+    vf::Session cold(model, 4096);
+    store.restore(cold, 3, true);
+    expect(store.calls == 0, "paged import read cold cells");
+    for (int layer = 0; layer < layers; ++layer) {
+        auto& cache = cold.layers[layer].attention;
+        expect(cache.paged && cache.kv_length == length && !cache.keys && !cache.values &&
+               cache.paged->keys.shape(1) == 3 * paged::page_rows, "paged cache layout");
+        same(*cache.index_keys, *source.layers[layer].attention.index_keys, "hot index bank");
+    }
+    expect(!cold.flash_mtp->attention.paged && cold.flash_mtp->offset() == length - 1, "MTP head stays hot");
+    same(*cold.flash_mtp->attention.keys, *source.flash_mtp->attention.keys, "MTP head keys");
+    Store replay;
+    replay.capture(cold);
+    expect(replay.blocks == store.blocks && replay.anchor == store.anchor, "paged snapshot round trip");
+    expect(store.largest_batch == 3, "paged export did not batch to its slot capacity");
+}
+
+void check_clock_and_rollback(const vf::Model& model, Store& store, const Array& source) {
+    vf::Session cold(model, 4096);
+    store.restore(cold, 3, true);
+    auto& cache = cold.layers[0].attention;
+    auto& pool = *cache.paged;
+    const auto turn = cold.savepoint();
+    auto k = noise({2, 1, 256}, 81);
+    auto v = noise({2, 1, 256}, 82);
+    vf::attention_detail::append_attention_kv(cache, k, v, length, true);
+    cache.kv_length = length + 1;
+    const int dirty = pool.physical_page(length / 32);
+    const auto step = cold.savepoint();
+    auto appended_k = noise({2, 32, 256}, 83);
+    auto appended_v = noise({2, 32, 256}, 84);
+    vf::attention_detail::append_attention_kv(cache, appended_k, appended_v, length + 1, true);
+    cache.kv_length = length + 33;
+    pool.fault_pages({4});
+    const int kept = pool.physical_page(4);
+    cold.rollback(step);
+    expect(cache.kv_length == length + 1 && pool.physical_page(4) == kept &&
+           pool.physical_page(length / 32 + 1) == -1 && pool.physical_page(length / 32) == dirty,
+           "step rollback changed history or kept a rejected page");
+    auto before = mx::take(pool.keys, pool.remap(Array({128}), cache.kv_length), 1);
+    mx::async_eval(before);
+    pool.fault_pages({5, 6});
+    same(before, rows(source, 128, 129), "a reused slot changed a submitted read");
+    expect(pool.physical_page(4) == -1 && pool.physical_page(length / 32) == dirty, "clock eviction");
+    auto reloaded = mx::take(pool.keys, pool.remap(Array({128}), cache.kv_length), 1);
+    same(reloaded, rows(source, 128, 129), "evicted page reloaded with different bits");
+    expect(store.largest_batch >= 2, "fault callback did not batch");
+    const int history = pool.physical_page(4);
+    store.corrupt = true;
+    bool failed = false;
+    try {
+        pool.fault_pages({10});
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    store.corrupt = false;
+    expect(failed && pool.physical_page(10) == -1 && pool.physical_page(4) == history &&
+           pool.physical_page(length / 32) == dirty, "failed fault published a cell or lost a page");
+    cold.rollback(turn);
+    expect(cache.kv_length == length && pool.physical_page(length / 32) == -1 &&
+           pool.physical_page(4) == history, "turn rollback discarded cold history");
+}
+
+void check_growth(Store& store, const vf::AttentionCache& source) {
+    paged::Pool pool(2, length, 0, Store::fault, &store);
+    const auto k = noise({2, 160, 256}, 85);
+    const auto v = noise({2, 160, 256}, 86);
+    pool.append(rows(k, 0, 64), rows(v, 0, 64), length);
+    const int initial_capacity = pool.slot_capacity();
+    const auto initial_k = pool.keys.id();
+    const auto initial_v = pool.values.id();
+    const int first_dirty = pool.physical_page(length / 32);
+    expect(initial_capacity == 2, "initial append grew a pool with free slots");
+
+    store.corrupt = true;
+    bool failed = false;
+    try {
+        pool.fault_pages({4, 5});
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    store.corrupt = false;
+    expect(failed && pool.slot_capacity() == initial_capacity && pool.keys.id() == initial_k &&
+           pool.values.id() == initial_v && pool.physical_page(length / 32) == first_dirty &&
+           pool.physical_page(4) == -1 && pool.physical_page(5) == -1, "failed read grew or mutated the pool");
+
+    const auto selected_dirty = pool.remap(mx::arange(length, length + 64), length + 64);
+    const auto in_flight = mx::take(pool.keys, selected_dirty, 1);
+    mx::async_eval(in_flight);
+    pool.fault_pages({4, 5});
+    const int expanded = pool.slot_capacity();
+    expect(expanded >= 4 && pool.physical_page(length / 32) == first_dirty, "active selection growth");
+    same(in_flight, rows(k, 0, 64), "growth invalidated an older GPU read");
+    auto selected = pool.remap(mx::arange(128, 192), length + 64);
+    same(mx::take(pool.keys, selected, 1), rows(*source.keys, 128, 192), "faulted keys after growth");
+    same(mx::take(pool.values, selected, 1), rows(*source.values, 128, 192), "faulted values after growth");
+
+    pool.append(rows(k, 64, 128), rows(v, 64, 128), length + 64);
+    expect(pool.slot_capacity() == expanded, "append grew a pool with evictable pages");
+    pool.append(rows(k, 128, 160), rows(v, 128, 160), length + 128);
+    expect(pool.slot_capacity() > expanded, "dirty pages did not trigger growth");
+    selected = pool.remap(mx::arange(length, length + 160), length + 160);
+    same(mx::take(pool.keys, selected, 1), k, "dirty keys after growth");
+    same(mx::take(pool.values, selected, 1), v, "dirty values after growth");
+}
+
+void poison(paged::Pool& pool) {
+    const auto fill_nan = [](Array& a) {
+        std::fill_n(a.data<uint16_t>(), a.size(), uint16_t{0x7fc0});
+    };
+    fill_nan(pool.keys);
+    fill_nan(pool.values);
+}
+
+void check_decode(const vf::Model& model, Store& store, const vf::Session& source) {
+    for (const int width : {1, 2, 4}) {
+        std::vector<std::unique_ptr<vf::Session>> sessions;
+        std::vector<Array> q, k, v, physical_k, physical_v;
+        vf::flash_batch_qsa::Tokens logical, physical;
+        for (int n = 0; n < width; ++n) {
+            auto session = std::make_unique<vf::Session>(model, 4096);
+            store.restore(*session, 3, true);
+            auto& cache = session->layers[n % layers].attention;
+            auto& pool = *cache.paged;
+            poison(pool);
+            const int tail = n % 3 + 1;
+            auto key = noise({2, tail, 256}, 400 + n);
+            auto value = noise({2, tail, 256}, 410 + n);
+            const auto& resident = source.layers[n % layers].attention;
+            k.push_back(mx::concatenate({*resident.keys, key}, 1));
+            v.push_back(mx::concatenate({*resident.values, value}, 1));
+            vf::attention_detail::append_attention_kv(cache, key, value, length, true);
+            q.push_back(noise({1, 16, 256}, 420 + n));
+            const int first = n * 32;
+            auto selected = mx::reshape(mx::concatenate({mx::arange(first, first + 2048),
+                                                        mx::arange(length, length + tail)}),
+                                        {1, 2048 + tail});
+            logical.push_back(selected);
+            physical.push_back(selected);
+            vf::flash_batch_qsa::remap_lane(physical, n, 1, pool, length + tail);
+            physical_k.push_back(pool.keys);
+            physical_v.push_back(pool.values);
+            sessions.push_back(std::move(session));
+        }
+        if (width == 1) {
+            const auto before = vf::qsa_indexed_decode::attention(q[0], k[0], v[0], logical[0]);
+            const auto after = vf::qsa_indexed_decode::attention(q[0], physical_k[0], physical_v[0], physical[0]);
+            expect(before && after, "singleton indexed kernel did not run");
+            same(*before, *after, "singleton indexed 0 ULP");
+        } else {
+            const auto before = vf::flash_batch_qsa::attention(q, k, v, logical);
+            const auto after = vf::flash_batch_qsa::attention(q, physical_k, physical_v, physical);
+            expect(before && after, "batched indexed kernel did not run");
+            for (int n = 0; n < width; ++n) same((*before)[n], (*after)[n], "batched indexed 0 ULP");
+        }
+    }
+}
+
+void check_prefill(const vf::Model& model, Store& store, const vf::AttentionCache& source,
+                   vf::qsa_native::Route route) {
+    vf::Session cold(model, 4096);
+    store.restore(cold, 76, true);
+    auto& cache = cold.layers[0].attention;
+    poison(*cache.paged);
+    auto k = noise({2, 35, 256}, 70);
+    auto v = noise({2, 35, 256}, 71);
+    const auto resident_k = mx::concatenate({*source.keys, k}, 1);
+    const auto resident_v = mx::concatenate({*source.values, v}, 1);
+    vf::attention_detail::append_attention_kv(cache, k, v, length, true);
+    const auto q = noise({35, 16, 256}, 72);
+    const auto iq = noise({35, 4, 128}, 73);
+    const auto ik = mx::concatenate({*source.index_keys, noise({35 / 4, 128}, 74)}, 0);
+    const auto run = [&](const Array& keys, const Array& values, paged::Pool* pool) {
+        if (route == vf::qsa_native::Route::portable) {
+            return vf::attention_detail::sparse_rows(q, keys, values, iq, ik, length, false, 0, pool);
+        }
+        return vf::qsa_native::rows(q, keys, values, iq, ik, length, route, pool);
+    };
+    const auto dispatches = vf::qsa_native::counts.paged_dispatches;
+    same(run(resident_k, resident_v, nullptr), run(k, v, cache.paged.get()), "append prefill 0 ULP");
+    if (route != vf::qsa_native::Route::portable) {
+        expect(vf::qsa_native::counts.paged_dispatches - dispatches == 1,
+               "35 prefill rows should use one paged dispatch");
+        expect(cache.paged->slot_capacity() == 76, "prefill grew a pool that fits the batch");
+    }
+}
+
+void check_prefill_batch_split(Store& store, const vf::AttentionCache& source, vf::qsa_native::Route route) {
+    paged::Pool pool(65, length, 0, Store::fault, &store);
+    poison(pool);
+    const auto k = noise({2, 2, 256}, 75);
+    const auto v = noise({2, 2, 256}, 76);
+    pool.append(k, v, length);
+    const auto q = noise({1, 16, 2, 256}, 77);
+    const auto picks = mx::reshape(mx::concatenate({mx::arange(512), mx::arange(8, 520)}, 0), {2, 512});
+    const auto run = [&](const Array& keys, const Array& values, paged::Pool* state) {
+        return vf::qsa_native::indexed_attention(q, mx::expand_dims(keys, 0), mx::expand_dims(values, 0),
+                                                  picks, length, route, state);
+    };
+    const auto native_k = mx::concatenate({*source.keys, k}, 1);
+    const auto native_v = mx::concatenate({*source.values, v}, 1);
+    const auto dispatches = vf::qsa_native::counts.paged_dispatches;
+    same(run(native_k, native_v, nullptr), run(pool.keys, pool.values, &pool), "split prefill 0 ULP");
+    expect(vf::qsa_native::counts.paged_dispatches - dispatches == 2 && pool.slot_capacity() == 65,
+           "overlapping query selections should split without growing the pool");
+}
+
+void check_mtp(const vf::Model& model, Store& store) {
+    vf::Weights weights;
+    const std::string prefix = "attention";
+    weights.tensors.emplace(prefix + ".q_norm.weight", mx::ones({256}, mx::bfloat16));
+    weights.tensors.emplace(prefix + ".k_norm.weight", mx::ones({256}, mx::bfloat16));
+    weights.tensors.emplace(prefix + ".indexer.q_layernorm.weight", mx::ones({128}, mx::bfloat16));
+    weights.tensors.emplace(prefix + ".indexer.k_layernorm.weight", mx::ones({128}, mx::bfloat16));
+    const vf::attention_detail::FullInputs projected{
+        noise({8, 16 * 512}, 91), noise({8, 2 * 256}, 92),
+        noise({8, 2 * 256}, 93), noise({8, 5 * 128}, 94),
+    };
+
+    const auto wide = [&](int pages) {
+        vf::Session session(model, 4096);
+        store.restore(session, pages, pages != 0);
+        auto& cache = session.layers[0].attention;
+        int marks = 0;
+        auto output = vf::flash_mtp::full_attention_rows(weights, prefix, projected,
+            vf::flash_mtp::position_rows(length, 8), cache, model.rotary, true,
+            [&](int row, const vf::AttentionCache& partial) {
+                expect(partial.kv_length == length + row + 1, "MTP wide intermediate frontier");
+                ++marks;
+            });
+        expect(cache.kv_length == length + 8 && marks == 7, "MTP wide final frontier");
+        mx::eval(output);
+        return output;
+    };
+    same(wide(0), wide(3), "eight-row MTP verification 0 ULP");
+
+    const auto pairs = [&](int pages) {
+        vf::Session first(model, 4096), second(model, 4096);
+        store.restore(first, pages, pages != 0);
+        store.restore(second, pages, pages != 0);
+        std::array<vf::AttentionCache*, 2> caches{&first.layers[0].attention, &second.layers[1].attention};
+        const auto positions = vf::flash_mtp::position_rows(length, 2);
+        int marks = 0;
+        const auto dispatches = vf::flash_batch_qsa::attention_calls[2];
+        auto output = vf::flash_mtp::full_attention_pair_lanes(weights, prefix, projected.segment(0, 4),
+            mx::concatenate({positions, positions}, 0), caches, model.rotary, true,
+            [&](int, const vf::AttentionCache& partial) {
+                expect(partial.kv_length == length + 1, "MTP pair intermediate frontier");
+                ++marks;
+            });
+        expect(output && marks == 2 && caches[0]->kv_length == length + 2 &&
+               caches[1]->kv_length == length + 2, "batched MTP pair did not finish both lanes");
+        expect(vf::flash_batch_qsa::attention_calls[2] == dispatches + 1, "batched MTP pair kernel did not run");
+        mx::eval(*output);
+        return *output;
+    };
+    same(pairs(0), pairs(3), "batched MTP pair verification 0 ULP");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const bool cpu = argc == 2 && std::string_view(argv[1]) == "--cpu";
+        mx::set_default_device(cpu ? mx::Device::cpu : mx::Device::gpu);
+        vf::Model model(false, false);
+        model.layers = {{"0", false, false}, {"1", false, false}, {"2", true, false}};
+        vf::Session source(model, 4096);
+        fill(source.layers[0].attention, length, 10);
+        fill(source.layers[1].attention, length, 20);
+        source.layers[2].attention.recurrent = noise({1, 2, 4, 8}, 30);
+        source.flash_mtp.emplace(source.context_len);
+        fill(source.flash_mtp->attention, length - 1, 40);
+        Store store;
+        check_snapshot(model, source, store);
+        check_clock_and_rollback(model, store, *source.layers[0].attention.keys);
+        check_growth(store, source.layers[0].attention);
+        if (!cpu) {
+            check_decode(model, store, source);
+            check_mtp(model, store);
+            check_prefill(model, store, source.layers[0].attention, vf::qsa_native::Route::portable);
+            for (const auto route : {vf::qsa_native::Route::metal, vf::qsa_native::Route::nax}) {
+                if (route == vf::qsa_native::Route::nax && !mx::metal::is_nax_available()) continue;
+                check_prefill(model, store, source.layers[0].attention, route);
+                check_prefill_batch_split(store, source.layers[0].attention, route);
+            }
+        }
+        std::printf("paged QSA parity passed (%s)\n", cpu ? "CPU" : "Metal");
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}

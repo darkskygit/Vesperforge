@@ -57,6 +57,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     ],
     "native_qsa_indexed_decode": [(["--cpu"], {}), (["--gpu"], {})],
     "native_flash_decode_moe": [([], {}), (["--gpu"], {})],
+    "native_qsa_paged": [(["--cpu"], {}), ([], {})],
     "native_qsa_policy": [([], {}), (["--builtin-metal"], {})],
     "native_qwen27_dflash2": [([], {})],
     "native_qwen27_batch_mtp": [

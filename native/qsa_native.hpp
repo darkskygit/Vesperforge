@@ -3,11 +3,13 @@
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "qsa_block_keys.hpp"
+#include "qsa_paged.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_qsa/nax_source.hpp"
 #include "vendor/omlx_qsa/simdgroup_source.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +32,7 @@ struct Counts {
     uint64_t native_peak_score_bytes = 0;
     uint64_t native_score_flushes = 0;
     uint64_t sheet_select_rows = 0;
+    uint64_t paged_dispatches = 0;
 };
 
 inline thread_local Counts counts;
@@ -122,7 +125,7 @@ inline Route candidate_route(Mode requested, bool has_nax, const Array& q, const
 inline constexpr bool supported_heads(int heads) { return heads == 24 || heads == 16; }
 
 inline Array metal_attention(const Array& q, const Array& k, const Array& v,
-                             const Array& indices, int past, mx::StreamOrDevice stream = {}) {
+                             const Array& indices, int past, mx::StreamOrDevice stream = {}, int paged = 0) {
     constexpr float scale = 1.0f / 16.0f;
     static const auto kernel = vf::metal_kernel(
         "vf_qsa_sparse_gqa_simdgroup", {"q", "k", "v", "sel", "params", "scale"}, {"out"},
@@ -140,7 +143,7 @@ inline Array metal_attention(const Array& q, const Array& k, const Array& v,
     const int head_tiles = (gqa + 7) / 8;
     return kernel({aligned(q), aligned(k), aligned(v), indices, Array({past, k.shape(2)}), Array({scale})},
                   {{1, rows, heads, 256}}, {q.dtype()}, {rows * 128, kv_heads, head_tiles}, {128, 1, 1},
-                  {{"T", q.dtype()}, {"GQA", gqa}, {"HEADS", heads}, {"TOPK", 512}},
+                  {{"T", q.dtype()}, {"GQA", gqa}, {"HEADS", heads}, {"TOPK", 512}, {"PAGED", paged}},
                   std::nullopt, false, stream)[0];
 }
 
@@ -205,7 +208,7 @@ inline bool probe_metal_attention(mx::Device device, mx::Dtype dtype, int heads)
 }
 
 inline Array nax_attention(const Array& q, const Array& k, const Array& v,
-                           const Array& indices, int past, mx::StreamOrDevice stream = {}) {
+                           const Array& indices, int past, mx::StreamOrDevice stream = {}, int paged = 0) {
     constexpr float scale = 1.0f / 16.0f;
     static const auto kernel = vf::metal_kernel(
         "omlx_qwen4_qsa_nax_query_attention", {"q", "k", "v", "sel", "params", "scale"},
@@ -214,7 +217,7 @@ inline Array nax_attention(const Array& q, const Array& k, const Array& v,
     const int rows = q.shape(2);
     return kernel({q, k, v, indices, Array({past, k.shape(2)}), Array({scale})},
                   {{1, rows, heads, 256}}, {q.dtype()}, {rows * 64, k.shape(1), 1}, {64, 1, 1},
-                  {{"GQA", heads / k.shape(1)}, {"TOPK", 512}, {"PT", mx::float16}, {"PV_TERMS", 2}},
+                  {{"GQA", heads / k.shape(1)}, {"TOPK", 512}, {"PAGED", paged}, {"PT", mx::float16}, {"PV_TERMS", 2}},
                   std::nullopt, false, stream)[0];
 }
 
@@ -435,20 +438,73 @@ inline Array picks(const Array& block_scores, int offset = -1) {
 }
 
 inline Array indexed_attention(const Array& q, const Array& k, const Array& v,
-                               const Array& selected, int past, Route selected_route) {
+                               const Array& selected, int past, Route selected_route,
+                               qsa_paged::Pool* pool = nullptr) {
+    constexpr int topk = 512;
     const int rows = q.shape(2);
     auto indices = mx::contiguous(mx::reshape(
-        selected.dtype() == mx::int32 ? selected : mx::astype(selected, mx::int32), {rows, 512}));
-    if (selected_route == Route::nax) {
-        counts.nax_sparse_rows += rows;
-        return nax_attention(q, k, v, indices, past);
+        selected.dtype() == mx::int32 ? selected : mx::astype(selected, mx::int32), {rows, topk}));
+    const auto launch = [&](const Array& query, const Array& keys, const Array& values,
+                            const Array& picks, int offset) {
+        if (selected_route == Route::nax) {
+            counts.nax_sparse_rows += query.shape(2);
+            return nax_attention(query, keys, values, picks, offset, {}, pool != nullptr);
+        }
+        counts.metal_sparse_rows += query.shape(2);
+        return metal_attention(query, keys, values, picks, offset, {}, pool != nullptr);
+    };
+    if (!pool) return launch(q, k, v, indices, past);
+
+    constexpr int batch_rows = 64;
+    constexpr int columns = topk + 1;
+    mx::eval(indices);
+    const auto* logical = indices.data<int32_t>();
+    std::vector<Array> outputs;
+    for (int first = 0; first < rows;) {
+        int count = std::min(batch_rows, rows - first);
+        std::vector<int32_t> picks(size_t(count) * columns, -1);
+        for (int r = 0; r < count; ++r) {
+            const int end = past + first + r + 1;
+            const int complete = end / 4;
+            auto* row = picks.data() + size_t(r) * columns;
+            for (int i = 0; i < std::min(topk, complete); ++i) {
+                const int block = logical[size_t(first + r) * topk + i];
+                if (block < 0 || block >= complete) throw std::out_of_range("invalid QSA selected block");
+                row[i] = block;
+            }
+            if (end % 4) row[topk] = complete;
+        }
+
+        std::vector<int> pages;
+        pages.reserve(picks.size());
+        while (true) {
+            pages.clear();
+            for (size_t i = 0; i < size_t(count) * columns; ++i) {
+                if (picks[i] >= 0) pages.push_back(picks[i] * 4 / qsa_paged::page_rows);
+            }
+            std::sort(pages.begin(), pages.end());
+            pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+            if (count == 1 || pool->fits(pages)) break;
+            count /= 2;
+        }
+
+        pool->fault_pages(std::move(pages));
+        picks.resize(size_t(count) * columns);
+        for (auto& block : picks) block = block < 0 ? 0 : pool->physical_row(block * 4) / 4;
+        auto query = mx::slice(q, {0, 0, first, 0}, {1, q.shape(1), first + count, 256});
+        auto keys = mx::expand_dims(pool->keys, 0);
+        auto values = mx::expand_dims(pool->values, 0);
+        outputs.push_back(launch(query, keys, values, Array(picks.data(), {count, columns}, mx::int32), past + first));
+        mx::async_eval(outputs.back());
+        ++counts.paged_dispatches;
+        first += count;
     }
-    counts.metal_sparse_rows += rows;
-    return metal_attention(q, k, v, indices, past);
+    return outputs.size() == 1 ? outputs.front() : mx::concatenate(outputs, 1);
 }
 
 inline Array rows(const Array& q, const Array& k, const Array& v,
-                  const Array& index_q, const Array& index_k, int past, Route selected_route) {
+                  const Array& index_q, const Array& index_k, int past, Route selected_route,
+                  qsa_paged::Pool* pool = nullptr) {
     const int length = q.shape(0);
     const int blocks = index_k.shape(0);
     // Size the FP32 score tiles for this host. Score, selection, and indexed
@@ -479,7 +535,7 @@ inline Array rows(const Array& q, const Array& k, const Array& v,
                     past + start);
         if (tiled) counts.sheet_select_rows += stop - start;
         auto output = mx::squeeze(
-            indexed_attention(query, keys, values, selected, past + start, selected_route), 0);
+            indexed_attention(query, keys, values, selected, past + start, selected_route, pool), 0);
         const int columns = tiled
             ? qsa_block_keys::prefill_score_columns(std::min(blocks, (past + stop) / 4)) : blocks;
         const auto score_bytes = uint64_t{sizeof(float)} * (stop - start) * columns;

@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <optional>
 #include <span>
@@ -41,6 +42,7 @@ struct AttentionCache {
     int max_capacity = 0;
     std::optional<Array> index_keys_f32; // Decode-only FP32 mirror of the index bank.
     int index_f32_rows = 0;              // Leading bank rows the mirror holds.
+    std::shared_ptr<qsa_paged::Pool> paged;
 };
 
 namespace attention_detail {
@@ -1106,7 +1108,8 @@ inline Array select_blocks(const Array& queries, const Array& keys, const Array&
 
 inline Array sparse_rows(const Array& queries, const Array& keys, const Array& values,
                          const Array& index_queries, const Array& index_keys, int past,
-                         bool indexed_singleton = false, int indexed_batch_width = 0) {
+                         bool indexed_singleton = false, int indexed_batch_width = 0,
+                         qsa_paged::Pool* pool = nullptr) {
     constexpr float scale = 1.0f / 16.0f;
     constexpr int chunk_size = 8; // Bound the number of gathered KV copies.
     const int rows = queries.shape(0);
@@ -1145,17 +1148,44 @@ inline Array sparse_rows(const Array& queries, const Array& keys, const Array& v
         }
         if (rows == 1 && (indexed_batch_width != 0 ||
                           (indexed_singleton && qsa_indexed_decode::enabled()))) {
-            if (auto out = qsa_indexed_decode::attention(queries, keys, values, tokens,
+            if (pool) tokens = pool->remap(tokens, past + stop);
+            if (auto out = qsa_indexed_decode::attention(queries, pool ? pool->keys : keys,
+                                                         pool ? pool->values : values, tokens,
                                                          indexed_batch_width)) {
+                if (pool) mx::async_eval(*out);
                 return *out;
+            }
+            if (pool) {
+                auto k = mx::transpose(mx::take(pool->keys, tokens, 1), {1, 0, 2, 3});
+                auto v = mx::transpose(mx::take(pool->values, tokens, 1), {1, 0, 2, 3});
+                auto out = mx::squeeze(
+                    mx::fast::scaled_dot_product_attention(mx::expand_dims(queries, 2), k, v, scale, -1, "", mask), 2);
+                mx::async_eval(out);
+                return out;
             }
         }
         auto q = mx::expand_dims(
             mx::slice(queries, {start, 0, 0}, {stop, queries.shape(1), full_head_dim}), 2);
-        auto k = mx::transpose(mx::take(keys, tokens, 1), {1, 0, 2, 3});
-        auto v = mx::transpose(mx::take(values, tokens, 1), {1, 0, 2, 3});
-        outputs.push_back(mx::squeeze(
-            mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, "", mask), 2));
+        const auto gather = [](const Array& buffer, const Array& indices) {
+            return mx::transpose(mx::take(buffer, indices, 1), {1, 0, 2, 3});
+        };
+        const auto attend = [&](const Array& k, const Array& v) {
+            return mx::squeeze(mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, "", mask), 2);
+        };
+        if (!pool) {
+            outputs.push_back(attend(gather(keys, tokens), gather(values, tokens)));
+        } else {
+            std::vector<Array> gathered_k, gathered_v;
+            for (int r = 0; r < count; ++r) {
+                auto selected = pool->remap(mx::slice(tokens, {r, 0}, {r + 1, tokens.shape(1)}),
+                                            past + start + r + 1);
+                gathered_k.push_back(gather(pool->keys, selected));
+                gathered_v.push_back(gather(pool->values, selected));
+                // Materialize this row's gathers before the next row can reuse any slot.
+                mx::async_eval(gathered_k.back(), gathered_v.back());
+            }
+            outputs.push_back(attend(mx::concatenate(gathered_k, 0), mx::concatenate(gathered_v, 0)));
+        }
         if (stop < rows && stop % eval_rows == 0) {
             auto group = mx::concatenate(outputs, 0);
             mx::eval(group);
@@ -1188,7 +1218,7 @@ inline Array selected_attention(const Array& q, const Array& k, const Array& v, 
 
 inline std::optional<Array> singleton_sparse(const Array& q, const Array& k, const Array& v,
                                               const Array& index_q, const Array& index_k, int end,
-                                              int indexed_batch_width) {
+                                              int indexed_batch_width, qsa_paged::Pool* pool = nullptr) {
     std::optional<Array> selected;
     if (index_k.dtype() == mx::bfloat16 && index_q.shape(0) == 1) {
         // Fused keys: the same token list as the head-score selector below.
@@ -1205,7 +1235,11 @@ inline std::optional<Array> singleton_sparse(const Array& q, const Array& k, con
     if (!selected) {
         return std::nullopt;
     }
-    return selected_attention(q, k, v, *selected, indexed_batch_width);
+    if (!pool) return selected_attention(q, k, v, *selected, indexed_batch_width);
+    auto mapped = pool->remap(*selected, end);
+    auto out = selected_attention(q, pool->keys, pool->values, mapped, indexed_batch_width);
+    mx::async_eval(out);
+    return out;
 }
 
 inline bool flash_kv_reuse_enabled() {
@@ -1249,6 +1283,28 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
     }
     buffer = mx::slice_update(*buffer, block, {0, past, 0}, {block.shape(0), end, block.shape(2)});
     return kv_prefix(*buffer, end);
+}
+
+inline void append_attention_kv(AttentionCache& cache, Array& k, Array& v, int past, bool reuse_kv) {
+    if (cache.paged) {
+        if (cache.max_capacity && k.shape(1) > cache.max_capacity - past) {
+            throw std::length_error("KV append exceeds session context");
+        }
+        cache.paged->append(k, v, past);
+        k = cache.paged->keys;
+        v = cache.paged->values;
+        return;
+    }
+    const bool reuse = reuse_kv && can_reuse_kv(cache, k, v);
+    if (reuse) ++flash_kv_reuse_calls;
+    k = append_kv(cache.keys, k, past, reuse, cache.max_capacity);
+    v = append_kv(cache.values, v, past, reuse, cache.max_capacity);
+}
+
+inline std::pair<Array, Array> visible_kv(const Array& k, const Array& v, int end, qsa_paged::Pool* pool) {
+    if (!pool) return {kv_prefix(k, end), kv_prefix(v, end)};
+    const auto indices = pool->remap(mx::arange(end), end);
+    return {mx::take(pool->keys, indices, 1), mx::take(pool->values, indices, 1)};
 }
 
 struct FullInputs {
@@ -1377,7 +1433,8 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
     // 24 query heads (80B) or 16 (35B-A3B); the projection carries the sigmoid gate.
     const int q_heads = query_heads_of(input.q);
     const int past = cache.kv_length;
-    auto updated = std::move(cache);
+    auto updated = cache.paged ? cache : std::move(cache);
+    auto* pool = updated.paged.get();
 
     auto q_proj = mx::reshape(input.q,
                               {rows, q_heads, 2 * full_head_dim});
@@ -1421,12 +1478,7 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
                                positions, rotary), {1, 0, 2});
     }
     v = mx::transpose(v, {1, 0, 2});
-    const bool reuse = reuse_kv && can_reuse_kv(updated, k, v);
-    if (reuse) {
-        ++flash_kv_reuse_calls;
-    }
-    k = append_kv(updated.keys, k, past, reuse, updated.max_capacity);
-    v = append_kv(updated.values, v, past, reuse, updated.max_capacity);
+    append_attention_kv(updated, k, v, past, reuse_kv);
     // QSA reads the active prefix and uses the underlying head strides.
 
     auto raw_keys = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
@@ -1440,12 +1492,12 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
         qsa_native::counts.dense_rows += dense_rows;
         auto dense_q = mx::transpose(mx::slice(q, {0, 0, 0}, {dense_rows, q_heads, full_head_dim}),
                                      {1, 0, 2});
-        auto dense_k = mx::slice(k, {0, 0, 0}, {kv_heads, past + dense_rows, full_head_dim});
-        auto dense_v = mx::slice(v, {0, 0, 0}, {kv_heads, past + dense_rows, full_head_dim});
+        const auto [dense_k, dense_v] = visible_kv(k, v, past + dense_rows, pool);
         auto out = mx::fast::scaled_dot_product_attention(
             mx::expand_dims(dense_q, 0), mx::expand_dims(dense_k, 0),
             mx::expand_dims(dense_v, 0), scale, -1, dense_rows == 1 ? "" : "causal");
         outputs.push_back(mx::transpose(mx::squeeze(out, 0), {1, 0, 2}));
+        if (pool) mx::async_eval(outputs.back());
     }
     if (dense_rows < rows) {
         auto index_q = mx::slice(index_proj, {dense_rows, 0, 0}, {rows, index_heads, index_head_dim});
@@ -1474,18 +1526,18 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
         const auto score_bank = decoding && rows == 1 ? index_score_keys(updated) : bank;
         auto singleton = (singleton_selector || indexed_batch_width != 0) &&
                 qsa_singleton::selector_enabled()
-            ? singleton_sparse(sparse_q, k, v, index_q, score_bank, past + rows, indexed_batch_width)
+            ? singleton_sparse(sparse_q, k, v, index_q, score_bank, past + rows, indexed_batch_width, pool)
             : std::nullopt;
         const auto route = qsa_native::route(sparse_q, k, v, index_q, bank);
         if (singleton) {
             outputs.push_back(std::move(*singleton));
         } else if (route != qsa_native::Route::portable) {
             outputs.push_back(qsa_native::rows(sparse_q, k, v, index_q, bank, offset,
-                                               route));
+                                               route, pool));
         } else {
             qsa_native::counts.portable_sparse_rows += sparse_q.shape(0);
             outputs.push_back(sparse_rows(sparse_q, k, v, index_q, score_bank, offset,
-                                          singleton_selector, indexed_batch_width));
+                                          singleton_selector, indexed_batch_width, pool));
         }
     }
     auto out = outputs.size() == 1 ? outputs.front() : mx::concatenate(outputs, 0);

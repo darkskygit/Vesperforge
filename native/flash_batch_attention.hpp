@@ -72,12 +72,7 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
         auto index_proj = mx::reshape(input.index, {1, index_heads + 1, index_head_dim});
         auto q = mx::slice(prep[0], {n, 0, 0}, {n + 1, q_heads, full_head_dim});
         auto k = mx::transpose(mx::slice(prep[1], {n, 0, 0}, {n + 1, kv_heads, full_head_dim}), {1, 0, 2});
-        const bool lane_reuse = reuse && can_reuse_kv(cache, k, v);
-        if (lane_reuse) {
-            ++flash_kv_reuse_calls;
-        }
-        k = append_kv(cache.keys, k, past, lane_reuse, cache.max_capacity);
-        v = append_kv(cache.values, v, past, lane_reuse, cache.max_capacity);
+        append_attention_kv(cache, k, v, past, reuse);
         auto raw_keys = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
                                               {1, index_heads + 1, index_head_dim}), 1);
         append_index_keys(weights, index_prefix, raw_keys, positions, cache, rotary,
@@ -120,6 +115,15 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
             }
         }
     }
+    bool paged = false;
+    for (int n = 0; n < width; ++n) {
+        if (auto& pool = caches[n]->paged) {
+            flash_batch_qsa::remap_lane(*selected, n, 1, *pool, key_tokens[n]);
+            keys[n] = pool->keys;
+            values[n] = pool->values;
+            paged = true;
+        }
+    }
     std::vector<Array> outs;
     if (auto batched = flash_batch_qsa::attention(queries, keys, values, *selected, 1,
                                                   selected->packed ? &*selected->packed : nullptr)) {
@@ -134,7 +138,9 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
         outs[n] = mx::reshape(outs[n] * mx::sigmoid(gates[n]), {1, q_heads * full_head_dim});
     }
     ++sparse_lane_layers[width];
-    return mx::concatenate(std::move(outs), 0);
+    auto out = mx::concatenate(std::move(outs), 0);
+    if (paged) mx::async_eval(out);
+    return out;
 }
 
 inline Array project(const Weights& weights, const std::string& prefix, bool linear, const Array& x,

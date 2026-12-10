@@ -659,7 +659,7 @@ bool decode_room(const Session& session, int rows) {
         return false;
     }
     const auto fits = [&](const AttentionCache& cache) {
-        if (cache.kv_length < settled_rows || !cache.keys || !cache.values || !cache.index_keys ||
+        if (cache.paged || cache.kv_length < settled_rows || !cache.keys || !cache.values || !cache.index_keys ||
             !cache.index_bank_rows) {
             return false;
         }
@@ -8445,7 +8445,7 @@ extern "C" int vf_text_session_snapshot_export(
         auto& session = *static_cast<vf::Session*>(handle);
         if (session.inkling2 || session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
         if (session.bailing) throw std::invalid_argument("Bailing sessions do not support disk snapshots");
-        const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record) {
+        const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record, uint32_t) {
             return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size());
         };
         if (session.deepseek) {

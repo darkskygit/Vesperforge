@@ -54,7 +54,7 @@ inline constexpr auto nax_source = R"metal(
     const device bfloat* vb = (const device bfloat*)v + kvh * v_strides[1] + dh * 128 + fcol;
     const device bfloat* qp0 = (const device bfloat*)q + h0 * sqh + tq * sql + dh * 128 + fcol;
     const device bfloat* qp1 = (const device bfloat*)q + h1 * sqh + tq * sql + dh * 128 + fcol;
-    const device int* blk = sel + size_t(tq) * TOPK;
+    const device int* blk = sel + size_t(tq) * (TOPK + PAGED);
 
     constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -89,13 +89,18 @@ inline constexpr auto nax_source = R"metal(
     // Step metadata, prefetched one step ahead: the block of each key row this
     // lane loads (keys 16 (r / 2) + fm + 8 (r % 2) -> slot key / 4) and the
     // number of visible tokens of this lane's S column block (slot 4 f + fn / 4).
-    auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
-    int nrow_b[4];
+    auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : (PAGED ? blk[TOPK] : complete); };
+    int next_row[4];
     int ncol_n[2];
     auto fetch = [&](int u0) {
       UNROLL for (short r = 0; r < 4; ++r) {
         const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
-        nrow_b[r] = u < U ? blk_at(u) : 0;
+        int row = (u < U ? blk_at(u) : 0) * 4 + (fm & 3);
+        if (PAGED && u >= nsel) {
+          row = u < U ? blk[TOPK] * 4 + min(fm & 3, ntail - 1)
+                      : blk[nsel ? 0 : TOPK] * 4;
+        }
+        next_row[r] = min(row, kL - 1);
       }
       UNROLL for (short f = 0; f < 2; ++f) {
         const int u = u0 + 4 * f + (fn >> 2);
@@ -110,7 +115,7 @@ inline constexpr auto nax_source = R"metal(
       // they re-read the last valid row instead.
       uint krow[4];
       UNROLL for (short r = 0; r < 4; ++r) {
-        krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
+        krow[r] = uint(next_row[r]);
       }
       int nvis[2];
       UNROLL for (short f = 0; f < 2; ++f) {

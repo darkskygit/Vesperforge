@@ -1,0 +1,280 @@
+#pragma once
+
+#include "mlx/mlx.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace vf::qsa_paged {
+
+namespace mx = mlx::core;
+using mx::array;
+
+inline constexpr int page_rows = 32;
+inline constexpr int heads = 2;
+inline constexpr int dim = 256;
+inline constexpr int pages_per_block = 8;
+inline constexpr size_t row_bytes = dim * sizeof(uint16_t);
+inline constexpr size_t plane_bytes = heads * page_rows * row_bytes;
+inline constexpr size_t cell_bytes = 2 * plane_bytes;
+
+struct CellRequest {
+    uint32_t block_index;
+    uint32_t cell_index;
+};
+
+// Requests use zero-based block and cell indices. The provider fills one cell per output.
+using FaultCellsFn = bool (*)(void*, const CellRequest*, size_t, uint8_t* const*);
+
+inline array storage(int rows) {
+    const mx::Shape shape{heads, rows, dim};
+    return array(mx::allocator::malloc(heads * size_t(rows) * row_bytes), shape, mx::bfloat16);
+}
+
+inline void copy_plane(uint8_t* out, int out_rows, int out_start,
+                       const uint8_t* in, int in_rows, int in_start, int count) {
+    for (int h = 0; h < heads; ++h) {
+        std::memcpy(out + (size_t(h) * out_rows + out_start) * row_bytes,
+                    in + (size_t(h) * in_rows + in_start) * row_bytes, count * row_bytes);
+    }
+}
+
+inline void write_cell(array& k, array& v, int row, const uint8_t* cell) {
+    copy_plane(k.data<uint8_t>(), k.shape(1), row, cell, page_rows, 0, page_rows);
+    copy_plane(v.data<uint8_t>(), v.shape(1), row, cell + plane_bytes, page_rows, 0, page_rows);
+}
+
+inline void read_cell(const array& k, const array& v, int row, uint8_t* cell) {
+    copy_plane(cell, page_rows, 0, k.data<uint8_t>(), k.shape(1), row, page_rows);
+    copy_plane(cell + plane_bytes, page_rows, 0, v.data<uint8_t>(), v.shape(1), row, page_rows);
+}
+
+class Pool {
+    struct Slot {
+        int page = -1;
+        int written = 0;
+        bool used = false;
+        bool pinned = false;
+    };
+
+    static int capacity_rows(int pages) {
+        if (pages <= 0 || pages > std::numeric_limits<int>::max() / page_rows) {
+            throw std::invalid_argument("invalid QSA page pool capacity");
+        }
+        return pages * page_rows;
+    }
+
+public:
+    Pool(int pages, int length, uint32_t layer, FaultCellsFn fault, void* context)
+        : keys(storage(capacity_rows(pages))), values(storage(capacity_rows(pages))),
+          cold_pages_(std::max(length, 0) / page_rows), layer_(layer), fault_(fault), context_(context),
+          table_(cold_pages_, -1), slots_(pages) {
+        if (!fault || length <= 0 || length % page_rows != 0) {
+            throw std::invalid_argument("invalid QSA cold prefix");
+        }
+    }
+
+    array keys;
+    array values;
+    int saved_capacity = 0;  // Logical capacity recorded by the snapshot.
+
+    int slot_capacity() const { return static_cast<int>(slots_.size()); }
+
+    bool fits(std::span<const int> sorted_pages) const {
+        const auto cold = std::lower_bound(sorted_pages.begin(), sorted_pages.end(), cold_pages_) - sorted_pages.begin();
+        const auto dirty = static_cast<int>(table_.size()) - cold_pages_;
+        return cold <= slot_capacity() - dirty;
+    }
+
+    int physical_row(int token) const {
+        return table_[token / page_rows] * page_rows + token % page_rows;
+    }
+
+    int physical_page(int page) const {
+        return page >= 0 && page < static_cast<int>(table_.size()) ? table_[page] : -1;
+    }
+
+    // Rollback drops only appended pages. A slot retains its written watermark until reused.
+    void truncate(int length) {
+        const int end = std::max(cold_pages_, length / page_rows + (length % page_rows != 0));
+        for (int page = end; page < static_cast<int>(table_.size()); ++page) {
+            if (const int slot = table_[page]; slot >= 0) {
+                slots_[slot].page = -1;
+            }
+        }
+        if (end < static_cast<int>(table_.size())) table_.resize(end);
+    }
+
+    void append(const array& k, const array& v, int past) {
+        const int rows = k.shape(1);
+        if (past < cold_pages_ * page_rows || k.shape() != mx::Shape{heads, rows, dim} ||
+            v.shape() != k.shape() || k.dtype() != mx::bfloat16 || v.dtype() != mx::bfloat16 ||
+            rows <= 0 || past > std::numeric_limits<int>::max() - rows) {
+            throw std::invalid_argument("invalid paged QSA append");
+        }
+        truncate(past);
+        auto key = mx::contiguous(k);
+        auto value = mx::contiguous(v);
+        mx::eval(key, value);
+        std::vector<int> pages;
+        for (int page = past / page_rows; page <= (past + rows - 1) / page_rows; ++page) {
+            pages.push_back(page);
+        }
+        acquire(pages, true, past % page_rows);
+        for (int i = 0; i < rows;) {
+            const int offset = (past + i) % page_rows;
+            const int take = std::min(rows - i, page_rows - offset);
+            const int destination = physical_row(past + i);
+            copy_plane(keys.data<uint8_t>(), keys.shape(1), destination, key.data<uint8_t>(), rows, i, take);
+            copy_plane(values.data<uint8_t>(), values.shape(1), destination, value.data<uint8_t>(), rows, i, take);
+            auto& slot = slots_[destination / page_rows];
+            slot.written = std::max(slot.written, offset + take);
+            i += take;
+        }
+    }
+
+    // Pin the selection during admission. The caller submits its reads before another admission.
+    // Slot reuse fences those submitted reads on the default device stream.
+    std::vector<array> remap(std::span<const array> selections, int length) {
+        std::vector<array> ready;
+        std::vector<int> pages;
+        for (const auto& selection : selections) {
+            if (selection.dtype() != mx::int32) throw std::invalid_argument("QSA indices must be signed 32-bit");
+            ready.push_back(mx::contiguous(selection));
+        }
+        mx::eval(ready);
+        for (const auto& selection : ready) {
+            const auto* tokens = selection.data<int32_t>();
+            for (size_t i = 0; i < selection.size(); ++i) {
+                if (tokens[i] < 0 || tokens[i] >= length) {
+                    throw std::out_of_range("QSA token is outside the logical cache");
+                }
+                pages.push_back(tokens[i] / page_rows);
+            }
+        }
+        fault_pages(std::move(pages));
+        for (auto& selection : ready) {
+            const auto* tokens = selection.data<int32_t>();
+            std::vector<int32_t> mapped(selection.size());
+            std::transform(tokens, tokens + selection.size(), mapped.begin(),
+                           [this](int t) { return physical_row(t); });
+            selection = array(mapped.data(), selection.shape(), mx::int32);
+        }
+        return ready;
+    }
+
+    array remap(const array& selection, int length) {
+        return remap(std::span(&selection, 1), length).front();
+    }
+
+    void fault_pages(std::vector<int> pages) {
+        std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        acquire(pages, false, 0);
+    }
+
+private:
+    void acquire(std::span<const int> pages, bool append, int first_offset) {
+        std::vector<int> missing;
+        std::vector<CellRequest> requests;
+        bool fence = false;
+        for (const int page : pages) {
+            const int slot = physical_page(page);
+            if (slot >= 0) {
+                fence |= append && slots_[slot].written > first_offset;
+            } else {
+                if (!append) {
+                    if (page < 0 || page >= cold_pages_) {
+                        throw std::logic_error("QSA append page is missing");
+                    }
+                    requests.push_back({uint32_t(page / pages_per_block),
+                                        layer_ * pages_per_block + uint32_t(page % pages_per_block)});
+                }
+                missing.push_back(page);
+            }
+            first_offset = 0;
+        }
+
+        std::vector<uint8_t> cells(requests.size() * cell_bytes);
+        if (!requests.empty()) {
+            std::vector<uint8_t*> outputs;
+            outputs.reserve(requests.size());
+            for (size_t i = 0; i < requests.size(); ++i) outputs.push_back(cells.data() + i * cell_bytes);
+            if (!fault_(context_, requests.data(), requests.size(), outputs.data())) {
+                throw std::runtime_error("QSA cold cell read failed");
+            }
+        }
+
+        // Pin hits and the chosen victims during the bounded clock sweep.
+        std::vector<int> victims;
+        victims.reserve(missing.size());
+        const size_t capacity = slots_.size();
+        for (size_t scan = 0; scan < 2 * capacity && victims.size() < missing.size(); ++scan) {
+            const int i = static_cast<int>(clock_);
+            clock_ = (clock_ + 1) % capacity;
+            auto& slot = slots_[i];
+            if (slot.pinned || (slot.page >= 0 && (slot.page >= cold_pages_ ||
+                std::binary_search(pages.begin(), pages.end(), slot.page)))) {
+                continue;
+            }
+            if (slot.used && slot.page >= 0) {
+                slot.used = false;
+                continue;
+            }
+            victims.push_back(i);
+            slot.pinned = true;
+            fence |= slot.written != 0;
+        }
+        for (const int i : victims) slots_[i].pinned = false;
+        const size_t extra = missing.size() - victims.size();
+        if (extra) {
+            constexpr size_t max_pages = std::numeric_limits<int>::max() / page_rows;
+            if (extra > max_pages - capacity) throw std::length_error("QSA page pool exceeds array dimensions");
+            const auto target = std::max(capacity + extra, std::min(max_pages, capacity + capacity / 2));
+            const int new_rows = capacity_rows(static_cast<int>(target));
+            auto grown_keys = storage(new_rows);
+            auto grown_values = storage(new_rows);
+            mx::synchronize();
+            const int old_rows = keys.shape(1);
+            copy_plane(grown_keys.data<uint8_t>(), new_rows, 0, keys.data<uint8_t>(), old_rows, 0, old_rows);
+            copy_plane(grown_values.data<uint8_t>(), new_rows, 0, values.data<uint8_t>(), old_rows, 0, old_rows);
+            slots_.resize(target);
+            keys = std::move(grown_keys);
+            values = std::move(grown_values);
+            for (size_t i = 0; i < extra; ++i) victims.push_back(static_cast<int>(capacity + i));
+            fence = false;
+        }
+        if (append && !pages.empty() && pages.back() >= static_cast<int>(table_.size())) {
+            table_.resize(size_t(pages.back()) + 1, -1);
+        }
+        if (fence) mx::synchronize();
+        for (size_t n = 0; n < victims.size(); ++n) {
+            const int i = victims[n];
+            auto& slot = slots_[i];
+            if (slot.page >= 0) table_[slot.page] = -1;
+            slot = {missing[n], 0, true, false};
+            table_[slot.page] = i;
+            if (!append) {
+                write_cell(keys, values, i * page_rows, cells.data() + n * cell_bytes);
+                slot.written = page_rows;
+            }
+        }
+        for (const int page : pages) slots_[table_[page]].used = true;
+    }
+
+    const int cold_pages_;
+    const uint32_t layer_;
+    const FaultCellsFn fault_;
+    void* const context_;
+    std::vector<int> table_;
+    std::vector<Slot> slots_;
+    size_t clock_ = 0;
+};
+
+} // namespace vf::qsa_paged

@@ -12,6 +12,7 @@
 #include "metal_kernel.hpp"
 #include "qsa_indexed_decode.hpp"
 #include "qsa_singleton.hpp"
+#include "qsa_paged.hpp"
 
 #include <array>
 #include <cstdint>
@@ -283,6 +284,13 @@ inline bool qualified_block_keys_tile_select(int rpl = 1) {
 struct Tokens : std::vector<array> {
     std::optional<array> packed;
 };
+
+inline void remap_lane(Tokens& selected, int first, int count, qsa_paged::Pool& pool, int end) {
+    auto mapped = pool.remap(std::span<const array>(selected.data() + first, static_cast<size_t>(count)), end);
+    std::move(mapped.begin(), mapped.end(), selected.begin() + first);
+    selected.packed.reset();
+}
+
 
 inline std::optional<Tokens> select_rows(std::span<const array> scores, std::span<const int> blocks,
                                                      std::span<const int> tails, int rpl) {

@@ -75,7 +75,7 @@ inline int index_rows(const AttentionCache& cache) {
 
 inline AttentionMark capture(const AttentionCache& cache) {
     AttentionMark mark;
-    mark.kv = {cache.kv_length, cache.keys.has_value()};
+    mark.kv = {cache.kv_length, cache.keys.has_value() || cache.paged != nullptr};
     mark.index = {index_rows(cache), cache.index_keys.has_value()};
     mark.index_bank_rows = cache.index_bank_rows;
     mark.conv_tail = cache.conv_tail;
@@ -88,9 +88,10 @@ inline AttentionMark capture(const AttentionCache& cache) {
 
 inline void restore(AttentionCache& cache, const AttentionMark& mark) {
     require(cache.kv_length >= mark.kv.length, "attention rollback past the current K/V length");
-    require(!mark.kv.present || cache.keys.has_value(), "attention K/V buffer vanished after savepoint");
+    require(!mark.kv.present || cache.keys.has_value() || cache.paged, "attention K/V buffer vanished after savepoint");
     const auto keys = buffer_identity(cache.keys);
     const auto values = buffer_identity(cache.values);
+    if (cache.paged) cache.paged->truncate(mark.kv.length);
     cache.kv_length = mark.kv.length;
 
     const int rows = index_rows(cache);

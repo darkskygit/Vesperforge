@@ -19,10 +19,14 @@
 // Record layout (little endian):
 //   block   u32 magic, u32 version, u64 end, then one entry per row field:
 //           u8 present [u8 dtype, u8 rank, i32 shape[rank], row bytes]
+//           QSA blocks add u32 hot bytes and u32 cell count after the end.
+//           The hot fields end with zero padding to 16 KiB. Then each trunk layer
+//           stores eight consecutive 64 KiB cells in token order, K then V.
 //   anchor  u32 magic, u32 version, u64 length, then the walk in order:
 //           'R' u8 present, i32 rows, i32 capacity, i32 mode   (row field)
 //           'S' u8 present [u8 dtype, u8 rank, i32 shape[rank], bytes]   (state array)
 //           'V' i64 value
+//           One i32 saved row capacity per trunk QSA layer follows the walk.
 
 #include "attention.hpp"
 #include "deepseek41.hpp"
@@ -30,7 +34,9 @@
 #include "ple.hpp"
 #include "qwen35.hpp"
 
+#include <algorithm>
 #include <array>
+#include <limits>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -47,7 +53,10 @@ using Dtype = mx::Dtype;
 inline constexpr int64_t block_tokens = 256;
 inline constexpr uint32_t block_magic = 0x42534656;   // "VFSB"
 inline constexpr uint32_t anchor_magic = 0x41534656;  // "VFSA"
-inline constexpr uint32_t version = 1;
+inline constexpr uint32_t version = 2;
+inline constexpr size_t hot_alignment = 16384;
+static_assert(block_tokens == qsa_paged::pages_per_block * qsa_paged::page_rows);
+static_assert(qsa_paged::cell_bytes == 65536);
 
 template<class Sink>
 void export_deepseek(dsv41::Session& state, const dsv41::Model& model,
@@ -64,13 +73,13 @@ void export_deepseek(dsv41::Session& state, const dsv41::Model& model,
             throw std::invalid_argument("invalid DeepSeek snapshot block end");
         }
         auto record = dsv41::export_block(state, identity, static_cast<int>(end));
-        if (!sink(false, end, record)) {
+        if (!sink(false, end, record, 0)) {
             return;
         }
     }
     if (anchor) {
         auto record = dsv41::export_anchor(state, identity);
-        sink(true, length, record);
+        sink(true, length, record, 0);
     }
 }
 
@@ -159,11 +168,12 @@ inline std::pair<size_t, size_t> split(const mx::Shape& shape, int axis) {
 
 // An evaluated row-contiguous array, so its rows can be read through its data pointer.
 inline Array readable(const Array& value) {
-    auto out = value.flags().row_contiguous ? value : mx::contiguous(value);
+    auto out = mx::contiguous(value);
     mx::eval(out);
     if (!out.flags().row_contiguous) {
-        out = mx::copy(out);
+        out = mx::contiguous(out);
         mx::eval(out);
+        require(out.flags().row_contiguous, "snapshot array is not row contiguous");
     }
     return out;
 }
@@ -255,7 +265,8 @@ public:
         return host_array(shape, dtype, [&](uint8_t* out) { std::memcpy(out, source, size); });
     }
 
-    bool done() const { return at_ == data_.size(); }
+    size_t remaining() const { return data_.size() - at_; }
+    bool done() const { return remaining() == 0; }
 
 private:
     std::span<const uint8_t> data_;
@@ -288,9 +299,11 @@ inline Rows kv_rows(std::optional<Array>& buffer, int length, RowMap map) {
 }
 
 template<class Op>
-void attention(Op& op, AttentionCache& cache, RowMap map) {
-    op.rows(kv_rows(cache.keys, cache.kv_length, map));
-    op.rows(kv_rows(cache.values, cache.kv_length, map));
+void attention(Op& op, AttentionCache& cache, RowMap map, bool cold = false) {
+    if (!cold) {
+        op.rows(kv_rows(cache.keys, cache.kv_length, map));
+        op.rows(kv_rows(cache.values, cache.kv_length, map));
+    }
     scalar(op, cache.kv_length);
 
     // The index bank is either padded (index_bank_rows active rows) or exact (zero).
@@ -391,8 +404,22 @@ bool head_valid(Op& op, std::optional<Head>& head) {
     return valid;
 }
 
+template<class S>
+bool trunk_qsa(const S& session, size_t layer) {
+    return !session.model.dense_27b && !session.model.glm && !session.model.layers[layer].linear;
+}
+
+template<class S>
+std::vector<AttentionCache*> cold_layers(S& session) {
+    std::vector<AttentionCache*> layers;
+    for (size_t i = 0; i < session.layers.size(); ++i) {
+        if (trunk_qsa(session, i)) layers.push_back(&session.layers[i].attention);
+    }
+    return layers;
+}
+
 template<class Op, class S>
-void walk(Op& op, S& session) {
+void walk(Op& op, S& session, bool split_qsa = false) {
     int64_t layers = static_cast<int64_t>(session.layers.size());
     int64_t glm_layers = static_cast<int64_t>(session.glm.size());
     op.value(layers);
@@ -403,7 +430,7 @@ void walk(Op& op, S& session) {
     const auto& model = session.model;
     for (size_t i = 0; i < session.layers.size(); ++i) {
         auto& cache = session.layers[i];
-        attention(op, cache.attention, {});
+        attention(op, cache.attention, {}, split_qsa && trunk_qsa(session, i));
         ple(op, cache.ple, [&] {
             return ple_detail::read_hash_tables(model.weights, model.layers[i].prefix + ".ple.ple_embedding",
                                                 model.ple_source(i).shard_rows);
@@ -452,7 +479,6 @@ struct ExportOp {
     bool record_anchor = true;
     Writer anchor;
     std::vector<std::optional<Collected>> fields;
-    std::vector<Array> pending;
 
     void rows(Rows rows) {
         if (record_anchor) {
@@ -491,11 +517,23 @@ struct ExportOp {
     }
 };
 
-inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collected>>& fields, int64_t end) {
+struct ColdExport {
+    qsa_paged::Pool* pool;
+    Array keys, values;
+};
+
+inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collected>>& fields, int64_t end,
+                                         std::span<const ColdExport> layers) {
     Writer out;
     out.put<uint32_t>(block_magic);
     out.put<uint32_t>(version);
     out.put<uint64_t>(static_cast<uint64_t>(end));
+    constexpr size_t layout_offset = 2 * sizeof(uint32_t) + sizeof(uint64_t);
+    const auto cells = static_cast<uint32_t>(layers.size() * qsa_paged::pages_per_block);
+    if (cells) {
+        out.put<uint32_t>(0);
+        out.put<uint32_t>(cells);
+    }
     for (const auto& field : fields) {
         out.put<uint8_t>(field ? 1 : 0);
         if (!field) {
@@ -515,6 +553,33 @@ inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collect
             out.bytes(base + (o * capacity + first) * row_bytes, (last - first) * row_bytes);
         }
     }
+    if (cells) {
+        const auto padded = (out.data().size() + hot_alignment - 1) / hot_alignment * hot_alignment;
+        require(padded <= std::numeric_limits<uint32_t>::max(), "hot block is too large");
+        const auto hot_bytes = static_cast<uint32_t>(padded);
+        out.data().resize(padded + size_t(cells) * qsa_paged::cell_bytes);
+        std::memcpy(out.data().data() + layout_offset, &hot_bytes, sizeof(hot_bytes));
+        auto* cell = out.data().data() + padded;
+        for (const auto& [pool, k, v] : layers) {
+            const int batch = pool ? std::min(qsa_paged::pages_per_block, pool->slot_capacity())
+                                   : qsa_paged::pages_per_block;
+            const int first = static_cast<int>(end - block_tokens) / qsa_paged::page_rows;
+            for (int sub = 0; sub < qsa_paged::pages_per_block; sub += batch) {
+                const int stop = std::min(sub + batch, qsa_paged::pages_per_block);
+                if (pool) {
+                    std::vector<int> pages;
+                    for (int i = sub; i < stop; ++i) pages.push_back(first + i);
+                    pool->fault_pages(std::move(pages));
+                }
+                for (int i = sub; i < stop; ++i) {
+                    const int token = (first + i) * qsa_paged::page_rows;
+                    const int row = pool ? pool->physical_row(token) : token;
+                    qsa_paged::read_cell(pool ? pool->keys : k, pool ? pool->values : v, row, cell);
+                    cell += qsa_paged::cell_bytes;
+                }
+            }
+        }
+    }
     return std::move(out.data());
 }
 
@@ -522,9 +587,10 @@ inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collect
 // returns false to stop early. The session must hold exactly `length` tokens.
 template<class S, class Sink>
 void export_session(S& session, int64_t length, std::span<const uint64_t> ends, bool anchor, Sink&& sink) {
-    require(length > 0 && length % block_tokens == 0, "the length must be a positive multiple of 256");
+    require(length > 0 && length <= std::numeric_limits<int>::max() && length % block_tokens == 0,
+            "the length must be a positive multiple of 256 within the supported context");
     for (const auto end : ends) {
-        require(end > 0 && end % block_tokens == 0 && static_cast<int64_t>(end) <= length,
+        require(end > 0 && end % block_tokens == 0 && end <= static_cast<uint64_t>(length),
                 "a block must end at a multiple of 256 within the length");
     }
     if (ends.empty() && !anchor) {
@@ -538,7 +604,29 @@ void export_session(S& session, int64_t length, std::span<const uint64_t> ends, 
         op.anchor.put<uint32_t>(version);
         op.anchor.put<uint64_t>(static_cast<uint64_t>(length));
     }
-    walk(op, session);
+    const auto layers = cold_layers(session);
+    std::vector<ColdExport> cold;
+    cold.reserve(layers.size());
+    walk(op, session, true);
+    for (auto* cache : layers) {
+        require(cache->kv_length == length, "trunk QSA length differs from the snapshot");
+        int capacity = cache->kv_length;
+        if (cache->paged) {
+            capacity = std::max(capacity, cache->paged->saved_capacity);
+            if (!ends.empty()) cold.push_back({cache->paged.get(), cache->paged->keys, cache->paged->values});
+        } else {
+            require(cache->keys && cache->values && cache->keys->shape() == cache->values->shape() &&
+                    cache->keys->ndim() == 3 && cache->keys->shape(0) == qsa_paged::heads &&
+                    cache->keys->shape(1) >= length && cache->keys->shape(2) == qsa_paged::dim &&
+                    cache->keys->dtype() == mx::bfloat16 && cache->values->dtype() == mx::bfloat16,
+                    "trunk QSA cells require head-major BF16 K/V");
+            capacity = cache->keys->shape(1);
+            if (!ends.empty()) {
+                cold.push_back({nullptr, readable(*cache->keys), readable(*cache->values)});
+            }
+        }
+        if (anchor) op.anchor.put<int32_t>(capacity);
+    }
     if (!ends.empty()) {
         std::vector<Array> roots;
         for (const auto& field : op.fields) {
@@ -553,14 +641,15 @@ void export_session(S& session, int64_t length, std::span<const uint64_t> ends, 
             }
         }
         for (const auto end : ends) {
-            const auto record = block_record(op.fields, static_cast<int64_t>(end));
-            if (!sink(false, end, std::span<const uint8_t>(record))) {
+            const auto record = block_record(op.fields, static_cast<int64_t>(end), cold);
+            const auto cells = static_cast<uint32_t>(layers.size() * qsa_paged::pages_per_block);
+            if (!sink(false, end, std::span<const uint8_t>(record), cells)) {
                 return;
             }
         }
     }
     if (anchor) {
-        sink(true, static_cast<uint64_t>(length), std::span<const uint8_t>(op.anchor.data()));
+        sink(true, static_cast<uint64_t>(length), std::span<const uint8_t>(op.anchor.data()), 0);
     }
 }
 
@@ -630,11 +719,29 @@ struct ImportOp {
     }
 };
 
-inline void stage_block(std::span<const uint8_t> record, int64_t end, int64_t length,
-                        const LayoutOp& layout, std::vector<Staged>& staged) {
+struct BlockRecord {
+    Reader hot;
+    std::span<const uint8_t> cells;
+};
+
+inline BlockRecord open_block(std::span<const uint8_t> record, int64_t end, size_t cell_count, bool paged) {
     Reader in(record);
     require(in.get<uint32_t>() == block_magic && in.get<uint32_t>() == version, "not a block record");
     require(in.get<uint64_t>() == static_cast<uint64_t>(end), "the block ends elsewhere");
+    if (!cell_count) return {in, {}};
+    const size_t hot = in.get<uint32_t>();
+    require(in.get<uint32_t>() == cell_count, "the block has another cell layout");
+    require(hot > 0 && hot % hot_alignment == 0 && hot <= record.size(), "invalid hot block size");
+    const size_t cold = record.size() - hot;
+    require((paged && cold == 0) || cold == cell_count * qsa_paged::cell_bytes,
+            "the block has the wrong number of cold bytes");
+    Reader hot_record(record.first(hot));
+    hot_record.take(2 * sizeof(uint64_t) + 2 * sizeof(uint32_t));
+    return {hot_record, record.subspan(hot)};
+}
+
+inline void stage_block(Reader& in, int64_t end, int64_t length,
+                        const LayoutOp& layout, std::vector<Staged>& staged, bool padded) {
     for (size_t i = 0; i < layout.maps.size(); ++i) {
         auto& stage = staged[i];
         if (!in.get<uint8_t>()) {
@@ -672,28 +779,79 @@ inline void stage_block(std::span<const uint8_t> record, int64_t end, int64_t le
         }
         stage.filled = last;
     }
-    require(in.done(), "the block has trailing bytes");
+    const size_t padding = in.remaining();
+    require(padding == 0 || (padded && padding < hot_alignment), "the block has trailing bytes");
+    const auto* bytes = in.take(padding);
+    require(std::all_of(bytes, bytes + padding, [](uint8_t byte) { return byte == 0; }),
+            "nonzero hot block padding");
 }
 
-// Rebuild a reset session at `length` tokens from its blocks (in order) and its anchor.
+struct Paging {
+    qsa_paged::FaultCellsFn fault = nullptr;
+    void* context = nullptr;
+    int physical_pages = 0;
+    int paged_threshold = 16384;
+};
+
+// Rebuild a reset session from ordered blocks and its anchor. Paged imports accept hot-only
+// blocks. The caller keeps the provider context and its snapshot leases alive while in use.
 template<class S>
 void import_session(S& session, int64_t length, std::span<const std::span<const uint8_t>> blocks,
-                    std::span<const uint8_t> anchor, int context_limit = 0) {
+                    std::span<const uint8_t> anchor, int context_limit = 0, Paging paging = {}) {
     require(context_limit == 0 || length <= context_limit, "the snapshot exceeds the session context");
-    require(length > 0 && length % block_tokens == 0, "the length must be a positive multiple of 256");
-    require(static_cast<int64_t>(blocks.size()) * block_tokens == length, "every block up to the length is needed");
+    require(length > 0 && length <= std::numeric_limits<int>::max() && length % block_tokens == 0,
+            "the length must be a positive multiple of 256 within the supported context");
+    require(static_cast<int64_t>(blocks.size()) == length / block_tokens, "every block up to the length is needed");
+    const auto layers = cold_layers(session);
+    const size_t cell_count = layers.size() * qsa_paged::pages_per_block;
+    const bool paged = cell_count && paging.fault && length >= paging.paged_threshold;
     LayoutOp layout;
-    walk(layout, session);
+    walk(layout, session, true);
     std::vector<Staged> staged(layout.maps.size());
-    for (size_t k = 0; k < blocks.size(); ++k) {
-        stage_block(blocks[k], static_cast<int64_t>(k + 1) * block_tokens, length, layout, staged);
-    }
-    ImportOp op{Reader(anchor), staged, context_limit};
-    require(op.anchor.get<uint32_t>() == anchor_magic && op.anchor.get<uint32_t>() == version,
+    ImportOp install{Reader(anchor), staged, context_limit};
+    require(install.anchor.get<uint32_t>() == anchor_magic && install.anchor.get<uint32_t>() == version,
             "not an anchor record");
-    require(op.anchor.get<uint64_t>() == static_cast<uint64_t>(length), "the anchor has another length");
-    walk(op, session);
-    require(op.field == staged.size() && op.anchor.done(), "the anchor does not match the session layout");
+    require(install.anchor.get<uint64_t>() == static_cast<uint64_t>(length), "the anchor has another length");
+
+    std::vector<std::pair<Array, Array>> resident;
+    if (!paged) {
+        resident.reserve(layers.size());
+        for (size_t i = 0; i < layers.size(); ++i) {
+            resident.emplace_back(qsa_paged::storage(static_cast<int>(length)),
+                                  qsa_paged::storage(static_cast<int>(length)));
+        }
+    }
+    for (size_t k = 0; k < blocks.size(); ++k) {
+        const auto end = static_cast<int64_t>(k + 1) * block_tokens;
+        auto record = open_block(blocks[k], end, cell_count, paged);
+        stage_block(record.hot, end, length, layout, staged, cell_count != 0);
+        if (!paged) {
+            auto* cell = record.cells.data();
+            for (auto& [keys, values] : resident) {
+                for (int sub = 0; sub < qsa_paged::pages_per_block; ++sub) {
+                    const int token = static_cast<int>(end - block_tokens) + sub * qsa_paged::page_rows;
+                    qsa_paged::write_cell(keys, values, token, cell);
+                    cell += qsa_paged::cell_bytes;
+                }
+            }
+        }
+    }
+    walk(install, session, true);
+    for (size_t i = 0; i < layers.size(); ++i) {
+        auto& cache = *layers[i];
+        const int saved = install.anchor.get<int32_t>();
+        const int capacity = context_limit > 0 ? std::min(saved, context_limit) : saved;
+        require(cache.kv_length == length && capacity >= length, "the trunk QSA layout differs from the snapshot");
+        if (paged) {
+            cache.paged = std::make_shared<qsa_paged::Pool>(paging.physical_pages, static_cast<int>(length),
+                                                           static_cast<uint32_t>(i), paging.fault, paging.context);
+            cache.paged->saved_capacity = capacity;
+        } else {
+            cache.keys = grown(resident[i].first, 1, capacity);
+            cache.values = grown(resident[i].second, 1, capacity);
+        }
+    }
+    require(install.field == staged.size() && install.anchor.done(), "the anchor does not match the session layout");
 }
 
 }  // namespace vf::snapshot

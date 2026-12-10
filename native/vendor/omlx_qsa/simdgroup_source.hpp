@@ -50,7 +50,7 @@ inline constexpr auto simdgroup_source = R"metal(
     const int64_t sv_row = v_strides[2];
     const device T* k_head = (const device T*)k + kvh * k_strides[1] + d_base;
     const device T* v_head = (const device T*)v + kvh * v_strides[1] + d_base;
-    const device int* blk = sel + size_t(tq) * TOPK;
+    const device int* blk = sel + size_t(tq) * (TOPK + PAGED);
 
     alignas(16) threadgroup T q_smem[SG][8][KV_PAD];
     alignas(16) threadgroup T kv_smem[SG][BK][KV_PAD];
@@ -78,7 +78,7 @@ inline constexpr auto simdgroup_source = R"metal(
     float max_s = -INFINITY;
     float sum_s = 0.0f;
 
-    auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
+    auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : (PAGED ? blk[TOPK] : complete); };
 
     for (int step = 0; step < nsteps; ++step) {
         const int u0 = step * SB;
@@ -87,15 +87,22 @@ inline constexpr auto simdgroup_source = R"metal(
         #pragma unroll
         for (int b = 0; b < SB; ++b) {
             const int u = u0 + b;
-            b_ids[b] = u < U ? blk_at(u) : 0;
+            b_ids[b] = u < U ? blk_at(u) : (PAGED ? blk[nsel ? 0 : TOPK] : 0);
             vis_toks += (u < nsel ? 4 : (u < U ? ntail : 0));
         }
+
+        auto kv_row = [&](int tok) -> int {
+            const int offset = tok & 3;
+            const int within = PAGED && u0 + (tok >> 2) >= nsel
+                ? (u0 + (tok >> 2) == nsel && ntail > 0 ? min(offset, ntail - 1) : 0) : offset;
+            return clamp(b_ids[tok >> 2] * 4 + within, 0, PAGED ? kL - 1 : max_kv_row);
+        };
 
         constexpr int TOTAL_VECS = BK * VEC_PER_ROW;
         for (int idx = int(lane); idx < TOTAL_VECS; idx += 32) {
             const int tok = idx / VEC_PER_ROW;
             const int vcol = (idx % VEC_PER_ROW) * 8;
-            const int krow = clamp(b_ids[tok >> 2] * 4 + (tok & 3), 0, max_kv_row);
+            const int krow = kv_row(tok);
             const device uint4* src = reinterpret_cast<const device uint4*>(k_head + int64_t(krow) * sk_row + vcol);
             *reinterpret_cast<threadgroup uint4*>(&kv_smem[sg][tok][vcol]) = *src;
         }
@@ -170,7 +177,7 @@ inline constexpr auto simdgroup_source = R"metal(
         for (int idx = int(lane); idx < TOTAL_VECS; idx += 32) {
             const int tok = idx / VEC_PER_ROW;
             const int vcol = (idx % VEC_PER_ROW) * 8;
-            const int vrow = clamp(b_ids[tok >> 2] * 4 + (tok & 3), 0, max_kv_row);
+            const int vrow = kv_row(tok);
             const device uint4* src = reinterpret_cast<const device uint4*>(v_head + int64_t(vrow) * sv_row + vcol);
             *reinterpret_cast<threadgroup uint4*>(&kv_smem[sg][tok][vcol]) = *src;
         }
