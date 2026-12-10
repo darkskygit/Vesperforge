@@ -50,11 +50,6 @@ struct DitConfig {
     double rope_scale_w = 4.0;
 };
 
-struct LoraSpec {
-    std::filesystem::path path;
-    float scale = 1.0f;
-};
-
 enum class LoraDomain {
     All,
     LlmAdapter,

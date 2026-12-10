@@ -1318,24 +1318,24 @@ void test_vf_krea2_run_stepped_parity_and_cancel() {
     verify_zero_pixel_diff("default_cfg_ersde3", false, true);
     verify_zero_pixel_diff("lora_euler", true, false);
 
+    VfKrea2Request cancel_req{};
+    cancel_req.text_encoder = te_str.c_str();
+    cancel_req.transformer = dit_str.c_str();
+    cancel_req.vae = vae_str.c_str();
+    cancel_req.pos_ids = pos_ids.data();
+    cancel_req.pos_ids_len = pos_ids.size();
+    cancel_req.pos_prefix_drop = 2;
+    cancel_req.sigmas = sigmas;
+    cancel_req.sigmas_len = 3;
+    cancel_req.loras = loras;
+    cancel_req.loras_len = 1;
+    cancel_req.width = 32;
+    cancel_req.height = 32;
+    cancel_req.steps = 2;
+    cancel_req.seed = 42;
+
     // Mid-run cancellation after EncodeText (1 step), PrepareDit (2 steps), and DenoiseStep(0) (3 steps)
     for (int cancel_after : {1, 2, 3}) {
-        VfKrea2Request cancel_req{};
-        cancel_req.text_encoder = te_str.c_str();
-        cancel_req.transformer = dit_str.c_str();
-        cancel_req.vae = vae_str.c_str();
-        cancel_req.pos_ids = pos_ids.data();
-        cancel_req.pos_ids_len = pos_ids.size();
-        cancel_req.pos_prefix_drop = 2;
-        cancel_req.sigmas = sigmas;
-        cancel_req.sigmas_len = 3;
-        cancel_req.loras = loras;
-        cancel_req.loras_len = 1;
-        cancel_req.width = 32;
-        cancel_req.height = 32;
-        cancel_req.steps = 2;
-        cancel_req.seed = 42;
-
         VfKrea2Run* run = nullptr;
         char err[512] = {};
         check(vf_krea2_run_new(&cancel_req, &run, err, sizeof(err)) == 0 && run != nullptr,
@@ -1354,6 +1354,31 @@ void test_vf_krea2_run_stepped_parity_and_cancel() {
         }
         check(active == 0 && cache == 0,
               ("cancel_after_" + std::to_string(cancel_after) + "_active0_cache0").c_str());
+    }
+
+    for (const auto& [steps, path] : {
+             std::pair{1, dit_path},
+             std::pair{1, lora_path},
+             std::pair{2, dit_path},
+             std::pair{2, lora_path},
+             std::pair{4, vae_path},
+         }) {
+        VfKrea2Run* run = nullptr;
+        char err[512] = {};
+        check(vf_krea2_run_new(&cancel_req, &run, err, sizeof(err)) == 0 && run != nullptr,
+              "krea2_run_new_before_checkpoint_swap");
+        VfKrea2RunStep step{};
+        for (int i = 0; i < steps; ++i) {
+            check(vf_krea2_run_step(run, &step, nullptr, err, sizeof(err)) == 0,
+                  "krea2_step_before_checkpoint_swap");
+        }
+        const auto replacement = dir / "replacement.safetensors";
+        std::filesystem::copy_file(path, replacement);
+        std::filesystem::rename(replacement, path);
+        check(vf_krea2_run_step(run, &step, nullptr, err, sizeof(err)) != 0 &&
+              std::string(err) == "Staged checkpoint changed: " + path.string(),
+              "krea2_rejects_atomic_checkpoint_replacement");
+        vf_krea2_run_free(run);
     }
 
     std::filesystem::remove_all(dir);

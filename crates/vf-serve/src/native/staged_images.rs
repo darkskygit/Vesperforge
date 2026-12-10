@@ -287,6 +287,7 @@ impl StagedImage {
             _ => return Err(Fault::internal()),
         }
         .map_err(device_error)?;
+        super::require_unchanged_image(self.disk_fingerprint.as_ref())?;
         Ok(Box::new(StagedRun {
             active: Some((run, slot)),
             pipeline,

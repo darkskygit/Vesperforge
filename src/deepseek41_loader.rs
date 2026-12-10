@@ -550,15 +550,7 @@ impl DeepSeek41Manifest {
             return Err("rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint".into());
         }
         let (index, index_bytes) = read_index_pinned(&root)?;
-        let mut files: BTreeSet<_> = index.iter().flat_map(|map| map.values()).cloned().collect();
-        if index.is_none() {
-            files.insert(PathBuf::from("model.safetensors"));
-        }
-        match root.join("engram").symlink_metadata() {
-            Ok(_) => list_safetensors(&root, Path::new("engram"), &mut files)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.to_string()),
-        }
+        let files = indexed_shards(index.as_ref()).with_engram(&root)?;
 
         let mut adopted = BTreeMap::new();
         let mut pinned_files = BTreeMap::new();
@@ -566,15 +558,10 @@ impl DeepSeek41Manifest {
         let mut external = BTreeMap::new();
         let mut found = BTreeSet::new();
         for relative in files {
-            if relative.extension().and_then(|ext| ext.to_str()) != Some("safetensors") {
-                return Err(format!("invalid checkpoint shard {}", relative.display()));
-            }
-            let sidecar = relative.starts_with("engram");
-            let path = match checkpoint_file(&root, &relative) {
-                Ok(path) => path,
-                Err(_) if sidecar && is_dangling_symlink(&root.join(&relative)) => continue,
-                Err(err) => return Err(err),
+            let Some(path) = resolve_checkpoint_shard(&root, &relative)? else {
+                continue;
             };
+            let sidecar = relative.starts_with("engram");
             let shard =
                 PinnedShard::open(&path).map_err(|err| format!("{}: {err}", relative.display()))?;
             let header = Header::read(&shard.file)
@@ -833,6 +820,60 @@ fn read_index_pinned(root: &Path) -> Result<(Option<WeightIndex>, Option<Vec<u8>
         .map(|index| index.weight_map)
         .map_err(|err| err.to_string())?;
     Ok((Some(index), Some(bytes)))
+}
+
+/// The index paths declared by a checkpoint, kept for metadata-only change checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeepSeek41ShardIndex(BTreeSet<PathBuf>);
+
+impl DeepSeek41ShardIndex {
+    pub fn read(checkpoint: &Path) -> Result<Self, String> {
+        let root = fs::canonicalize(checkpoint).map_err(|err| err.to_string())?;
+        let (index, _) = read_index_pinned(&root)?;
+        Ok(indexed_shards(index.as_ref()))
+    }
+
+    /// List the logical shard paths the loader can open before inspecting tensor contents.
+    pub fn checkpoint_paths(&self, checkpoint: &Path) -> Result<Vec<PathBuf>, String> {
+        let root = fs::canonicalize(checkpoint).map_err(|err| err.to_string())?;
+        let mut paths = Vec::new();
+        for relative in self.with_engram(&root)? {
+            if resolve_checkpoint_shard(&root, &relative)?.is_some() {
+                paths.push(checkpoint.join(relative));
+            }
+        }
+        Ok(paths)
+    }
+
+    fn with_engram(&self, root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+        let mut files = self.0.clone();
+        match root.join("engram").symlink_metadata() {
+            Ok(_) => list_safetensors(root, Path::new("engram"), &mut files)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        Ok(files)
+    }
+}
+
+fn indexed_shards(index: Option<&WeightIndex>) -> DeepSeek41ShardIndex {
+    DeepSeek41ShardIndex(match index {
+        Some(index) => index.values().cloned().collect(),
+        None => BTreeSet::from([PathBuf::from("model.safetensors")]),
+    })
+}
+
+fn resolve_checkpoint_shard(root: &Path, relative: &Path) -> Result<Option<PathBuf>, String> {
+    if relative.extension().and_then(|ext| ext.to_str()) != Some("safetensors") {
+        return Err(format!("invalid checkpoint shard {}", relative.display()));
+    }
+    match checkpoint_file(root, relative) {
+        Ok(path) => Ok(Some(path)),
+        Err(_) if relative.starts_with("engram") && is_dangling_symlink(&root.join(relative)) => {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn checkpoint_file(root: &Path, relative: &Path) -> Result<PathBuf, String> {

@@ -592,6 +592,25 @@ void test_mid_run_cancel_zero_memory() {
         check(active == 0 && cache == 0, tc.label);
     }
 
+    for (const auto& [steps, path] : {
+             std::pair{1, fx.dit_file},
+             std::pair{2, fx.dit_file},
+             std::pair{2 + static_cast<int>(kPddSigmas.size()) - 1, fx.vae_file},
+         }) {
+        void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+        H3RunStep step{};
+        for (int i = 0; i < steps; ++i) {
+            check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "h3_step_before_checkpoint_swap");
+        }
+        const auto replacement = fx.dir / "replacement.safetensors";
+        std::filesystem::copy_file(path, replacement);
+        std::filesystem::rename(replacement, path);
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) != 0 &&
+              std::string(err) == "Staged checkpoint changed: " + path.string(),
+              "h3_rejects_atomic_checkpoint_replacement");
+        vf_h3_run_free(run);
+    }
+
     vf_h3_free_u8_buf(nullptr);
     vf_h3_run_free(nullptr);
     check(true, "free_null_handles_no_crash");

@@ -1446,6 +1446,37 @@ void test_run_handle_parity_and_cancellation() {
         }
     }
 
+    const std::vector<float> sigmas{1.0f, 0.0f};
+    const std::vector<ErSde3StepCoeffs> no_coeffs;
+    const VfAnimaRequest req = make_run_request(
+        f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
+        lora_paths, lora_scales, 1, sigmas, no_coeffs,
+        0, kCfg, kWidth, kHeight, kSeed, false);
+    for (const auto& [steps, path] : {
+             std::pair{1, f.transformer},
+             std::pair{2, f.transformer},
+             std::pair{2, f.lora},
+             std::pair{3, f.transformer},
+             std::pair{3, f.lora},
+             std::pair{4, f.vae},
+         }) {
+        void* run = nullptr;
+        char err[512] = {};
+        check(vf_anima_run_new(&req, &run, err, sizeof(err)) == 0 && run != nullptr,
+              "anima_run_new_before_checkpoint_swap");
+        VfAnimaRunStep step{};
+        for (int i = 0; i < steps; ++i) {
+            check(vf_anima_run_step(run, &step, err, sizeof(err)) == 0, "anima_step_before_checkpoint_swap");
+        }
+        const auto replacement = f.dir / "replacement.safetensors";
+        std::filesystem::copy_file(path, replacement);
+        std::filesystem::rename(replacement, path);
+        check(vf_anima_run_step(run, &step, err, sizeof(err)) != 0 &&
+              std::string(err) == "Staged checkpoint changed: " + path.string(),
+              "anima_rejects_atomic_checkpoint_replacement");
+        vf_anima_run_free(run);
+    }
+
     std::filesystem::remove_all(f.dir);
 }
 

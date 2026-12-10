@@ -2,6 +2,7 @@
 // Numerical reference: huggingface/diffusers@e502c0c5da (Apache-2.0).
 
 #include "krea2.hpp"
+#include "h3_image.hpp"
 #include "image_vae_qwen16.hpp"
 #include "stream_sync.hpp"
 
@@ -1491,9 +1492,12 @@ Array er_sde3_step(const Array& x,
 } // namespace vf::krea2
 
 struct VfKrea2Run {
-    std::string text_encoder;
-    std::string transformer;
-    std::string vae;
+    explicit VfKrea2Run(const VfKrea2Request& req)
+        : text_encoder(req.text_encoder), transformer(req.transformer), vae(req.vae) {}
+
+    vf::StagedCheckpointFiles text_encoder;
+    vf::StagedCheckpointFiles transformer;
+    vf::StagedCheckpointFiles vae;
     std::string output;
     std::string noise_path;
     std::string dump_stages_dir;
@@ -1503,7 +1507,7 @@ struct VfKrea2Run {
     size_t neg_prefix_drop = 0;
     std::vector<float> sigmas;
     std::vector<vf::krea2::ErSde3StepCoeffs> er_sde3_coeffs;
-    std::vector<std::pair<std::string, float>> loras;
+    std::vector<std::pair<vf::StagedCheckpointFiles, float>> loras;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t steps = 0;
@@ -1625,10 +1629,7 @@ extern "C" int vf_krea2_run_new(const VfKrea2Request* req,
             return -1;
         }
 
-        auto run = std::make_unique<VfKrea2Run>();
-        run->text_encoder = req->text_encoder;
-        run->transformer = req->transformer;
-        run->vae = req->vae;
+        auto run = std::make_unique<VfKrea2Run>(*req);
         if (req->output && req->output[0] != '\0') {
             run->output = req->output;
         }
@@ -1669,7 +1670,7 @@ extern "C" int vf_krea2_run_new(const VfKrea2Request* req,
                 write_error(error, error_cap, "Non-finite Krea 2 LoRA scale");
                 return -1;
             }
-            run->loras.emplace_back(req->loras[i].path, req->loras[i].scale);
+            run->loras.emplace_back(vf::StagedCheckpointFiles(req->loras[i].path), req->loras[i].scale);
         }
         run->width = req->width;
         run->height = req->height;
@@ -1729,10 +1730,11 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 // Stage 1: Qwen3-VL-4B 12-tap extraction -> unload + stream sync + clear_cache
                 const auto t_enc_start = std::chrono::steady_clock::now();
                 {
-                    const auto qcfg = krea2_qwen3vl_config(run->text_encoder);
+                    const auto& path = run->text_encoder.check();
+                    const auto qcfg = krea2_qwen3vl_config(path);
                     run->receipt.text_layers = qcfg.num_layers;
                     const Weights qw = vf::image_text::load_qwen3_weights(
-                        run->text_encoder, qcfg.num_layers, qcfg.apply_final_norm);
+                        path, qcfg.num_layers, qcfg.apply_final_norm);
                     run->receipt.quantized_text_layers =
                         count_quantized_text_layers(qw, qcfg.num_layers);
 
@@ -1759,6 +1761,7 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     } else {
                         mx::eval(*run->pos_vlm_taps);
                     }
+                    run->text_encoder.check();
                 }
                 vf::sync_current_thread_streams();
                 mx::clear_cache();
@@ -1791,14 +1794,15 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 }
 
                 run->dcfg = DitConfig{};
-                run->dit_weights.emplace(load_krea2_dit_weights(run->transformer, run->dcfg));
+                run->dit_weights.emplace(load_krea2_dit_weights(run->transformer.check(), run->dcfg));
                 run->receipt.dit_layers = run->dcfg.num_layers;
                 run->receipt.quantized_dit_layers =
                     count_quantized_dit_layers(*run->dit_weights, run->dcfg.num_layers);
 
                 run->bypasses.clear();
-                for (const auto& [lora_path, lora_scale] : run->loras) {
-                    apply_lora_file(*run->dit_weights, lora_path, lora_scale, &run->bypasses);
+                for (const auto& [lora, lora_scale] : run->loras) {
+                    apply_lora_file(*run->dit_weights, lora.check(), lora_scale, &run->bypasses);
+                    lora.check();
                 }
 
                 run->pos_txt.emplace(run_text_fusion_and_txt_in(
@@ -1831,6 +1835,10 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 run->rope.emplace(build_3d_interleaved_rope(
                     lat_h / run->dcfg.patch_h, lat_w / run->dcfg.patch_w, run->dcfg));
                 mx::eval(run->rope->cos, run->rope->sin);
+                run->transformer.check();
+                for (const auto& [lora, scale] : run->loras) {
+                    lora.check();
+                }
                 run->prev_d1.reset();
                 run->prev_d2.reset();
                 run->next_denoise_step = 0;
@@ -1884,6 +1892,12 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     *run->latents = euler_step(*run->latents, vel, sigma, sigma_next);
                     mx::eval(vel, *run->latents);
                 }
+                if (k == 0) {
+                    run->transformer.check();
+                    for (const auto& [lora, scale] : run->loras) {
+                        lora.check();
+                    }
+                }
                 if (run->dump && k == 0) {
                     run->stage_dump.emplace("step_0_velocity", vel);
                 }
@@ -1925,8 +1939,9 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 // Stage 3: z16 QwenImage VAE -> host RGB8 (and optional PNG) -> unload + stream sync + clear_cache
                 const auto t_dec_start = std::chrono::steady_clock::now();
                 {
-                    const auto vcfg = build_krea2_vae_config(run->vae, run->width, run->height);
-                    auto vae = vf::image_vae16::load_qwen16_vae(run->vae, vcfg);
+                    const auto& path = run->vae.check();
+                    const auto vcfg = build_krea2_vae_config(path, run->width, run->height);
+                    auto vae = vf::image_vae16::load_qwen16_vae(path, vcfg);
                     const auto decoded_nchw = vf::image_vae16::decode_qwen16_latent(vae, *run->latents);
                     const auto x32 = decoded_nchw.dtype() == mx::float32
                                          ? decoded_nchw
@@ -1940,6 +1955,7 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     } else {
                         mx::eval(finite_ok, rgb8);
                     }
+                    run->vae.check();
                     if (!finite_ok.item<bool>()) {
                         throw std::runtime_error("Krea 2 VAE decoded non-finite RGB values");
                     }

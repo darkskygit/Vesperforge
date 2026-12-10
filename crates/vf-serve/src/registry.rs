@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use vesperforge::deepseek41_loader::{DeepSeek41Config, DeepSeek41ShardIndex};
 use vesperforge::governor::DualGateBudget;
 use vesperforge::h3_image::{H3CheckpointPaths, resolve_h3_paths};
 use vesperforge::image_manifest::{
@@ -102,6 +103,7 @@ pub struct DiskFingerprint {
     pub entries: Vec<(PathBuf, FileRegionKey)>,
     pub weights_digest: String,
     components: Vec<PathBuf>,
+    deepseek41_index: Option<DeepSeek41ShardIndex>,
 }
 
 impl DiskFingerprint {
@@ -110,22 +112,56 @@ impl DiskFingerprint {
     }
 
     fn capture_components(root: &Path, components: Vec<PathBuf>) -> std::io::Result<Self> {
-        let entries = Self::collect_keys(root, &components)?;
+        let mut source_keys = Vec::new();
+        let mut deepseek41_index = None;
+        if root.is_dir() {
+            let config_path = root.join("config.json");
+            let config_key = optional_metadata(&config_path)?
+                .as_ref()
+                .map(FileRegionKey::from_metadata);
+            if config_key.is_some() {
+                let config = fs::read(&config_path).map_err(|err| path_error(&config_path, err))?;
+                if serde_json::from_slice(&config)
+                    .is_ok_and(|config| DeepSeek41Config::recognizes(&config))
+                {
+                    let index = root.join("model.safetensors.index.json");
+                    let key = optional_metadata(&index)?
+                        .as_ref()
+                        .map(FileRegionKey::from_metadata);
+                    source_keys.push((index, key));
+                    deepseek41_index =
+                        Some(DeepSeek41ShardIndex::read(root).map_err(io::Error::other)?);
+                }
+            }
+            source_keys.push((config_path, config_key));
+        }
+        let entries = Self::collect_keys(root, &components, deepseek41_index.as_ref())?;
         let mut hasher = Sha256::new();
         for (path, key) in &entries {
             hasher.update(path.to_string_lossy().as_bytes());
             hasher.update(key.size.to_le_bytes());
             // Hash a bounded prefix plus metadata so large checkpoints stay fast
             // while still catching in-place content or header replacements.
-            let mut file = File::open(path)?;
+            let mut file = File::open(path).map_err(|err| path_error(path, err))?;
             let mut buf = vec![0u8; (key.size as usize).min(64 * 1024)];
             if !buf.is_empty() {
-                file.read_exact(&mut buf)?;
+                file.read_exact(&mut buf).map_err(|err| path_error(path, err))?;
                 hasher.update(&buf);
             }
             hasher.update(key.ino.to_le_bytes());
             hasher.update(key.ctime_sec.to_le_bytes());
             hasher.update(key.ctime_nsec.to_le_bytes());
+        }
+        for (path, before) in source_keys {
+            let after = optional_metadata(&path)?
+                .as_ref()
+                .map(FileRegionKey::from_metadata);
+            if before != after {
+                return Err(io::Error::other(format!(
+                    "Checkpoint changed while reading {}",
+                    path.display()
+                )));
+            }
         }
         let digest = hex_encode(&hasher.finalize());
         Ok(Self {
@@ -133,21 +169,30 @@ impl DiskFingerprint {
             entries,
             weights_digest: digest,
             components,
+            deepseek41_index,
         })
     }
 
     /// Check whether any tracked checkpoint file changed on disk using `stat` metadata
     /// alone, avoiding file reads and SHA-256 unless metadata actually diverged.
     pub fn has_changed(&self) -> bool {
-        let Ok(current) = Self::collect_keys(&self.root, &self.components) else {
+        let Ok(current) = Self::collect_keys(
+            &self.root,
+            &self.components,
+            self.deepseek41_index.as_ref(),
+        ) else {
             return true;
         };
         current != self.entries
     }
 
-    fn collect_tracked_paths(root: &Path, directories: &mut HashSet<(u64, u64)>) -> std::io::Result<Vec<PathBuf>> {
+    fn collect_tracked_paths(
+        root: &Path,
+        directories: &mut HashSet<(u64, u64)>,
+        deepseek41_index: Option<&DeepSeek41ShardIndex>,
+    ) -> io::Result<Vec<PathBuf>> {
         let mut files = Vec::new();
-        let meta = fs::metadata(root)?;
+        let meta = fs::metadata(root).map_err(|err| path_error(root, err))?;
         if meta.is_file() {
             let path = root.canonicalize()?;
             if vesperforge::gguf::is_gguf(&path) {
@@ -159,46 +204,56 @@ impl DiskFingerprint {
             files.push(root.to_path_buf());
             return Ok(files);
         }
-        if meta.is_dir() {
-            for sub in [
-                "",
-                "engram",
-                "transformer",
-                "transformer_diffusers",
-                "text_encoder",
-                "text_conditioner",
-                "vae",
-                "vae_diffusers",
-                "tokenizer",
-                "tokenizer-compat",
-                "t5_tokenizer",
-                "diffusion_models",
-                "text_encoders",
-                "DiffusionModels",
-                "TextEncoders",
-                "VAE",
-                "split_files",
-                "split_files/diffusion_models",
-                "split_files/text_encoders",
-                "split_files/vae",
-                "split_files/tokenizer",
-                "split_files/t5_tokenizer",
-                "DiffusionModels/MOSS-Image-SFT/tokenizer",
-                "diffusion_models/MOSS-Image-SFT/tokenizer",
-            ] {
-                let subdir = root.join(sub);
-                if let Ok(meta) = fs::metadata(&subdir)
-                    && meta.is_dir()
-                    && directories.insert((meta.dev(), meta.ino()))
-                {
-                    Self::collect_dir_paths(&subdir, &mut files)?;
-                }
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Expected a checkpoint file or directory at {}", root.display()),
+            ));
+        }
+        if let Some(index) = deepseek41_index {
+            files.extend(index.checkpoint_paths(root).map_err(io::Error::other)?);
+        }
+        for sub in [
+            "",
+            "engram",
+            "transformer",
+            "transformer_diffusers",
+            "text_encoder",
+            "text_conditioner",
+            "vae",
+            "vae_diffusers",
+            "tokenizer",
+            "tokenizer-compat",
+            "t5_tokenizer",
+            "diffusion_models",
+            "text_encoders",
+            "DiffusionModels",
+            "TextEncoders",
+            "VAE",
+            "split_files",
+            "split_files/diffusion_models",
+            "split_files/text_encoders",
+            "split_files/vae",
+            "split_files/tokenizer",
+            "split_files/t5_tokenizer",
+            "DiffusionModels/MOSS-Image-SFT/tokenizer",
+            "diffusion_models/MOSS-Image-SFT/tokenizer",
+        ] {
+            if deepseek41_index.is_some() && sub == "engram" {
+                continue;
+            }
+            let subdir = root.join(sub);
+            if let Some(meta) = optional_metadata(&subdir)?
+                && meta.is_dir()
+                && directories.insert((meta.dev(), meta.ino()))
+            {
+                Self::collect_dir_paths(&subdir, &mut files, deepseek41_index.is_none())?;
             }
         }
         Ok(files)
     }
 
-    fn collect_dir_paths(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    fn collect_dir_paths(dir: &Path, out: &mut Vec<PathBuf>, include_weights: bool) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -215,9 +270,10 @@ impl DiskFingerprint {
                 || name == "model_index.json"
                 || name == "modular_model_index.json"
                 || name.ends_with(".safetensors.index.json")
-                || name.ends_with(".safetensors")
-                || name.ends_with(".gguf")
-                || name.ends_with(".pth")
+                || (include_weights
+                    && (name.ends_with(".safetensors")
+                        || name.ends_with(".gguf")
+                        || name.ends_with(".pth")))
             {
                 out.push(path);
             }
@@ -225,14 +281,18 @@ impl DiskFingerprint {
         Ok(())
     }
 
-    fn collect_keys(root: &Path, components: &[PathBuf]) -> std::io::Result<Vec<(PathBuf, FileRegionKey)>> {
+    fn collect_keys(
+        root: &Path,
+        components: &[PathBuf],
+        deepseek41_index: Option<&DeepSeek41ShardIndex>,
+    ) -> io::Result<Vec<(PathBuf, FileRegionKey)>> {
         let mut directories = HashSet::new();
-        let mut files = Self::collect_tracked_paths(root, &mut directories)?;
+        let mut files = Self::collect_tracked_paths(root, &mut directories, deepseek41_index)?;
         for path in components {
-            let meta = fs::metadata(path)?;
+            let meta = fs::metadata(path).map_err(|err| path_error(path, err))?;
             if meta.is_dir() {
                 if directories.insert((meta.dev(), meta.ino())) {
-                    Self::collect_dir_paths(path, &mut files)?;
+                    Self::collect_dir_paths(path, &mut files, true)?;
                 }
             } else {
                 files.push(path.clone());
@@ -243,8 +303,8 @@ impl DiskFingerprint {
         let mut identities = HashSet::new();
         let mut entries = Vec::with_capacity(files.len());
         for path in files {
-            let meta = fs::metadata(&path)?;
-            if meta.is_file() && identities.insert((meta.dev(), meta.ino())) {
+            let meta = file_metadata(&path)?;
+            if identities.insert((meta.dev(), meta.ino())) {
                 entries.push((path, FileRegionKey::from_metadata(&meta)));
             }
         }
@@ -425,24 +485,48 @@ impl ModelSpec {
         if staged.is_some() && entry.residency_mode == ResidencyModeConfig::ResidentDit {
             return Err(Fault::new("invalid_config", format!("Model `{id}` requires staged residency")));
         }
-        let disk_fingerprint = match &staged {
-            Some(paths) => Some(DiskFingerprint::capture_components(&path, paths.components()).map_err(
-                |err| Fault::new("invalid_config", format!("Cannot inspect model `{id}`: {err}")),
-            )?),
-            None if kind == ModelKind::Image => {
-                let components = entry.to_image_model_config(id).ok().into_iter()
-                    .flat_map(|cfg| [cfg.transformer, cfg.text_encoder, cfg.vae, cfg.tokenizer])
-                    .filter(|p| p.exists()).collect();
-                DiskFingerprint::capture_components(&path, components).ok()
+        let inspect_error = |err| {
+            Fault::new("invalid_config", format!("Cannot inspect model `{id}`: {err}"))
+        };
+        let disk_fingerprint = if let Some(paths) = &staged {
+            Some(
+                DiskFingerprint::capture_components(&path, paths.components())
+                    .map_err(inspect_error)?,
+            )
+        } else if optional_metadata(&path).map_err(inspect_error)?.is_some() {
+            let mut components = Vec::new();
+            if kind == ModelKind::Image {
+                let cfg = entry.to_image_model_config(id)?;
+                for (component, explicit) in [
+                    (cfg.transformer, &entry.transformer),
+                    (cfg.text_encoder, &entry.text_encoder),
+                    (cfg.vae, &entry.vae),
+                    (cfg.tokenizer, &entry.tokenizer),
+                ] {
+                    if explicit.is_some()
+                        || optional_metadata(&component).map_err(inspect_error)?.is_some()
+                    {
+                        components.push(component);
+                    }
+                }
             }
-            None => DiskFingerprint::capture(&path).ok(),
+            Some(DiskFingerprint::capture_components(&path, components).map_err(inspect_error)?)
+        } else if cfg!(test) {
+            // Synthetic backends can register a checkpoint path without disk files.
+            None
+        } else {
+            return Err(inspect_error(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Checkpoint path does not exist: {}", path.display()),
+            )));
         };
         let weights_digest = disk_fingerprint
             .as_ref()
             .map(|fp| fp.weights_digest.clone())
             .unwrap_or_else(|| format!("synthetic-{id}"));
         let (max_pos, est_wired, est_peak, est_lane_base, est_lane_per_tok, l1_reclaimable) =
-            inspect_header_estimates(&path, kind, entry, staged.as_ref());
+            inspect_header_estimates(&path, kind, entry, staged.as_ref(), disk_fingerprint.as_ref())
+                .map_err(inspect_error)?;
         let full_wired = est_wired;
         let full_peak = est_peak.max(full_wired);
         let min_wired = full_wired.saturating_sub(l1_reclaimable);
@@ -607,16 +691,19 @@ fn inspect_header_estimates(
     kind: ModelKind,
     entry: &ModelEntryConfig,
     staged: Option<&StagedImagePaths>,
-) -> (u64, u64, u64, u64, u64, u64) {
+    fingerprint: Option<&DiskFingerprint>,
+) -> io::Result<(u64, u64, u64, u64, u64, u64)> {
     if let Some(paths) = staged {
-        let weights = paths.weight_components().into_iter().map(directory_weight_bytes)
-            .max().unwrap_or(0);
+        let mut weights = 0;
+        for component in paths.weight_components() {
+            weights = weights.max(directory_weight_bytes(component)?);
+        }
         let wired = entry.lane_wired_bytes.unwrap_or(weights.max(64 << 20));
         let margin = (wired / 3).max(64 << 20);
         let peak = entry.lane_peak_bytes.unwrap_or_else(|| wired.saturating_add(margin));
-        return (0, wired, peak, 0, 0, 0);
+        return Ok((0, wired, peak, 0, 0, 0));
     }
-    match kind {
+    Ok(match kind {
         ModelKind::Image => {
             let paths = vesperforge::image_manifest::resolve_moss_weight_paths(
                 path,
@@ -624,9 +711,9 @@ fn inspect_header_estimates(
                 entry.text_encoder.clone(),
                 entry.vae.clone(),
             );
-            let disk_bytes = directory_weight_bytes(&paths.transformer)
-                .saturating_add(directory_weight_bytes(&paths.vae));
-            let text_enc_bytes = directory_weight_bytes(&paths.text_encoder);
+            let disk_bytes = directory_weight_bytes(&paths.transformer)?
+                .saturating_add(directory_weight_bytes(&paths.vae)?);
+            let text_enc_bytes = directory_weight_bytes(&paths.text_encoder)?;
             let wired = entry.lane_wired_bytes.unwrap_or_else(|| {
                 if disk_bytes > 0 {
                     disk_bytes.max(64 << 20)
@@ -694,32 +781,65 @@ fn inspect_header_estimates(
                 }
                 lane_base = (layers.saturating_mul(1 << 20)).max(16 << 20);
             }
-            let total_bytes = directory_weight_bytes(path).max(64 << 20);
+            let weight_bytes = if let Some(fp) = fingerprint.filter(|fp| fp.deepseek41_index.is_some()) {
+                fp.entries
+                    .iter()
+                    .filter(|(path, _)| path.extension().is_some_and(|ext| ext == "safetensors"))
+                    .fold(0u64, |total, (_, key)| total.saturating_add(key.size))
+            } else {
+                directory_weight_bytes(path)?
+            };
+            let total_bytes = weight_bytes.max(64 << 20);
             (max_pos, total_bytes, total_bytes, lane_base, lane_per_token, 0)
         }
+    })
+}
+
+fn path_error(path: &Path, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+}
+
+fn optional_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(path_error(path, err)),
+            Ok(_) => Err(path_error(path, err)),
+        },
+        Err(err) => Err(path_error(path, err)),
     }
 }
 
-fn directory_weight_bytes(path: &Path) -> u64 {
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.is_file() {
-            return meta.len();
-        }
+fn file_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::metadata(path).map_err(|err| path_error(path, err))?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Expected a file at {}", path.display()),
+        ));
     }
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
+    Ok(meta)
+}
+
+fn directory_weight_bytes(path: &Path) -> io::Result<u64> {
+    let Some(meta) = optional_metadata(path)? else {
+        return Ok(0);
     };
+    if meta.is_file() {
+        return Ok(meta.len());
+    }
     let mut sum = 0u64;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Some(name) = p.file_name().and_then(|n| n.to_str())
-            && (name.ends_with(".safetensors") || name.ends_with(".gguf"))
-            && let Ok(meta) = entry.metadata()
-        {
-            sum = sum.saturating_add(meta.len());
+    for entry in fs::read_dir(path).map_err(|err| path_error(path, err))? {
+        let path = entry?.path();
+        if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("safetensors" | "gguf")
+        ) {
+            sum = sum.saturating_add(file_metadata(&path)?.len());
         }
     }
-    sum
+    Ok(sum)
 }
 
 /// Consistent read-only snapshot of a single model returned by `GET /v1/models` and `/metrics`.
@@ -997,6 +1117,12 @@ impl ModelRegistry {
                 updated
             }
         };
+        if updated.disk_fingerprint.is_none() {
+            return Err(Fault::new(
+                "device_unavailable",
+                format!("Checkpoint `{id}` disappeared from disk"),
+            ));
+        }
         if updated.kind != current.kind || updated.family != current.family {
             return Err(Fault::new(
                 "invalid_config",
@@ -1036,8 +1162,15 @@ mod tests {
             let tokenizer = root.join("tokenizer.json");
             let t5 = root.join("t5_tokenizer.json");
             sparse_weight(&dit, 512 * mib, header);
-            sparse_weight(&te.join("model-00001.safetensors"), 640 * mib, "{}");
-            sparse_weight(&te.join("model-00002.safetensors"), 384 * mib, "{}");
+            fs::create_dir(&te).unwrap();
+            for (name, size) in [
+                ("model-00001.safetensors", 640 * mib),
+                ("model-00002.safetensors", 384 * mib),
+            ] {
+                let blob = root.join("blobs").join(name);
+                sparse_weight(&blob, size, "{}");
+                std::os::unix::fs::symlink(&blob, te.join(name)).unwrap();
+            }
             sparse_weight(&vae, 128 * mib, "{}");
             fs::write(&tokenizer, "{}").unwrap();
             fs::write(&t5, "{}").unwrap();
@@ -1067,7 +1200,75 @@ mod tests {
             let fp = spec.disk_fingerprint.unwrap();
             assert!(fp.entries.iter().any(|(path, _)| path.ends_with("model-00002.safetensors")));
             assert!(!fp.has_changed());
+
+            fs::remove_file(root.join("blobs/model-00002.safetensors")).unwrap();
+            let fault = ModelSpec::from_config_entry("image", &entry, &Config::default()).unwrap_err();
+            assert_eq!(fault.code, "invalid_config");
+            assert!(fault.message.contains("model-00002.safetensors"));
         }
+    }
+
+    #[test]
+    fn weight_estimates_report_dangling_shards() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("broken.safetensors");
+        std::os::unix::fs::symlink("absent", &path).unwrap();
+
+        for component in [temp.path(), &path] {
+            let err = directory_weight_bytes(component).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            assert!(err.to_string().contains("broken.safetensors"));
+        }
+    }
+
+    #[test]
+    fn deepseek_fingerprint_tracks_indexed_shards_and_skips_dangling_engram() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let shard = root.join("weights/layers/model-00001.safetensors");
+        let shard_size = 96 << 20;
+        sparse_weight(&shard, shard_size, "{}");
+        std::os::unix::fs::symlink("absent", root.join("unused.safetensors")).unwrap();
+        fs::write(root.join("config.json"), r#"{"text_config":{"model_type":"deepseek_v41"}}"#).unwrap();
+        fs::write(
+            root.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"layers.0.weight":"weights/layers/model-00001.safetensors"}}"#,
+        ).unwrap();
+        let engram = root.join("engram/table.safetensors");
+        fs::create_dir(engram.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("absent", &engram).unwrap();
+        let entry = ModelEntryConfig {
+            path: Some(root.to_path_buf()),
+            kind: ModelKindConfig::Text,
+            ..Default::default()
+        };
+        let config = Config::default();
+
+        let spec = ModelSpec::from_config_entry("deepseek", &entry, &config).unwrap();
+        assert_eq!(spec.full_wired_bytes, shard_size);
+        let original = spec.disk_fingerprint.unwrap();
+        assert!(original.entries.iter().any(|(path, _)| path == &shard));
+        assert!(original.entries.iter().all(|(path, _)| path != &engram));
+        assert!(!original.has_changed());
+
+        let replacement = root.join("replacement");
+        sparse_weight(&replacement, shard_size, "{}");
+        fs::rename(&replacement, &shard).unwrap();
+        assert!(original.has_changed());
+        let new = DiskFingerprint::capture(root).unwrap();
+        assert_ne!(original.weights_digest, new.weights_digest);
+
+        fs::write(engram.parent().unwrap().join("absent"), "engram weights").unwrap();
+        assert!(new.has_changed());
+        assert!(
+            DiskFingerprint::capture(root).unwrap().entries.iter().any(|(path, _)| path == &engram)
+        );
+
+        std::os::unix::fs::symlink("absent", &replacement).unwrap();
+        fs::rename(&replacement, &shard).unwrap();
+        let fault = ModelSpec::from_config_entry("deepseek", &entry, &config).unwrap_err();
+        assert_eq!(fault.code, "invalid_config");
+        assert!(fault.message.contains("weights/layers/model-00001.safetensors"));
     }
 
     #[test]

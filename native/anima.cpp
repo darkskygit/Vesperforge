@@ -9,6 +9,7 @@
 
 #if __has_include("image_text_encoder.hpp") && __has_include("image_vae_qwen16.hpp")
 #define VF_ANIMA_HAS_SHARED_STAGES 1
+#include "h3_image.hpp"
 #include "image_text_encoder.hpp"
 #include "image_vae_qwen16.hpp"
 #include "moss_cache_limit.hpp"
@@ -936,7 +937,7 @@ public:
         }
         loras_.reserve(req.lora_count);
         for (size_t i = 0; i < req.lora_count; ++i) {
-            loras_.push_back(LoraSpec{req.lora_paths[i], req.lora_scales[i]});
+            loras_.emplace_back(req.lora_paths[i], req.lora_scales[i]);
         }
         receipt_.steps = num_steps_;
     }
@@ -1057,9 +1058,10 @@ private:
         }
 
         {
-            const auto qcfg = load_qwen3_text_config(text_encoder_);
+            const auto& path = text_encoder_.check();
+            const auto qcfg = load_qwen3_text_config(path);
             Weights qw = vf::image_text::load_qwen3_weights(
-                text_encoder_, qcfg.num_layers, qcfg.apply_final_norm);
+                path, qcfg.num_layers, qcfg.apply_final_norm);
             pos_qwen_.emplace(vf::image_text::encode_qwen3_text(qw, pos_qwen_ids_, qcfg));
             if (use_cfg_) {
                 neg_qwen_.emplace(vf::image_text::encode_qwen3_text(qw, neg_qwen_ids_, qcfg));
@@ -1067,6 +1069,7 @@ private:
             } else {
                 mx::eval(*pos_qwen_);
             }
+            text_encoder_.check();
         }
         vf::sync_current_thread_streams();
         mx::clear_cache();
@@ -1084,11 +1087,11 @@ private:
         const auto t0 = Clock::now();
         {
             ConditionerConfig ccfg{};
-            Weights cw = load_conditioner_weights(conditioner_, ccfg);
+            Weights cw = load_conditioner_weights(conditioner_.check(), ccfg);
             receipt_.conditioner_layers = ccfg.num_layers;
             AnimaLoraBypasses cond_bypasses;
-            for (const auto& lora : loras_) {
-                apply_lora_file(cw, lora.path, lora.scale, LoraDomain::LlmAdapter, &cond_bypasses);
+            for (const auto& [lora, scale] : loras_) {
+                apply_lora_file(cw, lora.check(), scale, LoraDomain::LlmAdapter, &cond_bypasses);
             }
             const auto* cond_bp = cond_bypasses.empty() ? nullptr : &cond_bypasses;
             pos_cond_.emplace(run_conditioner(
@@ -1099,6 +1102,10 @@ private:
                 mx::eval(*pos_cond_, *neg_cond_);
             } else {
                 mx::eval(*pos_cond_);
+            }
+            conditioner_.check();
+            for (const auto& [lora, scale] : loras_) {
+                lora.check();
             }
         }
         pos_qwen_.reset();
@@ -1127,11 +1134,11 @@ private:
         }
 
         dit_cfg_ = DitConfig{};
-        Weights dw = load_dit_weights(transformer_, dit_cfg_);
+        Weights dw = load_dit_weights(transformer_.check(), dit_cfg_);
         receipt_.dit_layers = dit_cfg_.num_layers;
         dit_bypasses_.layers.clear();
-        for (const auto& lora : loras_) {
-            apply_lora_file(dw, lora.path, lora.scale, LoraDomain::Dit, &dit_bypasses_);
+        for (const auto& [lora, scale] : loras_) {
+            apply_lora_file(dw, lora.check(), scale, LoraDomain::Dit, &dit_bypasses_);
         }
         const auto* dit_bp = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
 
@@ -1145,6 +1152,10 @@ private:
 
         rope_.emplace(build_3d_ntk_rope(lat_h / dit_cfg_.patch_h, lat_w / dit_cfg_.patch_w, dit_cfg_));
         mx::eval(rope_->cos, rope_->sin);
+        transformer_.check();
+        for (const auto& [lora, scale] : loras_) {
+            lora.check();
+        }
         dit_weights_.emplace(std::move(dw));
         denoise_step_index_ = 0;
         prev_d1_.reset();
@@ -1197,6 +1208,12 @@ private:
             mx::eval(vel, *latents_);
         }
 
+        if (k == 0) {
+            transformer_.check();
+            for (const auto& [lora, scale] : loras_) {
+                lora.check();
+            }
+        }
         if (dump_ && k == 0) {
             stage_dump_.emplace("step_0_velocity", vel);
         }
@@ -1248,7 +1265,7 @@ private:
                 3.2687f, 2.1526f, 2.8652f, 1.5579f,
                 1.6382f, 1.1253f, 2.8251f, 1.9160f,
             };
-            auto vae = vf::image_vae16::load_qwen16_vae(vae_, vcfg);
+            auto vae = vf::image_vae16::load_qwen16_vae(vae_.check(), vcfg);
             const auto decoded_nchw = vf::image_vae16::decode_qwen16_latent(vae, *latents_);
             const auto x32 = decoded_nchw.dtype() == mx::float32
                                  ? decoded_nchw
@@ -1266,6 +1283,7 @@ private:
             } else {
                 mx::eval(rgb8);
             }
+            vae_.check();
             const size_t expected_bytes =
                 static_cast<size_t>(width_) * static_cast<size_t>(height_) * 3;
             if (rgb8.ndim() != 3 || rgb8.shape(0) != height_ || rgb8.shape(1) != width_ ||
@@ -1291,14 +1309,14 @@ private:
         return VfAnimaRunStep{VF_ANIMA_STAGE_DECODE_VAE, true, num_steps_, num_steps_};
     }
 
-    std::filesystem::path text_encoder_;
-    std::filesystem::path conditioner_;
-    std::filesystem::path transformer_;
-    std::filesystem::path vae_;
+    StagedCheckpointFiles text_encoder_;
+    StagedCheckpointFiles conditioner_;
+    StagedCheckpointFiles transformer_;
+    StagedCheckpointFiles vae_;
     std::string noise_file_;
     std::filesystem::path dump_stages_dir_;
     bool dump_ = false;
-    std::vector<LoraSpec> loras_;
+    std::vector<std::pair<StagedCheckpointFiles, float>> loras_;
 
     std::vector<uint32_t> pos_qwen_ids_;
     std::vector<int32_t> pos_qwen_mask_;

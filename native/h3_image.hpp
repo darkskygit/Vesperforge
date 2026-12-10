@@ -7,8 +7,86 @@
 #include "h3_qwen3vl.hpp"
 #include "h3_vae.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <utility>
+#include <vector>
+
+namespace vf {
+
+// Keep the component file set and the identity of each resolved file across yields.
+class StagedCheckpointFiles {
+public:
+    explicit StagedCheckpointFiles(std::filesystem::path path)
+        : path_(std::move(path)), files_(capture()) {}
+
+    const std::filesystem::path& check() const {
+        try {
+            if (capture() == files_) {
+                return path_;
+            }
+        } catch (const std::runtime_error& err) {
+            throw std::runtime_error("Staged checkpoint changed: " + path_.string() + ": " + err.what());
+        }
+        throw std::runtime_error("Staged checkpoint changed: " + path_.string());
+    }
+
+private:
+    struct File {
+        std::filesystem::path name;
+        dev_t device;
+        ino_t inode;
+        off_t size;
+        timespec modified;
+        timespec changed;
+
+        bool operator==(const File& rhs) const {
+            return name == rhs.name && device == rhs.device && inode == rhs.inode &&
+                size == rhs.size && modified.tv_sec == rhs.modified.tv_sec &&
+                modified.tv_nsec == rhs.modified.tv_nsec && changed.tv_sec == rhs.changed.tv_sec &&
+                changed.tv_nsec == rhs.changed.tv_nsec;
+        }
+    };
+
+    static File identify(const std::filesystem::path& path) {
+        struct stat info{};
+        if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
+            throw std::runtime_error("Cannot inspect checkpoint file: " + path.string());
+        }
+#ifdef __APPLE__
+        return {path.filename(), info.st_dev, info.st_ino, info.st_size, info.st_mtimespec, info.st_ctimespec};
+#else
+        return {path.filename(), info.st_dev, info.st_ino, info.st_size, info.st_mtim, info.st_ctim};
+#endif
+    }
+
+    std::vector<File> capture() const {
+        if (!std::filesystem::is_directory(path_)) {
+            return {identify(path_)};
+        }
+        std::vector<File> files;
+        for (const auto& entry : std::filesystem::directory_iterator(path_)) {
+            const auto& path = entry.path();
+            if (path.extension() == ".safetensors" || path.filename() == "config.json" ||
+                path.filename() == "model.safetensors.index.json") {
+                files.push_back(identify(path));
+            }
+        }
+        std::sort(files.begin(), files.end(), [](const File& a, const File& b) {
+            return a.name < b.name;
+        });
+        return files;
+    }
+
+    std::filesystem::path path_;
+    std::vector<File> files_;
+};
+
+} // namespace vf
 
 namespace vf::h3 {
 

@@ -336,10 +336,11 @@ private:
         mx::set_default_device(mx::Device::gpu);
         const auto t0 = Clock::now();
         {
-            Weights enc_weights = load_qwen3vl_weights(text_encoder_path_, enc_cfg_.num_layers);
+            Weights enc_weights = load_qwen3vl_weights(text_encoder_path_.check(), enc_cfg_.num_layers);
             hidden_50_.emplace(encode_qwen3vl_text(
                 enc_weights, std::span<const uint32_t>(token_ids_), enc_cfg_));
             mx::eval(*hidden_50_);
+            text_encoder_path_.check();
         }
         vf::sync_current_thread_streams();
         mx::clear_cache();
@@ -363,7 +364,7 @@ private:
             stage_dump_.emplace("initial_noise", *latents_);
         }
 
-        dit_weights_.emplace(load_h3_dit_weights(transformer_path_));
+        dit_weights_.emplace(load_h3_dit_weights(transformer_path_.check()));
         refined_text_.emplace(run_h3_token_refiner(*dit_weights_, *hidden_50_, dit_cfg_));
         hidden_50_.reset();
         rope_.emplace(build_h3_mm_rope(static_cast<int>(token_ids_.size()), lat_h, lat_w, dit_cfg_));
@@ -384,6 +385,7 @@ private:
             push_unique_timestep(unique_ts, t_steps_[k]);
         }
         adaln_.emplace(precompute_h3_adaln(*dit_weights_, unique_ts, dit_cfg_, true));
+        transformer_path_.check();
         vf::sync_current_thread_streams();
         mx::clear_cache();
 
@@ -411,6 +413,9 @@ private:
             const float dt = sigma_eff_[k] - sigma_eff_[k + 1];
             *latents_ = *latents_ + Array(dt) * vel;
             mx::eval(vel, *latents_);
+            if (k == 0) {
+                transformer_path_.check();
+            }
             if (dump_) {
                 stage_dump_.emplace("step_" + std::to_string(k) + "_vel", vel);
                 stage_dump_.emplace("step_" + std::to_string(k) + "_latent", *latents_);
@@ -435,9 +440,10 @@ private:
         {
             Array rgb_hwc(0.0f);
             {
-                Weights vae_weights = load_h3_vae_weights(vae_path_);
+                Weights vae_weights = load_h3_vae_weights(vae_path_.check());
                 rgb_hwc = h3_vae_decode(vae_weights, *latents_, vae_cfg_);
                 mx::eval(rgb_hwc);
+                vae_path_.check();
             }
             latents_.reset();
             if (!mx::all(mx::isfinite(rgb_hwc)).item<bool>()) {
@@ -468,9 +474,9 @@ private:
         stage_ = H3RunStage::Done;
     }
 
-    std::string text_encoder_path_;
-    std::string transformer_path_;
-    std::string vae_path_;
+    StagedCheckpointFiles text_encoder_path_;
+    StagedCheckpointFiles transformer_path_;
+    StagedCheckpointFiles vae_path_;
     std::string noise_file_path_;
     std::string dump_stages_dir_;
     bool dump_ = false;

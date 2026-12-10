@@ -817,15 +817,21 @@ mod tests {
 
     #[test]
     fn anima_run_new_validates_inputs_and_fails_closed_before_done() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("vf_anima_run_test_{pid}"));
+        fs::create_dir(&root).unwrap();
         let paths = AnimaPaths {
-            text_encoder: PathBuf::from("/nonexistent/te"),
+            text_encoder: root.join("text_encoder.safetensors"),
             text_conditioner: None,
-            transformer: PathBuf::from("/nonexistent/dit.safetensors"),
-            vae: PathBuf::from("/nonexistent/vae.safetensors"),
-            qwen_tokenizer: PathBuf::from("/nonexistent/qwen/tokenizer.json"),
-            t5_tokenizer: PathBuf::from("/nonexistent/t5/tokenizer.json"),
+            transformer: root.join("dit.safetensors"),
+            vae: root.join("vae.safetensors"),
+            qwen_tokenizer: root.join("qwen/tokenizer.json"),
+            t5_tokenizer: root.join("t5/tokenizer.json"),
             is_diffusers_layout: false,
         };
+        for path in [&paths.text_encoder, &paths.transformer, &paths.vae] {
+            fs::write(path, []).unwrap();
+        }
         let pos = AnimaPromptTokens {
             qwen_ids: vec![2, 3],
             qwen_mask: vec![1, 1],
@@ -875,7 +881,12 @@ mod tests {
         let mut run = AnimaRun::new(&base_req()).unwrap();
         assert!(run.last_step().is_none());
         assert!(run.take_rgb8().is_err());
-        assert!(run.write_png(Path::new("/tmp/unused.png")).is_err());
+        assert!(run.write_png(&root.join("unused.png")).is_err());
         assert!(run.advance().is_err());
+        drop(run);
+
+        fs::remove_file(&paths.text_encoder).unwrap();
+        assert!(AnimaRun::new(&base_req()).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }
