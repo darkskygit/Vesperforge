@@ -122,7 +122,12 @@ impl WasmClient {
         .map_err(|err| JsValue::from_str(&format!("serialize shortcut result: {err}")))
     }
 
-    pub fn render_frame_json(&mut self, width: f32, height: f32, dpr: f32) -> Result<String, JsValue> {
+    pub fn render_frame_json(
+        &mut self,
+        width: f32,
+        height: f32,
+        dpr: f32,
+    ) -> Result<String, JsValue> {
         let frame = self.app.render_frame(width, height, dpr);
         serde_json::to_string(&frame)
             .map_err(|err| JsValue::from_str(&format!("serialize frame: {err}")))
@@ -142,8 +147,9 @@ impl WasmClient {
         };
     }
 
-    pub fn last_seq(&self) -> u64 {
-        self.app.state.last_seq
+    /// Change log cursor as a JS number. A `u64` export would reach JS as a `BigInt`.
+    pub fn last_seq(&self) -> f64 {
+        self.app.state.last_seq as f64
     }
 
     pub fn handle_action_response_json(&mut self, raw: &str) -> Result<(), JsValue> {
@@ -181,7 +187,12 @@ impl WasmClient {
         Ok(())
     }
 
-    pub fn apply_theme_override_json(&mut self, origin: &str, raw_req: &str, viewport_h: f32) -> Result<String, JsValue> {
+    pub fn apply_theme_override_json(
+        &mut self,
+        origin: &str,
+        raw_req: &str,
+        viewport_h: f32,
+    ) -> Result<String, JsValue> {
         let parsed_origin = match origin {
             "core" => vf_harness_proto::ext::Origin::Core,
             "user_global" => vf_harness_proto::ext::Origin::UserGlobal,
@@ -213,8 +224,85 @@ impl WasmClient {
             .to_owned()
     }
 
-    pub fn view_revision(&self) -> u64 {
-        self.app.state.view_revision
+    /// View revision as a JS number so `JSON.stringify` writes an integer.
+    pub fn view_revision(&self) -> f64 {
+        self.app.state.view_revision as f64
+    }
+
+    /// Local wall clock in ms (UTC plus the browser time zone offset) and that offset.
+    pub fn set_local_clock_ms(&mut self, local_ms: f64, offset_ms: f64) {
+        let clamp = |v: f64| if v.is_finite() { v } else { 0.0 };
+        self.app.set_local_clock_ms(clamp(local_ms).max(0.0) as u64);
+        self.app.state.clock_offset_ms = clamp(offset_ms) as i64;
+    }
+
+    /// Settles `set_stage_layout`. `raw` is the response body.
+    pub fn handle_stage_layout_response_json(&mut self, op_id: &str, ok: bool, raw: &str) {
+        self.app.handle_stage_layout_response(op_id, ok, raw);
+    }
+
+    /// Opens the rollback review for a preflight plan.
+    pub fn handle_rollback_plan_json(&mut self, raw: &str) -> Result<(), JsValue> {
+        let plan: vf_harness_proto::rollback::FileRollbackPlan = serde_json::from_str(raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid rollback plan: {err}")))?;
+        self.app.handle_rollback_plan(plan);
+        Ok(())
+    }
+
+    pub fn handle_rollback_preflight_error(&mut self, message: &str) {
+        self.app.handle_rollback_preflight_error(message);
+    }
+
+    /// Stores one compare of the open rollback review.
+    pub fn handle_rollback_diff_json(
+        &mut self,
+        path: &str,
+        from: &str,
+        to: &str,
+        ok: bool,
+        raw: &str,
+    ) -> Result<(), JsValue> {
+        let parse_version = |v: &str| {
+            serde_json::from_value::<vf_harness_proto::rollback::FileRollbackVersion>(
+                serde_json::Value::String(v.to_owned()),
+            )
+            .map_err(|err| JsValue::from_str(&format!("invalid version: {err}")))
+        };
+        let from = parse_version(from)?;
+        let to = parse_version(to)?;
+        let result = if ok {
+            serde_json::from_str::<vf_harness_proto::rollback::FileRollbackDiff>(raw)
+                .map_err(|err| err.to_string())
+        } else {
+            Err(serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("message")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "request failed".to_owned()))
+        };
+        self.app.handle_rollback_diff(path, from, to, result);
+        Ok(())
+    }
+
+    /// Settles `file_rollback`. `raw` is the response body.
+    pub fn handle_rollback_apply_response_json(&mut self, op_id: &str, ok: bool, raw: &str) {
+        self.app.handle_rollback_apply_response(op_id, ok, raw);
+    }
+
+    /// Reports a compare snapshot that could not be read, so the pane offers `Retry`.
+    pub fn handle_compare_snapshot_error(&mut self, branch_id: &str, message: &str) {
+        self.app.handle_compare_snapshot_error(branch_id, message);
+    }
+
+    /// Loads the read only snapshot of the branch that `Host(CompareTranscript)` shows.
+    pub fn load_compare_snapshot_json(&mut self, raw: &str) -> Result<(), JsValue> {
+        let snap: PathSnapshot = serde_json::from_str(raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid compare snapshot: {err}")))?;
+        self.app.load_compare_snapshot(snap);
+        Ok(())
     }
 
     pub fn debug_state_json(&self) -> String {

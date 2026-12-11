@@ -12,13 +12,16 @@ use vf_harness_proto::events::RunPhase;
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 use vf_harness_proto::tree::{ExecStatus, Node, NodeKind};
 
+use crate::rollback::{measure_record_card, record_rows, render_record_card};
 use crate::state::{
     ClientState, ConnectionStatus, ExecOverlay, ParallelCallBranchStatus, SandboxDecisionState,
     SandboxFailureKind, SandboxUiDetails, abbreviate_home, grant_allows_elevation,
 };
+use crate::ui::format_clock;
 use crate::view_renderer::{
     ViewButtonAction, ViewRenderEnv, measure_view_spec, merge_local_defaults, render_view_spec,
 };
+use vf_harness_proto::tree::ExecClass;
 
 /// Sub-focus target inside a focused tool card for `Tab` navigation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -62,6 +65,13 @@ enum TimelineItem {
         tool_count: usize,
         stopped: bool,
     },
+    Rollback {
+        node_id: i64,
+    },
+    Shared {
+        id: String,
+        count: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +83,8 @@ struct ToolEntry {
     parallel_status: ParallelCallBranchStatus,
     raw_on: bool,
     local_state: Value,
+    rolled_back_record: Option<i64>,
+    inspector: bool,
 }
 
 /// Renders the virtualized `Host(Transcript)` panel inside `bounds` and returns real row metrics.
@@ -241,8 +253,10 @@ fn timeline_item_id(item: &TimelineItem) -> String {
         TimelineItem::Reasoning { id, .. }
         | TimelineItem::Assistant { id, .. }
         | TimelineItem::ToolGroup { id, .. }
-        | TimelineItem::Divider { id, .. } => id.clone(),
+        | TimelineItem::Divider { id, .. }
+        | TimelineItem::Shared { id, .. } => id.clone(),
         TimelineItem::RunFooter { .. } => "run-footer".to_owned(),
+        TimelineItem::Rollback { node_id } => format!("rb-{node_id}"),
     }
 }
 
@@ -260,8 +274,18 @@ fn build_timeline_items(state: &ClientState) -> Vec<TimelineItem> {
         }
     }
 
+    let rolled_back = state.rolled_back_steps();
     let mut consumed_calls = BTreeSet::<i64>::new();
     let mut idx = 0_usize;
+    if let Some((last_shared, count)) = state.compare_shared
+        && let Some(pos) = path.iter().position(|n| n.id == last_shared)
+    {
+        out.push(TimelineItem::Shared {
+            id: format!("shared-{last_shared}"),
+            count,
+        });
+        idx = pos + 1;
+    }
     while idx < path.len() {
         let Some(&node) = path.get(idx) else {
             break;
@@ -323,14 +347,14 @@ fn build_timeline_items(state: &ClientState) -> Vec<TimelineItem> {
                         && !consumed_calls.contains(&cand.id)
                     {
                         consumed_calls.insert(cand.id);
-                        entries.push(build_tool_entry(state, cand, &seen_results));
+                        entries.push(build_tool_entry(state, cand, &seen_results, &rolled_back));
                     } else if cand.kind == NodeKind::User || cand.kind == NodeKind::Assistant {
                         break;
                     }
                 }
                 if entries.is_empty() {
                     consumed_calls.insert(node.id);
-                    entries.push(build_tool_entry(state, node, &seen_results));
+                    entries.push(build_tool_entry(state, node, &seen_results, &rolled_back));
                 }
                 let parallel = entries.len() > 1;
                 out.push(TimelineItem::ToolGroup {
@@ -385,10 +409,7 @@ fn build_timeline_items(state: &ClientState) -> Vec<TimelineItem> {
                 });
             }
             NodeKind::FileRollback => {
-                out.push(TimelineItem::Divider {
-                    id: format!("rollback-{}", node.id),
-                    label: "Files rolled back".to_owned(),
-                });
+                out.push(TimelineItem::Rollback { node_id: node.id });
             }
             NodeKind::Override => {
                 let label = if node.body.is_empty() {
@@ -444,6 +465,7 @@ fn build_tool_entry(
     state: &ClientState,
     call_node: &Node,
     seen_results: &BTreeMap<i64, &Node>,
+    rolled_back: &BTreeMap<i64, i64>,
 ) -> ToolEntry {
     let overlay = state.execs.get(&call_node.id).cloned();
     let res_node = seen_results.get(&call_node.id).copied();
@@ -492,6 +514,8 @@ fn build_tool_entry(
         parallel_status,
         raw_on,
         local_state,
+        rolled_back_record: rolled_back.get(&call_node.id).copied(),
+        inspector: false,
     }
 }
 
@@ -538,8 +562,22 @@ fn measure_timeline_item(
             }
             total + u
         }
-        TimelineItem::Divider { .. } => 24.0,
+        TimelineItem::Divider { .. } | TimelineItem::Shared { .. } => 24.0,
         TimelineItem::RunFooter { .. } => 28.0,
+        TimelineItem::Rollback { node_id } => match state.rollback_meta(*node_id) {
+            Some(meta) => {
+                let rows = record_rows(
+                    &meta,
+                    state
+                        .rollback_rows
+                        .get(node_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                );
+                measure_record_card(&rows, state.rollback_save_open.contains(node_id))
+            }
+            None => 24.0,
+        },
     }
 }
 
@@ -1017,6 +1055,80 @@ fn render_timeline_item(
                 Some((bounds.w - 36.0).max(0.0)),
             );
         }
+        TimelineItem::Shared { count, .. } => {
+            let text = format!(
+                "{count} shared {}",
+                if *count == 1 { "step" } else { "steps" }
+            );
+            scene.text(
+                bounds.x,
+                bounds.y + 3.0,
+                "<>",
+                theme.color(mode, "tree-branch-ancestor"),
+                xs.size,
+                xs.line_height,
+                true,
+                FontWeight::Semibold,
+                false,
+                Some(16.0),
+            );
+            scene.text(
+                bounds.x + 20.0,
+                bounds.y + 3.0,
+                text,
+                theme.color(mode, "muted-foreground"),
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Regular,
+                false,
+                Some((bounds.w - 20.0).max(0.0)),
+            );
+        }
+        TimelineItem::Rollback { node_id } => {
+            if let Some(meta) = state.rollback_meta(*node_id) {
+                let rows = record_rows(
+                    &meta,
+                    state
+                        .rollback_rows
+                        .get(node_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                );
+                let time_label = state.nodes.get(node_id).map_or_else(String::new, |n| {
+                    format_clock(
+                        u64::try_from(n.created_ms.saturating_add(state.clock_offset_ms))
+                            .unwrap_or(0),
+                    )
+                });
+                render_record_card(
+                    *node_id,
+                    &meta,
+                    &rows,
+                    &time_label,
+                    focused_node_id == Some(*node_id),
+                    state.rollback_save_open.contains(node_id),
+                    bounds,
+                    theme,
+                    mode,
+                    measurer,
+                    scene,
+                );
+            } else {
+                scene.text(
+                    bounds.x,
+                    bounds.y + 3.0,
+                    "Files rolled back",
+                    theme.color(mode, "muted-foreground"),
+                    xs.size,
+                    xs.line_height,
+                    false,
+                    FontWeight::Regular,
+                    false,
+                    Some(bounds.w),
+                );
+            }
+        }
         TimelineItem::RunFooter {
             elapsed_s,
             tool_count,
@@ -1224,6 +1336,94 @@ fn render_tool_card(
         }
     }
 
+    if let Some(record) = entry.rolled_back_record {
+        let txt = "Files rolled back";
+        let bw = measurer.measure_width(txt, xs.size, false) + 3.0 * u;
+        let brect = Rect::new(left_of_capsule_x - bw - u, hdr.y + 6.0, bw, 20.0);
+        scene.fill_rect(brect, theme.color(mode, "card"), 10.0);
+        scene.stroke_rect(
+            brect,
+            theme.color(mode, "muted-foreground"),
+            1.0,
+            10.0,
+            false,
+        );
+        scene.text(
+            brect.x + 1.5 * u,
+            brect.y + 2.0,
+            txt,
+            theme.color(mode, "muted-foreground"),
+            xs.size,
+            xs.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(bw),
+        );
+        scene.push_hit(HitRegion {
+            id: format!("card:rolled_back:{}", entry.call_node.id),
+            rect: brect,
+            cursor: CursorKind::Pointer,
+            action: "rollback:focus_record".to_owned(),
+            payload: record.to_string(),
+        });
+        left_of_capsule_x = brect.x;
+    }
+    if state.rollback_checking == Some(entry.call_node.id) {
+        let txt = "Checking files";
+        let bw = measurer.measure_width(txt, xs.size, false) + 3.0 * u + 14.0;
+        let brect = Rect::new(left_of_capsule_x - bw - u, hdr.y + 6.0, bw, 20.0);
+        scene.spinner(
+            brect.x + 9.0,
+            brect.y + 10.0,
+            5.0,
+            theme.color(mode, "status-running"),
+            0.0,
+        );
+        scene.text(
+            brect.x + 18.0,
+            brect.y + 2.0,
+            txt,
+            theme.color(mode, "muted-foreground"),
+            xs.size,
+            xs.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(bw),
+        );
+        left_of_capsule_x = brect.x;
+    }
+    let fs_write = entry
+        .overlay
+        .as_ref()
+        .is_some_and(|o| o.record.class == ExecClass::FsWrite);
+    let mut menu_anchor = None;
+    if fs_write && !entry.inspector {
+        let more = Rect::new(left_of_capsule_x - 28.0, hdr.y + 4.0, 24.0, 24.0);
+        menu_anchor = Some(more);
+        scene.text(
+            more.x + 4.0,
+            more.y + 3.0,
+            "...",
+            theme.color(mode, "muted-foreground"),
+            sm.size,
+            sm.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(20.0),
+        );
+        scene.push_hit(HitRegion {
+            id: format!("card:menu:{}", entry.call_node.id),
+            rect: more,
+            cursor: CursorKind::Pointer,
+            action: "card:menu".to_owned(),
+            payload: entry.call_node.id.to_string(),
+        });
+        left_of_capsule_x = more.x;
+    }
+
     let is_sandbox_failure = entry.overlay.as_ref().is_some_and(|o| {
         matches!(
             o.sandbox_details,
@@ -1308,7 +1508,7 @@ fn render_tool_card(
         return;
     }
 
-    let has_footer = tool_entry_has_footer(entry);
+    let has_footer = tool_entry_has_footer(entry) && !entry.inspector;
     let footer_h = if has_footer { 40.0 } else { 0.0 };
     let content_rect = if has_footer {
         Rect::new(
@@ -1376,6 +1576,9 @@ fn render_tool_card(
                 }
             }
         } else if let Some(reg) = state.resolve_tool_card_spec(&ov.tool_name).cloned() {
+            if reg.origin != vf_harness_proto::ext::Origin::Core {
+                state.note_slot_evaluated(&reg.plugin_id, &reg.content_hash);
+            }
             let instance_id = format!("tool-{}", entry.call_node.id);
             let merged_local = merge_local_defaults(&reg.spec.local, &entry.local_state);
             let mut env = ViewRenderEnv {
@@ -1394,13 +1597,13 @@ fn render_tool_card(
             if let Err(diag) = render_view_spec(&reg.spec, content_rect, &mut env, scene) {
                 render_slot_fallback(
                     state,
-                    &reg.plugin_id,
-                    &reg.content_hash,
+                    &reg,
                     diag,
                     ov,
                     content_rect,
                     theme,
                     mode,
+                    measurer,
                     scene,
                 );
             }
@@ -1439,6 +1642,143 @@ fn render_tool_card(
             scene,
         );
     }
+
+    if let Some(anchor) = menu_anchor
+        && state.card_menu_open == Some(entry.call_node.id)
+    {
+        render_card_menu(state, entry.call_node.id, anchor, theme, mode, scene);
+    }
+}
+
+/// Overflow menu of an `edit` or `write` card (section 15.2).
+fn render_card_menu(
+    state: &ClientState,
+    call_id: i64,
+    anchor: Rect,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    scene: &mut SceneBuilder,
+) {
+    let geom = theme.geometry();
+    let u = geom.space_unit;
+    let sm = type_metrics(geom.text_base, TypeStep::Sm);
+    let xs = type_metrics(geom.text_base, TypeStep::Xs);
+    let blocked = state.run_blocks_rollback();
+    let h = if blocked {
+        28.0 + xs.line_height + 2.0 * u
+    } else {
+        28.0 + 2.0 * u
+    };
+    let menu = Rect::new(
+        anchor.x + anchor.w - 300.0,
+        anchor.y + anchor.h + 2.0,
+        300.0,
+        h,
+    );
+    scene.fill_rect(menu, theme.color(mode, "popover"), geom.radius_sm());
+    scene.stroke_rect(
+        menu,
+        theme.color(mode, "border"),
+        1.0,
+        geom.radius_sm(),
+        false,
+    );
+    let fg = if blocked {
+        theme.color(mode, "popover-foreground").with_alpha(0.5)
+    } else {
+        theme.color(mode, "popover-foreground")
+    };
+    scene.text(
+        menu.x + 3.0 * u,
+        menu.y + u + 5.0,
+        "Roll back files to before this step",
+        fg,
+        sm.size,
+        sm.line_height,
+        false,
+        FontWeight::Regular,
+        false,
+        Some(menu.w - 6.0 * u),
+    );
+    if blocked {
+        scene.text(
+            menu.x + 3.0 * u,
+            menu.y + u + 28.0,
+            "Stop the run first. A running tool can write the same files.",
+            theme.color(mode, "muted-foreground"),
+            xs.size,
+            xs.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            Some(menu.w - 6.0 * u),
+        );
+    }
+    scene.push_hit(HitRegion {
+        id: format!("card:menu_item:{call_id}"),
+        rect: menu,
+        cursor: if blocked {
+            CursorKind::Default
+        } else {
+            CursorKind::Pointer
+        },
+        action: if blocked {
+            "card:menu_noop"
+        } else {
+            "rollback:open"
+        }
+        .to_owned(),
+        payload: call_id.to_string(),
+    });
+}
+
+/// Renders the focused call as the stage inspector: full height, no approval footer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_inspector_card(
+    state: &mut ClientState,
+    call_id: i64,
+    bounds: Rect,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    measurer: &dyn TextMeasurer,
+    approval_open: bool,
+    popover_inert: bool,
+    action_sink: &mut Vec<ViewButtonAction>,
+    scene: &mut SceneBuilder,
+) -> bool {
+    let Some(call_node) = state.nodes.get(&call_id).cloned() else {
+        return false;
+    };
+    if call_node.kind != NodeKind::ToolCall {
+        return false;
+    }
+    let path = state.active_branch_path();
+    let mut seen = BTreeMap::new();
+    for n in &path {
+        if matches!(n.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
+            && let Some(c) = n.call_node_id
+        {
+            seen.insert(c, *n);
+        }
+    }
+    let mut entry = build_tool_entry(state, &call_node, &seen, &BTreeMap::new());
+    entry.inspector = true;
+    render_tool_card(
+        state,
+        &entry,
+        false,
+        None,
+        bounds,
+        bounds.h,
+        theme,
+        mode,
+        measurer,
+        approval_open,
+        popover_inert,
+        action_sink,
+        scene,
+    );
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1562,7 +1902,12 @@ fn render_raw_content_region(
     };
     let all_lines: Vec<&str> = text_source.lines().collect();
     let total_lines = all_lines.len().max(1);
-    let max_offset = total_lines.saturating_sub(16);
+    let cap = if entry.inspector {
+        (((code_rect.h - 2.0 * u) / code_tm.line_height).floor() as usize).max(1)
+    } else {
+        16
+    };
+    let max_offset = total_lines.saturating_sub(cap);
     let scroll_off = state
         .raw_scroll_offsets
         .get(&entry.call_node.id)
@@ -1570,7 +1915,7 @@ fn render_raw_content_region(
         .unwrap_or(0)
         .min(max_offset);
 
-    for (idx, line) in all_lines.iter().skip(scroll_off).take(16).enumerate() {
+    for (idx, line) in all_lines.iter().skip(scroll_off).take(cap).enumerate() {
         scene.text(
             code_rect.x + 2.0 * u,
             code_rect.y + u + (idx as f32) * code_tm.line_height,
@@ -1585,9 +1930,9 @@ fn render_raw_content_region(
         );
     }
 
-    if total_lines > 16 {
+    if total_lines > cap {
         let track_h = (code_rect.h - 2.0 * u).max(16.0);
-        let thumb_h = ((16.0 / total_lines as f32) * track_h).clamp(16.0, track_h);
+        let thumb_h = ((cap as f32 / total_lines as f32) * track_h).clamp(16.0, track_h);
         let ratio = if max_offset > 0 {
             scroll_off as f32 / max_offset as f32
         } else {
@@ -2435,49 +2780,49 @@ fn render_card_host_footer(
     }
 }
 
+/// Falls back to the default card under the shared 3 strike strip (section 8.3.1).
 #[allow(clippy::too_many_arguments)]
 fn render_slot_fallback(
     state: &mut ClientState,
-    plugin_id: &str,
-    content_hash: &str,
+    reg: &crate::builtins::RegisteredViewSpec,
     diag: SlotDiagnostic,
     ov: &ExecOverlay,
     body_rect: Rect,
     theme: &ThemeTokenStore,
     mode: ThemeMode,
+    measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
 ) {
-    let u = theme.geometry().space_unit;
-    let xs = type_metrics(theme.geometry().text_base, TypeStep::Xs);
     let sm = type_metrics(theme.geometry().text_base, TypeStep::Sm);
-
-    state.record_slot_failure(plugin_id, content_hash, diag.clone());
-
-    let strip = Rect::new(body_rect.x, body_rect.y, body_rect.w, 24.0);
-    scene.fill_rect(strip, theme.color(mode, "card"), 0.0);
-    scene.fill_rect(
-        Rect::new(strip.x, strip.y, 2.0, strip.h),
-        theme.color(mode, "status-warning"),
-        0.0,
-    );
-    scene.text(
-        strip.x + 2.0 * u,
-        strip.y + 4.0,
-        format!(
-            "! {plugin_id} view failed ({}). Showing the default card.",
-            diag.code
-        ),
-        theme.color(mode, "status-warning"),
-        xs.size,
-        xs.line_height,
+    state.record_slot_failure(&reg.plugin_id, &reg.content_hash, diag);
+    let slot = crate::state::slot_storage_key(&reg.spec.slot);
+    let tab_id = format!("{}/{}", reg.plugin_id, reg.view_id);
+    let strip_h = match crate::slot_panels::StripInfo::from_state(
+        state,
+        &slot,
+        &tab_id,
+        &reg.title,
+        &reg.plugin_id,
+        &reg.content_hash,
         false,
-        FontWeight::Medium,
         false,
-        Some((strip.w - 4.0 * u).max(0.0)),
-    );
+    ) {
+        Some(info) => {
+            crate::slot_panels::render_fallback_strip(
+                &info,
+                Rect::new(body_rect.x, body_rect.y, body_rect.w, info.height()),
+                theme,
+                mode,
+                measurer,
+                scene,
+            );
+            info.height()
+        }
+        None => 0.0,
+    };
     scene.text(
         body_rect.x,
-        body_rect.y + 28.0,
+        body_rect.y + strip_h + 4.0,
         truncate_middle(&ov.raw_output, 160),
         theme.color(mode, "muted-foreground"),
         sm.size,
@@ -3014,7 +3359,11 @@ mod tests {
                 content_hash: "deadbeef".to_owned(),
                 origin: Origin::Project,
                 disabled: false,
-                views: vec![bad_spec],
+                views: vec![vf_harness_proto::view::PluginView {
+                    id: "bad-spec".to_owned(),
+                    title: "Test view".to_owned(),
+                    spec: bad_spec,
+                }],
                 ..PluginRegistration::default()
             }],
             models: Vec::new(),

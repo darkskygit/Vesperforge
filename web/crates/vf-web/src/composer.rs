@@ -5,7 +5,7 @@ use vf_gpui::anchor::DomAnchor;
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, SceneBuilder};
-use vf_gpui::text::{TextMeasurer, TypeStep, type_metrics, truncate_middle};
+use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 
 use crate::state::ClientState;
@@ -102,6 +102,9 @@ pub enum ComposerKeyOutcome {
 pub struct ComposerState {
     pub drafts: BTreeMap<(String, String), BranchDraft>,
     pub pending_sends: BTreeMap<String, PendingPromptSend>,
+    /// Failed drafts kept while the user already typed a newer draft on the same branch. Each one
+    /// keeps its retry identity and returns to the composer when the newer draft is sent.
+    pub stashed_failures: Vec<PendingPromptSend>,
     pub is_composing: bool,
     pub slash_menu_open: bool,
     pub slash_selected: usize,
@@ -123,6 +126,7 @@ impl ComposerState {
         Self {
             drafts: BTreeMap::new(),
             pending_sends: BTreeMap::new(),
+            stashed_failures: Vec::new(),
             is_composing: false,
             slash_menu_open: false,
             slash_selected: 0,
@@ -216,6 +220,7 @@ impl ComposerState {
         draft.retry_op_id = None;
         draft.retry_head_node_id = None;
         self.clear_draft(session_uid, branch_id);
+        self.restore_stashed(session_uid, branch_id);
         self.pending_sends.insert(
             op_id.clone(),
             PendingPromptSend {
@@ -233,29 +238,61 @@ impl ComposerState {
         self.pending_sends.remove(op_id)
     }
 
-    /// Restores the failed draft and optional retry identity unless the user already edited new content.
+    /// Restores the failed draft with its optional retry identity. When the user already typed a
+    /// newer draft, the failed one is stashed with its identity instead of being dropped, and it
+    /// returns to the composer once the newer draft is sent. Returns whether it is in the composer.
     pub fn fail_pending_send(&mut self, op_id: &str, retry_same_op: bool) -> bool {
-        let Some(pending) = self.pending_sends.remove(op_id) else {
+        let Some(mut pending) = self.pending_sends.remove(op_id) else {
             return false;
         };
-        let key = (pending.session_uid, pending.branch_id);
+        if retry_same_op {
+            pending.draft.retry_op_id = Some(pending.op_id.clone());
+            pending.draft.retry_head_node_id = Some(pending.head_node_id);
+        } else {
+            pending.draft.retry_op_id = None;
+            pending.draft.retry_head_node_id = None;
+        }
+        let key = (pending.session_uid.clone(), pending.branch_id.clone());
         let occupied = self
             .drafts
             .get(&key)
             .is_some_and(|d| !d.text.is_empty() || !d.attachments.is_empty());
         if occupied {
+            self.stashed_failures.push(pending);
             return false;
         }
-        let mut restored = pending.draft;
-        if retry_same_op {
-            restored.retry_op_id = Some(pending.op_id);
-            restored.retry_head_node_id = Some(pending.head_node_id);
-        } else {
-            restored.retry_op_id = None;
-            restored.retry_head_node_id = None;
-        }
-        self.drafts.insert(key, restored);
+        self.drafts.insert(key, pending.draft);
         true
+    }
+
+    /// Moves the oldest stashed failed draft of a branch back into an empty composer.
+    pub fn restore_stashed(&mut self, session_uid: &str, branch_id: &str) -> bool {
+        let key = (session_uid.to_owned(), branch_id.to_owned());
+        if self
+            .drafts
+            .get(&key)
+            .is_some_and(|d| !d.text.is_empty() || !d.attachments.is_empty())
+        {
+            return false;
+        }
+        let Some(pos) = self
+            .stashed_failures
+            .iter()
+            .position(|p| p.session_uid == session_uid && p.branch_id == branch_id)
+        else {
+            return false;
+        };
+        let stashed = self.stashed_failures.remove(pos);
+        self.drafts.insert(key, stashed.draft);
+        true
+    }
+
+    /// Number of failed drafts waiting behind the current draft of a branch.
+    pub fn stashed_count(&self, session_uid: &str, branch_id: &str) -> usize {
+        self.stashed_failures
+            .iter()
+            .filter(|p| p.session_uid == session_uid && p.branch_id == branch_id)
+            .count()
     }
 
     pub fn pending_uploads_count(&self, session_uid: &str, branch_id: &str) -> usize {
@@ -273,7 +310,10 @@ impl ComposerState {
         if offline {
             return false;
         }
-        let Some(d) = self.drafts.get(&(session_uid.to_owned(), branch_id.to_owned())) else {
+        let Some(d) = self
+            .drafts
+            .get(&(session_uid.to_owned(), branch_id.to_owned()))
+        else {
             return false;
         };
         let has_ready_att = d
@@ -326,7 +366,8 @@ impl ComposerState {
                     return ComposerKeyOutcome::PassThrough;
                 }
                 "Tab" => {
-                    if let Some(item) = matches.get(self.slash_selected).or_else(|| matches.first()) {
+                    if let Some(item) = matches.get(self.slash_selected).or_else(|| matches.first())
+                    {
                         let cmd = item.command.to_owned();
                         self.set_draft_text(session_uid, branch_id, cmd.clone());
                         self.slash_menu_open = false;
@@ -334,7 +375,8 @@ impl ComposerState {
                     }
                 }
                 "Enter" if !shift => {
-                    if let Some(item) = matches.get(self.slash_selected).or_else(|| matches.first()) {
+                    if let Some(item) = matches.get(self.slash_selected).or_else(|| matches.first())
+                    {
                         self.slash_menu_open = false;
                         return ComposerKeyOutcome::RunSlash(item.command.to_owned());
                     }
@@ -406,20 +448,20 @@ pub fn render_composer(
     let xs_tm = type_metrics(geom.text_base, TypeStep::Xs);
     let base_tm = type_metrics(geom.text_base, TypeStep::Base);
 
-    let session_uid = state
-        .session
-        .as_ref()
-        .map_or("", |s| s.uid.as_str());
-    let branch_id = state
-        .active_branch_id()
-        .unwrap_or("main");
+    let session_uid = state.session.as_ref().map_or("", |s| s.uid.as_str());
+    let branch_id = state.active_branch_id().unwrap_or("main");
     let draft = composer.draft_for(session_uid, branch_id);
 
     scene.fill_rect(bounds, theme.color(mode, "background"), geom.radius_lg());
     if composer.focused && !approval_open {
         let ring = theme.color(mode, "ring");
         scene.stroke_rect(
-            Rect::new(bounds.x - 2.0, bounds.y - 2.0, bounds.w + 4.0, bounds.h + 4.0),
+            Rect::new(
+                bounds.x - 2.0,
+                bounds.y - 2.0,
+                bounds.w + 4.0,
+                bounds.h + 4.0,
+            ),
             ring.with_alpha(0.25),
             3.0,
             geom.radius_lg() + 2.0,
@@ -527,14 +569,15 @@ pub fn render_composer(
         1.0,
     );
 
-    let branch_name = state
-        .active_branch()
-        .map_or(branch_id, |b| b.name.as_str());
+    let branch_name = state.active_branch().map_or(branch_id, |b| b.name.as_str());
     let head_id = state.active_branch().and_then(|b| b.head_node_id);
     let head_label = if let Some(hid) = head_id
         && let Some(node) = state.nodes.get(&hid)
     {
-        format!("[b] {branch_name}  from \"{}\"", truncate_middle(&node.body, 28))
+        format!(
+            "[b] {branch_name}  from \"{}\"",
+            truncate_middle(&node.body, 28)
+        )
     } else {
         format!("[b] {branch_name}")
     };
@@ -619,7 +662,12 @@ pub fn render_composer(
 
     let model_label = format!("{} v", composer.selected_model);
     let model_w = measurer.measure_width(&model_label, sm_tm.size, false) + 3.0 * u;
-    let model_rect = Rect::new(btn_rect.x - model_w - 2.0 * u, footer.y + 4.0, model_w, 24.0);
+    let model_rect = Rect::new(
+        btn_rect.x - model_w - 2.0 * u,
+        footer.y + 4.0,
+        model_w,
+        24.0,
+    );
     scene.text(
         model_rect.x + u,
         model_rect.y + 3.0,
@@ -809,10 +857,20 @@ mod tests {
         comp.set_draft_text("s1", "main", "user typed new message".to_owned());
         assert!(!comp.fail_pending_send("op-inst-2", true));
         assert_eq!(comp.draft_for("s1", "main").text, "user typed new message");
+        assert_eq!(comp.stashed_count("s1", "main"), 1);
 
         let third = comp.draft_for("s1", "main");
         comp.begin_pending_send("s1", "main", Some(9), "op-inst-3".to_owned(), third);
-        assert!(comp.fail_pending_send("op-inst-3", false));
+        let back = comp.draft_for("s1", "main");
+        assert_eq!(back.text, "edited text");
+        assert_eq!(back.retry_op_id.as_deref(), Some("op-inst-2"));
+        assert_eq!(back.retry_head_node_id, Some(Some(8)));
+        assert_eq!(comp.stashed_count("s1", "main"), 0);
+
+        assert!(!comp.fail_pending_send("op-inst-3", false));
+        assert_eq!(comp.stashed_count("s1", "main"), 1);
+        comp.clear_draft("s1", "main");
+        assert!(comp.restore_stashed("s1", "main"));
         let non_retry = comp.draft_for("s1", "main");
         assert_eq!(non_retry.text, "user typed new message");
         assert_eq!(non_retry.retry_op_id, None);

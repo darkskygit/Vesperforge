@@ -10,10 +10,15 @@ use vf_harness_proto::events::{
     ServerEventEnvelope,
 };
 use vf_harness_proto::ext::{Origin, SandboxMode, SandboxPolicy};
+use vf_harness_proto::layout::StageLayoutRef;
+use vf_harness_proto::rollback::{
+    FileRollbackFileRow, FileRollbackFileState, FileRollbackMeta, FileRollbackOutcome,
+    FileRollbackOutcomeEntry, FileRollbackSelection, FileRollbackVersion,
+};
 use vf_harness_proto::tree::{
     Branch, ExecClass, ExecRecord, ExecStatus, Node, NodeKind, SessionAddr, SessionMeta,
 };
-use vf_harness_proto::view::{Tone, ViewSlot, ViewSpec, validate_view_spec};
+use vf_harness_proto::view::{PluginView, Tone, ViewSlot, validate_view_spec, validate_view_title};
 
 use crate::builtins::{BuiltinCardRegistry, RegisteredViewSpec};
 
@@ -303,7 +308,26 @@ pub struct PathSnapshot {
     pub approvals: Vec<PathApprovalView>,
     #[serde(default)]
     pub plugins: Vec<PluginRegistration>,
+    #[serde(default)]
+    pub branches: Vec<Branch>,
+    #[serde(default)]
+    pub stage_layout: StageLayoutRef,
+    #[serde(default)]
+    pub file_rollback_files: Vec<FileRollbackFileRow>,
+    #[serde(default)]
+    pub usage: Option<PathUsage>,
 }
+
+/// Context usage carried by a path snapshot so a reload shows the same figure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathUsage {
+    pub used: u64,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+/// Run ids kept after a terminal state so a late delta cannot revive the run.
+const TERMINAL_RUNS_KEPT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathRunView {
@@ -336,7 +360,7 @@ pub struct PluginRegistration {
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
-    pub views: Vec<ViewSpec>,
+    pub views: Vec<PluginView>,
     #[serde(default)]
     pub tier: PluginTier,
     #[serde(default)]
@@ -519,6 +543,47 @@ pub enum ClientIntent {
         call_node_id: i64,
         op_id: String,
     },
+    SetStageLayout {
+        session_uid: String,
+        branch_id: String,
+        layout: StageLayoutRef,
+        op_id: String,
+    },
+    FetchCompareSnapshot {
+        session_uid: String,
+        branch_id: String,
+    },
+    RollbackPreflight {
+        session_uid: String,
+        branch_id: String,
+        anchor: Option<i64>,
+        tip: i64,
+    },
+    RollbackUndoPreflight {
+        session_uid: String,
+        branch_id: String,
+        record: i64,
+    },
+    RollbackDiff {
+        session_uid: String,
+        branch_id: String,
+        plan_id: String,
+        path: String,
+        from: FileRollbackVersion,
+        to: FileRollbackVersion,
+    },
+    FileRollback {
+        session_uid: String,
+        branch_id: String,
+        plan_id: String,
+        plan_fp: String,
+        choices: Vec<FileRollbackSelection>,
+        op_id: String,
+    },
+    DownloadBlob {
+        hash: String,
+        file_name: String,
+    },
 }
 
 /// Core client state machine synchronizing causal tree, runs, execs, and UI slots.
@@ -563,6 +628,14 @@ pub struct ClientState {
     pub pending_trust_op: Option<(String, String, String)>,
     pub last_trust_error: Option<(String, String, String)>,
     pub pending_reload_ops: BTreeMap<String, (String, String)>,
+    pub stage_layout_saved: StageLayoutRef,
+    pub rollback_rows: BTreeMap<i64, Vec<FileRollbackFileRow>>,
+    pub compare_shared: Option<(i64, usize)>,
+    pub card_menu_open: Option<i64>,
+    pub rollback_checking: Option<i64>,
+    pub rollback_save_open: BTreeSet<i64>,
+    pub clock_offset_ms: i64,
+    pub terminal_runs: BTreeSet<i64>,
     op_prefix: String,
     next_op_counter: u64,
     next_branch_counter: u64,
@@ -632,6 +705,14 @@ impl ClientState {
             pending_trust_op: None,
             last_trust_error: None,
             pending_reload_ops: BTreeMap::new(),
+            stage_layout_saved: StageLayoutRef::default(),
+            rollback_rows: BTreeMap::new(),
+            compare_shared: None,
+            card_menu_open: None,
+            rollback_checking: None,
+            rollback_save_open: BTreeSet::new(),
+            clock_offset_ms: 0,
+            terminal_runs: BTreeSet::new(),
             op_prefix: default_op_prefix(),
             next_op_counter: 1,
             next_branch_counter: 1,
@@ -682,6 +763,7 @@ impl ClientState {
         if switching_session {
             self.trusted_hashes.clear();
             self.prompted_trust_keys.clear();
+            self.terminal_runs.clear();
         }
         self.session = Some(snap.session);
         self.branches = snap
@@ -716,6 +798,11 @@ impl ClientState {
         self.pending_trust_op = None;
         self.last_trust_error = None;
         self.pending_reload_ops.clear();
+        self.rollback_rows.clear();
+        self.compare_shared = None;
+        self.card_menu_open = None;
+        self.rollback_checking = None;
+        self.rollback_save_open.clear();
 
         for node in snap.nodes {
             self.ingest_node_metadata(&node);
@@ -765,21 +852,30 @@ impl ClientState {
             );
         }
         self.remove_plugin_views(&plugin.plugin_id);
-        for spec in &plugin.views {
-            if let Err(err) = validate_view_spec(spec) {
+        for view in &plugin.views {
+            let invalid = match validate_view_title(&view.title) {
+                Err(code) => Some((
+                    code.to_owned(),
+                    format!("view {} has an invalid title", view.id),
+                )),
+                Ok(()) => validate_view_spec(&view.spec)
+                    .err()
+                    .map(|err| ("invalid_view_spec".to_owned(), err.to_string())),
+            };
+            if let Some((code, message)) = invalid {
                 self.boundary.record_failure(
                     &plugin.plugin_id,
                     &plugin.content_hash,
                     SlotDiagnostic {
                         stage: "validate".to_owned(),
-                        code: "invalid_view_spec".to_owned(),
-                        message: err.to_string(),
+                        code,
+                        message,
                         pointer: None,
                     },
                 );
                 continue;
             }
-            let slot_key = slot_storage_key(&spec.slot);
+            let slot_key = slot_storage_key(&view.spec.slot);
             self.plugin_views
                 .entry(slot_key)
                 .or_default()
@@ -787,7 +883,9 @@ impl ClientState {
                     plugin_id: plugin.plugin_id.clone(),
                     content_hash: plugin.content_hash.clone(),
                     origin: plugin.origin,
-                    spec: spec.clone(),
+                    view_id: view.id.clone(),
+                    title: view.title.clone(),
+                    spec: view.spec.clone(),
                 });
         }
         self.plugin_registrations
@@ -846,6 +944,25 @@ impl ClientState {
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
         let session_uid = snap.addr.session.clone();
         let branch_id = snap.addr.branch.clone();
+        let listed = snap.branches.iter().find(|b| b.id == branch_id);
+        let active = Branch {
+            session_uid: session_uid.clone(),
+            id: branch_id.clone(),
+            name: listed.map_or_else(|| branch_id.clone(), |b| b.name.clone()),
+            head_node_id: snap.head,
+            rev: snap.rev,
+            updated_ms: listed.map_or(0, |b| b.updated_ms),
+        };
+        let mut branches: Vec<Branch> = snap
+            .branches
+            .iter()
+            .filter(|b| b.id != branch_id)
+            .cloned()
+            .collect();
+        branches.insert(0, active);
+        let stage_layout = snap.stage_layout;
+        let rollback_files = snap.file_rollback_files;
+        let usage = snap.usage;
         self.load_snapshot(SessionSnapshot {
             session: SessionMeta {
                 uid: session_uid.clone(),
@@ -855,14 +972,7 @@ impl ClientState {
                 created_ms: 0,
                 archived: false,
             },
-            branches: vec![Branch {
-                session_uid,
-                id: branch_id.clone(),
-                name: branch_id.clone(),
-                head_node_id: snap.head,
-                rev: snap.rev,
-                updated_ms: 0,
-            }],
+            branches,
             nodes: snap.nodes,
             execs: Vec::new(),
             last_seq: u64::try_from(snap.last_seq).unwrap_or(0),
@@ -870,6 +980,11 @@ impl ClientState {
             plugins: snap.plugins,
             models: Vec::new(),
         });
+        self.stage_layout_saved = stage_layout;
+        self.usage = usage.map(|u| (u.used, u.size));
+        for row in rollback_files {
+            self.rollback_rows.entry(row.node_id).or_default().push(row);
+        }
         if let Some(run) = snap.run {
             let phase = match run.status.as_str() {
                 "running" => RunPhase::Running,
@@ -880,6 +995,9 @@ impl ClientState {
                 "fenced" => RunPhase::Fenced,
                 _ => RunPhase::Done,
             };
+            if !matches!(phase, RunPhase::Running | RunPhase::Parked) {
+                self.mark_run_terminal(run.id);
+            }
             if matches!(phase, RunPhase::Running | RunPhase::Parked) {
                 self.active_runs.insert(
                     branch_id,
@@ -974,7 +1092,7 @@ impl ClientState {
                 epoch,
                 delta,
             } => {
-                if !self.matches_session(&session_uid) {
+                if !self.matches_session(&session_uid) || self.terminal_runs.contains(&run_id) {
                     return;
                 }
                 let run = self.ensure_run_epoch(&branch_id, run_id, epoch);
@@ -990,7 +1108,7 @@ impl ClientState {
                 epoch,
                 delta,
             } => {
-                if !self.matches_session(&session_uid) {
+                if !self.matches_session(&session_uid) || self.terminal_runs.contains(&run_id) {
                     return;
                 }
                 let run = self.ensure_run_epoch(&branch_id, run_id, epoch);
@@ -1090,6 +1208,14 @@ impl ClientState {
                     self.apply_plugin_reload_patch(&plugin_id, &value, 0);
                     return;
                 }
+                if scope == "stage_layout" {
+                    if key.as_deref() == Some("saved")
+                        && let Ok(layout) = serde_json::from_value::<StageLayoutRef>(value)
+                    {
+                        self.stage_layout_saved = layout;
+                    }
+                    return;
+                }
                 self.plugin_docs
                     .insert((scope, plugin_id, branch_id, key), value);
             }
@@ -1108,6 +1234,13 @@ impl ClientState {
             } => {
                 if !self.matches_session(&session_uid) {
                     return;
+                }
+                let terminal = !matches!(phase, RunPhase::Running | RunPhase::Parked);
+                if !terminal && self.terminal_runs.contains(&run_id) {
+                    return;
+                }
+                if terminal {
+                    self.mark_run_terminal(run_id);
                 }
                 if let Some(active) = self.ensure_run_epoch(&branch_id, run_id, epoch) {
                     active.phase = phase;
@@ -1288,7 +1421,17 @@ impl ClientState {
                     );
                 }
             }
-            ServerEvent::FileRollbackSettled { .. } => {}
+            ServerEvent::FileRollbackSettled {
+                session_uid,
+                branch_id: _,
+                node_id,
+                outcomes,
+            } => {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                self.apply_rollback_outcomes(node_id, &outcomes);
+            }
             ServerEvent::Error {
                 code,
                 message,
@@ -1784,13 +1927,143 @@ impl ClientState {
         self.builtins.tool_actions(tool_name)
     }
 
+    /// Notes one failed instance in the open render pass (section 8.3.1 counting).
     pub fn record_slot_failure(
         &mut self,
         plugin_id: &str,
         content_hash: &str,
         diag: SlotDiagnostic,
     ) {
-        self.boundary.record_failure(plugin_id, content_hash, diag);
+        self.boundary.note_failure(plugin_id, content_hash, diag);
+    }
+
+    /// Remembers a run that reached a terminal state. Late volatile deltas for it are dropped.
+    pub fn mark_run_terminal(&mut self, run_id: i64) {
+        self.terminal_runs.insert(run_id);
+        while self.terminal_runs.len() > TERMINAL_RUNS_KEPT {
+            let Some(oldest) = self.terminal_runs.iter().next().copied() else {
+                break;
+            };
+            self.terminal_runs.remove(&oldest);
+        }
+    }
+
+    /// Notes one evaluated instance in the open render pass.
+    pub fn note_slot_evaluated(&mut self, plugin_id: &str, content_hash: &str) {
+        self.boundary.note_evaluated(plugin_id, content_hash);
+    }
+
+    /// Merges kernel outcomes into the projected rows of one rollback record.
+    pub fn apply_rollback_outcomes(&mut self, node_id: i64, outcomes: &[FileRollbackOutcomeEntry]) {
+        let rows = self.rollback_rows.entry(node_id).or_default();
+        for entry in outcomes {
+            let state = if entry.outcome == FileRollbackOutcome::Pending {
+                FileRollbackFileState::Intent
+            } else {
+                FileRollbackFileState::Done
+            };
+            if let Some(row) = rows.iter_mut().find(|r| r.path == entry.path) {
+                row.state = state;
+                row.outcome = Some(entry.outcome);
+                if entry.saved_blob_hash.is_some() {
+                    row.saved_blob_hash = entry.saved_blob_hash.clone();
+                }
+                row.error = entry.error.clone();
+            } else {
+                rows.push(FileRollbackFileRow {
+                    node_id,
+                    path: entry.path.clone(),
+                    state,
+                    outcome: Some(entry.outcome),
+                    saved_blob_hash: entry.saved_blob_hash.clone(),
+                    error: entry.error.clone(),
+                });
+            }
+        }
+    }
+
+    /// Parses the immutable metadata of a rollback record node.
+    pub fn rollback_meta(&self, node_id: i64) -> Option<FileRollbackMeta> {
+        let node = self.nodes.get(&node_id)?;
+        if node.kind != NodeKind::FileRollback {
+            return None;
+        }
+        serde_json::from_value(node.meta.clone()?).ok()
+    }
+
+    /// Maps each step on the active path that a rollback record covers to that record.
+    pub fn rolled_back_steps(&self) -> BTreeMap<i64, i64> {
+        let path = self.active_branch_path();
+        let mut out = BTreeMap::new();
+        for node in &path {
+            if node.kind != NodeKind::FileRollback {
+                continue;
+            }
+            let Some(meta) = self.rollback_meta(node.id) else {
+                continue;
+            };
+            let start = meta
+                .range
+                .anchor_node_id
+                .and_then(|a| path.iter().position(|n| n.id == a))
+                .map_or(0, |p| p + 1);
+            let Some(end) = path.iter().position(|n| n.id == meta.range.tip_node_id) else {
+                continue;
+            };
+            for step in path.iter().take(end + 1).skip(start) {
+                out.insert(step.id, node.id);
+            }
+        }
+        out
+    }
+
+    /// Step number of a node on the active path, counting from 1.
+    pub fn step_index(&self, node_id: i64) -> Option<u64> {
+        self.active_branch_path()
+            .iter()
+            .filter(|n| n.kind != NodeKind::System)
+            .position(|n| n.id == node_id)
+            .map(|p| p as u64 + 1)
+    }
+
+    /// Whether rolling back to before `node_id` would touch a file: an `fs_write` call sits on the
+    /// active path from that node to the head.
+    pub fn range_has_fs_write(&self, node_id: i64) -> bool {
+        let path = self.active_branch_path();
+        let Some(pos) = path.iter().position(|n| n.id == node_id) else {
+            return false;
+        };
+        path.iter().skip(pos).any(|n| {
+            n.kind == NodeKind::ToolCall
+                && self
+                    .execs
+                    .get(&n.id)
+                    .is_some_and(|e| e.record.class == ExecClass::FsWrite)
+        })
+    }
+
+    /// Distinct files that `fs_write` calls after `node_id` up to `tip` changed.
+    pub fn files_changed_between(&self, node_id: i64, tip: i64) -> usize {
+        let path = self.path_to_node(tip);
+        let Some(pos) = path.iter().position(|n| n.id == node_id) else {
+            return 0;
+        };
+        let files: BTreeSet<String> = path
+            .iter()
+            .skip(pos + 1)
+            .filter(|n| n.kind == NodeKind::ToolCall)
+            .filter_map(|n| self.execs.get(&n.id))
+            .filter(|e| e.record.class == ExecClass::FsWrite)
+            .filter_map(|e| e.record.file_path.clone())
+            .collect();
+        files.len()
+    }
+
+    /// Whether any run of this workspace is running or parked, so a rollback must wait.
+    pub fn run_blocks_rollback(&self) -> bool {
+        self.active_runs
+            .values()
+            .any(|r| matches!(r.phase, RunPhase::Running | RunPhase::Parked))
     }
 
     fn matches_session(&self, session_uid: &str) -> bool {
@@ -2339,6 +2612,7 @@ pub fn format_fingerprint_16(hex: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vf_harness_proto::view::ViewSpec;
 
     fn sample_node(id: i64, parent_id: Option<i64>, kind: NodeKind, body: &str) -> Node {
         Node {
@@ -2545,7 +2819,11 @@ mod tests {
                 content_hash: "abc1234".to_owned(),
                 origin: Origin::Project,
                 disabled: false,
-                views: vec![invalid_spec],
+                views: vec![vf_harness_proto::view::PluginView {
+                    id: "invalid-spec".to_owned(),
+                    title: "Test view".to_owned(),
+                    spec: invalid_spec,
+                }],
                 ..PluginRegistration::default()
             }],
             models: Vec::new(),
@@ -2660,6 +2938,10 @@ mod tests {
             }),
             approvals: Vec::new(),
             plugins: Vec::new(),
+            branches: Vec::new(),
+            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(),
+            usage: None,
         });
         assert_eq!(
             st.active_runs.get("main").map(|r| r.phase),
@@ -2859,6 +3141,10 @@ mod tests {
             run: None,
             approvals: Vec::new(),
             plugins: Vec::new(),
+            branches: Vec::new(),
+            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(),
+            usage: None,
         });
 
         st.apply_server_event(ServerEventEnvelope {
@@ -3023,14 +3309,18 @@ mod tests {
             run: None,
             approvals: Vec::new(),
             plugins: Vec::new(),
+            branches: Vec::new(),
+            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(),
+            usage: None,
         });
 
-        let view_json = json!({
+        let view_json = json!({"id": "bar", "title": "Bar", "spec": {
             "version": 1,
             "slot": { "slot": "topbar_items" },
             "local": {},
             "root": { "kind": "text", "value": "Plugin item" }
-        });
+        }});
         st.apply_server_event(ServerEventEnvelope {
             seq: 2,
             event: ServerEvent::DocPatch {

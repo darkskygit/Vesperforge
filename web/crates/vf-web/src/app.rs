@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vf_gpui::anchor::DomAnchor;
 use vf_gpui::boundary::PluginHealthState;
 use vf_gpui::input::{
-    CursorKind, HostAction, KeyChord, KeyContext, KeyRouteResult, KeyRouter, ReservedAction, hit_test,
+    CursorKind, HostAction, KeyChord, KeyContext, KeyRouteResult, KeyRouter, ReservedAction,
+    hit_test,
 };
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, SceneBuilder, SceneFrame};
@@ -13,8 +17,13 @@ use vf_harness_proto::events::{
     ActionRequest, ActionResponse, ApprovalDecision, RunPhase, ServerEventEnvelope,
 };
 use vf_harness_proto::expr::{EvalBudget, EvalContext, eval_expr};
+use vf_harness_proto::layout::{BuiltinStageLayout, StageLayoutRef};
+use vf_harness_proto::rollback::{
+    FileRollbackBlocked, FileRollbackChoice, FileRollbackDiff, FileRollbackOutcome,
+    FileRollbackPlan, FileRollbackResult, FileRollbackVersion,
+};
 use vf_harness_proto::tree::NodeKind;
-use vf_harness_proto::view::{Tone, ViewAction};
+use vf_harness_proto::view::{Tone, ViewAction, ViewNode, ViewSlot, ViewSpec};
 
 use crate::composer::{
     AttachmentUploadState, ComposerKeyOutcome, ComposerState, DraftAttachment, render_composer,
@@ -24,13 +33,29 @@ use crate::dialogs::{
     handle_dialog_key, render_security_dialog, trigger_approve_action, trigger_safe_action,
 };
 use crate::ring0::{render_health_popover, render_reload_strip, render_ring0_bar};
+use crate::rollback::{
+    DiffLoad, DiffTab, RollbackDialog, RollbackFocus, RollbackKeyOutcome, RollbackPhase,
+    RollbackRequest, render_rollback,
+};
+use crate::slot_panels::{
+    self, PanelMenu, PanelTab, SlotPanelsState, StripInfo, TabFit, panel_tabs,
+    render_fallback_strip, render_panel_header, render_panel_menu,
+};
+use crate::stage_layout::{
+    CHAT_TAB, DeferredLayoutOp, GalleryFocus, GalleryState, HostSlot, PreviewState,
+    ResolvedTemplate, STAGE_TRANSITION_MS, StageDivider, StageFallback, StageSolve, StripFocus,
+    can_preview, drag_divider, find_template, gallery_templates, render_fold_tabs, render_gallery,
+    render_layout_chip, render_preview_strip, resolve_effective, solve_stage, stage_panes,
+};
 use crate::state::{
     AttachmentBlobRef, ClientIntent, ClientState, PathSnapshot, SandboxDecisionState,
     SandboxUiDetails, SessionSnapshot, ToastMessage, abbreviate_home, grant_allows_elevation,
 };
-use crate::transcript::{CardFocusItem, render_transcript};
+use crate::transcript::{CardFocusItem, render_inspector_card, render_transcript};
 use crate::tree_nav::{TreeNavState, render_tree_nav};
-use crate::view_renderer::{ViewButtonAction, ViewRenderEnv, merge_local_defaults, render_view_spec};
+use crate::view_renderer::{
+    ViewButtonAction, ViewRenderEnv, merge_local_defaults, render_view_spec,
+};
 
 /// Attachment metadata forwarded from browser paste or drag-and-drop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +75,10 @@ pub enum UiEvent {
         y: f32,
     },
     PointerDown {
+        x: f32,
+        y: f32,
+    },
+    PointerUp {
         x: f32,
         y: f32,
     },
@@ -132,6 +161,51 @@ pub struct RenderedAppFrame {
     pub next_timer_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_announcement: Option<String>,
+    /// Clip rect of the composer while a layout transition animates (section 14.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer_clip: Option<Rect>,
+    /// Reads the shell runs without a user event: compare snapshots and rollback compares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intents: Vec<ClientIntent>,
+}
+
+/// Toast with one action, shown for a limited time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UndoToast {
+    pub text: String,
+    pub action_label: String,
+    pub action: String,
+    pub payload: String,
+    pub until_ms: u64,
+    pub tone: Tone,
+}
+
+/// A rollback preflight in flight.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingPreflight {
+    pub session_uid: String,
+    pub branch_id: String,
+    pub request: RollbackRequest,
+    pub node_id: Option<i64>,
+    pub started_ms: u64,
+    pub return_focus: Option<i64>,
+}
+
+/// Read only state of `Host(CompareTranscript)` (section 14.6).
+#[derive(Clone, Debug, Default)]
+pub struct CompareView {
+    pub branch_id: Option<String>,
+    pub state: Option<ClientState>,
+    pub scroll: VirtualListState,
+    pub loading: Option<String>,
+    pub menu_open: bool,
+    pub focused_node: Option<i64>,
+    pub has_focus: bool,
+    pub ahead: usize,
+    pub behind: usize,
+    pub metrics: Vec<VirtualItemMetrics>,
+    pub viewport_h: f32,
+    pub error: Option<String>,
 }
 
 /// Panel visibility and narrow-viewport drawer flags.
@@ -181,6 +255,34 @@ pub struct VfWebApp {
     pub capsule_pulse_until_ms: Option<u64>,
     pub last_capsule_severity: Option<PluginHealthState>,
     pub live_announcement: Option<String>,
+    pub gallery: Option<GalleryState>,
+    pub preview: Option<PreviewState>,
+    pub deferred_layout: Option<DeferredLayoutOp>,
+    pub stage_tab: String,
+    pub stage_tab_focused: bool,
+    pub pane_overrides: BTreeMap<String, f32>,
+    pub drag: Option<StageDivider>,
+    pub stage_failed: Option<(String, String)>,
+    pub compare: CompareView,
+    pub panels_state: SlotPanelsState,
+    pub rollback: Option<RollbackDialog>,
+    pub rollback_pending: Option<PendingPreflight>,
+    pub rollback_retry: Option<PendingPreflight>,
+    pub rollback_queued: Option<(FileRollbackPlan, RollbackRequest, Option<i64>)>,
+    pub undo_toast: Option<UndoToast>,
+    pub local_clock_ms: u64,
+    pub layout_chip_hovered: bool,
+    reset_op: Option<(String, StageLayoutRef)>,
+    layout_signature: Option<String>,
+    host_rects: BTreeMap<HostSlot, Rect>,
+    transition: Option<(u64, BTreeMap<HostSlot, Rect>)>,
+    composer_clip: Option<Rect>,
+    frame_template: (ResolvedTemplate, Option<StageFallback>),
+    frame_tree_in_stage: bool,
+    frame_intents: Vec<ClientIntent>,
+    frame_panel_menus: Vec<(String, PanelMenu, Rect, Vec<PanelTab>, TabFit)>,
+    last_stage_solve: Option<StageSolve>,
+    needs_rerender: bool,
     last_frame: Option<SceneFrame>,
     last_actions: Vec<ViewButtonAction>,
     last_viewport: (f32, f32, f32),
@@ -215,6 +317,34 @@ impl VfWebApp {
             capsule_pulse_until_ms: None,
             last_capsule_severity: None,
             live_announcement: None,
+            gallery: None,
+            preview: None,
+            deferred_layout: None,
+            stage_tab: CHAT_TAB.to_owned(),
+            stage_tab_focused: false,
+            pane_overrides: BTreeMap::new(),
+            drag: None,
+            stage_failed: None,
+            compare: CompareView::default(),
+            panels_state: SlotPanelsState::default(),
+            rollback: None,
+            rollback_pending: None,
+            rollback_retry: None,
+            rollback_queued: None,
+            undo_toast: None,
+            local_clock_ms: 0,
+            layout_chip_hovered: false,
+            reset_op: None,
+            layout_signature: None,
+            host_rects: BTreeMap::new(),
+            transition: None,
+            composer_clip: None,
+            frame_template: (ResolvedTemplate::builtin(BuiltinStageLayout::Default), None),
+            frame_tree_in_stage: false,
+            frame_intents: Vec::new(),
+            frame_panel_menus: Vec::new(),
+            last_stage_solve: None,
+            needs_rerender: false,
             last_frame: None,
             last_actions: Vec::new(),
             last_viewport: (1280.0, 800.0, 1.0),
@@ -237,6 +367,7 @@ impl VfWebApp {
     }
 
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
+        let before = self.snapshot_marks();
         if !snap.models.is_empty() {
             self.composer.available_models = snap.models.clone();
             if let Some(first) = snap.models.first() {
@@ -252,9 +383,11 @@ impl VfWebApp {
         self.last_capsule_severity = self.state.boundary.highest_state();
         self.capsule_pulse_until_ms = None;
         self.enqueue_pending_trust_if_idle();
+        self.settle_phase_two_after_load(before);
     }
 
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
+        let before = self.snapshot_marks();
         self.state.load_path_snapshot(snap);
         self.tree_nav.selected_node_id = self.state.active_branch().and_then(|b| b.head_node_id);
         self.dialogs = SecurityDialogQueue::new();
@@ -264,9 +397,74 @@ impl VfWebApp {
         self.last_capsule_severity = self.state.boundary.highest_state();
         self.capsule_pulse_until_ms = None;
         self.enqueue_pending_trust_if_idle();
+        self.settle_phase_two_after_load(before);
+    }
+
+    /// Session, branch and saved layout before a snapshot replaces them.
+    fn snapshot_marks(&self) -> (Option<String>, Option<String>, StageLayoutRef) {
+        (
+            self.state.session.as_ref().map(|s| s.uid.clone()),
+            self.state.active_branch_id().map(ToOwned::to_owned),
+            self.state.stage_layout_saved.clone(),
+        )
+    }
+
+    /// Drops the phase 2 state a new snapshot makes stale. Rollback reviews, preflights, the
+    /// gallery and a pending reset belong to the path they were opened on. A session switch or
+    /// Safe mode also ends the preview and the window fallback (section 14.4).
+    fn settle_phase_two_after_load(
+        &mut self,
+        before: (Option<String>, Option<String>, StageLayoutRef),
+    ) {
+        let (prev_session, prev_branch, prev_saved) = before;
+        let session = self.state.session.as_ref().map(|s| s.uid.clone());
+        let branch = self.state.active_branch_id().map(ToOwned::to_owned);
+        self.rollback = None;
+        self.rollback_pending = None;
+        self.rollback_retry = None;
+        self.rollback_queued = None;
+        self.gallery = None;
+        self.reset_op = None;
+        self.deferred_layout = None;
+        self.drag = None;
+        self.state.rollback_checking = None;
+        let session_changed = prev_session != session;
+        if session_changed || self.state.safe_mode {
+            self.preview = None;
+            self.stage_failed = None;
+            self.stage_tab = CHAT_TAB.to_owned();
+        }
+        if session_changed {
+            self.compare = CompareView::default();
+        } else if prev_branch != branch {
+            if self.compare.branch_id == branch {
+                self.compare.branch_id = None;
+            }
+            self.compare.state = None;
+            self.compare.loading = None;
+            self.compare.error = None;
+            self.compare.scroll = VirtualListState::new();
+        }
+        self.apply_saved_layout_panels(&prev_saved);
+    }
+
+    /// A saved `focused` layout starts with the three panels closed (section 14.1).
+    fn apply_saved_layout_panels(&mut self, prev_saved: &StageLayoutRef) {
+        let focused = StageLayoutRef::Builtin {
+            template_id: BuiltinStageLayout::Focused,
+        };
+        if self.preview.is_none()
+            && self.state.stage_layout_saved == focused
+            && *prev_saved != focused
+        {
+            self.panels.sidebar_left = false;
+            self.panels.sidebar_right = false;
+            self.panels.panel_bottom = false;
+        }
     }
 
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
+        let prev_saved = self.state.stage_layout_saved.clone();
         let removed_trust_plugin = match &env.event {
             vf_harness_proto::events::ServerEvent::DocPatch {
                 session_uid,
@@ -311,15 +509,14 @@ impl VfWebApp {
         if is_trust_patch {
             self.enqueue_pending_trust_if_idle();
         }
+        if self.state.stage_layout_saved != prev_saved {
+            self.apply_saved_layout_panels(&prev_saved);
+        }
         self.sync_health_cues();
     }
 
     fn enqueue_pending_trust_if_idle(&mut self) {
-        let sid = self
-            .state
-            .session
-            .as_ref()
-            .map_or("", |s| s.uid.as_str());
+        let sid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
         let bid = self.state.active_branch_id().unwrap_or("main");
         let draft = self.composer.draft_for(sid, bid);
         let composer_busy = self.composer.focused && !draft.text.trim().is_empty();
@@ -329,7 +526,12 @@ impl VfWebApp {
             .values()
             .any(|r| r.phase == RunPhase::Running);
         if !composer_busy && !run_active {
-            let pending: Vec<_> = self.state.pending_trust_requests.values().cloned().collect();
+            let pending: Vec<_> = self
+                .state
+                .pending_trust_requests
+                .values()
+                .cloned()
+                .collect();
             for req in pending {
                 let key = (req.plugin_id.clone(), req.content_hash.clone());
                 if self.state.prompted_trust_keys.insert(key) {
@@ -386,12 +588,17 @@ impl VfWebApp {
             self.composer.finish_pending_send(op_id);
             return;
         }
-        self.composer.fail_pending_send(op_id, retry_same_op);
+        let restored = self.composer.fail_pending_send(op_id, retry_same_op);
         let err_text = message
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .unwrap_or("Request failed")
             .to_owned();
+        let err_text = if restored {
+            err_text
+        } else {
+            format!("{err_text}. The message is kept and returns after you send the current draft.")
+        };
         self.state.toast = Some(ToastMessage {
             text: err_text,
             tone: Tone::Danger,
@@ -426,7 +633,11 @@ impl VfWebApp {
             {
                 let msg = match sev {
                     PluginHealthState::BreakerOpen => {
-                        format!("{} isolated after {} failures", rec.plugin_id, rec.strikes.max(3))
+                        format!(
+                            "{} isolated after {} failures",
+                            rec.plugin_id,
+                            rec.strikes.max(3)
+                        )
                     }
                     PluginHealthState::NeedsTrust => format!("{} needs trust", rec.plugin_id),
                     PluginHealthState::RolledBack => format!("{} reload failed", rec.plugin_id),
@@ -451,13 +662,41 @@ impl VfWebApp {
         let vw = viewport_w.max(320.0);
         let vh = viewport_h.max(240.0);
         self.last_viewport = (vw, vh, dpr);
+        self.state.boundary.begin_pass();
+        self.needs_rerender = false;
+        self.activate_queued_rollback();
+        self.state.rollback_checking = self.rollback_pending.as_ref().and_then(|p| {
+            (self.now_ms.saturating_sub(p.started_ms) >= 300)
+                .then_some(p.node_id)
+                .flatten()
+        });
+        if self
+            .undo_toast
+            .as_ref()
+            .is_some_and(|t| self.now_ms >= t.until_ms)
+        {
+            self.undo_toast = None;
+        }
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|(start, _)| self.now_ms.saturating_sub(*start) >= STAGE_TRANSITION_MS)
+        {
+            self.transition = None;
+        }
+        self.frame_template = self.effective_template();
+        self.frame_tree_in_stage = stage_panes(&self.frame_template.0)
+            .0
+            .iter()
+            .any(|p| p.name == "tree");
 
         let geom = self.theme.geometry().clone();
         let u = geom.space_unit;
         let bar_h = geom.ring0_bar_height;
         let status_h = 24.0;
         let bottom_h = if self.panels.panel_bottom {
-            geom.panel_bottom_height.clamp(120.0, (0.6 * (vh - bar_h)).max(120.0))
+            geom.panel_bottom_height
+                .clamp(120.0, (0.6 * (vh - bar_h)).max(120.0))
         } else {
             0.0
         };
@@ -473,12 +712,23 @@ impl VfWebApp {
             self.capsule_pulse_until_ms = None;
         }
 
+        let right_has_tabs = !panel_tabs(
+            "sidebar.right",
+            &self.state,
+            &self.panel_host_tabs("sidebar.right"),
+            &self.panels_state.hidden,
+        )
+        .is_empty()
+            || self.panels_state.opened_empty.contains("sidebar.right");
         let left_docked = self.panels.sidebar_left && vw >= 860.0;
-        let right_docked = self.panels.sidebar_right && vw >= 1180.0;
-        let security_dialog_open = self.dialogs.is_open() || self.approval_dialog_open;
+        let right_docked = self.panels.sidebar_right && right_has_tabs && vw >= 1180.0;
+        let rollback_open = self.rollback.is_some();
+        let security_dialog_open =
+            self.dialogs.is_open() || self.approval_dialog_open || rollback_open;
         let popover_open = self.health_popover_open && !security_dialog_open;
         let popover_inert = !security_dialog_open
             && (popover_open
+                || self.gallery.is_some()
                 || (!left_docked && self.panels.drawer_left_open)
                 || (!right_docked && self.panels.drawer_right_open));
         let overlay_obscuring = security_dialog_open || popover_inert;
@@ -501,6 +751,7 @@ impl VfWebApp {
         let mut scene = SceneBuilder::new(vw, vh, dpr);
         scene.set_cursor(self.current_cursor);
         let mut actions = Vec::new();
+        self.frame_panel_menus.clear();
 
         scene.fill_rect(
             Rect::new(0.0, 0.0, vw, vh),
@@ -509,8 +760,10 @@ impl VfWebApp {
         );
 
         if left_docked {
-            self.render_sidebar_left(
+            self.render_panel_slot(
+                "sidebar.left",
                 Rect::new(0.0, body_y, left_w, body_h),
+                false,
                 security_dialog_open,
                 popover_inert,
                 &mut actions,
@@ -529,8 +782,10 @@ impl VfWebApp {
 
         if right_docked {
             let right_rect = Rect::new(stage_x + stage_w, body_y, right_w, body_h);
-            self.render_sidebar_right(
+            self.render_panel_slot(
+                "sidebar.right",
                 right_rect,
+                false,
                 security_dialog_open,
                 popover_inert,
                 &mut actions,
@@ -540,8 +795,10 @@ impl VfWebApp {
 
         if bottom_h > 0.0 {
             let panel_rect = Rect::new(0.0, body_y + body_h, vw, bottom_h);
-            self.render_bottom_panel(
+            self.render_panel_slot(
+                "panel.bottom",
                 panel_rect,
+                false,
                 security_dialog_open,
                 popover_inert,
                 &mut actions,
@@ -563,22 +820,31 @@ impl VfWebApp {
                 self.theme.color(self.mode, "overlay"),
                 0.0,
             );
-            self.render_sidebar_left(
-                Rect::new(0.0, bar_h, geom.sidebar_left_width.min(vw * 0.8), vh - bar_h),
+            self.render_panel_slot(
+                "sidebar.left",
+                Rect::new(
+                    0.0,
+                    bar_h,
+                    geom.sidebar_left_width.min(vw - 48.0),
+                    vh - bar_h,
+                ),
+                true,
                 security_dialog_open,
                 popover_inert,
                 &mut actions,
                 &mut scene,
             );
         } else if !right_docked && self.panels.drawer_right_open {
-            let dw = geom.sidebar_right_width.min(vw * 0.85);
+            let dw = geom.sidebar_right_width.min(vw - 48.0);
             scene.fill_rect(
                 Rect::new(0.0, bar_h, vw, vh - bar_h),
                 self.theme.color(self.mode, "overlay"),
                 0.0,
             );
-            self.render_sidebar_right(
+            self.render_panel_slot(
+                "sidebar.right",
                 Rect::new(vw - dw, bar_h, dw, vh - bar_h),
+                true,
                 security_dialog_open,
                 popover_inert,
                 &mut actions,
@@ -586,9 +852,24 @@ impl VfWebApp {
             );
         }
 
+        for (slot, menu, header, tabs, fit) in std::mem::take(&mut self.frame_panel_menus) {
+            render_panel_menu(
+                &slot,
+                menu,
+                header,
+                &tabs,
+                &fit,
+                &mut self.panels_state,
+                &self.theme,
+                self.mode,
+                &mut scene,
+            );
+        }
+
         if let Some(toast) = &self.state.toast {
             let xs = type_metrics(geom.text_base, TypeStep::Xs);
-            let tw = (self.measurer.measure_width(&toast.text, xs.size, false) + 6.0 * u).min(vw - 32.0);
+            let tw =
+                (self.measurer.measure_width(&toast.text, xs.size, false) + 6.0 * u).min(vw - 32.0);
             let trect = Rect::new(
                 stage_x + ((stage_w - tw) * 0.5).max(8.0),
                 vh - status_h - 34.0,
@@ -616,6 +897,58 @@ impl VfWebApp {
                 Some((tw - 6.0 * u).max(0.0)),
             );
         }
+        if let Some(toast) = &self.undo_toast {
+            let sm = type_metrics(geom.text_base, TypeStep::Sm);
+            let text_w = self.measurer.measure_width(&toast.text, sm.size, false);
+            let act_w = self
+                .measurer
+                .measure_width(&toast.action_label, sm.size, false)
+                + 4.0 * u;
+            let tw = (text_w + act_w + 8.0 * u).min(vw - 32.0);
+            let y = vh
+                - status_h
+                - if self.state.toast.is_some() {
+                    66.0
+                } else {
+                    38.0
+                };
+            let trect = Rect::new(stage_x + ((stage_w - tw) * 0.5).max(8.0), y, tw, 28.0);
+            scene.fill_rect(trect, self.theme.color(self.mode, "popover"), 14.0);
+            scene.stroke_rect(
+                trect,
+                self.theme.tone_color(self.mode, Some(toast.tone)),
+                1.0,
+                14.0,
+                false,
+            );
+            crate::ui::label(
+                &mut scene,
+                trect.x + 3.0 * u,
+                trect.y + 5.0,
+                toast.text.clone(),
+                self.theme.color(self.mode, "popover-foreground"),
+                sm,
+                FontWeight::Regular,
+                (tw - act_w - 6.0 * u).max(0.0),
+            );
+            let act = Rect::new(
+                trect.x + trect.w - act_w - 2.0 * u,
+                trect.y + 2.0,
+                act_w,
+                24.0,
+            );
+            crate::ui::label(
+                &mut scene,
+                act.x + 2.0 * u,
+                act.y + 3.0,
+                toast.action_label.clone(),
+                self.theme.color(self.mode, "primary"),
+                sm,
+                FontWeight::Medium,
+                act_w,
+            );
+            crate::ui::hit(&mut scene, act, "toast:action", "");
+        }
 
         let pulse_alpha = self
             .capsule_pulse_until_ms
@@ -630,7 +963,10 @@ impl VfWebApp {
             });
 
         let ring0_tm = type_metrics(13.0, TypeStep::Ring0);
-        let rec_w = self.measurer.measure_width("Recovery", ring0_tm.size, false) + 3.0 * u;
+        let rec_w = self
+            .measurer
+            .measure_width("Recovery", ring0_tm.size, false)
+            + 3.0 * u;
         let safe_lbl = if self.state.safe_mode {
             "SAFE MODE [on]"
         } else {
@@ -638,6 +974,23 @@ impl VfWebApp {
         };
         let safe_w = self.measurer.measure_width(safe_lbl, ring0_tm.size, false) + 3.0 * u;
         let capsule_right_x = vw - 2.0 * u - rec_w - 2.0 * u - safe_w - 3.0 * u;
+
+        if let Some(gallery) = self.gallery.as_mut()
+            && !security_dialog_open
+        {
+            let templates = gallery_templates(&self.state);
+            render_gallery(
+                gallery,
+                &templates,
+                &self.state.stage_layout_saved,
+                vw,
+                vh,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                &mut scene,
+            );
+        }
 
         if popover_open && !self.state.safe_mode {
             render_health_popover(
@@ -654,7 +1007,21 @@ impl VfWebApp {
             );
         }
 
-        if self.dialogs.is_open() {
+        if let Some(dialog) = self.rollback.as_mut() {
+            let total = 1 + self.dialogs.total_count();
+            render_rollback(
+                dialog,
+                total,
+                vw,
+                vh,
+                self.now_ms,
+                self.reduced_motion,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                &mut scene,
+            );
+        } else if self.dialogs.is_open() {
             render_security_dialog(
                 &mut self.dialogs,
                 vw,
@@ -678,15 +1045,15 @@ impl VfWebApp {
             &mut scene,
         );
 
+        self.state.boundary.end_pass(self.local_clock_ms);
+        self.sync_health_cues();
+        self.sync_rollback_diffs();
+
         let frame = scene.finish();
         self.last_frame = Some(frame.clone());
         self.last_actions = actions;
 
-        let session_uid = self
-            .state
-            .session
-            .as_ref()
-            .map_or("", |s| s.uid.as_str());
+        let session_uid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
         let branch_id = self.state.active_branch_id().unwrap_or("main");
         let draft = self.composer.draft_for(session_uid, branch_id);
         let base_tm = type_metrics(geom.text_base, TypeStep::Base);
@@ -696,6 +1063,7 @@ impl VfWebApp {
             .as_ref()
             .map_or_else(|| "VF Harness".to_owned(), |s| s.title.clone());
         let next_timer_ms = self.compute_next_timer_ms();
+        let composer_clip = self.composer_clip;
 
         RenderedAppFrame {
             scene: frame,
@@ -716,24 +1084,62 @@ impl VfWebApp {
             reduced_motion: self.reduced_motion,
             next_timer_ms,
             live_announcement: self.live_announcement.take(),
+            composer_clip,
+            intents: std::mem::take(&mut self.frame_intents),
         }
     }
 
     fn compute_next_timer_ms(&self) -> Option<u64> {
         let mut next = self.dialogs.next_timer_ms(self.now_ms, self.reduced_motion);
+        let mut at = |d: u64| {
+            next = Some(next.map_or(d, |c: u64| c.min(d)));
+        };
         if let Some((_, _, shown_at)) = self.state.reload_success {
             let exp = shown_at.saturating_add(3000);
             if self.now_ms < exp {
-                let d = exp.saturating_sub(self.now_ms);
-                next = Some(next.map_or(d, |c| c.min(d)));
+                at(exp.saturating_sub(self.now_ms));
             }
         }
         if let Some(until) = self.capsule_pulse_until_ms
             && self.now_ms < until
             && !self.reduced_motion
         {
-            let d = until.saturating_sub(self.now_ms).min(50);
-            next = Some(next.map_or(d, |c| c.min(d)));
+            at(until.saturating_sub(self.now_ms).min(50));
+        }
+        if self.transition.is_some() || self.needs_rerender {
+            at(16);
+        }
+        if let Some(d) = &self.rollback {
+            let arm_at = d.opened_at_ms.saturating_add(crate::rollback::ARM_DELAY_MS);
+            if self.now_ms < arm_at {
+                at(if self.reduced_motion {
+                    arm_at.saturating_sub(self.now_ms).min(100)
+                } else {
+                    arm_at.saturating_sub(self.now_ms).min(50)
+                });
+            }
+            if let Some(h) = d.hint_until_ms
+                && self.now_ms < h
+            {
+                at(h.saturating_sub(self.now_ms));
+            }
+            if d.is_applying() && !self.reduced_motion {
+                at(50);
+            }
+        }
+        if let Some(p) = &self.rollback_pending {
+            let show_at = p.started_ms.saturating_add(300);
+            if self.now_ms < show_at {
+                at(show_at.saturating_sub(self.now_ms));
+            }
+        }
+        if self.preview.as_ref().is_some_and(PreviewState::is_saving) && !self.reduced_motion {
+            at(50);
+        }
+        if let Some(t) = &self.undo_toast
+            && self.now_ms < t.until_ms
+        {
+            at(t.until_ms.saturating_sub(self.now_ms));
         }
         next
     }
@@ -747,11 +1153,7 @@ impl VfWebApp {
             .as_ref()
             .map(|s| s.uid.clone())
             .unwrap_or_default();
-        let branch_id = self
-            .state
-            .active_branch_id()
-            .unwrap_or("main")
-            .to_owned();
+        let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
         match event {
             UiEvent::PointerMove { x, y } => {
@@ -761,6 +1163,21 @@ impl VfWebApp {
                     .and_then(|frame| hit_test(&frame.hit_regions, x, y));
                 let cursor = hit.map_or(CursorKind::Default, |r| r.cursor);
                 self.capsule_hovered = hit.is_some_and(|r| r.id == "ring0:health_capsule");
+                self.layout_chip_hovered = hit.is_some_and(|r| r.action == "layout:open_gallery");
+                if let Some(divider) = self.drag.clone()
+                    && let Some(solve) = self.last_stage_solve.as_ref()
+                {
+                    let panes = solve.panes.clone();
+                    let ratio_area = solve.ratio_area;
+                    drag_divider(
+                        &divider,
+                        x,
+                        &panes,
+                        ratio_area,
+                        &["tree", "inspector"],
+                        &mut self.pane_overrides,
+                    );
+                }
                 self.current_cursor = cursor;
                 if let Some(frame) = &mut self.last_frame {
                     frame.cursor = cursor;
@@ -773,6 +1190,7 @@ impl VfWebApp {
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .cloned();
                 if let Some(region) = hit {
+                    self.close_transient_menus(&region.action);
                     if self.health_popover_open
                         && !self.dialogs.is_open()
                         && !region.action.starts_with("health_pop:")
@@ -784,12 +1202,46 @@ impl VfWebApp {
                         self.handle_hit_action(&region.action, &region.payload, &mut intents);
                     }
                 } else if !self.dialogs.is_open() {
+                    self.close_transient_menus("");
                     self.health_popover_open = false;
                     self.state.popover_overflow_plugin = None;
                 }
             }
-            UiEvent::Wheel { x: _, y: _, delta_y } => {
-                if let Some(active) = self.dialogs.active.as_mut() {
+            UiEvent::PointerUp { .. } => {
+                self.drag = None;
+            }
+            UiEvent::Wheel { x, y, delta_y } => {
+                let over = self
+                    .last_frame
+                    .as_ref()
+                    .and_then(|f| hit_test(&f.hit_regions, x, y))
+                    .map(|r| r.action.clone())
+                    .unwrap_or_default();
+                if let Some(d) = self.rollback.as_mut() {
+                    if over == "rollback:diff_area" {
+                        d.diff_scroll = (d.diff_scroll + delta_y).clamp(0.0, d.diff_max_scroll);
+                    } else {
+                        d.scroll_y = (d.scroll_y + delta_y).clamp(0.0, d.max_scroll_y);
+                    }
+                } else if let Some(g) = self.gallery.as_mut() {
+                    g.scroll_y = (g.scroll_y + delta_y).clamp(0.0, g.max_scroll_y);
+                } else if self.panels_state.menu.is_some() && over.starts_with("panel:") {
+                    let p = &mut self.panels_state;
+                    p.menu_scroll = (p.menu_scroll + delta_y).clamp(0.0, p.menu_max_scroll);
+                } else if over.starts_with("compare:")
+                    || self
+                        .host_rects
+                        .get(&HostSlot::Compare)
+                        .is_some_and(|r| r.contains(x, y))
+                {
+                    let CompareView {
+                        scroll,
+                        metrics,
+                        viewport_h,
+                        ..
+                    } = &mut self.compare;
+                    scroll.scroll_by(delta_y, metrics, *viewport_h);
+                } else if let Some(active) = self.dialogs.active.as_mut() {
                     active.scroll_y = (active.scroll_y + delta_y).clamp(0.0, active.max_scroll_y);
                 } else if self.health_popover_open {
                     self.popover_scroll_y =
@@ -832,9 +1284,15 @@ impl VfWebApp {
             }
             UiEvent::ComposerFocus { focused } => {
                 self.composer.focused = focused;
+                if focused {
+                    self.close_transient_menus("composer:focus");
+                }
             }
             UiEvent::ComposerComposition { active } => {
                 self.composer.is_composing = active;
+                if !active {
+                    self.run_deferred_layout(&mut intents);
+                }
             }
             UiEvent::ComposerKeyDown {
                 key,
@@ -970,6 +1428,7 @@ impl VfWebApp {
         let ctx = KeyContext {
             in_text_input: self.composer.focused,
             approval_dialog_open: self.dialogs.is_open()
+                || self.rollback.is_some()
                 || self.approval_dialog_open
                 || self.state.has_pending_approval(),
             focused_tool_card: self
@@ -983,6 +1442,13 @@ impl VfWebApp {
         ) {
             let url = self.toggle_safe_mode_url();
             intents.push(ClientIntent::NavigateUrl { url });
+            return (true, intents);
+        }
+
+        if let Some(phase_two) =
+            self.route_phase_two_key(mod_primary, ctrl, alt, shift, &key, repeat)
+        {
+            intents.extend(phase_two);
             return (true, intents);
         }
 
@@ -1015,7 +1481,9 @@ impl VfWebApp {
                         .card_focus_item
                         .and_then(|it| items.iter().position(|x| *x == it));
                     let next_idx = match cur {
-                        Some(p) if shift => p.checked_sub(1).unwrap_or(items.len().saturating_sub(1)),
+                        Some(p) if shift => {
+                            p.checked_sub(1).unwrap_or(items.len().saturating_sub(1))
+                        }
                         Some(p) => (p + 1) % items.len(),
                         None if shift => items.len().saturating_sub(1),
                         None => 0,
@@ -1130,7 +1598,17 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::ToggleSidebarRight) => {
-                self.panels.sidebar_right = !self.panels.sidebar_right;
+                let tabs = self.panel_tabs_for("sidebar.right");
+                if tabs.is_empty() {
+                    if !self.panels_state.opened_empty.remove("sidebar.right") {
+                        self.panels_state
+                            .opened_empty
+                            .insert("sidebar.right".to_owned());
+                    }
+                    self.panels.sidebar_right = true;
+                } else {
+                    self.panels.sidebar_right = !self.panels.sidebar_right;
+                }
                 true
             }
             KeyRouteResult::Host(HostAction::TogglePanelBottom) => {
@@ -1252,7 +1730,10 @@ impl VfWebApp {
         if user_ids.is_empty() {
             return;
         }
-        let next_id = match self.focused_node_id.and_then(|cur| user_ids.iter().position(|&id| id == cur)) {
+        let next_id = match self
+            .focused_node_id
+            .and_then(|cur| user_ids.iter().position(|&id| id == cur))
+        {
             Some(pos) if forward => user_ids.get((pos + 1).min(user_ids.len() - 1)).copied(),
             Some(pos) => user_ids.get(pos.saturating_sub(1)).copied(),
             None if forward => user_ids.first().copied(),
@@ -1264,28 +1745,29 @@ impl VfWebApp {
         }
     }
 
-    fn handle_hit_action(
-        &mut self,
-        action: &str,
-        payload: &str,
-        intents: &mut Vec<ClientIntent>,
-    ) {
+    fn handle_hit_action(&mut self, action: &str, payload: &str, intents: &mut Vec<ClientIntent>) {
         let session_uid = self
             .state
             .session
             .as_ref()
             .map(|s| s.uid.clone())
             .unwrap_or_default();
-        let branch_id = self
-            .state
-            .active_branch_id()
-            .unwrap_or("main")
-            .to_owned();
+        let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
-        if self.dialogs.is_open()
-            && !action.starts_with("dialog:")
-            && !action.starts_with("ring0:")
+        if self.rollback.is_some() {
+            if action.starts_with("rollback:") {
+                self.handle_phase_two_hit(action, payload, intents);
+                return;
+            }
+            if !action.starts_with("ring0:") {
+                return;
+            }
+        }
+        if self.dialogs.is_open() && !action.starts_with("dialog:") && !action.starts_with("ring0:")
         {
+            return;
+        }
+        if self.handle_phase_two_hit(action, payload, intents) {
             return;
         }
 
@@ -1432,8 +1914,9 @@ impl VfWebApp {
             "sandbox:copy_details" => {
                 if let Ok(cid) = payload.parse::<i64>()
                     && let Some(ov) = self.state.execs.get(&cid)
-                    && let Some(SandboxUiDetails::PolicyDenied { policy, denials, .. }) =
-                        &ov.sandbox_details
+                    && let Some(SandboxUiDetails::PolicyDenied {
+                        policy, denials, ..
+                    }) = &ov.sandbox_details
                 {
                     let mut lines = vec![format!("{} ({})", ov.tool_name, denials.len())];
                     for d in denials {
@@ -1508,7 +1991,9 @@ impl VfWebApp {
                 {
                     let cur_idx = pos.saturating_sub(1);
                     let target_idx = if action == "transcript:fork_prev" {
-                        cur_idx.checked_sub(1).unwrap_or_else(|| siblings.len().saturating_sub(1))
+                        cur_idx
+                            .checked_sub(1)
+                            .unwrap_or_else(|| siblings.len().saturating_sub(1))
                     } else {
                         (cur_idx + 1) % siblings.len()
                     };
@@ -1543,8 +2028,27 @@ impl VfWebApp {
                 if let Ok(nid) = payload.parse::<i64>() {
                     if self.tree_nav.pending_move_head_node_id == Some(nid) {
                         self.tree_nav.pending_move_head_node_id = None;
+                        let old_tip = self.state.active_branch().and_then(|b| b.head_node_id);
                         if let Some(intent) = self.state.move_active_head(nid) {
                             intents.push(intent);
+                        }
+                        if let Some(tip) = old_tip {
+                            let changed = self.state.files_changed_between(nid, tip);
+                            if changed > 0 {
+                                self.state.toast = None;
+                                self.undo_toast = Some(UndoToast {
+                                    text: format!(
+                                        "Head moved. {changed} {} changed after this point {} still on disk.",
+                                        if changed == 1 { "file" } else { "files" },
+                                        if changed == 1 { "is" } else { "are" }
+                                    ),
+                                    action_label: "Roll back files".to_owned(),
+                                    action: "rollback:open_range".to_owned(),
+                                    payload: format!("{nid}:{tip}"),
+                                    until_ms: self.now_ms.saturating_add(6000),
+                                    tone: Tone::Default,
+                                });
+                            }
                         }
                     } else if self.tree_nav.selected_node_id == Some(nid)
                         && self.state.active_branch_path().iter().any(|n| n.id == nid)
@@ -1674,7 +2178,11 @@ impl VfWebApp {
                 self.state.popover_healthy_expanded = !self.state.popover_healthy_expanded;
             }
             "health_pop:toggle_details" => {
-                if !self.state.popover_expanded_details.insert(payload.to_owned()) {
+                if !self
+                    .state
+                    .popover_expanded_details
+                    .insert(payload.to_owned())
+                {
                     self.state.popover_expanded_details.remove(payload);
                 }
             }
@@ -1745,19 +2253,18 @@ impl VfWebApp {
             }
             "ring0:copy_plugin_path" => {
                 self.state.popover_overflow_plugin = None;
-                if let Some(path) = self
-                    .state
-                    .boundary
-                    .records()
-                    .into_iter()
-                    .find(|r| r.plugin_id == payload)
-                    .and_then(|r| r.plugin_path.clone())
-                    .or_else(|| {
-                        self.state
-                            .plugin_registrations
-                            .get(payload)
-                            .and_then(|r| r.plugin_path.clone().or_else(|| r.manifest_path.clone()))
-                    })
+                if let Some(path) =
+                    self.state
+                        .boundary
+                        .records()
+                        .into_iter()
+                        .find(|r| r.plugin_id == payload)
+                        .and_then(|r| r.plugin_path.clone())
+                        .or_else(|| {
+                            self.state.plugin_registrations.get(payload).and_then(|r| {
+                                r.plugin_path.clone().or_else(|| r.manifest_path.clone())
+                            })
+                        })
                 {
                     self.state.toast = Some(ToastMessage {
                         text: "Copied plugin path".to_owned(),
@@ -1833,6 +2340,13 @@ impl VfWebApp {
                     )
                 {
                     self.state.boundary.retry(pid, hash);
+                    if self
+                        .stage_failed
+                        .as_ref()
+                        .is_some_and(|(p, h)| p == pid && h == hash)
+                    {
+                        self.stage_failed = None;
+                    }
                     intents.push(ClientIntent::RetryPlugin {
                         plugin_id: pid.to_owned(),
                         content_hash: hash.to_owned(),
@@ -2031,50 +2545,326 @@ impl VfWebApp {
     }
 
     fn focus_tree(&mut self) {
-        if self.last_viewport.0 < 1180.0 {
+        if self.frame_tree_in_stage {
+            if self
+                .last_stage_solve
+                .as_ref()
+                .is_some_and(|s| s.folded.iter().any(|(n, _)| n == "tree"))
+            {
+                self.stage_tab = "tree".to_owned();
+            }
+            return;
+        }
+        if self.frame_template.0.builtin_id() == Some(BuiltinStageLayout::Focused)
+            || self.last_viewport.0 < 1180.0
+        {
             self.panels.drawer_right_open = true;
-        } else {
-            self.panels.sidebar_right = true;
+            return;
+        }
+        self.panels.sidebar_right = true;
+    }
+
+    fn panel_host_tabs(&self, slot: &str) -> Vec<(&'static str, &'static str)> {
+        match slot {
+            "sidebar.left" => vec![("sessions", "Sessions")],
+            "sidebar.right" if !self.frame_tree_in_stage => vec![("tree", "Tree")],
+            _ => Vec::new(),
         }
     }
 
-    fn render_sidebar_left(
+    fn panel_tabs_for(&self, slot: &str) -> Vec<PanelTab> {
+        panel_tabs(
+            slot,
+            &self.state,
+            &self.panel_host_tabs(slot),
+            &self.panels_state.hidden,
+        )
+    }
+
+    fn plugin_doc(&self, plugin_id: &str) -> Value {
+        let active_bid = self.state.active_branch_id().map(ToOwned::to_owned);
+        self.state
+            .plugin_docs
+            .get(&("branch".to_owned(), plugin_id.to_owned(), active_bid, None))
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+    }
+
+    /// Strip model for a failing or isolated contribution. A failure noted in the open pass counts
+    /// as the strike it will become when the pass closes.
+    #[allow(clippy::too_many_arguments)]
+    fn strip_info(
+        &self,
+        slot: &str,
+        tab_id: &str,
+        title: &str,
+        plugin_id: &str,
+        content_hash: &str,
+        details_open: bool,
+        stage: bool,
+    ) -> Option<StripInfo> {
+        StripInfo::from_state(
+            &self.state,
+            slot,
+            tab_id,
+            title,
+            plugin_id,
+            content_hash,
+            details_open,
+            stage,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_panel_slot(
         &mut self,
+        slot: &str,
         bounds: Rect,
+        drawer: bool,
         security_dialog_open: bool,
         popover_inert: bool,
         actions: &mut Vec<ViewButtonAction>,
         scene: &mut SceneBuilder,
     ) {
+        let geom = self.theme.geometry().clone();
+        let u = geom.space_unit;
+        let sm = type_metrics(geom.text_base, TypeStep::Sm);
+        let tabs = self.panel_tabs_for(slot);
+        scene.fill_rect(bounds, self.theme.color(self.mode, "sidebar"), 0.0);
+        if slot == "panel.bottom" {
+            scene.line(
+                bounds.x,
+                bounds.y,
+                bounds.x + bounds.w,
+                bounds.y,
+                self.theme.color(self.mode, "sidebar-border"),
+                1.0,
+            );
+        } else {
+            let edge = if slot == "sidebar.left" {
+                bounds.x + bounds.w - 1.0
+            } else {
+                bounds.x
+            };
+            scene.line(
+                edge,
+                bounds.y,
+                edge,
+                bounds.y + bounds.h,
+                self.theme.color(self.mode, "sidebar-border"),
+                1.0,
+            );
+        }
+        let header = Rect::new(bounds.x, bounds.y, bounds.w, slot_panels::HEADER_H);
+        let fit = render_panel_header(
+            slot,
+            header,
+            &tabs,
+            &self.panels_state,
+            drawer,
+            &self.theme,
+            self.mode,
+            &self.measurer,
+            scene,
+        );
+        let content = Rect::new(
+            bounds.x,
+            bounds.y + slot_panels::HEADER_H,
+            bounds.w,
+            (bounds.h - slot_panels::HEADER_H).max(0.0),
+        );
+        let active_id = self.panels_state.active_id(slot, &tabs);
+        let active = active_id
+            .as_ref()
+            .and_then(|id| tabs.iter().find(|t| &t.tab_id == id))
+            .cloned();
+        match &active {
+            None => {
+                crate::ui::label(
+                    scene,
+                    content.x + 3.0 * u,
+                    content.y + 3.0 * u,
+                    "No panels here. Plugins can add panels to this slot.",
+                    self.theme.color(self.mode, "muted-foreground"),
+                    sm,
+                    FontWeight::Regular,
+                    content.w - 6.0 * u,
+                );
+            }
+            Some(tab) if tab.host => match tab.tab_id.as_str() {
+                "host:sessions" => self.render_sessions_content(content, scene),
+                "host:tree" => render_tree_nav(
+                    &self.state,
+                    &self.tree_nav,
+                    content,
+                    &self.theme,
+                    self.mode,
+                    &self.measurer,
+                    scene,
+                ),
+                _ => {}
+            },
+            Some(tab) => self.render_plugin_panel(
+                slot,
+                tab,
+                content,
+                security_dialog_open,
+                popover_inert,
+                actions,
+                scene,
+            ),
+        }
+        for tab in tabs
+            .iter()
+            .filter(|t| !t.host && Some(&t.tab_id) != active_id.as_ref())
+        {
+            self.keep_surfaces_mounted(slot, tab, content, security_dialog_open, scene);
+        }
+        if let Some((menu_slot, menu)) = self
+            .panels_state
+            .menu
+            .as_ref()
+            .map(|(s, m)| (s.clone(), *m))
+            && menu_slot == slot
+        {
+            self.frame_panel_menus
+                .push((slot.to_owned(), menu, header, tabs, fit));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_plugin_panel(
+        &mut self,
+        slot: &str,
+        tab: &PanelTab,
+        content: Rect,
+        security_dialog_open: bool,
+        popover_inert: bool,
+        actions: &mut Vec<ViewButtonAction>,
+        scene: &mut SceneBuilder,
+    ) {
+        let (Some(pid), Some(hash), Some(idx)) = (
+            tab.plugin_id.clone(),
+            tab.content_hash.clone(),
+            tab.view_index,
+        ) else {
+            return;
+        };
+        let Some(reg) = self
+            .state
+            .plugin_views
+            .get(slot)
+            .and_then(|v| v.get(idx))
+            .cloned()
+        else {
+            return;
+        };
+        let u = self.theme.geometry().space_unit;
+        if !self.state.boundary.is_blocked(&pid, &hash) {
+            self.state.note_slot_evaluated(&pid, &hash);
+            let inst = format!("panel:{slot}:{}", tab.tab_id);
+            let doc = self.plugin_doc(&pid);
+            let local = merge_local_defaults(
+                &reg.spec.local,
+                self.state.local_states.get(&inst).unwrap_or(&Value::Null),
+            );
+            let mut env = ViewRenderEnv {
+                instance_id: &inst,
+                origin: reg.origin,
+                doc: &doc,
+                local: &local,
+                theme: &self.theme,
+                mode: self.mode,
+                measurer: &self.measurer,
+                slot_height: content.h,
+                approval_open: security_dialog_open,
+                popover_inert,
+                action_sink: actions,
+            };
+            scene.push_clip(content);
+            let result =
+                render_view_spec(&reg.spec, content.inset(2.0 * u, 2.0 * u), &mut env, scene);
+            scene.pop_clip();
+            match result {
+                Ok(()) => return,
+                Err(diag) => self.state.record_slot_failure(&pid, &hash, diag),
+            }
+        }
+        let details = self
+            .panels_state
+            .details_open
+            .contains(&(slot.to_owned(), tab.tab_id.clone()));
+        if let Some(info) =
+            self.strip_info(slot, &tab.tab_id, &tab.title, &pid, &hash, details, false)
+        {
+            render_fallback_strip(
+                &info,
+                content,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                scene,
+            );
+            let sm = type_metrics(self.theme.geometry().text_base, TypeStep::Sm);
+            crate::ui::label(
+                scene,
+                content.x + 3.0 * u,
+                content.y + info.height() + 3.0 * u,
+                "This panel is off until the plugin renders again.",
+                self.theme.color(self.mode, "muted-foreground"),
+                sm,
+                FontWeight::Regular,
+                content.w - 6.0 * u,
+            );
+        }
+    }
+
+    /// An inactive tab that holds a `surface` stays mounted so its iframe does not reload.
+    fn keep_surfaces_mounted(
+        &self,
+        slot: &str,
+        tab: &PanelTab,
+        content: Rect,
+        security_dialog_open: bool,
+        scene: &mut SceneBuilder,
+    ) {
+        let Some(reg) = tab
+            .view_index
+            .and_then(|i| self.state.plugin_views.get(slot).and_then(|v| v.get(i)))
+        else {
+            return;
+        };
+        let inst = format!("panel:{slot}:{}", tab.tab_id);
+        let mut surfaces = Vec::new();
+        collect_surfaces(&reg.spec.root, &mut surfaces);
+        for (sid, ep) in surfaces {
+            scene.push_anchor(DomAnchor::surface(
+                format!("surface:{inst}:{sid}"),
+                sid,
+                ep,
+                Rect::new(content.x, content.y, 0.0, 0.0),
+                security_dialog_open,
+            ));
+        }
+    }
+
+    fn render_sessions_content(&self, bounds: Rect, scene: &mut SceneBuilder) {
         let geom = self.theme.geometry();
         let u = geom.space_unit;
         let sm = type_metrics(geom.text_base, TypeStep::Sm);
         let xs = type_metrics(geom.text_base, TypeStep::Xs);
-
-        scene.fill_rect(bounds, self.theme.color(self.mode, "sidebar"), 0.0);
-        scene.line(
-            bounds.x + bounds.w - 1.0,
-            bounds.y,
-            bounds.x + bounds.w - 1.0,
-            bounds.y + bounds.h,
-            self.theme.color(self.mode, "sidebar-border"),
-            1.0,
-        );
-        scene.text(
-            bounds.x + 3.0 * u,
-            bounds.y + 10.0,
-            "Sessions",
-            self.theme.color(self.mode, "sidebar-foreground"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Semibold,
-            false,
-            Some((bounds.w - 6.0 * u).max(0.0)),
-        );
         if let Some(s) = &self.state.session {
-            let row = Rect::new(bounds.x + 2.0 * u, bounds.y + 34.0, (bounds.w - 4.0 * u).max(0.0), 28.0);
-            scene.fill_rect(row, self.theme.color(self.mode, "sidebar-accent"), geom.radius_sm());
+            let row = Rect::new(
+                bounds.x + 2.0 * u,
+                bounds.y + 2.0 * u,
+                (bounds.w - 4.0 * u).max(0.0),
+                28.0,
+            );
+            scene.fill_rect(
+                row,
+                self.theme.color(self.mode, "sidebar-accent"),
+                geom.radius_sm(),
+            );
             scene.text(
                 row.x + 2.0 * u,
                 row.y + 5.0,
@@ -2088,10 +2878,9 @@ impl VfWebApp {
                 Some((row.w - 4.0 * u).max(0.0)),
             );
         }
-
         scene.text(
             bounds.x + 3.0 * u,
-            bounds.y + 76.0,
+            bounds.y + 44.0,
             "Branches",
             self.theme.color(self.mode, "muted-foreground"),
             xs.size,
@@ -2101,13 +2890,20 @@ impl VfWebApp {
             false,
             Some((bounds.w - 6.0 * u).max(0.0)),
         );
-        let mut by = bounds.y + 98.0;
+        let mut by = bounds.y + 66.0;
         let active_id = self.state.active_branch_id().unwrap_or("");
         for (bid, b) in &self.state.branches {
+            if by + 24.0 > bounds.y + bounds.h {
+                break;
+            }
             let row = Rect::new(bounds.x + 2.0 * u, by, (bounds.w - 4.0 * u).max(0.0), 24.0);
             let is_active = bid == active_id;
             if is_active {
-                scene.fill_rect(row, self.theme.color(self.mode, "sidebar-accent"), geom.radius_sm());
+                scene.fill_rect(
+                    row,
+                    self.theme.color(self.mode, "sidebar-accent"),
+                    geom.radius_sm(),
+                );
             }
             scene.text(
                 row.x + 2.0 * u,
@@ -2115,7 +2911,11 @@ impl VfWebApp {
                 format!("[b] {}", truncate_middle(&b.name, 22)),
                 self.theme.color(
                     self.mode,
-                    if is_active { "sidebar-accent-foreground" } else { "sidebar-foreground" },
+                    if is_active {
+                        "sidebar-accent-foreground"
+                    } else {
+                        "sidebar-foreground"
+                    },
                 ),
                 sm.size,
                 sm.line_height,
@@ -2133,20 +2933,6 @@ impl VfWebApp {
             });
             by += 26.0;
         }
-
-        self.render_plugin_slot(
-            "sidebar.left",
-            Rect::new(
-                bounds.x + 2.0 * u,
-                by + 12.0,
-                (bounds.w - 4.0 * u).max(0.0),
-                (bounds.y + bounds.h - by - 16.0).max(0.0),
-            ),
-            security_dialog_open,
-            popover_inert,
-            actions,
-            scene,
-        );
     }
 
     fn render_stage_main(
@@ -2160,63 +2946,85 @@ impl VfWebApp {
         let geom = self.theme.geometry().clone();
         let u = geom.space_unit;
         let sm = type_metrics(geom.text_base, TypeStep::Sm);
-
         let topbar_h = 32.0;
-        let topbar = Rect::new(bounds.x, bounds.y, bounds.w, topbar_h);
-        scene.line(
-            topbar.x,
-            topbar.y + topbar_h - 1.0,
-            topbar.x + topbar.w,
-            topbar.y + topbar_h - 1.0,
-            self.theme.color(self.mode, "border"),
-            1.0,
-        );
-        let active_name = self
-            .state
-            .active_branch()
-            .map_or("main", |b| b.name.as_str());
-        scene.text(
-            topbar.x + 4.0 * u,
-            topbar.y + 7.0,
-            format!("Branch: {active_name}"),
-            self.theme.color(self.mode, "muted-foreground"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(220.0),
-        );
+        let mut y = bounds.y + topbar_h;
 
-        self.render_plugin_slot(
-            "topbar.items",
-            Rect::new(topbar.x + 240.0, topbar.y + 4.0, (topbar.w - 248.0).max(0.0), 24.0),
-            security_dialog_open,
-            popover_inert,
-            actions,
-            scene,
-        );
-
-        let reload_strip_h = render_reload_strip(
+        if let Some(preview) = &self.preview {
+            render_preview_strip(
+                preview,
+                Rect::new(bounds.x, y, bounds.w, 32.0),
+                self.now_ms,
+                self.reduced_motion,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                scene,
+            );
+            y += 32.0;
+        }
+        y += render_reload_strip(
             &self.state,
-            Rect::new(bounds.x, bounds.y + topbar_h, bounds.w, 160.0),
+            Rect::new(bounds.x, y, bounds.w, 160.0),
             self.now_ms,
             &self.theme,
             self.mode,
             &self.measurer,
             scene,
         );
+        let (mut template, fallback) = self.frame_template.clone();
+        if let Some(fb) = &fallback {
+            let details = self
+                .panels_state
+                .details_open
+                .contains(&("stage.main".to_owned(), fb.plugin_id.clone()));
+            let info = self
+                .strip_info(
+                    "stage.main",
+                    &fb.plugin_id,
+                    &fb.title,
+                    &fb.plugin_id,
+                    &fb.content_hash,
+                    details,
+                    true,
+                )
+                .unwrap_or_else(|| StripInfo {
+                    slot: "stage.main".to_owned(),
+                    tab_id: fb.plugin_id.clone(),
+                    title: fb.title.clone(),
+                    plugin_id: fb.plugin_id.clone(),
+                    strikes: 1,
+                    isolated: false,
+                    more_instances: 0,
+                    details_open: false,
+                    diagnostic: Some(vf_gpui::boundary::SlotDiagnostic {
+                        stage: "layout".to_owned(),
+                        code: fb.code.clone(),
+                        message: format!("{} cannot be shown", fb.title),
+                        pointer: fb.pointer.clone(),
+                    }),
+                    first_ms: None,
+                    last_ms: None,
+                    stage: true,
+                });
+            render_fallback_strip(
+                &info,
+                Rect::new(bounds.x, y, bounds.w, info.height()),
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                scene,
+            );
+            y += info.height();
+        }
+        let area = Rect::new(bounds.x, y, bounds.w, (bounds.y + bounds.h - y).max(40.0));
 
         let session_uid = self
             .state
             .session
             .as_ref()
-            .map_or("", |s| s.uid.as_str());
-        let branch_id = self.state.active_branch_id().unwrap_or("main");
-        let col_w = (bounds.w - 8.0 * u).clamp(240.0, 860.0);
-        let col_x = bounds.x + ((bounds.w - col_w) * 0.5).max(0.0);
-
-        let dock_entries_count = if self.state.safe_mode {
+            .map_or_else(String::new, |s| s.uid.clone());
+        let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
+        let dock_entries = if self.state.safe_mode {
             0
         } else {
             self.state
@@ -2224,52 +3032,255 @@ impl VfWebApp {
                 .get("composer.dock")
                 .map_or(0, |v| v.len().min(3))
         };
-        let dock_h = if dock_entries_count > 0 {
-            (dock_entries_count as f32) * 32.0
-        } else {
-            0.0
+        let dock_h = dock_entries as f32 * 32.0;
+        let viewport_w = self.last_viewport.0;
+        let stage_tab = self.stage_tab.clone();
+        let solve_with = |app: &Self, template: &ResolvedTemplate| -> StageSolve {
+            let guess = solve_stage(
+                template,
+                area,
+                viewport_w,
+                120.0,
+                &stage_tab,
+                &app.pane_overrides,
+            );
+            let chat_w = guess.hosts.get(&HostSlot::Composer).map_or(area.w, |r| r.w);
+            let col_w = (chat_w - 8.0 * u).clamp(240.0, 860.0);
+            let comp_h = app.composer.total_height(
+                &session_uid,
+                &branch_id,
+                area.h,
+                col_w - 6.0 * u,
+                &app.measurer,
+                geom.text_base,
+            );
+            solve_stage(
+                template,
+                area,
+                viewport_w,
+                comp_h + 3.0 * u,
+                &stage_tab,
+                &app.pane_overrides,
+            )
+        };
+        let mut solve = solve_with(self, &template);
+
+        if let Some(owner) = template.owner.clone() {
+            let cp = scene.checkpoint();
+            let act_len = actions.len();
+            self.state
+                .note_slot_evaluated(&owner.plugin_id, &owner.content_hash);
+            let mut failure = None;
+            if solve.active_tab == CHAT_TAB
+                && (solve.host(HostSlot::Transcript).is_none()
+                    || solve.host(HostSlot::Composer).is_none())
+            {
+                failure = Some(vf_gpui::boundary::SlotDiagnostic {
+                    stage: "layout".to_owned(),
+                    code: "host_hidden".to_owned(),
+                    message: "the layout left no visible frame for the transcript or the composer"
+                        .to_owned(),
+                    pointer: None,
+                });
+            }
+            if failure.is_none() {
+                let doc = self.plugin_doc(&owner.plugin_id);
+                for leaf_at in &solve.plugin_leaves {
+                    let rect = &leaf_at.rect;
+                    let inst = stage_instance_id(&owner.plugin_id, &owner.view_id, &leaf_at.path);
+                    let local = merge_local_defaults(
+                        &template.spec.local,
+                        self.state.local_states.get(&inst).unwrap_or(&Value::Null),
+                    );
+                    let leaf = ViewSpec {
+                        version: template.spec.version,
+                        slot: ViewSlot::StageMain,
+                        local: template.spec.local.clone(),
+                        root: leaf_at.node.clone(),
+                    };
+                    let mut env = ViewRenderEnv {
+                        instance_id: &inst,
+                        origin: self
+                            .state
+                            .plugin_registrations
+                            .get(&owner.plugin_id)
+                            .map_or(vf_harness_proto::ext::Origin::Project, |r| r.origin),
+                        doc: &doc,
+                        local: &local,
+                        theme: &self.theme,
+                        mode: self.mode,
+                        measurer: &self.measurer,
+                        slot_height: rect.h,
+                        approval_open: security_dialog_open,
+                        popover_inert,
+                        action_sink: actions,
+                    };
+                    scene.push_clip(*rect);
+                    let res = render_view_spec(&leaf, *rect, &mut env, scene);
+                    scene.pop_clip();
+                    if let Err(mut diag) = res {
+                        diag.pointer = Some(format!(
+                            "{}{}",
+                            leaf_at.path,
+                            diag.pointer.as_deref().unwrap_or("")
+                        ));
+                        failure = Some(diag);
+                        break;
+                    }
+                }
+                let mut surfaces = Vec::new();
+                for hidden in &solve.hidden_leaves {
+                    let inst = stage_instance_id(&owner.plugin_id, &owner.view_id, &hidden.path);
+                    surfaces.clear();
+                    collect_surfaces(&hidden.node, &mut surfaces);
+                    for (sid, ep) in surfaces.drain(..) {
+                        scene.push_anchor(DomAnchor::surface(
+                            format!("surface:{inst}:{sid}"),
+                            sid,
+                            ep,
+                            Rect::new(bounds.x, bounds.y, 0.0, 0.0),
+                            security_dialog_open,
+                        ));
+                    }
+                }
+            }
+            if let Some(diag) = failure {
+                scene.rollback(cp);
+                actions.truncate(act_len);
+                self.state
+                    .record_slot_failure(&owner.plugin_id, &owner.content_hash, diag);
+                self.stage_failed = Some((owner.plugin_id.clone(), owner.content_hash.clone()));
+                self.needs_rerender = true;
+                template = ResolvedTemplate::builtin(BuiltinStageLayout::Default);
+                solve = solve_with(self, &template);
+            }
+        }
+
+        let signature = format!(
+            "{:?}|{}|{:?}",
+            template.layout,
+            solve.active_tab,
+            solve.folded_names()
+        );
+        if self.layout_signature.as_deref() != Some(signature.as_str()) {
+            if self.layout_signature.is_some() {
+                self.on_layout_moved();
+                if !self.reduced_motion {
+                    self.transition = Some((self.now_ms, self.host_rects.clone()));
+                }
+            }
+            self.layout_signature = Some(signature);
+        }
+        let progress = self
+            .transition
+            .as_ref()
+            .map(|(start, _)| {
+                self.now_ms.saturating_sub(*start) as f32 / STAGE_TRANSITION_MS as f32
+            })
+            .filter(|t| *t < 1.0);
+        let clip_of = |app: &Self, slot: HostSlot, to: Rect| -> Option<Rect> {
+            let t = progress?;
+            let from = app.transition.as_ref()?.1.get(&slot)?;
+            Some(crate::ui::lerp_rect(*from, to, t))
         };
 
-        let comp_h = self.composer.total_height(
-            session_uid,
-            branch_id,
-            bounds.h,
-            col_w - 6.0 * u,
-            &self.measurer,
-            geom.text_base,
+        // Stage header row: branch label, layout chip, then `topbar.items`.
+        scene.line(
+            bounds.x,
+            bounds.y + topbar_h - 1.0,
+            bounds.x + bounds.w,
+            bounds.y + topbar_h - 1.0,
+            self.theme.color(self.mode, "border"),
+            1.0,
         );
-        let bottom_margin = 3.0 * u;
-        let top_content_y = bounds.y + topbar_h + reload_strip_h;
-        let comp_y = (bounds.y + bounds.h - bottom_margin - comp_h).max(top_content_y + 40.0);
-        let transcript_h = (comp_y - dock_h - top_content_y - u).max(40.0);
-
-        let transcript_rect = Rect::new(bounds.x, top_content_y, bounds.w, transcript_h);
-        let (metrics, list_h) = render_transcript(
-            &mut self.state,
-            &mut self.transcript_scroll,
-            self.focused_node_id,
-            self.card_focus_item,
-            transcript_rect,
+        let active_name = self
+            .state
+            .active_branch()
+            .map_or("main", |b| b.name.as_str())
+            .to_owned();
+        let branch_label = format!("Branch: {active_name}");
+        let branch_w =
+            (self.measurer.measure_width(&branch_label, sm.size, false) + 2.0 * u).min(220.0);
+        scene.text(
+            bounds.x + 4.0 * u,
+            bounds.y + 7.0,
+            branch_label,
+            self.theme.color(self.mode, "muted-foreground"),
+            sm.size,
+            sm.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(branch_w),
+        );
+        let chip_title = self
+            .preview
+            .as_ref()
+            .map_or_else(|| template.title.clone(), |p| p.title.clone());
+        let chip = render_layout_chip(
+            bounds.x + 4.0 * u + branch_w + 2.0 * u,
+            bounds.y + 4.0,
+            &chip_title,
+            !solve.folded.is_empty(),
+            self.layout_chip_hovered,
             &self.theme,
             self.mode,
             &self.measurer,
+            scene,
+        );
+        let items_x = chip.x + chip.w + 3.0 * u;
+        self.render_plugin_slot(
+            "topbar.items",
+            Rect::new(
+                items_x,
+                bounds.y + 4.0,
+                (bounds.x + bounds.w - items_x - 2.0 * u).max(0.0),
+                24.0,
+            ),
             security_dialog_open,
             popover_inert,
             actions,
             scene,
         );
-        self.last_transcript_metrics = metrics;
-        self.last_transcript_viewport_h = list_h;
 
-        if dock_h > 0.0 {
-            self.render_plugin_slot(
-                "composer.dock",
-                Rect::new(col_x, comp_y - dock_h - u, col_w, dock_h),
-                security_dialog_open,
-                popover_inert,
-                actions,
+        if let Some(strip) = solve.tab_strip {
+            render_fold_tabs(
+                strip,
+                &solve.folded,
+                &solve.active_tab,
+                self.stage_tab_focused,
+                &self.theme,
+                self.mode,
+                &self.measurer,
                 scene,
             );
+        }
+
+        if let Some(pane) = solve.host(HostSlot::TreeNav) {
+            let clip = clip_of(self, HostSlot::TreeNav, pane);
+            push_clip_opt(scene, clip);
+            render_tree_nav(
+                &self.state,
+                &self.tree_nav,
+                pane,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                scene,
+            );
+            pop_clip_opt(scene, clip);
+        }
+        if let Some(pane) = solve.host(HostSlot::Compare) {
+            let clip = clip_of(self, HostSlot::Compare, pane);
+            push_clip_opt(scene, clip);
+            self.render_compare_host(pane, security_dialog_open, popover_inert, scene);
+            pop_clip_opt(scene, clip);
+        }
+        if let Some(pane) = solve.host(HostSlot::Inspector) {
+            let clip = clip_of(self, HostSlot::Inspector, pane);
+            push_clip_opt(scene, clip);
+            self.render_inspector_host(pane, security_dialog_open, popover_inert, actions, scene);
+            pop_clip_opt(scene, clip);
         }
 
         let offline = matches!(
@@ -2277,18 +3288,102 @@ impl VfWebApp {
             crate::state::ConnectionStatus::Reconnecting { .. }
                 | crate::state::ConnectionStatus::LoadError { .. }
         );
-        let comp_rect = Rect::new(col_x, comp_y, col_w, comp_h);
-        render_composer(
-            &self.composer,
-            &self.state,
-            comp_rect,
-            &self.theme,
-            self.mode,
-            &self.measurer,
-            offline,
-            security_dialog_open || popover_inert,
-            scene,
-        );
+        if let Some(t_rect) = solve.host(HostSlot::Transcript) {
+            let comp = solve.host(HostSlot::Composer);
+            let dock = if dock_h > 0.0 && comp.is_some() {
+                dock_h + u
+            } else {
+                0.0
+            };
+            let transcript_rect = Rect::new(
+                t_rect.x,
+                t_rect.y,
+                t_rect.w,
+                (t_rect.h - dock - u).max(40.0),
+            );
+            let clip = clip_of(self, HostSlot::Transcript, t_rect);
+            push_clip_opt(scene, clip);
+            let (metrics, list_h) = render_transcript(
+                &mut self.state,
+                &mut self.transcript_scroll,
+                self.focused_node_id,
+                self.card_focus_item,
+                transcript_rect,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                security_dialog_open,
+                popover_inert,
+                actions,
+                scene,
+            );
+            pop_clip_opt(scene, clip);
+            self.last_transcript_metrics = metrics;
+            self.last_transcript_viewport_h = list_h;
+            if dock > 0.0
+                && let Some(c) = comp
+            {
+                let col_w = (c.w - 8.0 * u).clamp(240.0, 860.0);
+                let col_x = c.x + ((c.w - col_w) * 0.5).max(0.0);
+                self.render_plugin_slot(
+                    "composer.dock",
+                    Rect::new(col_x, c.y - dock, col_w, dock_h),
+                    security_dialog_open,
+                    popover_inert,
+                    actions,
+                    scene,
+                );
+            }
+        }
+        self.composer_clip = None;
+        if let Some(c) = solve.host(HostSlot::Composer) {
+            let col_w = (c.w - 8.0 * u).clamp(240.0, 860.0);
+            let col_x = c.x + ((c.w - col_w) * 0.5).max(0.0);
+            let comp_rect = Rect::new(col_x, c.y, col_w, (c.h - 3.0 * u).max(40.0));
+            let clip = clip_of(self, HostSlot::Composer, c);
+            push_clip_opt(scene, clip);
+            render_composer(
+                &self.composer,
+                &self.state,
+                comp_rect,
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                offline,
+                security_dialog_open || popover_inert,
+                scene,
+            );
+            pop_clip_opt(scene, clip);
+            self.composer_clip = clip;
+        }
+
+        for (idx, divider) in solve.dividers.iter().enumerate() {
+            scene.line(
+                divider.rect.x + 0.5,
+                divider.rect.y,
+                divider.rect.x + 0.5,
+                divider.rect.y + divider.rect.h,
+                self.theme.color(
+                    self.mode,
+                    if self.drag.as_ref() == Some(divider) {
+                        "ring"
+                    } else {
+                        "border"
+                    },
+                ),
+                1.0,
+            );
+            scene.push_hit(vf_gpui::input::HitRegion {
+                id: format!("stage:divider:{idx}"),
+                rect: Rect::new(divider.rect.x - 4.0, divider.rect.y, 8.0, divider.rect.h),
+                cursor: CursorKind::ColResize,
+                action: "stage:divider".to_owned(),
+                payload: idx.to_string(),
+            });
+        }
+
+        self.host_rects = solve.hosts.clone();
+        self.last_stage_solve = Some(solve);
 
         if self.composer.drop_target_active {
             scene.fill_rect(
@@ -2318,102 +3413,349 @@ impl VfWebApp {
         }
     }
 
-    fn render_sidebar_right(
-        &mut self,
-        bounds: Rect,
-        security_dialog_open: bool,
-        popover_inert: bool,
-        actions: &mut Vec<ViewButtonAction>,
-        scene: &mut SceneBuilder,
-    ) {
-        let has_plugin = !self.state.safe_mode
-            && self
-                .state
-                .plugin_views
-                .get("sidebar.right")
-                .is_some_and(|v| !v.is_empty());
-        if !has_plugin {
-            render_tree_nav(
-                &self.state,
-                &self.tree_nav,
-                bounds,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                scene,
-            );
-            return;
+    /// Records the transcript anchor and closes popovers before host widgets move (section 14.5).
+    fn on_layout_moved(&mut self) {
+        if !self.transcript_scroll.follow_tail {
+            let scroll_y = self.transcript_scroll.scroll_y;
+            let mut top = 0.0_f32;
+            for m in &self.last_transcript_metrics {
+                if top >= scroll_y {
+                    self.transcript_scroll.anchor_id = Some(m.id.clone());
+                    self.transcript_scroll.anchor_offset_in_item = scroll_y - top;
+                    break;
+                }
+                top += m.height.max(0.0);
+            }
         }
-        let tree_h = (bounds.h * 0.45)
-            .max(120.0)
-            .min((bounds.h - 200.0).max(0.0));
-        render_tree_nav(
-            &self.state,
-            &self.tree_nav,
-            Rect::new(bounds.x, bounds.y, bounds.w, tree_h),
-            &self.theme,
-            self.mode,
-            &self.measurer,
-            scene,
-        );
-        let slot_box = Rect::new(
-            bounds.x,
-            bounds.y + tree_h,
-            bounds.w,
-            (bounds.h - tree_h).max(0.0),
-        );
-        scene.fill_rect(slot_box, self.theme.color(self.mode, "sidebar"), 0.0);
-        scene.line(
-            slot_box.x,
-            slot_box.y,
-            slot_box.x,
-            slot_box.y + slot_box.h,
-            self.theme.color(self.mode, "sidebar-border"),
-            1.0,
-        );
-        scene.line(
-            slot_box.x,
-            slot_box.y,
-            slot_box.x + slot_box.w,
-            slot_box.y,
-            self.theme.color(self.mode, "sidebar-border"),
-            1.0,
-        );
-        self.render_plugin_slot(
-            "sidebar.right",
-            slot_box.inset(8.0, 8.0),
-            security_dialog_open,
-            popover_inert,
-            actions,
-            scene,
-        );
+        self.health_popover_open = false;
+        self.state.popover_overflow_plugin = None;
+        self.compare.menu_open = false;
+        self.panels_state.menu = None;
+        self.state.card_menu_open = None;
+        self.tree_nav.menu_open = None;
     }
 
-    fn render_bottom_panel(
+    fn render_compare_host(
         &mut self,
-        bounds: Rect,
+        rect: Rect,
         security_dialog_open: bool,
         popover_inert: bool,
-        actions: &mut Vec<ViewButtonAction>,
         scene: &mut SceneBuilder,
     ) {
-        scene.fill_rect(bounds, self.theme.color(self.mode, "card"), 0.0);
+        let geom = self.theme.geometry().clone();
+        let u = geom.space_unit;
+        let sm = type_metrics(geom.text_base, TypeStep::Sm);
+        let xs = type_metrics(geom.text_base, TypeStep::Xs);
+        scene.fill_rect(rect, self.theme.color(self.mode, "background"), 0.0);
+        let active_bid = self.state.active_branch_id().unwrap_or("").to_owned();
+        let mut others: Vec<(String, String, i64)> = self
+            .state
+            .branches
+            .values()
+            .filter(|b| b.id != active_bid)
+            .map(|b| (b.id.clone(), b.name.clone(), b.updated_ms))
+            .collect();
+        others.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        if self
+            .compare
+            .branch_id
+            .as_ref()
+            .is_none_or(|id| !others.iter().any(|o| &o.0 == id))
+        {
+            self.compare.branch_id = others.first().map(|o| o.0.clone());
+            self.compare.state = None;
+            self.compare.scroll = VirtualListState::new();
+        }
+        if let Some(bid) = self.compare.branch_id.clone()
+            && self.compare.state.is_none()
+            && self.compare.loading.as_deref() != Some(bid.as_str())
+            && self.compare.error.is_none()
+            && let Some(s) = &self.state.session
+        {
+            self.compare.loading = Some(bid.clone());
+            self.frame_intents.push(ClientIntent::FetchCompareSnapshot {
+                session_uid: s.uid.clone(),
+                branch_id: bid,
+            });
+        }
+
+        let header = Rect::new(rect.x, rect.y, rect.w, 32.0);
         scene.line(
-            bounds.x,
-            bounds.y,
-            bounds.x + bounds.w,
-            bounds.y,
+            header.x,
+            header.y + 31.5,
+            header.x + header.w,
+            header.y + 31.5,
             self.theme.color(self.mode, "border"),
             1.0,
         );
-        self.render_plugin_slot(
-            "panel.bottom",
-            bounds.inset(8.0, 8.0),
-            security_dialog_open,
-            popover_inert,
-            actions,
+        let lead = "Compare with";
+        let lead_w = self.measurer.measure_width(lead, sm.size, false);
+        crate::ui::label(
             scene,
+            header.x + 3.0 * u,
+            header.y + 7.0,
+            lead,
+            self.theme.color(self.mode, "muted-foreground"),
+            sm,
+            FontWeight::Regular,
+            lead_w + 2.0,
         );
+        let body = Rect::new(rect.x, rect.y + 32.0, rect.w, (rect.h - 32.0).max(0.0));
+        let Some(bid) = self.compare.branch_id.clone() else {
+            crate::ui::label(
+                scene,
+                body.x + 3.0 * u,
+                body.y + 3.0 * u,
+                "No other branch to compare. Fork from the tree to create one.",
+                self.theme.color(self.mode, "muted-foreground"),
+                sm,
+                FontWeight::Regular,
+                body.w - 6.0 * u,
+            );
+            return;
+        };
+        let name = others
+            .iter()
+            .find(|o| o.0 == bid)
+            .map_or_else(|| bid.clone(), |o| o.1.clone());
+        let sel_text = format!("{name}  v");
+        let sel_w = (self.measurer.measure_width(&sel_text, sm.size, false) + 4.0 * u).min(200.0);
+        let sel = Rect::new(
+            header.x + 3.0 * u + lead_w + 2.0 * u,
+            header.y + 4.0,
+            sel_w,
+            24.0,
+        );
+        scene.fill_rect(sel, self.theme.color(self.mode, "background"), geom.radius);
+        scene.stroke_rect(
+            sel,
+            self.theme.color(self.mode, "input"),
+            1.0,
+            geom.radius,
+            false,
+        );
+        crate::ui::label(
+            scene,
+            sel.x + 2.0 * u,
+            sel.y + 3.0,
+            sel_text,
+            self.theme.color(self.mode, "foreground"),
+            sm,
+            FontWeight::Regular,
+            sel_w - 4.0 * u,
+        );
+        crate::ui::hit(scene, sel, "compare:menu", "");
+        if self.compare.state.is_some() {
+            let hint = format!(
+                "{} ahead, {} behind",
+                self.compare.ahead, self.compare.behind
+            );
+            crate::ui::label(
+                scene,
+                sel.x + sel.w + 2.0 * u,
+                header.y + 9.0,
+                hint,
+                self.theme.color(self.mode, "muted-foreground"),
+                xs,
+                FontWeight::Regular,
+                (header.x + header.w - sel.x - sel.w - 4.0 * u).max(0.0),
+            );
+        }
+        let CompareView {
+            state: cstate,
+            scroll,
+            focused_node,
+            metrics: compare_metrics,
+            viewport_h: compare_viewport_h,
+            ..
+        } = &mut self.compare;
+        match cstate.as_mut() {
+            Some(cs) => {
+                let start = scene.hit_count();
+                let mut scratch = Vec::new();
+                (*compare_metrics, *compare_viewport_h) = render_transcript(
+                    cs,
+                    scroll,
+                    *focused_node,
+                    None,
+                    body,
+                    &self.theme,
+                    self.mode,
+                    &self.measurer,
+                    security_dialog_open,
+                    popover_inert,
+                    &mut scratch,
+                    scene,
+                );
+                scene.retain_hits_from(start, |h| {
+                    let action = match h.action.as_str() {
+                        "card:toggle_raw" => "compare:toggle_raw",
+                        "card:focus" => "compare:focus",
+                        "transcript:toggle_reasoning" => "compare:toggle_reasoning",
+                        "transcript:jump_latest" => "compare:jump_latest",
+                        _ => return false,
+                    };
+                    h.action = action.to_owned();
+                    h.id = format!("compare:{}", h.id);
+                    true
+                });
+            }
+            None => match self.compare.error.clone() {
+                Some(err) => {
+                    crate::ui::label(
+                        scene,
+                        body.x + 3.0 * u,
+                        body.y + 3.0 * u,
+                        format!("Could not load {name}: {err}"),
+                        self.theme.color(self.mode, "status-error"),
+                        sm,
+                        FontWeight::Regular,
+                        body.w - 6.0 * u,
+                    );
+                    let retry = Rect::new(
+                        body.x + 3.0 * u,
+                        body.y + 3.0 * u + sm.line_height + 2.0 * u,
+                        crate::ui::button_width(&self.measurer, "Retry", sm, u),
+                        24.0,
+                    );
+                    crate::ui::button(
+                        scene,
+                        &self.theme,
+                        self.mode,
+                        retry,
+                        "Retry",
+                        sm,
+                        crate::ui::ButtonKind::Secondary,
+                        false,
+                        false,
+                    );
+                    crate::ui::hit(scene, retry, "compare:retry", "");
+                }
+                None => crate::ui::label(
+                    scene,
+                    body.x + 3.0 * u,
+                    body.y + 3.0 * u,
+                    format!("Loading {name}"),
+                    self.theme.color(self.mode, "muted-foreground"),
+                    sm,
+                    FontWeight::Regular,
+                    body.w - 6.0 * u,
+                ),
+            },
+        }
+        if self.compare.menu_open {
+            let menu = Rect::new(
+                sel.x,
+                sel.y + 26.0,
+                220.0_f32.max(sel.w),
+                others.len().min(8) as f32 * 28.0 + 2.0 * u,
+            );
+            scene.fill_rect(
+                menu,
+                self.theme.color(self.mode, "popover"),
+                geom.radius_sm(),
+            );
+            scene.stroke_rect(
+                menu,
+                self.theme.color(self.mode, "border"),
+                1.0,
+                geom.radius_sm(),
+                false,
+            );
+            crate::ui::block_hits(scene, menu, "compare:menu_noop");
+            let mut ry = menu.y + u;
+            for (id, bname, _) in others.iter().take(8) {
+                let row = Rect::new(menu.x, ry, menu.w, 28.0);
+                if *id == bid {
+                    scene.fill_rect(row, self.theme.color(self.mode, "accent"), 0.0);
+                }
+                crate::ui::label(
+                    scene,
+                    row.x + 3.0 * u,
+                    row.y + 5.0,
+                    bname.clone(),
+                    self.theme.color(
+                        self.mode,
+                        if *id == bid {
+                            "accent-foreground"
+                        } else {
+                            "popover-foreground"
+                        },
+                    ),
+                    sm,
+                    FontWeight::Regular,
+                    row.w - 6.0 * u,
+                );
+                crate::ui::hit(scene, row, "compare:pick", id.clone());
+                ry += 28.0;
+            }
+        }
+    }
+
+    fn render_inspector_host(
+        &mut self,
+        rect: Rect,
+        security_dialog_open: bool,
+        popover_inert: bool,
+        actions: &mut Vec<ViewButtonAction>,
+        scene: &mut SceneBuilder,
+    ) {
+        let geom = self.theme.geometry().clone();
+        let u = geom.space_unit;
+        let sm = type_metrics(geom.text_base, TypeStep::Sm);
+        scene.fill_rect(rect, self.theme.color(self.mode, "background"), 0.0);
+        let call = self
+            .focused_node_id
+            .filter(|id| self.state.execs.contains_key(id))
+            .or_else(|| {
+                self.tree_nav
+                    .selected_node_id
+                    .filter(|id| self.state.execs.contains_key(id))
+            });
+        let shown = call.is_some_and(|cid| {
+            render_inspector_card(
+                &mut self.state,
+                cid,
+                rect.inset(2.0 * u, 2.0 * u),
+                &self.theme,
+                self.mode,
+                &self.measurer,
+                security_dialog_open,
+                popover_inert,
+                actions,
+                scene,
+            )
+        });
+        if !shown {
+            crate::ui::label(
+                scene,
+                rect.x + 3.0 * u,
+                rect.y + 7.0,
+                "Inspector",
+                self.theme.color(self.mode, "foreground"),
+                sm,
+                FontWeight::Semibold,
+                rect.w - 6.0 * u,
+            );
+            scene.line(
+                rect.x,
+                rect.y + 31.5,
+                rect.x + rect.w,
+                rect.y + 31.5,
+                self.theme.color(self.mode, "border"),
+                1.0,
+            );
+            crate::ui::label(
+                scene,
+                rect.x + 3.0 * u,
+                rect.y + 32.0 + 3.0 * u,
+                "Select a tool call to inspect it.",
+                self.theme.color(self.mode, "muted-foreground"),
+                sm,
+                FontWeight::Regular,
+                rect.w - 6.0 * u,
+            );
+        }
     }
 
     fn render_status_bar(
@@ -2461,7 +3803,12 @@ impl VfWebApp {
         );
         self.render_plugin_slot(
             "statusbar.items",
-            Rect::new(bounds.x + 290.0, bounds.y + 2.0, (bounds.w - 300.0).max(0.0), 20.0),
+            Rect::new(
+                bounds.x + 290.0,
+                bounds.y + 2.0,
+                (bounds.w - 300.0).max(0.0),
+                20.0,
+            ),
             security_dialog_open,
             popover_inert,
             actions,
@@ -2485,14 +3832,19 @@ impl VfWebApp {
             return;
         };
         let active_bid = self.state.active_branch_id().map(ToOwned::to_owned);
-        let u = self.theme.geometry().space_unit;
         let xs = type_metrics(self.theme.geometry().text_base, TypeStep::Xs);
         let mut y = bounds.y;
         for (idx, reg) in entries.iter().enumerate() {
-            if self.state.boundary.is_blocked(&reg.plugin_id, &reg.content_hash) {
+            if self
+                .state
+                .boundary
+                .is_blocked(&reg.plugin_id, &reg.content_hash)
+            {
                 continue;
             }
             let inst = format!("slot:{slot_key}:{idx}");
+            self.state
+                .note_slot_evaluated(&reg.plugin_id, &reg.content_hash);
             let doc = self
                 .state
                 .plugin_docs
@@ -2524,29 +3876,1286 @@ impl VfWebApp {
             let slot_rect = Rect::new(bounds.x, y, bounds.w, (bounds.y + bounds.h - y).max(0.0));
             if let Err(diag) = render_view_spec(&reg.spec, slot_rect, &mut env, scene) {
                 self.state
-                    .record_slot_failure(&reg.plugin_id, &reg.content_hash, diag.clone());
-                let strip = Rect::new(bounds.x, y, bounds.w, 24.0_f32.min(slot_rect.h));
-                scene.fill_rect(strip, self.theme.color(self.mode, "card"), 0.0);
-                scene.fill_rect(
-                    Rect::new(strip.x, strip.y, 2.0, strip.h),
-                    self.theme.color(self.mode, "status-warning"),
-                    0.0,
-                );
-                scene.text(
-                    strip.x + 2.0 * u,
-                    strip.y + 4.0,
-                    format!("! {} slot failed ({})", reg.plugin_id, diag.code),
-                    self.theme.color(self.mode, "status-warning"),
-                    xs.size,
-                    xs.line_height,
+                    .record_slot_failure(&reg.plugin_id, &reg.content_hash, diag);
+                let tab_id = format!("{}/{}", reg.plugin_id, reg.view_id);
+                let details = self
+                    .panels_state
+                    .details_open
+                    .contains(&(slot_key.to_owned(), tab_id.clone()));
+                if let Some(info) = self.strip_info(
+                    slot_key,
+                    &tab_id,
+                    &reg.title,
+                    &reg.plugin_id,
+                    &reg.content_hash,
+                    details,
                     false,
-                    FontWeight::Medium,
-                    false,
-                    Some((strip.w - 4.0 * u).max(0.0)),
-                );
+                ) {
+                    if matches!(slot_key, "topbar.items" | "statusbar.items") {
+                        // Inline bars have no room for a strip (section 8.3.1): a 16 px icon
+                        // button in the state color opens plugin health.
+                        let icon = Rect::new(
+                            bounds.x,
+                            y + (slot_rect.h.min(24.0) - 16.0) * 0.5,
+                            16.0,
+                            16.0,
+                        );
+                        crate::ui::label(
+                            scene,
+                            icon.x,
+                            icon.y,
+                            if info.isolated { "(x)" } else { "(!)" },
+                            self.theme.color(
+                                self.mode,
+                                if info.isolated {
+                                    "status-error"
+                                } else {
+                                    "status-warning"
+                                },
+                            ),
+                            xs,
+                            FontWeight::Semibold,
+                            18.0,
+                        );
+                        crate::ui::hit(scene, icon, "fallback:health", reg.plugin_id.clone());
+                    } else {
+                        render_fallback_strip(
+                            &info,
+                            Rect::new(bounds.x, y, bounds.w, info.height().min(slot_rect.h)),
+                            &self.theme,
+                            self.mode,
+                            &self.measurer,
+                            scene,
+                        );
+                    }
+                }
             }
             y += 32.0;
         }
+    }
+}
+
+/// `$local` and surface key of a stage template leaf. The template path keeps it stable while
+/// panes fold and unfold.
+fn stage_instance_id(plugin_id: &str, view_id: &str, path: &str) -> String {
+    format!("stage:{plugin_id}:{view_id}:{path}")
+}
+
+fn push_clip_opt(scene: &mut SceneBuilder, clip: Option<Rect>) {
+    if let Some(c) = clip {
+        scene.push_clip(c);
+    }
+}
+
+fn pop_clip_opt(scene: &mut SceneBuilder, clip: Option<Rect>) {
+    if clip.is_some() {
+        scene.pop_clip();
+    }
+}
+
+/// Collects the static `(surface_id, entrypoint)` pairs of a view tree.
+fn collect_surfaces(node: &ViewNode, out: &mut Vec<(String, String)>) {
+    match node {
+        ViewNode::Surface {
+            surface_id,
+            entrypoint,
+            ..
+        } => out.push((surface_id.clone(), entrypoint.clone())),
+        ViewNode::Row { children, .. } | ViewNode::Col { children, .. } => {
+            for c in children {
+                collect_surfaces(c, out);
+            }
+        }
+        ViewNode::Split { first, second, .. } => {
+            collect_surfaces(first, out);
+            collect_surfaces(second, out);
+        }
+        ViewNode::Tabs { tabs, .. } => {
+            for t in tabs {
+                collect_surfaces(&t.content, out);
+            }
+        }
+        ViewNode::Scroll { child, .. } | ViewNode::Disclosure { child, .. } => {
+            collect_surfaces(child, out);
+        }
+        ViewNode::List {
+            item_template,
+            empty,
+            ..
+        } => {
+            collect_surfaces(item_template, out);
+            if let Some(e) = empty {
+                collect_surfaces(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl VfWebApp {
+    fn close_transient_menus(&mut self, action: &str) {
+        if !matches!(action, "card:menu" | "rollback:open") {
+            self.state.card_menu_open = None;
+        }
+        if !matches!(action, "tree:menu" | "rollback:open") {
+            self.tree_nav.menu_open = None;
+        }
+        if !action.starts_with("panel:") && action != "ring0:copy_plugin_path" {
+            self.panels_state.menu = None;
+            self.panels_state.focus = None;
+        }
+        if !action.starts_with("compare:") {
+            self.compare.menu_open = false;
+            self.compare.has_focus = false;
+        }
+        if !action.starts_with("preview:")
+            && let Some(p) = self.preview.as_mut()
+        {
+            p.focus = StripFocus::None;
+        }
+        if action != "stage:tab" {
+            self.stage_tab_focused = false;
+        }
+    }
+
+    /// Local wall clock (UTC plus the browser offset) used for failure times.
+    pub fn set_local_clock_ms(&mut self, local_ms: u64) {
+        self.local_clock_ms = local_ms;
+    }
+
+    /// Layout the stage shows: the preview when one runs, else the saved choice. A plugin layout
+    /// that failed in this window shows `default` with its fallback until the user acts.
+    fn effective_template(&self) -> (ResolvedTemplate, Option<StageFallback>) {
+        let desired = self.preview.as_ref().map_or_else(
+            || self.state.stage_layout_saved.clone(),
+            |p| p.layout.clone(),
+        );
+        let (template, fallback) = resolve_effective(&self.state, &desired);
+        if let Some(owner) = &template.owner
+            && self
+                .stage_failed
+                .as_ref()
+                .is_some_and(|(p, h)| *p == owner.plugin_id && *h == owner.content_hash)
+        {
+            let diag = self
+                .state
+                .boundary
+                .record(&owner.plugin_id, &owner.content_hash)
+                .and_then(|r| r.last_diagnostic.clone());
+            return (
+                ResolvedTemplate::builtin(BuiltinStageLayout::Default),
+                Some(StageFallback {
+                    plugin_id: owner.plugin_id.clone(),
+                    content_hash: owner.content_hash.clone(),
+                    title: template.title.clone(),
+                    code: diag
+                        .as_ref()
+                        .map_or_else(|| "render_failed".to_owned(), |d| d.code.clone()),
+                    pointer: diag.and_then(|d| d.pointer),
+                }),
+            );
+        }
+        (template, fallback)
+    }
+
+    /// Opens the stage layout gallery (section 14.3).
+    pub fn open_gallery(&mut self) {
+        let templates = gallery_templates(&self.state);
+        let current = self.preview.as_ref().map_or_else(
+            || self.state.stage_layout_saved.clone(),
+            |p| p.layout.clone(),
+        );
+        let mut gallery = GalleryState::open(
+            &templates,
+            &self.state.stage_layout_saved,
+            self.focused_node_id,
+        );
+        if let Some(pos) = templates.iter().position(|t| t.layout == current) {
+            gallery.selected = pos;
+        }
+        self.gallery = Some(gallery);
+        self.health_popover_open = false;
+        self.panels_state.menu = None;
+    }
+
+    fn close_gallery(&mut self) {
+        if let Some(g) = self.gallery.take()
+            && self.preview.is_none()
+            && let Some(ret) = g.return_focus
+        {
+            self.set_focused_node(Some(ret));
+        }
+    }
+
+    /// Starts a client only preview on the real stage (section 14.4).
+    pub fn start_preview(&mut self, layout: StageLayoutRef) {
+        if self.composer.is_composing {
+            self.deferred_layout = Some(DeferredLayoutOp::Preview(layout));
+            return;
+        }
+        let Some(template) = find_template(&self.state, &layout).filter(|t| t.eligible) else {
+            return;
+        };
+        let return_focus = self
+            .gallery
+            .as_ref()
+            .and_then(|g| g.return_focus)
+            .or(self.focused_node_id);
+        let panels_before = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.panels_before)
+            .or(Some((
+                self.panels.sidebar_left,
+                self.panels.sidebar_right,
+                self.panels.panel_bottom,
+            )));
+        if let Some((l, r, b)) = panels_before {
+            self.panels.sidebar_left = l;
+            self.panels.sidebar_right = r;
+            self.panels.panel_bottom = b;
+        }
+        if template.builtin_id() == Some(BuiltinStageLayout::Focused) {
+            self.panels.sidebar_left = false;
+            self.panels.sidebar_right = false;
+            self.panels.panel_bottom = false;
+        }
+        self.stage_failed = None;
+        self.stage_tab = CHAT_TAB.to_owned();
+        self.preview = Some(PreviewState {
+            layout,
+            title: template.title,
+            saving_op: None,
+            failed: false,
+            focus: StripFocus::Apply,
+            return_focus,
+            panels_before,
+        });
+        self.gallery = None;
+    }
+
+    /// Ends the preview and returns to the saved layout.
+    pub fn cancel_preview(&mut self) {
+        if self.composer.is_composing {
+            self.deferred_layout = Some(DeferredLayoutOp::Cancel);
+            return;
+        }
+        if let Some(p) = self.preview.take() {
+            if let Some((l, r, b)) = p.panels_before {
+                self.panels.sidebar_left = l;
+                self.panels.sidebar_right = r;
+                self.panels.panel_bottom = b;
+            }
+            if let Some(ret) = p.return_focus {
+                self.set_focused_node(Some(ret));
+            }
+        }
+    }
+
+    /// Sends `set_stage_layout`. The preview strip shows "Saving" until the harness answers.
+    pub fn apply_layout(&mut self, layout: StageLayoutRef, intents: &mut Vec<ClientIntent>) {
+        if self.composer.is_composing {
+            self.deferred_layout = Some(DeferredLayoutOp::Apply(layout));
+            return;
+        }
+        if self.preview.as_ref().is_none_or(|p| p.layout != layout) {
+            self.start_preview(layout.clone());
+        }
+        let Some(session) = self.state.session.as_ref() else {
+            return;
+        };
+        let session_uid = session.uid.clone();
+        let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
+        let op_id = self.state.next_op_id();
+        if let Some(p) = self.preview.as_mut() {
+            p.saving_op = Some(op_id.clone());
+            p.failed = false;
+            p.focus = StripFocus::None;
+        } else {
+            return;
+        }
+        self.gallery = None;
+        intents.push(ClientIntent::SetStageLayout {
+            session_uid,
+            branch_id,
+            layout,
+            op_id,
+        });
+    }
+
+    /// `Mod+Alt+0`: resets to `default` with no dialog and offers `Undo` for 6 s.
+    pub fn reset_layout(&mut self, intents: &mut Vec<ClientIntent>) {
+        if self.composer.is_composing {
+            self.deferred_layout = Some(DeferredLayoutOp::Reset);
+            return;
+        }
+        let previous = self.state.stage_layout_saved.clone();
+        self.gallery = None;
+        if let Some(p) = self.preview.take()
+            && let Some((l, r, b)) = p.panels_before
+        {
+            self.panels.sidebar_left = l;
+            self.panels.sidebar_right = r;
+            self.panels.panel_bottom = b;
+        }
+        self.stage_failed = None;
+        self.stage_tab = CHAT_TAB.to_owned();
+        let default = StageLayoutRef::default();
+        self.state.stage_layout_saved = default.clone();
+        let Some(session) = self.state.session.as_ref() else {
+            return;
+        };
+        let session_uid = session.uid.clone();
+        let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
+        let op_id = self.state.next_op_id();
+        self.reset_op = Some((op_id.clone(), previous.clone()));
+        if previous != default {
+            self.undo_toast = Some(UndoToast {
+                text: "Stage layout reset to Default.".to_owned(),
+                action_label: "Undo".to_owned(),
+                action: "layout:undo_reset".to_owned(),
+                payload: serde_json::to_string(&previous).unwrap_or_default(),
+                until_ms: self.now_ms.saturating_add(6000),
+                tone: Tone::Default,
+            });
+        }
+        intents.push(ClientIntent::SetStageLayout {
+            session_uid,
+            branch_id,
+            layout: default,
+            op_id,
+        });
+    }
+
+    fn run_deferred_layout(&mut self, intents: &mut Vec<ClientIntent>) {
+        match self.deferred_layout.take() {
+            Some(DeferredLayoutOp::Preview(l)) => self.start_preview(l),
+            Some(DeferredLayoutOp::Apply(l)) => self.apply_layout(l, intents),
+            Some(DeferredLayoutOp::Cancel) => self.cancel_preview(),
+            Some(DeferredLayoutOp::Reset) => self.reset_layout(intents),
+            None => {}
+        }
+    }
+
+    /// Settles a `set_stage_layout` answer. `raw` is the stored choice or the error body.
+    pub fn handle_stage_layout_response(&mut self, op_id: &str, ok: bool, raw: &str) {
+        let stored = if ok {
+            serde_json::from_str::<StageLayoutRef>(raw).ok()
+        } else {
+            None
+        };
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.saving_op.as_deref() == Some(op_id))
+        {
+            match stored {
+                Some(layout) => {
+                    self.state.stage_layout_saved = layout;
+                    if let Some(p) = self.preview.take()
+                        && let Some(ret) = p.return_focus
+                    {
+                        self.set_focused_node(Some(ret));
+                    }
+                }
+                None => {
+                    if let Some(p) = self.preview.as_mut() {
+                        p.saving_op = None;
+                        p.failed = true;
+                        p.focus = StripFocus::Apply;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some((reset_op, previous)) = self.reset_op.take() {
+            if reset_op != op_id {
+                self.reset_op = Some((reset_op, previous));
+                return;
+            }
+            match stored {
+                Some(layout) => self.state.stage_layout_saved = layout,
+                None => {
+                    self.state.stage_layout_saved = previous;
+                    self.undo_toast = None;
+                    self.state.toast = Some(ToastMessage {
+                        text: "Could not reset the stage layout.".to_owned(),
+                        tone: Tone::Danger,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Opens a rollback preflight for the range that ends at the head and starts after the parent
+    /// of `node_id` (section 15.2).
+    fn open_rollback_for_node(&mut self, node_id: i64, intents: &mut Vec<ClientIntent>) {
+        self.state.card_menu_open = None;
+        self.tree_nav.menu_open = None;
+        if self.state.run_blocks_rollback() {
+            self.state.toast = Some(ToastMessage {
+                text: "Stop the run first. A running tool can write the same files.".to_owned(),
+                tone: Tone::Warning,
+            });
+            return;
+        }
+        let Some(node) = self.state.nodes.get(&node_id) else {
+            return;
+        };
+        let anchor = node.parent_id;
+        let Some(tip) = self.state.active_branch().and_then(|b| b.head_node_id) else {
+            return;
+        };
+        self.request_rollback_preflight(
+            RollbackRequest::Range { anchor, tip },
+            Some(node_id),
+            intents,
+        );
+    }
+
+    fn request_rollback_preflight(
+        &mut self,
+        request: RollbackRequest,
+        node_id: Option<i64>,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let Some(session) = self.state.session.as_ref() else {
+            return;
+        };
+        let session_uid = session.uid.clone();
+        let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
+        intents.push(match &request {
+            RollbackRequest::Range { anchor, tip } => ClientIntent::RollbackPreflight {
+                session_uid,
+                branch_id,
+                anchor: *anchor,
+                tip: *tip,
+            },
+            RollbackRequest::Undo { record } => ClientIntent::RollbackUndoPreflight {
+                session_uid,
+                branch_id,
+                record: *record,
+            },
+        });
+        self.rollback_pending = Some(PendingPreflight {
+            session_uid: self
+                .state
+                .session
+                .as_ref()
+                .map_or_else(String::new, |s| s.uid.clone()),
+            branch_id: self.state.active_branch_id().unwrap_or("main").to_owned(),
+            request,
+            node_id,
+            started_ms: self.now_ms,
+            return_focus: self.focused_node_id.or(node_id),
+        });
+    }
+
+    /// Settles a preflight. A blocked plan opens no dialog.
+    pub fn handle_rollback_plan(&mut self, plan: FileRollbackPlan) {
+        let Some(pending) = self.rollback_pending.take() else {
+            return;
+        };
+        if !self.pending_matches_path(&pending) {
+            self.state.rollback_checking = None;
+            return;
+        }
+        self.state.rollback_checking = None;
+        match plan.blocked {
+            Some(FileRollbackBlocked::RunActive) => {
+                self.state.toast = Some(ToastMessage {
+                    text: "Stop the run first. A running tool can write the same files.".to_owned(),
+                    tone: Tone::Warning,
+                });
+                return;
+            }
+            Some(FileRollbackBlocked::NoTrackedFiles) => {
+                self.state.toast = Some(ToastMessage {
+                    text: "No file changes to roll back in these steps.".to_owned(),
+                    tone: Tone::Default,
+                });
+                return;
+            }
+            None => {}
+        }
+        self.rollback_queued = Some((plan, pending.request, pending.return_focus));
+        self.activate_queued_rollback();
+    }
+
+    fn activate_queued_rollback(&mut self) {
+        if self.rollback.is_some() || self.dialogs.is_open() {
+            return;
+        }
+        let Some((plan, request, return_focus)) = self.rollback_queued.take() else {
+            return;
+        };
+        self.health_popover_open = false;
+        self.gallery = None;
+        self.panels_state.menu = None;
+        self.rollback = Some(RollbackDialog::open(
+            plan,
+            request,
+            &self.state,
+            self.now_ms,
+            return_focus,
+        ));
+    }
+
+    /// Whether a preflight still belongs to the session and branch on screen.
+    fn pending_matches_path(&self, pending: &PendingPreflight) -> bool {
+        self.state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.uid == pending.session_uid)
+            && self.state.active_branch_id() == Some(pending.branch_id.as_str())
+    }
+
+    /// A preflight that failed shows an error toast with `Retry`.
+    pub fn handle_rollback_preflight_error(&mut self, message: &str) {
+        let Some(pending) = self.rollback_pending.take() else {
+            return;
+        };
+        if !self.pending_matches_path(&pending) {
+            self.state.rollback_checking = None;
+            return;
+        }
+        self.state.rollback_checking = None;
+        let text = format!(
+            "Could not check the files: {}.",
+            message.trim_end_matches('.')
+        );
+        self.rollback_retry = Some(pending);
+        self.undo_toast = Some(UndoToast {
+            text,
+            action_label: "Retry".to_owned(),
+            action: "rollback:retry".to_owned(),
+            payload: String::new(),
+            until_ms: self.now_ms.saturating_add(10_000),
+            tone: Tone::Danger,
+        });
+    }
+
+    /// Stores a compare for the open dialog.
+    pub fn handle_rollback_diff(
+        &mut self,
+        path: &str,
+        from: FileRollbackVersion,
+        to: FileRollbackVersion,
+        result: Result<FileRollbackDiff, String>,
+    ) {
+        let Some(tab) = DiffTab::from_versions(from, to) else {
+            return;
+        };
+        if let Some(d) = self.rollback.as_mut() {
+            let load = match result {
+                Ok(diff) => DiffLoad::Ready(diff),
+                Err(e) => DiffLoad::Failed(e),
+            };
+            d.diffs.insert((path.to_owned(), tab), load);
+        }
+    }
+
+    fn sync_rollback_diffs(&mut self) {
+        let Some(d) = self.rollback.as_mut() else {
+            return;
+        };
+        let Some((path, tab)) = d.wanted_diff() else {
+            return;
+        };
+        let Some(session) = self.state.session.as_ref() else {
+            return;
+        };
+        d.diffs.insert((path.clone(), tab), DiffLoad::Loading);
+        let (from, to) = tab.versions();
+        self.frame_intents.push(ClientIntent::RollbackDiff {
+            session_uid: session.uid.clone(),
+            branch_id: self.state.active_branch_id().unwrap_or("main").to_owned(),
+            plan_id: d.plan.plan_id.clone(),
+            path,
+            from,
+            to,
+        });
+    }
+
+    fn apply_rollback(&mut self, intents: &mut Vec<ClientIntent>) {
+        let now = self.now_ms;
+        let Some(session_uid) = self.state.session.as_ref().map(|s| s.uid.clone()) else {
+            return;
+        };
+        let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
+        let op_id = self.state.next_op_id();
+        let Some(d) = self.rollback.as_mut() else {
+            return;
+        };
+        if !d.can_apply(now) {
+            return;
+        }
+        d.phase = RollbackPhase::Applying {
+            op_id: op_id.clone(),
+        };
+        intents.push(ClientIntent::FileRollback {
+            session_uid,
+            branch_id,
+            plan_id: d.plan.plan_id.clone(),
+            plan_fp: d.plan.plan_fp.clone(),
+            choices: d.selections(),
+            op_id,
+        });
+    }
+
+    fn close_rollback(&mut self) {
+        if let Some(d) = self.rollback.take() {
+            if let Some(ret) = d.return_focus {
+                self.set_focused_node(Some(ret));
+            }
+            if let Some(active) = self.dialogs.active.as_mut() {
+                active.opened_at_ms = self.now_ms;
+            }
+        }
+    }
+
+    /// Settles `file_rollback`. Success closes the dialog and focuses the record card. A refusal
+    /// keeps the dialog with the reason and "Check again".
+    pub fn handle_rollback_apply_response(&mut self, op_id: &str, ok: bool, raw: &str) {
+        let matches = self.rollback.as_ref().is_some_and(|d| {
+            d.phase
+                == RollbackPhase::Applying {
+                    op_id: op_id.to_owned(),
+                }
+        });
+        if !matches {
+            return;
+        }
+        let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+        if ok && let Ok(result) = serde_json::from_value::<FileRollbackResult>(parsed.clone()) {
+            let n = result
+                .outcomes
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o.outcome,
+                        FileRollbackOutcome::Pending
+                            | FileRollbackOutcome::Restored
+                            | FileRollbackOutcome::Deleted
+                            | FileRollbackOutcome::Recreated
+                    )
+                })
+                .count();
+            self.state
+                .apply_rollback_outcomes(result.record_node_id, &result.outcomes);
+            if let Some(d) = self.rollback.as_mut() {
+                d.return_focus = Some(result.record_node_id);
+            }
+            self.close_rollback();
+            self.transcript_scroll.follow_tail = true;
+            if n == 0 {
+                self.undo_toast = None;
+                self.state.toast = Some(ToastMessage {
+                    text: "No file was rolled back. The files changed during review.".to_owned(),
+                    tone: Tone::Warning,
+                });
+                return;
+            }
+            self.undo_toast = Some(UndoToast {
+                text: format!(
+                    "{n} {} rolled back. Undo in the transcript.",
+                    if n == 1 { "file" } else { "files" }
+                ),
+                action_label: "Undo".to_owned(),
+                action: "rollback:undo".to_owned(),
+                payload: result.record_node_id.to_string(),
+                until_ms: self.now_ms.saturating_add(6000),
+                tone: Tone::Success,
+            });
+            return;
+        }
+        let code = parsed
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("rejected")
+            .to_owned();
+        let message = parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Request failed")
+            .to_owned();
+        if let Some(d) = self.rollback.as_mut() {
+            d.phase = RollbackPhase::Refused { code, message };
+            d.focus = RollbackFocus::Approve;
+        }
+    }
+
+    /// Loads the read only snapshot of the compared branch and folds the shared prefix.
+    pub fn load_compare_snapshot(&mut self, mut snap: PathSnapshot) {
+        if self.compare.branch_id.as_deref() != Some(snap.addr.branch.as_str()) {
+            return;
+        }
+        snap.approvals.clear();
+        snap.plugins.clear();
+        snap.run = None;
+        let mut cs = ClientState::new(self.state.safe_mode);
+        cs.load_path_snapshot(snap);
+        let active: Vec<i64> = self
+            .state
+            .active_branch_path()
+            .iter()
+            .filter(|n| n.kind != NodeKind::System)
+            .map(|n| n.id)
+            .collect();
+        let other: Vec<i64> = cs
+            .active_branch_path()
+            .iter()
+            .filter(|n| n.kind != NodeKind::System)
+            .map(|n| n.id)
+            .collect();
+        let shared = active
+            .iter()
+            .zip(other.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        cs.compare_shared = shared
+            .checked_sub(1)
+            .and_then(|i| other.get(i))
+            .map(|id| (*id, shared));
+        self.compare.ahead = other.len() - shared;
+        self.compare.behind = active.len() - shared;
+        self.compare.state = Some(cs);
+        self.compare.loading = None;
+        self.compare.error = None;
+        self.compare.scroll = VirtualListState::new();
+    }
+
+    /// A compare snapshot that failed to load shows its error with `Retry`.
+    pub fn handle_compare_snapshot_error(&mut self, branch_id: &str, message: &str) {
+        if self.compare.branch_id.as_deref() != Some(branch_id) {
+            return;
+        }
+        self.compare.loading = None;
+        self.compare.error = Some(message.trim().trim_end_matches('.').to_owned());
+    }
+
+    /// Handles the hit actions of layouts, panels, compare and rollback. Returns whether it did.
+    fn handle_phase_two_hit(
+        &mut self,
+        action: &str,
+        payload: &str,
+        intents: &mut Vec<ClientIntent>,
+    ) -> bool {
+        match action {
+            "layout:open_gallery" => self.open_gallery(),
+            "layout:undo_reset" => {
+                self.undo_toast = None;
+                if let Ok(previous) = serde_json::from_str::<StageLayoutRef>(payload) {
+                    self.reset_op = None;
+                    self.apply_layout(previous, intents);
+                }
+            }
+            "gallery:close" => self.close_gallery(),
+            "gallery:noop" | "rollback:noop" | "panel:menu_noop" | "compare:menu_noop"
+            | "card:menu_noop" | "tree:menu_noop" => {}
+            "gallery:select" => {
+                if let (Ok(idx), Some(g)) = (payload.parse::<usize>(), self.gallery.as_mut()) {
+                    g.selected = idx;
+                    g.focus = GalleryFocus::Grid;
+                }
+            }
+            "gallery:preview" | "gallery:apply" => {
+                let templates = gallery_templates(&self.state);
+                let chosen = self.gallery.as_ref().and_then(|g| {
+                    can_preview(&templates, g.selected, &self.state.stage_layout_saved)
+                        .then(|| templates.get(g.selected).map(|t| t.layout.clone()))
+                        .flatten()
+                });
+                if let Some(layout) = chosen {
+                    if action == "gallery:preview" {
+                        self.start_preview(layout);
+                    } else {
+                        self.apply_layout(layout, intents);
+                    }
+                }
+            }
+            "preview:back" => {
+                self.open_gallery();
+            }
+            "preview:cancel" => self.cancel_preview(),
+            "preview:apply" => {
+                if let Some(layout) = self.preview.as_ref().map(|p| p.layout.clone()) {
+                    self.apply_layout(layout, intents);
+                }
+            }
+            "stage:tab" => {
+                self.stage_tab = payload.to_owned();
+                self.stage_tab_focused = true;
+            }
+            "stage:divider" => {
+                if let Ok(idx) = payload.parse::<usize>() {
+                    self.drag = self
+                        .last_stage_solve
+                        .as_ref()
+                        .and_then(|s| s.dividers.get(idx).cloned());
+                }
+            }
+            "fallback:reset_layout" => self.reset_layout(intents),
+            "fallback:health" => {
+                self.health_popover_open = true;
+                self.state
+                    .popover_expanded_details
+                    .insert(payload.to_owned());
+                let healthy = self
+                    .state
+                    .boundary
+                    .records()
+                    .into_iter()
+                    .filter(|r| r.plugin_id == payload)
+                    .all(|r| r.state == PluginHealthState::Healthy);
+                if healthy {
+                    self.state.toast = Some(ToastMessage {
+                        text: format!("{payload} is healthy again."),
+                        tone: Tone::Success,
+                    });
+                }
+            }
+            "fallback:details" => {
+                if let Some((slot, tab)) = payload.split_once('|') {
+                    let key = (slot.to_owned(), tab.to_owned());
+                    if !self.panels_state.details_open.remove(&key) {
+                        self.panels_state.details_open.insert(key);
+                    }
+                }
+            }
+            "panel:select_tab" => {
+                if let Some((slot, tab)) = payload.split_once('|') {
+                    self.panels_state
+                        .active
+                        .insert(slot.to_owned(), tab.to_owned());
+                    self.panels_state.focus = Some(slot.to_owned());
+                    self.panels_state.menu = None;
+                }
+            }
+            "panel:overflow" | "panel:actions" => {
+                let menu = if action == "panel:overflow" {
+                    PanelMenu::Overflow
+                } else {
+                    PanelMenu::Actions
+                };
+                let open = Some((payload.to_owned(), menu));
+                self.panels_state.menu = if self.panels_state.menu == open {
+                    None
+                } else {
+                    open
+                };
+                self.panels_state.menu_scroll = 0.0;
+            }
+            "panel:toggle" => {
+                self.panels_state.menu = None;
+                match payload {
+                    "sidebar.left" => {
+                        self.panels.sidebar_left = false;
+                        self.panels.drawer_left_open = false;
+                    }
+                    "sidebar.right" => {
+                        self.panels.sidebar_right = false;
+                        self.panels.drawer_right_open = false;
+                        self.panels_state.opened_empty.remove("sidebar.right");
+                    }
+                    _ => {
+                        self.panels.panel_bottom = false;
+                        self.panels_state.opened_empty.remove("panel.bottom");
+                    }
+                }
+            }
+            "panel:hide" => {
+                if let Some((slot, tab)) = payload.split_once('|') {
+                    self.panels_state
+                        .hidden
+                        .insert((slot.to_owned(), tab.to_owned()));
+                    self.panels_state.active.remove(slot);
+                }
+                self.panels_state.menu = None;
+            }
+            "panel:show_hidden" => {
+                self.panels_state.hidden.retain(|(s, _)| s != payload);
+                self.panels_state.menu = None;
+            }
+            "panel:owner" => {
+                self.panels_state.menu = None;
+                self.health_popover_open = true;
+                self.state
+                    .popover_expanded_details
+                    .insert(payload.to_owned());
+            }
+            "toast:action" => {
+                if let Some(t) = self.undo_toast.take() {
+                    self.handle_phase_two_hit(&t.action, &t.payload, intents);
+                }
+            }
+            "compare:menu" => self.compare.menu_open = !self.compare.menu_open,
+            "compare:pick" => {
+                self.compare.menu_open = false;
+                if self.compare.branch_id.as_deref() != Some(payload) {
+                    self.compare.branch_id = Some(payload.to_owned());
+                    self.compare.state = None;
+                    self.compare.loading = None;
+                    self.compare.error = None;
+                }
+            }
+            "compare:retry" => {
+                self.compare.error = None;
+                self.compare.loading = None;
+            }
+            "compare:toggle_raw" => {
+                if let (Ok(nid), Some(cs)) = (payload.parse::<i64>(), self.compare.state.as_mut())
+                    && !cs.raw_toggles.insert(nid)
+                {
+                    cs.raw_toggles.remove(&nid);
+                }
+            }
+            "compare:focus" => {
+                self.compare.focused_node = payload.parse::<i64>().ok();
+                self.compare.has_focus = true;
+            }
+            "compare:toggle_reasoning" => {
+                if let Some(cs) = self.compare.state.as_mut()
+                    && let Some(nid) = payload
+                        .strip_prefix("reason-")
+                        .and_then(|s| s.parse::<i64>().ok())
+                {
+                    let next = !cs
+                        .reasoning_expand_overrides
+                        .get(&nid)
+                        .copied()
+                        .unwrap_or(false);
+                    cs.reasoning_expand_overrides.insert(nid, next);
+                }
+            }
+            "compare:jump_latest" => self.compare.scroll.follow_tail = true,
+            "card:menu" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.state.card_menu_open = if self.state.card_menu_open == Some(cid) {
+                        None
+                    } else {
+                        Some(cid)
+                    };
+                    self.set_focused_node(Some(cid));
+                }
+            }
+            "tree:menu" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.tree_nav.menu_open = if self.tree_nav.menu_open == Some(nid) {
+                        None
+                    } else {
+                        Some(nid)
+                    };
+                }
+            }
+            "rollback:open" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.open_rollback_for_node(nid, intents);
+                }
+            }
+            "rollback:open_range" => {
+                if let Some((a, t)) = payload.split_once(':')
+                    && let (Ok(anchor), Ok(tip)) = (a.parse::<i64>(), t.parse::<i64>())
+                {
+                    if self.state.run_blocks_rollback() {
+                        self.state.toast = Some(ToastMessage {
+                            text: "Stop the run first. A running tool can write the same files."
+                                .to_owned(),
+                            tone: Tone::Warning,
+                        });
+                    } else {
+                        self.request_rollback_preflight(
+                            RollbackRequest::Range {
+                                anchor: Some(anchor),
+                                tip,
+                            },
+                            None,
+                            intents,
+                        );
+                    }
+                }
+            }
+            "rollback:retry" => {
+                if let Some(p) = self.rollback_retry.take() {
+                    self.request_rollback_preflight(p.request, p.node_id, intents);
+                }
+            }
+            "rollback:undo" => {
+                if let Ok(record) = payload.parse::<i64>() {
+                    if self.state.run_blocks_rollback() {
+                        self.state.toast = Some(ToastMessage {
+                            text: "Stop the run first. A running tool can write the same files."
+                                .to_owned(),
+                            tone: Tone::Warning,
+                        });
+                    } else {
+                        self.request_rollback_preflight(
+                            RollbackRequest::Undo { record },
+                            Some(record),
+                            intents,
+                        );
+                    }
+                }
+            }
+            "rollback:focus_record" => {
+                if let Ok(record) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(record));
+                    self.transcript_scroll.follow_tail = false;
+                    self.transcript_scroll.anchor_id = Some(format!("rb-{record}"));
+                    self.transcript_scroll.anchor_offset_in_item = 0.0;
+                }
+            }
+            "rollback:save_menu" => {
+                if let Ok(record) = payload.parse::<i64>()
+                    && !self.state.rollback_save_open.remove(&record)
+                {
+                    self.state.rollback_save_open.insert(record);
+                }
+            }
+            "rollback:save_blob" => {
+                if let Some((hash, path)) = payload.split_once('|') {
+                    let file_name = path.rsplit('/').next().unwrap_or(path).to_owned();
+                    intents.push(ClientIntent::DownloadBlob {
+                        hash: hash.to_owned(),
+                        file_name,
+                    });
+                }
+            }
+            "rollback:cancel" => {
+                if self.rollback.as_ref().is_some_and(|d| !d.is_applying()) {
+                    self.close_rollback();
+                }
+            }
+            "rollback:apply" => self.apply_rollback(intents),
+            "rollback:check_again" => {
+                if let Some(d) = self.rollback.take() {
+                    self.request_rollback_preflight(d.request, None, intents);
+                    if let Some(p) = self.rollback_pending.as_mut() {
+                        p.return_focus = d.return_focus;
+                    }
+                }
+            }
+            "rollback:toggle" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.toggle_ready(payload);
+                }
+            }
+            "rollback:open_file" => {
+                let vw = self.last_viewport.0;
+                if let Some(d) = self.rollback.as_mut() {
+                    d.focus = RollbackFocus::FileList;
+                    d.open_file(payload, vw);
+                }
+            }
+            "rollback:toggle_already" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.already_open = !d.already_open;
+                }
+            }
+            "rollback:toggle_details" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.details_open = !d.details_open;
+                    d.focus = RollbackFocus::Details;
+                }
+            }
+            "rollback:back" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.narrow_compare = false;
+                }
+            }
+            "rollback:tab" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.tab = match payload {
+                        "since_agent" => DiffTab::SinceAgent,
+                        "agents_change" => DiffTab::AgentsChange,
+                        _ => DiffTab::IfRestored,
+                    };
+                    d.diff_scroll = 0.0;
+                    d.focus = RollbackFocus::DiffTabs;
+                }
+            }
+            "rollback:choose" => {
+                if let Some(d) = self.rollback.as_mut()
+                    && let Some((choice, path)) = payload.split_once('|')
+                {
+                    let c = if choice == "restore_before" {
+                        FileRollbackChoice::RestoreBefore
+                    } else {
+                        FileRollbackChoice::KeepCurrent
+                    };
+                    d.set_choice(path, c);
+                    d.focus = RollbackFocus::Choice;
+                }
+            }
+            "rollback:copy_hash" => {
+                intents.push(ClientIntent::CopyText {
+                    text: payload.to_owned(),
+                });
+            }
+            "rollback:diff_area" => {}
+            _ => return false,
+        }
+        true
+    }
+
+    /// Keys for the rollback dialog, the gallery, the preview strip and the stage shortcuts.
+    /// Returns `None` when the key is not theirs.
+    #[allow(clippy::too_many_arguments)]
+    fn route_phase_two_key(
+        &mut self,
+        mod_primary: bool,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        key: &str,
+        repeat: bool,
+    ) -> Option<Vec<ClientIntent>> {
+        let mut intents = Vec::new();
+        let plain = !mod_primary && !ctrl && !alt && !shift;
+        let lower = key.to_ascii_lowercase();
+        let is_esc = key == "Escape" || key == "Esc";
+        if let Some(d) = self.rollback.as_mut() {
+            let vw = self.last_viewport.0;
+            match d.handle_key(key, mod_primary, shift, repeat, self.now_ms, vw) {
+                RollbackKeyOutcome::Nothing => {}
+                RollbackKeyOutcome::Cancel => self.close_rollback(),
+                RollbackKeyOutcome::Apply => self.apply_rollback(&mut intents),
+                RollbackKeyOutcome::CheckAgain => {
+                    self.handle_phase_two_hit("rollback:check_again", "", &mut intents);
+                }
+            }
+            return Some(intents);
+        }
+        if self.dialogs.is_open() {
+            return None;
+        }
+        if mod_primary && alt && !shift && key == "0" {
+            if !repeat {
+                self.reset_layout(&mut intents);
+            }
+            return Some(intents);
+        }
+        if self.gallery.is_some() {
+            let count = gallery_templates(&self.state).len();
+            let Some(g) = self.gallery.as_mut() else {
+                return Some(intents);
+            };
+            if repeat && key == "Enter" {
+                return Some(intents);
+            }
+            if is_esc {
+                self.close_gallery();
+            } else if key == "Tab" {
+                let order = [
+                    GalleryFocus::Grid,
+                    GalleryFocus::Close,
+                    GalleryFocus::Preview,
+                    GalleryFocus::Apply,
+                ];
+                let pos = order.iter().position(|f| *f == g.focus).unwrap_or(0);
+                let next = if shift { (pos + 3) % 4 } else { (pos + 1) % 4 };
+                g.focus = order.get(next).copied().unwrap_or(GalleryFocus::Grid);
+            } else if mod_primary && key == "Enter" {
+                self.handle_phase_two_hit("gallery:apply", "", &mut intents);
+            } else if key == "Enter" || (key == " " && g.focus != GalleryFocus::Grid) {
+                match g.focus {
+                    GalleryFocus::Grid | GalleryFocus::Preview => {
+                        self.handle_phase_two_hit("gallery:preview", "", &mut intents);
+                    }
+                    GalleryFocus::Close => self.close_gallery(),
+                    GalleryFocus::Apply => {
+                        self.handle_phase_two_hit("gallery:apply", "", &mut intents);
+                    }
+                }
+            } else if g.focus == GalleryFocus::Grid && key.starts_with("Arrow") {
+                g.move_selection(key, count);
+            }
+            return Some(intents);
+        }
+        if mod_primary && alt && !shift && lower == "g" {
+            self.open_gallery();
+            return Some(intents);
+        }
+        if let Some(p) = self.preview.as_mut()
+            && p.focus != StripFocus::None
+            && !p.is_saving()
+        {
+            if is_esc {
+                self.cancel_preview();
+                return Some(intents);
+            }
+            if mod_primary && key == "Enter" {
+                self.handle_phase_two_hit("preview:apply", "", &mut intents);
+                return Some(intents);
+            }
+            if key == "Tab" {
+                p.focus = match (p.focus, shift) {
+                    (StripFocus::Back, false) | (StripFocus::Apply, true) => StripFocus::Cancel,
+                    (StripFocus::Cancel, false) => StripFocus::Apply,
+                    (StripFocus::Cancel, true) => StripFocus::Back,
+                    _ => StripFocus::Back,
+                };
+                return Some(intents);
+            }
+            if (key == "Enter" || key == " ") && plain && !repeat {
+                let act = match p.focus {
+                    StripFocus::Back => "preview:back",
+                    StripFocus::Cancel => "preview:cancel",
+                    _ => "preview:apply",
+                };
+                self.handle_phase_two_hit(act, "", &mut intents);
+                return Some(intents);
+            }
+        }
+        if is_esc {
+            if self.compare.menu_open
+                || self.panels_state.menu.is_some()
+                || self.state.card_menu_open.is_some()
+                || self.tree_nav.menu_open.is_some()
+            {
+                self.compare.menu_open = false;
+                self.panels_state.menu = None;
+                self.state.card_menu_open = None;
+                self.tree_nav.menu_open = None;
+                return Some(intents);
+            }
+            return None;
+        }
+        if self.composer.focused {
+            return None;
+        }
+        if plain && lower == "z" && !repeat {
+            let target = self
+                .focused_node_id
+                .filter(|id| self.state.nodes.contains_key(id))
+                .or(self.tree_nav.selected_node_id);
+            if let Some(nid) = target
+                && self.state.range_has_fs_write(nid)
+            {
+                self.open_rollback_for_node(nid, &mut intents);
+                return Some(intents);
+            }
+            return None;
+        }
+        if plain && key == "Enter" && self.compare.has_focus {
+            if let Some(bid) = self.compare.branch_id.clone()
+                && let Some(intent) = self.state.checkout_branch(&bid)
+            {
+                self.compare.has_focus = false;
+                intents.push(intent);
+            }
+            return Some(intents);
+        }
+        if plain
+            && matches!(key, "ArrowLeft" | "ArrowRight" | "Home" | "End")
+            && let Some(slot) = self.panels_state.focus.clone()
+        {
+            let tabs = self.panel_tabs_for(&slot);
+            if self.panels_state.step_tab(&slot, &tabs, key) {
+                return Some(intents);
+            }
+        }
+        None
     }
 }
 
@@ -2738,7 +5347,11 @@ mod tests {
                 content_hash: "1112223".to_owned(),
                 origin: Origin::Project,
                 disabled: false,
-                views: vec![top_btn],
+                views: vec![vf_harness_proto::view::PluginView {
+                    id: "top-btn".to_owned(),
+                    title: "Test view".to_owned(),
+                    spec: top_btn,
+                }],
                 ..PluginRegistration::default()
             }],
             models: Vec::new(),
@@ -2808,7 +5421,11 @@ mod tests {
                 content_hash: "badhash".to_owned(),
                 origin: Origin::Project,
                 disabled: false,
-                views: vec![broken_dock],
+                views: vec![vf_harness_proto::view::PluginView {
+                    id: "broken-dock".to_owned(),
+                    title: "Test view".to_owned(),
+                    spec: broken_dock,
+                }],
                 ..PluginRegistration::default()
             }],
             models: Vec::new(),
@@ -3195,7 +5812,9 @@ mod tests {
     #[test]
     fn phase1_spec_d_raw_awaiting_approval_preserves_footer_and_frozen_args() {
         use vf_gpui::scene::DrawCommand;
-        use vf_harness_proto::events::{ApprovalDecision, ApprovalId, ServerEvent, ServerEventEnvelope};
+        use vf_harness_proto::events::{
+            ApprovalDecision, ApprovalId, ServerEvent, ServerEventEnvelope,
+        };
         use vf_harness_proto::tree::{Branch, ExecClass, ExecStatus, Node, SessionMeta};
 
         let rects_intersect = |a: Rect, b: Rect| {
@@ -3458,7 +6077,10 @@ mod tests {
             key: "Enter".to_owned(),
             repeat: false,
         });
-        assert!(early_key.is_empty(), "500ms focus guard must block early Mod+Enter");
+        assert!(
+            early_key.is_empty(),
+            "500ms focus guard must block early Mod+Enter"
+        );
 
         app.set_now_ms(2000);
         let repeat_key = app.dispatch_ui_event(UiEvent::KeyDown {
@@ -3572,15 +6194,23 @@ mod tests {
             plugins: vec![
                 PluginRegistration {
                     plugin_id: "trusted".to_owned(),
-                    content_hash: "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_owned(),
+                    content_hash:
+                        "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
+                            .to_owned(),
                     origin: Origin::UserGlobal,
                     disabled: false,
-                    views: vec![surface_spec.clone()],
+                    views: vec![vf_harness_proto::view::PluginView {
+                        id: "canvas".to_owned(),
+                        title: "Canvas view".to_owned(),
+                        spec: surface_spec.clone(),
+                    }],
                     ..PluginRegistration::default()
                 },
                 PluginRegistration {
                     plugin_id: "ws.alpha".to_owned(),
-                    content_hash: "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999".to_owned(),
+                    content_hash:
+                        "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999"
+                            .to_owned(),
                     origin: Origin::Project,
                     tier: PluginTier::C1,
                     capabilities: vec!["L1".to_owned(), "L2".to_owned()],
@@ -3590,7 +6220,9 @@ mod tests {
                 },
                 PluginRegistration {
                     plugin_id: "ws.beta".to_owned(),
-                    content_hash: "ffff0000111122223333444455556666777788889999aaaabbbbccccddddeeee".to_owned(),
+                    content_hash:
+                        "ffff0000111122223333444455556666777788889999aaaabbbbccccddddeeee"
+                            .to_owned(),
                     origin: Origin::Project,
                     tier: PluginTier::B,
                     capabilities: vec!["L1".to_owned()],
@@ -3623,9 +6255,15 @@ mod tests {
         app.dispatch_ui_event(UiEvent::ComposerInput {
             text: "draft in progress".to_owned(),
         });
+        app.panels_state
+            .active
+            .insert("sidebar.right".to_owned(), "trusted/canvas".to_owned());
         app.load_snapshot(make_snap());
         assert!(!app.dialogs.is_open());
-        assert_eq!(app.state.boundary.highest_state(), Some(PluginHealthState::NeedsTrust));
+        assert_eq!(
+            app.state.boundary.highest_state(),
+            Some(PluginHealthState::NeedsTrust)
+        );
 
         app.dispatch_ui_event(UiEvent::ComposerInput {
             text: String::new(),
@@ -3726,9 +6364,13 @@ mod tests {
         };
 
         let f_applying = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(f_applying.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::Text { text, .. } if text == "Trusting")
-        }));
+        assert!(
+            f_applying
+                .scene
+                .commands
+                .iter()
+                .any(|c| { matches!(c, DrawCommand::Text { text, .. } if text == "Trusting") })
+        );
         let ignored_enter = app.dispatch_ui_event(UiEvent::KeyDown {
             mod_primary: false,
             ctrl: false,
@@ -3744,9 +6386,13 @@ mod tests {
             message: "hash mismatch on stage 3".to_owned(),
         });
         let f_err = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(f_err.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::Text { text, .. } if text == "Retry")
-        }));
+        assert!(
+            f_err
+                .scene
+                .commands
+                .iter()
+                .any(|c| { matches!(c, DrawCommand::Text { text, .. } if text == "Retry") })
+        );
 
         let Some(retry_hit) = f_err
             .scene
@@ -3772,9 +6418,13 @@ mod tests {
         assert_ne!(op_id, retry_op);
 
         let f_reapply = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(f_reapply.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::Text { text, .. } if text == "Trusting")
-        }));
+        assert!(
+            f_reapply
+                .scene
+                .commands
+                .iter()
+                .any(|c| { matches!(c, DrawCommand::Text { text, .. } if text == "Trusting") })
+        );
         let cancel_on_applying = app.dispatch_ui_event(UiEvent::KeyDown {
             mod_primary: false,
             ctrl: false,
@@ -3809,7 +6459,11 @@ mod tests {
             })
             .collect();
         assert!(!texts_second.iter().any(|t| t == "1 of 1"));
-        assert!(texts_second.iter().any(|t| t == "Plugin changed. Trust the new version?"));
+        assert!(
+            texts_second
+                .iter()
+                .any(|t| t == "Plugin changed. Trust the new version?")
+        );
         assert!(texts_second.iter().any(|t| t == "Adds"));
         assert!(texts_second.iter().any(|t| t == "Network egress"));
 
@@ -4006,7 +6660,11 @@ mod tests {
                 plugin_id: "card.p".to_owned(),
                 content_hash: "c111222".to_owned(),
                 origin: vf_harness_proto::ext::Origin::UserGlobal,
-                views: vec![card_btn],
+                views: vec![vf_harness_proto::view::PluginView {
+                    id: "card-btn".to_owned(),
+                    title: "Test view".to_owned(),
+                    spec: card_btn,
+                }],
                 ..Default::default()
             }],
             models: Vec::new(),
@@ -4022,39 +6680,49 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.iter().any(|t| t == "The sandbox refused 1 operation."));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "The sandbox refused 1 operation.")
+        );
         assert!(texts.iter().any(|t| t == "write"));
         assert!(texts.iter().any(|t| t == "protected"));
-        assert!(texts.iter().any(|t| t == "The sandbox could not start, so the command did not run."));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "The sandbox could not start, so the command did not run.")
+        );
         assert_eq!(
             texts.iter().filter(|t| *t == "PluginCustomAction").count(),
             3
         );
-        assert!(f
-            .scene
-            .hit_regions
-            .iter()
-            .any(|r| r.action == "sandbox:open_elevation" && r.payload == "1"));
-        assert!(f
-            .scene
-            .hit_regions
-            .iter()
-            .any(|r| r.action == "sandbox:open_elevation" && r.payload == "2"));
-        assert!(!f
-            .scene
-            .hit_regions
-            .iter()
-            .any(|r| r.action == "sandbox:open_elevation" && r.payload == "3"));
-        assert!(!f
-            .scene
-            .hit_regions
-            .iter()
-            .any(|r| r.action == "sandbox:open_elevation" && r.payload == "4"));
-        assert!(f
-            .scene
-            .hit_regions
-            .iter()
-            .any(|r| r.id == "sandbox:retry:4" && r.action == "parallel:run_here" && r.payload == "4"));
+        assert!(
+            f.scene
+                .hit_regions
+                .iter()
+                .any(|r| r.action == "sandbox:open_elevation" && r.payload == "1")
+        );
+        assert!(
+            f.scene
+                .hit_regions
+                .iter()
+                .any(|r| r.action == "sandbox:open_elevation" && r.payload == "2")
+        );
+        assert!(
+            !f.scene
+                .hit_regions
+                .iter()
+                .any(|r| r.action == "sandbox:open_elevation" && r.payload == "3")
+        );
+        assert!(
+            !f.scene
+                .hit_regions
+                .iter()
+                .any(|r| r.action == "sandbox:open_elevation" && r.payload == "4")
+        );
+        assert!(f.scene.hit_regions.iter().any(|r| r.id == "sandbox:retry:4"
+            && r.action == "parallel:run_here"
+            && r.payload == "4"));
 
         let Some(diag_hit_4) = f
             .scene
@@ -4073,9 +6741,11 @@ mod tests {
         assert!(f_diag.scene.commands.iter().any(|c| {
             matches!(c, DrawCommand::Text { text, .. } if text.contains("seatbelt helper missing"))
         }));
-        assert!(f_diag.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::Text { text, .. } if text.contains("policy:"))
-        }));
+        assert!(
+            f_diag.scene.commands.iter().any(|c| {
+                matches!(c, DrawCommand::Text { text, .. } if text.contains("policy:"))
+            })
+        );
 
         let Some(open_read_elev) = f
             .scene
@@ -4090,7 +6760,10 @@ mod tests {
             x: open_read_elev.rect.x + 2.0,
             y: open_read_elev.rect.y + 2.0,
         });
-        assert!(click_intents.is_empty(), "Allow once... must only open confirmation modal");
+        assert!(
+            click_intents.is_empty(),
+            "Allow once... must only open confirmation modal"
+        );
         assert!(app.dialogs.is_open());
 
         app.set_now_ms(1600);
@@ -4102,7 +6775,10 @@ mod tests {
             key: "Enter".to_owned(),
             repeat: false,
         });
-        assert!(still_arming.is_empty(), "protected read must arm for 1500 ms");
+        assert!(
+            still_arming.is_empty(),
+            "protected read must arm for 1500 ms"
+        );
 
         app.set_now_ms(2600);
         let unchecked = app.dispatch_ui_event(UiEvent::KeyDown {
@@ -4113,7 +6789,10 @@ mod tests {
             key: "Enter".to_owned(),
             repeat: false,
         });
-        assert!(unchecked.is_empty(), "protected read requires confirmation checkbox");
+        assert!(
+            unchecked.is_empty(),
+            "protected read requires confirmation checkbox"
+        );
 
         let modal_frame = app.render_frame(1280.0, 900.0, 1.0);
         let Some(chk_hit) = modal_frame
@@ -4167,7 +6846,9 @@ mod tests {
     fn phase1_spec_c_ring0_capsule_popover_and_reload_strip() {
         use crate::state::PluginRegistration;
         use vf_gpui::anchor::DomAnchorKind;
-        use vf_gpui::boundary::{PluginHealthState, ReloadReport, ReloadStageStatus, ReloadStageStep};
+        use vf_gpui::boundary::{
+            PluginHealthState, ReloadReport, ReloadStageStatus, ReloadStageStep,
+        };
         use vf_gpui::scene::DrawCommand;
         use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
         use vf_harness_proto::ext::Origin;
@@ -4211,7 +6892,11 @@ mod tests {
                     content_hash: "1111111aaaa".to_owned(),
                     origin: Origin::UserGlobal,
                     plugin_path: Some("/repo/.vf/plugins/ok.p".to_owned()),
-                    views: vec![surface_spec],
+                    views: vec![vf_harness_proto::view::PluginView {
+                        id: "surface-spec".to_owned(),
+                        title: "Test view".to_owned(),
+                        spec: surface_spec,
+                    }],
                     ..Default::default()
                 },
                 PluginRegistration {
@@ -4260,6 +6945,9 @@ mod tests {
             ],
             models: Vec::new(),
         });
+        app.panels_state
+            .active
+            .insert("sidebar.right".to_owned(), "ok.p/surface-spec".to_owned());
 
         let f = app.render_frame(1280.0, 800.0, 1.0);
         let with_strip_h = app.last_transcript_viewport_h;
@@ -4272,10 +6960,17 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(app.state.boundary.highest_state(), Some(PluginHealthState::RolledBack));
+        assert_eq!(
+            app.state.boundary.highest_state(),
+            Some(PluginHealthState::RolledBack)
+        );
         assert!(texts.iter().any(|t| t == "(!) 1 rolled back"));
         assert!(texts.iter().any(|t| t == "! rb.p reload failed"));
-        assert!(texts.iter().any(|t| t == " at stage 2 of 4 (Handshake). Still running 2222222."));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == " at stage 2 of 4 (Handshake). Still running 2222222.")
+        );
         assert!(texts.iter().any(|t| t == "started by the agent"));
         assert!(with_strip_h <= 800.0 - 28.0 - 24.0 - 32.0);
 
@@ -4304,9 +6999,11 @@ mod tests {
             y: details_hit.rect.y + 2.0,
         });
         let f_details = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(f_details.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::Text { text, .. } if text.contains("Validate"))
-        }));
+        assert!(
+            f_details.scene.commands.iter().any(|c| {
+                matches!(c, DrawCommand::Text { text, .. } if text.contains("Validate"))
+            })
+        );
         assert!(f_details.scene.commands.iter().any(|c| {
             matches!(c, DrawCommand::Text { text, .. } if text.contains("Handshake"))
         }));
@@ -4325,11 +7022,13 @@ mod tests {
             .find(|a| matches!(a.kind, DomAnchorKind::SurfaceIframe { .. }));
         assert_eq!(iframe_anchor.map(|a| a.visible), Some(true));
         assert_eq!(iframe_anchor.map(|a| a.inert), Some(true));
-        assert!(!f_pop
-            .scene
-            .hit_regions
-            .iter()
-            .any(|r| r.action.contains("open_folder")));
+        assert!(
+            !f_pop
+                .scene
+                .hit_regions
+                .iter()
+                .any(|r| r.action.contains("open_folder"))
+        );
 
         if let Some(bg_hit) = f_pop
             .scene
@@ -4395,6 +7094,10 @@ mod tests {
             run: None,
             approvals: Vec::new(),
             plugins: Vec::new(),
+            branches: Vec::new(),
+            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(),
+            usage: None,
         });
 
         app.dispatch_ui_event(UiEvent::ComposerInput {
@@ -4573,6 +7276,10 @@ mod tests {
             run: None,
             approvals: Vec::new(),
             plugins: Vec::new(),
+            branches: Vec::new(),
+            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(),
+            usage: None,
         });
 
         let frame = app.render_frame(1280.0, 800.0, 1.0);
@@ -4636,12 +7343,12 @@ mod tests {
         use vf_harness_proto::tree::SessionAddr;
 
         let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        let view_json = json!({
+        let view_json = json!({"id": "bar", "title": "Bar", "spec": {
             "version": 1,
             "slot": { "slot": "topbar_items" },
             "local": {},
             "root": { "kind": "text", "value": "Widget" }
-        });
+        }});
         app.load_path_snapshot(PathSnapshot {
             addr: SessionAddr {
                 session: "s-trust".to_owned(),
@@ -4665,6 +7372,10 @@ mod tests {
                 ],
                 ..PluginRegistration::default()
             }],
+            branches: Vec::new(),
+            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(),
+            usage: None,
         });
 
         assert!(app.dialogs.is_open());
@@ -4751,6 +7462,10 @@ mod tests {
                 needs_trust: true,
                 ..PluginRegistration::default()
             }],
+            branches: Vec::new(),
+            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(),
+            usage: None,
         };
 
         let mut app = VfWebApp::new(ThemeMode::Dark, false);
@@ -4759,5 +7474,287 @@ mod tests {
 
         app.load_path_snapshot(make_snap("alt"));
         assert!(app.dialogs.is_open());
+    }
+
+    fn phase_two_app() -> VfWebApp {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let snap: PathSnapshot = serde_json::from_value(json!({
+            "addr": {"session": "s2", "branch": "main"},
+            "head": 3,
+            "rev": 4,
+            "last_seq": 9,
+            "nodes": [
+                {"id": 1, "session_uid": "s2", "parent_id": null, "kind": "user", "body": "Add retry", "created_ms": 1},
+                {"id": 2, "session_uid": "s2", "parent_id": 1, "gen_id": 1, "kind": "tool_call", "body": "edit",
+                 "meta": {"tool_name": "edit", "args": {"path": "src/net.rs", "old": "a", "new": "b"}}, "created_ms": 2},
+                {"id": 3, "session_uid": "s2", "parent_id": 2, "gen_id": 1, "kind": "tool_result", "call_node_id": 2,
+                 "body": "ok", "meta": {"tool_name": "edit"}, "created_ms": 3}
+            ],
+            "branches": [
+                {"session_uid": "s2", "id": "main", "name": "main", "head_node_id": 3, "rev": 4, "updated_ms": 5},
+                {"session_uid": "s2", "id": "try-b", "name": "try b", "head_node_id": 1, "rev": 1, "updated_ms": 9}
+            ],
+            "usage": {"used": 1200, "size": 8000}
+        }))
+        .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
+        app.load_path_snapshot(snap);
+        app
+    }
+
+    fn key(app: &mut VfWebApp, mod_primary: bool, alt: bool, k: &str) -> Vec<ClientIntent> {
+        app.route_key_down(mod_primary, false, alt, false, k.to_owned(), "s2", "main")
+            .1
+    }
+
+    #[test]
+    fn path_snapshot_restores_branches_usage_and_composer_stays_single_across_layouts() {
+        let mut app = phase_two_app();
+        assert_eq!(app.state.branches.len(), 2);
+        assert_eq!(app.state.usage, Some((1200, Some(8000))));
+        assert_eq!(
+            app.state.branches.get("try-b").map(|b| b.name.as_str()),
+            Some("try b")
+        );
+
+        let _ = key(&mut app, true, true, "g");
+        assert!(app.gallery.is_some());
+        let _ = key(&mut app, false, false, "ArrowRight");
+        let _ = key(&mut app, false, false, "Enter");
+        assert!(app.gallery.is_none());
+        assert_eq!(
+            app.preview.as_ref().map(|p| p.title.as_str()),
+            Some("Split compare")
+        );
+        let frame = app.render_frame(1600.0, 900.0, 1.0);
+        let composers = frame
+            .scene
+            .dom_anchors
+            .iter()
+            .filter(|a| matches!(a.kind, DomAnchorKind::ComposerTextarea))
+            .count();
+        assert_eq!(composers, 1);
+        assert!(frame.intents.iter().any(|i| matches!(
+            i,
+            ClientIntent::FetchCompareSnapshot { branch_id, .. } if branch_id == "try-b"
+        )));
+        assert!(frame.scene.commands.iter().any(|c| matches!(
+            c,
+            vf_gpui::scene::DrawCommand::Text { text, .. } if text.starts_with("[=] Previewing Split compare")
+        )));
+
+        app.dispatch_ui_event(UiEvent::ComposerComposition { active: true });
+        assert!(key(&mut app, true, false, "Enter").is_empty());
+        let intents = app.dispatch_ui_event(UiEvent::ComposerComposition { active: false });
+        let op = intents.iter().find_map(|i| match i {
+            ClientIntent::SetStageLayout { op_id, layout, .. } => {
+                assert_eq!(
+                    *layout,
+                    StageLayoutRef::Builtin {
+                        template_id: BuiltinStageLayout::SplitCompare
+                    }
+                );
+                Some(op_id.clone())
+            }
+            _ => None,
+        });
+        let op = op.unwrap_or_else(|| panic!("apply was not sent"));
+        assert!(app.preview.as_ref().is_some_and(PreviewState::is_saving));
+        app.handle_stage_layout_response(&op, false, r#"{"code":"io","message":"disk"}"#);
+        assert!(app.preview.as_ref().is_some_and(|p| p.failed));
+        let retry = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Enter".to_owned(),
+            repeat: false,
+        });
+        let op = retry
+            .iter()
+            .find_map(|i| match i {
+                ClientIntent::SetStageLayout { op_id, .. } => Some(op_id.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("retry was not sent"));
+        app.handle_stage_layout_response(
+            &op,
+            true,
+            r#"{"source":"builtin","template_id":"split_compare"}"#,
+        );
+        assert!(app.preview.is_none());
+        assert_eq!(
+            app.state.stage_layout_saved,
+            StageLayoutRef::Builtin {
+                template_id: BuiltinStageLayout::SplitCompare
+            }
+        );
+
+        let reset = key(&mut app, true, true, "0");
+        assert!(reset.iter().any(|i| matches!(
+            i,
+            ClientIntent::SetStageLayout { layout, .. } if *layout == StageLayoutRef::default()
+        )));
+        assert_eq!(app.state.stage_layout_saved, StageLayoutRef::default());
+        assert_eq!(
+            app.undo_toast.as_ref().map(|t| t.text.as_str()),
+            Some("Stage layout reset to Default.")
+        );
+    }
+
+    #[test]
+    fn workbench_moves_tree_into_the_stage_and_folds_the_inspector_on_a_narrow_stage() {
+        let mut app = phase_two_app();
+        app.state.stage_layout_saved = StageLayoutRef::Builtin {
+            template_id: BuiltinStageLayout::Workbench,
+        };
+        let _ = app.render_frame(1900.0, 900.0, 1.0);
+        assert!(app.panel_tabs_for("sidebar.right").is_empty());
+        assert!(
+            app.last_stage_solve
+                .as_ref()
+                .is_some_and(|s| s.folded.is_empty() && s.host(HostSlot::TreeNav).is_some())
+        );
+        let _ = app.render_frame(1200.0, 900.0, 1.0);
+        assert_eq!(
+            app.last_stage_solve.as_ref().map(StageSolve::folded_names),
+            Some(vec!["inspector".to_owned()])
+        );
+        assert!(app.transition.is_some());
+        app.handle_hit_action("stage:tab", "inspector", &mut Vec::new());
+        let frame = app.render_frame(1200.0, 900.0, 1.0);
+        assert!(
+            !frame
+                .scene
+                .dom_anchors
+                .iter()
+                .any(|a| matches!(a.kind, DomAnchorKind::ComposerTextarea))
+        );
+        assert!(frame.scene.commands.iter().any(|c| matches!(
+            c,
+            vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Select a tool call to inspect it."
+        )));
+    }
+
+    #[test]
+    fn rollback_opens_from_a_card_arms_applies_once_and_settles_the_record() {
+        let mut app = phase_two_app();
+        app.now_ms = 1000;
+        let mut intents = Vec::new();
+        app.handle_hit_action("rollback:open", "2", &mut intents);
+        assert!(matches!(
+            intents.as_slice(),
+            [ClientIntent::RollbackPreflight {
+                anchor: Some(1),
+                tip: 3,
+                ..
+            }]
+        ));
+        let plan: FileRollbackPlan = serde_json::from_value(json!({
+            "kind": "file_rollback_plan", "plan_id": "rbp_1", "plan_fp": "fp1",
+            "range": {"anchor_node_id": 1, "tip_node_id": 3, "steps": 2, "first_step": 2},
+            "files": [{"path": "src/net.rs", "change": "modified", "status": "clean",
+              "default_choice": "restore_before", "call_node_ids": [2], "binary": false,
+              "before": {"hash": "aa", "bytes": 10, "lines": 1},
+              "after": {"hash": "bb", "bytes": 12, "lines": 1},
+              "current": {"hash": "bb", "bytes": 12, "lines": 1}}],
+            "untracked": [], "blocked": null
+        }))
+        .unwrap_or_else(|e| panic!("bad plan: {e}"));
+        app.handle_rollback_plan(plan);
+        assert!(app.rollback.is_some());
+        let frame = app.render_frame(1400.0, 900.0, 1.0);
+        assert!(frame.security_dialog_open);
+        assert!(frame.composer_disabled);
+
+        assert!(key(&mut app, true, false, "Enter").is_empty());
+        app.now_ms = 1600;
+        let _ = app.route_key_down(false, false, false, false, "Tab".to_owned(), "s2", "main");
+        assert_eq!(
+            app.rollback.as_ref().map(|d| d.focus),
+            Some(RollbackFocus::Approve)
+        );
+        assert!(key(&mut app, false, false, "Enter").is_empty());
+        assert!(app.rollback.is_some());
+        let sent = key(&mut app, true, false, "Enter");
+        let op = sent
+            .iter()
+            .find_map(|i| match i {
+                ClientIntent::FileRollback { op_id, choices, .. } => {
+                    assert_eq!(choices.len(), 1);
+                    Some(op_id.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("rollback was not sent"));
+        assert!(key(&mut app, false, false, "Escape").is_empty());
+        assert!(app.rollback.is_some());
+        app.handle_rollback_apply_response(
+            &op,
+            true,
+            r#"{"record_node_id": 4, "outcomes": [{"path": "src/net.rs", "outcome": "pending"}]}"#,
+        );
+        assert!(app.rollback.is_none());
+        assert_eq!(app.focused_node_id, Some(4));
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 10,
+            event: vf_harness_proto::events::ServerEvent::FileRollbackSettled {
+                session_uid: "s2".to_owned(),
+                branch_id: "main".to_owned(),
+                node_id: 4,
+                outcomes: serde_json::from_value(json!([
+                    {"path": "src/net.rs", "outcome": "restored", "saved_blob_hash": "bb"}
+                ]))
+                .unwrap_or_else(|e| panic!("{e}")),
+            },
+        });
+        let row = app
+            .state
+            .rollback_rows
+            .get(&4)
+            .and_then(|r| r.first())
+            .cloned();
+        assert_eq!(
+            row.as_ref().and_then(|r| r.outcome),
+            Some(vf_harness_proto::rollback::FileRollbackOutcome::Restored)
+        );
+        assert_eq!(row.and_then(|r| r.saved_blob_hash), Some("bb".to_owned()));
+    }
+
+    #[test]
+    fn late_deltas_never_revive_a_finished_run() {
+        let mut app = phase_two_app();
+        let ev = |seq: u64, event| ServerEventEnvelope { seq, event };
+        use vf_harness_proto::events::ServerEvent;
+        app.ingest_server_event(ev(
+            20,
+            ServerEvent::RunState {
+                session_uid: "s2".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 7,
+                epoch: 1,
+                phase: RunPhase::Done,
+            },
+        ));
+        app.ingest_server_event(ev(
+            0,
+            ServerEvent::TokenDelta {
+                session_uid: "s2".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 7,
+                epoch: 1,
+                delta: "late".to_owned(),
+            },
+        ));
+        app.ingest_server_event(ev(
+            0,
+            ServerEvent::ReasoningDelta {
+                session_uid: "s2".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 7,
+                epoch: 1,
+                delta: "late".to_owned(),
+            },
+        ));
+        assert!(!app.state.active_runs.contains_key("main"));
     }
 }

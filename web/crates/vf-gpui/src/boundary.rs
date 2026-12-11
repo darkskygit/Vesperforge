@@ -83,6 +83,12 @@ pub struct PluginHealthRecord {
     pub reload_report: Option<ReloadReport>,
     #[serde(default)]
     pub needs_trust: bool,
+    #[serde(default)]
+    pub more_instances: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_failed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_ms: Option<u64>,
 }
 
 impl PluginHealthRecord {
@@ -103,11 +109,20 @@ pub struct HealthSummary {
     pub breaker_open: usize,
 }
 
+/// Per plugin tally of one render pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PassTally {
+    pub evaluated: u32,
+    pub failed: u32,
+    pub diagnostic: Option<SlotDiagnostic>,
+}
+
 /// Host error boundary and 3-strike circuit breaker registry.
 #[derive(Clone, Debug)]
 pub struct SlotBoundaryRegistry {
     records: BTreeMap<PluginHashKey, PluginHealthRecord>,
     max_strikes: u8,
+    pass: Option<BTreeMap<PluginHashKey, PassTally>>,
 }
 
 impl Default for SlotBoundaryRegistry {
@@ -121,10 +136,118 @@ impl SlotBoundaryRegistry {
         Self {
             records: BTreeMap::new(),
             max_strikes: 3,
+            pass: None,
         }
     }
 
-    pub fn register_plugin(&mut self, plugin_id: impl Into<String>, content_hash: impl Into<String>) {
+    /// Opens a render pass. Failures noted before `end_pass` count as one strike per plugin hash.
+    pub fn begin_pass(&mut self) {
+        self.pass = Some(BTreeMap::new());
+    }
+
+    pub fn pass_open(&self) -> bool {
+        self.pass.is_some()
+    }
+
+    /// Notes that one instance of the plugin was evaluated in the open pass.
+    pub fn note_evaluated(&mut self, plugin_id: &str, content_hash: &str) {
+        if let Some(pass) = self.pass.as_mut() {
+            let tally = pass.entry(hash_key(plugin_id, content_hash)).or_default();
+            tally.evaluated = tally.evaluated.saturating_add(1);
+        }
+    }
+
+    /// Notes a failed instance. Without an open pass the failure is its own pass.
+    pub fn note_failure(
+        &mut self,
+        plugin_id: &str,
+        content_hash: &str,
+        diagnostic: SlotDiagnostic,
+    ) {
+        if let Some(pass) = self.pass.as_mut() {
+            let tally = pass.entry(hash_key(plugin_id, content_hash)).or_default();
+            tally.evaluated = tally.evaluated.max(tally.failed.saturating_add(1));
+            tally.failed = tally.failed.saturating_add(1);
+            if tally.diagnostic.is_none() {
+                tally.diagnostic = Some(diagnostic);
+            }
+            return;
+        }
+        self.record_failure(plugin_id, content_hash, diagnostic);
+    }
+
+    /// Tally of the open pass for one plugin hash.
+    pub fn pass_tally(&self, plugin_id: &str, content_hash: &str) -> Option<&PassTally> {
+        self.pass
+            .as_ref()
+            .and_then(|pass| pass.get(&hash_key(plugin_id, content_hash)))
+    }
+
+    /// Closes the pass. A failed plugin gains one strike. A plugin that evaluated at least one
+    /// instance with no failure and is not isolated returns to zero strikes. A plugin that was not
+    /// evaluated keeps its count.
+    pub fn end_pass(&mut self, now_ms: u64) {
+        let Some(pass) = self.pass.take() else {
+            return;
+        };
+        for (key, tally) in pass {
+            if tally.failed > 0 {
+                let diag = tally.diagnostic.unwrap_or(SlotDiagnostic {
+                    stage: "render".to_owned(),
+                    code: "render_failed".to_owned(),
+                    message: "render failed".to_owned(),
+                    pointer: None,
+                });
+                self.record_failure(&key.plugin_id, &key.content_hash, diag);
+                self.stamp_failure_time(&key.plugin_id, &key.content_hash, now_ms);
+                if let Some(rec) = self.records.get_mut(&key) {
+                    rec.more_instances = tally.failed.saturating_sub(1);
+                }
+                continue;
+            }
+            if tally.evaluated == 0 {
+                continue;
+            }
+            if let Some(rec) = self.records.get_mut(&key)
+                && rec.state != PluginHealthState::BreakerOpen
+                && (rec.strikes > 0 || rec.state == PluginHealthState::Degraded)
+            {
+                rec.strikes = 0;
+                rec.fallback_slots = 0;
+                rec.more_instances = 0;
+                rec.last_diagnostic = None;
+                rec.strike_span_s = None;
+                rec.first_failed_ms = None;
+                rec.last_failed_ms = None;
+                rec.state = settled_state(rec);
+            }
+        }
+    }
+
+    /// Stamps the failure clock on the record for the strip details line.
+    fn stamp_failure_time(&mut self, plugin_id: &str, content_hash: &str, now_ms: u64) {
+        if let Some(rec) = self.records.get_mut(&hash_key(plugin_id, content_hash))
+            && rec.strikes > 0
+        {
+            if rec.first_failed_ms.is_none() {
+                rec.first_failed_ms = Some(now_ms);
+            }
+            rec.last_failed_ms = Some(now_ms);
+            if let Some(first) = rec.first_failed_ms {
+                rec.strike_span_s = Some((now_ms.saturating_sub(first) / 1000) as u32);
+            }
+        }
+    }
+
+    pub fn record(&self, plugin_id: &str, content_hash: &str) -> Option<&PluginHealthRecord> {
+        self.records.get(&hash_key(plugin_id, content_hash))
+    }
+
+    pub fn register_plugin(
+        &mut self,
+        plugin_id: impl Into<String>,
+        content_hash: impl Into<String>,
+    ) {
         self.register_plugin_with_path(plugin_id, content_hash, None);
     }
 
@@ -155,6 +278,9 @@ impl SlotBoundaryRegistry {
             strike_span_s: None,
             reload_report: None,
             needs_trust: false,
+            more_instances: 0,
+            first_failed_ms: None,
+            last_failed_ms: None,
         });
         if plugin_path.is_some() {
             rec.plugin_path = plugin_path;
@@ -267,13 +393,10 @@ impl SlotBoundaryRegistry {
             rec.disabled = false;
             rec.strike_span_s = None;
             rec.last_diagnostic = None;
-            rec.state = if rec.needs_trust {
-                PluginHealthState::NeedsTrust
-            } else if rec.reload_report.is_some() {
-                PluginHealthState::RolledBack
-            } else {
-                PluginHealthState::Healthy
-            };
+            rec.more_instances = 0;
+            rec.first_failed_ms = None;
+            rec.last_failed_ms = None;
+            rec.state = settled_state(rec);
             return true;
         }
         false
@@ -325,19 +448,41 @@ impl SlotBoundaryRegistry {
             plugin_id: plugin_id.to_owned(),
             content_hash: content_hash.to_owned(),
         };
-        self.records.entry(key).or_insert_with(|| PluginHealthRecord {
-            plugin_id: plugin_id.to_owned(),
-            content_hash: content_hash.to_owned(),
-            state: PluginHealthState::Healthy,
-            strikes: 0,
-            fallback_slots: 0,
-            disabled: false,
-            last_diagnostic: None,
-            plugin_path: None,
-            strike_span_s: None,
-            reload_report: None,
-            needs_trust: false,
-        })
+        self.records
+            .entry(key)
+            .or_insert_with(|| PluginHealthRecord {
+                plugin_id: plugin_id.to_owned(),
+                content_hash: content_hash.to_owned(),
+                state: PluginHealthState::Healthy,
+                strikes: 0,
+                fallback_slots: 0,
+                disabled: false,
+                last_diagnostic: None,
+                plugin_path: None,
+                strike_span_s: None,
+                reload_report: None,
+                needs_trust: false,
+                more_instances: 0,
+                first_failed_ms: None,
+                last_failed_ms: None,
+            })
+    }
+}
+
+fn hash_key(plugin_id: &str, content_hash: &str) -> PluginHashKey {
+    PluginHashKey {
+        plugin_id: plugin_id.to_owned(),
+        content_hash: content_hash.to_owned(),
+    }
+}
+
+fn settled_state(rec: &PluginHealthRecord) -> PluginHealthState {
+    if rec.needs_trust {
+        PluginHealthState::NeedsTrust
+    } else if rec.reload_report.is_some() {
+        PluginHealthState::RolledBack
+    } else {
+        PluginHealthState::Healthy
     }
 }
 
@@ -356,11 +501,20 @@ mod tests {
             pointer: Some("/rows/field".to_owned()),
         };
 
-        assert_eq!(reg.record_failure("lint-panel", "c21f7b0abcdef", diag.clone()), PluginHealthState::Degraded);
+        assert_eq!(
+            reg.record_failure("lint-panel", "c21f7b0abcdef", diag.clone()),
+            PluginHealthState::Degraded
+        );
         assert!(!reg.is_blocked("lint-panel", "c21f7b0abcdef"));
-        assert_eq!(reg.record_failure("lint-panel", "c21f7b0abcdef", diag.clone()), PluginHealthState::Degraded);
+        assert_eq!(
+            reg.record_failure("lint-panel", "c21f7b0abcdef", diag.clone()),
+            PluginHealthState::Degraded
+        );
         assert!(!reg.is_blocked("lint-panel", "c21f7b0abcdef"));
-        assert_eq!(reg.record_failure("lint-panel", "c21f7b0abcdef", diag), PluginHealthState::BreakerOpen);
+        assert_eq!(
+            reg.record_failure("lint-panel", "c21f7b0abcdef", diag),
+            PluginHealthState::BreakerOpen
+        );
         assert!(reg.is_blocked("lint-panel", "c21f7b0abcdef"));
         assert_eq!(reg.summary().breaker_open, 1);
 
@@ -379,9 +533,69 @@ mod tests {
             message: "fail".to_owned(),
             pointer: None,
         };
-        assert_eq!(reg.record_failure("p1", "111", diag.clone()), PluginHealthState::Degraded);
-        assert_eq!(reg.record_failure("p1", "111", diag.clone()), PluginHealthState::Degraded);
-        assert_eq!(reg.record_failure("p1", "111", diag), PluginHealthState::BreakerOpen);
+        assert_eq!(
+            reg.record_failure("p1", "111", diag.clone()),
+            PluginHealthState::Degraded
+        );
+        assert_eq!(
+            reg.record_failure("p1", "111", diag.clone()),
+            PluginHealthState::Degraded
+        );
+        assert_eq!(
+            reg.record_failure("p1", "111", diag),
+            PluginHealthState::BreakerOpen
+        );
+    }
+
+    #[test]
+    fn pass_counts_one_strike_per_failed_pass_and_resets_only_on_a_clean_evaluated_pass() {
+        let diag = SlotDiagnostic {
+            stage: "eval".to_owned(),
+            code: "eval_limit".to_owned(),
+            message: "max_ops exceeded".to_owned(),
+            pointer: Some("/root/children/2".to_owned()),
+        };
+        let mut reg = SlotBoundaryRegistry::new();
+        reg.register_plugin("repo.check", "3f9a");
+
+        reg.begin_pass();
+        for _ in 0..5 {
+            reg.note_failure("repo.check", "3f9a", diag.clone());
+        }
+        reg.end_pass(0);
+        let rec = reg.record("repo.check", "3f9a").cloned();
+        assert_eq!(rec.as_ref().map(|r| r.strikes), Some(1));
+        assert_eq!(rec.as_ref().map(|r| r.more_instances), Some(4));
+
+        reg.begin_pass();
+        reg.end_pass(0);
+        assert_eq!(reg.record("repo.check", "3f9a").map(|r| r.strikes), Some(1));
+
+        reg.begin_pass();
+        reg.note_failure("repo.check", "3f9a", diag.clone());
+        reg.end_pass(0);
+        assert_eq!(reg.record("repo.check", "3f9a").map(|r| r.strikes), Some(2));
+
+        reg.begin_pass();
+        reg.note_evaluated("repo.check", "3f9a");
+        reg.end_pass(0);
+        let rec = reg.record("repo.check", "3f9a").cloned();
+        assert_eq!(rec.as_ref().map(|r| r.strikes), Some(0));
+        assert_eq!(rec.map(|r| r.state), Some(PluginHealthState::Healthy));
+
+        for _ in 0..3 {
+            reg.begin_pass();
+            reg.note_evaluated("repo.check", "3f9a");
+            reg.note_failure("repo.check", "3f9a", diag.clone());
+            reg.end_pass(0);
+        }
+        assert!(reg.is_blocked("repo.check", "3f9a"));
+
+        reg.begin_pass();
+        reg.note_evaluated("repo.check", "3f9a");
+        reg.end_pass(0);
+        assert!(reg.is_blocked("repo.check", "3f9a"));
+        assert_eq!(reg.record("repo.check", "3f9a").map(|r| r.strikes), Some(3));
     }
 
     #[test]

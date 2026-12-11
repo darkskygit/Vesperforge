@@ -40,6 +40,19 @@ function createInstanceOpPrefix() {
 
 const instanceOpPrefix = createInstanceOpPrefix();
 
+// Wasm exports a `u64` as a `BigInt`, which `JSON.stringify` refuses. Every request body goes
+// through this so a revision or a cursor is always written as a JSON integer.
+function jsonBody(value) {
+  return JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? Number(v) : v));
+}
+
+console.assert(jsonBody({ rev: 7n, nested: [1n] }) === '{"rev":7,"nested":[1]}', "jsonBody must write BigInt as a number");
+
+function localClock() {
+  const offsetMs = -new Date().getTimezoneOffset() * 60000;
+  return { localMs: Date.now() + offsetMs, offsetMs };
+}
+
 function nextFallbackOpId() {
   const id = fallbackOpCounter;
   fallbackOpCounter += 1;
@@ -102,6 +115,8 @@ function renderFrame() {
   let frame;
   try {
     client.set_now_ms(Math.floor(performance.now()));
+    const clock = localClock();
+    client.set_local_clock_ms(clock.localMs, clock.offsetMs);
     const rawFrame = client.render_frame_json(w, h, dpr);
     frame = JSON.parse(rawFrame);
   } catch (err) {
@@ -135,12 +150,15 @@ function renderFrame() {
 
   if (missingWidths.length > 0) {
     try {
-      client.set_measured_widths_json(JSON.stringify(missingWidths.slice(0, 64)));
+      client.set_measured_widths_json(jsonBody(missingWidths.slice(0, 64)));
     } catch (_) {}
   }
 
   canvas.style.cursor = frame.scene.cursor || "default";
   syncDomAnchors(frame);
+  for (const intent of frame.intents || []) {
+    executeIntent(intent).catch((err) => console.error("frame intent failed", err));
+  }
 }
 
 function drawRoundedRect(c, rect, radius) {
@@ -351,6 +369,18 @@ function syncDomAnchors(frame) {
       textarea.style.lineHeight = `${frame.composer_theme.line_height_px}px`;
       textarea.placeholder = frame.composer_placeholder;
       textarea.disabled = false;
+      // During a layout move the textarea keeps its final rect and only its clip animates, so
+      // the draft, caret, selection, undo stack and focus stay in place (section 14.5).
+      const clip = frame.composer_clip;
+      if (clip) {
+        const t = Math.max(0, clip.y - top);
+        const l = Math.max(0, clip.x - composerAnchor.rect.x);
+        const b = Math.max(0, top + height - (clip.y + clip.h));
+        const r = Math.max(0, composerAnchor.rect.x + composerAnchor.rect.w - (clip.x + clip.w));
+        textarea.style.clipPath = `inset(${t}px ${r}px ${b}px ${l}px)`;
+      } else {
+        textarea.style.clipPath = "none";
+      }
       if (!imeComposing && textarea.value !== frame.composer_text) {
         textarea.value = frame.composer_text;
       }
@@ -366,7 +396,7 @@ async function dispatchAndExecute(uiEvent) {
   let intents = [];
   try {
     client.set_now_ms(Math.floor(performance.now()));
-    const rawIntents = client.dispatch_ui_event_json(JSON.stringify(uiEvent));
+    const rawIntents = client.dispatch_ui_event_json(jsonBody(uiEvent));
     intents = JSON.parse(rawIntents);
   } catch (err) {
     console.error("dispatch_ui_event failed", err);
@@ -376,6 +406,40 @@ async function dispatchAndExecute(uiEvent) {
   for (const intent of intents) {
     await executeIntent(intent);
   }
+}
+
+function branchPath(sessionUid, branchId) {
+  return `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branchId || "main")}`;
+}
+
+async function getText(url) {
+  try {
+    const res = await fetch(url);
+    return { ok: res.ok, status: res.status, text: await res.text() };
+  } catch (err) {
+    return { ok: false, status: 0, text: jsonBody({ code: "transport", message: String(err) }) };
+  }
+}
+
+function errorMessage(text, status) {
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && parsed.message) return parsed.message;
+  } catch (_) {}
+  return status ? `HTTP ${status}` : "request failed";
+}
+
+// Sends a command whose answer a dedicated handler settles instead of the action response path.
+async function sendSettledCommand(command, settle) {
+  const { status, data } = await postJsonWithStatus("/v1/commands", command);
+  const ok = Boolean(data) && status >= 200 && status < 300 && !data.code && data.status !== "rejected";
+  const body = data ? jsonBody(data) : jsonBody({ code: "transport", message: "Request failed" });
+  try {
+    settle(ok, body);
+  } catch (err) {
+    console.error("settle command failed", err);
+  }
+  scheduleRender();
 }
 
 async function sendCommand(command) {
@@ -400,7 +464,7 @@ async function sendCommand(command) {
         : resp.message || (resp.code ? `Request failed (${resp.code})` : "");
       try {
         client.handle_prompt_response_json(
-          JSON.stringify({
+          jsonBody({
             op_id: command.op || "",
             ok,
             retry_same_op: retrySameOp,
@@ -419,7 +483,7 @@ async function sendCommand(command) {
       message: "Request failed",
     };
     try {
-      client.handle_action_response_json(JSON.stringify(effective));
+      client.handle_action_response_json(jsonBody(effective));
       scheduleRender();
     } catch (err) {
       console.error("handle_action_response failed", err);
@@ -464,7 +528,7 @@ async function loadBranchSnapshot(sessionUid, branchId) {
 async function executeIntent(intent) {
   const activeSid = client ? client.active_session_uid() : "";
   const activeBid = client ? client.active_branch_id() : "main";
-  const viewRev = client ? client.view_revision() : 1;
+  const viewRev = client ? Number(client.view_revision()) : 1;
 
   switch (intent.kind) {
     case "navigate_url":
@@ -582,6 +646,95 @@ async function executeIntent(intent) {
         });
       }
       break;
+    case "set_stage_layout":
+      await sendSettledCommand(
+        {
+          type: "set_stage_layout",
+          addr: { session: intent.session_uid, branch: intent.branch_id },
+          op: intent.op_id,
+          layout: intent.layout,
+        },
+        (ok, body) => client.handle_stage_layout_response_json(intent.op_id, ok, body),
+      );
+      break;
+    case "file_rollback":
+      await sendSettledCommand(
+        {
+          type: "file_rollback",
+          addr: { session: intent.session_uid, branch: intent.branch_id },
+          op: intent.op_id,
+          plan_id: intent.plan_id,
+          plan_fp: intent.plan_fp,
+          choices: intent.choices,
+        },
+        (ok, body) => client.handle_rollback_apply_response_json(intent.op_id, ok, body),
+      );
+      break;
+    case "rollback_preflight":
+    case "rollback_undo_preflight": {
+      const query = new URLSearchParams();
+      let route = "preflight";
+      if (intent.kind === "rollback_preflight") {
+        if (intent.anchor !== null && intent.anchor !== undefined) query.set("anchor", String(intent.anchor));
+        query.set("tip", String(intent.tip));
+      } else {
+        route = "undo-preflight";
+        query.set("record", String(intent.record));
+      }
+      const res = await getText(`${branchPath(intent.session_uid, intent.branch_id)}/rollback/${route}?${query}`);
+      try {
+        if (res.ok) {
+          client.handle_rollback_plan_json(res.text);
+        } else {
+          client.handle_rollback_preflight_error(errorMessage(res.text, res.status));
+        }
+      } catch (err) {
+        client.handle_rollback_preflight_error(String(err));
+      }
+      scheduleRender();
+      break;
+    }
+    case "rollback_diff": {
+      const query = new URLSearchParams({
+        plan: intent.plan_id,
+        path: intent.path,
+        from: intent.from,
+        to: intent.to,
+      });
+      const res = await getText(`${branchPath(intent.session_uid, intent.branch_id)}/rollback/diff?${query}`);
+      try {
+        client.handle_rollback_diff_json(intent.path, intent.from, intent.to, res.ok, res.text);
+      } catch (err) {
+        console.error("rollback diff failed", err);
+      }
+      scheduleRender();
+      break;
+    }
+    case "fetch_compare_snapshot": {
+      const res = await getText(branchPath(intent.session_uid, intent.branch_id));
+      try {
+        if (res.ok) {
+          client.load_compare_snapshot_json(res.text);
+        } else {
+          client.handle_compare_snapshot_error(intent.branch_id, errorMessage(res.text, res.status));
+        }
+      } catch (err) {
+        client.handle_compare_snapshot_error(intent.branch_id, String(err));
+      }
+      scheduleRender();
+      break;
+    }
+    case "download_blob":
+      if (typeof intent.hash === "string" && /^[0-9a-zA-Z_-]+$/.test(intent.hash)) {
+        const link = document.createElement("a");
+        link.href = `/blob/${encodeURIComponent(intent.hash)}`;
+        link.download = intent.file_name || intent.hash;
+        link.rel = "noopener";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+      break;
     case "dispatch_action":
       await sendCommand({
         type: "action",
@@ -601,7 +754,7 @@ async function postJsonWithStatus(url, body) {
     const res = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      body: jsonBody(body),
     });
     const text = await res.text();
     if (!res.ok) {
@@ -642,7 +795,7 @@ function connectEventStream(sessionUid, branchId, minAfter = 0) {
     eventSource = null;
   }
   const branch = branchId || "main";
-  const clientSeq = client ? client.last_seq() : 0;
+  const clientSeq = client ? Number(client.last_seq()) : 0;
   const after = clientSeq > 0 ? clientSeq : minAfter;
   const url = `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branch)}/events?after=${after}`;
   eventSource = new EventSource(url);
@@ -698,6 +851,9 @@ function normalizeShortcutKey(ev) {
   if (ev.altKey && /^Key[A-Z]$/.test(ev.code)) {
     return ev.code.slice(3).toLowerCase();
   }
+  if (ev.altKey && /^Digit[0-9]$/.test(ev.code)) {
+    return ev.code.slice(5);
+  }
   return ev.key;
 }
 
@@ -707,7 +863,7 @@ async function dispatchShortcutEvent(ev, modPrimary) {
     client.set_now_ms(Math.floor(performance.now()));
     const res = JSON.parse(
       client.try_key_shortcut_json(
-        JSON.stringify({
+        jsonBody({
           mod_primary: modPrimary,
           ctrl: ev.ctrlKey,
           alt: ev.altKey,
@@ -750,6 +906,9 @@ function wireDomListeners() {
   canvas.addEventListener("pointerdown", (ev) => {
     dispatchAndExecute({ type: "pointer_down", x: ev.clientX, y: ev.clientY });
   });
+  window.addEventListener("pointerup", (ev) => {
+    dispatchAndExecute({ type: "pointer_up", x: ev.clientX, y: ev.clientY });
+  });
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
     dispatchAndExecute({ type: "wheel", x: ev.clientX, y: ev.clientY, delta_y: ev.deltaY });
@@ -780,10 +939,15 @@ function wireDomListeners() {
     dispatchAndExecute({ type: "composer_input", text: textarea.value });
   });
   textarea.addEventListener("keydown", async (ev) => {
+    const modPrimary = navigator.platform.includes("Mac") ? ev.metaKey : ev.ctrlKey;
     if (ev.isComposing || ev.keyCode === 229 || imeComposing) {
+      // Mod+Alt+0 is a Ring 0 key: it must reach the host during a composition, which defers
+      // the reset to compositionend instead of dropping it.
+      if (modPrimary && ev.altKey && ev.code === "Digit0") {
+        await dispatchShortcutEvent(ev, modPrimary);
+      }
       return;
     }
-    const modPrimary = navigator.platform.includes("Mac") ? ev.metaKey : ev.ctrlKey;
     const lowerKey = ev.key.toLowerCase();
     const isNativeEdit =
       modPrimary && !ev.altKey && !ev.shiftKey && ["a", "c", "v", "x", "z", "y"].includes(lowerKey);

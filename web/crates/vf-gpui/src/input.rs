@@ -235,6 +235,9 @@ fn reserved_source_name(chord: &KeyChord) -> Option<&'static str> {
     if !chord.mod_primary && !chord.ctrl && !chord.alt && !chord.shift && chord.key == "r" {
         return Some("host.reserved:tool_raw_toggle");
     }
+    if chord.mod_primary && chord.alt && !chord.shift && chord.key == "0" {
+        return Some("host.reserved:reset_stage_layout");
+    }
     None
 }
 
@@ -266,7 +269,13 @@ fn match_host_action(norm: &KeyChord, ctx: KeyContext) -> Option<HostAction> {
     if norm.mod_primary && !norm.alt && !norm.shift && norm.key == "ArrowDown" {
         return Some(HostAction::NextUserTurn);
     }
-    if !norm.mod_primary && !norm.ctrl && !norm.alt && !norm.shift && norm.key == "End" && !ctx.in_text_input {
+    if !norm.mod_primary
+        && !norm.ctrl
+        && !norm.alt
+        && !norm.shift
+        && norm.key == "End"
+        && !ctx.in_text_input
+    {
         return Some(HostAction::JumpToLatest);
     }
     if norm.mod_primary && !norm.alt && !norm.shift && norm.key == "z" && !ctx.in_text_input {
@@ -313,6 +322,25 @@ mod tests {
         assert_eq!(
             router.route(&custom, KeyContext::default(), true),
             KeyRouteResult::Unhandled
+        );
+    }
+
+    #[test]
+    fn stage_layout_reset_chord_is_reserved_against_plugins() {
+        let mut router = KeyRouter::new();
+        let reset = KeyChord {
+            mod_primary: true,
+            alt: true,
+            ..KeyChord::new("0")
+        };
+        assert!(!router.register_plugin_binding("bad.plugin", reset.clone(), "hijack"));
+        assert_eq!(
+            router.conflicts.first().map(|c| c.reserved_source.as_str()),
+            Some("host.reserved:reset_stage_layout")
+        );
+        assert_ne!(
+            router.route(&reset, KeyContext::default(), false),
+            KeyRouteResult::Plugin("hijack".to_owned())
         );
     }
 

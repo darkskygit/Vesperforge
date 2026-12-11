@@ -104,7 +104,11 @@ impl SceneBuilder {
         Self {
             width: width.max(0.0),
             height: height.max(0.0),
-            dpr: if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 },
+            dpr: if dpr.is_finite() && dpr > 0.0 {
+                dpr
+            } else {
+                1.0
+            },
             ring0_safe_top: 28.0,
             commands: Vec::new(),
             hit_regions: Vec::new(),
@@ -246,8 +250,35 @@ impl SceneBuilder {
         }
     }
 
-    pub fn push_hit(&mut self, region: HitRegion) {
+    /// Registers a hit region clipped to the active clip, so a row scrolled out of its container
+    /// cannot take a click meant for the chrome around it. A region clipped away is dropped.
+    pub fn push_hit(&mut self, mut region: HitRegion) {
+        if let Some(clip) = self.clip_stack.last().copied() {
+            region.rect = region.rect.intersect(clip);
+            if region.rect.w <= 0.0 || region.rect.h <= 0.0 {
+                return;
+            }
+        }
         self.hit_regions.push(region);
+    }
+
+    /// Number of hit regions pushed so far.
+    pub fn hit_count(&self) -> usize {
+        self.hit_regions.len()
+    }
+
+    /// Keeps or rewrites the hit regions pushed after `start`. A read only view uses it to drop
+    /// every action it does not allow.
+    pub fn retain_hits_from(&mut self, start: usize, mut keep: impl FnMut(&mut HitRegion) -> bool) {
+        let mut idx = start;
+        while idx < self.hit_regions.len() {
+            let retained = self.hit_regions.get_mut(idx).is_some_and(&mut keep);
+            if retained {
+                idx += 1;
+            } else {
+                self.hit_regions.remove(idx);
+            }
+        }
     }
 
     /// Intersects `anchor.rect` with the active clip stack and Ring 0 safe top (`y >= 28`).
@@ -313,12 +344,46 @@ mod tests {
     }
 
     #[test]
+    fn hit_regions_are_clipped_and_dropped_outside_the_active_clip() {
+        let region = |y: f32| HitRegion {
+            id: format!("row:{y}"),
+            rect: Rect::new(0.0, y, 100.0, 20.0),
+            cursor: CursorKind::Pointer,
+            action: "row".to_owned(),
+            payload: String::new(),
+        };
+        let mut scene = SceneBuilder::new(800.0, 600.0, 1.0);
+        scene.push_clip(Rect::new(0.0, 100.0, 800.0, 100.0));
+        scene.push_hit(region(40.0));
+        scene.push_hit(region(190.0));
+        scene.pop_clip();
+        scene.push_hit(region(40.0));
+        let frame = scene.finish();
+        let rects: Vec<Rect> = frame.hit_regions.iter().map(|r| r.rect).collect();
+        assert_eq!(
+            rects,
+            vec![
+                Rect::new(0.0, 190.0, 100.0, 10.0),
+                Rect::new(0.0, 40.0, 100.0, 20.0)
+            ]
+        );
+    }
+
+    #[test]
     fn checkpoint_rollback_restores_buffers_and_clip_stack() {
         let mut scene = SceneBuilder::new(800.0, 600.0, 1.0);
-        scene.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::rgb(10, 20, 30), 0.0);
+        scene.fill_rect(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Color::rgb(10, 20, 30),
+            0.0,
+        );
         let cp = scene.checkpoint();
         scene.push_clip(Rect::new(0.0, 30.0, 200.0, 200.0));
-        scene.fill_rect(Rect::new(10.0, 40.0, 50.0, 50.0), Color::rgb(255, 0, 0), 0.0);
+        scene.fill_rect(
+            Rect::new(10.0, 40.0, 50.0, 50.0),
+            Color::rgb(255, 0, 0),
+            0.0,
+        );
         assert_eq!(scene.clip_depth(), 1);
         scene.rollback(cp);
         assert_eq!(scene.clip_depth(), 0);

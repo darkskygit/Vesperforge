@@ -130,6 +130,8 @@ pub struct RegisteredViewSpec {
     pub plugin_id: String,
     pub content_hash: String,
     pub origin: Origin,
+    pub view_id: String,
+    pub title: String,
     pub spec: ViewSpec,
 }
 
@@ -165,6 +167,8 @@ impl BuiltinCardRegistry {
                         plugin_id: format!("core.tool.{name}"),
                         content_hash: "core0000".to_owned(),
                         origin: Origin::Core,
+                        view_id: name.to_owned(),
+                        title: name.to_owned(),
                         spec,
                     },
                 );
@@ -187,6 +191,8 @@ impl BuiltinCardRegistry {
                         plugin_id: format!("core.actions.{name}"),
                         content_hash: "core0000".to_owned(),
                         origin: Origin::Core,
+                        view_id: name.to_owned(),
+                        title: name.to_owned(),
                         spec,
                     },
                 );

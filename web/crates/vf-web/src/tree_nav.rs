@@ -29,6 +29,7 @@ pub struct TreeNavState {
     pub selected_node_id: Option<i64>,
     pub pending_move_head_node_id: Option<i64>,
     pub collapsed_turns: BTreeSet<i64>,
+    pub menu_open: Option<i64>,
 }
 
 /// Derives visual tree rows from immutable nodes and branch pointers.
@@ -295,6 +296,32 @@ pub fn render_tree_nav(
         };
 
         let mut right_edge = rrect.x + rrect.w - u;
+        let mut menu_anchor = None;
+        if selected && state.range_has_fs_write(row.node_id) {
+            right_edge -= 20.0;
+            let more = Rect::new(right_edge, rrect.y + 2.0, 20.0, 20.0);
+            scene.text(
+                more.x + 3.0,
+                more.y + 1.0,
+                "...",
+                text_col,
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                Some(16.0),
+            );
+            scene.push_hit(HitRegion {
+                id: format!("tree:menu:{}", row.node_id),
+                rect: more,
+                cursor: CursorKind::Pointer,
+                action: "tree:menu".to_owned(),
+                payload: row.node_id.to_string(),
+            });
+            menu_anchor = Some(more);
+            right_edge -= u;
+        }
         if row.is_head {
             let pill_w = 42.0;
             right_edge -= pill_w;
@@ -389,6 +416,61 @@ pub fn render_tree_nav(
         });
 
         y += 24.0;
+        if let Some(anchor) = menu_anchor
+            && nav.menu_open == Some(row.node_id)
+        {
+            let menu = Rect::new(
+                (anchor.x + anchor.w - 240.0).max(bounds.x + u),
+                y,
+                240.0_f32.min(bounds.w - 2.0 * u),
+                28.0,
+            );
+            scene.fill_rect(menu, theme.color(mode, "popover"), geom.radius_sm());
+            scene.stroke_rect(
+                menu,
+                theme.color(mode, "border"),
+                1.0,
+                geom.radius_sm(),
+                false,
+            );
+            let blocked = state.run_blocks_rollback();
+            scene.text(
+                menu.x + 3.0 * u,
+                menu.y + 5.0,
+                if blocked {
+                    "Stop the run first. A running tool can write the same files."
+                } else {
+                    "Roll back files to before here"
+                },
+                theme.color(
+                    mode,
+                    if blocked {
+                        "muted-foreground"
+                    } else {
+                        "popover-foreground"
+                    },
+                ),
+                sm.size,
+                sm.line_height,
+                false,
+                FontWeight::Regular,
+                false,
+                Some(menu.w - 6.0 * u),
+            );
+            scene.push_hit(HitRegion {
+                id: format!("tree:menu_item:{}", row.node_id),
+                rect: menu,
+                cursor: CursorKind::Pointer,
+                action: if blocked {
+                    "tree:menu_noop"
+                } else {
+                    "rollback:open"
+                }
+                .to_owned(),
+                payload: row.node_id.to_string(),
+            });
+            y += 30.0;
+        }
     }
 
     scene.pop_clip();
