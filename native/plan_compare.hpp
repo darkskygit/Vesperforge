@@ -42,15 +42,21 @@ inline void compare_graph(const Array& exact_scores, const Array& candidate_scor
     const auto log_p = e - mx::logsumexp(e, 0, true);
     const auto log_q = c - mx::logsumexp(c, 0, true);
     const auto p = mx::exp(log_p);
-    const auto kl_full = mx::sum(p * (log_p - log_q));
-    const auto ids = mx::slice(mx::argpartition(e, vocab - top), {vocab - top}, {vocab});
-    const auto top_p = mx::take(p, ids, 0);
-    const auto top_q = mx::exp(mx::take(log_q, ids, 0));
-    const auto tiny = Array(1e-30f);
-    const auto tail_p = mx::maximum(Array(1.0f) - mx::sum(top_p), tiny);
-    const auto tail_q = mx::maximum(Array(1.0f) - mx::sum(top_q), tiny);
-    const auto kl_top = mx::sum(top_p * (mx::take(log_p, ids, 0) - mx::take(log_q, ids, 0))) +
-                        tail_p * (mx::log(tail_p) - mx::log(tail_q));
+    const auto q = mx::exp(log_q);
+    // The mass correction cancels normalization error in FP32. Each term is
+    // nonnegative in exact arithmetic and their sum equals KL for normalized inputs.
+    const auto kl_terms = p * (log_p - log_q) + (q - p);
+    const auto kl_full = mx::sum(kl_terms);
+    const auto order = mx::argpartition(e, vocab - top);
+    const auto ids = mx::slice(order, {vocab - top}, {vocab});
+    const auto tail = mx::slice(order, {0}, {vocab - top});
+    // Sum the omitted mass in log space so tails survive a nearly certain top token.
+    const auto log_tail_p = mx::logsumexp(mx::take(log_p, tail, 0));
+    const auto log_tail_q = mx::logsumexp(mx::take(log_q, tail, 0));
+    const auto tail_p = mx::exp(log_tail_p);
+    const auto tail_q = mx::exp(log_tail_q);
+    const auto kl_tail = tail_p * (log_tail_p - log_tail_q) + (tail_q - tail_p);
+    const auto kl_top = mx::sum(mx::take(kl_terms, ids, 0)) + kl_tail;
     const auto margin = [](const Array& x) {
         const auto pair = mx::topk(x, 2, 0);
         return mx::max(pair, 0) - mx::min(pair, 0);

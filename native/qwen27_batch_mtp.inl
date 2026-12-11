@@ -1,5 +1,6 @@
 // Verify consecutive pairs from independent sessions with shared trunk projections.
-void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> results) {
+void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> results,
+                            float* probabilities) {
     constexpr size_t max_lanes = 4;
     const size_t width = lanes.size();
     if (width == 0 || width > max_lanes || results.size() != width || !lanes.front().session) {
@@ -67,7 +68,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
     if (width == 1) {
         const auto& lane = lanes.front();
         try {
-            verify_mtp2(*lane.session, lane.tok0, lane.draft1, lane.position, results.front(), {});
+            verify_mtp2(*lane.session, lane.tok0, lane.draft1, lane.position, results.front(), {}, probabilities);
         } catch (const NonFiniteMtpLogits&) {
             reject(0);
         }
@@ -158,7 +159,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
     }
     std::array<uint32_t, 2 * max_lanes> verified{};
     std::array<bool, 2 * max_lanes> finite{};
-    if (host_verify_readout()) {
+    if (!probabilities && host_verify_readout()) {
         auto host = mx::astype(scores, mx::float32);
         pending.finish(host);
         const auto* values = host.data<float>();
@@ -170,13 +171,18 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
             }
         }
     } else {
-        auto readout = verify_readout(scores);
+        auto readout = mtp_readout(scores, probabilities != nullptr);
         pending.finish(readout);
         ++verify_device_readouts;
         const auto* words = readout.data<uint32_t>();
+        const int stride = readout.shape(1);
         for (int row = 0; row < rows; ++row) {
-            finite[row] = words[2 * row] != 0;
-            verified[row] = words[2 * row + 1];
+            finite[row] = words[stride * row] != 0;
+            verified[row] = words[stride * row + 1];
+            if (probabilities) {
+                probabilities[(row / 2) * flash_mtp::max_verify_rows + row % 2] =
+                    std::bit_cast<float>(words[stride * row + 2]);
+            }
         }
     }
 

@@ -18,11 +18,12 @@ source.
 | `native/vendor/omlx_gdn/` | Apache-2.0; parts MIT | Fused GDN decode prework (MLX-Serve MIT notice kept in the header) and 12-token staging; license text in `native/vendor/omlx_qsa/` |
 | `native/vendor/omlx_moe/` | Apache-2.0 | Split gate/up expert prefill tile (`split_gate_up.hpp`), and the segmented / double-buffered sorted NAX gather schedules (`seg_nax.hpp`, 64/96/128-row tiles, 64/128-deep K steps, tile-on-x layout, extended locally with 5-bit and 6-bit TileLoader unpacking) shared across GLM-5.3, Qwen4-35B-A3B and Qwen3.8-Flash-Next prefill gate/up and down projections, license text in `native/vendor/omlx_qsa/` |
 | `native/vendor/omlx_row_exact_qmv/` | Apache-2.0 | Row-exact quantized projection and affine packing helpers; license text in `native/vendor/omlx_hc/` |
+| `native/vendor/kq_verify_nax.hpp` | MIT | Split-K affine projection with FP32 scaling after each quantization group and the `16×32×16` cooperative tensor mapping adapted from [asher/mlx-kquant](https://github.com/asher/mlx-kquant/blob/b871506d95d97344b486cfe038ee8fb5273e1f00/metal/mlx/backend/metal/kernels/kq_verify_nax.h), SHA-256 `66222cfdfacc9bcf8b86b280388fa10418665cc7eab61a22da23e4acc73084cf` and full MIT notice in the header |
 | `tests/fixtures/deepseek41/chat_template_0909.jinja` | MIT | Chat template from `deepseek-ai/DeepSeek-V4.1-Flash` at revision `314113f8a7`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
 | `tests/fixtures/deepseek41/chat_template_1017.jinja` | MIT | Chat template from `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
 
-Every file under `native/vendor/` starts with `SPDX-License-Identifier:
-Apache-2.0` and records the SHA-256 of the upstream source it was taken from.
+Vendored kernel headers identify their Apache-2.0 or MIT license and record
+their upstream source hashes.
 Files outside `native/vendor/` that adapt an upstream algorithm say so in a
 header comment and are listed under [Numerical references](#numerical-references).
 

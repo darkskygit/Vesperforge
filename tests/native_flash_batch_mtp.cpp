@@ -617,7 +617,7 @@ int run_mtp(const Geo& g, int prompt_len, bool mxfp4 = false) {
             const uint32_t tok0 = greedy[lane][at];
             const uint32_t draft1 = accept ? greedy[lane][at + 1] : (greedy[lane][at + 1] + 7) % 248000;
             vf::MtpStep one{};
-            ok(vf_text_verify_mtp2(single[lane], tok0, draft1, P[lane] + at, 2, &one, nullptr, vocab,
+            ok(vf_text_verify_mtp2(single[lane], tok0, draft1, P[lane] + at, 2, &one, nullptr, vocab, 0, nullptr,
                                    error_buffer, sizeof(error_buffer)), "single verify");
             CHECK(one.count == (accept ? 2u : 1u), "single count lane %d", lane);
             CHECK(one.tokens[0] == greedy[lane][at + 1], "single token lane %d", lane);
@@ -627,7 +627,7 @@ int run_mtp(const Geo& g, int prompt_len, bool mxfp4 = false) {
         }
         std::vector<vf::MtpStep> got(lanes.size());
         const auto fused_before = vf::flash_batch_counts.fused_moe_layers_by_width[active.size()];
-        ok(vf_flash_verify_mtp2_batch(lanes.data(), lanes.size(), got.data(), error_buffer,
+        ok(vf_flash_verify_mtp2_batch(lanes.data(), lanes.size(), got.data(), 0, nullptr, error_buffer,
                                       sizeof(error_buffer)), "batch verify");
         if (active.size() > 1) {
             uint64_t counts[15];
@@ -680,12 +680,12 @@ int run_mtp(const Geo& g, int prompt_len, bool mxfp4 = false) {
                     for (int lane = 0; lane < lanes_max; ++lane) {
                         lanes.push_back({static_cast<vf::Session*>(set[lane]), tok[lane], draft[lane], pos[lane]});
                     }
-                    ok(vf_flash_verify_mtp2_batch(lanes.data(), lanes_max, out.data(), error_buffer,
+                    ok(vf_flash_verify_mtp2_batch(lanes.data(), lanes_max, out.data(), 0, nullptr, error_buffer,
                                                   sizeof(error_buffer)), "batch verify");
                 } else {
                     for (int lane = 0; lane < lanes_max; ++lane) {
                         ok(vf_text_verify_mtp2(set[lane], tok[lane], draft[lane], pos[lane], 2, &out[lane], nullptr,
-                                               vocab, error_buffer, sizeof(error_buffer)), "single verify");
+                                               vocab, 0, nullptr, error_buffer, sizeof(error_buffer)), "single verify");
                     }
                 }
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -755,7 +755,9 @@ int run_mtp(const Geo& g, int prompt_len, bool mxfp4 = false) {
     return 0;
 }
 
-int run_mtp_nonfinite(const Geo& g, int ctx) {
+void check_spec_state(const vf::Session& a, const vf::Session& b);
+
+int run_mtp_nonfinite(const Geo& g, int ctx, bool observed = false) {
     mx::set_cache_limit(size_t{512} << 20);
     auto* handle = make_model(g, true);
     auto& model = *static_cast<vf::Model*>(handle);
@@ -771,6 +773,13 @@ int run_mtp_nonfinite(const Geo& g, int ctx) {
 
     for (const int width : {1, 4}) {
         const int bad_lane = width == 1 ? 0 : 1;
+        const auto plan = observed && width > 1 && mx::metal::is_nax_available()
+            ? vf::precision::c_verify_nax_qmv : vf::precision::exact;
+        if (plan) {
+            CHECK(vf_text_model_has_nax_verify(handle), "candidate has no eligible Flash projections");
+        }
+        constexpr auto max_rows = vf::flash_mtp::max_verify_rows;
+        std::array<float, 4 * max_rows> expected_probabilities{}, probabilities{};
         std::array<vf::MtpLane, 4> lanes{};
         std::array<vf::Session*, 4> reference{};
         std::array<vf::MtpStep, 4> expected{}, actual{};
@@ -798,13 +807,34 @@ int run_mtp_nonfinite(const Geo& g, int ctx) {
         for (int n = 0; n < width; ++n) {
             const auto& lane = lanes[n];
             if (n != bad_lane) {
+                auto* output = observed ? expected_probabilities.data() + n * max_rows : nullptr;
+                if (observed) {
+                    std::vector<float> conflicting_logits(2 * logits.size());
+                    CHECK(vf_text_verify_mtp2(reference[n], lane.tok0, lane.draft1, lane.position, 2, &expected[n],
+                                             conflicting_logits.data(), logits.size(), plan, output,
+                                             error_buffer, sizeof(error_buffer)) != 0 &&
+                          std::strstr(error_buffer, "cannot combine logits and probabilities"),
+                          "combined MTP readouts should fail before verification");
+                }
                 ok(vf_text_verify_mtp2(reference[n], lane.tok0, lane.draft1, lane.position, 2, &expected[n],
-                                       nullptr, logits.size(), error_buffer, sizeof(error_buffer)), "reference");
+                                       nullptr, logits.size(), plan, output, error_buffer, sizeof(error_buffer)), "reference");
             }
         }
         model.weights.tensors.insert_or_assign(scales_name, poison);
-        ok(vf_flash_verify_mtp2_batch(lanes.data(), width, actual.data(), error_buffer,
-                                      sizeof(error_buffer)), "verify with non-finite lane");
+        const auto nax_before = vf::nax_verify_qmv::calls[2 * width];
+        auto* output = observed ? probabilities.data() : nullptr;
+        if (observed && width == 1) {
+            const auto& lane = lanes.front();
+            ok(vf_text_verify_mtp2(lane.session, lane.tok0, lane.draft1, lane.position, 2, actual.data(),
+                                   nullptr, logits.size(), plan, output, error_buffer, sizeof(error_buffer)),
+               "observe single non-finite lane");
+        } else {
+            ok(vf_flash_verify_mtp2_batch(lanes.data(), width, actual.data(), plan, output, error_buffer,
+                                          sizeof(error_buffer)), "verify with non-finite lane");
+        }
+        if (plan) {
+            CHECK(vf::nax_verify_qmv::calls[2 * width] > nax_before, "observed Flash MTP did not use NAX");
+        }
         model.weights.tensors.insert_or_assign(scales_name, original_scales);
         CHECK(actual[bad_lane].count == 0 && actual[bad_lane].draft == UINT32_MAX,
               "non-finite lane must report zero tokens and no draft");
@@ -815,6 +845,15 @@ int run_mtp_nonfinite(const Geo& g, int ctx) {
                 CHECK(std::memcmp(&actual[n], &expected[n], sizeof(vf::MtpStep)) == 0,
                       "W=%d, healthy lane %d differs", width, n);
                 CHECK(vf_text_mtp_ready(lane.session), "healthy lane lost its MTP timeline");
+                if (observed) {
+                    for (size_t row = 0; row < actual[n].count; ++row) {
+                        const auto p = probabilities[n * max_rows + row];
+                        CHECK(p > 0.0f && p <= 1.0f, "invalid probability for healthy lane %d row %zu", n, row);
+                        CHECK(std::bit_cast<uint32_t>(p) == std::bit_cast<uint32_t>(expected_probabilities[n * max_rows + row]),
+                              "probability bits differ for healthy lane %d row %zu", n, row);
+                    }
+                    check_spec_state(*lane.session, *reference[n]);
+                }
             }
             const auto count = expected[n].count;
             const auto input = count ? expected[n].tokens[count - 1] : lane.tok0;
@@ -987,7 +1026,7 @@ int run_spec_draft(const Geo& g) {
         setenv("VESPERFORGE_MTP_SPEC_DRAFT", "1", 1);
         if (test == reject || test == second_stop) {
             const vf::MtpLane lane{spec, tok0, draft1, ctx + at};
-            ok(vf_flash_verify_mtp2_batch(&lane, 1, &got, error_buffer, sizeof(error_buffer)), "single batch lane");
+            ok(vf_flash_verify_mtp2_batch(&lane, 1, &got, 0, nullptr, error_buffer, sizeof(error_buffer)), "single batch lane");
         } else {
             call(*spec, got, got_logits);
         }
@@ -1091,7 +1130,7 @@ int run_wide_spec(const Geo& g) {
 
     for (uint32_t max_rows : {0u, 1u}) {
         vf::MtpStep step{};
-        CHECK(vf_text_verify_mtp2(spec, first, greedy[1], ctx, max_rows, &step, nullptr, vf::vocabulary,
+        CHECK(vf_text_verify_mtp2(spec, first, greedy[1], ctx, max_rows, &step, nullptr, vf::vocabulary, 0, nullptr,
                                   error_buffer, sizeof(error_buffer)) != 0 && step.count == 0,
               "native verification accepted a %u-row limit", max_rows);
         check_spec_state(*stock, *spec);
@@ -1106,7 +1145,7 @@ int run_wide_spec(const Geo& g) {
                 {peer, peer_first, greedy[1], ctx, bad_cap},
             };
             vf::MtpStep steps[2]{};
-            CHECK(vf_flash_verify_mtp2_batch(mixed, 2, steps, error_buffer, sizeof(error_buffer)) != 0 &&
+            CHECK(vf_flash_verify_mtp2_batch(mixed, 2, steps, 0, nullptr, error_buffer, sizeof(error_buffer)) != 0 &&
                   steps[0].count == 0 && steps[1].count == 0,
                   "Flash MTP batch accepted a mixed lane with max_rows=%u", bad_cap);
             check_spec_state(*stock, *spec);
@@ -1290,6 +1329,98 @@ void check_trunk(const vf::Session& a, const vf::Session& b) {
               "PLE history or hash table presence differs");
         check_array(pa.conv_tail, pb.conv_tail, "PLE convolution tail");
     }
+}
+
+void check_nax_copy_draft(void* handle, const std::vector<uint32_t>& ids, int capacity) {
+    if (!mx::metal::is_nax_available()) {
+        return;
+    }
+    constexpr auto plan = vf::precision::c_verify_nax_qmv;
+    constexpr std::array widths{4, 6, 8};
+    constexpr int steps = 4 + 6 + 8 + 2;
+    const int ctx = static_cast<int>(ids.size());
+    CHECK(vf_text_model_has_nax_verify(handle), "candidate has no eligible Flash projections");
+    const auto session = [&](bool mtp) {
+        void* raw = nullptr;
+        ok(vf_text_session_new_bounded(handle, capacity, &raw, error_buffer, sizeof(error_buffer)), "session");
+        auto owned = std::unique_ptr<vf::Session, decltype(&vf_text_session_free)>(
+            static_cast<vf::Session*>(raw), vf_text_session_free);
+        if (mtp) {
+            ok(vf_text_mtp_enable(owned.get(), error_buffer, sizeof(error_buffer)), "mtp enable");
+        }
+        return owned;
+    };
+    auto plain = session(false);
+    std::vector<float> logits(vf::vocabulary);
+    std::vector<uint32_t> greedy{prefill(plain.get(), ids, logits)};
+    for (int at = 0; at < steps; ++at) {
+        const auto pos = positions(ctx + at, 1);
+        uint32_t next = 0;
+        ok(vf_text_decode_p(plain.get(), &greedy.back(), pos.data(), 1, nullptr, 0, nullptr, logits.size(),
+                            &next, plan, nullptr, error_buffer, sizeof(error_buffer)), "candidate plain decode");
+        greedy.push_back(next);
+    }
+    plain.reset();
+
+    auto copy = session(true);
+    auto control = session(true);
+    for (auto* lane : {copy.get(), control.get()}) {
+        CHECK(prefill(lane, ids, logits) == greedy.front(), "different candidate MTP seed");
+        uint32_t proposal = 0;
+        ok(vf_text_mtp_draft(lane, greedy.front(), &proposal, error_buffer, sizeof(error_buffer)), "candidate draft");
+    }
+    const auto verify = [&](vf::Session& lane, int at, int max_rows, int expected) {
+        vf::MtpStep result{};
+        std::array<float, vf::flash_mtp::max_verify_rows> probabilities{};
+        const auto before = vf::nax_verify_qmv::calls[expected];
+        ok(vf_text_verify_mtp2(&lane, greedy[at], greedy[at + 1], ctx + at, max_rows, &result,
+                               nullptr, logits.size(), plan, probabilities.data(), error_buffer,
+                               sizeof(error_buffer)), "observed candidate copy verification");
+        CHECK(result.count == static_cast<uint32_t>(expected) && vf::nax_verify_qmv::calls[expected] > before,
+              "candidate verification committed %u rows, expected %d rows with NAX", result.count, expected);
+        for (int row = 0; row < expected; ++row) {
+            CHECK(result.tokens[row] == greedy[at + row + 1], "candidate token differs at row %d", row);
+            CHECK(probabilities[row] > 0.0f && probabilities[row] <= 1.0f,
+                  "invalid committed candidate probability at row %d", row);
+        }
+        return probabilities;
+    };
+
+    // Use distinct history tokens that cannot recur in the generated continuation.
+    std::array<uint32_t, vf::flash_mtp::CopyHistory::ngram - 1> anchor{};
+    uint32_t marker = vf::vocabulary - 1;
+    for (auto& token : anchor) {
+        while (std::find(greedy.begin(), greedy.end(), marker) != greedy.end()) {
+            --marker;
+        }
+        token = marker--;
+    }
+
+    int at = 0;
+    for (const int width : widths) {
+        // Plant the six-token key, its draft and continuation, then leave the five
+        // anchor tokens at the tail so the next input reconstructs the key.
+        std::vector<uint32_t> plant(anchor.begin(), anchor.end());
+        plant.insert(plant.end(), greedy.begin() + at, greedy.begin() + at + width);
+        plant.insert(plant.end(), anchor.begin(), anchor.end());
+        copy->flash_mtp->copy.append(plant);
+        CHECK(copy->flash_mtp->copy.level() == width, "candidate has the wrong starting copy width");
+        const auto wide = verify(*copy, at, vf::flash_mtp::max_verify_rows, width);
+        for (int row = 0; row < width; row += 2) {
+            const auto pair = verify(*control, at + row, 2, 2);
+            for (int p = 0; p < 2; ++p) {
+                CHECK(std::bit_cast<uint32_t>(wide[row + p]) == std::bit_cast<uint32_t>(pair[p]),
+                      "candidate copy probability differs from the pair at row %d", row + p);
+            }
+        }
+        at += width;
+        check_trunk(*copy, *control);
+    }
+    const auto copy_tail = verify(*copy, at, 2, 2);
+    const auto pair_tail = verify(*control, at, 2, 2);
+    CHECK(std::memcmp(copy_tail.data(), pair_tail.data(), 2 * sizeof(float)) == 0,
+          "candidate probabilities differ after returning to pair verification");
+    check_trunk(*copy, *control);
 }
 
 // Copy rows against the pair-only control: every step's tokens equal plain greedy decode and
@@ -1491,13 +1622,16 @@ int run_copy_draft(const Geo& g, int ctx) {
           "the plain replay checked %llu of %d steps",
           static_cast<unsigned long long>(vf::flash_mtp::checked_steps - checked), steps);
 
+    vf_text_session_free(copy);
+    vf_text_session_free(control);
+    if (ctx == 15) {
+        check_nax_copy_draft(handle, ids, capacity);
+    }
     if (copy_setting) {
         setenv("VESPERFORGE_COPY_DRAFT", copy_setting->c_str(), 1);
     } else {
         unsetenv("VESPERFORGE_COPY_DRAFT");
     }
-    vf_text_session_free(copy);
-    vf_text_session_free(control);
     vf_text_model_free(handle);
     std::printf("   copy rows at context %d: %zu row cases, 4 non-finite cases and %zu proposals at 0 ULP\n", ctx,
                 std::size(row_cases), std::size(copy_cases));
@@ -1538,7 +1672,7 @@ int run_bench_mtp(const Geo& g, int ctx, int ticks) {
             std::vector<vf::MtpStep> out(width);
             const auto t0 = Clock::now();
             const auto c0 = std::clock();
-            ok(vf_flash_verify_mtp2_batch(lanes.data(), width, out.data(), error_buffer, sizeof(error_buffer)),
+            ok(vf_flash_verify_mtp2_batch(lanes.data(), width, out.data(), 0, nullptr, error_buffer, sizeof(error_buffer)),
                "batch verify");
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             if (step >= 3) {
@@ -1955,6 +2089,7 @@ int main(int argc, char** argv) {
             run_copy_draft(g, 15);
             run_copy_draft(g, flash_mtp_sparse_context);
             run_mtp_nonfinite(g, ctx);
+            run_mtp_nonfinite(g, std::min(ctx, 15), true);
             run_mtp(g, ctx);
             run_qsa(g, ctx);
             run_seg(g);
@@ -1979,6 +2114,7 @@ int main(int argc, char** argv) {
             run_seg(g);
         } else if (command == "mtp-nonfinite") {
             run_mtp_nonfinite(g, ctx);
+            run_mtp_nonfinite(g, std::min(ctx, 15), true);
         } else if (command == "mtp" || command == "mtp-mxfp4") {
             run_mtp(g, ctx, command == "mtp-mxfp4");
         } else if (command == "qmv") {

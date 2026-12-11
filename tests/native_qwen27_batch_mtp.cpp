@@ -9,6 +9,7 @@
 #include "text.cpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -230,14 +231,16 @@ struct Run {
     std::vector<vf::MtpStep> steps;
 
     Run(const vf::Model& model, int width, bool pre_norm, int prompt_length, bool mixed_options,
-        int context = 2048) : steps(width) {
+        int context = 2048, bool use_mtp = true) : steps(width) {
         for (int n = 0; n < width; ++n) {
             auto& session = *sessions.emplace_back(std::make_unique<vf::Session>(model, context));
-            check(vf_text_mtp_enable(&session, error, sizeof error));
-            session.mtp->options.pre_norm_hidden = pre_norm;
-            if (mixed_options) {
-                session.mtp->options.causal_pair_sdpa = n % 2 == 0;
-                session.mtp->options.draft_vocab = pre_norm ? 768 - 128 * n : (n % 2 == 0 ? 0 : 383);
+            if (use_mtp) {
+                check(vf_text_mtp_enable(&session, error, sizeof error));
+                session.mtp->options.pre_norm_hidden = pre_norm;
+                if (mixed_options) {
+                    session.mtp->options.causal_pair_sdpa = n % 2 == 0;
+                    session.mtp->options.draft_vocab = pre_norm ? 768 - 128 * n : (n % 2 == 0 ? 0 : 383);
+                }
             }
             const int length = prompt_length + 2 * n;
             std::vector<uint32_t> prompt(length);
@@ -248,19 +251,21 @@ struct Run {
             uint32_t token = 0, draft = 0;
             check(vf_text_forward(&session, prompt.data(), pos.data(), prompt.size(), nullptr, 0,
                                   nullptr, vocab, &token, error, sizeof error));
-            check(vf_text_mtp_draft(&session, token, &draft, error, sizeof error));
+            if (use_mtp) {
+                check(vf_text_mtp_draft(&session, token, &draft, error, sizeof error));
+            }
             lanes.push_back({&session, token, draft, length});
         }
     }
 
     void verify(bool batch) {
         if (batch) {
-            check(vf_qwen27_verify_mtp2_batch(lanes.data(), lanes.size(), steps.data(), error, sizeof error));
+            check(vf_qwen27_verify_mtp2_batch(lanes.data(), lanes.size(), steps.data(), 0, nullptr, error, sizeof error));
         } else {
             for (size_t n = 0; n < lanes.size(); ++n) {
                 const auto& lane = lanes[n];
                 check(vf_text_verify_mtp2(lane.session, lane.tok0, lane.draft1, lane.position, 2,
-                                          &steps[n], nullptr, 0, error, sizeof error));
+                                          &steps[n], nullptr, 0, 0, nullptr, error, sizeof error));
             }
         }
     }
@@ -276,10 +281,48 @@ struct Run {
     }
 };
 
+void check_nax_mtp(vf::Model& model) {
+    constexpr auto plan = vf::precision::c_verify_nax_qmv;
+    for (const int width : {1, 2, 3, 4}) {
+        Run verify(model, width, false, 15, false);
+        Run plain(model, width, false, 15, false, 2048, false);
+        std::array<uint64_t, 9> before{}, after{};
+        std::array<float, 4 * vf::flash_mtp::max_verify_rows> probabilities{};
+        vf_nax_verify_qmv_counts(before.data());
+        if (width == 1) {
+            const auto& lane = verify.lanes.front();
+            check(vf_text_verify_mtp2(lane.session, lane.tok0, lane.draft1, lane.position, 2,
+                                      verify.steps.data(), nullptr, 0, plan, probabilities.data(), error, sizeof error));
+        } else {
+            check(vf_qwen27_verify_mtp2_batch(verify.lanes.data(), width, verify.steps.data(), plan,
+                                              probabilities.data(), error, sizeof error));
+        }
+        vf_nax_verify_qmv_counts(after.data());
+        require(after[2 * width] > before[2 * width], "MTP did not use the NAX projection for every row");
+        for (int n = 0; n < width; ++n) {
+            const auto& step = verify.steps[n];
+            require(step.count >= 1 && step.count <= 2, "invalid NAX MTP commit count");
+            auto& lane = plain.lanes[n];
+            for (uint32_t row = 0; row < step.count; ++row) {
+                auto pos = positions(lane.position++, 1);
+                vf::precision::Health health{};
+                uint32_t next;
+                check(vf_text_decode_p(lane.session, &lane.tok0, pos.data(), 1, nullptr, 0, nullptr,
+                                       vocab, &next, plan, &health, error, sizeof error));
+                require(next == step.tokens[row], "NAX MTP changed the committed token");
+                const auto observed = probabilities[n * vf::flash_mtp::max_verify_rows + row];
+                require(health.finite && std::abs(observed - std::exp(health.top1_logit - health.lse)) <= 1e-6f,
+                        "NAX MTP probability differs from plain decode");
+                lane.tok0 = next;
+            }
+        }
+    }
+}
+
 void check_invalid_batch(const vf::Model& model) {
     Run batch(model, 2, false, 15, false), reference(model, 2, false, 15, false);
     const auto expect_error = [&](std::span<const vf::MtpLane> lanes) {
-        require(vf_qwen27_verify_mtp2_batch(lanes.data(), lanes.size(), batch.steps.data(),
+        require(vf_qwen27_verify_mtp2_batch(lanes.data(), lanes.size(), batch.steps.data(), 0, nullptr,
                                             error, sizeof error) != 0,
                 "invalid MTP batch was accepted");
     };
@@ -301,7 +344,7 @@ void check_invalid_batch(const vf::Model& model) {
         vf::MtpStep single{};
         const auto& lane0 = batch.lanes[0];
         require(vf_text_verify_mtp2(lane0.session, lane0.tok0, lane0.draft1, lane0.position, bad_cap,
-                                    &single, nullptr, 0, error, sizeof error) != 0 &&
+                                    &single, nullptr, 0, 0, nullptr, error, sizeof error) != 0 &&
                 single.count == 0,
                 "single-lane Qwen27 MTP accepted max_rows < 2");
         auto mixed = batch.lanes;
@@ -358,7 +401,7 @@ void check_nonfinite_batch(vf::Model& model) {
             } else {
                 vf::MtpStep expected{};
                 check(vf_text_verify_mtp2(&reference, lane.tok0, lane.draft1, lane.position, 2,
-                                           &expected, nullptr, 0, error, sizeof error));
+                                           &expected, nullptr, 0, 0, nullptr, error, sizeof error));
                 require(got.count == expected.count && got.draft == expected.draft &&
                         std::equal(std::begin(got.tokens), std::end(got.tokens), std::begin(expected.tokens)),
                         label + " output");
@@ -389,7 +432,7 @@ vf::MtpStep probe(const vf::MtpLane& lane, uint32_t draft) {
     session.stop_ids = lane.session->stop_ids;
     vf::MtpStep step{};
     check(vf_text_verify_mtp2(&session, lane.tok0, draft, lane.position, 2, &step,
-                              nullptr, 0, error, sizeof error));
+                              nullptr, 0, 0, nullptr, error, sizeof error));
     return step;
 }
 
@@ -554,6 +597,13 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
             Fixture fixture(4);
             check_nonfinite_batch(fixture.model);
+        } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nax") {
+            if (vf::nax_verify_qmv::available()) {
+                Fixture fixture(4);
+                check_nax_mtp(fixture.model);
+            } else {
+                std::puts("skip: this GPU does not support NAX");
+            }
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-mxfp4") {
             Fixture fixture(4, false, false);
             fixture.mxfp4("language_model.lm_head");

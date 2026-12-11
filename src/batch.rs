@@ -27,7 +27,7 @@ use vesperforge::{
     sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, Visibility},
     sampling::StopRules,
     stream_parser::{EventEmitter, ParserConfig, Step, StreamParser},
-    text::{DFlash2Stats, SavepointId, TextError, TextModel, TextSession},
+    text::{DFlash2Stats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession},
     text_engine::{self, Capture, Retired},
 };
 
@@ -581,6 +581,10 @@ struct BatchSnapshot {
 }
 
 impl Lane<'_> {
+    fn has_lossy_state(&self) -> bool {
+        self.guard.decoded_lossy || !self.plan.for_prefill().is_exact()
+    }
+
     fn can_decode_dflash2(&self, observe_margins: bool) -> bool {
         !observe_margins
             && self.generation.limit - self.generation.ids.len() >= 2
@@ -895,8 +899,9 @@ fn admit<'model>(
     )?;
     session.set_precision_mode(mode);
     session
-        .set_plan(plan)
+        .set_scheduled_plan(plan)
         .map_err(|err| ("precision_plan", err.to_string()))?;
+    let plan = session.plan();
     // An MTP verification whose row 0 is terminal commits only row 0 (the S1 frontier).
     session.set_stop_ids(&terminal);
     if use_external_draft {
@@ -906,7 +911,7 @@ fn admit<'model>(
     }
     let mtp = !use_external_draft
         && !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
-        && text_engine::session_mtp(model.mtp_loaded(), plan, !special);
+        && text_engine::session_mtp(model.kind(), model.mtp_loaded(), plan, !special);
     if mtp {
         session.enable_mtp().map_err(|err| ("mtp", err.to_string()))?;
     }
@@ -1090,6 +1095,7 @@ unsafe extern "C" {
     fn vf_bench_exchange_cache_limit(bytes: u64, previous: *mut u64) -> bool;
     fn vf_bench_switch_cache_limit(bytes: u64) -> bool;
     fn vf_flash_singleton_counts(out: *mut u64);
+    fn vf_nax_verify_qmv_counts(out: *mut u64);
     fn vf_flash_mtp_counts(out: *mut u64);
     fn vf_flash_qk_prep_count() -> u64;
     fn vf_flash_ple_packed_count() -> u64;
@@ -1206,6 +1212,23 @@ impl<'a, 'model> Run<'a, 'model> {
             self.retire(lane.session);
         }
         Ok(())
+    }
+
+    fn fail_sampled_decode(
+        &mut self, slots: &mut [Option<Lane<'model>>], slot: usize,
+        err: TextError, lossy_step: bool, ready_at: Duration,
+    ) -> CliResult<()> {
+        let lane = slots[slot].as_mut().expect("ready slot");
+        lane.guard.decoded_lossy |= lossy_step;
+        let message = err.to_string();
+        let nonfinite = message == "non-finite text logits";
+        if nonfinite && lane.has_lossy_state() && self.trigger(slots, slot, Trigger::NonFinite, ready_at)? {
+            return Ok(());
+        }
+        let lane = slots[slot].take().expect("ready slot");
+        let line_no = lane.line_no;
+        let reason = if nonfinite { "non_finite" } else { "decode" };
+        self.fail_lane(lane, reason, format!("line {line_no}: {message}"))
     }
 
     /// Restart a failed snapshot from zero or close just the failed lane.
@@ -1415,15 +1438,37 @@ impl<'a, 'model> Run<'a, 'model> {
 
     fn accept_committed(
         &mut self, slots: &mut [Option<Lane<'model>>], slot: usize, tokens: &[u32],
-        warmup: bool, ready_at: Duration,
+        warmup: bool, ready_at: Duration, probabilities: Option<&[f32]>,
     ) -> CliResult<()> {
-        for &token in tokens {
+        for (row, &token) in tokens.iter().enumerate() {
+            if let Some(probabilities) = probabilities {
+                self.sentinel.observe_step(probabilities[row]);
+            }
             self.stats.record_token(warmup);
             if !self.accept(slots, slot, token, None, ready_at)? {
                 break;
             }
         }
         Ok(())
+    }
+
+    fn accept_mtp(
+        &mut self, slots: &mut [Option<Lane<'model>>], slot: usize, step: MtpStep,
+        lossy_step: bool, ready_at: Duration, probabilities: Option<&[f32]>,
+    ) -> CliResult<()> {
+        let lane = slots[slot].as_mut().expect("MTP lane");
+        lane.guard.decoded_lossy |= lossy_step;
+        if step.count == 0 {
+            if lane.has_lossy_state() && self.trigger(slots, slot, Trigger::NonFinite, ready_at)? {
+                return Ok(());
+            }
+            let lane = slots[slot].take().expect("MTP lane");
+            let line_no = lane.line_no;
+            return self.fail_lane(lane, "non_finite", format!("line {line_no}: non-finite MTP verification logits"));
+        }
+        lane.mtp_draft = step.proposal();
+        let warmup = lane.warmup;
+        self.accept_committed(slots, slot, step.committed(), warmup, ready_at, probabilities)
     }
 
     fn accept(
@@ -1571,7 +1616,7 @@ impl<'a, 'model> Run<'a, 'model> {
         let lane = slots[slot].as_mut().expect("active slot");
         lane.guard.record(trigger);
         let facts = LaneFacts {
-            lossy: lane.guard.decoded_lossy || !lane.plan.for_prefill().is_exact(),
+            lossy: lane.has_lossy_state(),
             rerun: lane.guard.rewound_for.is_some(),
             visible: lane.guard.visibility.visible(),
             rerun_cost: lane.decode_seconds,
@@ -1686,12 +1731,12 @@ fn read_request(
 fn select_decode_tick_slots(
     active: &[(usize, Plan, bool)],
     rotation: &mut Rotation,
+    guard_nax: impl Fn(usize) -> bool,
 ) -> Option<(Plan, Vec<usize>, Vec<usize>)> {
-    let raw_plans: Vec<Plan> = active
-        .iter()
-        .map(|&(_, plan, special)| if special { plan.for_decode_width(1) } else { plan })
-        .collect();
-    let effective = precision::effective_decode_plans(&raw_plans);
+    let raw_plans: Vec<Plan> = active.iter().map(|&(slot, plan, special)| {
+        if special { plan.for_active_decode_width(1, guard_nax(slot)) } else { plan }
+    }).collect();
+    let effective = precision::effective_decode_plans_with_nax_guard(&raw_plans, |i| guard_nax(active[i].0));
     let plan = rotation.choose(&effective)?;
     let mut ready = Vec::with_capacity(active.len());
     let mut sampled = Vec::new();
@@ -1722,7 +1767,10 @@ fn decode_tick<'model>(
             (!lane.generation.ids.is_empty()).then_some((slot, lane.plan, sampled_single))
         })
         .collect();
-    let Some((plan, sampled, mut ready)) = select_decode_tick_slots(&active, &mut run.rotation) else {
+    let selected = select_decode_tick_slots(&active, &mut run.rotation, |slot| {
+        slots[slot].as_ref().expect("ready slot").session.guards_nax_width()
+    });
+    let Some((plan, sampled, mut ready)) = selected else {
         return Ok(false);
     };
     // Sampled lanes without external drafting and grammar lanes read one row each.
@@ -1764,7 +1812,7 @@ fn decode_tick<'model>(
         }
         ready = plain;
     }
-    if text_engine::lane_mtp(model.mtp_loaded(), plan, !run.observe_margins)
+    if text_engine::lane_mtp(model.kind(), model.mtp_loaded(), plan, !run.observe_margins)
         && (model.kind() != precision::ModelKind::Bailing || ready.len() == 1)
     {
         // Each MTP lane verifies its own two rows; lanes off their head timeline
@@ -1786,7 +1834,7 @@ fn decode_tick<'model>(
         }
         if verify.len() >= 2 {
             // Lanes verify their pairs together: 2W trunk rows in one pass.
-            decode_mtp_batch(model, slots, &verify, run)?;
+            decode_mtp_batch(model, slots, &verify, plan, run)?;
         } else {
             for slot in verify {
                 decode_mtp_greedy(slots, slot, run)?;
@@ -1883,7 +1931,7 @@ fn decode_dflash2_qwen27_batch<'model>(
                 if !warmup {
                     run.stats.dflash2_verify_plan = run.stats.dflash2_verify_plan | plan;
                 }
-                run.accept_committed(slots, slot, step.committed(), warmup, ready_at)?;
+                run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
             }
         }
         Err(err) => {
@@ -1926,7 +1974,7 @@ fn decode_dflash2_step<'model>(
                 }
             }
             run.stats.record_decode(1, elapsed, !warmup);
-            run.accept_committed(slots, slot, step.committed(), warmup, ready_at)?;
+            run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
         }
         Err(err) => {
             if lossy_plan && err.is_dflash2_nonfinite() {
@@ -1947,6 +1995,7 @@ fn decode_mtp_batch<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
     verify: &[usize],
+    effective_plan: Plan,
     run: &mut Run<'_, 'model>,
 ) -> CliResult<()> {
     let start = Instant::now();
@@ -1964,6 +2013,10 @@ fn decode_mtp_batch<'model>(
             }
         }
     }
+    let observe_history = ready.iter().any(|&(slot, _, _)| {
+        let lane = slots[slot].as_ref().expect("ready slot");
+        lane.has_lossy_state() && lane.guard.rewound_for.is_none()
+    });
     let mut inputs: Vec<_> = slots.iter_mut().enumerate()
         .filter_map(|(slot, lane)| {
             let &(_, token, draft) = ready.iter().find(|(s, _, _)| *s == slot)?;
@@ -1976,7 +2029,11 @@ fn decode_mtp_batch<'model>(
     if width == 0 {
         return Ok(());
     }
-    let result = model.mtp_verify_batch(&mut inputs);
+    let lossy_step = !effective_plan
+        .for_active_decode_width(width, inputs[0].0.guards_nax_width()).for_decode().is_exact();
+    let observe = run.sentinel.enabled() && model.supports_observed_mtp() && (lossy_step || observe_history);
+    let mut probabilities = observe.then(|| vec![[0.0; MTP_VERIFY_ROWS]; width]);
+    let result = model.mtp_verify_batch_observed(&mut inputs, probabilities.as_deref_mut());
     drop(inputs);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
@@ -1985,12 +2042,10 @@ fn decode_mtp_batch<'model>(
         Ok(steps) => {
             let timed = ready.iter().any(|&(slot, _, _)| !slots[slot].as_ref().expect("ready slot").warmup);
             run.stats.record_decode(width, elapsed, timed);
-            for ((slot, _, _), step) in ready.iter().copied().zip(steps) {
-                let lane = slots[slot].as_mut().expect("ready slot");
-                lane.mtp_draft = step.proposal();
-                lane.record_decode(width, elapsed);
-                let warmup = lane.warmup;
-                run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started)?;
+            for (i, ((slot, _, _), step)) in ready.iter().copied().zip(steps).enumerate() {
+                slots[slot].as_mut().expect("ready slot").record_decode(width, elapsed);
+                run.accept_mtp(slots, slot, step, lossy_step, finished - run.started,
+                               probabilities.as_ref().map(|rows| rows[i].as_slice()))?;
             }
         }
         Err(err) => {
@@ -2014,17 +2069,22 @@ fn decode_mtp_greedy<'model>(
     let token = *lane.generation.ids.last().expect("decode input token");
     let start = Instant::now();
     let remaining = lane.generation.limit - lane.generation.ids.len();
+    let lossy_step = !lane.session.decode_plan_for_width(1).for_decode().is_exact();
+    let observe = run.sentinel.enabled() && lane.session.model().supports_observed_mtp()
+        && (lossy_step || (lane.has_lossy_state() && lane.guard.rewound_for.is_none()));
+    let mut probabilities = [0.0; MTP_VERIFY_ROWS];
     let draft = lane.mtp_draft.take().map_or_else(|| lane.session.mtp_draft(token), Ok);
-    let result = draft.and_then(|draft| lane.session.mtp_verify(token, draft, remaining));
+    let result = draft.and_then(|draft| {
+        lane.session.mtp_verify_observed(token, draft, remaining, observe.then_some(&mut probabilities))
+    });
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     match result {
         Ok(step) => {
-            lane.mtp_draft = step.proposal();
             lane.record_decode(1, elapsed);
-            let warmup = lane.warmup;
-            run.stats.record_decode(1, elapsed, !warmup);
-            run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started)?;
+            run.stats.record_decode(1, elapsed, !lane.warmup);
+            run.accept_mtp(slots, slot, step, lossy_step, finished - run.started,
+                           observe.then_some(probabilities.as_slice()))?;
         }
         Err(err) => {
             let lane = slots[slot].take().expect("ready slot");
@@ -2052,7 +2112,7 @@ fn decode_copy<'model>(
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
             run.stats.record_decode(1, elapsed, !warmup);
-            run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started)?;
+            run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started, None)?;
         }
         Err(err) => {
             let lane = slots[slot].take().expect("ready slot");
@@ -2098,7 +2158,7 @@ fn decode_copy_batch<'model>(
                 let lane = slots[slot].as_mut().expect("active slot");
                 lane.record_decode(width, elapsed);
                 let warmup = lane.warmup;
-                run.accept_committed(slots, slot, step.committed(), warmup, ready_at)?;
+                run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
             }
         }
         Err(err) => {
@@ -2115,6 +2175,7 @@ fn decode_copy_batch<'model>(
 fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: &mut Run<'_, 'model>) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
+    let lossy_step = !lane.session.decode_plan_for_width(1).for_decode().is_exact();
     let mask = lane.core.mask();
     let start = Instant::now();
     let result = lane.session.decode_sampled(token, &lane.core.spec, mask.as_ref().map(|m| m.words.as_slice()), None);
@@ -2122,17 +2183,13 @@ fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: 
     let elapsed = (finished - start).as_secs_f64();
     match result {
         Ok(next) => {
-            lane.guard.decoded_lossy |= !lane.session.plan().for_decode_width(1).for_decode().is_exact();
+            lane.guard.decoded_lossy |= lossy_step;
             lane.record_decode(1, elapsed);
             run.stats.record_decode(1, elapsed, !lane.warmup);
             run.stats.record_token(lane.warmup);
             run.accept(slots, slot, next, None, finished - run.started).map(|_| ())
         }
-        Err(err) => {
-            let lane = slots[slot].take().expect("ready slot");
-            let line_no = lane.line_no;
-            run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))
-        }
+        Err(err) => run.fail_sampled_decode(slots, slot, err, lossy_step, finished - run.started),
     }
 }
 
@@ -2143,6 +2200,10 @@ fn decode_group<'model>(
     effective_plan: Plan,
     run: &mut Run<'_, 'model>,
 ) -> CliResult<()> {
+    let observe_history = ready.iter().any(|&slot| {
+        let lane = slots[slot].as_ref().expect("ready slot");
+        lane.has_lossy_state() && lane.guard.rewound_for.is_none()
+    });
     let mut inputs: Vec<_> = slots.iter_mut().enumerate()
         .filter(|(slot, _)| ready.contains(slot))
         .map(|(_, lane)| {
@@ -2151,8 +2212,9 @@ fn decode_group<'model>(
             (&mut lane.session, *lane.generation.ids.last().expect("decode input token"))
         })
         .collect();
-    let lossy_step = !effective_plan.for_decode_width(inputs.len()).for_decode().is_exact();
-    let observe = run.sentinel.enabled() && lossy_step;
+    let lossy_step = !effective_plan
+        .for_active_decode_width(inputs.len(), inputs[0].0.guards_nax_width()).for_decode().is_exact();
+    let observe = run.sentinel.enabled() && (lossy_step || observe_history);
     let mut health = vec![VfHealth::default(); inputs.len()];
     let start = Instant::now();
     let result = if observe {
@@ -2587,6 +2649,17 @@ fn slow_prefill_models_do_not_hold_ready_lanes_across_prefill_chunks() {
 
 #[cfg(test)]
 #[test]
+fn batch_decode_tick_guards_scheduled_nax_without_counting_sampled_peers() {
+    let plan = Plan::C_VERIFY_NAX_QMV;
+    let select = |active: &[(usize, Plan, bool)], guard| select_decode_tick_slots(active, &mut Rotation::default(), |_| guard).unwrap();
+    assert_eq!(select(&[(0, plan, false)], true), (Plan::EXACT, vec![], vec![0]));
+    assert_eq!(select(&[(0, plan, false)], false), (plan, vec![], vec![0]));
+    assert_eq!(select(&[(0, plan, false), (1, plan, false)], true), (plan, vec![], vec![0, 1]));
+    assert_eq!(select(&[(0, plan, false), (1, plan, true)], true), (Plan::EXACT, vec![1], vec![0]));
+}
+
+#[cfg(test)]
+#[test]
 fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
     let mut rotation = Rotation::default();
     let full = [
@@ -2595,7 +2668,7 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
         (2, Plan::C_QWEN_WIDE_M4, false),
         (3, Plan::C_QWEN_WIDE_M4, false),
     ];
-    let (plan, sampled, ready) = select_decode_tick_slots(&full, &mut rotation).unwrap();
+    let (plan, sampled, ready) = select_decode_tick_slots(&full, &mut rotation, |_| false).unwrap();
     assert_eq!(plan, Plan::C_QWEN_WIDE_M4);
     assert!(sampled.is_empty());
     assert_eq!(ready, [0, 1, 2, 3]);
@@ -2612,7 +2685,7 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
     ] {
         let mut rot = Rotation::default();
         let expected_ready: Vec<usize> = active.iter().map(|&(slot, _, _)| slot).collect();
-        let (plan, sampled, ready) = select_decode_tick_slots(&active, &mut rot).unwrap();
+        let (plan, sampled, ready) = select_decode_tick_slots(&active, &mut rot, |_| false).unwrap();
         assert_eq!(plan, Plan::EXACT);
         assert!(sampled.is_empty());
         assert_eq!(ready, expected_ready);
@@ -2624,8 +2697,8 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
         (0, Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, false),
         (1, Plan::EXACT, false),
     ];
-    let (first_plan, _, first_ready) = select_decode_tick_slots(&incompatible, &mut rot).unwrap();
-    let (second_plan, _, second_ready) = select_decode_tick_slots(&incompatible, &mut rot).unwrap();
+    let (first_plan, _, first_ready) = select_decode_tick_slots(&incompatible, &mut rot, |_| false).unwrap();
+    let (second_plan, _, second_ready) = select_decode_tick_slots(&incompatible, &mut rot, |_| false).unwrap();
     assert_eq!((first_plan, first_ready), (Plan::EXACT, vec![1]));
     assert_eq!((second_plan, second_ready), (Plan::K_QWEN_KV_Q8, vec![0]));
 }
@@ -2635,16 +2708,16 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
 fn sampled_lane_does_not_count_toward_wide_decode() {
     let wide = Plan::C_QWEN_WIDE_M4;
     let active = [(0, wide, false), (1, wide, false), (2, wide, false), (3, wide, true)];
-    let (plan, sampled, ready) = select_decode_tick_slots(&active, &mut Rotation::default()).unwrap();
+    let (plan, sampled, ready) = select_decode_tick_slots(&active, &mut Rotation::default(), |_| false).unwrap();
     assert_eq!(plan, Plan::EXACT);
     assert_eq!(sampled, [3]);
     assert_eq!(ready, [0, 1, 2]);
 
-    assert!(text_engine::session_mtp(true, wide, true));
-    assert!(!text_engine::session_mtp(true, wide, false));
-    assert!(!text_engine::session_mtp(true, wide | Plan::K_QWEN_KV_Q8, true));
-    assert!(text_engine::lane_mtp(true, plan, true));
-    assert!(!text_engine::lane_mtp(true, wide, true));
+    assert!(text_engine::session_mtp(precision::ModelKind::Qwen27, true, wide, true));
+    assert!(!text_engine::session_mtp(precision::ModelKind::Qwen27, true, wide, false));
+    assert!(!text_engine::session_mtp(precision::ModelKind::Qwen27, true, wide | Plan::K_QWEN_KV_Q8, true));
+    assert!(text_engine::lane_mtp(precision::ModelKind::Qwen27, true, plan, true));
+    assert!(!text_engine::lane_mtp(precision::ModelKind::Qwen27, true, wide, true));
 }
 
 #[cfg(test)]
@@ -2666,11 +2739,11 @@ fn batch_decode_tick_keeps_dflash2_qmm_separate_from_exact() {
     let active = [(0, qmm, false), (1, Plan::EXACT, false), (2, qmm, false)];
     let mut rotation = Rotation::default();
     assert_eq!(
-        select_decode_tick_slots(&active, &mut rotation),
+        select_decode_tick_slots(&active, &mut rotation, |_| false),
         Some((Plan::EXACT, vec![], vec![1]))
     );
     assert_eq!(
-        select_decode_tick_slots(&active, &mut rotation),
+        select_decode_tick_slots(&active, &mut rotation, |_| false),
         Some((qmm, vec![], vec![0, 2]))
     );
 }
@@ -3080,7 +3153,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                                     || (!matches!(
                                         model.kind(),
                                         precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55
-                                    ) && !text_engine::session_mtp(true, lane.plan, !lane.core.special)))
+                                    ) && !text_engine::session_mtp(model.kind(), true, lane.plan, !lane.core.special)))
                             {
                                 eprintln!(
                                     "vesperforge: note: disabled greedy MTP drafting for sampled, constrained, or non-exact batch lane"
@@ -3375,6 +3448,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     summary["qwen27_shared_delta_layers"] = json!(qwen_attention[0]);
     summary["qwen27_shared_full_layers"] = json!(qwen_attention[1]);
     summary["row_exact_projection_calls_by_width"] = json!(row_exact);
+    let mut nax_verify = [0u64; 9];
+    unsafe { vf_nax_verify_qmv_counts(nax_verify.as_mut_ptr()) };
+    summary["nax_verify_qmv_calls_by_width"] = json!(nax_verify);
     summary["qwen27_paired_four_projections"] = json!(qwen_modes[0]);
     summary["qwen27_stock_m4_layers"] = json!(qwen_modes[1]);
     summary["qwen27_stock_m4_projections"] = json!(qwen_modes[2]);
@@ -3547,8 +3623,8 @@ mod tests {
         // The block below stands in for output from a lossy verification.
         lane.guard.decoded_lossy = true;
         lane.mtp_draft = Some(9);
-        run.accept_committed(&mut slots, 0, &[3; 30], false, Duration::ZERO).unwrap();
-        run.accept_committed(&mut slots, 0, &[3, 21, 22], false, Duration::ZERO).unwrap();
+        run.accept_committed(&mut slots, 0, &[3; 30], false, Duration::ZERO, None).unwrap();
+        run.accept_committed(&mut slots, 0, &[3, 21, 22], false, Duration::ZERO, None).unwrap();
         let lane = slots[0].as_ref().unwrap();
         assert_eq!(lane.guard.rewound_for, Some(Trigger::Repetition));
         assert!(!lane.guard.decoded_lossy);
@@ -3557,6 +3633,155 @@ mod tests {
         assert_eq!(lane.generation.ids, [3]);
         assert_eq!(lane.mtp_draft, None);
         assert_eq!(run.stats.decoded, 31);
+    }
+
+    #[test]
+    fn sampled_decode_rewinds_only_for_nonfinite_text_logits() {
+        let fixture = bailing_fixture::session_fixture("batch-sampled-nonfinite", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let chat = Chat::load(fixture.root()).unwrap();
+        for (message, rewind) in [
+            ("non-finite text logits", true),
+            ("sampling found no finite allowed token", false),
+        ] {
+            let mut output = Vec::new();
+            let mut run = Run {
+                chat: &chat,
+                core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
+                output: &mut output, comparison: None, token_sink: None,
+                observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
+                started: Instant::now(), next_admit_seq: 0, stats: Stats::default(),
+                sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
+                retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
+            };
+            let request = serde_json::from_value(json!({
+                "id": "sample", "prompt_ids": [1, 3, 7], "sampling": {"temperature": 0.7},
+            })).unwrap();
+            let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
+                                 (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None).unwrap();
+            assert!(lane.core.special);
+            assert!(lane.session.prefill_step_greedy().unwrap().is_some());
+            lane.plan = Plan::C_VERIFY_NAX_QMV;
+            lane.session.set_plan(lane.plan).unwrap();
+            lane.guard.visibility = Visibility::new(None, None, true);
+            let mut slots = [Some(lane)];
+            assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
+            let lane = slots[0].as_ref().unwrap();
+            assert!(lane.guard.frontier.is_some());
+            assert!(!lane.guard.decoded_lossy);
+            let lossy_step = !lane.session.decode_plan_for_width(1).for_decode().is_exact();
+            assert!(lossy_step);
+
+            run.fail_sampled_decode(&mut slots, 0, TextError::from(message), lossy_step, Duration::ZERO).unwrap();
+            assert_eq!(run.sentinel.stats(Trigger::NonFinite).triggered, u64::from(rewind));
+            if rewind {
+                let lane = slots[0].as_ref().unwrap();
+                assert_eq!(lane.guard.rewound_for, Some(Trigger::NonFinite));
+                assert_eq!(lane.plan, Plan::EXACT);
+                assert_eq!(lane.session.plan(), Plan::EXACT);
+                assert_eq!(lane.session.consumed(), 3);
+                assert_eq!(lane.generation.ids, [3]);
+            } else {
+                assert!(slots[0].is_none());
+                assert_eq!(run.stats.failed, 1);
+                let output = std::str::from_utf8(&output).unwrap();
+                assert!(output.contains(r#""stop_reason":"decode""#));
+                assert!(output.contains(message));
+            }
+        }
+    }
+
+    struct MtpNonfiniteRun {
+        visible: bool,
+        keep_frontier: bool,
+        exact_replay: bool,
+    }
+
+    fn check_nax_mtp_nonfinite(case: MtpNonfiniteRun) {
+        let fixture = bailing_fixture::session_fixture("batch-mtp-nonfinite", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let chat = Chat::load(fixture.root()).unwrap();
+        let mut output = Vec::new();
+        let mut run = Run {
+            chat: &chat,
+            core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
+            output: &mut output, comparison: None, token_sink: None,
+            observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
+            started: Instant::now(), next_admit_seq: 0, stats: Stats::default(),
+            sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
+            retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
+        };
+        let request = serde_json::from_value(json!({"id": "rewind", "prompt_ids": [1, 3, 7]})).unwrap();
+        let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
+                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None).unwrap();
+        assert!(lane.session.prefill_step_greedy().unwrap().is_some());
+        lane.plan = Plan::C_VERIFY_NAX_QMV;
+        lane.session.set_plan(lane.plan).unwrap();
+        lane.guard.visibility = Visibility::new(None, None, true);
+        let mut slots = [Some(lane)];
+        assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
+        let step = MtpStep { tokens: [3; MTP_VERIFY_ROWS], count: 1, draft: 9 };
+        let plan = slots[0].as_ref().unwrap().session.plan();
+        let wide_lossy = !plan.for_active_decode_width(2, true).for_decode().is_exact();
+        let single_lossy = !plan.for_active_decode_width(1, true).for_decode().is_exact();
+        assert!(wide_lossy);
+        assert!(!single_lossy);
+        run.accept_mtp(&mut slots, 0, step, wide_lossy, Duration::ZERO, Some(&[0.5])).unwrap();
+        let lane = slots[0].as_ref().unwrap();
+        assert!(lane.guard.decoded_lossy);
+        assert!(lane.guard.frontier.is_some());
+        assert_eq!(lane.mtp_draft, Some(9));
+        assert_eq!(run.sentinel.summary(0.0, None)["telemetry"]["observed_steps"], 1);
+
+        let active = slots[0].as_mut().unwrap();
+        if case.visible {
+            active.guard.visibility = Visibility::default();
+            active.guard.visibility.accept(3);
+        }
+        if !case.keep_frontier {
+            let frontier = active.guard.frontier.take().unwrap();
+            active.session.commit(frontier.savepoint).unwrap();
+        }
+        let empty = || MtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: u32::MAX };
+        run.accept_mtp(&mut slots, 0, empty(), single_lossy, Duration::ZERO, None).unwrap();
+        if case.visible || !case.keep_frontier {
+            assert!(slots[0].is_none());
+            assert!(std::str::from_utf8(&output).unwrap().contains(r#""stop_reason":"non_finite""#));
+            return;
+        }
+        let lane = slots[0].as_ref().unwrap();
+        assert_eq!(lane.guard.rewound_for, Some(Trigger::NonFinite));
+        assert!(!lane.guard.decoded_lossy);
+        assert_eq!(lane.session.plan(), Plan::EXACT);
+        assert_eq!(lane.plan, Plan::EXACT);
+        assert_eq!(lane.generation.ids, [3]);
+        assert_eq!(lane.session.consumed(), 3);
+        assert_eq!(lane.mtp_draft, None);
+        assert_eq!(run.stats.decoded, 1);
+
+        if case.exact_replay {
+            run.accept_mtp(&mut slots, 0, empty(), false, Duration::ZERO, None).unwrap();
+            assert!(slots[0].is_none());
+            assert_eq!(run.stats.decoded, 1);
+            assert!(std::str::from_utf8(&output).unwrap().contains(r#""stop_reason":"non_finite""#));
+        }
+    }
+
+    #[test]
+    fn nax_mtp_nonfinite_after_shrinking_rewinds_from_the_frontier() {
+        check_nax_mtp_nonfinite(MtpNonfiniteRun { visible: false, keep_frontier: true, exact_replay: false });
+    }
+
+    #[test]
+    fn nax_mtp_nonfinite_after_shrinking_ends_a_lane_without_a_replayable_frontier() {
+        for visible in [false, true] {
+            check_nax_mtp_nonfinite(MtpNonfiniteRun { visible, keep_frontier: visible, exact_replay: false });
+        }
+    }
+
+    #[test]
+    fn nax_mtp_nonfinite_in_the_exact_replay_ends_the_lane() {
+        check_nax_mtp_nonfinite(MtpNonfiniteRun { visible: false, keep_frontier: true, exact_replay: true });
     }
 
     #[test]
@@ -3685,8 +3910,8 @@ mod tests {
                 );
                 let bare = plan_for_batch_lane(plan, false);
                 assert_eq!(bare, Plan::EXACT);
-                assert!(text_engine::session_mtp(true, bare, true));
-                assert!(text_engine::lane_mtp(true, bare, true));
+                assert!(text_engine::session_mtp(precision::ModelKind::Qwen27, true, bare, true));
+                assert!(text_engine::lane_mtp(precision::ModelKind::Qwen27, true, bare, true));
             }
         }
     }

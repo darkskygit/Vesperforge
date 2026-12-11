@@ -95,6 +95,8 @@ fn main() {
     for binary in ["vesperforge", "vesperforge-bench", "vesperforge-check", "vesperforge-quality"] {
         for symbol in [
             "_vf_text_decode",
+            "_vf_nax_verify_qmv_counts",
+            "_vf_text_model_has_nax_verify",
             "_vf_text_forward",
             "_vf_text_session_new",
             "_vf_glm_set_mmap_embedding",

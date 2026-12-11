@@ -60,7 +60,9 @@ without unbounded blocking.
   32,768 tokens use ordinary
   wide decode when they share the certified plan. Smaller groups, mixed exact
   groups and longer contexts can verify MTP pairs under the exact plan while
-  their timelines are ready.
+  their timelines are ready. The scheduler requires at least two matching lanes
+  to use a scheduler-selected `C_VERIFY_NAX_QMV` plan on a device call. An
+  explicit candidate override or direct session plan keeps the bit at width one.
   Remaining greedy, sampled and constrained lanes can share a batched step that reads each
   weight once. The GPU samples each row with its own parameters and mask.
 - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged

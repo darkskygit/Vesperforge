@@ -7,10 +7,11 @@ one process on the same prefixes, and turns its records into a pass/fail receipt
 - Stage-0: savepoint rollback replays are bit-identical (`rollback`).
 - Stage-1: full-vocabulary mean KL, depth-bucket p99 KL, high-margin (>= 2.0) argmax flips
   and relative delta NLL under teacher forcing (`teacher`); FR-256 same-policy KL ratio of the
-  last to the first 64 steps and the recurrent-state error slope (`fr256`); W=1 vs W=2 batch
-  width invariance in both slot orders (`width`).
+  last to the first 64 steps and the recurrent-state error slope (`fr256`); singleton vs batch
+  width invariance while rotating slots (`width`).
 - Stage-1.5: 64 needle questions answered from one prefill through transaction rollback
   (`needles`).
+- Optional: native MTP keeps the candidate greedy trajectory at each requested width (`mtp`).
 
 Thresholds follow the unified precision certification plan, per lossy class:
 C (compute), K (cache shadow), W (hot weights).
@@ -30,10 +31,11 @@ import sys
 import threading
 
 # Bit ranges of Plan(u32), kept in sync with src/precision.rs.
-C_MASK = 0x0000_00FF
+C_MASK = 0x00f0_00ff
 K_MASK = 0x0000_0F00
 W_MASK = 0x000F_F000
 DFLASH_QMM = 0x80
+C_VERIFY_NAX_QMV = 1 << 20
 FAST_MASK = 0x7F00_0000
 
 THRESHOLDS = {
@@ -50,7 +52,8 @@ SLOPE_T_SIGNIFICANT = 2.0
 DEPTH_BUCKETS = (4096, 16384, 65536)
 NEEDLES_REQUIRED = 64
 STAGES = ("rollback", "teacher", "fr256", "width", "needles")
-PROBES = STAGES + ("session_prefix", "session_batch", "session_prefix_batch")
+GATE_STAGES = STAGES + ("mtp",)
+PROBES = GATE_STAGES + ("session_prefix", "session_batch", "session_prefix_batch")
 
 
 def parse_plan(value):
@@ -374,18 +377,62 @@ def summarize_fr256(record):
     }
 
 
-def summarize_width(records):
-    divergent, invalid = [], []
+def summarize_width(records, mtp=False, require_nax=False):
+    divergent, invalid, unexercised = [], [], []
+    distinct_divergent, nax_unexercised, bit_inconsistent = [], [], []
     for record in records:
-        seeds = record.get("seeds_equal")
-        divergence = record.get("first_divergence")
-        steps = record.get("steps")
-        if not (type(steps) is int and steps > 0 and type(seeds) is bool
-                and isinstance(divergence, list) and len(divergence) == 2):
-            invalid.append(record.get("id"))
-        elif not seeds or any(step is not None for step in divergence):
-            divergent.append(record.get("id"))
-    return {"probes": len(records), "divergent": divergent, "invalid": invalid}
+        rid = record.get("id")
+        seeds, steps = record.get("seeds_equal"), record.get("steps")
+        if not (type(steps) is int and steps >= (2 if mtp else 1) and type(seeds) is bool):
+            invalid.append(rid)
+            continue
+        if not mtp and "widths" not in record and "first_divergence_by_width" not in record:
+            widths = [2]
+            divergence = {"2": record.get("first_divergence")}
+        else:
+            widths = record.get("widths")
+            divergence = record.get("first_divergence_by_width")
+        if not (isinstance(widths, list) and widths
+                and all(type(w) is int and 1 <= w <= 4 for w in widths)
+                and len(set(widths)) == len(widths) and isinstance(divergence, dict)
+                and set(divergence) == {str(w) for w in widths}
+                and all(isinstance(divergence[str(w)], list) and len(divergence[str(w)]) == w
+                        and all(step is None or (type(step) is int and 0 <= step < steps)
+                                for step in divergence[str(w)])
+                        for w in widths)):
+            invalid.append(rid)
+            continue
+        if not seeds or any(step is not None for lane in divergence.values() for step in lane):
+            divergent.append(rid)
+        if require_nax:
+            if record.get("bit_exact_self_consistent") is not True:
+                bit_inconsistent.append(rid)
+            counts = record.get("nax_verify_calls_by_width")
+            if not isinstance(counts, dict) or set(counts) != set(divergence):
+                nax_unexercised.append(rid)
+            else:
+                nax_unexercised.extend(
+                    f"{rid}(M={w * (2 if mtp else 1)})"
+                    for w in widths if type(counts[str(w)]) is not int or counts[str(w)] <= 0
+                )
+            distinct = record.get("distinct_divergence_by_width")
+            if not (isinstance(distinct, dict) and set(distinct) == set(divergence)
+                    and all(distinct[str(w)] == [None] * w for w in widths)):
+                distinct_divergent.append(rid)
+        if mtp:
+            verifies = record.get("mtp_verify_steps_by_width")
+            if not (isinstance(verifies, dict) and set(verifies) == set(divergence)
+                    and all(type(count) is int and 0 <= count < steps for count in verifies.values())):
+                invalid.append(rid)
+            else:
+                unexercised.extend(f"{rid}(W={w})" for w in widths if verifies[str(w)] == 0)
+    result = {"probes": len(records), "divergent": divergent, "invalid": invalid}
+    if mtp:
+        result["unexercised"] = unexercised
+    if require_nax:
+        result.update(distinct_divergent=distinct_divergent, nax_unexercised=nax_unexercised,
+                      bit_inconsistent=bit_inconsistent)
+    return result
 
 
 def summarize_needles(records):
@@ -415,9 +462,21 @@ def summarize_rollback(records):
 
 
 def summarize(records, plan=0):
-    errors = [r for r in records if "error" in r]
-    by_op = {stage: [r for r in records if r.get("op") == stage] for stage in STAGES}
-    summary = {"errors": [r.get("id") or r["error"] for r in errors]}
+    errors = []
+    by_op = {stage: [] for stage in GATE_STAGES}
+    seen_keys = set()
+    for record in records:
+        op, rid = record.get("op"), record.get("id")
+        if "error" in record:
+            errors.append(rid or record["error"])
+        elif op in by_op:
+            key = (op, rid)
+            if key in seen_keys:
+                errors.append(f"duplicate {op} response: {rid}")
+                continue
+            seen_keys.add(key)
+            by_op[op].append(record)
+    summary = {"errors": errors}
     if plan & DFLASH_QMM:
         probes = [r for r in records if r.get("op") != "encode"]
         summary["dflash_verify_exercised"] = {
@@ -431,7 +490,9 @@ def summarize(records, plan=0):
     if by_op["fr256"]:
         summary["fr256"] = [summarize_fr256(r) for r in by_op["fr256"]]
     if by_op["width"]:
-        summary["width"] = summarize_width(by_op["width"])
+        summary["width"] = summarize_width(by_op["width"], require_nax=bool(plan & C_VERIFY_NAX_QMV))
+    if by_op["mtp"]:
+        summary["mtp"] = summarize_width(by_op["mtp"], mtp=True, require_nax=bool(plan & C_VERIFY_NAX_QMV))
     if by_op["needles"]:
         summary["needles"] = summarize_needles(by_op["needles"])
     return summary
@@ -444,8 +505,8 @@ def check(name, value, limit, passed):
 def verdict(lossy_class, summary, required=STAGES, plan=0):
     """Every required stage must be present and pass. Missing stages fail."""
     required = tuple(required)
-    if not required or set(required) - set(STAGES):
-        return [check("required_stages", list(required), list(STAGES), False)], False
+    if not required or set(required) - set(GATE_STAGES):
+        return [check("required_stages", list(required), list(GATE_STAGES), False)], False
     limits = THRESHOLDS[lossy_class]
     checks = [check("probe_errors", len(summary["errors"]), 0, not summary["errors"])]
     if plan & DFLASH_QMM:
@@ -507,6 +568,28 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
                             width is not None and width["probes"] > 0 and not width["invalid"]))
         checks.append(check("width_invariance_divergent", width and width["divergent"], [],
                             width is not None and width["probes"] > 0 and not width["divergent"]))
+    if "mtp" in required:
+        mtp = summary.get("mtp")
+        present = mtp is not None and mtp["probes"] > 0
+        checks.append(check("mtp_evidence", mtp and mtp["invalid"], [],
+                            present and not mtp["invalid"]))
+        checks.append(check("mtp_invariance_divergent", mtp and mtp["divergent"], [],
+                            present and not mtp["divergent"]))
+        checks.append(check("mtp_verify_exercised", mtp and mtp["unexercised"], [],
+                            present and not mtp["invalid"] and not mtp["unexercised"]))
+    if plan & C_VERIFY_NAX_QMV:
+        for stage in ("width", "mtp"):
+            if stage in required or stage in summary:
+                evidence = summary.get(stage)
+                present = evidence is not None and evidence["probes"] > 0 and not evidence["invalid"]
+                checks.append(check(f"{stage}_nax_verify_exercised", evidence and evidence["nax_unexercised"], [],
+                                    present and not evidence["nax_unexercised"]))
+                checks.append(check(f"{stage}_distinct_invariance_divergent",
+                                    evidence and evidence["distinct_divergent"], [],
+                                    present and not evidence["distinct_divergent"]))
+                checks.append(check(f"{stage}_bit_exact_inconsistent",
+                                    evidence and evidence["bit_inconsistent"], [],
+                                    present and not evidence["bit_inconsistent"]))
     if "needles" in required:
         needles = summary.get("needles")
         checks.append(check("needle_hits", needles and f'{needles["hits"]}/{needles["questions"]}',
@@ -523,10 +606,17 @@ def probes_from_suite(suite):
     if unknown:
         raise ValueError(f"unknown suite stages {sorted(unknown)}")
     lines = []
+    seen = set()
     for stage in PROBES:
         for index, probe in enumerate(suite.get(stage, [])):
-            lines.append({"op": stage, "id": probe.get("id", f"{stage}-{index}"),
-                          **{k: v for k, v in probe.items() if k != "id"}})
+            rid = probe.get("id", f"{stage}-{index}")
+            if not isinstance(rid, str):
+                raise ValueError(f"{stage} probe id must be a string")
+            key = (stage, rid)
+            if key in seen:
+                raise ValueError(f"duplicate probe {key}")
+            seen.add(key)
+            lines.append({**probe, "op": stage, "id": rid})
     return lines
 
 
@@ -614,7 +704,7 @@ def main(argv=None):
         command.add_argument("--plan", required=True)
         command.add_argument("--class", dest="lossy_class", choices=sorted(THRESHOLDS))
         command.add_argument("--stages", default=",".join(STAGES),
-                             help="comma-separated required stages (default: all)")
+                             help="comma-separated required stages (mtp is opt-in)")
         command.add_argument("--out")
     run.add_argument("--draft-model")
     run.add_argument("--draft-quant", choices=("q4", "q8", "bf16"), default="q4")
@@ -629,12 +719,17 @@ def main(argv=None):
     required = tuple(s for s in args.stages.split(",") if s)
     if not required:
         parser.error("--stages requires at least one stage")
-    if set(required) - set(STAGES):
-        parser.error(f"--stages accepts {','.join(STAGES)}")
+    if set(required) - set(GATE_STAGES):
+        parser.error(f"--stages accepts {','.join(GATE_STAGES)}")
     suite_bytes = None
     if args.command == "run":
         suite_bytes = Path(args.suite).read_bytes()
-        probes = probes_from_suite(json.loads(suite_bytes))
+        try:
+            probes = probes_from_suite(json.loads(suite_bytes))
+        except ValueError as error:
+            parser.error(str(error))
+        if "mtp" not in required:
+            probes = [probe for probe in probes if probe["op"] != "mtp"]
         extra = ["--glm-sparse-nax"] if args.glm_sparse_nax else []
         if args.wired_gib is not None:
             extra.extend(["--wired-gib", str(args.wired_gib)])
@@ -645,14 +740,36 @@ def main(argv=None):
         if args.dflash_block_rows is not None:
             extra.extend(["--dflash-block-rows", str(args.dflash_block_rows)])
         records = run_probes(args.binary, args.model, plan, probes, extra)
-        fr_requests = {p["id"]: p for p in probes if p["op"] == "fr256"}
+        requests = {(p["op"], p["id"]): p for p in probes}
+        seen = set()
         for row in records:
-            if row.get("op") == "fr256":
-                probe = fr_requests.get(row.get("id"))
-                if probe is None or row.get("requested_steps", FR_STEPS) != probe.get("steps", FR_STEPS):
+            op, rid = row.get("op"), row.get("id")
+            key = (op, rid)
+            if "error" in row:
+                if key in requests:
+                    seen.add(key)
+                continue
+            probe = requests.get(key)
+            if probe is None:
+                row["error"] = f"unexpected {op} response"
+                continue
+            if key in seen:
+                row["error"] = f"duplicate {op} response"
+                continue
+            seen.add(key)
+            if op == "fr256":
+                if row.get("requested_steps", FR_STEPS) != probe.get("steps", FR_STEPS):
                     row["error"] = "fr256 response does not match the requested length"
                 else:
                     row["probe_every"] = probe.get("probe_every", FR_PROBE_EVERY)
+            elif op in ("width", "mtp"):
+                default_widths, default_steps = ([1, 2, 4], 64) if op == "mtp" else ([1, 2], 256)
+                if (row.get("widths") != probe.get("widths", default_widths)
+                        or row.get("steps") != probe.get("steps", default_steps)):
+                    row["error"] = f"{op} response does not match the requested widths or length"
+        for op, rid in requests:
+            if (op, rid) not in seen:
+                records.append({"id": rid, "error": f"missing {op} response"})
         if args.records:
             Path(args.records).write_text("".join(json.dumps(r) + "\n" for r in records))
     else:

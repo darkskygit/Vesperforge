@@ -67,8 +67,8 @@ int vf_text_mtp_enable(void* session, char* error, size_t capacity) noexcept;
 int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft, char* error,
                       size_t capacity) noexcept;
 int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1, int32_t position,
-                        uint32_t max_rows, MtpStep* step, float* logits, size_t vocab, char* error,
-                        size_t capacity) noexcept;
+                        uint32_t max_rows, MtpStep* step, float* logits, size_t vocab, uint32_t plan,
+                        float* probabilities, char* error, size_t capacity) noexcept;
 void vf_text_mtp_stats(const void* session, uint64_t* out) noexcept;
 void vf_qwen27_row_exact_counts(uint64_t* out) noexcept;
 }
@@ -310,7 +310,7 @@ Outcome run(const Model& model, const std::vector<uint32_t>& prompt, const Refer
             const uint32_t draft = pick(k - 1, head, out.steps);
             MtpStep step{};
             check(vf_text_verify_mtp2(session.handle, last, draft, session.next_position, 2, &step,
-                                      rows.data(), vocab, error, sizeof error), "verify");
+                                      rows.data(), vocab, 0, nullptr, error, sizeof error), "verify");
             ++out.steps;
             out.accepted += step.count == 2;
             session.next_position += static_cast<int32_t>(step.count);

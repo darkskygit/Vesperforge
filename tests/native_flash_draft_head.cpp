@@ -397,7 +397,7 @@ std::vector<uint32_t> decode_mtp(void* model, const std::vector<uint32_t>& promp
         if (rem >= 2) {
             vf::MtpStep step{};
             ok(vf_text_verify_mtp2(session, tok, draft, pos,
-                                   static_cast<uint32_t>(std::min(rem, 8)), &step, nullptr, 0,
+                                   static_cast<uint32_t>(std::min(rem, 8)), &step, nullptr, 0, 0, nullptr,
                                    error_buffer, sizeof(error_buffer)),
                "mtp verify");
             for (uint32_t k = 0; k < step.count; ++k) {
@@ -445,7 +445,7 @@ std::vector<std::vector<uint32_t>> decode_mtp_batch2(
             vf::MtpLane{static_cast<vf::Session*>(sessions[1]), tok[1], draft[1], pos[1], 2},
         };
         std::array<vf::MtpStep, 2> res{};
-        ok(vf_flash_verify_mtp2_batch(lanes.data(), 2, res.data(), error_buffer, sizeof(error_buffer)),
+        ok(vf_flash_verify_mtp2_batch(lanes.data(), 2, res.data(), 0, nullptr, error_buffer, sizeof(error_buffer)),
            "batch verify");
         for (int n = 0; n < 2; ++n) {
             for (uint32_t k = 0; k < res[n].count; ++k) {

@@ -56,13 +56,13 @@ pub fn try_lane_plan(
 
 /// Whether a session folds its MTP head during prefill for lossless verification
 /// in narrow or mixed exact decode groups.
-pub fn session_mtp(mtp_loaded: bool, plan: Plan, greedy: bool) -> bool {
-    mtp_loaded && plan.for_decode_width(1).for_decode().is_exact() && greedy
+pub fn session_mtp(kind: ModelKind, mtp_loaded: bool, plan: Plan, greedy: bool) -> bool {
+    mtp_loaded && plan.for_decode_width(1).allows_mtp(kind) && greedy
 }
 
 /// Whether a decode tick can verify MTP pairs under its effective cohort plan.
-pub fn lane_mtp(mtp_loaded: bool, effective_plan: Plan, greedy: bool) -> bool {
-    mtp_loaded && effective_plan.for_decode().is_exact() && greedy
+pub fn lane_mtp(kind: ModelKind, mtp_loaded: bool, effective_plan: Plan, greedy: bool) -> bool {
+    mtp_loaded && effective_plan.allows_mtp(kind) && greedy
 }
 
 /// Widths of the batched decode calls for `width` ready lanes.
@@ -228,6 +228,8 @@ pub fn pick_snapshot<T>(
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
     pub plan: Plan,
+    /// Whether the scheduled NAX plan needs a second lane.
+    pub guard_nax_width: bool,
     pub mode: PrecisionMode,
     /// Context slots left for decoded tokens.
     pub context_left: usize,
@@ -266,6 +268,7 @@ pub trait Device {
     fn facts(&self, slot: usize) -> Facts;
     /// Whether the device can verify multiple draft pairs in one trunk pass.
     fn batch_mtp(&self) -> bool { true }
+    fn allows_mtp(&self, plan: Plan) -> bool { plan.for_decode().is_exact() }
     /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
     /// Run one cohort step of two to four greedy lanes.
@@ -814,14 +817,15 @@ impl TextEngine {
     }
 
     fn decode_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
-        let plans: Vec<Plan> = ready
-            .iter()
-            .map(|&slot| {
-                let plan = self.device.facts(slot).plan;
-                if self.slot(slot).readout.greedy() { plan } else { plan.for_decode_width(1) }
-            })
-            .collect();
-        let effective = precision::effective_decode_plans(&plans);
+        let facts: Vec<_> = ready.iter().map(|&slot| self.device.facts(slot)).collect();
+        let plans: Vec<_> = ready.iter().zip(&facts).map(|(&slot, facts)| {
+            if self.slot(slot).readout.greedy() {
+                facts.plan
+            } else {
+                facts.plan.for_active_decode_width(1, facts.guard_nax_width)
+            }
+        }).collect();
+        let effective = precision::effective_decode_plans_with_nax_guard(&plans, |i| facts[i].guard_nax_width);
         let plan = self.rotation.choose(&effective).expect("a ready lane");
         let group: Vec<usize> = rotated(ready, self.decode_cursor)
             .filter(|&slot| {
@@ -831,7 +835,7 @@ impl TextEngine {
             .take(MAX_BATCH)
             .collect();
         self.decode_cursor = group.last().expect("a ready lane") + 1;
-        let allow_mtp = plan.for_decode().is_exact() && (group.len() == 1 || self.device.batch_mtp());
+        let allow_mtp = self.device.allows_mtp(plan) && (group.len() == 1 || self.device.batch_mtp());
         let (mut sampled, mut verify, mut plain) = (Vec::new(), Vec::new(), Vec::new());
         for slot in group {
             let facts = self.device.facts(slot);
@@ -1082,6 +1086,10 @@ impl<'m> ModelDevice<'m> {
 }
 
 impl Device for ModelDevice<'_> {
+    fn allows_mtp(&self, plan: Plan) -> bool {
+        plan.allows_mtp(self.model.kind())
+    }
+
     fn batch_mtp(&self) -> bool {
         !matches!(self.model.kind(), ModelKind::Bailing | ModelKind::Ernie55)
     }
@@ -1097,7 +1105,7 @@ impl Device for ModelDevice<'_> {
             None => self.model.session_unbounded()?,
         };
         session.set_precision_mode(open.mode);
-        session.set_plan(open.plan)?;
+        session.set_scheduled_plan(open.plan)?;
         // An MTP verification whose row 0 is terminal commits only row 0.
         session.set_stop_ids(&open.stop_ids);
         if open.mtp {
@@ -1162,6 +1170,7 @@ impl Device for ModelDevice<'_> {
         let capture_due = lane.capture.as_ref().is_some_and(|capture| capture.due(session.snapshot_boundary()));
         Facts {
             plan: session.plan(),
+            guard_nax_width: session.guards_nax_width(),
             mode: session.precision_mode(),
             context_left: session.context_left(),
             prefill_remaining: session.prefill_remaining(),
@@ -1523,6 +1532,7 @@ mod tests {
             };
             Facts {
                 plan,
+                guard_nax_width: false,
                 mode: lane.mode,
                 context_left: self.context_left.unwrap_or(1 << 20),
                 prefill_remaining: lane.prompt.saturating_sub(lane.cursor),
@@ -2205,7 +2215,7 @@ mod tests {
     }
 
     fn start_mtp_lane(engine: &mut TextEngine, mode: PrecisionMode, plan: Plan) -> LaneId {
-        let mut lane = spec(100, 12, mode, true, session_mtp(true, plan, true));
+        let mut lane = spec(100, 12, mode, true, session_mtp(ModelKind::Qwen27, true, plan, true));
         assert!(lane.open.mtp);
         lane.open.plan = plan;
         let readout = lane.readout.clone();

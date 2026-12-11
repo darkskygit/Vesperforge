@@ -397,7 +397,7 @@ std::vector<uint32_t> text_speculate(void* session, uint32_t token, int position
     uint32_t draft = 0;
     check(vf_text_mtp_draft(session, token, &draft, error, sizeof error), "draft");
     vf::MtpStep step{};
-    check(vf_text_verify_mtp2(session, token, draft, position, 2, &step, logits.data(), logits.size() / 2,
+    check(vf_text_verify_mtp2(session, token, draft, position, 2, &step, logits.data(), logits.size() / 2, 0, nullptr,
                               error, sizeof error), "verify");
     return {draft, step.tokens[0], step.tokens[1], step.count, step.draft};
 }

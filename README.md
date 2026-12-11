@@ -547,7 +547,10 @@ for the wire contract and daemon configuration.
 - `tools/lossy_gate.py` and `tools/session_bench_eval.py`: the two offline gates a
   lossy plan must pass before it may enter `auto` (KL, flip, ΔNLL, drift,
   width-invariance and needle checks, then a paired non-inferiority benchmark
-  on held-out real sessions).
+  on held-out real sessions). Width probes accept a `widths` list and default to
+  `[1, 2]`. Add an `mtp` probe and include `mtp` in `--stages` to check greedy
+  token parity with the native draft head and confirm verification at each
+  requested width. MTP probes default to 64 steps at widths `[1, 2, 4]`.
 
 ## Repository layout
 

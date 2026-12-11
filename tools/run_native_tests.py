@@ -60,10 +60,12 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     "native_qsa_paged": [(["--cpu"], {}), ([], {})],
     "native_qsa_policy": [([], {}), (["--builtin-metal"], {})],
     "native_qwen27_dflash2": [([], {})],
+    "native_nax_verify_qmv": [([], {})],
     "native_qwen27_batch_mtp": [
         ([], {}),
         ([], {"VESPERFORGE_HOST_VERIFY_READOUT": "1"}),
         (["mtp-nonfinite"], {}),
+        (["mtp-nax"], {}),
         (["context-growth"], {}),
     ],
     "native_qwen27_mtp_parity": [

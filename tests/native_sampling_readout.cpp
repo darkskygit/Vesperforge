@@ -295,7 +295,7 @@ int run_s1(const Geo& g) {
     // One-lane verification of [g0, g1]: the draft matches, row 0 is the stop token.
     void* stopped = drafted(true);
     vf::MtpStep step{};
-    ok(vf_text_verify_mtp2(stopped, g0, g1, P, 2, &step, nullptr, vf::vocabulary, error_buffer,
+    ok(vf_text_verify_mtp2(stopped, g0, g1, P, 2, &step, nullptr, vf::vocabulary, 0, nullptr, error_buffer,
                            sizeof(error_buffer)), "verify (stop)");
     CHECK(step.count == 1 && step.tokens[0] == g1, "stop verify committed %u rows (token %u)", step.count,
           step.tokens[0]);
@@ -304,7 +304,7 @@ int run_s1(const Geo& g) {
 
     // Control: without the stop rule the draft is accepted and the terminal input is committed.
     void* control = drafted(false);
-    ok(vf_text_verify_mtp2(control, g0, g1, P, 2, &step, nullptr, vf::vocabulary, error_buffer,
+    ok(vf_text_verify_mtp2(control, g0, g1, P, 2, &step, nullptr, vf::vocabulary, 0, nullptr, error_buffer,
                            sizeof(error_buffer)), "verify (control)");
     CHECK(step.count == 2, "control verify committed %u rows", step.count);
     const auto polluted = continue_turn(control, next_turn, P + 1);
@@ -316,7 +316,7 @@ int run_s1(const Geo& g) {
     std::vector<vf::MtpLane> lanes{{static_cast<vf::Session*>(lane_stop), g0, g1, P},
                                    {static_cast<vf::Session*>(lane_free), g0, g1, P}};
     std::vector<vf::MtpStep> steps(2);
-    ok(vf_flash_verify_mtp2_batch(lanes.data(), lanes.size(), steps.data(), error_buffer, sizeof(error_buffer)),
+    ok(vf_flash_verify_mtp2_batch(lanes.data(), lanes.size(), steps.data(), 0, nullptr, error_buffer, sizeof(error_buffer)),
        "batch verify");
     CHECK(steps[0].count == 1 && steps[0].tokens[0] == g1, "batched stop lane committed %u rows", steps[0].count);
     CHECK(steps[1].count == 2 && steps[1].tokens[0] == g1, "batched free lane committed %u rows", steps[1].count);

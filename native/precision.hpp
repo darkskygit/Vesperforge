@@ -32,6 +32,7 @@ inline constexpr Plan c_moss_d1c = 1u << 4;
 inline constexpr Plan c_bailing_prefill = 1u << 5;
 inline constexpr Plan c_ernie55_prefill = 1u << 6;
 inline constexpr Plan c_qwen_dflash_qmm = 1u << 7;
+inline constexpr Plan c_verify_nax_qmv = 1u << 20;
 // K class: cache shadows. Decode only.
 inline constexpr Plan k_qwen_kv_q8 = 1u << 8;
 // W class: hot weight overlays. Decode only.
@@ -41,15 +42,16 @@ inline constexpr Plan w_hot_hi5 = 1u << 14;
 // Explicit fast knobs. Never enabled by auto.
 inline constexpr Plan fast_moss_newton_skip = 1u << 24;
 
-inline constexpr Plan c_mask = 0x0000'00ffu;
+inline constexpr Plan c_mask = 0x00f000ffu;
 inline constexpr Plan k_mask = 0x0000'0f00u;
 inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan fast_mask = 0x7f00'0000u;
-inline constexpr Plan decode_only = k_mask | w_mask | c_qwen_wide_m4 | c_flash_wide_qmv | c_qwen_dflash_qmm;
+inline constexpr Plan decode_only = k_mask | w_mask | c_qwen_wide_m4 | c_flash_wide_qmv |
+    c_qwen_dflash_qmm | c_verify_nax_qmv;
 inline constexpr Plan prefill_only = c_bailing_prefill | c_ernie55_prefill;
 inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv |
     c_glm_indexed_nax_long | c_moss_d1c | c_bailing_prefill | c_ernie55_prefill |
-    c_qwen_dflash_qmm | k_qwen_kv_q8 | w_hot_hi6 | w_hot_hi5 | w_hot_hi4 | fast_moss_newton_skip;
+    c_qwen_dflash_qmm | c_verify_nax_qmv | k_qwen_kv_q8 | w_hot_hi6 | w_hot_hi5 | w_hot_hi4 | fast_moss_newton_skip;
 
 inline void check(Plan plan) {
     if ((plan & ~known) != 0) {
@@ -58,6 +60,9 @@ inline void check(Plan plan) {
     const Plan hot = plan & (w_hot_hi6 | w_hot_hi5 | w_hot_hi4);
     if ((hot & (hot - 1)) != 0) {
         throw std::invalid_argument("precision plan selects two hot weight overlays");
+    }
+    if ((plan & c_verify_nax_qmv) && (plan & (c_qwen_wide_m4 | c_flash_wide_qmv | w_mask))) {
+        throw std::invalid_argument("NAX verify QMV conflicts with wide QMV and hot weight overlays");
     }
 }
 
@@ -184,7 +189,7 @@ inline Context reporting_context() {
 // Key fused expert bindings and other plan-derived caches by the knobs that change
 // weights or compute. Exact and every plan without such knobs share one entry.
 inline constexpr Plan cache_key(Plan plan) {
-    return plan & (c_mask | w_mask);
+    return plan & ((c_mask & ~c_verify_nax_qmv) | w_mask);
 }
 
 // Plan-keyed cache of derived bindings (fused expert plans). Entries keep stable addresses,

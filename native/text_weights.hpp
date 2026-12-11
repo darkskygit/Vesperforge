@@ -3,6 +3,7 @@
 #include "deepseek41_quant.hpp"
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
+#include "nax_verify_qmv.hpp"
 #include "row_exact_qmv.hpp"
 
 #include <mlx/mlx.h>
@@ -12,10 +13,13 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <tuple>
 #include <vector>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -282,6 +286,9 @@ struct Weights {
     // Prefixes whose .comfy_quant metadata and .weight_scale were validated by
     // prepare_convrot_weights, keyed to the validated .comfy_quant array id.
     std::unordered_map<std::string, uintptr_t> validated_convrot_prefixes;
+    // Keep the once flag with the weight set when loading moves it into the model.
+    std::unique_ptr<std::once_flag> nax_verify_once = std::make_unique<std::once_flag>();
+    mutable std::unordered_set<std::uintptr_t> nax_finite_affine_scales;
     QuantMode default_mode = QuantMode::affine;
     bool pair_exact_four = false;
     bool has_fast_hot_weights = false;
@@ -370,6 +377,67 @@ struct Weights {
         return {weight, scales, biases, {group_size, bits}};
     }
 
+    bool ensure_nax_verify_qmv_ready() const {
+        if (!nax_verify_qmv::available()) {
+            return false;
+        }
+        std::call_once(*nax_verify_once, [this] {
+            for (const auto& [bits, group_size] : prevalidate_nax_verify_qmv()) {
+                nax_verify_qmv::prewarm(bits, group_size);
+            }
+        });
+        return !nax_finite_affine_scales.empty();
+    }
+
+private:
+    std::set<std::pair<int, int>> prevalidate_nax_verify_qmv() const {
+        nax_finite_affine_scales.clear();
+        std::vector<std::pair<std::uintptr_t, Quant>> candidates;
+        std::vector<Array> flags;
+        constexpr std::string_view suffix = ".scales";
+        for (const auto& [name, scales] : tensors) {
+            if (!name.ends_with(suffix)) {
+                continue;
+            }
+            const auto prefix = name.substr(0, name.size() - suffix.size());
+            const auto weight = tensors.find(prefix + ".weight");
+            const auto bias = tensors.find(prefix + ".biases");
+            const auto params = quant(prefix);
+            if (weight == tensors.end() || bias == tensors.end() || !affine(prefix) ||
+                !nax_verify_qmv::supported_weights(weight->second, scales, bias->second,
+                                                  params.group_size, params.bits)) {
+                continue;
+            }
+            candidates.emplace_back(scales.id(), params);
+            flags.push_back(nax_verify_qmv::finite_affine_expr(scales, bias->second, params.bits));
+        }
+        if (flags.empty()) {
+            return {};
+        }
+        mx::eval(flags);
+        std::vector<std::uintptr_t> rejected;
+        for (size_t i = 0; i < flags.size(); ++i) {
+            const auto id = candidates[i].first;
+            if (flags[i].item<bool>()) {
+                nax_finite_affine_scales.insert(id);
+            } else {
+                rejected.push_back(id);
+            }
+        }
+        // Aliases that share a scale array must all pass with their own biases.
+        for (const auto id : rejected) {
+            nax_finite_affine_scales.erase(id);
+        }
+        std::set<std::pair<int, int>> formats;
+        for (const auto& [id, params] : candidates) {
+            if (nax_finite_affine_scales.contains(id)) {
+                formats.emplace(params.bits, params.group_size);
+            }
+        }
+        return formats;
+    }
+
+public:
     Array linear(const Array& x, const std::string& prefix, bool exact_lanes = false) const {
         if (is_iq4_nl(prefix)) {
             throw std::runtime_error("IQ4_NL tensor " + prefix + " only supports embedding lookup");
@@ -387,6 +455,16 @@ struct Weights {
         const auto [weight, scales, biases, params] = fast ? fast_projection(prefix)
             : AffineProjection{get(prefix + ".weight"), get(prefix + ".scales"),
                                get(prefix + ".biases"), quant(prefix)};
+        const auto& context = precision::current();
+        // Singleton decode projects with exact_lanes off. It must use the same
+        // candidate arithmetic as the speculative and batched rows.
+        if (context.phase == precision::Phase::decode && context.has(precision::c_verify_nax_qmv) &&
+            ensure_nax_verify_qmv_ready() && nax_finite_affine_scales.contains(scales.id())) {
+            if (auto output = nax_verify_qmv::project(x, weight, scales, biases,
+                                                      params.group_size, params.bits, true)) {
+                return *output;
+            }
+        }
         if (!exact_lanes) {
             dense_stock_m4_projection_calls += pair_exact_four && x.ndim() == 2 && x.shape(0) == 4;
             return mx::quantized_matmul(x, weight, scales, biases, true,

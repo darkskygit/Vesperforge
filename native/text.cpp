@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -2863,6 +2864,17 @@ struct NonFiniteMtpLogits : std::runtime_error {
     NonFiniteMtpLogits() : std::runtime_error("non-finite MTP verification logits") {}
 };
 
+// The observed layout adds the top-token probability to the usual finite flag and argmax.
+Array mtp_readout(const Array& scores, bool observed) {
+    if (!observed) {
+        return verify_readout(scores);
+    }
+    const auto health = health_arrays(scores);
+    const auto probability = mx::exp(health.top1 - health.lse);
+    return mx::stack({mx::astype(health.finite, mx::uint32), health.argmax,
+                      mx::view(probability, mx::uint32)}, 1);
+}
+
 uint32_t host_argmax(const float* scores, size_t vocab) {
     return static_cast<uint32_t>(std::max_element(scores, scores + vocab) - scores);
 }
@@ -2876,7 +2888,7 @@ uint32_t host_argmax(const float* scores, size_t vocab) {
 // Acceptance keeps S2 and length + 2. Rejection points the caches back at S1
 // and length + 1, so the trunk state equals that of one plain decode step.
 void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t position,
-                 MtpStep& result, std::span<float> logits) {
+                 MtpStep& result, std::span<float> logits, float* probabilities = nullptr) {
     const auto& model = session.model;
     if (!model.dense_27b || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("MTP verification requires Dense Qwen on GPU");
@@ -2913,6 +2925,7 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
     };
     const int layers = static_cast<int>(model.layers.size());
     std::vector<Savepoint> saved(layers);
+    const auto before = probabilities ? std::optional{session.capture_trunk()} : std::nullopt;
     qwen35::DecodeEvaluation pending(8, layers, 3);
     for (int i = 0; i < layers; ++i) {
         const auto& layer = model.layers[i];
@@ -2960,17 +2973,27 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
     }
     uint32_t verified0 = 0;
     uint32_t verified1 = 0;
-    if (logits.empty() && !host_verify_readout()) {
-        // Device readout: finite flags and lowest-index argmax, 16 bytes back.
-        auto readout = verify_readout(scores);
+    if (logits.empty() && (probabilities || !host_verify_readout())) {
+        auto readout = mtp_readout(scores, probabilities != nullptr);
         pending.finish(readout);
         ++verify_device_readouts;
         const auto* words = readout.data<uint32_t>();
-        if (!words[0] || !words[2]) {
+        const int stride = readout.shape(1);
+        if (!words[0] || !words[stride]) {
+            if (before) {
+                session.restore_trunk(*before);
+                head.invalidate();
+                result = {{}, 0, UINT32_MAX};
+                return;
+            }
             throw NonFiniteMtpLogits();
         }
         verified0 = words[1];
-        verified1 = words[3];
+        verified1 = words[stride + 1];
+        if (probabilities) {
+            probabilities[0] = std::bit_cast<float>(words[2]);
+            probabilities[1] = std::bit_cast<float>(words[stride + 2]);
+        }
     } else {
         // Host readout matches the one-token path: FP32 copy, first maximum.
         auto host_scores = mx::astype(scores, mx::float32);
@@ -3265,7 +3288,8 @@ struct FlashVerifyOutput {
 FlashVerifyOutput verify_flash_trunk_rows(
     Session& session, std::span<const uint32_t> ids, int32_t position, std::span<float> logits,
     const std::vector<int>* tap_attn_layers = nullptr, std::vector<Array>* captured_taps = nullptr,
-    flash_mtp::State* mtp_head = nullptr, const sampling::Params& sample = {}) {
+    flash_mtp::State* mtp_head = nullptr, const sampling::Params& sample = {},
+    float* probabilities = nullptr) {
     constexpr int max_rows = flash_mtp::max_verify_rows;
     const auto& model = session.model;
     if (model.dense_27b || model.glm || mx::default_device() != mx::Device::gpu) {
@@ -3489,9 +3513,9 @@ FlashVerifyOutput verify_flash_trunk_rows(
     };
     bool readout_parsed = false;
     int count = 1;
-    if (sample.temperature > 0.0f || (logits.empty() && !host_verify_readout())) {
+    if (sample.temperature > 0.0f || (logits.empty() && (probabilities || !host_verify_readout()))) {
         auto readout = [&] {
-            if (!(sample.temperature > 0.0f)) return verify_readout(scores);
+            if (!(sample.temperature > 0.0f)) return mtp_readout(scores, probabilities != nullptr);
             std::array<sampling::Params, max_rows> params;
             for (int r = 0; r < rows; ++r) {
                 params[r] = sample;
@@ -3499,6 +3523,15 @@ FlashVerifyOutput verify_flash_trunk_rows(
             }
             return sampling::sample_readout(scores, {params.data(), static_cast<size_t>(rows)}, {});
         }();
+        const int stride = readout.shape(1);
+        const auto read_row = [&](const uint32_t* words, int row) {
+            const auto* result = words + stride * row;
+            if (stride == 3) {
+                probabilities[row] = std::bit_cast<float>(result[2]);
+            }
+            out.verified[row] = result[1];
+            return result[0] != 0;
+        };
         // Set VESPERFORGE_MTP_SPEC_DRAFT=0 or =1 to override the default. Narrow Flash-Next
         // models (hidden size <= 2048) enable speculative drafting by default. Wider heads pay
         // more to re-draft on rejections than the removed host synchronization saves.
@@ -3531,11 +3564,10 @@ FlashVerifyOutput verify_flash_trunk_rows(
                     mx::eval(readout);
                     const auto* words = readout.data<uint32_t>();
                     for (int r = 0; r < rows; ++r) {
-                        if (!words[2 * r]) {
+                        if (!read_row(words, r)) {
                             pending.finish(submitted, cache_arrays);
                             throw NonFiniteMtpLogits();
                         }
-                        out.verified[r] = words[2 * r + 1];
                     }
                     count = 1;
                     while (count < rows && out.verified[count - 1] == ids[count] &&
@@ -3566,12 +3598,11 @@ FlashVerifyOutput verify_flash_trunk_rows(
         if (!readout_parsed) {
             const auto* words = readout.data<uint32_t>();
             for (int r = 0; r < rows; ++r) {
-                if (!words[2 * r]) {
+                if (!read_row(words, r)) {
                     session.restore_trunk(before);
                     restore_head();
                     throw NonFiniteMtpLogits();
                 }
-                out.verified[r] = words[2 * r + 1];
             }
         }
     } else {
@@ -3666,7 +3697,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
 }
 
 void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int32_t position,
-                           MtpStep& result, std::span<float> logits) {
+                           MtpStep& result, std::span<float> logits, float* probabilities = nullptr) {
     constexpr int max_rows = flash_mtp::max_verify_rows;
     const auto& model = session.model;
     if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
@@ -3683,7 +3714,7 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
     if (session.flash_dflash2) {
         session.flash_dflash2->invalidate();
     }
-    auto trunk = verify_flash_trunk_rows(session, ids, position, logits, nullptr, nullptr, &head);
+    auto trunk = verify_flash_trunk_rows(session, ids, position, logits, nullptr, nullptr, &head, {}, probabilities);
     const int count = trunk.count;
     const int rows = static_cast<int>(ids.size());
 
@@ -4141,7 +4172,7 @@ bool copy_draft_enabled() {
 // draft1, the copy rows after it (4, 6 or 8 rows in all, at most `max_rows`). `max_rows`
 // bounds the rows the caller can take: its remaining tokens and the session's context.
 void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t position,
-                       MtpStep& result, std::span<float> logits, int max_rows = 2) {
+                       MtpStep& result, std::span<float> logits, int max_rows = 2, float* probabilities = nullptr) {
     if (max_rows < 2) {
         throw std::invalid_argument("Flash MTP verification needs room for two rows");
     }
@@ -4158,7 +4189,19 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
         const int even = (2 + copied) & ~1;
         rows = even >= first_level ? even : 2;
     }
-    verify_flash_mtp_rows(session, {ids.data(), static_cast<size_t>(rows)}, position, result, logits);
+    try {
+        verify_flash_mtp_rows(session, {ids.data(), static_cast<size_t>(rows)}, position, result, logits, probabilities);
+    } catch (const NonFiniteMtpLogits&) {
+        if (!probabilities) {
+            throw;
+        }
+        // The row verifier already restored the trunk and head caches.
+        if (head) {
+            head->invalidate();
+        }
+        result = {{}, 0, UINT32_MAX};
+        return;
+    }
     if (head) {
         head->copy.settle(rows, static_cast<int>(result.count));
     }
@@ -4186,7 +4229,8 @@ thread_local std::array<uint64_t, 5> mtp_batch_steps_by_width{};
 // PLE history advance through its own caches exactly as the one-lane verification does.
 // A lane whose draft is rejected restores its row-0 marks (one plain decode of tok0); a
 // lane that accepts keeps both rows. The head then drafts one token per lane.
-void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> results) {
+void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> results,
+                            float* probabilities = nullptr) {
     constexpr size_t max_lanes = 4;
     const size_t width = lanes.size();
     if (width < 1 || width > max_lanes || results.size() != width || !lanes.front().session) {
@@ -4201,7 +4245,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         const auto fused_before = flash_decode_moe::counts.layers;
         try {
             verify_flash_mtp2(*lane.session, lane.tok0, lane.draft1, lane.position, results.front(), {},
-                              static_cast<int>(std::min<uint32_t>(lane.max_rows, flash_mtp::max_verify_rows)));
+                              static_cast<int>(std::min<uint32_t>(lane.max_rows, flash_mtp::max_verify_rows)), probabilities);
         } catch (const NonFiniteMtpLogits&) {
             lane.session->flash_mtp->invalidate();
             results.front() = {{0, 0}, 0, std::numeric_limits<uint32_t>::max()};
@@ -4448,11 +4492,12 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     if (scores.shape() != mx::Shape{rows, vocabulary}) {
         throw std::runtime_error("invalid Flash MTP verification logits shape");
     }
-    auto readout = verify_readout(scores);
+    auto readout = mtp_readout(scores, probabilities != nullptr);
     pending.eval(readout, head_rows);
     hot.reset();
     ++verify_device_readouts;
     const auto* words = readout.data<uint32_t>();
+    const int stride = readout.shape(1);
 
     std::vector<flash_mtp::State*> heads;
     std::vector<Array> draft_hidden, draft_tokens;
@@ -4462,8 +4507,8 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         auto& session = *lane.session;
         auto& head = *session.flash_mtp;
         auto& result = results[n];
-        const auto* lane_words = words + 4 * n;
-        if (!lane_words[0] || !lane_words[2]) {
+        const auto* lane_words = words + 2 * stride * n;
+        if (!lane_words[0] || !lane_words[stride]) {
             for (int i = 0; i < layers; ++i) {
                 auto& state = session.layers[i];
                 const auto& mark = before_pair[i * width + n];
@@ -4476,7 +4521,12 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
             continue;
         }
         const uint32_t verified0 = lane_words[1];
-        const uint32_t verified1 = lane_words[3];
+        const uint32_t verified1 = lane_words[stride + 1];
+        if (probabilities) {
+            auto* lane_probabilities = probabilities + n * flash_mtp::max_verify_rows;
+            lane_probabilities[0] = std::bit_cast<float>(lane_words[2]);
+            lane_probabilities[1] = std::bit_cast<float>(lane_words[stride + 2]);
+        }
         const bool accepted = verified0 == lane.draft1 && !session.stops(verified0);
         if (!accepted) {
             for (int i = 0; i < layers; ++i) {
@@ -4543,7 +4593,8 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
 #if __has_include("qwen27_batch_mtp.inl")
 #include "qwen27_batch_mtp.inl"
 #else
-void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> results) {
+void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> results,
+                             float* probabilities) {
     if (lanes.empty() || lanes.size() > 4 || results.size() != lanes.size()) {
         throw std::invalid_argument("Qwen27 MTP batch requires 1 to 4 lanes");
     }
@@ -4552,7 +4603,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
             throw std::invalid_argument("null Qwen27 MTP session");
         }
         verify_mtp2(*lanes[n].session, lanes[n].tok0, lanes[n].draft1, lanes[n].position,
-                    results[n], {});
+                    results[n], {}, probabilities ? probabilities + n * flash_mtp::max_verify_rows : nullptr);
     }
     ++mtp_batch_steps_by_width[lanes.size()];
 }
@@ -8022,46 +8073,74 @@ extern "C" int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft,
 
 // Verify [tok0, draft1]. `logits` may be null or hold 2 x vocab FP32 scores. A Flash session
 // without logits adds copy rows up to `max_rows` (the tokens the caller can still take).
+// A non-null `probabilities` receives one top-token probability per committed row and
+// provides max_verify_rows floats per lane. This readout is for greedy verification.
 extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1, int32_t position,
                                    uint32_t max_rows, vf::MtpStep* step, float* logits, size_t vocab,
-                                   char* error, size_t capacity) noexcept {
+                                   uint32_t plan, float* probabilities, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
+        if (logits && probabilities) {
+            throw std::invalid_argument("MTP verification cannot combine logits and probabilities readouts");
+        }
         if (max_rows < 2) {
             throw std::invalid_argument("MTP verification needs room for two rows");
         }
         auto& state = *static_cast<vf::Session*>(session);
-        vf::precision::Scope scope(vf::call_context(&state.model, vf::precision::exact,
-                                                    vf::precision::Phase::decode, nullptr, 0));
+        vf::precision::Scope scope(vf::call_context(&state.model, plan,
+                                                    vf::precision::Phase::decode, nullptr, 1));
+        const bool candidate = (plan & vf::precision::c_verify_nax_qmv) != 0;
+        if (candidate && !logits) {
+            const vf::MtpLane lane{&state, tok0, draft1, position, max_rows};
+            if (state.flash_mtp) {
+                vf::verify_flash_mtp_lanes({&lane, 1}, {step, 1}, probabilities);
+            } else {
+                vf::verify_qwen27_mtp_lanes({&lane, 1}, {step, 1}, probabilities);
+            }
+            return;
+        }
         if (state.flash_mtp) {
             vf::verify_flash_mtp2(state, tok0, draft1, position, *step,
                                   {logits, logits ? 2 * vocab : 0},
-                                  static_cast<int>(std::min<uint32_t>(max_rows, vf::flash_mtp::max_verify_rows)));
+                                  static_cast<int>(std::min<uint32_t>(max_rows, vf::flash_mtp::max_verify_rows)), probabilities);
             return;
         }
-        vf::verify_mtp2(state, tok0, draft1, position, *step, {logits, logits ? 2 * vocab : 0});
+        vf::verify_mtp2(state, tok0, draft1, position, *step, {logits, logits ? 2 * vocab : 0}, probabilities);
     });
 }
 
 // Width-W Flash MTP verification (`lanes` drafted sessions, W = 1..4), one MtpStep per lane.
 // A non-finite lane keeps its input frontier and returns count=0, draft=UINT32_MAX.
 extern "C" int vf_flash_verify_mtp2_batch(const vf::MtpLane* lanes, size_t count, vf::MtpStep* steps,
-                                          char* error, size_t capacity) noexcept {
+                                          uint32_t plan, float* probabilities, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         const auto* model = lanes && count > 0 && lanes[0].session ? &lanes[0].session->model : nullptr;
-        vf::precision::Scope scope(vf::call_context(model, vf::precision::exact,
-                                                    vf::precision::Phase::decode, nullptr, 0));
-        vf::verify_flash_mtp_lanes({lanes, count}, {steps, count});
+        vf::precision::Scope scope(vf::call_context(model, plan,
+                                                    vf::precision::Phase::decode, nullptr, count));
+        vf::verify_flash_mtp_lanes({lanes, count}, {steps, count}, probabilities);
     });
 }
 
 extern "C" int vf_qwen27_verify_mtp2_batch(const vf::MtpLane* lanes, size_t count, vf::MtpStep* steps,
-                                           char* error, size_t capacity) noexcept {
+                                           uint32_t plan, float* probabilities, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         const auto* model = lanes && count > 0 && lanes[0].session ? &lanes[0].session->model : nullptr;
-        vf::precision::Scope scope(vf::call_context(model, vf::precision::exact,
-                                                    vf::precision::Phase::decode, nullptr, 0));
-        vf::verify_qwen27_mtp_lanes({lanes, count}, {steps, count});
+        vf::precision::Scope scope(vf::call_context(model, plan,
+                                                    vf::precision::Phase::decode, nullptr, count));
+        vf::verify_qwen27_mtp_lanes({lanes, count}, {steps, count}, probabilities);
     });
+}
+
+extern "C" bool vf_text_model_has_nax_verify(const void* handle) noexcept {
+    const auto* model = static_cast<const vf::Model*>(handle);
+    try {
+        return model && !model->glm && model->weights.ensure_nax_verify_qmv_ready();
+    } catch (...) {
+        return false;
+    }
+}
+
+extern "C" void vf_nax_verify_qmv_counts(uint64_t* out) noexcept {
+    std::copy_n(vf::nax_verify_qmv::calls.begin(), vf::nax_verify_qmv::calls.size(), out);
 }
 
 extern "C" void vf_flash_mtp_batch_counts(uint64_t* out) noexcept {

@@ -198,6 +198,9 @@ impl Decoder {
                     None => session.mtp_draft(last)?,
                 };
                 let step = session.mtp_verify(last, draft, remaining)?;
+                if step.count == 0 {
+                    return Err(TextError::from("non-finite MTP verification logits"));
+                }
                 self.draft = step.proposal();
                 self.queue.extend(&step.committed()[1..]);
                 Ok(step.tokens[0])

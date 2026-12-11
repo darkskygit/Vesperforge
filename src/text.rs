@@ -283,8 +283,8 @@ fn should_evict_after_reclaim(
     sample_tight()
 }
 
-fn resolve_decode_batch_plan(plans: &[Plan]) -> Result<Plan, TextError> {
-    let effective = crate::precision::effective_decode_plans(plans);
+fn resolve_decode_batch_plan(plans: &[Plan], guard_nax: impl Fn(usize) -> bool) -> Result<Plan, TextError> {
+    let effective = crate::precision::effective_decode_plans_with_nax_guard(plans, guard_nax);
     let Some(&first) = effective.first() else {
         return Err(TextError::other("decode lanes must share one precision plan".into()));
     };
@@ -298,13 +298,14 @@ fn resolve_decode_batch_plan(plans: &[Plan]) -> Result<Plan, TextError> {
 fn resolve_sampled_decode_batch_plan(
     plans: &mut [Plan],
     sampling: &[(&SamplingSpec, Option<&[u32]>)],
+    guard_nax: impl Fn(usize) -> bool,
 ) -> Result<Plan, TextError> {
-    for (plan, &(spec, mask)) in plans.iter_mut().zip(sampling) {
+    for (lane, (plan, &(spec, mask))) in plans.iter_mut().zip(sampling).enumerate() {
         if !(spec.temperature <= 0.0 && mask.is_none()) {
-            *plan = plan.for_decode_width(1);
+            *plan = plan.for_active_decode_width(1, guard_nax(lane));
         }
     }
-    resolve_decode_batch_plan(plans)
+    resolve_decode_batch_plan(plans, guard_nax)
 }
 
 #[cfg(test)]
@@ -644,7 +645,7 @@ enum MtpBatchRoute {
 #[derive(Clone, Copy, Debug)]
 struct MtpLaneFacts {
     ready: bool,
-    exact: bool,
+    plan: Plan,
     consumed: usize,
     context_len: usize,
     next_position: i32,
@@ -653,12 +654,13 @@ struct MtpLaneFacts {
 
 /// Pick the native route and each lane's verify position. GLM addresses its cache by the
 /// consumed count (as `TextSession::mtp_verify` does); the Qwen families by the next position.
-fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchRoute, Vec<i32>), TextError> {
+fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchRoute, Plan, Vec<i32>), TextError> {
     if !(1..=4).contains(&lanes.len()) {
         return Err(TextError::other("batched MTP verification needs 1 to 4 sessions".into()));
     }
-    if lanes.iter().any(|lane| !lane.ready || !lane.exact) {
-        return Err(TextError::other("MTP lanes must be ready exact sessions of one model".into()));
+    let plan = lanes[0].plan.for_decode();
+    if !plan.allows_mtp(kind) || lanes.iter().any(|lane| !lane.ready || lane.plan.for_decode() != plan) {
+        return Err(TextError::other("MTP lanes must be ready and share a supported decode plan".into()));
     }
     let overflow = || TextError::context_limit("text position overflow".into());
     let route = match kind {
@@ -694,7 +696,7 @@ fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchR
             Ok(lane.next_position)
         }
     }).collect::<Result<_, _>>()?;
-    Ok((route, positions))
+    Ok((route, plan, positions))
 }
 
 /// The memory half of [`TextModel::retired_due`], given `(reclaimable bytes, pressure level)`.
@@ -1046,6 +1048,16 @@ impl TextModel {
             tap_layer_limit: None,
         };
         Ok((family.kind(), spec))
+    }
+
+    /// Check whether this model can use the NAX verify projection.
+    pub fn has_nax_verify(&self) -> bool {
+        unsafe { vf_text_model_has_nax_verify(self.native.as_ptr()) }
+    }
+
+    /// Check whether the native MTP verifier can return committed-row probabilities.
+    pub fn supports_observed_mtp(&self) -> bool {
+        !matches!(self.kind, ModelKind::Bailing | ModelKind::Glm53)
     }
 
     /// Whether an external DFlash2 draft model is attached.
@@ -3502,7 +3514,7 @@ impl TextModel {
             };
         }
         let plans: Vec<_> = lanes.iter().map(|(session, _, _)| session.plan).collect();
-        let plan = resolve_decode_batch_plan(&plans)?;
+        let plan = resolve_decode_batch_plan(&plans, |i| lanes[i].0.guard_nax_width)?;
         self.maybe_evict_resident_tables(false, max_projected, growth)?;
 
         let mut steps = [DeepSeekCopyBatchStep::default(); 4];
@@ -3604,10 +3616,11 @@ impl TextModel {
         }
         let glm_schedule = lanes[0].0.glm_decode_schedule;
         let mut raw_plans: Vec<Plan> = lanes.iter().map(|(session, _)| session.plan).collect();
+        let guard_nax = |i: usize| lanes[i].0.guard_nax_width;
         let plan = if let Some(sampling) = sampling {
-            resolve_sampled_decode_batch_plan(&mut raw_plans, sampling)?
+            resolve_sampled_decode_batch_plan(&mut raw_plans, sampling, guard_nax)?
         } else {
-            resolve_decode_batch_plan(&raw_plans)?
+            resolve_decode_batch_plan(&raw_plans, guard_nax)?
         };
         let mut inputs = Vec::with_capacity(lanes.len());
         let mut max_projected = 0usize;
@@ -3696,6 +3709,26 @@ impl TextModel {
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, u32, usize)],
     ) -> Result<Vec<MtpStep>, TextError> {
+        self.mtp_verify_batch_observed(lanes, None)
+    }
+
+    /// Verify a batch and optionally return the top-token probability of each committed row.
+    /// The buffer has one entry per lane and must be used with a non-exact MTP plan.
+    pub fn mtp_verify_batch_observed(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32, u32, usize)],
+        probabilities: Option<&mut [[f32; MTP_VERIFY_ROWS]]>,
+    ) -> Result<Vec<MtpStep>, TextError> {
+        if probabilities.is_some()
+            && (!self.supports_observed_mtp() || lanes.iter().any(|(s, _, _, _)| s.glm_decode_schedule.is_some()))
+        {
+            return Err(TextError::other("observed MTP probabilities are unsupported for this model".into()));
+        }
+        let probabilities = match probabilities {
+            Some(output) if output.len() == lanes.len() => output.as_mut_ptr().cast::<f32>(),
+            Some(_) => return Err(TextError::other("MTP probabilities need one buffer per lane".into())),
+            None => std::ptr::null_mut(),
+        };
         if !self.mtp {
             return Err(TextError::other("batched MTP verification needs a model loaded with its MTP head".into()));
         }
@@ -3709,7 +3742,9 @@ impl TextModel {
             return session.mtp_verify(*token, *draft, *rows).map(|step| vec![step]);
         }
         let raw_plans: Vec<Plan> = lanes.iter().map(|(session, _, _, _)| session.plan).collect();
-        let effective = crate::precision::effective_decode_plans(&raw_plans);
+        let effective = crate::precision::effective_decode_plans_with_nax_guard(
+            &raw_plans, |i| lanes[i].0.guard_nax_width,
+        );
         let mut facts = Vec::with_capacity(lanes.len());
         for (i, (session, token, draft, _)) in lanes.iter().enumerate() {
             if !std::ptr::eq(session.model, self) {
@@ -3717,7 +3752,7 @@ impl TextModel {
             }
             facts.push(MtpLaneFacts {
                 ready: session.ready,
-                exact: effective[i].for_decode().is_exact(),
+                plan: effective[i],
                 consumed: session.consumed,
                 context_len: session.context_len,
                 next_position: session.next_position,
@@ -3725,7 +3760,7 @@ impl TextModel {
             });
             session.check_ids(&[*token, *draft], session.consumed)?;
         }
-        let (route, positions) = mtp_batch_route(self.kind, &facts)?;
+        let (route, plan, positions) = mtp_batch_route(self.kind, &facts)?;
         let rows: Vec<usize> = lanes
             .iter()
             .map(|(session, _, _, max_rows)| session.verify_rows(*max_rows))
@@ -3751,8 +3786,8 @@ impl TextModel {
         native_call(|err, cap| unsafe {
             let (lanes, count, out) = (inputs.as_ptr(), inputs.len(), steps.as_mut_ptr());
             match route {
-                MtpBatchRoute::Flash => vf_flash_verify_mtp2_batch(lanes, count, out, err, cap),
-                MtpBatchRoute::Qwen27 => vf_qwen27_verify_mtp2_batch(lanes, count, out, err, cap),
+                MtpBatchRoute::Flash => vf_flash_verify_mtp2_batch(lanes, count, out, plan.bits(), probabilities, err, cap),
+                MtpBatchRoute::Qwen27 => vf_qwen27_verify_mtp2_batch(lanes, count, out, plan.bits(), probabilities, err, cap),
                 MtpBatchRoute::Glm { flags } => vf_glm_verify_mtp2_batch_p(
                     lanes, count, out, flags, crate::glm53::decode_async_interval(), err, cap,
                 ),
@@ -3979,6 +4014,7 @@ impl TextModel {
             ready: false,
             pending_prefill: None,
             plan: self.default_session_plan(),
+            guard_nax_width: false,
             precision_mode: PrecisionMode::Auto,
             savepoints: Vec::new(),
             mtp: false,
@@ -4005,6 +4041,7 @@ impl TextModel {
             ready: false,
             pending_prefill: None,
             plan: self.default_session_plan(),
+            guard_nax_width: false,
             precision_mode: PrecisionMode::Auto,
             savepoints: Vec::new(),
             mtp: false,
@@ -4180,6 +4217,7 @@ pub struct TextSession<'a> {
     device_argmax: bool,
     glm_decode_schedule: Option<u32>,
     plan: Plan,
+    guard_nax_width: bool,
     precision_mode: PrecisionMode,
     savepoints: Vec<Savepoint>,
     mtp: bool,
@@ -4611,7 +4649,31 @@ impl TextSession<'_> {
     /// Select the precision plan for later calls. Prefill calls drop decode-only knobs.
     pub fn set_plan(&mut self, plan: Plan) -> Result<(), TextError> {
         self.plan = plan.validate().map_err(TextError::other)?;
+        self.guard_nax_width = false;
         Ok(())
+    }
+
+    /// Install an admitted plan, keeping explicit candidate runs active at any width.
+    pub fn set_scheduled_plan(&mut self, plan: Plan) -> Result<(), TextError> {
+        let mut plan = plan.validate().map_err(TextError::other)?;
+        let mut guard = plan.contains(Plan::C_VERIFY_NAX_QMV)
+            && crate::precision::candidate_plan_override().map_err(TextError::other)?
+                .is_none_or(|candidate| !candidate.contains(Plan::C_VERIFY_NAX_QMV));
+        if guard && !self.model.has_nax_verify() {
+            plan = plan.without(Plan::C_VERIFY_NAX_QMV);
+            guard = false;
+        }
+        self.plan = plan;
+        self.guard_nax_width = guard;
+        Ok(())
+    }
+
+    pub fn guards_nax_width(&self) -> bool {
+        self.guard_nax_width
+    }
+
+    pub fn decode_plan_for_width(&self, width: usize) -> Plan {
+        self.plan.for_active_decode_width(width, self.guard_nax_width)
     }
 
     /// Precision mode governing adaptive cohort scheduling defaults.
@@ -4770,6 +4832,7 @@ impl TextSession<'_> {
         &mut self, token: u32, candidate: Plan, target: Option<u32>,
     ) -> Result<(u32, DualStats), TextError> {
         let previous = self.plan;
+        let previous_guard = self.guard_nax_width;
         let step = self.savepoint()?;
         let result = (|| {
             self.set_plan(candidate)?;
@@ -4796,6 +4859,7 @@ impl TextSession<'_> {
             }
         }
         self.plan = previous;
+        self.guard_nax_width = previous_guard;
         result
     }
 
@@ -5548,6 +5612,22 @@ impl TextSession<'_> {
     /// A Flash session adds copy rows within it. Returns the committed greedy tokens, which
     /// equal those of as many plain decode steps, and the head's next proposal.
     pub fn mtp_verify(&mut self, token: u32, draft: u32, max_rows: usize) -> Result<MtpStep, TextError> {
+        self.mtp_verify_observed(token, draft, max_rows, None)
+    }
+
+    /// Verify a pair and optionally return the top-token probability of each committed row.
+    /// Pass a probability buffer only for a non-exact MTP plan.
+    pub fn mtp_verify_observed(
+        &mut self, token: u32, draft: u32, max_rows: usize,
+        probabilities: Option<&mut [f32; MTP_VERIFY_ROWS]>,
+    ) -> Result<MtpStep, TextError> {
+        if probabilities.is_some() && (!self.model.supports_observed_mtp() || self.glm_decode_schedule.is_some()) {
+            return Err(TextError::other("observed MTP probabilities are unsupported for this model".into()));
+        }
+        let plan = self.decode_plan_for_width(1).for_decode();
+        if !plan.allows_mtp(self.model.kind) {
+            return Err(TextError::other("unsupported precision plan for MTP verification".into()));
+        }
         if !self.ready {
             return Err(TextError::other("prefill is required before MTP verification".into()));
         }
@@ -5556,9 +5636,6 @@ impl TextSession<'_> {
         self.probe_kv_growth(self.consumed, self.consumed + rows)?;
         let mut step = NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 };
         if self.model.kind == ModelKind::Bailing {
-            if !self.plan.for_decode().is_exact() {
-                return Err(TextError::other("Bailing NextN requires an exact precision plan".into()));
-            }
             self.ready = false;
             native_call(|err, cap| unsafe {
                 bailing_runtime::vf_bailing_mtp_step(
@@ -5566,9 +5643,6 @@ impl TextSession<'_> {
                 )
             })?;
         } else if let Some(flags) = self.glm_decode_schedule {
-            if !self.plan.is_exact() {
-                return Err(TextError::other("GLM NextN requires an exact precision plan".into()));
-            }
             self.ready = false;
             native_call(|err, cap| unsafe {
                 vf_glm_verify_mtp2_p(
@@ -5595,6 +5669,8 @@ impl TextSession<'_> {
                     &mut step,
                     std::ptr::null_mut(),
                     0,
+                    plan.bits(),
+                    probabilities.map_or(std::ptr::null_mut(), |rows| rows.as_mut_ptr()),
                     err,
                     cap,
                 )
@@ -5948,10 +6024,9 @@ impl TextSession<'_> {
         health: Option<&mut VfHealth>,
     ) -> Result<(), TextError> {
         let decoding = matches!(mode, ForwardMode::Decode);
-        // Prefill keeps a clean exact frontier for decode-only knobs, and single-lane decode
-        // strips width-4-only knobs without altering the session's stored plan.
+        // Prefill drops decode-only knobs. Decode applies the current width to the stored plan.
         let plan = if decoding {
-            self.plan.for_decode_width(1)
+            self.decode_plan_for_width(1)
         } else {
             self.plan.for_prefill()
         }
@@ -7360,6 +7435,7 @@ fn cohort_ple_lookahead<'a>(
 }
 
 unsafe extern "C" {
+    fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;
     fn vf_text_model_has_dflash2(model: *const c_void) -> bool;
     fn vf_text_model_load_dflash2(
         handle: *mut c_void,
@@ -7465,6 +7541,8 @@ unsafe extern "C" {
         step: *mut NativeMtpStep,
         logits: *mut f32,
         vocab: usize,
+        plan: u32,
+        probabilities: *mut f32,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
@@ -7473,6 +7551,8 @@ unsafe extern "C" {
         lanes: *const NativeMtpLane,
         count: usize,
         steps: *mut NativeMtpStep,
+        plan: u32,
+        probabilities: *mut f32,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
@@ -7480,6 +7560,8 @@ unsafe extern "C" {
         lanes: *const NativeMtpLane,
         count: usize,
         steps: *mut NativeMtpStep,
+        plan: u32,
+        probabilities: *mut f32,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
@@ -7816,8 +7898,45 @@ mod deepseek41_fixture;
 pub(crate) static CACHE_LIMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/bailing.rs"]
+mod bailing_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_decode_restores_the_nax_width_guard_on_error() {
+        let fixture = bailing_fixture::session_fixture("dual-decode-guard", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let mut session = model.session(64).unwrap();
+        session.prefill(&[1, 3, 7]).unwrap();
+        session.plan = Plan::C_VERIFY_NAX_QMV;
+        session.guard_nax_width = true;
+
+        assert!(session.dual_decode(u32::MAX, Plan::EXACT, None).is_err());
+        assert_eq!(session.plan(), Plan::C_VERIFY_NAX_QMV);
+        assert!(session.guards_nax_width());
+    }
+
+    #[test]
+    fn observed_mtp_rejects_bailing_without_touching_the_session() {
+        let fixture = bailing_fixture::session_fixture("unsupported-mtp-readout", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let mut session = model.session(64).unwrap();
+        let seed = session.prefill(&[1, 3, 7]).unwrap().token_id;
+        let consumed = session.consumed();
+        let mut probabilities = [[0.0; MTP_VERIFY_ROWS]];
+        let error = "observed MTP probabilities are unsupported for this model";
+        let single = session.mtp_verify_observed(seed, seed, 2, Some(&mut probabilities[0]));
+        assert_eq!(single.unwrap_err().to_string(), error);
+        let batch = model.mtp_verify_batch_observed(&mut [(&mut session, seed, seed, 2)], Some(&mut probabilities));
+        assert_eq!(batch.unwrap_err().to_string(), error);
+        assert!(session.ready);
+        assert_eq!(session.consumed(), consumed);
+        assert_eq!(probabilities, [[0.0; MTP_VERIFY_ROWS]]);
+    }
 
     #[test]
     fn dflash2_sampling_rejects_constraints_and_invalid_temperatures() {
@@ -8739,7 +8858,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen27_wide_and_exact_mtp_sessions_share_a_cache_domain() {
+    fn decode_only_plans_share_the_exact_mtp_cache_domain() {
         let layout = TextLayout {
             kind: ModelKind::Qwen27,
             mtp: true,
@@ -8749,10 +8868,12 @@ mod tests {
         };
         let weights = [7; 32];
         for ragged in [false, true] {
-            assert_eq!(
-                layout.session_cache_domain(weights, Plan::C_QWEN_WIDE_M4, true, ragged),
-                layout.session_cache_domain(weights, Plan::EXACT, true, ragged),
-            );
+            for plan in [Plan::C_QWEN_WIDE_M4, Plan::C_VERIFY_NAX_QMV] {
+                assert_eq!(
+                    layout.session_cache_domain(weights, plan, true, ragged),
+                    layout.session_cache_domain(weights, Plan::EXACT, true, ragged),
+                );
+            }
         }
     }
 
@@ -9090,7 +9211,7 @@ mod tests {
     fn batched_mtp_routes_every_text_family_and_validates_lanes() {
         let lane = |consumed: usize, next_position: i32, glm_schedule| MtpLaneFacts {
             ready: true,
-            exact: true,
+            plan: Plan::EXACT,
             consumed,
             context_len: 64,
             next_position,
@@ -9102,14 +9223,18 @@ mod tests {
             (ModelKind::Qwen4Moe35B, MtpBatchRoute::Flash),
             (ModelKind::Qwen27, MtpBatchRoute::Qwen27),
         ] {
-            let (got, positions) = mtp_batch_route(kind, &[lane(10, 12, None), lane(20, 21, None)]).unwrap();
-            assert_eq!(got, route);
+            let (got, plan, positions) = mtp_batch_route(kind, &[lane(10, 12, None), lane(20, 21, None)]).unwrap();
+            assert_eq!((got, plan), (route, Plan::EXACT));
+            let candidate = Plan::C_VERIFY_NAX_QMV;
+            let lanes = [MtpLaneFacts { plan: candidate, ..lane(10, 12, None) }; 4];
+            assert_eq!(mtp_batch_route(kind, &lanes).unwrap(), (route, candidate, vec![12; 4]));
+            assert!(mtp_batch_route(kind, &[lanes[0], lane(20, 21, None)]).is_err());
             assert_eq!(positions, [12, 21]);
         }
         // GLM verifies at the consumed count and needs one shared schedule.
-        let (route, positions) =
+        let (route, plan, positions) =
             mtp_batch_route(ModelKind::Glm53, &[lane(10, 99, Some(7)), lane(62, 99, Some(7))]).unwrap();
-        assert_eq!(route, MtpBatchRoute::Glm { flags: 7 });
+        assert_eq!((route, plan), (MtpBatchRoute::Glm { flags: 7 }, Plan::EXACT));
         assert_eq!(positions, [10, 62]);
         assert_eq!(
             mtp_batch_route(ModelKind::Glm53, &[lane(63, 0, Some(7))]).unwrap_err().kind(),
@@ -9122,9 +9247,27 @@ mod tests {
         assert!(mtp_batch_route(ModelKind::Qwen27, &[]).is_err());
         assert!(mtp_batch_route(ModelKind::Qwen27, &[lane(0, 0, None); 5]).is_err());
         assert!(mtp_batch_route(ModelKind::Qwen27, &[MtpLaneFacts { ready: false, ..lane(0, 0, None) }]).is_err());
-        assert!(mtp_batch_route(ModelKind::FlashNext, &[MtpLaneFacts { exact: false, ..lane(0, 0, None) }]).is_err());
+        assert!(mtp_batch_route(ModelKind::FlashNext, &[MtpLaneFacts { plan: Plan::C_FLASH_WIDE_QMV, ..lane(0, 0, None) }]).is_err());
         assert!(mtp_batch_route(ModelKind::FlashNext, &[lane(0, i32::MAX - 1, None)]).is_err());
         assert!(mtp_batch_route(ModelKind::Moss, &[lane(0, 0, None)]).is_err());
+    }
+
+    #[test]
+    fn batch_guard_matches_the_actual_dispatch_width() {
+        let candidate = Plan::C_VERIFY_NAX_QMV;
+        assert_eq!(resolve_decode_batch_plan(&[candidate], |_| true).unwrap(), Plan::EXACT);
+        assert_eq!(resolve_decode_batch_plan(&[candidate], |_| false).unwrap(), candidate);
+        assert_eq!(resolve_decode_batch_plan(&[candidate, Plan::EXACT], |_| true).unwrap(), Plan::EXACT);
+        for width in 2..=4 {
+            assert_eq!(resolve_decode_batch_plan(&vec![candidate; width], |_| true).unwrap(), candidate);
+        }
+        let greedy = SamplingSpec::default();
+        let sampled = SamplingSpec { temperature: 1.0, ..greedy.clone() };
+        let sampling = [(&greedy, None), (&sampled, None)];
+        assert_eq!(resolve_sampled_decode_batch_plan(&mut [candidate; 2], &sampling, |_| true).unwrap(),
+                   Plan::EXACT);
+        assert_eq!(resolve_sampled_decode_batch_plan(&mut [candidate; 2], &sampling, |_| false).unwrap(),
+                   candidate);
     }
 
     #[test]
@@ -9144,7 +9287,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, plan)| MtpLaneFacts {
                     ready: true,
-                    exact: plan.for_decode().is_exact(),
+                    plan: *plan,
                     consumed: i,
                     context_len: 64,
                     next_position: i as i32,
@@ -9155,12 +9298,12 @@ mod tests {
             if allowed {
                 assert_eq!(
                     route.unwrap(),
-                    (MtpBatchRoute::Qwen27, (0..plans.len() as i32).collect::<Vec<_>>()),
+                    (MtpBatchRoute::Qwen27, Plan::EXACT, (0..plans.len() as i32).collect::<Vec<_>>()),
                 );
             } else {
                 assert_eq!(
                     route.unwrap_err().to_string(),
-                    "MTP lanes must be ready exact sessions of one model",
+                    "MTP lanes must be ready and share a supported decode plan",
                 );
             }
         }
@@ -9653,7 +9796,7 @@ mod tests {
     #[test]
     fn decode_batch_plan_merges_sub_four_wide_m4_and_rejects_incompatible_bits() {
         assert_eq!(
-            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4; 4]).unwrap(),
+            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4; 4], |_| false).unwrap(),
             Plan::C_QWEN_WIDE_M4
         );
         for plans in [
@@ -9668,13 +9811,13 @@ mod tests {
                 Plan::EXACT,
             ],
         ] {
-            assert_eq!(resolve_decode_batch_plan(&plans).unwrap(), Plan::EXACT, "{plans:?}");
+            assert_eq!(resolve_decode_batch_plan(&plans, |_| false).unwrap(), Plan::EXACT, "{plans:?}");
         }
         assert!(
-            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, Plan::EXACT])
+            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, Plan::EXACT], |_| false)
                 .is_err()
         );
-        assert!(resolve_decode_batch_plan(&[Plan::K_QWEN_KV_Q8, Plan::EXACT]).is_err());
+        assert!(resolve_decode_batch_plan(&[Plan::K_QWEN_KV_Q8, Plan::EXACT], |_| false).is_err());
     }
 
     #[test]
@@ -9686,12 +9829,12 @@ mod tests {
         for special in [(&sampled, None), (&greedy, Some(mask.as_slice()))] {
             let sampling = [(&greedy, None), (&greedy, None), (&greedy, None), special];
             assert_eq!(
-                resolve_sampled_decode_batch_plan(&mut [wide; 4], &sampling).unwrap(),
+                resolve_sampled_decode_batch_plan(&mut [wide; 4], &sampling, |_| false).unwrap(),
                 Plan::EXACT,
             );
         }
         assert_eq!(
-            resolve_sampled_decode_batch_plan(&mut [wide; 4], &[(&greedy, None); 4]).unwrap(),
+            resolve_sampled_decode_batch_plan(&mut [wide; 4], &[(&greedy, None); 4], |_| false).unwrap(),
             wide,
         );
     }
@@ -10380,11 +10523,21 @@ mod tests {
                 device_argmax: false,
                 glm_decode_schedule: None,
                 plan: Plan::EXACT,
+                guard_nax_width: false,
                 precision_mode: PrecisionMode::Exact,
                 savepoints: Vec::new(),
                 mtp: true,
             })
         };
+
+        let candidate = Plan::C_VERIFY_NAX_QMV;
+        let mut guarded = make_session(10, 10);
+        guarded.plan = candidate;
+        guarded.guard_nax_width = true;
+        assert_eq!(guarded.decode_plan_for_width(1), Plan::EXACT);
+        assert_eq!(guarded.decode_plan_for_width(2), candidate);
+        guarded.set_plan(candidate).unwrap();
+        assert_eq!(guarded.decode_plan_for_width(1), candidate);
 
         let mut single = make_session(10, 10);
         for cap in [0usize, 1] {

@@ -1752,7 +1752,7 @@ impl TextEngineBackend for NativeText {
                     layout.kind(),
                     vesperforge::precision::ModelKind::Inkling2
                         | vesperforge::precision::ModelKind::Ernie55
-                ) && text_engine::session_mtp(layout.mtp_loaded(), plan, greedy);
+                ) && text_engine::session_mtp(layout.kind(), layout.mtp_loaded(), plan, greedy);
                 // A changed checkpoint is an error here, never a snapshot miss.
                 streaming.verify().map_err(|error| weights_changed(&error))?;
                 let snapshots = layout
@@ -1854,7 +1854,7 @@ impl TextEngineBackend for NativeText {
             layout.kind(),
             vesperforge::precision::ModelKind::Inkling2
                 | vesperforge::precision::ModelKind::Ernie55
-        ) && text_engine::session_mtp(layout.mtp_loaded(), plan, greedy);
+        ) && text_engine::session_mtp(layout.kind(), layout.mtp_loaded(), plan, greedy);
         prepared.lane.open.plan = plan;
         prepared.lane.open.mtp = mtp;
         let ids = &prepared.lane.open.prompt;
@@ -1899,6 +1899,10 @@ self_cell::self_cell! {
 }
 
 impl Device for OwnedDevice {
+    fn allows_mtp(&self, plan: vesperforge::precision::Plan) -> bool {
+        self.with_dependent(|_, device| device.allows_mtp(plan))
+    }
+
     fn batch_mtp(&self) -> bool {
         self.with_dependent(|_, device| device.batch_mtp())
     }
@@ -2019,6 +2023,10 @@ impl Drop for ArbiterDevice {
 }
 
 impl Device for ArbiterDevice {
+    fn allows_mtp(&self, plan: vesperforge::precision::Plan) -> bool {
+        self.inner().allows_mtp(plan)
+    }
+
     fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
         self.inner_mut().open(slot, open)
     }

@@ -572,6 +572,7 @@ impl Device for DsDevice {
         let lane = self.lanes[slot].as_ref().unwrap();
         Facts {
             plan: Plan::EXACT,
+            guard_nax_width: false,
             mode: PrecisionMode::Auto,
             context_left: 1_000_000,
             prefill_remaining: if lane.prefilled { 0 } else { lane.prompt_len },

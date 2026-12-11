@@ -732,7 +732,7 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
         const uint32_t tok0 = greedy[index];
         const uint32_t draft1 = accept ? greedy[index + 1] : (greedy[index + 1] + 1) % vocab;
         vf::MtpStep step{};
-        ok(vf_text_verify_mtp2(a, tok0, draft1, P + index, 2, &step, nullptr, vocab, error_buffer,
+        ok(vf_text_verify_mtp2(a, tok0, draft1, P + index, 2, &step, nullptr, vocab, 0, nullptr, error_buffer,
                                sizeof(error_buffer)), "verify");
         CHECK(step.count == (accept ? 2u : 1u), "verify count %u (accept %d)", step.count, accept);
         CHECK(step.tokens[0] == greedy[index + 1], "verify token 0");

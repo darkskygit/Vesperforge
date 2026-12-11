@@ -10,7 +10,8 @@
 //! - `fr256`: free-run the candidate for `steps` tokens from a savepoint, roll back, then
 //!   teacher-force that trajectory with the exact plan: same-policy KL per step and the
 //!   relative Frobenius distance of the recurrent states every `probe_every` steps.
-//! - `width`: the candidate decodes the same prompt at W=1 and at W=2 in both slot orders.
+//! - `width`: compare singleton decode with requested batch widths while rotating slot order.
+//! - `mtp`: compare greedy decode with and without the native draft head at each requested width.
 //! - `needles`: one prefill of a haystack, then every question from one savepoint.
 
 #[path = "../chat.rs"]
@@ -32,10 +33,11 @@ use vesperforge::{
     load_policy,
     precision::{ModelKind, Plan, VfHealth},
     protocol::SamplingSpec,
-    text::{TextModel, TextSession},
+    text::{MTP_VERIFY_ROWS, TextModel, TextSession},
 };
 
 unsafe extern "C" {
+    fn vf_nax_verify_qmv_counts(out: *mut u64);
     fn vf_bench_set_cache_limit(bytes: u64) -> bool;
     fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
 }
@@ -71,6 +73,37 @@ fn default_session_bench_tokens() -> usize {
     256
 }
 
+fn default_widths() -> Vec<usize> {
+    vec![1, 2]
+}
+
+fn default_mtp_widths() -> Vec<usize> {
+    vec![1, 2, 4]
+}
+
+fn default_mtp_steps() -> usize {
+    64
+}
+
+fn validate_widths(widths: &[usize]) -> Result<()> {
+    if widths.is_empty() || widths.iter().enumerate().any(|(i, width)| {
+        !(1..=4).contains(width) || widths[..i].contains(width)
+    }) {
+        return Err("probe widths must be unique integers from 1 to 4".into());
+    }
+    Ok(())
+}
+
+fn probe_context(prompt: &[u32], steps: usize) -> Result<usize> {
+    prompt.len().checked_add(steps).and_then(|n| n.checked_add(1))
+        .ok_or_else(|| "probe context length exceeds the supported range".into())
+}
+
+fn first_divergence<T: PartialEq>(plain: &[T], actual: &[T]) -> Option<usize> {
+    plain.iter().zip(actual).position(|(x, y)| x != y)
+        .or_else(|| (plain.len() != actual.len()).then_some(plain.len().min(actual.len())))
+}
+
 #[derive(Deserialize)]
 struct SessionQuestion {
     question_id: String,
@@ -102,7 +135,22 @@ enum Probe {
         #[serde(default = "default_probe_every")]
         probe_every: usize,
     },
-    Width { id: String, prompt_ids: Vec<u32>, #[serde(default = "default_steps")] steps: usize },
+    Width {
+        id: String,
+        prompt_ids: Vec<u32>,
+        #[serde(default = "default_steps")]
+        steps: usize,
+        #[serde(default = "default_widths")]
+        widths: Vec<usize>,
+    },
+    Mtp {
+        id: String,
+        prompt_ids: Vec<u32>,
+        #[serde(default = "default_mtp_steps")]
+        steps: usize,
+        #[serde(default = "default_mtp_widths")]
+        widths: Vec<usize>,
+    },
     Needles { id: String, prompt_ids: Vec<u32>, questions: Vec<Question> },
     SessionPrefix {
         id: String,
@@ -142,6 +190,23 @@ enum Probe {
     },
 }
 
+impl Probe {
+    fn op_name(&self) -> &'static str {
+        match self {
+            Self::Rollback { .. } => "rollback",
+            Self::Teacher { .. } => "teacher",
+            Self::Fr256 { .. } => "fr256",
+            Self::Width { .. } => "width",
+            Self::Mtp { .. } => "mtp",
+            Self::Needles { .. } => "needles",
+            Self::SessionPrefix { .. } => "session_prefix",
+            Self::SessionBatch { .. } => "session_batch",
+            Self::SessionPrefixBatch { .. } => "session_prefix_batch",
+            Self::Encode { .. } => "encode",
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn teacher_transitions(target_count: usize, draft_rows: Option<usize>) -> Result<usize> {
@@ -164,6 +229,56 @@ fn encode_transitions(teacher_steps: usize, draft_rows: Option<usize>) -> Result
             .ok_or_else(|| "teacher step count exceeds the supported range".into()),
         None => Ok(teacher_steps),
     }
+}
+
+fn nax_verify_calls_by_width() -> [u64; 9] {
+    let mut calls = [0; 9];
+    unsafe { vf_nax_verify_qmv_counts(calls.as_mut_ptr()) };
+    calls
+}
+
+#[derive(Default)]
+struct ProbeTrace {
+    seed: u32,
+    tokens: Vec<u32>,
+    readout_bits: Vec<[u32; 3]>,
+}
+
+impl ProbeTrace {
+    fn divergence(&self, other: &Self) -> Option<usize> {
+        if self.seed != other.seed {
+            Some(0)
+        } else {
+            first_divergence(&self.tokens, &other.tokens)
+        }
+    }
+
+    fn push_decode(&mut self, token: u32, health: VfHealth) -> Result<()> {
+        if !health.is_finite() {
+            return Err("width probe saw non-finite logits".into());
+        }
+        self.tokens.push(token);
+        self.readout_bits.push([health.top1_logit.to_bits(), health.margin.to_bits(), health.lse.to_bits()]);
+        Ok(())
+    }
+}
+
+fn traces_match(divergence: &serde_json::Map<String, Value>) -> bool {
+    divergence.values().all(|lanes| lanes.as_array().is_some_and(|lanes| lanes.iter().all(Value::is_null)))
+}
+
+fn shrinking_inputs(prompt: &[u32], steps: usize, width: usize, mtp: bool) -> Result<Vec<(&[u32], usize)>> {
+    if prompt.len() < width {
+        return Err("shrinking-width probe needs at least one prompt token per lane".into());
+    }
+    let min_steps = if mtp { 2 } else { 1 };
+    // The last lane can keep verifying even if it commits two rows each tick while
+    // every shorter lane commits only one.
+    let long_steps = steps.max(min_steps * (width + usize::from(mtp)));
+    Ok((0..width).map(|lane| {
+        let budget = if lane + 1 == width { long_steps } else { min_steps + lane };
+        (&prompt[lane..], budget)
+    }).collect())
 }
 
 struct Gate {
@@ -494,66 +609,297 @@ impl Gate {
         }))
     }
 
-    fn width(&self, id: &str, prompt: &[u32], steps: usize) -> Result<Value> {
+    fn greedy_trajectory(&self, prompt: &[u32], steps: usize) -> Result<(u32, Vec<u32>)> {
+        let mut session = self.session(probe_context(prompt, steps)?, self.plan)?;
+        let seed = session.prefill(prompt)?.token_id;
+        let mut token = seed;
+        let mut tokens = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            token = session.decode_greedy(token)?;
+            tokens.push(token);
+        }
+        Ok((seed, tokens))
+    }
+
+    fn width_trajectories(&self, specs: &[(&[u32], usize)]) -> Result<Vec<ProbeTrace>> {
+        let mut lanes = Vec::with_capacity(specs.len());
+        let observed = self.plan.contains(Plan::C_VERIFY_NAX_QMV);
+        for (slot, &(prompt, steps)) in specs.iter().enumerate() {
+            let mut session = self.session(probe_context(prompt, steps)?, self.plan)?;
+            let seed = session.prefill(prompt)?.token_id;
+            lanes.push((slot, session, ProbeTrace { seed, ..ProbeTrace::default() }));
+        }
+        while lanes.iter().any(|(slot, _, trace)| trace.tokens.len() < specs[*slot].1) {
+            let mut active: Vec<_> = lanes.iter_mut().filter(|(slot, _, trace)| trace.tokens.len() < specs[*slot].1)
+                .collect();
+            let mut inputs: Vec<_> = active.iter_mut().map(|(_, session, trace)| {
+                (session, trace.tokens.last().copied().unwrap_or(trace.seed))
+            }).collect();
+            let mut health = vec![VfHealth::default(); inputs.len()];
+            let next = if observed {
+                self.model()?.decode_batch_observed(&mut inputs, None, &mut health)?
+            } else {
+                self.model()?.decode_batch_greedy(&mut inputs)?
+            };
+            if next.len() != active.len() {
+                return Err("width probe returned the wrong number of decode lanes".into());
+            }
+            for (((_, _, trace), token), health) in active.into_iter().zip(next).zip(health) {
+                if observed {
+                    trace.push_decode(token, health)?;
+                } else {
+                    trace.tokens.push(token);
+                }
+            }
+            lanes.rotate_left(1);
+        }
+        lanes.sort_by_key(|(slot, _, _)| *slot);
+        Ok(lanes.into_iter().map(|(_, _, trace)| trace).collect())
+    }
+
+    fn width(&self, id: &str, prompt: &[u32], steps: usize, widths: &[usize]) -> Result<Value> {
         if steps == 0 {
             return Err("width needs at least one step".into());
         }
-        let context = prompt.len() + steps + 1;
-        let mut single = self.session(context, self.plan)?;
-        let seed = single.prefill(prompt)?.token_id;
+        validate_widths(widths)?;
+        let mut first_by_width = serde_json::Map::new();
+        let mut seeds_equal = true;
+        let mut distinct_by_width = serde_json::Map::new();
+        let mut calls_by_width = serde_json::Map::new();
+        let observed = self.plan.contains(Plan::C_VERIFY_NAX_QMV);
+        let mut bit_exact = true;
         if self.draft.is_some() {
-            let alone = self.draft_trajectory(&mut single, seed, steps, |_, _| Ok(()))?;
+            let mut single = self.session(probe_context(prompt, steps)?, self.plan)?;
+            let seed = single.prefill(prompt)?.token_id;
+            let plain = self.draft_trajectory(&mut single, seed, steps, |_, _| Ok(()))?;
             drop(single);
-            let batch_context = prompt.len() + alone.len() * self.rows + 1;
-            let (mut a, mut b) = (self.session(batch_context, self.plan)?, self.session(batch_context, self.plan)?);
-            let (mut ta, mut tb) = (a.prefill(prompt)?.token_id, b.prefill(prompt)?.token_id);
-            let seeds_equal = seed == ta && seed == tb;
-            let mut divergence = [None; 2];
-            let mut offset = 0;
-            for (i, expected) in alone.iter().enumerate() {
-                let mut blocks = if i % 2 == 0 {
-                    self.draft_steps(&mut [(&mut a, ta, self.rows), (&mut b, tb, self.rows)])?
-                } else {
-                    let mut blocks = self.draft_steps(&mut [(&mut b, tb, self.rows), (&mut a, ta, self.rows)])?;
-                    blocks.swap(0, 1);
-                    blocks
-                };
-                for (lane, actual) in blocks.iter_mut().enumerate() {
-                    if actual != expected { divergence[lane].get_or_insert(offset); }
+            let budget = plain.len().checked_mul(self.rows).ok_or("draft probe context exceeds the supported range")?;
+            let context = probe_context(prompt, budget)?;
+            for &width in widths {
+                let mut lanes = Vec::with_capacity(width);
+                for lane in 0..width {
+                    let mut session = self.session(context, self.plan)?;
+                    let token = session.prefill(prompt)?.token_id;
+                    seeds_equal &= token == seed;
+                    lanes.push((lane, session, token));
                 }
-                if divergence.iter().all(Option::is_some) { break; }
-                ta = *blocks[0].1.last().ok_or("empty DFlash2 verification")?;
-                tb = *blocks[1].1.last().ok_or("empty DFlash2 verification")?;
-                offset += expected.1.len();
+                let mut divergence = vec![None; width];
+                let mut offset = 0;
+                for expected in &plain {
+                    let mut inputs: Vec<_> = lanes.iter_mut()
+                        .map(|(_, session, token)| (session, *token, self.rows)).collect();
+                    let blocks = self.draft_steps(&mut inputs)?;
+                    if blocks.len() != width {
+                        return Err("width probe returned the wrong number of draft lanes".into());
+                    }
+                    for ((lane, _, token), actual) in lanes.iter_mut().zip(blocks) {
+                        if &actual != expected {
+                            divergence[*lane].get_or_insert(offset);
+                        }
+                        *token = *actual.1.last().ok_or("empty DFlash2 verification")?;
+                    }
+                    offset += expected.1.len();
+                    lanes.rotate_left(1);
+                }
+                first_by_width.insert(width.to_string(), json!(divergence));
             }
-            return Ok(json!({"id": id, "op": "width", "steps": steps,
-                "seeds_equal": seeds_equal, "first_divergence": divergence}));
+        } else {
+            let reference = self.width_trajectories(&[(prompt, steps)])?.remove(0);
+            for &width in widths {
+                let before = nax_verify_calls_by_width()[width];
+                let traces = self.width_trajectories(&vec![(prompt, steps); width])?;
+                let hits = nax_verify_calls_by_width()[width] - before;
+                calls_by_width.insert(width.to_string(), json!(hits));
+                seeds_equal &= traces.iter().all(|trace| trace.seed == reference.seed);
+                let divergence: Vec<_> = traces.iter().map(|trace| first_divergence(&reference.tokens, &trace.tokens)).collect();
+                first_by_width.insert(width.to_string(), json!(divergence));
+                bit_exact &= traces.iter().all(|trace| trace.readout_bits == reference.readout_bits);
+                if observed {
+                    let specs = shrinking_inputs(prompt, steps, width, false)?;
+                    let traces = self.width_trajectories(&specs)?;
+                    let mut divergence = Vec::with_capacity(width);
+                    for (spec, trace) in specs.iter().zip(traces) {
+                        let reference = self.width_trajectories(&[*spec])?.remove(0);
+                        divergence.push(reference.divergence(&trace));
+                        bit_exact &= trace.readout_bits == reference.readout_bits;
+                    }
+                    distinct_by_width.insert(width.to_string(), json!(divergence));
+                }
+            }
         }
-        let alone = Self::observed_run(&mut single, seed, steps)?.into_iter().map(|(t, _)| t).collect::<Vec<_>>();
-        drop(single);
-        let mut a = self.session(context, self.plan)?;
-        let mut b = self.session(context, self.plan)?;
-        let seed_a = a.prefill(prompt)?.token_id;
-        let seed_b = b.prefill(prompt)?.token_id;
-        let (mut lane_a, mut lane_b) = (vec![], vec![]);
-        let (mut token_a, mut token_b) = (seed_a, seed_b);
-        for step in 0..steps {
-            // Alternate slot order so both lanes run in both slots.
-            let next = if step % 2 == 0 {
-                self.model()?.decode_batch_greedy(&mut [(&mut a, token_a), (&mut b, token_b)])?
-            } else {
-                let swapped = self.model()?.decode_batch_greedy(&mut [(&mut b, token_b), (&mut a, token_a)])?;
-                vec![swapped[1], swapped[0]]
+        let token_match = seeds_equal && traces_match(&first_by_width) && traces_match(&distinct_by_width);
+        let legacy = first_by_width.get("2").cloned();
+        let mut row = json!({
+            "id": id, "op": "width", "steps": steps, "widths": widths,
+            "seeds_equal": seeds_equal, "first_divergence_by_width": first_by_width,
+            "bit_exact_self_consistent": observed.then_some(bit_exact),
+            "token_trajectory_match": token_match,
+            "nax_verify_calls_by_width": calls_by_width,
+            "distinct_divergence_by_width": distinct_by_width,
+        });
+        if let Some(legacy) = legacy {
+            row["first_divergence"] = legacy;
+        }
+        Ok(row)
+    }
+
+    fn mtp_trajectories(&self, specs: &[(&[u32], usize)], require_shrink: bool) -> Result<(Vec<ProbeTrace>, usize, u64)> {
+        let width = specs.len();
+        let observed = self.plan.contains(Plan::C_VERIFY_NAX_QMV);
+        let model = self.model()?;
+        let mut lanes = Vec::with_capacity(width);
+        for (slot, &(prompt, steps)) in specs.iter().enumerate() {
+            let mut session = self.session(probe_context(prompt, steps)?, self.plan)?;
+            session.enable_mtp()?;
+            let token = session.prefill(prompt)?.token_id;
+            lanes.push((slot, session, None, ProbeTrace { seed: token, ..ProbeTrace::default() }));
+        }
+        let mut full_width_steps = 0;
+        let mut singleton = false;
+        let mut hits = 0;
+        let mut submitted_by_lane = vec![0; width];
+        while lanes.iter().any(|(slot, _, _, trace)| trace.tokens.len() < specs[*slot].1) {
+            let mut inputs = Vec::with_capacity(width);
+            for (slot, session, draft, trace) in &mut lanes {
+                let remaining = specs[*slot].1 - trace.tokens.len();
+                let token = trace.tokens.last().copied().unwrap_or(trace.seed);
+                if remaining == 1 {
+                    if observed {
+                        let mut health = VfHealth::default();
+                        let next = session.decode_greedy_observed(token, Some(&mut health))?;
+                        trace.push_decode(next, health)?;
+                    } else {
+                        trace.tokens.push(session.decode_greedy(token)?);
+                    }
+                } else if remaining >= 2 {
+                    let proposal = match draft.take() {
+                        Some(proposal) => proposal,
+                        None => session.mtp_draft(token)?,
+                    };
+                    inputs.push((session, token, proposal, if observed { 2 } else { remaining }));
+                    submitted_by_lane[*slot] += 1;
+                }
+            }
+            let submitted = inputs.len();
+            let mut probabilities = observed.then(|| vec![[0.0; MTP_VERIFY_ROWS]; submitted]);
+            let before = nax_verify_calls_by_width()[2 * width];
+            let results = match submitted {
+                0 => Vec::new(),
+                1 => {
+                    let (session, token, proposal, remaining) = &mut inputs[0];
+                    let probabilities = probabilities.as_mut().map(|rows| &mut rows[0]);
+                    vec![session.mtp_verify_observed(*token, *proposal, *remaining, probabilities)?]
+                }
+                _ => model.mtp_verify_batch_observed(&mut inputs, probabilities.as_deref_mut())?,
             };
-            (token_a, token_b) = (next[0], next[1]);
-            lane_a.push(token_a);
-            lane_b.push(token_b);
+            if submitted == width {
+                hits += nax_verify_calls_by_width()[2 * width] - before;
+                full_width_steps += 1;
+            }
+            singleton |= submitted == 1;
+            drop(inputs);
+            if results.len() != submitted {
+                return Err("MTP verification returned the wrong number of lanes".into());
+            }
+            let active = lanes.iter_mut().filter(|(slot, _, _, trace)| trace.tokens.len() < specs[*slot].1);
+            for (i, ((slot, _, draft, trace), step)) in active.zip(results).enumerate() {
+                if step.count == 0 || step.count > specs[*slot].1 - trace.tokens.len() {
+                    return Err("MTP verification returned an invalid commit count".into());
+                }
+                trace.tokens.extend_from_slice(step.committed());
+                if let Some(rows) = &probabilities {
+                    for &p in &rows[i][..step.count] {
+                        if !(p > 0.0 && p <= 1.0) {
+                            return Err("MTP verification returned an invalid token probability".into());
+                        }
+                        trace.readout_bits.push([p.to_bits(), 0, 0]);
+                    }
+                }
+                *draft = step.proposal();
+            }
+            lanes.rotate_left(1);
         }
-        let divergence = |other: &[u32]| alone.iter().zip(other).position(|(x, y)| x != y);
+        if require_shrink && width > 1 && (full_width_steps == 0 || !singleton) {
+            return Err(format!("MTP width {width} did not verify before and after shrinking").into());
+        }
+        lanes.sort_by_key(|(slot, _, _, _)| *slot);
+        let mut traces = Vec::with_capacity(width);
+        for (slot, session, _, trace) in lanes {
+            let verifies = session.mtp_stats().verify_steps;
+            if verifies == 0 || verifies != submitted_by_lane[slot] {
+                return Err(format!("MTP verify count differs from submissions at width {width} lane {slot}").into());
+            }
+            traces.push(trace);
+        }
+        Ok((traces, full_width_steps, hits))
+    }
+
+    fn mtp(&mut self, id: &str, prompt: &[u32], steps: usize, widths: &[usize]) -> Result<Value> {
+        if steps < 2 {
+            return Err("mtp needs at least two steps".into());
+        }
+        validate_widths(widths)?;
+        if self.draft.is_some() {
+            return Err("mtp probes require the native draft head without --draft-model".into());
+        }
+        if !self.model.get().is_some_and(TextModel::mtp_loaded) {
+            // Release the previous model first so the two copies of its weights never overlap.
+            drop(self.model.take());
+            let loaded = if self.sparse_nax {
+                TextModel::load_glm_sparse_nax_mtp(&self.model_path)?
+            } else if let Some(limit) = self.wired_limit
+                .filter(|_| load_policy::Checkpoint::probe(&self.model_path).bailing)
+            {
+                TextModel::load_bailing_for_context(&self.model_path, 1, true, 0, Some(limit))?
+            } else {
+                TextModel::load_mtp(&self.model_path)?
+            };
+            let _ = self.model.set(loaded);
+        }
+        let model = self.model()?;
+        if !model.mtp_loaded() || !self.plan.allows_mtp(model.kind()) {
+            return Err("mtp requires a loaded native head and a compatible decode plan".into());
+        }
+
+        let (seed, plain) = self.greedy_trajectory(prompt, steps)?;
+        let observed = self.plan.contains(Plan::C_VERIFY_NAX_QMV);
+        let reference = observed.then(|| self.mtp_trajectories(&[(prompt, steps)], false)).transpose()?
+            .map(|(mut traces, _, _)| traces.remove(0));
+        let mut first_by_width = serde_json::Map::new();
+        let mut verify_by_width = serde_json::Map::new();
+        let mut distinct_by_width = serde_json::Map::new();
+        let mut calls_by_width = serde_json::Map::new();
+        let mut seeds_equal = true;
+        let mut bit_exact = true;
+        for &width in widths {
+            let (traces, full_width_steps, hits) = self.mtp_trajectories(&vec![(prompt, steps); width], false)?;
+            seeds_equal &= traces.iter().all(|trace| trace.seed == seed);
+            let divergence: Vec<_> = traces.iter().map(|trace| first_divergence(&plain, &trace.tokens)).collect();
+            first_by_width.insert(width.to_string(), json!(divergence));
+            verify_by_width.insert(width.to_string(), json!(full_width_steps));
+            calls_by_width.insert(width.to_string(), json!(hits));
+            if let Some(reference) = &reference {
+                bit_exact &= traces.iter().all(|trace| trace.readout_bits == reference.readout_bits);
+                let specs = shrinking_inputs(prompt, steps, width, true)?;
+                let (traces, _, _) = self.mtp_trajectories(&specs, true)?;
+                let mut divergence = Vec::with_capacity(width);
+                for (spec, trace) in specs.iter().zip(traces) {
+                    let (mut single, _, _) = self.mtp_trajectories(&[*spec], false)?;
+                    let reference = single.remove(0);
+                    divergence.push(reference.divergence(&trace));
+                    bit_exact &= trace.readout_bits == reference.readout_bits;
+                }
+                distinct_by_width.insert(width.to_string(), json!(divergence));
+            }
+        }
+        let token_match = seeds_equal && traces_match(&first_by_width) && traces_match(&distinct_by_width);
         Ok(json!({
-            "id": id, "op": "width", "steps": steps,
-            "seeds_equal": seed == seed_a && seed == seed_b,
-            "first_divergence": [divergence(&lane_a), divergence(&lane_b)],
+            "id": id, "op": "mtp", "steps": steps, "widths": widths, "seeds_equal": seeds_equal,
+            "first_divergence_by_width": first_by_width, "mtp_verify_steps_by_width": verify_by_width,
+            "bit_exact_self_consistent": observed.then_some(bit_exact),
+            "token_trajectory_match": token_match,
+            "nax_verify_calls_by_width": calls_by_width,
+            "distinct_divergence_by_width": distinct_by_width,
         }))
     }
 
@@ -1123,7 +1469,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         return Err("could not set the MLX cache limit".into());
     }
     let chat_opt = chat::Chat::load(&model).ok();
-    let gate = Gate {
+    let mut gate = Gate {
         model_path: model,
         sparse_nax,
         wired_limit,
@@ -1143,6 +1489,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         let row = match serde_json::from_str::<Probe>(&line) {
             Err(error) => json!({"error": format!("probe: {error}")}),
             Ok(probe) => {
+                let op = probe.op_name();
                 gate.verify_steps.set(0);
                 let started = Instant::now();
                 let log_progress = !matches!(probe, Probe::Encode { teacher_steps: 0, .. });
@@ -1155,7 +1502,8 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                             row
                         }))
                     }
-                    Probe::Width { id, prompt_ids, steps } => (id, gate.width(id, prompt_ids, *steps)),
+                    Probe::Width { id, prompt_ids, steps, widths } => (id, gate.width(id, prompt_ids, *steps, widths)),
+                    Probe::Mtp { id, prompt_ids, steps, widths } => (id, gate.mtp(id, prompt_ids, *steps, widths)),
                     Probe::Needles { id, prompt_ids, questions } => (id, gate.needles(id, prompt_ids, questions)),
                     Probe::SessionPrefix { id, prefix, questions, thinking, max_tokens } => {
                         (id, gate.session_prefix(id, prefix, questions, *thinking, *max_tokens))
@@ -1181,7 +1529,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                         row["dflash_verify_steps"] = json!(steps);
                     }
                     Ok(row)
-                }).unwrap_or_else(|error| json!({"id": id, "error": error.to_string()}))
+                }).unwrap_or_else(|error| json!({"id": id, "op": op, "error": error.to_string()}))
             }
         };
         writeln!(output, "{row}")?;
@@ -1249,8 +1597,23 @@ mod tests {
             verify_steps: Cell::new(0),
         };
         assert_eq!(gate.rollback("r", &[1], 0).unwrap_err().to_string(), "rollback needs at least one step");
-        assert_eq!(gate.width("w", &[1], 0).unwrap_err().to_string(), "width needs at least one step");
+        assert_eq!(gate.width("w", &[1], 0, &[1, 2]).unwrap_err().to_string(), "width needs at least one step");
         assert!(gate.model.get().is_none());
+    }
+
+    #[test]
+    fn width_and_mtp_probe_defaults_preserve_legacy_widths() {
+        let width = serde_json::from_str::<Probe>(r#"{"op":"width","id":"w","prompt_ids":[1]}"#).unwrap();
+        assert!(matches!(width, Probe::Width { steps: 256, widths, .. } if widths == [1, 2]));
+        let mtp = serde_json::from_str::<Probe>(r#"{"op":"mtp","id":"m","prompt_ids":[1]}"#).unwrap();
+        assert!(matches!(mtp, Probe::Mtp { steps: 64, widths, .. } if widths == [1, 2, 4]));
+        assert!(validate_widths(&[1, 2, 3, 4]).is_ok());
+        for bad in [&[][..], &[0], &[5], &[2, 2]] {
+            assert!(validate_widths(bad).is_err());
+        }
+        assert_eq!(first_divergence(&[1, 2], &[1, 2]), None);
+        assert_eq!(first_divergence(&[1, 2], &[1, 3]), Some(1));
+        assert_eq!(first_divergence(&[1, 2], &[1]), Some(1));
     }
 
     #[test]

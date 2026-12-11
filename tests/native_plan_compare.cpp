@@ -1,7 +1,9 @@
 // CPU check of the device-side exact/candidate readout comparison.
 #include "plan_compare.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <iostream>
 #include <vector>
 
@@ -62,6 +64,22 @@ int main() {
     const auto same = vf::plan_compare::compare(e, e, vocab);
     pass &= same.kl_full == 0.0f && same.kl_top128 == 0.0f && std::isnan(same.nll_exact);
     pass &= same.exact_top1 == same.cand_top1;
+
+    // Rounded log normalizers can make the ordinary FP32 KL sum negative.
+    constexpr int confident_vocab = 257;
+    std::vector<float> peaky(confident_vocab, 29.9921875f), shifted(confident_vocab, 29.9923095703125f);
+    peaky[0] = shifted[0] = 40.0f;
+    const auto confident = vf::plan_compare::compare(mx::array(peaky.data(), {confident_vocab}),
+                                                      mx::array(shifted.data(), {confident_vocab}), 0);
+    pass &= confident.finite == 1 && confident.exact_margin > 10.0f;
+    pass &= near(confident.kl_full, 0.0, 1e-7) && near(confident.kl_top128, 0.0, 1e-7);
+
+    // Tail log masses remain finite even when both probabilities underflow in FP32.
+    std::fill(peaky.begin() + 1, peaky.end(), -120.0f);
+    std::fill(shifted.begin() + 1, shifted.end(), -150.0f);
+    const auto underflow = vf::plan_compare::compare(mx::array(peaky.data(), {confident_vocab}),
+                                                      mx::array(shifted.data(), {confident_vocab}), 0);
+    pass &= underflow.finite == 1 && underflow.kl_full == 0.0f && underflow.kl_top128 == 0.0f;
 
     exact[3] = std::numeric_limits<float>::infinity();
     const auto bad = vf::plan_compare::compare(mx::array(exact.data(), {vocab}), c, 0);

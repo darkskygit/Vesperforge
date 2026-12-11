@@ -41,6 +41,23 @@ def suite_records(kl=0.0, needle_hits=64, divergence=None, mismatches=0, fr_kls=
     ]
 
 
+def width_record(op, widths=(1, 2, 4), **overrides):
+    row = {"op": op, "id": op, "steps": 64, "seeds_equal": True, "widths": list(widths),
+           "first_divergence_by_width": {str(width): [None] * width for width in widths}}
+    if op == "mtp":
+        row["mtp_verify_steps_by_width"] = {str(width): 32 for width in widths}
+    return row | overrides
+
+
+def nax_width_record(op, widths=(1, 2, 4), **overrides):
+    return width_record(op, widths, **overrides) | {
+        "nax_verify_calls_by_width": {str(width): 100 for width in widths},
+        "distinct_divergence_by_width": {str(width): [None] * width for width in widths},
+        "bit_exact_self_consistent": True,
+        "token_trajectory_match": True,
+    }
+
+
 def dflash_suite_records(rows=8, teacher_blocks=64, fr_committed=None):
     if fr_committed is None:
         fr_committed = [rows] * 32
@@ -447,6 +464,44 @@ class VerdictTest(unittest.TestCase):
                 self.assertEqual(width["value"], ["w"])
                 self.assertFalse(width["pass"])
 
+    def test_mtp_is_opt_in_and_requires_parity_and_verification_at_each_width(self):
+        record = width_record("mtp", widths=(1, 2, 3, 4))
+        self.assertTrue(gate.receipt(1, "C", [record], required=("mtp",))["pass"])
+        self.assertFalse(gate.receipt(1, "C", [], required=("mtp",))["pass"])
+        for width in record["widths"]:
+            for change, check in (
+                ({"mtp_verify_steps_by_width": record["mtp_verify_steps_by_width"] | {str(width): 0}},
+                 "mtp_verify_exercised"),
+                ({"first_divergence_by_width": record["first_divergence_by_width"]
+                  | {str(width): [None] * (width - 1) + [0]}}, "mtp_invariance_divergent"),
+            ):
+                with self.subTest(width=width, check=check):
+                    changed = record | change
+                    result = gate.receipt(1, "C", [changed], required=("mtp",))
+                    self.assertFalse(result["pass"])
+                    self.assertIn(check, {c["name"] for c in result["checks"] if not c["pass"]})
+                    self.assertTrue(gate.receipt(1, "C", suite_records() + [changed])["pass"])
+
+    def test_width_and_mtp_reject_missing_or_malformed_lane_evidence(self):
+        for op in ("width", "mtp"):
+            good = width_record(op)
+            self.assertTrue(gate.receipt(1, "C", [good], required=(op,))["pass"])
+            for change in (
+                {"widths": [True, 2, 4]}, {"widths": [1, 2, 4, 4]},
+                {"first_divergence_by_width": {"1": [None], "2": [None, None]}},
+                {"first_divergence_by_width": good["first_divergence_by_width"] | {"4": [None]}},
+                {"first_divergence_by_width": good["first_divergence_by_width"] | {"1": [False]}},
+            ):
+                with self.subTest(op=op, change=change):
+                    result = gate.receipt(1, "C", [good | change], required=(op,))
+                    self.assertFalse(result["pass"])
+                    self.assertEqual(result["summary"][op]["invalid"], [op])
+        mtp = width_record("mtp")
+        for verifies in ({}, {"1": 32, "2": 32, "4": True}, {"1": 32, "2": 32, "4": -1}):
+            self.assertFalse(gate.receipt(
+                1, "C", [mtp | {"mtp_verify_steps_by_width": verifies}], required=("mtp",)
+            )["pass"])
+
     def test_fr256_rejects_invalid_kl_steps(self):
         for bad in (None, math.nan, math.inf, -math.inf, -1e-4, -100_000_000.0, "missing"):
             with self.subTest(kl=bad):
@@ -538,11 +593,142 @@ class SuiteAndCliTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.probes_from_suite({"stage2": []})
 
+    def test_run_rejects_duplicate_probe_ids_before_launch(self):
+        from unittest.mock import patch
+        duplicate = {"width": [{"id": "width-1"}, {"id": "width-1"}]}
+        for suite in (duplicate, {"width": [{"id": "width-1"}, {}]}):
+            with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, r"duplicate probe \('width', 'width-1'\)"):
+                gate.probes_from_suite(suite)
+        with tempfile.TemporaryDirectory() as directory:
+            suite = Path(directory) / "suite.json"
+            suite.write_text(json.dumps(duplicate))
+            args = ["run", "--binary", "B", "--model", "M", "--suite", str(suite), "--plan", "1"]
+            with patch.object(gate, "run_probes") as run, patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+                gate.main(args)
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+        self.assertEqual(len(gate.probes_from_suite({"width": [{"id": "a"}], "mtp": [{"id": "a"}]})), 2)
+
+    def test_run_rejects_any_missing_requested_response(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            suite = tmp / "suite.json"
+            suite.write_text(json.dumps({"rollback": [{"id": "r1"}, {"id": "r2"}]}))
+            out = tmp / "receipt.json"
+            args = ["run", "--binary", "B", "--model", "M", "--suite", str(suite), "--plan", "1",
+                    "--stages", "rollback", "--out", str(out)]
+            rows = [{"op": "rollback", "id": rid, "steps": 4, "bit_mismatches": 0} for rid in ("r1", "r2")]
+            for dropped in rows:
+                with self.subTest(dropped=dropped["id"]), patch.object(
+                    gate, "run_probes", return_value=[row.copy() for row in rows if row != dropped]
+                ):
+                    self.assertEqual(gate.main(args), 1)
+                    self.assertEqual(json.loads(out.read_text())["summary"]["errors"], [dropped["id"]])
+
+    def test_evaluate_cannot_count_duplicate_needles_twice(self):
+        first = {"op": "needles", "id": "half", "hits": [True] * 32}
+        records = [first, first.copy()]
+        self.assertTrue(gate.receipt(1, "C", [first, first | {"id": "other"}], required=("needles",))["pass"])
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            log = tmp / "records.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in records))
+            out = tmp / "receipt.json"
+            self.assertEqual(gate.main(["evaluate", "--records", str(log), "--plan", "1",
+                                        "--stages", "needles", "--out", str(out)]), 1)
+            result = json.loads(out.read_text())
+            self.assertEqual(result["summary"]["errors"], ["duplicate needles response: half"])
+            self.assertEqual(result["summary"]["needles"]["hits"], 32)
+
+    def test_run_counts_a_typed_probe_error_without_a_missing_response(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            suite = tmp / "suite.json"
+            suite.write_text(json.dumps({"width": [{"id": "w", "prompt_ids": [1]}]}))
+            log = tmp / "records.jsonl"
+            out = tmp / "receipt.json"
+            error = {"op": "width", "id": "w", "error": "probe failed"}
+            with patch.object(gate, "run_probes", return_value=[error]):
+                self.assertEqual(gate.main(["run", "--binary", "B", "--model", "M", "--suite", str(suite),
+                                            "--plan", "1", "--stages", "width", "--records", str(log),
+                                            "--out", str(out)]), 1)
+            self.assertEqual(json.loads(out.read_text())["summary"]["errors"], ["w"])
+            self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [error])
+
+    def test_explicit_width_requests_require_matching_responses(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            suite = tmp / "suite.json"
+            suite.write_text(json.dumps({
+                "width": [{"prompt_ids": [1], "widths": [1, 2, 4], "steps": 64}],
+                "mtp": [{"id": "m1", "prompt_ids": [1]}, {"id": "m2", "prompt_ids": [2]}],
+            }))
+            out = tmp / "receipt.json"
+            argv = ["run", "--binary", "B", "--model", "M", "--plan", "0x100000", "--suite", str(suite),
+                    "--stages", "width,mtp", "--out", str(out)]
+            width = nax_width_record("width", id="width-0")
+            m1, m2 = nax_width_record("mtp", id="m1"), nax_width_record("mtp", id="m2")
+            for rows, passed in [
+                ([width, m1, m2], True), ([width, m1], False),
+                ([nax_width_record("width", widths=(1, 2), id="width-0"), m1, m2], False),
+                ([width, nax_width_record("mtp", widths=(1, 2), id="m1"), m2], False),
+            ]:
+                with self.subTest(passed=passed), patch.object(gate, "run_probes", return_value=rows) as run:
+                    self.assertEqual(gate.main(argv), 0 if passed else 1)
+                    self.assertEqual([key["op"] for key in run.call_args.args[3]], ["width", "mtp", "mtp"])
+            with patch.object(gate, "run_probes", return_value=[width]) as run:
+                self.assertEqual(gate.main(argv[:-4] + ["--stages", "width", "--out", str(out)]), 0)
+                self.assertEqual([probe["op"] for probe in run.call_args.args[3]], ["width"])
+
+    def test_default_width_requests_require_every_response(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            suite = tmp / "suite.json"
+            suite.write_text(json.dumps({"width": [{"prompt_ids": [1]}, {"prompt_ids": [2]}]}))
+            out = tmp / "receipt.json"
+            args = ["run", "--binary", "B", "--model", "M", "--plan", "1", "--class", "C",
+                    "--suite", str(suite), "--stages", "width", "--out", str(out)]
+            first = width_record("width", widths=(1, 2), id="width-0", steps=256)
+            second = first | {"id": "width-1"}
+            for response in ([], [second], [second | {"steps": 64}], [second | {"widths": [2]}]):
+                with self.subTest(response=response), patch.object(gate, "run_probes", return_value=[first] + response):
+                    self.assertEqual(gate.main(args), 0 if response == [second] else 1)
+
+    def test_nax_width_and_mtp_reject_zero_hits_and_distinct_lane_divergence(self):
+        for op in ("width", "mtp"):
+            good = nax_width_record(op)
+            self.assertTrue(gate.receipt(gate.C_VERIFY_NAX_QMV, "C", [good], required=(op,))["pass"])
+            for width in good["widths"]:
+                for record, check in (
+                    (good | {"nax_verify_calls_by_width": good["nax_verify_calls_by_width"] | {str(width): 0}},
+                     f"{op}_nax_verify_exercised"),
+                    (good | {"distinct_divergence_by_width": good["distinct_divergence_by_width"]
+                             | {str(width): [None] * (width - 1) + [0]}},
+                     f"{op}_distinct_invariance_divergent"),
+                ):
+                    with self.subTest(op=op, width=width, check=check):
+                        result = gate.receipt(gate.C_VERIFY_NAX_QMV, "C", [record], required=(op,))
+                        self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]], [check])
+                        self.assertFalse(result["pass"])
+
+    def test_nax_width_and_mtp_reject_bit_inconsistency_with_matching_tokens(self):
+        for op in ("width", "mtp"):
+            with self.subTest(op=op):
+                record = nax_width_record(op) | {"bit_exact_self_consistent": False}
+                result = gate.receipt(gate.C_VERIFY_NAX_QMV, "C", [record], required=(op,))
+                self.assertFalse(result["pass"])
+                failures = [c for c in result["checks"] if not c["pass"]]
+                self.assertEqual(failures, [gate.check(f"{op}_bit_exact_inconsistent", [op], [], False)])
+
     def test_run_forwards_dflash_options_and_records_effective_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             suite = tmp / "suite.json"
-            suite.write_text(json.dumps({"teacher": [{}], "session_prefix_batch": [{}]}))
+            suite.write_text(json.dumps({"teacher": [{"id": "t"}], "session_prefix_batch": [{"id": "pb"}]}))
             t_row = teacher([0.0] * 8)
             for idx, step in enumerate(t_row["steps"]):
                 step["row_idx"] = idx
@@ -607,7 +793,9 @@ class SuiteAndCliTest(unittest.TestCase):
 
             # A fake probe binary answers every probe from the canned records by op.
             canned = tmp / "canned.json"
-            canned.write_text(json.dumps({r["op"]: r for r in records}))
+            canned_records = {r["op"]: r for r in records}
+            canned_records["width"] = width_record("width", widths=(1, 2), steps=256)
+            canned.write_text(json.dumps(canned_records))
             fake = tmp / "fake-gate"
             fake.write_text(
                 f"#!{sys.executable}\n"
