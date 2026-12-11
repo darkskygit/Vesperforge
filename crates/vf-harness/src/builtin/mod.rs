@@ -1,5 +1,6 @@
 //! `Origin::Core` providers: built-in tools, the core guard and the model backend.
 
+pub(crate) mod fs_write;
 pub mod guard;
 pub mod llm;
 pub mod tools;

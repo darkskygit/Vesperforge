@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS node (
     gen_id          INTEGER REFERENCES generation(id),
     kind            TEXT NOT NULL CHECK (kind IN ('system', 'user', 'assistant', 'reasoning', 'tool_call',
                         'tool_result', 'skipped_tool_result', 'compaction', 'summary', 'plugin_state_patch',
-                        'config', 'inject', 'override')),
+                        'config', 'inject', 'override', 'file_rollback')),
     call_node_id    INTEGER REFERENCES node(id),
     call_id         TEXT,
     body            TEXT NOT NULL DEFAULT '',
@@ -113,6 +113,43 @@ CREATE TABLE IF NOT EXISTS exec (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_exec_run ON exec(run_id);
 
+CREATE TABLE IF NOT EXISTS fs_write_file (
+    call_node_id     INTEGER NOT NULL REFERENCES exec(call_node_id) ON DELETE CASCADE,
+    file_path        TEXT NOT NULL,
+    before_blob_hash TEXT,
+    after_blob_hash  TEXT,
+    before_json      TEXT NOT NULL,
+    after_json       TEXT NOT NULL,
+    PRIMARY KEY (call_node_id, file_path)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS file_rollback_file (
+    node_id         INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+    file_path       TEXT NOT NULL,
+    owner           TEXT NOT NULL,
+    workspace_root  TEXT NOT NULL,
+    state           TEXT NOT NULL CHECK (state IN ('intent', 'done', 'unknown')),
+    outcome         TEXT,
+    initial_outcome TEXT NOT NULL,
+    saved_blob_hash TEXT,
+    error           TEXT,
+    updated_ms      INTEGER NOT NULL,
+    restore_json    TEXT NOT NULL,
+    PRIMARY KEY (node_id, file_path)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_file_rollback_intent
+    ON file_rollback_file(owner) WHERE state = 'intent';
+CREATE INDEX IF NOT EXISTS idx_file_rollback_workspace_intent
+    ON file_rollback_file(workspace_root) WHERE state = 'intent';
+
+CREATE TABLE IF NOT EXISTS stage_layout (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_root  TEXT NOT NULL UNIQUE,
+    layout_json     TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    updated_ms      INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS plugin_state_patch (
     node_id         INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
     plugin_id       TEXT NOT NULL,
@@ -156,6 +193,9 @@ CREATE TABLE IF NOT EXISTS change_log (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_change_log_branch
     ON change_log(session_id, json_extract(payload_json, '$.addr.branch'), seq);
+CREATE INDEX IF NOT EXISTS idx_change_log_usage
+    ON change_log(session_id, json_extract(payload_json, '$.addr.branch'), seq)
+    WHERE json_extract(payload_json, '$.ev.type') = 'usage_updated';
 
 CREATE TABLE IF NOT EXISTS op_receipt (
     session_id      INTEGER NOT NULL,
@@ -196,12 +236,59 @@ pub fn write_tx<T>(
 
 /// Creates every table and index. Safe to run from several processes at once.
 pub fn ensure_schema(conn: &mut Connection) -> Result<(), KernelError> {
-    write_tx(conn, |tx| {
-        tx.execute_batch(SCHEMA)?;
-        assetpack::RusqliteStore::from_connection_with_options(tx, super::blob::store_options())
+    use rusqlite::OptionalExtension;
+
+    // Legacy rename keeps every incoming reference pointed at the replacement table.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    if let Err(err) = conn.pragma_update(None, "legacy_alter_table", true) {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        return Err(err.into());
+    }
+    let result = (|| -> Result<(), KernelError> {
+        write_tx(conn, |tx| {
+            let node_sql: Option<String> = tx
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'node'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if node_sql.is_some_and(|sql| !sql.contains("'file_rollback'")) {
+                tx.execute_batch("ALTER TABLE node RENAME TO old_node")?;
+                tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(
+                    "INSERT INTO node (id, session_id, parent_id, gen_id, kind, call_node_id, call_id, body, meta_json, created_ms)
+                     SELECT id, session_id, parent_id, gen_id, kind, call_node_id, call_id, body, meta_json, created_ms
+                     FROM old_node;
+                     DROP TABLE old_node;",
+                )?;
+            }
+            tx.execute_batch(SCHEMA)?;
+            assetpack::RusqliteStore::from_connection_with_options(
+                tx,
+                super::blob::store_options(),
+            )
             .map_err(|err| KernelError::Blob(err.to_string()))?;
+            Ok(())
+        })?;
+        let violation = conn
+            .query_row("PRAGMA foreign_key_check", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        if let Some(table) = violation {
+            return Err(KernelError::Invalid(format!(
+                "foreign key violation in {table}"
+            )));
+        }
         Ok(())
-    })
+    })();
+    let legacy = conn.pragma_update(None, "legacy_alter_table", false);
+    let foreign = conn.pragma_update(None, "foreign_keys", true);
+    result?;
+    legacy?;
+    foreign?;
+    Ok(())
 }
 
 pub fn now_ms() -> i64 {

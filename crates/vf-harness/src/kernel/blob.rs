@@ -174,3 +174,46 @@ pub(crate) fn get(conn: &Connection, hex: &str) -> Result<Option<(Vec<u8>, Strin
         mime.unwrap_or_else(|| "application/octet-stream".to_owned()),
     )))
 }
+
+/// Collects expired, unreferenced objects while holding the same writer lock as blob binding.
+pub(crate) fn collect_garbage(conn: &mut Connection) -> Result<assetpack::GcReport, KernelError> {
+    db::write_tx(conn, |tx| {
+        let store = store(tx)?;
+        let now = db::now_ms();
+        let mut live = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT recipe_hash FROM node_blob
+                 UNION SELECT before_recipe FROM exec WHERE before_recipe IS NOT NULL
+                 UNION SELECT after_recipe FROM exec WHERE after_recipe IS NOT NULL
+                 UNION SELECT receipt_recipe FROM exec WHERE receipt_recipe IS NOT NULL
+                 UNION SELECT recipe_hash FROM upload_pin WHERE expires_ms > ?1",
+            )?;
+            let rows = stmt.query_map([now], |row| row.get::<_, Vec<u8>>(0))?;
+            for row in rows {
+                live.push(Hash32::from_bytes(&row?).map_err(blob_err)?);
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT before_blob_hash FROM fs_write_file WHERE before_blob_hash IS NOT NULL
+                 UNION SELECT after_blob_hash FROM fs_write_file WHERE after_blob_hash IS NOT NULL
+                 UNION SELECT saved_blob_hash FROM file_rollback_file WHERE saved_blob_hash IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let content = row?;
+                let hash = parse_hash(&content)?;
+                let recipe = store
+                    .recipe_for_file_hash(&hash)
+                    .map_err(blob_err)?
+                    .ok_or_else(|| {
+                        KernelError::Blob(format!("referenced file image {content} is missing"))
+                    })?;
+                live.push(recipe);
+            }
+        }
+        tx.execute("DELETE FROM upload_pin WHERE expires_ms <= ?1", [now])?;
+        store.collect_garbage(&live).map_err(blob_err)
+    })
+}

@@ -117,9 +117,9 @@ async fn step_loop(
             .inner
             .registry
             .pin_for_workspace(addr, &start.workspace);
-        let req = kernel.build_request(addr, start, &snap)?;
+        let (req, step_base_seq) = kernel.build_request(addr, start, &snap)?;
         let draft = Mutex::new(Draft::default());
-        let sink = |delta: Delta| kernel.on_delta(addr, start, &draft, delta);
+        let sink = |delta: Delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
         let turn = tokio::select! {
             turn = kernel.inner.model.complete(req, &sink) => turn,
             () = cancelled(cancel) => return Ok(End::Cancelled),
@@ -302,7 +302,24 @@ async fn run_tool(
             )?;
         }
     }
+    let target = (class == ExecClass::FsWrite)
+        .then(|| tool.file_write_target(&args, &ctx))
+        .flatten();
+    let write_gate = match &target {
+        Some(target) => Some(kernel.lock_file_write(target).await),
+        None => None,
+    };
+    if *cancel.borrow() {
+        return Ok(false);
+    }
+    let capture = target
+        .as_deref()
+        .and_then(|target| super::rollback::begin_capture(&start.workspace, target));
     let out = tool.call(args.clone(), &ctx).await;
+    if let Some(capture) = capture {
+        kernel.finish_capture(call_node, capture, out.file_path.as_deref(), !out.is_error)?;
+    }
+    drop(write_gate);
     if !kernel.sandbox_grants {
         return kernel.commit_result(&addr, &start, call_node, &call, out, None);
     }
@@ -398,6 +415,17 @@ async fn run_tool(
     if *cancel.borrow() || !kernel.start_sandbox_rerun(&addr, &start, call_node, &call.name)? {
         return Ok(true);
     }
+    let _write_gate = if class == ExecClass::FsWrite {
+        Some(kernel.lock_file_write(&valid.target).await)
+    } else {
+        None
+    };
+    if *cancel.borrow() {
+        return Ok(false);
+    }
+    let capture = (class == ExecClass::FsWrite)
+        .then(|| super::rollback::begin_capture(&start.workspace, &valid.target))
+        .flatten();
     let out = tokio::time::timeout(
         Duration::from_secs(30),
         crate::builtin::tools::run_file_once(
@@ -411,6 +439,9 @@ async fn run_tool(
     )
     .await
     .unwrap_or_else(|_| ToolOutput::error("confined file operation timed out"));
+    if let Some(capture) = capture {
+        kernel.finish_capture(call_node, capture, out.file_path.as_deref(), !out.is_error)?;
+    }
     kernel.commit_sandbox_result(&addr, &start, call_node, &call, &out, None, true)
 }
 
@@ -543,7 +574,14 @@ fn append_chain(
 }
 
 impl SessionKernel {
-    fn on_delta(&self, addr: &SessionAddr, start: &RunStart, draft: &Mutex<Draft>, delta: Delta) {
+    fn on_delta(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        draft: &Mutex<Draft>,
+        step_base_seq: u64,
+        delta: Delta,
+    ) {
         let ev = {
             let mut d = lock(draft);
             let ev = match delta {
@@ -587,12 +625,15 @@ impl SessionKernel {
             }
             ev
         };
-        self.emit(vec![Envelope {
-            addr: addr.clone(),
-            run: Some(start.run_id),
-            seq: None,
-            ev,
-        }]);
+        let _ = self.inner.bus.send(super::BusEvent {
+            envelope: Envelope {
+                addr: addr.clone(),
+                run: Some(start.run_id),
+                seq: None,
+                ev,
+            },
+            step_base_seq: Some(step_base_seq),
+        });
     }
 
     fn build_request(
@@ -600,10 +641,12 @@ impl SessionKernel {
         addr: &SessionAddr,
         start: &RunStart,
         snap: &RegistrySnapshot,
-    ) -> Result<ModelRequest, KernelError> {
+    ) -> Result<(ModelRequest, u64), KernelError> {
         self.with_db(|conn| {
+            let step_base_seq = tree::last_seq(conn, start.session_id, &addr.branch)?;
             let tail: Option<i64> = conn.query_row("SELECT tail_node_id FROM run WHERE id = ?1", [start.run_id], |row| row.get(0))?;
-            let path = tree::path(conn, &addr.session, tail)?;
+            let mut path = tree::path(conn, &addr.session, tail)?;
+            super::rollback::project_records(conn, &mut path)?;
             let family = self.inner.model.family().to_owned();
             let mut opaque = HashMap::new();
             let mut gens: Vec<i64> = Vec::new();
@@ -644,7 +687,7 @@ impl SessionKernel {
             }
             let sections = snap.sections();
             let messages = project(&ProjectionInput { path: &path, opaque: &opaque, intact_gens: &intact, sections: &sections, images: &images });
-            Ok(ModelRequest { messages, tools: snap.tools(), cache_key: Some(addr.session.clone()) })
+            Ok((ModelRequest { messages, tools: snap.tools(), cache_key: Some(addr.session.clone()) }, step_base_seq))
         })
     }
 

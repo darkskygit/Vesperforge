@@ -619,6 +619,18 @@ async fn sandbox_offers_are_scoped_single_use_and_keep_the_policy() {
     done(&mut run).await;
 
     let snapshot = h.kernel.snapshot(&h.addr).unwrap();
+    let plan = h
+        .kernel
+        .rollback_preflight(
+            &h.addr,
+            vf_harness_proto::rollback::FileRollbackPreflight {
+                anchor: None,
+                tip: snapshot.head.unwrap(),
+            },
+        )
+        .unwrap();
+    assert!(plan.files.is_empty());
+    assert!(plan.untracked.iter().any(|item| item.call_node_id == call));
     let first = snapshot
         .nodes
         .iter()

@@ -375,7 +375,7 @@ impl SessionKernel {
                 "plugin_id": id,
                 "content_hash": preview.content_hash,
                 "origin": Origin::Project,
-                "views": manifest.views.iter().map(|view| &view.spec).collect::<Vec<_>>(),
+                "views": manifest.views,
                 "tier": tier,
                 "manifest_path": path.join("plugin.toml"),
                 "plugin_path": path,

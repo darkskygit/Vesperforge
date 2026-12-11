@@ -22,6 +22,9 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use vf_harness_proto::events::{ActionResponse, KernelCommand};
+use vf_harness_proto::rollback::{
+    FileRollbackDiffRequest, FileRollbackPreflight, FileRollbackUndoPreflight,
+};
 use vf_harness_proto::tree::SessionAddr;
 
 use crate::kernel::{Cursor, HostInjection, KernelError, Secret, SessionKernel};
@@ -38,6 +41,7 @@ struct AppState {
     kernel: SessionKernel,
     started: Instant,
     web_dir: Option<PathBuf>,
+    recovery_nonces: std::sync::Arc<std::sync::Mutex<recovery::Nonces>>,
 }
 
 /// Bearer token that a listener asks of every request. It keeps only the SHA-256 of the token,
@@ -108,11 +112,25 @@ pub fn router_with_web_dir(kernel: SessionKernel, web_dir: Option<PathBuf>) -> R
         kernel,
         started: Instant::now(),
         web_dir,
+        recovery_nonces: Default::default(),
     };
     let mut app = Router::new()
         .route("/recovery", get(recovery::page))
         .route("/recovery/theme.css", get(recovery::theme))
         .route("/recovery/diagnostics", get(recovery::diagnostics))
+        .route("/recovery/stage-layout/reset", post(recovery::reset_layout))
+        .route(
+            "/v1/sessions/{session}/branches/{branch}/rollback/preflight",
+            get(rollback_preflight),
+        )
+        .route(
+            "/v1/sessions/{session}/branches/{branch}/rollback/diff",
+            get(rollback_diff),
+        )
+        .route(
+            "/v1/sessions/{session}/branches/{branch}/rollback/undo-preflight",
+            get(rollback_undo_preflight),
+        )
         .route("/v1/sessions", post(open_session))
         .route("/v1/commands", post(command))
         .route("/v1/sessions/{session}/branches/{branch}", get(snapshot))
@@ -138,6 +156,10 @@ fn error(err: KernelError) -> Response {
             StatusCode::CONFLICT
         }
         KernelError::Invalid(_) => StatusCode::BAD_REQUEST,
+        KernelError::Rejected { code, .. } => match code {
+            "layout_unknown" | "layout_ineligible" => StatusCode::BAD_REQUEST,
+            _ => StatusCode::CONFLICT,
+        },
         KernelError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -200,9 +222,59 @@ async fn command(State(state): State<AppState>, Json(cmd): Json<KernelCommand>) 
         return Json(response).into_response();
     }
     match state.kernel.dispatch(cmd).await {
+        Ok(ack) if ack.result.is_some() => Json(ack.result).into_response(),
         Ok(ack) => Json(ack).into_response(),
         Err(err) => error(err),
     }
+}
+
+async fn rollback_query<T: serde::Serialize + Send + 'static>(
+    query: impl FnOnce() -> Result<T, KernelError> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(query).await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
+}
+
+async fn rollback_preflight(
+    State(state): State<AppState>,
+    Path((session, branch)): Path<(String, String)>,
+    Query(query): Query<FileRollbackPreflight>,
+) -> Response {
+    rollback_query(move || {
+        state
+            .kernel
+            .rollback_preflight(&SessionAddr { session, branch }, query)
+    })
+    .await
+}
+
+async fn rollback_diff(
+    State(state): State<AppState>,
+    Path((session, branch)): Path<(String, String)>,
+    Query(query): Query<FileRollbackDiffRequest>,
+) -> Response {
+    rollback_query(move || {
+        state
+            .kernel
+            .rollback_diff(&SessionAddr { session, branch }, query)
+    })
+    .await
+}
+
+async fn rollback_undo_preflight(
+    State(state): State<AppState>,
+    Path((session, branch)): Path<(String, String)>,
+    Query(query): Query<FileRollbackUndoPreflight>,
+) -> Response {
+    rollback_query(move || {
+        state
+            .kernel
+            .rollback_undo_preflight(&SessionAddr { session, branch }, query)
+    })
+    .await
 }
 
 async fn snapshot(

@@ -9,8 +9,10 @@ mod actions;
 pub mod blob;
 pub mod db;
 mod driver;
+mod layout;
 pub mod lock;
 pub mod model;
+mod rollback;
 mod sandbox_action;
 pub mod secret;
 mod tree;
@@ -18,7 +20,7 @@ mod tree;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -29,7 +31,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use vf_harness_proto::events::{
     ApprovalDecision, ApprovalId, ContentPart, Envelope, KernelCommand, RunPhase, ServerEvent,
 };
-use vf_harness_proto::tree::{Node, NodeKind, OpId, SessionAddr};
+use vf_harness_proto::layout::StageLayoutRef;
+use vf_harness_proto::rollback::FileRollbackFileRow;
+use vf_harness_proto::tree::{Branch, Node, NodeKind, OpId, SessionAddr};
 
 use crate::ext::{Contribution, Item, Origin, Registry};
 use lock::ProcLock;
@@ -50,7 +54,14 @@ pub enum KernelError {
     Invalid(String),
     Unsupported(String),
     Blob(String),
-    Model { kind: String, message: String },
+    Rejected {
+        code: &'static str,
+        message: &'static str,
+    },
+    Model {
+        kind: String,
+        message: String,
+    },
 }
 
 impl KernelError {
@@ -65,6 +76,7 @@ impl KernelError {
             Self::Invalid(_) => "invalid",
             Self::Unsupported(_) => "unsupported",
             Self::Blob(_) => "blob",
+            Self::Rejected { code, .. } => code,
             Self::Model { .. } => "model",
         }
     }
@@ -73,6 +85,7 @@ impl KernelError {
 impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Rejected { message, .. } => f.write_str(message),
             Self::Db(err) => write!(f, "database: {err}"),
             Self::Io(err) => write!(f, "io: {err}"),
             Self::Model { kind, message } => write!(f, "model {kind}: {message}"),
@@ -169,6 +182,8 @@ pub struct Ack {
     pub status: Option<String>,
     /// True when the op id was seen before and nothing new happened.
     pub duplicate: bool,
+    #[serde(skip)]
+    pub result: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -197,6 +212,14 @@ pub struct SteerView {
     pub applied_node_id: Option<i64>,
 }
 
+pub use layout::SavedStageLayout;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct UsageView {
+    pub used: u64,
+    pub size: Option<u64>,
+}
+
 /// Committed state of one branch.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PathSnapshot {
@@ -211,6 +234,10 @@ pub struct PathSnapshot {
     pub steer: Vec<SteerView>,
     /// Latest workspace plugin registrations for this branch.
     pub plugins: Vec<Value>,
+    pub branches: Vec<Branch>,
+    pub stage_layout: StageLayoutRef,
+    pub file_rollback_files: Vec<FileRollbackFileRow>,
+    pub usage: Option<UsageView>,
     /// Sequence of the latest durable event of the branch, read with the state above.
     /// `Cursor::After(last_seq)` continues from this snapshot without replaying it.
     pub last_seq: u64,
@@ -224,6 +251,32 @@ pub struct Health {
     pub journal_mode: String,
 }
 
+#[derive(Clone)]
+struct BusEvent {
+    envelope: Envelope,
+    step_base_seq: Option<u64>,
+}
+
+fn ends_draft(event: &ServerEvent) -> bool {
+    match event {
+        ServerEvent::NodeCommitted { node, .. } => {
+            matches!(
+                node.kind,
+                NodeKind::Reasoning | NodeKind::Assistant | NodeKind::ToolCall
+            )
+        }
+        ServerEvent::RunState { phase, .. } => matches!(
+            phase,
+            RunPhase::Done
+                | RunPhase::Aborted
+                | RunPhase::Interrupted
+                | RunPhase::Failed
+                | RunPhase::Fenced
+        ),
+        _ => false,
+    }
+}
+
 struct Inner {
     db: Mutex<Connection>,
     locks_dir: PathBuf,
@@ -233,8 +286,10 @@ struct Inner {
     plugin_host: Arc<crate::ext::reload::PluginHost>,
     plugin_reloads: Mutex<HashMap<(PathBuf, String), actions::PendingReload>>,
     sandbox_offers: Mutex<HashMap<i64, sandbox_action::Offer>>,
+    rollback_plans: Mutex<HashMap<String, rollback::CachedPlan>>,
+    file_writes: Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>,
     model: Arc<dyn Model>,
-    bus: broadcast::Sender<Envelope>,
+    bus: broadcast::Sender<BusEvent>,
     live: Mutex<HashMap<i64, watch::Sender<bool>>>,
     approvals: Mutex<HashMap<i64, oneshot::Sender<ApprovalDecision>>>,
 }
@@ -447,6 +502,7 @@ fn duplicate_ack(env: &Envelope) -> Ack {
         branch: Some(env.addr.branch.clone()),
         status: None,
         duplicate: true,
+        result: None,
     }
 }
 
@@ -494,6 +550,8 @@ impl SessionKernel {
                 plugin_host,
                 plugin_reloads: Mutex::new(HashMap::new()),
                 sandbox_offers: Mutex::new(HashMap::new()),
+                rollback_plans: Mutex::new(HashMap::new()),
+                file_writes: Mutex::new(HashMap::new()),
                 model: cfg.model,
                 bus,
                 live: Mutex::new(HashMap::new()),
@@ -564,7 +622,10 @@ impl SessionKernel {
     fn emit(&self, envs: Vec<Envelope>) {
         for env in envs {
             // A send error only means nobody listens right now. Durable events stay in the log.
-            let _ = self.inner.bus.send(env);
+            let _ = self.inner.bus.send(BusEvent {
+                envelope: env,
+                step_base_seq: None,
+            });
         }
     }
 
@@ -819,12 +880,24 @@ impl SessionKernel {
                 to,
                 expected_rev,
             } => self.move_head(&addr, &op, to, expected_rev),
-            KernelCommand::SetStageLayout { .. } => Err(KernelError::Unsupported(
-                "stage layouts are not available in this build".to_owned(),
-            )),
-            KernelCommand::FileRollback { .. } => Err(KernelError::Unsupported(
-                "file rollback is not available in this build".to_owned(),
-            )),
+            KernelCommand::SetStageLayout { addr, op, layout } => {
+                self.set_stage_layout(&addr, &op, layout)
+            }
+            KernelCommand::FileRollback {
+                addr,
+                op,
+                plan_id,
+                plan_fp,
+                choices,
+            } => {
+                let kernel = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    kernel.file_rollback(&addr, &op, &plan_id, &plan_fp, &choices)
+                })
+                .await
+                .map_err(|err| KernelError::Io(std::io::Error::other(err)))?
+            }
+
             KernelCommand::Compact { .. } => Err(KernelError::Unsupported(
                 "compact is not available in this build".to_owned(),
             )),
@@ -874,6 +947,11 @@ impl SessionKernel {
             }
             if active_run(tx, s.id, &addr.branch)?.is_some() {
                 return Err(KernelError::Busy(format!("branch {} already has a running turn", addr.branch)));
+            }
+            let workspace = PathBuf::from(s.workspace_root);
+            let workspace_key = layout::normalized_workspace(&workspace)?;
+            if rollback::workspace_has_intent(tx, &workspace_key)? {
+                return Err(KernelError::Rejected { code: "rollback_active", message: "a file rollback is active in this workspace" });
             }
             let path = tree::path(tx, &addr.session, b.head)?;
             let mut envs = Vec::new();
@@ -929,8 +1007,9 @@ impl SessionKernel {
                 branch: Some(addr.branch.clone()),
                 status: Some("running".to_owned()),
                 duplicate: false,
+                result: None,
             };
-            let start = driver::RunStart { run_id, epoch, session_id: s.id, workspace: PathBuf::from(s.workspace_root) };
+            let start = driver::RunStart { run_id, epoch, session_id: s.id, workspace };
             Ok((ack, envs, Some(start)))
         })?;
         self.emit(envs);
@@ -1254,15 +1333,15 @@ impl SessionKernel {
     /// Streams events of one branch. `Cursor::After(seq)` first replays the durable log.
     pub fn subscribe(&self, addr: &SessionAddr, from: Cursor) -> Result<EventStream, KernelError> {
         let mut live = self.inner.bus.subscribe();
-        let (session_id, backlog, start) = self.with_db(|conn| {
+        let (session_id, backlog, start, last_boundary) = self.with_db(|conn| {
             let s = tree::session(conn, &addr.session)?;
             tree::branch(conn, s.id, addr)?;
-            match from {
-                Cursor::Live => Ok((s.id, Vec::new(), tree::last_seq(conn, s.id, &addr.branch)?)),
-                Cursor::After(after) => {
-                    Ok((s.id, tree::replay(conn, s.id, &addr.branch, after)?, after))
-                }
-            }
+            let (backlog, start) = match from {
+                Cursor::Live => (Vec::new(), tree::last_seq(conn, s.id, &addr.branch)?),
+                Cursor::After(after) => (tree::replay(conn, s.id, &addr.branch, after)?, after),
+            };
+            let last_boundary = tree::last_draft_boundary(conn, s.id, &addr.branch, start)?;
+            Ok((s.id, backlog, start, last_boundary))
         })?;
         let (tx, rx) = mpsc::channel(256);
         let kernel = self.clone();
@@ -1272,6 +1351,7 @@ impl SessionKernel {
                 tokio::time::interval_at(tokio::time::Instant::now() + LOG_POLL, LOG_POLL);
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last = start;
+            let mut last_turn_end_seq = last_boundary;
             let mut pending = backlog;
             loop {
                 for mut env in pending.drain(..) {
@@ -1281,6 +1361,9 @@ impl SessionKernel {
                     }
                     last = seq;
                     if env.addr == addr {
+                        if ends_draft(&env.ev) {
+                            last_turn_end_seq = seq;
+                        }
                         if let ServerEvent::NodeCommitted { node, .. } = &mut env.ev {
                             kernel.clear_expired_grant(node);
                         }
@@ -1289,30 +1372,34 @@ impl SessionKernel {
                         }
                     }
                 }
-                let catch_up = tokio::select! {
+                let replay_to = tokio::select! {
                     // A dropped stream ends the task at once, so an idle branch holds no kernel.
                     () = tx.closed() => return,
-                    _ = poll.tick() => true,
+                    _ = poll.tick() => Some(u64::MAX),
                     recv = live.recv() => match recv {
-                        Ok(env) => match env.seq {
+                        Ok(BusEvent { envelope: env, step_base_seq }) => match env.seq {
                             // Volatile drafts may be dropped under backpressure. They never block the kernel.
                             None => {
-                                if env.addr == addr && tx.try_send(env).is_err() && tx.is_closed() {
+                                if env.addr == addr
+                                    && step_base_seq.is_none_or(|base| base >= last_turn_end_seq)
+                                    && tx.try_send(env).is_err() && tx.is_closed()
+                                {
                                     return;
                                 }
-                                false
+                                None
                             }
-                            Some(seq) => env.addr == addr && seq > last,
+                            Some(seq) => (env.addr == addr && seq > last).then_some(seq),
                         },
-                        Err(broadcast::error::RecvError::Lagged(_)) => true,
+                        Err(broadcast::error::RecvError::Lagged(_)) => Some(u64::MAX),
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
                 };
-                if catch_up {
+                if let Some(until) = replay_to {
                     // Writers broadcast after commit, so live order may differ from commit order.
                     // The change log is the authority. Every sequence up to the one seen is committed.
-                    match kernel.with_db(|conn| tree::replay(conn, session_id, &addr.branch, last))
-                    {
+                    match kernel.with_db(|conn| {
+                        tree::replay_until(conn, session_id, &addr.branch, last, until)
+                    }) {
                         Ok(envs) => pending = envs,
                         Err(err) => {
                             eprintln!("vf-harness: event replay failed: {err}");
@@ -1390,7 +1477,11 @@ impl SessionKernel {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let plugins = actions::plugin_registrations(conn, s.id, &addr.branch)?;
             let last_seq = tree::last_seq(conn, s.id, &addr.branch)?;
-            Ok(PathSnapshot { addr: addr.clone(), head: b.head, rev: b.rev, nodes, run, approvals, steer, plugins, last_seq })
+            let branches = tree::branches(conn, s.id, &addr.session)?;
+            let stage_layout = layout::saved_layout(conn, &s.workspace_root)?;
+            let file_rollback_files = rollback::file_rows(conn, &nodes)?;
+            let usage = tree::latest_usage(conn, s.id, &addr.branch)?;
+            Ok(PathSnapshot { addr: addr.clone(), head: b.head, rev: b.rev, nodes, run, approvals, steer, plugins, branches, stage_layout, file_rollback_files, usage, last_seq })
         })?;
         for node in &mut snapshot.nodes {
             self.clear_expired_grant(node);
@@ -1402,7 +1493,10 @@ impl SessionKernel {
     /// process can take. Runs of live processes are never touched. Returns the recovered run count.
     pub fn recover_dead_runs(&self) -> Result<usize, KernelError> {
         let owners: Vec<String> = self.with_db(|conn| {
-            let sql = format!("SELECT DISTINCT owner FROM run WHERE {LIVE} AND owner != ?1");
+            let sql = format!(
+                "SELECT owner FROM run WHERE {LIVE} AND owner != ?1
+                 UNION SELECT owner FROM file_rollback_file WHERE state = 'intent' AND owner != ?1"
+            );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([&self.inner.owner], |row| row.get(0))?;
             Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
@@ -1439,6 +1533,10 @@ impl SessionKernel {
                 let addr = SessionAddr { session: session.clone(), branch: branch.clone() };
                 envs.extend(self.close_run(tx, &addr, *run_id, *epoch, "interrupted", Some("crashed"))?);
             }
+            tx.execute(
+                "UPDATE file_rollback_file SET state = 'unknown', updated_ms = ?2 WHERE owner = ?1 AND state = 'intent'",
+                params![owner, db::now_ms()]
+            )?;
             Ok((runs.len(), envs))
         })?;
         self.emit(envs);
@@ -1559,7 +1657,15 @@ impl Blobs {
 
     /// Reads bytes and MIME type by content hash.
     pub fn get(&self, hash: &str) -> Result<Option<(Vec<u8>, String)>, KernelError> {
-        self.kernel.with_db(|conn| blob::get(conn, hash))
+        self.kernel.with_db(|conn| {
+            let tx = conn.transaction()?;
+            blob::get(&tx, hash)
+        })
+    }
+
+    /// Drops expired uploads and blobs outside the durable reference set.
+    pub fn collect_garbage(&self) -> Result<assetpack::GcReport, KernelError> {
+        self.kernel.with_db(blob::collect_garbage)
     }
 }
 
@@ -1584,6 +1690,217 @@ mod tests {
         ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
             Box::pin(std::future::pending())
         }
+    }
+
+    #[tokio::test]
+    async fn queued_drafts_arrive_before_the_commit_and_late_drafts_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: dir.path().to_path_buf(),
+            model: Arc::new(NoModel),
+            registry: Arc::new(Registry::new(Vec::new())),
+        })
+        .unwrap();
+        let addr = kernel
+            .open(dir.path().to_path_buf(), HostInjection::default())
+            .await
+            .unwrap();
+        let mut stream = kernel.subscribe(&addr, Cursor::Live).unwrap();
+        let (prompt, reasoning, end) = kernel
+            .write(|tx| {
+                let session = tree::session(tx, &addr.session)?;
+                let node = |kind, body, parent| {
+                    let id = tree::insert_node(
+                        tx,
+                        session.id,
+                        NewNode {
+                            parent,
+                            gen_id: None,
+                            kind,
+                            call_node_id: None,
+                            call_id: None,
+                            body,
+                            meta: None,
+                        },
+                    )?;
+                    tree::node(tx, &addr.session, id)
+                };
+                let user = node(NodeKind::User, "prompt", None)?;
+                let answer = node(NodeKind::Reasoning, "think", Some(user.id))?;
+                Ok((
+                    tree::log(
+                        tx,
+                        session.id,
+                        None,
+                        &addr,
+                        Some(1),
+                        tree::node_event(&addr, user),
+                    )?,
+                    tree::log(
+                        tx,
+                        session.id,
+                        None,
+                        &addr,
+                        Some(1),
+                        tree::node_event(&addr, answer),
+                    )?,
+                    tree::log(
+                        tx,
+                        session.id,
+                        None,
+                        &addr,
+                        Some(1),
+                        run_state(&addr, 1, 1, "done"),
+                    )?,
+                ))
+            })
+            .unwrap();
+        let base = prompt.seq.unwrap();
+        let delta = BusEvent {
+            envelope: Envelope {
+                addr: addr.clone(),
+                run: Some(1),
+                seq: None,
+                ev: ServerEvent::ReasoningDelta {
+                    session_uid: addr.session,
+                    branch_id: addr.branch,
+                    run_id: 1,
+                    epoch: 1,
+                    delta: "think".into(),
+                },
+            },
+            step_base_seq: Some(base),
+        };
+        kernel.emit(vec![prompt]);
+        kernel.inner.bus.send(delta.clone()).ok().unwrap();
+        kernel.emit(vec![reasoning]);
+        kernel.inner.bus.send(delta).ok().unwrap();
+        kernel.emit(vec![end]);
+        let read = async {
+            assert!(
+                matches!(stream.next().await.unwrap().ev, ServerEvent::NodeCommitted { node, .. } if node.kind == NodeKind::User)
+            );
+            assert!(matches!(
+                stream.next().await.unwrap().ev,
+                ServerEvent::ReasoningDelta { .. }
+            ));
+            assert!(
+                matches!(stream.next().await.unwrap().ev, ServerEvent::NodeCommitted { node, .. } if node.kind == NodeKind::Reasoning)
+            );
+            assert!(matches!(
+                stream.next().await.unwrap().ev,
+                ServerEvent::RunState {
+                    phase: RunPhase::Done,
+                    ..
+                }
+            ));
+        };
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_or_resumed_subscription_discards_drafts_from_a_fenced_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: dir.path().to_path_buf(),
+            model: Arc::new(NoModel),
+            registry: Arc::new(Registry::new(Vec::new())),
+        })
+        .unwrap();
+        let addr = kernel
+            .open(dir.path().to_path_buf(), HostInjection::default())
+            .await
+            .unwrap();
+        let mut live = kernel.subscribe(&addr, Cursor::Live).unwrap();
+        let (running, fenced) = kernel
+            .write(|tx| {
+                let session = tree::session(tx, &addr.session)?;
+                Ok((
+                    tree::log(
+                        tx,
+                        session.id,
+                        None,
+                        &addr,
+                        Some(1),
+                        run_state(&addr, 1, 1, "running"),
+                    )?,
+                    tree::log(
+                        tx,
+                        session.id,
+                        None,
+                        &addr,
+                        Some(1),
+                        run_state(&addr, 1, 1, "fenced"),
+                    )?,
+                ))
+            })
+            .unwrap();
+        let cutoff = fenced.seq.unwrap();
+        let mut resumed = kernel.subscribe(&addr, Cursor::After(cutoff)).unwrap();
+        let stale = BusEvent {
+            envelope: Envelope {
+                addr: addr.clone(),
+                run: Some(1),
+                seq: None,
+                ev: ServerEvent::TokenDelta {
+                    session_uid: addr.session.clone(),
+                    branch_id: addr.branch.clone(),
+                    run_id: 1,
+                    epoch: 1,
+                    delta: "old".to_owned(),
+                },
+            },
+            step_base_seq: running.seq,
+        };
+        kernel.emit(vec![running, fenced]);
+        kernel.inner.bus.send(stale).ok().unwrap();
+        let next = kernel
+            .write(|tx| {
+                let session = tree::session(tx, &addr.session)?;
+                tree::log(
+                    tx,
+                    session.id,
+                    None,
+                    &addr,
+                    Some(2),
+                    run_state(&addr, 2, 2, "running"),
+                )
+            })
+            .unwrap();
+        kernel.emit(vec![next]);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(matches!(
+                live.next().await.unwrap().ev,
+                ServerEvent::RunState {
+                    run_id: 1,
+                    phase: RunPhase::Running,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                live.next().await.unwrap().ev,
+                ServerEvent::RunState {
+                    run_id: 1,
+                    phase: RunPhase::Fenced,
+                    ..
+                }
+            ));
+            for stream in [&mut live, &mut resumed] {
+                assert!(matches!(
+                    stream.next().await.unwrap().ev,
+                    ServerEvent::RunState {
+                        run_id: 2,
+                        phase: RunPhase::Running,
+                        ..
+                    }
+                ));
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -1,11 +1,46 @@
 //! Static `/recovery` page. Plain HTML and CSS, no script and no Wasm, so it works when every
 //! plugin and the app shell are broken.
 
-use axum::extract::State;
-use axum::http::header;
+use std::collections::VecDeque;
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
+
+use axum::extract::{Form, OriginalUri, State};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 
-use super::AppState;
+use serde::Deserialize;
+use vf_harness_proto::layout::StageLayoutRef;
+
+use super::{AppState, error};
+
+const NONCE_TTL: Duration = Duration::from_secs(600);
+const MAX_NONCES: usize = 1024;
+
+#[derive(Default)]
+pub(super) struct Nonces(VecDeque<(String, Instant)>);
+
+impl Nonces {
+    fn issue(&mut self, now: Instant) -> String {
+        while self.0.front().is_some_and(|(_, issued)| {
+            self.0.len() >= MAX_NONCES || now.duration_since(*issued) >= NONCE_TTL
+        }) {
+            self.0.pop_front();
+        }
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        self.0.push_back((nonce.clone(), now));
+        nonce
+    }
+
+    fn consume(&mut self, nonce: &str, now: Instant) -> bool {
+        let Some(index) = self.0.iter().position(|(id, _)| id == nonce) else {
+            return false;
+        };
+        self.0
+            .remove(index)
+            .is_some_and(|(_, issued)| now.duration_since(issued) < NONCE_TTL)
+    }
+}
 
 const THEME: &str = include_str!("../../../assets/recovery-theme.css");
 
@@ -39,7 +74,7 @@ fn uptime(secs: u64) -> String {
     }
 }
 
-pub(super) async fn page(State(state): State<AppState>) -> Html<String> {
+pub(super) async fn page(State(state): State<AppState>) -> Response {
     let version = env!("CARGO_PKG_VERSION");
     let up = uptime(state.started.elapsed().as_secs());
     let database = match state.kernel.health() {
@@ -52,7 +87,8 @@ pub(super) async fn page(State(state): State<AppState>) -> Html<String> {
             escape(&err.to_string())
         ),
     };
-    Html(format!(
+    let layouts = stage_layouts(&state);
+    let html = Html(format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
@@ -78,6 +114,7 @@ pub(super) async fn page(State(state): State<AppState>) -> Html<String> {
 <p>Open the app with every plugin UI contribution ignored.</p>
 <form method="get" action="/"><input type="hidden" name="safe" value="1"><button type="submit">Open in safe mode</button></form>
 </section>
+{layouts}
 <section>
 <h2>Diagnostics</h2>
 <form method="get" action="/recovery/diagnostics"><button type="submit">Download diagnostics</button></form>
@@ -86,7 +123,107 @@ pub(super) async fn page(State(state): State<AppState>) -> Html<String> {
 </body>
 </html>
 "#
-    ))
+    ));
+    ([(header::CACHE_CONTROL, "no-store")], html).into_response()
+}
+
+fn layout_form(row_id: &str, nonce: &str, title: &str) -> String {
+    format!(
+        r#"<form method="post" action="/recovery/stage-layout/reset"><input type="hidden" name="row_id" value="{row_id}"><input type="hidden" name="nonce" value="{nonce}"><button type="submit">{title}</button></form>"#
+    )
+}
+
+fn stage_layouts(state: &AppState) -> String {
+    let content = match state.kernel.saved_stage_layouts() {
+        Ok(rows) if rows.is_empty() => "<p>No saved stage layouts.</p>".to_owned(),
+        Ok(rows) => {
+            let nonce = state
+                .recovery_nonces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .issue(Instant::now());
+            let mut content = String::new();
+            for row in rows {
+                let plugin = match &row.layout {
+                    StageLayoutRef::Builtin { .. } => String::new(),
+                    StageLayoutRef::Plugin { plugin_id, .. } => {
+                        format!("<span>{}</span>", escape(plugin_id))
+                    }
+                };
+                content.push_str(&format!(
+                    r#"<div class="row"><span>{}</span><span>{}</span>{plugin}{}</div>"#,
+                    escape(&row.workspace_root),
+                    escape(&row.title),
+                    layout_form(&row.id.to_string(), &nonce, "Reset")
+                ));
+            }
+            content.push_str(&layout_form("all", &nonce, "Reset all"));
+            content
+        }
+        Err(err) => format!(r#"<p class="err">{}</p>"#, escape(&err.to_string())),
+    };
+    format!("<section><h2>Stage layouts</h2>{content}</section>")
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResetForm {
+    row_id: String,
+    nonce: String,
+}
+
+fn same_origin(uri: &Uri, headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site.as_bytes() == b"same-origin";
+    }
+    let authority = uri
+        .authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| {
+            headers
+                .get(header::HOST)
+                .and_then(|host| host.to_str().ok())
+        });
+    let (Some(authority), Some(origin)) = (authority, headers.get(header::ORIGIN)) else {
+        return false;
+    };
+    let expected = format!("{}://{authority}", uri.scheme_str().unwrap_or("http"));
+    origin.as_bytes() == expected.as_bytes()
+}
+
+pub(super) async fn reset_layout(
+    State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    form: Result<Form<ResetForm>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    let forbidden = || StatusCode::FORBIDDEN.into_response();
+    let Ok(Form(form)) = form else {
+        return forbidden();
+    };
+    if !same_origin(&uri, &headers)
+        || !state
+            .recovery_nonces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .consume(&form.nonce, Instant::now())
+    {
+        return forbidden();
+    }
+    let id = if form.row_id == "all" {
+        None
+    } else {
+        let Ok(id) = form.row_id.parse::<i64>() else {
+            return forbidden();
+        };
+        if id <= 0 {
+            return forbidden();
+        }
+        Some(id)
+    };
+    match state.kernel.reset_stage_layouts(id) {
+        Ok(()) => (StatusCode::SEE_OTHER, [(header::LOCATION, "/recovery")]).into_response(),
+        Err(err) => error(err),
+    }
 }
 
 pub(super) async fn theme() -> Response {
@@ -125,4 +262,35 @@ fn escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_NONCES, NONCE_TTL, Nonces};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn nonce_expires_after_ten_minutes_and_can_only_be_consumed_once() {
+        let start = Instant::now();
+        let mut nonces = Nonces::default();
+        let valid = nonces.issue(start);
+        let expired = nonces.issue(start);
+        assert!(nonces.consume(&valid, start + NONCE_TTL - Duration::from_secs(1)));
+        assert!(!nonces.consume(&valid, start + NONCE_TTL - Duration::from_secs(1)));
+        assert!(!nonces.consume(&expired, start + NONCE_TTL));
+    }
+
+    #[test]
+    fn nonce_capacity_evicts_the_first_issued_entry() {
+        let now = Instant::now();
+        let mut nonces = Nonces::default();
+        let first = nonces.issue(now);
+        for _ in 0..MAX_NONCES - 1 {
+            nonces.issue(now);
+        }
+        let last = nonces.issue(now);
+        assert_eq!(nonces.0.len(), MAX_NONCES);
+        assert!(!nonces.consume(&first, now));
+        assert!(nonces.consume(&last, now));
+    }
 }

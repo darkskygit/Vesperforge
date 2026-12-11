@@ -512,6 +512,10 @@ fn node_when(node: &ViewNode) -> Option<&str> {
 pub fn validate_stage_layout(spec: &ViewSpec) -> Result<(), StageLayoutIneligibleReason> {
     use StageLayoutIneligibleReason as Reason;
 
+    validate_view_spec(spec).map_err(|error| match error {
+        ViewValidationError::DuplicateHostWidget { .. } => Reason::DuplicateHost,
+        _ => Reason::InvalidView,
+    })?;
     if spec.slot != ViewSlot::StageMain {
         return Err(Reason::InvalidView);
     }
@@ -555,9 +559,6 @@ pub fn validate_stage_layout(spec: &ViewSpec) -> Result<(), StageLayoutIneligibl
                 } else {
                     &mut composer
                 };
-                if *seen {
-                    return Err(Reason::DuplicateHost);
-                }
                 *seen = true;
             }
             _ => {}
@@ -1106,11 +1107,11 @@ mod tests {
                 ),
                 (
                     json!({"kind": "list", "items_expr": "$doc.items", "item_template": host.clone()}),
-                    Err(Reason::HostHidden),
+                    Err(Reason::InvalidView),
                 ),
                 (
                     json!({"kind": "list", "items_expr": "$doc.items", "item_template": text.clone(), "empty": host.clone()}),
-                    Err(Reason::HostHidden),
+                    Err(Reason::InvalidView),
                 ),
                 (
                     json!({"kind": "row", "children": [host.clone(), host]}),
@@ -1148,6 +1149,27 @@ mod tests {
         })));
         assert_eq!(validate_view_spec(&spec), Ok(()));
         assert_eq!(validate_stage_layout(&spec), Err(Reason::HostHidden));
+    }
+
+    #[test]
+    fn stage_layout_rejects_a_tree_that_exceeds_the_view_depth_limit() {
+        use serde_json::json;
+
+        let mut root = json!({"kind": "col", "children": [
+            {"kind": "host", "widget": "transcript"},
+            {"kind": "host", "widget": "composer"}
+        ]});
+        for _ in 0..MAX_VIEW_DEPTH {
+            root = json!({"kind": "col", "children": [root]});
+        }
+        let spec = must(serde_json::from_value::<ViewSpec>(json!({
+            "slot": {"slot": "stage_main"},
+            "root": root
+        })));
+        assert_eq!(
+            validate_stage_layout(&spec),
+            Err(StageLayoutIneligibleReason::InvalidView)
+        );
     }
 
     #[test]

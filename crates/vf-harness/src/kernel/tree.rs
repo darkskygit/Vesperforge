@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use vf_harness_proto::events::{Envelope, ServerEvent};
-use vf_harness_proto::tree::{BlobRef, Node, NodeKind, SessionAddr};
+use vf_harness_proto::tree::{BlobRef, Branch, Node, NodeKind, SessionAddr};
 
 use super::{KernelError, db};
 
@@ -49,6 +49,29 @@ pub(crate) fn branch(
     )
     .optional()?
     .ok_or_else(|| KernelError::NotFound(format!("branch {}/{}", addr.session, addr.branch)))
+}
+
+/// Summarizes session branches in display order.
+pub(crate) fn branches(
+    conn: &Connection,
+    session: i64,
+    session_uid: &str,
+) -> Result<Vec<Branch>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, name, head_node_id, rev, updated_ms FROM branch WHERE session_id = ?1
+         ORDER BY (id = 'main') DESC, updated_ms DESC, id ASC",
+    )?;
+    let rows = stmt.query_map([session], |row| {
+        Ok(Branch {
+            session_uid: session_uid.to_owned(),
+            id: row.get(0)?,
+            name: row.get(1)?,
+            head_node_id: row.get(2)?,
+            rev: row.get::<_, i64>(3)?.max(0) as u64,
+            updated_ms: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Moves a branch head only if it still points at `expected`. Returns false when someone moved it.
@@ -223,7 +246,23 @@ pub(crate) fn claim_op(
     op_id: &str,
     fingerprint: &str,
 ) -> Result<Option<Envelope>, KernelError> {
-    let row: Option<(i64, String, Option<String>)> = tx
+    let existing = find_op(tx, session_id, op_id, fingerprint)?;
+    if existing.is_none() {
+        tx.execute(
+            "INSERT OR REPLACE INTO op_receipt (session_id, op_id, fingerprint) VALUES (?1, ?2, ?3)",
+            params![session_id, op_id, fingerprint],
+        )?;
+    }
+    Ok(existing)
+}
+
+pub(crate) fn find_op(
+    conn: &Connection,
+    session_id: i64,
+    op_id: &str,
+    fingerprint: &str,
+) -> Result<Option<Envelope>, KernelError> {
+    let row: Option<(i64, String, Option<String>)> = conn
         .query_row(
             "SELECT c.seq, c.payload_json, r.fingerprint FROM change_log c
              LEFT JOIN op_receipt r ON r.session_id = c.session_id AND r.op_id = c.op_id
@@ -239,13 +278,7 @@ pub(crate) fn claim_op(
         Some(_) => Err(KernelError::Conflict(format!(
             "op {op_id} was used with a different request"
         ))),
-        None => {
-            tx.execute(
-                "INSERT OR REPLACE INTO op_receipt (session_id, op_id, fingerprint) VALUES (?1, ?2, ?3)",
-                params![session_id, op_id, fingerprint],
-            )?;
-            Ok(None)
-        }
+        None => Ok(None),
     }
 }
 
@@ -286,7 +319,7 @@ pub(crate) fn log(
 }
 
 const REPLAY: &str = "SELECT seq, payload_json FROM change_log
-     WHERE session_id = ?1 AND json_extract(payload_json, '$.addr.branch') = ?2 AND seq > ?3
+     WHERE session_id = ?1 AND json_extract(payload_json, '$.addr.branch') = ?2 AND seq > ?3 AND seq <= ?4
      ORDER BY seq";
 
 /// A bare `MAX` lets SQLite read one index entry instead of the whole branch.
@@ -301,9 +334,24 @@ pub(crate) fn replay(
     branch: &str,
     after: u64,
 ) -> Result<Vec<Envelope>, KernelError> {
+    replay_until(conn, session_id, branch, after, u64::MAX)
+}
+
+pub(crate) fn replay_until(
+    conn: &Connection,
+    session_id: i64,
+    branch: &str,
+    after: u64,
+    until: u64,
+) -> Result<Vec<Envelope>, KernelError> {
     let mut stmt = conn.prepare_cached(REPLAY)?;
     let rows = stmt.query_map(
-        params![session_id, branch, i64::try_from(after).unwrap_or(i64::MAX)],
+        params![
+            session_id,
+            branch,
+            i64::try_from(after).unwrap_or(i64::MAX),
+            i64::try_from(until).unwrap_or(i64::MAX)
+        ],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
     )?;
     let mut out = Vec::new();
@@ -323,6 +371,51 @@ pub(crate) fn last_seq(
     let seq: Option<i64> =
         conn.query_row(LAST_SEQ, params![session_id, branch], |row| row.get(0))?;
     Ok(seq.unwrap_or(0).max(0) as u64)
+}
+
+pub(crate) fn last_draft_boundary(
+    conn: &Connection,
+    session_id: i64,
+    branch: &str,
+    at: u64,
+) -> Result<u64, KernelError> {
+    let seq: Option<i64> = conn.query_row(
+        "SELECT MAX(seq) FROM change_log WHERE session_id = ?1
+         AND json_extract(payload_json, '$.addr.branch') = ?2 AND seq <= ?3
+         AND (
+             (json_extract(payload_json, '$.ev.type') = 'node_committed'
+              AND json_extract(payload_json, '$.ev.node.kind') IN ('reasoning', 'assistant', 'tool_call'))
+             OR (json_extract(payload_json, '$.ev.type') = 'run_state'
+                 AND json_extract(payload_json, '$.ev.phase') IN ('done', 'aborted', 'interrupted', 'failed', 'fenced'))
+         )",
+        params![session_id, branch, i64::try_from(at).unwrap_or(i64::MAX)],
+        |row| row.get(0),
+    )?;
+    Ok(seq.unwrap_or(0).max(0) as u64)
+}
+
+pub(crate) fn latest_usage(
+    conn: &Connection,
+    session_id: i64,
+    branch: &str,
+) -> Result<Option<super::UsageView>, KernelError> {
+    let raw = conn
+        .query_row(
+            "SELECT payload_json FROM change_log WHERE session_id = ?1
+         AND json_extract(payload_json, '$.addr.branch') = ?2
+         AND json_extract(payload_json, '$.ev.type') = 'usage_updated'
+         ORDER BY seq DESC LIMIT 1",
+            params![session_id, branch],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else { return Ok(None) };
+    let ServerEvent::UsageUpdated { used, size, .. } = envelope(0, &raw)?.ev else {
+        return Err(KernelError::Invalid(
+            "invalid stored usage update".to_owned(),
+        ));
+    };
+    Ok(Some(super::UsageView { used, size }))
 }
 
 pub(crate) fn node_event(addr: &SessionAddr, node: Node) -> ServerEvent {

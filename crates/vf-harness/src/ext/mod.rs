@@ -78,6 +78,11 @@ pub struct ToolCtx {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
 
+    /// The resolved local file this call is allowed to modify, if it is a host file tool.
+    fn file_write_target(&self, _args: &Value, _ctx: &ToolCtx) -> Option<PathBuf> {
+        None
+    }
+
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput>;
 }
 

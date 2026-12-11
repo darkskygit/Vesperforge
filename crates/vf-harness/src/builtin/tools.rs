@@ -412,6 +412,11 @@ impl Tool for Write {
         &self.0
     }
 
+    fn file_write_target(&self, args: &Value, ctx: &ToolCtx) -> Option<PathBuf> {
+        let raw = arg(args, "path").ok()?;
+        resolve_for_tool(ctx, raw, self.1.as_ref(), true).ok()
+    }
+
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let (path, content) = match arg(&args, "path")
@@ -443,6 +448,11 @@ struct Edit(ToolSpec, Option<SandboxPolicy>);
 impl Tool for Edit {
     fn spec(&self) -> &ToolSpec {
         &self.0
+    }
+
+    fn file_write_target(&self, args: &Value, ctx: &ToolCtx) -> Option<PathBuf> {
+        let raw = arg(args, "path").ok()?;
+        resolve_for_tool(ctx, raw, self.1.as_ref(), true).ok()
     }
 
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {

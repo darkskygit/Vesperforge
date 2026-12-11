@@ -1,0 +1,1115 @@
+//! Contracts for workspace layout, file rollback and draft ordering.
+
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rusqlite::{Connection, params};
+use serde_json::json;
+use tempfile::TempDir;
+use vf_harness::builtin::{self, guard::PermissionMode};
+use vf_harness::ext::{BoxFuture, Registry};
+use vf_harness::front::web::router;
+use vf_harness::kernel::lock::ProcLock;
+use vf_harness::kernel::model::{
+    Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq, Usage,
+};
+use vf_harness::kernel::{Ack, Cursor, HostInjection, KernelConfig, SessionKernel, db};
+use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
+use vf_harness_proto::layout::{BuiltinStageLayout, StageLayoutRef};
+use vf_harness_proto::rollback::*;
+use vf_harness_proto::tree::{NodeKind, OpId, SessionAddr};
+
+struct Script;
+
+impl Model for Script {
+    fn family(&self) -> &str {
+        "script"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest,
+        sink: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async move {
+            if let Some(Message::User { text, .. }) = request.messages.last()
+                && let Some((tool, path)) = text.split_once(' ')
+                && matches!(tool, "write" | "edit")
+            {
+                let args = if tool == "write" {
+                    json!({"path": path, "content": "agent\n"})
+                } else {
+                    json!({"path": path, "old": "agent", "new": "edited"})
+                };
+                return Ok(ModelTurn {
+                    tool_calls: vec![ToolCallReq {
+                        call_id: format!("{tool}-{path}"),
+                        name: tool.to_owned(),
+                        args,
+                        thought: None,
+                    }],
+                    ..ModelTurn::default()
+                });
+            }
+            sink(Delta::Reasoning("think".into()));
+            sink(Delta::Text("answer".into()));
+            Ok(ModelTurn {
+                reasoning: "think".into(),
+                text: "answer".into(),
+                usage: Usage {
+                    input: Some(12),
+                    output: Some(5),
+                    ..Usage::default()
+                },
+                ..ModelTurn::default()
+            })
+        })
+    }
+}
+
+struct Fixture {
+    data: TempDir,
+    root: PathBuf,
+    kernel: SessionKernel,
+    addr: SessionAddr,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().canonicalize().unwrap().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: data.path().to_path_buf(),
+            model: Arc::new(Script),
+            registry: Arc::new(Registry::new(builtin::core_contributions(
+                PermissionMode::FullAccess,
+            ))),
+        })
+        .unwrap();
+        let addr = kernel
+            .open(root.clone(), HostInjection::default())
+            .await
+            .unwrap();
+        Self {
+            data,
+            root,
+            kernel,
+            addr,
+        }
+    }
+
+    fn conn(&self) -> Connection {
+        db::open(&self.data.path().join("harness.sqlite")).unwrap()
+    }
+
+    fn preflight(&self) -> FileRollbackPlan {
+        let tip = self.kernel.snapshot(&self.addr).unwrap().head.unwrap();
+        self.kernel
+            .rollback_preflight(&self.addr, FileRollbackPreflight { anchor: None, tip })
+            .unwrap()
+    }
+
+    async fn settled(&self, ack: &Ack) {
+        self.wait_for_record(ack.node.unwrap(), Cursor::After(ack.seq.unwrap()))
+            .await;
+    }
+
+    async fn wait_for_record(&self, node: i64, cursor: Cursor) {
+        let mut events = self.kernel.subscribe(&self.addr, cursor).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.next().await {
+                if matches!(event.ev, ServerEvent::FileRollbackSettled { node_id, .. } if node_id == node) {
+                    return;
+                }
+            }
+            panic!("rollback stream closed before settlement");
+        }).await.unwrap();
+    }
+
+    fn session_id(&self, addr: &SessionAddr) -> i64 {
+        self.conn()
+            .query_row(
+                "SELECT id FROM session WHERE uid = ?1",
+                [&addr.session],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn image(&self, bytes: Option<&str>) -> (Option<String>, String) {
+        let Some(bytes) = bytes else {
+            return (None, json!("Missing").to_string());
+        };
+        let hash = self
+            .kernel
+            .blobs()
+            .put(bytes.as_bytes(), "application/octet-stream")
+            .unwrap();
+        let raw = json!({"Present": {"hash": hash, "bytes": bytes.len(), "lines": bytes.lines().count()}});
+        (Some(hash), raw.to_string())
+    }
+
+    fn seed_call(&self, files: &[(&str, Option<&str>, Option<&str>)]) -> i64 {
+        let images: Vec<_> = files
+            .iter()
+            .map(|(path, before, after)| (*path, self.image(*before), self.image(*after)))
+            .collect();
+        let conn = self.conn();
+        let session = self.session_id(&self.addr);
+        let branch = self.kernel.snapshot(&self.addr).unwrap();
+        conn.execute(
+            "INSERT INTO node (session_id, parent_id, kind, call_id, meta_json, created_ms)
+             VALUES (?1, ?2, 'tool_call', 'fixture-call', '{\"tool\":\"write\"}', 1)",
+            params![session, branch.head],
+        )
+        .unwrap();
+        let call = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms)
+             VALUES (?1, 'main', ?2, 1, ?3, 'done', 1)",
+            params![session, self.kernel.owner(), call],
+        ).unwrap();
+        let run = conn.last_insert_rowid();
+        conn.execute("INSERT INTO exec (call_node_id, run_id, class, state) VALUES (?1, ?2, 'fs_write', 'done')", params![call, run]).unwrap();
+        for (path, (before_hash, before), (after_hash, after)) in images {
+            conn.execute(
+                "INSERT INTO fs_write_file VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![call, path, before_hash, after_hash, before, after],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE branch SET head_node_id = ?1, rev = rev + 1 WHERE session_id = ?2",
+            params![call, session],
+        )
+        .unwrap();
+        call
+    }
+}
+
+fn prompt(addr: &SessionAddr, op: &str, text: &str) -> KernelCommand {
+    KernelCommand::Prompt {
+        addr: addr.clone(),
+        op: OpId(op.into()),
+        content: vec![ContentPart::Text { text: text.into() }],
+        expected_head: None,
+        turn_key: None,
+    }
+}
+
+fn apply(addr: &SessionAddr, plan: &FileRollbackPlan, op: &str, paths: &[&str]) -> KernelCommand {
+    KernelCommand::FileRollback {
+        addr: addr.clone(),
+        op: OpId(op.into()),
+        plan_id: plan.plan_id.clone(),
+        plan_fp: plan.plan_fp.clone(),
+        choices: paths
+            .iter()
+            .map(|path| FileRollbackSelection {
+                path: (*path).to_owned(),
+                choice: FileRollbackChoice::RestoreBefore,
+            })
+            .collect(),
+    }
+}
+
+async fn turn(fixture: &Fixture, op: &str, text: &str) -> (Option<i64>, String, String) {
+    let snapshot = fixture.kernel.snapshot(&fixture.addr).unwrap();
+    let mut stream = fixture
+        .kernel
+        .subscribe(&fixture.addr, Cursor::After(snapshot.last_seq))
+        .unwrap();
+    fixture
+        .kernel
+        .dispatch(prompt(&fixture.addr, op, text))
+        .await
+        .unwrap();
+    let (reasoning, answer) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut reasoning = String::new();
+        let mut answer = String::new();
+        while let Some(env) = stream.next().await {
+            match env.ev {
+                ServerEvent::ReasoningDelta { delta, .. } => reasoning.push_str(&delta),
+                ServerEvent::TokenDelta { delta, .. } => answer.push_str(&delta),
+                ServerEvent::NodeCommitted { node, .. } if node.kind == NodeKind::Reasoning => {
+                    reasoning = node.body
+                }
+                ServerEvent::NodeCommitted { node, .. } if node.kind == NodeKind::Assistant => {
+                    answer = node.body
+                }
+                ServerEvent::RunState {
+                    phase: RunPhase::Done,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        (reasoning, answer)
+    })
+    .await
+    .unwrap();
+    (snapshot.head, reasoning, answer)
+}
+
+#[test]
+fn migrates_old_node_table_without_cascading_dependents() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = db::open(&dir.path().join("harness.sqlite")).unwrap();
+    let old = db::SCHEMA.replace(", 'file_rollback'", "");
+    let (first, rest) = old
+        .split_once("CREATE TABLE IF NOT EXISTS fs_write_file")
+        .unwrap();
+    let (_, tail) = rest
+        .split_once("CREATE TABLE IF NOT EXISTS plugin_state_patch")
+        .unwrap();
+    conn.execute_batch(&format!(
+        "{first}CREATE TABLE IF NOT EXISTS plugin_state_patch{tail}"
+    ))
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (1, 'old', '/workspace', 1);
+         INSERT INTO generation (id, session_id, registry_rev, provider, protocol, model) VALUES (1, 1, 0, 'p', 'p', 'm');
+         INSERT INTO node (id, session_id, gen_id, kind, call_id, body, meta_json, created_ms)
+            VALUES (4, 1, 1, 'tool_call', 'call', 'args', '{}', 2);
+         INSERT INTO node (id, session_id, parent_id, gen_id, kind, call_node_id, call_id, body, created_ms)
+            VALUES (7, 1, 4, 1, 'tool_result', 4, 'call', 'result', 3);
+         INSERT INTO branch VALUES (1, 'main', 'Main', 7, 2, 3);
+         INSERT INTO run (id, session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms)
+            VALUES (1, 1, 'main', 'prior', 1, 7, 'done', 3);
+         INSERT INTO exec (call_node_id, run_id, class, state, final_args_json) VALUES (4, 1, 'fs_write', 'done', '{}');
+         INSERT INTO node_blob VALUES (4, 'attachment:0', X'1234', X'5678', 'text/plain', 1);
+         INSERT INTO provider_opaque VALUES (4, 'p', X'00');
+         INSERT INTO plugin_state_patch VALUES (4, 'p', 'key', 'true');",
+    ).unwrap();
+    db::ensure_schema(&mut conn).unwrap();
+    db::ensure_schema(&mut conn).unwrap();
+    let result: (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT head_node_id FROM branch), (SELECT call_node_id FROM exec),
+                (SELECT node_id FROM node_blob), (SELECT node_id FROM provider_opaque),
+                (SELECT node_id FROM plugin_state_patch)",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(result, (7, 4, 4, 4, 4));
+    let violations: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(violations, 0);
+    let fk: i64 = conn
+        .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+        .unwrap();
+    assert_eq!(fk, 1);
+    conn.execute("INSERT INTO node (session_id, parent_id, kind, created_ms) VALUES (1, 7, 'file_rollback', 4)", []).unwrap();
+}
+
+#[tokio::test]
+async fn builtin_file_images_support_diff_apply_undo_and_garbage_collection() {
+    let mut f = Fixture::new().await;
+    let alias = f.data.path().join("workspace-link");
+    symlink(&f.root, &alias).unwrap();
+    f.addr = f
+        .kernel
+        .open(alias.clone(), HostInjection::default())
+        .await
+        .unwrap();
+    let stored: String = f
+        .conn()
+        .query_row(
+            "SELECT workspace_root FROM session WHERE uid = ?1",
+            [&f.addr.session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, alias.to_str().unwrap());
+    fs::write(f.root.join("old.txt"), "original\n").unwrap();
+    turn(&f, "write-old", "write old.txt").await;
+    turn(&f, "edit-old", "edit old.txt").await;
+    turn(&f, "write-new", "write new.txt").await;
+    let plan = f.preflight();
+    assert_eq!(plan.files.len(), 2);
+    let old = &plan.files[1];
+    assert_eq!(old.path, "old.txt");
+    assert_eq!(old.call_node_ids.len(), 2);
+    assert_eq!(old.status, FileRollbackStatus::Clean);
+    assert_eq!(plan.files[0].change, FileRollbackChange::Added);
+    assert_eq!(old.before.as_ref().unwrap().lines, Some(1));
+    let diff = f
+        .kernel
+        .rollback_diff(
+            &f.addr,
+            FileRollbackDiffRequest {
+                plan: plan.plan_id.clone(),
+                path: old.path.clone(),
+                from: FileRollbackVersion::Current,
+                to: FileRollbackVersion::Before,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        diff,
+        FileRollbackDiff::Lines {
+            lines: vec![
+                FileRollbackDiffLine::Del {
+                    old_ln: 1,
+                    text: "edited".into()
+                },
+                FileRollbackDiffLine::Add {
+                    new_ln: 1,
+                    text: "original".into()
+                },
+            ]
+        }
+    );
+    let command = apply(&f.addr, &plan, "restore", &["old.txt", "new.txt"]);
+    let first = f.kernel.dispatch(command.clone()).await.unwrap();
+    let result: FileRollbackResult = serde_json::from_value(first.result.clone().unwrap()).unwrap();
+    assert_eq!(
+        f.kernel.dispatch(command).await.unwrap().result,
+        first.result
+    );
+    f.settled(&first).await;
+    assert_eq!(
+        fs::read_to_string(f.root.join("old.txt")).unwrap(),
+        "original\n"
+    );
+    assert!(!f.root.join("new.txt").exists());
+    let rows = f.kernel.snapshot(&f.addr).unwrap().file_rollback_files;
+    assert_eq!(
+        rows.iter().map(|row| row.outcome).collect::<Vec<_>>(),
+        vec![
+            Some(FileRollbackOutcome::Deleted),
+            Some(FileRollbackOutcome::Restored),
+        ]
+    );
+    let unreachable = f.kernel.blobs().put(b"unreferenced", "text/plain").unwrap();
+    f.conn()
+        .execute("UPDATE upload_pin SET expires_ms = 0", [])
+        .unwrap();
+    let report = f.kernel.blobs().collect_garbage().unwrap();
+    assert!(report.deleted_recipes > 0);
+    assert!(f.kernel.blobs().get(&unreachable).unwrap().is_none());
+    for hash in [
+        old.before.as_ref().unwrap().hash.as_str(),
+        old.after.as_ref().unwrap().hash.as_str(),
+        rows[0].saved_blob_hash.as_deref().unwrap(),
+    ] {
+        assert!(f.kernel.blobs().get(hash).unwrap().is_some());
+    }
+    let undo = f
+        .kernel
+        .rollback_undo_preflight(
+            &f.addr,
+            FileRollbackUndoPreflight {
+                record: result.record_node_id,
+            },
+        )
+        .unwrap();
+    assert!(
+        undo.files
+            .iter()
+            .all(|file| file.status == FileRollbackStatus::Clean)
+    );
+    let ack = f
+        .kernel
+        .dispatch(apply(&f.addr, &undo, "undo", &["old.txt", "new.txt"]))
+        .await
+        .unwrap();
+    f.settled(&ack).await;
+    assert_eq!(
+        fs::read_to_string(f.root.join("old.txt")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("new.txt")).unwrap(),
+        "agent\n"
+    );
+}
+
+#[tokio::test]
+async fn rollback_rebuilds_missing_parents_and_marks_removed_added_files_stale() {
+    let f = Fixture::new().await;
+    let deleted = "source/nested/deleted.txt";
+    let added = "output/nested/added.txt";
+    let existing = "private.txt";
+    fs::create_dir_all(f.root.join("output/nested")).unwrap();
+    fs::write(f.root.join(added), "agent").unwrap();
+    fs::write(f.root.join(existing), "agent").unwrap();
+    fs::set_permissions(f.root.join(existing), fs::Permissions::from_mode(0o600)).unwrap();
+    f.seed_call(&[
+        (deleted, Some("original"), None),
+        (added, None, Some("agent")),
+        (existing, Some("private"), Some("agent")),
+    ]);
+    assert!(!f.root.join("source").exists());
+    let plan = f.preflight();
+    assert_eq!(plan.files.len(), 3);
+    assert!(
+        plan.files
+            .iter()
+            .all(|file| file.status == FileRollbackStatus::Clean)
+    );
+    fs::remove_dir_all(f.root.join("output")).unwrap();
+    let ack = f
+        .kernel
+        .dispatch(apply(
+            &f.addr,
+            &plan,
+            "restore",
+            &[deleted, added, existing],
+        ))
+        .await
+        .unwrap();
+    f.settled(&ack).await;
+    assert_eq!(
+        fs::read_to_string(f.root.join(deleted)).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        fs::metadata(f.root.join(deleted))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join(existing)).unwrap(),
+        "private"
+    );
+    assert_eq!(
+        fs::metadata(f.root.join(existing))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(!f.root.join("output").exists());
+    let rows = f.kernel.snapshot(&f.addr).unwrap().file_rollback_files;
+    for (path, outcome) in [
+        (deleted, FileRollbackOutcome::Recreated),
+        (added, FileRollbackOutcome::Stale),
+        (existing, FileRollbackOutcome::Restored),
+    ] {
+        let row = rows.iter().find(|row| row.path == path).unwrap();
+        assert_eq!(row.outcome, Some(outcome));
+        assert!(row.error.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_second_rollback_accounts_for_the_first_settled_restore() {
+    let f = Fixture::new().await;
+    fs::write(f.root.join("file"), "first").unwrap();
+    let call = f.seed_call(&[("file", Some("original"), Some("first"))]);
+    let first = f.preflight();
+    let ack = f
+        .kernel
+        .dispatch(apply(&f.addr, &first, "first", &["file"]))
+        .await
+        .unwrap();
+    f.settled(&ack).await;
+    assert_eq!(fs::read_to_string(f.root.join("file")).unwrap(), "original");
+
+    let record = ack.node.unwrap();
+    let record_only = f
+        .kernel
+        .rollback_preflight(
+            &f.addr,
+            FileRollbackPreflight {
+                anchor: Some(call),
+                tip: record,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        record_only.blocked,
+        Some(FileRollbackBlocked::NoTrackedFiles)
+    );
+    assert!(record_only.files.is_empty());
+
+    fs::write(f.root.join("file"), "second").unwrap();
+    let next_call = f.seed_call(&[("file", Some("original"), Some("second"))]);
+    let second = f.preflight();
+    assert_eq!(second.files[0].status, FileRollbackStatus::Clean);
+    assert_eq!(second.files[0].call_node_ids, [call, next_call]);
+    let ack = f
+        .kernel
+        .dispatch(apply(&f.addr, &second, "second", &["file"]))
+        .await
+        .unwrap();
+    f.settled(&ack).await;
+    assert_eq!(fs::read_to_string(f.root.join("file")).unwrap(), "original");
+}
+
+#[tokio::test]
+async fn a_failed_edit_without_a_file_change_is_not_reported_as_untracked() {
+    let f = Fixture::new().await;
+    fs::write(f.root.join("file"), "original").unwrap();
+    turn(&f, "edit", "edit file").await;
+    assert_eq!(fs::read_to_string(f.root.join("file")).unwrap(), "original");
+    let snapshot = f.kernel.snapshot(&f.addr).unwrap();
+    assert!(snapshot.nodes.iter().any(|node| {
+        node.kind == NodeKind::ToolResult
+            && node
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta["is_error"].as_bool() == Some(true))
+    }));
+    let plan = f.preflight();
+    assert_eq!(plan.blocked, Some(FileRollbackBlocked::NoTrackedFiles));
+    assert!(plan.untracked.is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_lists_protocol_branches_with_main_first() {
+    let f = Fixture::new().await;
+    let at = f.seed_call(&[]);
+    let fork = f
+        .kernel
+        .dispatch(KernelCommand::Fork {
+            addr: f.addr.clone(),
+            op: OpId("fork".into()),
+            at,
+            name: "Review".to_owned(),
+        })
+        .await
+        .unwrap();
+    let branches: Vec<vf_harness_proto::tree::Branch> =
+        f.kernel.snapshot(&f.addr).unwrap().branches;
+    assert_eq!(
+        branches
+            .iter()
+            .map(|branch| branch.id.as_str())
+            .collect::<Vec<_>>(),
+        ["main", fork.branch.as_deref().unwrap()]
+    );
+    assert!(
+        branches
+            .iter()
+            .all(|branch| branch.session_uid == f.addr.session && branch.head_node_id == Some(at))
+    );
+    assert_eq!(branches[1].name, "Review");
+}
+
+#[tokio::test]
+async fn classifies_conflicts_and_protects_locked_or_stale_files() {
+    let f = Fixture::new().await;
+    f.seed_call(&[
+        ("after", Some("old"), Some("agent")),
+        ("between", Some("old"), Some("agent")),
+        ("recreated", Some("old"), None),
+        ("removed", Some("old"), Some("agent")),
+        ("matching", Some("old"), Some("agent")),
+        ("stale", Some("old"), Some("agent")),
+    ]);
+    let second_call = f.seed_call(&[
+        ("between", Some("outside"), Some("latest")),
+        ("uncaptured", Some("old"), Some("agent")),
+    ]);
+    f.conn()
+        .execute(
+            "UPDATE fs_write_file SET before_blob_hash = NULL, before_json = '\"Unavailable\"'
+         WHERE call_node_id = ?1 AND file_path = 'uncaptured'",
+            [second_call],
+        )
+        .unwrap();
+    for (path, content) in [
+        ("after", "outside"),
+        ("between", "latest"),
+        ("recreated", "new again"),
+        ("matching", "old"),
+        ("stale", "agent"),
+        ("uncaptured", "agent"),
+    ] {
+        fs::write(f.root.join(path), content).unwrap();
+    }
+    let plan = f.preflight();
+    for (path, conflict) in [
+        ("after", FileRollbackConflict::EditedAfter),
+        ("between", FileRollbackConflict::EditedBetween),
+        ("recreated", FileRollbackConflict::Recreated),
+        ("removed", FileRollbackConflict::Removed),
+    ] {
+        let file = plan.files.iter().find(|file| file.path == path).unwrap();
+        assert_eq!(file.status, FileRollbackStatus::Conflict, "{path}");
+        assert_eq!(file.conflict, Some(conflict), "{path}");
+        assert_eq!(file.default_choice, Some(FileRollbackChoice::KeepCurrent));
+    }
+    for (path, status) in [
+        ("matching", FileRollbackStatus::AlreadyRestored),
+        ("uncaptured", FileRollbackStatus::NoSavedCopy),
+    ] {
+        let plan = f.preflight();
+        assert_eq!(
+            plan.files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap()
+                .status,
+            status
+        );
+        assert_eq!(
+            f.kernel
+                .dispatch(apply(&f.addr, &plan, path, &[path]))
+                .await
+                .unwrap_err()
+                .code(),
+            "plan_mismatch"
+        );
+    }
+    let plan = f.preflight();
+    fs::write(f.root.join("stale"), "changed during review").unwrap();
+    let ack = f
+        .kernel
+        .dispatch(apply(
+            &f.addr,
+            &plan,
+            "partial",
+            &["after", "stale", "recreated", "removed"],
+        ))
+        .await
+        .unwrap();
+    f.settled(&ack).await;
+    assert_eq!(fs::read_to_string(f.root.join("after")).unwrap(), "old");
+    assert_eq!(fs::read_to_string(f.root.join("recreated")).unwrap(), "old");
+    assert_eq!(fs::read_to_string(f.root.join("removed")).unwrap(), "old");
+    assert_eq!(
+        fs::read_to_string(f.root.join("stale")).unwrap(),
+        "changed during review"
+    );
+    let rows = f.kernel.snapshot(&f.addr).unwrap().file_rollback_files;
+    assert_eq!(
+        rows.iter().find(|row| row.path == "stale").unwrap().outcome,
+        Some(FileRollbackOutcome::Stale)
+    );
+    assert_eq!(
+        f.kernel
+            .dispatch(apply(&f.addr, &plan, "repeat", &["after"]))
+            .await
+            .unwrap_err()
+            .code(),
+        "plan_expired"
+    );
+}
+
+#[tokio::test]
+async fn rollback_rejects_directory_and_target_symlinks() {
+    let f = Fixture::new().await;
+    let other = tempfile::tempdir().unwrap();
+    fs::write(other.path().join("file"), "outside").unwrap();
+    fs::create_dir(f.root.join("dir")).unwrap();
+    fs::write(f.root.join("dir/file"), "agent").unwrap();
+    fs::write(f.root.join("target"), "agent").unwrap();
+    f.seed_call(&[
+        ("dir/file", Some("old"), Some("agent")),
+        ("target", Some("old"), Some("agent")),
+    ]);
+    let plan = f.preflight();
+    fs::rename(f.root.join("dir"), f.root.join("original")).unwrap();
+    symlink(other.path(), f.root.join("dir")).unwrap();
+    fs::remove_file(f.root.join("target")).unwrap();
+    symlink(other.path().join("file"), f.root.join("target")).unwrap();
+    let ack = f
+        .kernel
+        .dispatch(apply(&f.addr, &plan, "restore", &["dir/file", "target"]))
+        .await
+        .unwrap();
+    f.settled(&ack).await;
+    let rows = f.kernel.snapshot(&f.addr).unwrap().file_rollback_files;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(
+            row.outcome,
+            Some(FileRollbackOutcome::Failed),
+            "{}",
+            row.path
+        );
+        assert_eq!(row.error.as_deref(), Some("symlink"), "{}", row.path);
+    }
+    assert_eq!(
+        fs::read_to_string(other.path().join("file")).unwrap(),
+        "outside"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("original/file")).unwrap(),
+        "agent"
+    );
+}
+
+#[tokio::test]
+async fn workspace_run_and_rollback_intents_exclude_each_other_and_recover_dead_owners() {
+    let f = Fixture::new().await;
+    fs::write(f.root.join("file"), "agent").unwrap();
+    let call = f.seed_call(&[("file", Some("old"), Some("agent"))]);
+    let alias = f.data.path().join("alias");
+    symlink(&f.root, &alias).unwrap();
+    let other = f
+        .kernel
+        .open(alias, HostInjection::default())
+        .await
+        .unwrap();
+    let other_id = f.session_id(&other);
+    for state in ["running", "parked"] {
+        let plan = f.preflight();
+        f.conn()
+            .execute(
+                "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms)
+             VALUES (?1, 'main', ?2, 1, ?3, 1)",
+                params![other_id, f.kernel.owner(), state],
+            )
+            .unwrap();
+        assert_eq!(f.preflight().blocked, Some(FileRollbackBlocked::RunActive));
+        assert_eq!(
+            f.kernel
+                .dispatch(apply(&f.addr, &plan, state, &["file"]))
+                .await
+                .unwrap_err()
+                .code(),
+            "run_active"
+        );
+        f.conn()
+            .execute("DELETE FROM run WHERE session_id = ?1", [other_id])
+            .unwrap();
+    }
+    let conn = f.conn();
+    let session = f.session_id(&f.addr);
+    conn.execute(
+        "INSERT INTO node (session_id, parent_id, kind, created_ms) VALUES (?1, ?2, 'file_rollback', 1)",
+        params![session, call],
+    ).unwrap();
+    let record = conn.last_insert_rowid();
+    let locks = f.data.path().join("locks");
+    let live = ProcLock::acquire(&locks, "live-fixture").unwrap();
+    let dead = ProcLock::acquire(&locks, "dead-fixture").unwrap();
+    drop(dead);
+    for owner in ["live-fixture", "dead-fixture"] {
+        conn.execute(
+            "INSERT INTO file_rollback_file (node_id, file_path, owner, workspace_root, state, initial_outcome, updated_ms, restore_json)
+             VALUES (?1, ?2, ?2, ?3, 'intent', 'pending', 1, '\"Missing\"')",
+            params![record, owner, f.root.to_str().unwrap()],
+        ).unwrap();
+    }
+    assert_eq!(
+        f.kernel
+            .dispatch(prompt(&other, "blocked", "ordinary prompt"))
+            .await
+            .unwrap_err()
+            .code(),
+        "rollback_active"
+    );
+    f.kernel.recover_dead_runs().unwrap();
+    let state = |owner: &str| {
+        conn.query_row(
+            "SELECT state FROM file_rollback_file WHERE owner = ?1",
+            [owner],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(state("dead-fixture"), "unknown");
+    assert_eq!(state("live-fixture"), "intent");
+    drop(live);
+    f.kernel.recover_dead_runs().unwrap();
+    assert_eq!(state("live-fixture"), "unknown");
+    f.kernel
+        .dispatch(prompt(&other, "blocked", "ordinary prompt"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stage_layout_is_shared_and_recovery_validates_origin_and_nonce() {
+    let f = Fixture::new().await;
+    let plugin = f.root.join(".vf/plugins/layouts");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(plugin.join("plugin.toml"), r#"
+id = "repo.layouts"
+version = "1.0"
+capabilities = ["L0"]
+
+[[view]]
+id = "review"
+title = "Review workspace"
+spec = { slot = { slot = "stage_main" }, root = { kind = "col", children = [{ kind = "host", widget = "transcript" }, { kind = "host", widget = "composer" }] } }
+
+[[view]]
+id = "board"
+title = "Work board"
+spec = { slot = { slot = "stage_main" }, root = { kind = "text", value = "Board" } }
+"#).unwrap();
+    f.kernel.refresh_workspace_plugins(&f.addr).await.unwrap();
+    let plugin_snapshot = f.kernel.snapshot(&f.addr).unwrap().plugins.remove(0);
+    let hash = plugin_snapshot["content_hash"].as_str().unwrap();
+    let views: Vec<vf_harness_proto::view::PluginView> =
+        serde_json::from_value(plugin_snapshot["views"].clone()).unwrap();
+    assert_eq!(views[0].id, "review");
+    assert_eq!(views[0].title, "Review workspace");
+    let layout = |template_id: &str, content_hash: &str| StageLayoutRef::Plugin {
+        template_id: template_id.to_owned(),
+        plugin_id: "repo.layouts".to_owned(),
+        content_hash: content_hash.to_owned(),
+    };
+    let set = |op: &str, layout| KernelCommand::SetStageLayout {
+        addr: f.addr.clone(),
+        op: OpId(op.into()),
+        layout,
+    };
+    assert_eq!(
+        f.kernel
+            .dispatch(set("missing", layout("review", "wrong")))
+            .await
+            .unwrap_err()
+            .code(),
+        "layout_unknown"
+    );
+    assert_eq!(
+        f.kernel
+            .dispatch(set("ineligible", layout("board", hash)))
+            .await
+            .unwrap_err()
+            .code(),
+        "layout_ineligible"
+    );
+    let alias = f.data.path().join("alias");
+    symlink(&f.root, &alias).unwrap();
+    let other = f
+        .kernel
+        .open(alias, HostInjection::default())
+        .await
+        .unwrap();
+    let mut events = f.kernel.subscribe(&other, Cursor::Live).unwrap();
+    let saved = layout("review", hash);
+    let first = f
+        .kernel
+        .dispatch(set("review", saved.clone()))
+        .await
+        .unwrap();
+    assert_eq!(first.result, Some(json!(saved)));
+    assert_eq!(
+        f.kernel
+            .dispatch(set("review", saved.clone()))
+            .await
+            .unwrap()
+            .result,
+        first.result
+    );
+    assert_eq!(f.kernel.snapshot(&other).unwrap().stage_layout, saved);
+    let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(event.ev, ServerEvent::DocPatch { scope, key: Some(key), .. } if scope == "stage_layout" && key == "saved")
+    );
+
+    let (base, client) = serve(f.kernel.clone()).await;
+    let listing = client
+        .get(format!("{base}/recovery"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(listing.contains("Review workspace") && listing.contains("repo.layouts"));
+    assert!(!listing.contains("<script") && !listing.contains(".wasm"));
+    let read_form = |field: &str| {
+        listing
+            .split_once(&format!("name=\"{field}\" value=\""))
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+    };
+    let fields = format!(
+        "row_id={}&nonce={}",
+        read_form("row_id"),
+        read_form("nonce")
+    );
+    let reset = || {
+        client
+            .post(format!("{base}/recovery/stage-layout/reset"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(fields.clone())
+    };
+    assert_eq!(
+        reset()
+            .header("sec-fetch-site", "cross-site")
+            .header("origin", &base)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        reset()
+            .header("origin", "http://elsewhere.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let response = reset().header("origin", &base).send().await.unwrap();
+    assert_eq!(response.status(), 303);
+    assert_eq!(response.headers()["location"], "/recovery");
+    assert_eq!(
+        reset()
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        f.kernel.snapshot(&other).unwrap().stage_layout,
+        StageLayoutRef::default()
+    );
+    assert_eq!(
+        f.kernel
+            .dispatch(set("review", saved))
+            .await
+            .unwrap()
+            .result,
+        first.result
+    );
+}
+
+async fn serve(kernel: SessionKernel) -> (String, reqwest::Client) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router(kernel)).await.unwrap() });
+    (
+        base,
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+    )
+}
+
+async fn response_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> T {
+    let body = response.error_for_status().unwrap().text().await.unwrap();
+    serde_json::from_str(&body).unwrap()
+}
+
+#[tokio::test]
+async fn rollback_http_queries_do_not_write_and_commands_return_protocol_results() {
+    let f = Fixture::new().await;
+    fs::write(f.root.join("file"), "agent").unwrap();
+    let tip = f.seed_call(&[("file", Some("old"), Some("agent"))]);
+    let (base, client) = serve(f.kernel.clone()).await;
+    let root = format!(
+        "{base}/v1/sessions/{}/branches/main/rollback",
+        f.addr.session
+    );
+    let counts = || {
+        f.conn()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM change_log), (SELECT COUNT(*) FROM op_receipt)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+    };
+    let previous = counts();
+    let plan: FileRollbackPlan = response_json(
+        client
+            .get(format!("{root}/preflight?tip={tip}"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let diff: FileRollbackDiff = response_json(
+        client
+            .get(format!(
+                "{root}/diff?plan={}&path=file&from=current&to=before",
+                plan.plan_id
+            ))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(matches!(diff, FileRollbackDiff::Lines { lines } if lines.len() == 2));
+    assert_eq!(counts(), previous);
+    let post = |command: KernelCommand| {
+        client
+            .post(format!("{base}/v1/commands"))
+            .header("content-type", "application/json")
+            .body(serde_json::to_string(&command).unwrap())
+    };
+    let command = apply(&f.addr, &plan, "restore", &["file"]);
+    let result: FileRollbackResult =
+        response_json(post(command.clone()).send().await.unwrap()).await;
+    let retry: FileRollbackResult = response_json(post(command).send().await.unwrap()).await;
+    assert_eq!(retry, result);
+    f.wait_for_record(result.record_node_id, Cursor::After(0))
+        .await;
+    let previous = counts();
+    let undo: FileRollbackPlan = response_json(
+        client
+            .get(format!(
+                "{root}/undo-preflight?record={}",
+                result.record_node_id
+            ))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(undo.files[0].status, FileRollbackStatus::Clean);
+    assert_eq!(counts(), previous);
+    let layout = StageLayoutRef::Builtin {
+        template_id: BuiltinStageLayout::Focused,
+    };
+    let saved: StageLayoutRef = response_json(
+        post(KernelCommand::SetStageLayout {
+            addr: f.addr.clone(),
+            op: OpId("layout".into()),
+            layout: layout.clone(),
+        })
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(layout, saved);
+}
+
+#[tokio::test]
+async fn fast_turns_never_append_deltas_after_the_committed_text() {
+    let f = Fixture::new().await;
+    assert!(f.kernel.snapshot(&f.addr).unwrap().usage.is_none());
+    for n in 0..32 {
+        let (_, reasoning, answer) = turn(&f, &format!("round-{n}"), "ordinary prompt").await;
+        assert_eq!(reasoning, "think");
+        assert_eq!(answer, "answer");
+    }
+    let usage = f.kernel.snapshot(&f.addr).unwrap().usage.unwrap();
+    assert_eq!(usage.used, 17);
+    assert!(usage.size.is_none());
+}
