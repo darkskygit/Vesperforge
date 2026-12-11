@@ -1,6 +1,6 @@
 [package]
 name = "vf-serve"
-version = "0.0.31"
+version = "0.0.32"
 edition = "2024"
 rust-version = "1.92"
 description = "HTTP/SSE, WebSocket Responses API, and SQLite state daemon for Vesperforge"
