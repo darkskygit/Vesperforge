@@ -476,8 +476,7 @@ impl TextCore {
 /// Sampling, constrained decoding, tool-call parsing and event streaming of one request.
 struct LaneCore {
     spec: SamplingSpec,
-    /// Sampled or constrained: the lane decodes alone through the sampling readout (no MTP
-    /// pair, no shared batch row). Greedy unconstrained lanes keep every fast path.
+    /// Sampled or constrained lanes use the sampling readout and skip greedy MTP.
     special: bool,
     grammar: Option<Arc<Grammar>>,
     constraint: Option<Constraint>,
@@ -494,6 +493,10 @@ struct LaneCore {
 }
 
 impl LaneCore {
+    fn supports_dflash2(&self) -> bool {
+        self.grammar.is_none() && self.spec.supports_dflash2()
+    }
+
     /// Restart the per-token state and replay `ids` through it without emitting.
     fn restart(&mut self, chat: &Chat, ids: &[u32]) -> Result<(), (&'static str, String)> {
         self.constraint = self.grammar.clone().map(Constraint::new);
@@ -576,6 +579,14 @@ struct BatchSnapshot {
 }
 
 impl Lane<'_> {
+    fn can_decode_dflash2(&self, observe_margins: bool) -> bool {
+        !observe_margins
+            && self.generation.limit - self.generation.ids.len() >= 2
+            && self.session.context_left() >= 2
+            && self.plan.allows_dflash2(self.session.model().kind())
+            && self.session.dflash2_active()
+    }
+
     fn capture_snapshot(&mut self) -> Result<(), TextError> {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.capture.write_boundary(&mut self.session, &snapshot.prompt, snapshot.ragged)?;
@@ -702,9 +713,14 @@ fn plan_for_batch_lane(plan: Plan, use_external_draft: bool) -> Plan {
 }
 
 fn external_draft_plan(
-    mode: PrecisionMode, kind: precision::ModelKind, context: usize, width: usize, override_set: bool, plan: Plan,
+    mode: PrecisionMode,
+    kind: precision::ModelKind,
+    context: usize,
+    width: usize,
+    prefer_wide: bool,
+    plan: Plan,
 ) -> Result<(Plan, bool), (&'static str, String)> {
-    if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast) && plan.is_exact() && !override_set {
+    if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast) && plan.is_exact() && prefer_wide {
         let wide = precision::try_resolve(mode, kind, context, width).map_err(|err| ("precision_plan", err))?;
         if !wide.for_decode().is_exact() {
             return Ok((wide, false));
@@ -826,11 +842,20 @@ fn admit<'model>(
     let mut session = model
         .session(context)
         .map_err(|err| ("context_limit", err.to_string()))?;
-    let (plan, use_external_draft) = if model.dflash2_loaded() && !special {
-        external_draft_plan(mode, model.kind(), context, max_width,
-                            precision::candidate_plan_override().map_err(|err| ("precision_plan", err))?.is_some(),
-                            precision::try_resolve_for_draft(mode, model.kind(), context, max_width, true)
-                                .map_err(|err| ("precision_plan", err))?)?
+    let (plan, use_external_draft) = if model.dflash2_loaded() && lane_core.supports_dflash2() {
+        // Only greedy lanes can use the certified wide decode group.
+        let override_set = precision::candidate_plan_override()
+            .map_err(|err| ("precision_plan", err))?
+            .is_some();
+        external_draft_plan(
+            mode,
+            model.kind(),
+            context,
+            max_width,
+            !special && !override_set,
+            precision::try_resolve_for_draft(mode, model.kind(), context, max_width, true)
+                .map_err(|err| ("precision_plan", err))?,
+        )?
     } else {
         (text_engine::lane_plan(model.kind(), model.mtp_loaded() || model.dflash2_loaded(), mode, context, max_width), false)
     };
@@ -1655,13 +1680,14 @@ fn decode_tick<'model>(
         .enumerate()
         .filter_map(|(slot, lane)| {
             let lane = lane.as_ref()?;
-            (!lane.generation.ids.is_empty()).then_some((slot, lane.plan, lane.core.special))
+            let sampled_single = lane.core.special && !lane.can_decode_dflash2(run.observe_margins);
+            (!lane.generation.ids.is_empty()).then_some((slot, lane.plan, sampled_single))
         })
         .collect();
     let Some((plan, sampled, mut ready)) = select_decode_tick_slots(&active, &mut run.rotation) else {
         return Ok(false);
     };
-    // Sampled and constrained lanes read one row each through the sampling readout.
+    // Sampled lanes without external drafting and grammar lanes read one row each.
     for slot in sampled {
         decode_sampled(slots, slot, run)?;
     }
@@ -1670,8 +1696,7 @@ fn decode_tick<'model>(
         let mut dflash = Vec::new();
         for slot in ready {
             let lane = slots[slot].as_ref().expect("ready slot");
-            let remaining = lane.generation.limit - lane.generation.ids.len();
-            if remaining >= 2 && lane.session.dflash2_active() {
+            if lane.can_decode_dflash2(run.observe_margins) {
                 dflash.push(slot);
             } else {
                 plain.push(slot);
@@ -1768,7 +1793,7 @@ fn decode_dflash2_qwen27_batch<'model>(
         let token = *lane.generation.ids.last().expect("decode input token");
         let remaining = lane.generation.limit - lane.generation.ids.len();
         batch_slots.push(slot);
-        inputs.push((&mut lane.session, token, remaining));
+        inputs.push((&mut lane.session, token, remaining, &lane.core.spec));
     }
     let width = inputs.len();
     if width == 0 {
@@ -1828,7 +1853,9 @@ fn decode_dflash2_step<'model>(
     let previous_verify_steps = (!lane.warmup && !lane.plan.is_exact())
         .then(|| lane.session.dflash2_stats().verify_steps);
     let start = Instant::now();
-    let result = lane.session.dflash2_verify_step(token, remaining);
+    let result = lane
+        .session
+        .dflash2_verify_step(token, remaining, &lane.core.spec);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     let ready_at = finished - run.started;
@@ -2218,7 +2245,7 @@ fn arm_dflash2_after_prefill<'model>(
         lane.session.dflash2_active() && lane.generation.limit - lane.generation.ids.len() >= 2
     });
     if needs_propose && let Some(lane) = slots[slot].as_mut()
-        && let Err(err) = lane.session.dflash2_propose(seed)
+        && let Err(err) = lane.session.dflash2_propose(seed, &lane.core.spec)
     {
         let lane = slots[slot].take().expect("prefilling slot");
         let line_no = lane.line_no;
@@ -2904,14 +2931,18 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                             run.next_admit_seq, (requested, mode), options.streams, think,
                             options.context_length, snapshot_scope.as_ref().map(|(scope, weights)| (scope, *weights))) {
                     Ok(lane) => {
-                        let draft_yielded = model.dflash2_loaded() && !lane.session.dflash2_active() && !lane.core.special;
+                        let draft_yielded = model.dflash2_loaded()
+                            && !lane.session.dflash2_active()
+                            && lane.core.supports_dflash2();
                         if !options.quiet && draft_yielded && !run.noted_wide_draft {
                             eprintln!("vesperforge: note: using certified wide decode instead of --draft-model");
                             run.noted_wide_draft = true;
                         }
                         if !options.quiet && !run.noted_lane_draft_disabled {
-                            if model.dflash2_loaded() && lane.core.special {
-                                eprintln!("vesperforge: note: disabled greedy DFlash2 drafting for sampled or constrained batch lane");
+                            if model.dflash2_loaded() && !lane.core.supports_dflash2() {
+                                eprintln!(
+                                    "vesperforge: note: disabled DFlash2 drafting for constrained batch lane"
+                                );
                                 run.noted_lane_draft_disabled = true;
                             } else if model.mtp_loaded()
                                 && ((matches!(
@@ -3404,6 +3435,59 @@ mod tests {
     }
 
     #[test]
+    fn sampled_batch_dflash2_requires_an_unconstrained_lane_and_a_verify_step() {
+        let spec = SamplingSpec {
+            temperature: 0.9,
+            ..SamplingSpec::default()
+        };
+        let mut core = LaneCore {
+            spec,
+            special: true,
+            grammar: None,
+            constraint: None,
+            parser_cfg: None,
+            parser: None,
+            detok: Detok::default(),
+            stream: false,
+            emitter: EventEmitter::new(EventCreditBudget::default()),
+            sealed: false,
+            outbox: Vec::new(),
+            stop_token: None,
+        };
+        assert!(core.supports_dflash2());
+        let vocab = Arc::new(Vocabulary::new(vec![Some(b"{}".to_vec()), None]));
+        let grammar = Grammar::compile(
+            &GrammarSpec::Json {
+                schema: None,
+                strict: true,
+            },
+            None,
+            vocab,
+            &[1],
+        )
+        .unwrap();
+        core.grammar = Some(Arc::new(grammar));
+        assert!(!core.supports_dflash2());
+
+        let kind = precision::ModelKind::Qwen27;
+        assert_eq!(
+            external_draft_plan(PrecisionMode::Auto, kind, 8192, 4, false, Plan::EXACT).unwrap(),
+            (Plan::EXACT, true)
+        );
+        let mut stats = Stats::default();
+        stats.record_dflash2(Some(DFlash2Stats::default()), 0, &[5], true);
+        assert!(!stats.dflash2_sampling_active);
+        let verified = DFlash2Stats {
+            verify_steps: 1,
+            ..DFlash2Stats::default()
+        };
+        stats.record_dflash2(Some(verified), 1, &[6], false);
+        assert!(!stats.dflash2_sampling_active);
+        stats.record_dflash2(Some(verified), 2, &[7], true);
+        assert!(stats.dflash2_sampling_active);
+    }
+
+    #[test]
     fn qwen27_draft_yields_to_certified_width_without_an_override() {
         let kind = precision::ModelKind::Qwen27;
         let qmm = Plan::C_QWEN_DFLASH_QMM;
@@ -3418,8 +3502,13 @@ mod tests {
                 (PrecisionMode::Exact, None, Plan::EXACT, (Plan::EXACT, true)),
                 (PrecisionMode::Exact, Some("0x80"), Plan::EXACT, (Plan::EXACT, true)),
             ] {
-                let override_set = precision::parse_candidate_plan_override(raw).unwrap().is_some();
-                assert_eq!(external_draft_plan(mode, kind, 8192, width, override_set, plan).unwrap(), expected);
+                let override_set = precision::parse_candidate_plan_override(raw)
+                    .unwrap()
+                    .is_some();
+                assert_eq!(
+                    external_draft_plan(mode, kind, 8192, width, !override_set, plan).unwrap(),
+                    expected
+                );
                 let bare = plan_for_batch_lane(plan, false);
                 assert_eq!(bare, Plan::EXACT);
                 if width <= 2 { assert!(text_engine::lane_mtp(true, bare, true)); }

@@ -51,6 +51,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -3188,6 +3189,26 @@ bool flash_mtp_check() {
     return enabled;
 }
 
+void validate_dflash2_sampling(const sampling::Params& sample) {
+    if (sample.flags != 0 || !std::isfinite(sample.temperature) || sample.temperature < 0.0f) {
+        throw std::invalid_argument("invalid or constrained DFlash2 sampling");
+    }
+}
+
+uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
+                          const sampling::Params& sample, size_t vocab) {
+    const int32_t pos3[] = {position, position, position};
+    const SampledReadout readout{sample, {}};
+    struct RestoreReadout {
+        const SampledReadout* previous;
+        ~RestoreReadout() { sampled_readout = previous; }
+    } restore{sampled_readout};
+    sampled_readout = sample.temperature > 0.0f ? &readout : nullptr;
+    uint32_t next = 0;
+    forward(session, {&token, 1}, pos3, {}, {}, vocab, &next, true);
+    return next;
+}
+
 // Flash verification of R = 2 .. 8 consecutive rows `ids` at positions [p, p + R), one
 // session. ids[0] is the input after the newest trunk row, ids[1] the head's draft and
 // ids[2 ..] copy rows (`CopyHistory`).
@@ -3223,7 +3244,7 @@ struct FlashVerifyOutput {
 FlashVerifyOutput verify_flash_trunk_rows(
     Session& session, std::span<const uint32_t> ids, int32_t position, std::span<float> logits,
     const std::vector<int>* tap_attn_layers = nullptr, std::vector<Array>* captured_taps = nullptr,
-    flash_mtp::State* mtp_head = nullptr) {
+    flash_mtp::State* mtp_head = nullptr, const sampling::Params& sample = {}) {
     constexpr int max_rows = flash_mtp::max_verify_rows;
     const auto& model = session.model;
     if (model.dense_27b || model.glm || mx::default_device() != mx::Device::gpu) {
@@ -3447,9 +3468,16 @@ FlashVerifyOutput verify_flash_trunk_rows(
     };
     bool readout_parsed = false;
     int count = 1;
-    if (logits.empty() && !host_verify_readout()) {
-        // Each device row holds a finite flag and the lowest argmax index.
-        auto readout = verify_readout(scores);
+    if (sample.temperature > 0.0f || (logits.empty() && !host_verify_readout())) {
+        auto readout = [&] {
+            if (!(sample.temperature > 0.0f)) return verify_readout(scores);
+            std::array<sampling::Params, max_rows> params;
+            for (int r = 0; r < rows; ++r) {
+                params[r] = sample;
+                params[r].abs_pos += static_cast<uint64_t>(r);
+            }
+            return sampling::sample_readout(scores, {params.data(), static_cast<size_t>(rows)}, {});
+        }();
         // Set VESPERFORGE_MTP_SPEC_DRAFT=0 or =1 to override the default. Narrow Flash-Next
         // models (hidden size <= 2048) enable speculative drafting by default. Wider heads pay
         // more to re-draft on rejections than the removed host synchronization saves.
@@ -3568,8 +3596,14 @@ FlashVerifyOutput verify_flash_trunk_rows(
         std::vector<float> plain(vocabulary);
         try {
             for (int r = 0; r < count; ++r) {
-                const int32_t row[] = {position + r, position + r, position + r};
-                forward(session, ids.subspan(r, 1), row, {}, plain, vocabulary, &replay[r], true);
+                if (sample.temperature > 0.0f) {
+                    auto row_sample = sample;
+                    row_sample.abs_pos += static_cast<uint64_t>(r);
+                    replay[r] = decode_dflash2_row(session, ids[r], position + r, row_sample, vocabulary);
+                } else {
+                    const int32_t row[] = {position + r, position + r, position + r};
+                    forward(session, ids.subspan(r, 1), row, {}, plain, vocabulary, &replay[r], true);
+                }
             }
         } catch (...) {
             session.fold_suppressed = false;
@@ -3680,7 +3714,7 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
 }
 
 bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t position,
-                           std::span<const Array> extra_eval = {}) {
+                          const sampling::Params& sample = {}, std::span<const Array> extra_eval = {}) {
     if (!session.flash_dflash2 || !session.flash_dflash2->valid || !session.flash_dflash2->model) {
         return false;
     }
@@ -3702,14 +3736,15 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
     auto proposal = dmodel.propose_block_with_embeddings(
         df.state, anchor_token, blk_embeds,
         [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, false); },
-        {}, position, extra_eval);
+        sample, position, extra_eval);
     df.pending_draft = std::move(proposal.draft_tokens);
     df.pending_position = position;
     return !df.pending_draft.empty();
 }
 
-[[maybe_unused]] void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position,
-                                                int remaining_budget, std::vector<uint32_t>& committed_out) {
+void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position,
+                              int remaining_budget, std::vector<uint32_t>& committed_out,
+                              const sampling::Params& sample = {}) {
     committed_out.clear();
     if (session.model.dense_27b || session.model.glm || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("DFlash2 verification requires Flash-Next or Qwen4 on GPU");
@@ -3746,16 +3781,16 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
         }
         df.pending_draft.clear();
         df.pending_position = -1;
-        const int32_t pos3[3] = {position, position, position};
-        uint32_t next_tok = 0;
-        forward(session, {&tok0, 1}, pos3, {}, {}, vocabulary, &next_tok, true);
+        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocabulary);
         committed_out.push_back(next_tok);
         ++df.stats.committed;
         if (!sentinel_allowed && df.sentinel.disabled) {
             df.sentinel.observe_plain_decode(1);
         }
         if (remaining_budget > 1 && !session.stops(next_tok) && df.sentinel.should_use_draft()) {
-            propose_flash_dflash2(session, next_tok, position + 1);
+            auto next_sample = sample;
+            ++next_sample.abs_pos;
+            propose_flash_dflash2(session, next_tok, position + 1, next_sample);
         }
         return;
     }
@@ -3771,7 +3806,7 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
     try {
         trunk = verify_flash_trunk_rows(
             session, {ids.data(), static_cast<size_t>(rows)}, position, {},
-            &df.tap_buffer.tap_attn_layers, &captured_taps, nullptr);
+            &df.tap_buffer.tap_attn_layers, &captured_taps, nullptr, sample);
     } catch (...) {
         df.pending_draft.clear();
         df.pending_position = -1;
@@ -3808,8 +3843,10 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
     df.pending_draft.clear();
     df.pending_position = -1;
     const uint32_t next_anchor = trunk.verified[static_cast<size_t>(count - 1)];
+    auto next_sample = sample;
+    next_sample.abs_pos += static_cast<uint64_t>(count);
     const bool proposed = remaining_budget - count > 1 && predicted.should_use_draft() &&
-        propose_flash_dflash2(session, next_anchor, position + count, deferred_eval);
+        propose_flash_dflash2(session, next_anchor, position + count, next_sample, deferred_eval);
     if (!proposed && !deferred_eval.empty()) mx::eval(std::move(deferred_eval));
 
     committed_out.assign(trunk.verified.begin(), trunk.verified.begin() + count);
@@ -3820,7 +3857,8 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
     df.sentinel = predicted;
 }
 
-bool propose_qwen27_dflash2(Session& session, uint32_t anchor_token, int32_t position) {
+bool propose_qwen27_dflash2(Session& session, uint32_t anchor_token, int32_t position,
+                           const sampling::Params& sample) {
     if (!session.model.dense_27b || !session.qwen27_dflash2 ||
         !session.qwen27_dflash2->valid || !session.qwen27_dflash2->model) {
         return false;
@@ -3844,7 +3882,7 @@ bool propose_qwen27_dflash2(Session& session, uint32_t anchor_token, int32_t pos
     df.pending_draft = dmodel.propose_block_with_embeddings(
         df.state, anchor_token, blk_embeds,
         [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, false); },
-        {}, position);
+        sample, position);
     df.pending_position = position;
     return !df.pending_draft.draft_tokens.empty();
 }
@@ -3854,7 +3892,14 @@ struct DFlash2BatchLane {
     uint32_t tok0;
     int32_t position;
     uint32_t remaining_budget;
+    sampling::Params sample;
 };
+
+static_assert(offsetof(DFlash2BatchLane, tok0) == 8);
+static_assert(offsetof(DFlash2BatchLane, position) == 12);
+static_assert(offsetof(DFlash2BatchLane, remaining_budget) == 16);
+static_assert(offsetof(DFlash2BatchLane, sample) == 24);
+static_assert(sizeof(DFlash2BatchLane) == 56 && alignof(DFlash2BatchLane) == 8);
 
 struct DFlash2BatchStep {
     uint32_t tokens[flash_mtp::max_verify_rows];
@@ -3881,6 +3926,7 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
     if (model.dflash2_qwen27_layers.size() != num_layers) {
         throw std::logic_error("Qwen27 DFlash2 layer metadata uninitialized");
     }
+    for (const auto& lane : lanes) validate_dflash2_sampling(lane.sample);
     int rows_per_lane = std::min(dmodel.config.block_size, flash_mtp::max_verify_rows);
     for (size_t n = 0; n < width; ++n) {
         const auto& lane = lanes[n];
@@ -3946,7 +3992,7 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
             lanes[n].position,
             [&sess](uint32_t token) { return sess.stops(token); },
             df.state,
-            {},
+            lanes[n].sample,
             [&sentinel = df.sentinel, budget = lanes[n].remaining_budget](int committed) {
                 if (budget - static_cast<uint32_t>(committed) <= 1) return false;
                 auto predicted = sentinel;
@@ -3993,8 +4039,8 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
 }
 
 void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t position,
-                                int remaining_budget, std::vector<uint32_t>& committed_out,
-                                bool* out_next_armed = nullptr) {
+                              int remaining_budget, std::vector<uint32_t>& committed_out,
+                              const sampling::Params& sample, bool* out_next_armed) {
     committed_out.clear();
     if (out_next_armed) {
         *out_next_armed = false;
@@ -4034,16 +4080,16 @@ void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t positio
             ++df.stats.sentinel_disabled_steps;
         }
         df.clear_pending();
-        const int32_t pos3[3] = {position, position, position};
-        uint32_t next_tok = 0;
-        forward(session, {&tok0, 1}, pos3, {}, {}, vocab, &next_tok, true);
+        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocab);
         committed_out.push_back(next_tok);
         ++df.stats.committed;
         if (!sentinel_allowed && df.sentinel.disabled) {
             df.sentinel.observe_plain_decode(1);
         }
         if (remaining_budget > 1 && !session.stops(next_tok) && df.sentinel.should_use_draft()) {
-            const bool armed = propose_qwen27_dflash2(session, next_tok, position + 1);
+            auto next_sample = sample;
+            ++next_sample.abs_pos;
+            const bool armed = propose_qwen27_dflash2(session, next_tok, position + 1, next_sample);
             if (out_next_armed) {
                 *out_next_armed = armed;
             }
@@ -4051,7 +4097,7 @@ void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t positio
         return;
     }
 
-    const DFlash2BatchLane lane{&session, tok0, position, static_cast<uint32_t>(remaining_budget)};
+    const DFlash2BatchLane lane{&session, tok0, position, static_cast<uint32_t>(remaining_budget), sample};
     DFlash2BatchStep step{};
     verify_qwen27_dflash2_lanes({&lane, 1}, {&step, 1});
     if (step.nonfinite) {
@@ -6964,7 +7010,8 @@ extern "C" int vf_dsv41_verify_step(void* session_handle,
 extern "C" bool vf_inkling2_dspark_ready(const void* handle) noexcept {
     if (!handle) return false;
     const auto& state = *static_cast<const vf::Session*>(handle);
-    return state.inkling2 && state.model.inkling2->mtp && state.inkling2->has_last_target_hiddens();
+    return state.inkling2 && state.model.inkling2->mtp && !state.inkling2->dspark_disabled() &&
+        state.inkling2->has_last_target_hiddens();
 }
 
 extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max_emit,
@@ -8257,18 +8304,19 @@ extern "C" int vf_text_session_dflash2_set_expected_prompt_tokens(
 }
 
 extern "C" int vf_text_session_dflash2_propose(
-    void* handle, uint32_t anchor_token, int32_t position, bool* out_armed,
-    char* error, size_t capacity) noexcept {
+    void* handle, uint32_t anchor_token, int32_t position, const vf::sampling::Params* sample,
+    bool* out_armed, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        if (!handle) {
-            throw std::invalid_argument("invalid DFlash2 propose handle");
+        if (!handle || !sample) {
+            throw std::invalid_argument("invalid DFlash2 propose arguments");
         }
+        vf::validate_dflash2_sampling(*sample);
         auto& session = *static_cast<vf::Session*>(handle);
         vf::precision::Scope scope(vf::call_context(&session.model, vf::precision::exact,
                                                     vf::precision::Phase::decode, nullptr, 0));
         const bool armed = session.model.dense_27b
-            ? vf::propose_qwen27_dflash2(session, anchor_token, position)
-            : vf::propose_flash_dflash2(session, anchor_token, position);
+            ? vf::propose_qwen27_dflash2(session, anchor_token, position, *sample)
+            : vf::propose_flash_dflash2(session, anchor_token, position, *sample);
         if (out_armed) {
             *out_armed = armed;
         }
@@ -8277,12 +8325,13 @@ extern "C" int vf_text_session_dflash2_propose(
 
 extern "C" int vf_text_session_dflash2_verify_step(
     void* handle, uint32_t tok0, int32_t position, uint32_t remaining_budget, uint32_t plan,
-    uint32_t* out_tokens, size_t out_capacity, size_t* out_count, bool* out_next_armed,
-    char* error, size_t capacity) noexcept {
+    const vf::sampling::Params* sample, uint32_t* out_tokens, size_t out_capacity,
+    size_t* out_count, bool* out_next_armed, bool* out_stopped, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        if (!handle || !out_tokens || !out_count || out_capacity == 0 || remaining_budget == 0) {
+        if (!handle || !sample || !out_tokens || !out_count || out_capacity == 0 || remaining_budget == 0) {
             throw std::invalid_argument("invalid DFlash2 verify step arguments");
         }
+        vf::validate_dflash2_sampling(*sample);
         auto& session = *static_cast<vf::Session*>(handle);
         if (plan != vf::precision::exact &&
             (!session.model.dense_27b || plan != vf::precision::c_qwen_dflash_qmm)) {
@@ -8294,10 +8343,10 @@ extern "C" int vf_text_session_dflash2_verify_step(
         bool next_armed = false;
         if (session.model.dense_27b) {
             vf::verify_qwen27_dflash2_step(session, tok0, position, static_cast<int>(remaining_budget),
-                                           committed, &next_armed);
+                                           committed, *sample, &next_armed);
         } else {
             vf::verify_flash_dflash2_step(session, tok0, position, static_cast<int>(remaining_budget),
-                                          committed);
+                                          committed, *sample);
             const int32_t next_pos = position + static_cast<int32_t>(committed.size());
             next_armed = session.flash_dflash2 && session.flash_dflash2->has_pending_draft(next_pos);
         }
@@ -8309,6 +8358,9 @@ extern "C" int vf_text_session_dflash2_verify_step(
         if (out_next_armed) {
             *out_next_armed = next_armed;
         }
+        if (out_stopped) {
+            *out_stopped = !committed.empty() && session.stops(committed.back());
+        }
     });
 }
 
@@ -8316,7 +8368,10 @@ extern "C" int vf_text_dflash2_verify_qwen27_batch(
     const vf::DFlash2BatchLane* lanes, size_t count, uint32_t plan, vf::DFlash2BatchStep* steps,
     char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        const auto* model = lanes && count > 0 && lanes[0].session ? &lanes[0].session->model : nullptr;
+        if (!lanes || !steps || count == 0 || count > vf::qwen27_pair_sdpa::max_lanes || !lanes[0].session) {
+            throw std::invalid_argument("invalid Qwen27 DFlash2 batch arguments");
+        }
+        const auto* model = &lanes[0].session->model;
         if (plan != vf::precision::exact && plan != vf::precision::c_qwen_dflash_qmm) {
             throw std::invalid_argument("unsupported precision plan for Qwen27 DFlash2 verification");
         }

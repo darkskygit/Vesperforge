@@ -1313,6 +1313,48 @@ void test_visit47_light_cone_pruning_and_unembed_skip() {
     std::cout << "PASS: visit47_light_cone_pruning_and_unembed_skip\n";
 }
 
+void test_dspark_prompt_threshold_is_latched_until_reset() {
+    auto cfg = Inkling2Config::mini_synthetic();
+    cfg.max_position_embeddings = kInkling2DsparkMaxPromptPos + 16;
+    const auto model = build_synthetic_model(cfg, 177);
+    check(model.mtp.has_value(), "synthetic fixture requires a DSpark head");
+
+    Inkling2Session below(cfg);
+    Inkling2Session at_limit(cfg);
+    const int32_t prefix[] = {4, 9};
+    const int32_t last[] = {16};
+    const int remaining = kInkling2DsparkMaxPromptPos - static_cast<int>(std::size(prefix));
+    const std::array prefill{
+        PrefillLane{&below, prefix, remaining - 1},
+        PrefillLane{&at_limit, prefix, remaining},
+    };
+    const auto saved = at_limit.capture_step_mark();
+    (void)forward_prefill_cohort(model, prefill);
+    check(!below.dspark_disabled() && below.has_last_target_hiddens(), "short prompt allows DSpark");
+    check(at_limit.dspark_disabled() && !at_limit.has_last_target_hiddens(), "long prompt skips DSpark context");
+    check(at_limit.mtp_kv(0).length() == 0, "long prompt adds no DSpark KV");
+
+    const auto below_logits = forward_prefill(model, below, last);
+    const auto limit_logits = forward_prefill(model, at_limit, last);
+    check(bits_equal(below_logits, limit_logits), "disabled DSpark must preserve target logits");
+    std::vector<Inkling2Session*> short_lane{&below};
+    std::vector<Inkling2Session*> long_lane{&at_limit};
+    const auto short_decode = forward_decode_batch(model, short_lane, last);
+    const auto long_decode = forward_decode_batch(model, long_lane, last);
+    check(bits_equal(short_decode, long_decode) && !at_limit.has_last_target_hiddens(),
+          "ordinary decode preserves target logits without capturing DSpark state");
+
+    below.set_position(kInkling2DsparkMaxPromptPos);
+    check(!below.dspark_disabled(), "decode position must not change the prefill decision");
+    at_limit.restore_step_mark(saved);
+    check(!at_limit.dspark_disabled() && at_limit.position() == 0, "rollback restores the prefill decision");
+    (void)forward_prefill(model, at_limit, prefix, vf::precision::exact, false, remaining);
+    check(at_limit.dspark_disabled(), "prefill latches the limit again");
+    at_limit.reset();
+    (void)forward_prefill(model, at_limit, prefix);
+    check(!at_limit.dspark_disabled() && at_limit.has_last_target_hiddens(), "reset restores DSpark eligibility");
+}
+
 }  // namespace
 
 int main() {
@@ -1330,6 +1372,7 @@ int main() {
     test_turn_savepoint_restores_swa_after_wrap();
     test_chunked_prefill_exceeding_swa_slack_matches_decode();
     test_visit47_light_cone_pruning_and_unembed_skip();
+    test_dspark_prompt_threshold_is_latched_until_reset();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

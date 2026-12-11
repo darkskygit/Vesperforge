@@ -152,8 +152,7 @@ impl MtpMode {
     }
 }
 
-/// Supplies tokens one at a time. When `sampling.temperature > 0.0`, every decode step
-/// uses the stateless sampling readout with greedy drafting disabled.
+/// Supplies tokens one at a time from plain decode or a verified draft block.
 struct Decoder {
     mode: MtpMode,
     dflash2: bool,
@@ -168,7 +167,7 @@ impl Decoder {
     fn new(mode: MtpMode, dflash2: bool, sampling: SamplingSpec) -> Self {
         Self {
             mode,
-            dflash2,
+            dflash2: dflash2 && sampling.supports_dflash2(),
             sampling,
             queue: VecDeque::new(),
             draft: None,
@@ -181,16 +180,16 @@ impl Decoder {
     /// can still emit, including the returned one.
     fn next(&mut self, session: &mut TextSession<'_>, last: u32, remaining: usize)
         -> Result<u32, TextError> {
-        if self.sampling.temperature > 0.0 {
-            return session.decode_sampled(last, &self.sampling, None, None);
-        }
         if let Some(token) = self.queue.pop_front() {
             return Ok(token);
         }
         if self.dflash2 && remaining >= 2 && session.dflash2_active() {
-            let step = session.dflash2_verify_step(last, remaining)?;
+            let step = session.dflash2_verify_step(last, remaining, &self.sampling)?;
             self.queue.extend(&step.committed()[1..]);
             return Ok(step.tokens[0]);
+        }
+        if self.sampling.temperature > 0.0 {
+            return session.decode_sampled(last, &self.sampling, None, None);
         }
         match self.mode {
             MtpMode::Draft if remaining >= 2 && session.can_verify_mtp_pair() => {
@@ -1343,7 +1342,6 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     if sampling_active
         && !options.quiet
         && (options.mtp_override == Some(true)
-            || options.draft_model.is_some()
             || (options.mtp_override.is_none()
                 && (checkpoint.deepseek41 || checkpoint.inkling2 || checkpoint.ernie55)))
     {
@@ -1353,9 +1351,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         eprintln!("vesperforge: using random seed {seed}");
     }
 
-    let draft_setup = if sampling_active {
-        None
-    } else if let Some(draft_dir) = &options.draft_model {
+    let draft_setup = if let Some(draft_dir) = &options.draft_model
+        && sampling.supports_dflash2()
+    {
         let (target_kind, target_spec) = vesperforge::text::TextModel::probe_dflash2_target(&model_path)?;
         if options.precision == PrecisionMode::Fast && target_kind != precision::ModelKind::Qwen27 {
             return Err("--draft-model requires --precision exact or --precision auto for this model".into());
@@ -1573,12 +1571,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         (None, None) => session.prefill(&token_ids)?.token_id,
     };
     let prefill_seconds = start.elapsed().as_secs_f64();
-    if loaded_dflash2.is_some()
-        && session.dflash2_active()
-        && max_tokens > 2
-        && !chat.is_eos(next_token)
-    {
-        session.dflash2_propose(next_token)?;
+    if decoder.dflash2 && session.dflash2_active() && max_tokens > 2 && !chat.is_eos(next_token) {
+        session.dflash2_propose(next_token, &sampling)?;
     }
 
     let start = Instant::now();
@@ -1666,7 +1660,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             stats.committed,
             stats.sentinel_disabled_steps,
             &[(0, &generated)],
-            sampling_active,
+            stats.verify_steps > 0 && sampling_active,
             if stats.verify_steps > 0 { plan } else { Plan::EXACT },
         )
     });
@@ -1979,6 +1973,23 @@ mod batch_cli_tests {
             panic!("expected single chat");
         };
         assert_eq!(explicit_off.mtp_override, Some(false));
+    }
+
+    #[test]
+    fn cli_decoder_allows_unconstrained_sampled_dflash2() {
+        let sampling = SamplingSpec {
+            temperature: 0.8,
+            top_p: 0.9,
+            top_k: Some(24),
+            ..SamplingSpec::default()
+        };
+        assert!(Decoder::new(MtpMode::Off, true, sampling.clone()).dflash2);
+        assert!(!Decoder::new(MtpMode::Off, false, sampling.clone()).dflash2);
+        let constrained = SamplingSpec {
+            contract: vesperforge::protocol::OutputContract::JsonObject,
+            ..sampling
+        };
+        assert!(!Decoder::new(MtpMode::Off, true, constrained).dflash2);
     }
 
     #[test]

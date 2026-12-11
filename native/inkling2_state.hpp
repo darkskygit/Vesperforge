@@ -611,6 +611,7 @@ struct StepMark {
     std::vector<SwaRingKvCache> mtp_swa_rings;
     std::vector<Array> last_target_hiddens;
     bool has_last_target_hiddens = false;
+    bool dspark_disabled = false;
 };
 
 // Mutable inference session for one Inkling-2 sequence.
@@ -647,6 +648,12 @@ public:
 
     const HybridKvSlot& mtp_kv(int mtp_layer) const {
         return mtp_kv_slots_.at(static_cast<size_t>(mtp_layer));
+    }
+
+    bool dspark_disabled() const { return dspark_disabled_; }
+    void disable_dspark() {
+        dspark_disabled_ = true;
+        set_last_target_hiddens({});
     }
 
     bool has_last_target_hiddens() const { return has_last_target_hiddens_; }
@@ -706,6 +713,7 @@ public:
         }
         mark.last_target_hiddens = last_target_hiddens_;
         mark.has_last_target_hiddens = has_last_target_hiddens_;
+        mark.dspark_disabled = dspark_disabled_;
         return mark;
     }
 
@@ -731,6 +739,7 @@ public:
         restore(mtp_kv_slots_, mark.mtp_kv_lengths, mark.mtp_swa_rings);
         last_target_hiddens_ = mark.last_target_hiddens;
         has_last_target_hiddens_ = mark.has_last_target_hiddens;
+        dspark_disabled_ = mark.dspark_disabled;
     }
 
     // Nested SQL-style savepoint stack (depth <= 2) matching SessionTransaction.
@@ -758,8 +767,8 @@ public:
 
     void reset() {
         position_ = 0;
-        has_last_target_hiddens_ = false;
-        last_target_hiddens_.clear();
+        dspark_disabled_ = false;
+        set_last_target_hiddens({});
         savepoints_.clear();
 
         const int visits = config_.num_visits();
@@ -815,6 +824,7 @@ private:
 
     Inkling2Config config_;
     int position_ = 0;
+    bool dspark_disabled_ = false;
     bool has_last_target_hiddens_ = false;
     std::vector<Array> last_target_hiddens_;
     std::vector<HybridKvSlot> kv_slots_;

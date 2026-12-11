@@ -87,6 +87,13 @@ impl Default for SamplingSpec {
 }
 
 impl SamplingSpec {
+    /// DFlash2 verifies unmasked draws with the same sampling readout as plain decode.
+    pub fn supports_dflash2(&self) -> bool {
+        self.temperature.is_finite()
+            && self.temperature >= 0.0
+            && matches!(self.contract, OutputContract::Unconstrained)
+    }
+
     pub fn is_greedy_unconstrained(&self) -> bool {
         self.temperature <= 0.0
             && matches!(self.contract, OutputContract::Unconstrained)

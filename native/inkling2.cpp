@@ -148,7 +148,7 @@ inline void run_logical_visit(const Inkling2Model& model,
     const int d = cfg.hidden_size;
 
     // DSpark target_layer_ids capture: visits 5, 23, 41 capture state.partial BEFORE the visit.
-    for (int slot = 0; slot < 3; ++slot) {
+    for (int slot = 0; !captured_targets.empty() && slot < 3; ++slot) {
         if (visit_idx == cfg.mtp_target_layer_ids[static_cast<size_t>(slot)]) {
             captured_targets[static_cast<size_t>(slot)] = mx::astype(partial, mx::bfloat16);
         }
@@ -717,7 +717,10 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     }
     Array partial = mx::astype(embed_tokens_norm(model, flat_tokens), mx::float32);
     std::vector<Array> blocks;
-    std::vector<Array> captured_targets(4, Array(0.0f));
+    const bool capture_targets = model.mtp && std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) {
+        return !lane.session->dspark_disabled();
+    });
+    std::vector<Array> captured_targets(capture_targets ? 4 : 0, Array(0.0f));
     std::vector<Array> pending_roots;
     std::vector<std::optional<VerifySconvInputs>> verify_sconv_inputs(
         capture_sconv_inputs ? cfg.num_visits() : 0);
@@ -821,7 +824,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                 model, lanes, ends, lane_ends, global_tau, last_layer,
                 attn_starts, mlp_starts, out_starts, blocks, partial, exact_lanes, pending_roots);
             h_out = pruned_final->h_out_tail;
-            if (model.mtp) {
+            if (capture_targets) {
                 std::vector<Array> full_parts;
                 full_parts.reserve(lanes.size() * 2);
                 for (size_t i = 0; i < lanes.size(); ++i) {
@@ -842,13 +845,13 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
             Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
             h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
-            captured_targets[3] = h_out;
+            if (capture_targets) captured_targets[3] = h_out;
         }
     } else {
         // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
         Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
         h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
-        captured_targets[3] = h_out;
+        if (capture_targets) captured_targets[3] = h_out;
     }
 
     // 6. Readout logits (last token per lane unless full_logits is requested).
@@ -912,7 +915,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             const int s0 = ends[i];
             const int s1 = ends[i + 1];
 
-            if (model.mtp) {
+            if (capture_targets && !sess.dspark_disabled()) {
                 std::vector<Array> lane_targets;
                 std::vector<Array> lane_last_targets;
                 lane_targets.reserve(4);
@@ -1002,6 +1005,15 @@ Array forward_prefill_cohort(const Inkling2Model& model,
             active_lanes = patched;
         }
         g_prefill_remaining_hint.clear();
+    }
+    if (model.mtp) {
+        for (const auto& lane : active_lanes) {
+            const size_t prompt_end = static_cast<size_t>(lane.session->position()) + lane.tokens.size()
+                + static_cast<size_t>(std::max(0, lane.remaining_after));
+            if (!lane.session->dspark_disabled() && prompt_end >= kInkling2DsparkMaxPromptPos) {
+                lane.session->disable_dspark();
+            }
+        }
     }
     return run_trunk_lanes(model, active_lanes, plan == vf::precision::exact, full_logits);
 }
@@ -1097,7 +1109,7 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
     }
 
     std::vector<Array> pending;
-    if (model.mtp) {
+    if (!tr.target_hiddens.empty()) {
         if (kept < seq_len) {
             for (auto& target : tr.target_hiddens) {
                 target = prefix(target);

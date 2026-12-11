@@ -962,6 +962,15 @@ impl StreamingWeights {
     }
 }
 
+fn validate_dflash2_sampling(spec: &SamplingSpec) -> Result<(), TextError> {
+    if !spec.supports_dflash2() {
+        return Err(TextError::other(
+            "invalid or constrained DFlash2 sampling".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn dflash2_batch_plan(mut plans: impl Iterator<Item = Plan>) -> Plan {
     if plans.any(Plan::is_exact) {
         Plan::EXACT
@@ -3671,7 +3680,7 @@ impl TextModel {
     /// Verify one to four armed Qwen3.8-27B DFlash2 lanes in one trunk pass.
     pub fn dflash2_verify_qwen27_batch(
         &self,
-        lanes: &mut [(&mut TextSession<'_>, u32, usize)],
+        lanes: &mut [(&mut TextSession<'_>, u32, usize, &SamplingSpec)],
     ) -> Result<Vec<DFlash2Step>, TextError> {
         if !self.dflash2_loaded() || self.kind != ModelKind::Qwen27 {
             return Err(TextError::other(
@@ -3686,7 +3695,8 @@ impl TextModel {
         }
         let mut budgets = Vec::with_capacity(lanes.len());
         let mut positions = Vec::with_capacity(lanes.len());
-        for (session, tok0, max_rows) in lanes.iter() {
+        for (session, tok0, max_rows, spec) in lanes.iter() {
+            validate_dflash2_sampling(spec)?;
             if !std::ptr::eq(session.model, self) {
                 return Err(TextError::other(
                     "DFlash2 lanes must be sessions of one model".into(),
@@ -3719,21 +3729,27 @@ impl TextModel {
             positions.push(session.next_position);
         }
         let (max_projected, growth) =
-            lanes.iter().zip(&budgets).fold((0, 0), |(max, bytes), ((s, _, _), budget)| {
-                let end = s.consumed + *budget;
-                (max.max(end), bytes + s.projected_kv_growth(s.consumed, end))
-            });
+            lanes
+                .iter()
+                .zip(&budgets)
+                .fold((0, 0), |(max, bytes), ((s, _, _, _), budget)| {
+                    let end = s.consumed + *budget;
+                    (max.max(end), bytes + s.projected_kv_growth(s.consumed, end))
+                });
         self.maybe_evict_resident_tables(false, max_projected, growth)?;
         let inputs: Vec<_> = lanes
             .iter()
             .zip(positions)
             .zip(&budgets)
-            .map(|(((session, tok0, _), position), budget)| NativeDFlash2BatchLane {
-                session: session.native.as_ptr(),
-                tok0: *tok0,
-                position,
-                remaining_budget: *budget as u32,
-            })
+            .map(
+                |(((session, tok0, _, spec), position), budget)| NativeDFlash2BatchLane {
+                    session: session.native.as_ptr(),
+                    tok0: *tok0,
+                    position,
+                    remaining_budget: *budget as u32,
+                    sample: SampleParams::new(spec, session.consumed as u64 + 1),
+                },
+            )
             .collect();
         let mut steps = vec![
             NativeDFlash2BatchStep {
@@ -3746,8 +3762,12 @@ impl TextModel {
             lanes.len()
         ];
         // A shared trunk must preserve the exact trajectory of any exact lane.
-        let plan = dflash2_batch_plan(lanes.iter().map(|(session, _, _)| session.plan.for_decode()));
-        for (session, _, _) in lanes.iter_mut() {
+        let plan = dflash2_batch_plan(
+            lanes
+                .iter()
+                .map(|(session, _, _, _)| session.plan.for_decode()),
+        );
+        for (session, _, _, _) in lanes.iter_mut() {
             session.ready = false;
         }
         native_call(|err, cap| unsafe {
@@ -3763,7 +3783,7 @@ impl TextModel {
         Ok(lanes
             .iter_mut()
             .zip(steps)
-            .map(|((session, _, _), step)| {
+            .map(|((session, _, _, _), step)| {
                 let count = step.count as usize;
                 if !step.nonfinite {
                     session.consumed += count;
@@ -5547,19 +5567,26 @@ impl TextSession<'_> {
     }
 
     /// Propose the next DFlash2 draft block anchored at `anchor_token`.
-    pub fn dflash2_propose(&mut self, anchor_token: u32) -> Result<bool, TextError> {
+    pub fn dflash2_propose(
+        &mut self,
+        anchor_token: u32,
+        spec: &SamplingSpec,
+    ) -> Result<bool, TextError> {
+        validate_dflash2_sampling(spec)?;
         if !self.ready {
             return Err(TextError::other(
                 "prefill is required before DFlash2 proposal".into(),
             ));
         }
         self.check_ids(&[anchor_token], self.consumed)?;
+        let sample = SampleParams::new(spec, self.consumed as u64 + 1);
         let mut armed = false;
         native_call(|err, cap| unsafe {
             vf_text_session_dflash2_propose(
                 self.native.as_ptr(),
                 anchor_token,
                 self.next_position,
+                &sample,
                 &mut armed,
                 err,
                 cap,
@@ -5569,7 +5596,13 @@ impl TextSession<'_> {
     }
 
     /// Run one DFlash2 verification step (falling back cleanly to plain 1-token decode when unarmed).
-    pub fn dflash2_verify_step(&mut self, token: u32, max_rows: usize) -> Result<DFlash2Step, TextError> {
+    pub fn dflash2_verify_step(
+        &mut self,
+        token: u32,
+        max_rows: usize,
+        spec: &SamplingSpec,
+    ) -> Result<DFlash2Step, TextError> {
+        validate_dflash2_sampling(spec)?;
         if !self.plan.allows_dflash2(self.model.kind) {
             return Err(TextError::other(
                 "unsupported precision plan for DFlash2 verification".into(),
@@ -5595,6 +5628,8 @@ impl TextSession<'_> {
         let mut tokens = [0u32; MTP_VERIFY_ROWS];
         let mut count = 0usize;
         let mut next_armed = false;
+        let mut stopped = false;
+        let sample = SampleParams::new(spec, self.consumed as u64 + 1);
         self.ready = false;
         native_call(|err, cap| unsafe {
             vf_text_session_dflash2_verify_step(
@@ -5603,10 +5638,12 @@ impl TextSession<'_> {
                 self.next_position,
                 budget as u32,
                 self.plan.for_decode().bits(),
+                &sample,
                 tokens.as_mut_ptr(),
                 MTP_VERIFY_ROWS,
                 &mut count,
                 &mut next_armed,
+                &mut stopped,
                 err,
                 cap,
             )
@@ -5618,7 +5655,7 @@ impl TextSession<'_> {
             tokens,
             count,
             next_armed,
-            stopped: false,
+            stopped,
             nonfinite: false,
         })
     }
@@ -7125,6 +7162,7 @@ struct NativeDFlash2BatchLane {
     tok0: u32,
     position: i32,
     remaining_budget: u32,
+    sample: SampleParams,
 }
 
 #[repr(C)]
@@ -7261,6 +7299,7 @@ unsafe extern "C" {
         handle: *mut c_void,
         anchor_token: u32,
         position: i32,
+        sample: *const SampleParams,
         out_armed: *mut bool,
         error: *mut c_char,
         capacity: usize,
@@ -7271,10 +7310,12 @@ unsafe extern "C" {
         position: i32,
         remaining_budget: u32,
         plan: u32,
+        sample: *const SampleParams,
         out_tokens: *mut u32,
         out_capacity: usize,
         out_count: *mut usize,
         out_next_armed: *mut bool,
+        out_stopped: *mut bool,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
@@ -7655,6 +7696,45 @@ pub(crate) static CACHE_LIMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dflash2_sampling_rejects_constraints_and_invalid_temperatures() {
+        use crate::protocol::OutputContract;
+
+        for (temperature, contract, allowed) in [
+            (0.0, OutputContract::Unconstrained, true),
+            (0.8, OutputContract::Unconstrained, true),
+            (0.0, OutputContract::JsonObject, false),
+            (0.8, OutputContract::JsonObject, false),
+            (-1.0, OutputContract::Unconstrained, false),
+            (f32::NAN, OutputContract::Unconstrained, false),
+            (f32::INFINITY, OutputContract::Unconstrained, false),
+        ] {
+            let spec = SamplingSpec {
+                temperature,
+                top_p: 0.8,
+                top_k: Some(24),
+                contract,
+                ..SamplingSpec::default()
+            };
+            assert_eq!(validate_dflash2_sampling(&spec).is_ok(), allowed);
+        }
+    }
+
+    #[test]
+    fn qwen27_dflash2_sampling_ffi_layout() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(size_of::<SampleParams>(), 32);
+        assert_eq!(align_of::<SampleParams>(), 8);
+        assert_eq!(offset_of!(SampleParams, abs_pos), 8);
+        assert_eq!(offset_of!(SampleParams, flags), 28);
+        assert_eq!(offset_of!(NativeDFlash2BatchLane, tok0), 8);
+        assert_eq!(offset_of!(NativeDFlash2BatchLane, position), 12);
+        assert_eq!(offset_of!(NativeDFlash2BatchLane, remaining_budget), 16);
+        assert_eq!(offset_of!(NativeDFlash2BatchLane, sample), 24);
+        assert_eq!(size_of::<NativeDFlash2BatchLane>(), 56);
+    }
 
     #[test]
     fn dflash2_batch_plan_protects_exact_sessions() {

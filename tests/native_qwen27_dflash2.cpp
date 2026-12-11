@@ -1,11 +1,21 @@
-// clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
-//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_qwen27_dflash2.cpp \
-//   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_qwen27_dflash2
+// Synthetic GPU parity for Qwen27 speculative verification.
+// Build on macOS (Apple silicon) with MLX_ROOT set:
+//   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative \
+//     -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
+//     native/deepseek41.cpp native/bailing.cpp native/inkling2.cpp native/ernie55.cpp \
+//     tests/native_qwen27_dflash2.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     -lmlx -lobjc -framework Foundation -framework Metal -framework Accelerate \
+//     -framework CoreFoundation -framework CoreGraphics -framework ImageIO \
+//     -o target/native_qwen27_dflash2
 
-#include "qwen27_dflash2.hpp"
+#include "text.cpp"
 
 #include <chrono>
 #include <cstdio>
+
+const mlx::core::array& vf_vision_embedding_array(const void*) {
+    throw std::logic_error("no vision embeddings in this test");
+}
 
 namespace {
 
@@ -954,6 +964,87 @@ void driver_cases() {
     iq4_nl_embed_zero_copy_and_stop_first_draft_cases();
 }
 
+void sampled_session_coupling_case() {
+    Fixture fixture;
+    fixture.weights.tensors.at(std::string(embed_name) + ".weight") = random_bf16({vocab, hidden}, 990, 0.12f);
+    vf::Model model(false, true);
+    model.dflash2_model = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model());
+    model.dflash2_qwen27_layers.assign(fixture.layers.begin(), fixture.layers.end());
+    for (const auto& layer : fixture.layers) model.layers.push_back({layer.prefix, layer.linear, false});
+    model.weights = std::move(fixture.weights);
+    model.eos = vocab - 1;
+
+    std::array<vf::Session, 2> subjects{vf::Session(model, 64), vf::Session(model, 64)};
+    std::array<vf::Session, 2> references{vf::Session(model, 64), vf::Session(model, 64)};
+    std::array<vf::DFlash2BatchLane, 2> lanes{};
+    std::array<std::array<uint32_t, 2>, 2> expected{};
+    char error[512]{};
+    auto plain = [&](vf::Session& session, uint32_t input, int pos, const sampling::Params& sample, bool decode) {
+        const int32_t positions[] = {pos, pos, pos};
+        uint32_t token = 0;
+        vf_text_sampled_readout(&sample, nullptr, 0);
+        const int rc = decode
+            ? vf_text_decode(&session, &input, positions, 1, nullptr, 0, nullptr, vocab, &token, error, sizeof(error))
+            : vf_text_forward(&session, &input, positions, 1, nullptr, 0, nullptr, vocab, &token, error, sizeof(error));
+        vf_text_sampled_readout(nullptr, nullptr, 0);
+        require(rc == 0, error);
+        return token;
+    };
+    auto check_frontier = [&](size_t n) {
+        compare_cache({subjects[n].layers[0].dense, subjects[n].layers[1].dense},
+                      {references[n].layers[0].dense, references[n].layers[1].dense}, "sampled session cache");
+    };
+    for (size_t n = 0; n < lanes.size(); ++n) {
+        auto& session = subjects[n];
+        // The synthetic trunk uses a smaller hidden width than the production loader accepts.
+        session.qwen27_dflash2.emplace(model.dflash2_model, model.layers.size());
+        auto sample = sample_params(n == 0 ? 0.8f : 1.2f, 11 + n, 1, n == 0 ? 838861 : 943718, n == 0 ? 24 : 12);
+        const uint32_t prompt = 8 + static_cast<uint32_t>(n);
+        const uint32_t anchor = plain(session, prompt, 0, sample, false);
+        require(anchor == plain(references[n], prompt, 0, sample, false), "sampled prefill parity");
+        require(!vf_text_session_dflash2_has_draft(&session, 1), "expected unarmed Qwen27 session");
+        ++sample.abs_pos;
+        uint32_t out[steps]{};
+        size_t count = 0;
+        bool armed = false;
+        require(vf_text_session_dflash2_verify_step(
+            &session, anchor, 1, steps, precision::exact, &sample, out, steps, &count, &armed, nullptr,
+            error, sizeof(error)) == 0, error);
+        require(count == 1 && armed && out[0] == plain(references[n], anchor, 1, sample, true),
+                "unarmed Qwen27 draw and re-proposal");
+        check_frontier(n);
+        ++sample.abs_pos;
+        lanes[n] = {&session, out[0], 2, steps, sample};
+
+        require(vf_text_session_dflash2_propose(&session, out[0], 2, &sample, &armed, error, sizeof(error)) == 0
+                && armed, "sampled Qwen27 proposal");
+        auto& pending = session.qwen27_dflash2->pending_draft.draft_tokens;
+        expected[n][0] = plain(references[n], out[0], 2, sample, true);
+        pending[0] = expected[n][0];
+        if (n == 0) {
+            ++sample.abs_pos;
+            expected[n][1] = plain(references[n], pending[0], 3, sample, true);
+            pending[1] = (expected[n][1] + 1) % vocab;
+        } else {
+            vf_text_session_set_stops(&session, pending.data(), 1);
+        }
+    }
+
+    auto masked_lanes = lanes;
+    masked_lanes[1].sample.flags = sampling::flag_mask;
+    std::array<vf::DFlash2BatchStep, 2> out{};
+    require(vf_text_dflash2_verify_qwen27_batch(masked_lanes.data(), masked_lanes.size(), precision::exact,
+                                              out.data(), error, sizeof(error)) != 0, "masked Qwen27 lane must fail");
+    require(vf_text_dflash2_verify_qwen27_batch(lanes.data(), lanes.size(), precision::exact,
+                                              out.data(), error, sizeof(error)) == 0, error);
+    require(out[0].count == 2 && out[0].tokens[0] == expected[0][0] &&
+            out[0].tokens[1] == expected[0][1] && out[0].next_armed && !out[0].stopped,
+            "sampled Qwen27 batch must commit the accepted token and the target draw on rejection");
+    require(out[1].count == 1 && out[1].tokens[0] == expected[1][0] && !out[1].next_armed && out[1].stopped,
+            "sampled Qwen27 batch must stop on the terminal token");
+    for (size_t n = 0; n < lanes.size(); ++n) check_frontier(n);
+}
+
 } // namespace
 
 int main() {
@@ -964,6 +1055,7 @@ int main() {
         sdpa_cases();
         driver_cases();
         sampled_coupling_case();
+        sampled_session_coupling_case();
         verify_projection_plan_case();
         dual_block_and_savepoint_case();
         return 0;

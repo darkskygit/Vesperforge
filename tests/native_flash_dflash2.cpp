@@ -1218,8 +1218,9 @@ void test_dflash2_c_ffi_smoke(void* model_handle) {
     vf::forward(ref_sess, prompt, pos.data(), {}, {}, vf::vocabulary, &ref_seed, false);
     CHECK(seed_tok == ref_seed, "prefill seed mismatch against baseline");
 
+    const vf::sampling::Params greedy{42, prompt_len + 1, 0.0f, vf::sampling::top_p_one, 0, 0};
     bool armed = false;
-    CHECK(vf_text_session_dflash2_propose(sess_handle, seed_tok, prompt_len, &armed, err, sizeof(err)) == 0,
+    CHECK(vf_text_session_dflash2_propose(sess_handle, seed_tok, prompt_len, &greedy, &armed, err, sizeof(err)) == 0,
           "vf_text_session_dflash2_propose failed: %s", err);
     CHECK(armed && vf_text_session_dflash2_has_draft(sess_handle, prompt_len),
           "propose must arm draft at prompt_len");
@@ -1229,7 +1230,7 @@ void test_dflash2_c_ffi_smoke(void* model_handle) {
     bool next_armed = false;
     CHECK(vf_text_session_dflash2_verify_step(
               sess_handle, seed_tok, prompt_len, 16, vf::precision::exact,
-              out_toks, 8, &out_count, &next_armed, err, sizeof(err)) == 0,
+              &greedy, out_toks, 8, &out_count, &next_armed, nullptr, err, sizeof(err)) == 0,
           "vf_text_session_dflash2_verify_step failed: %s", err);
     CHECK(out_count >= 1 && out_count <= 8, "verify_step must commit 1..8 tokens");
 
@@ -1248,6 +1249,87 @@ void test_dflash2_c_ffi_smoke(void* model_handle) {
           "unexpected dflash2 stats after C FFI verify_step");
 
     vf_text_session_free(sess_handle);
+    {
+        vf::Session subject(shared_model, 256);
+        vf::Session reference(shared_model, 256);
+        CHECK(vf_text_session_dflash2_enable(&subject, err, sizeof(err)) == 0, "%s", err);
+        vf::sampling::Params sample{71, prompt_len, 0.85f, 891290, 48, 0};
+        auto plain = [&](vf::Session& state, std::span<const uint32_t> tokens,
+                         const int32_t* model_pos, bool decode) {
+            uint32_t token = 0;
+            vf_text_sampled_readout(&sample, nullptr, 0);
+            const int rc = decode
+                ? vf_text_decode(&state, tokens.data(), model_pos, tokens.size(), nullptr, 0, nullptr,
+                                 vf::vocabulary, &token, err, sizeof(err))
+                : vf_text_forward(&state, tokens.data(), model_pos, tokens.size(), nullptr, 0, nullptr,
+                                  vf::vocabulary, &token, err, sizeof(err));
+            vf_text_sampled_readout(nullptr, nullptr, 0);
+            CHECK(rc == 0, "sampled reference: %s", err);
+            return token;
+        };
+        uint32_t anchor = plain(subject, prompt, pos.data(), false);
+        uint32_t ref_anchor = plain(reference, prompt, pos.data(), false);
+        CHECK(anchor == ref_anchor, "sampled prefill parity");
+        int model_pos = prompt_len;
+        ++sample.abs_pos;
+
+        const auto step = [&](uint32_t budget, bool expect_armed, bool stop) {
+            CHECK(vf_text_session_dflash2_has_draft(&subject, model_pos) == expect_armed,
+                  "expected draft state at position %d", model_pos);
+            bool stopped = false;
+            CHECK(vf_text_session_dflash2_verify_step(
+                      &subject, anchor, model_pos, budget, vf::precision::exact, &sample,
+                      out_toks, 8, &out_count, &next_armed, &stopped, err, sizeof(err)) == 0,
+                  "sampled Flash verify: %s", err);
+            CHECK(out_count >= 1 && out_count <= budget && (expect_armed || out_count == 1),
+                  "sampled Flash commit count");
+            CHECK(stopped == stop && (!stop || (out_count == 1 && !next_armed)), "sampled Flash stop");
+            for (size_t i = 0; i < out_count; ++i) {
+                const auto row = positions(model_pos, 1);
+                ref_anchor = plain(reference, {&ref_anchor, 1}, row.data(), true);
+                CHECK(out_toks[i] == ref_anchor, "sampled Flash token at position %d", model_pos);
+                ++model_pos;
+                ++sample.abs_pos;
+            }
+            anchor = out_toks[out_count - 1];
+            check_trunk_state(subject, reference);
+        };
+
+        auto masked = sample;
+        masked.flags = vf::sampling::flag_mask;
+        CHECK(vf_text_session_dflash2_propose(&subject, anchor, model_pos, &masked, &armed, err, sizeof(err)) != 0,
+              "masked Flash proposal must fail");
+        CHECK(vf_text_session_dflash2_propose(&subject, anchor, model_pos, &sample, &armed, err, sizeof(err)) == 0
+              && armed, "sampled Flash proposal: %s", err);
+        step(8, true, false);
+
+        subject.flash_dflash2->pending_draft.clear();
+        step(8, false, false);
+        CHECK(next_armed, "sampled Flash unarmed step must propose the next block");
+
+        {
+            const auto save = reference.capture_trunk();
+            const auto first = positions(model_pos, 1);
+            const auto second = positions(model_pos + 1, 1);
+            const uint32_t accepted = plain(reference, {&ref_anchor, 1}, first.data(), true);
+            ++sample.abs_pos;
+            const uint32_t rejected = plain(reference, {&accepted, 1}, second.data(), true);
+            --sample.abs_pos;
+            reference.restore_trunk(save);
+            subject.flash_dflash2->pending_draft[0] = accepted;
+            subject.flash_dflash2->pending_draft[1] = (rejected + 1) % vf::vocabulary;
+            step(8, true, false);
+            CHECK(out_count == 2 && next_armed, "sampled Flash acceptance and rejection tail");
+        }
+
+        const auto save = reference.capture_trunk();
+        const auto row = positions(model_pos, 1);
+        const uint32_t terminal = plain(reference, {&ref_anchor, 1}, row.data(), true);
+        reference.restore_trunk(save);
+        subject.flash_dflash2->pending_draft[0] = terminal;
+        vf_text_session_set_stops(&subject, &terminal, 1);
+        step(8, true, true);
+    }
     vf_text_model_clear_weights(model_handle);
     CHECK(shared_model.dflash2_model == nullptr && shared_model.dflash2_qwen27_layers.empty() &&
           vf_text_model_weight_bytes(model_handle) == 0,

@@ -17,6 +17,8 @@
 
 namespace vf::inkling2 {
 
+inline constexpr int kInkling2DsparkMaxPromptPos = 262144;
+
 // BlockAttnRes in FP32 with normalize_values = true.
 // When partial is present, stacks [*blocks, *partial]. Otherwise stacks blocks alone.
 Array block_attn_res(const std::vector<Array>& blocks,

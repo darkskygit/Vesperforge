@@ -122,7 +122,9 @@ gathers, linear-time fused route reduction, final-visit double-FIR-4
 light-cone pruning, and intermediate chunk unembed skipping. The optional three
 layer DSpark head uses Split-K non-causal BF16 attention with a fixed
 16,384-token Pre-RoPE L1 sliding-window ring, a zero-sync rank 256 Markov RNN,
-and a 2-pass monotonic fused argmax readout. Memory savepoints retain ring
+and a 2-pass monotonic fused argmax readout. Prefill disables this head for
+prompts of 262,144 tokens or more. Decode keeps the prefill decision as the
+sequence grows. Memory savepoints retain ring
 handles, and speculative rejection truncates KV and rebuilds convolution state
 from the accepted prefix. Disk prompt snapshots are unavailable for this family.
 

@@ -31,6 +31,7 @@ use vesperforge::{
     dflash2::{self, DFlash2Manifest, DraftQuant, TargetArchSpec},
     load_policy,
     precision::{ModelKind, Plan, VfHealth},
+    protocol::SamplingSpec,
     text::{TextModel, TextSession},
 };
 
@@ -214,10 +215,11 @@ impl Gate {
     fn draft_steps(
         &self, lanes: &mut [(&mut TextSession<'_>, u32, usize)],
     ) -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+        let greedy = SamplingSpec::default();
         let mut blocks = Vec::with_capacity(lanes.len());
         let mut before = Vec::with_capacity(lanes.len());
         for (session, anchor, _) in lanes.iter_mut() {
-            if !session.dflash2_has_draft() && !session.dflash2_propose(*anchor)? {
+            if !session.dflash2_has_draft() && !session.dflash2_propose(*anchor, &greedy)? {
                 return Err("DFlash2 proposal could not arm a full verify block".into());
             }
             blocks.push(session.qwen27_dflash2_pending_inputs(*anchor, self.rows)
@@ -225,9 +227,13 @@ impl Gate {
             before.push(session.dflash2_stats());
         }
         let steps = if let [lane] = lanes {
-            vec![lane.0.dflash2_verify_step(lane.1, self.rows)?]
+            vec![lane.0.dflash2_verify_step(lane.1, self.rows, &greedy)?]
         } else {
-            self.model()?.dflash2_verify_qwen27_batch(lanes)?
+            let mut inputs: Vec<_> = lanes
+                .iter_mut()
+                .map(|(session, anchor, rows)| (&mut **session, *anchor, *rows, &greedy))
+                .collect();
+            self.model()?.dflash2_verify_qwen27_batch(&mut inputs)?
         };
         for ((session, _, _), previous) in lanes.iter().zip(before) {
             let after = session.dflash2_stats();
