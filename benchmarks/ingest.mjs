@@ -3,10 +3,10 @@ import { join } from "node:path";
 import { defaultRepoRoot, engineFor, isCurve, isMain, loadBenchmarkStore, readJson, resultFile, seriesStops } from "./project.mjs";
 import { planDocs } from "./sync-docs.mjs";
 import { replaceFiles, withRepositoryLock } from "./storage.mjs";
-import { checkPublicData, compareVersions, validateCell, validateShape, validateSnapshot } from "./verify.mjs";
+import { checkPublicData, compareVersions, validateCatalog, validateCell, validateShape, validateSnapshot } from "./verify.mjs";
 
 function receiptCell(receipt, input) {
-  const { series, streams, stop, swapDeltaMib, benchGuardOk, wallSeconds, measuredAt, cellDigest, ...result } = input;
+  const { series, streams, stop, inputTokens, outputTokens, swapDeltaMib, benchGuardOk, wallSeconds, measuredAt, cellDigest, ...result } = input;
   return {
     ...result,
     engineVersion: receipt.releaseTag.slice(1),
@@ -16,6 +16,7 @@ function receiptCell(receipt, input) {
       tarballSha256: receipt.tarballSha256,
       binarySha256: receipt.binarySha256,
       swapDeltaMib, benchGuardOk, wallSeconds, measuredAt, cellDigest,
+      ...(inputTokens === undefined ? {} : { inputTokens, outputTokens }),
     },
   };
 }
@@ -45,8 +46,7 @@ export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedP
   }
   return withRepositoryLock(root, () => {
     const catalog = readJson(join(root, "benchmarks", "catalog.json"));
-    checkPublicData(catalog, "catalog.json");
-    validateShape(catalog, "catalog", "catalog.json");
+    validateCatalog(catalog);
     const machine = catalog.machines.find((entry) => entry.id === receipt.machine);
     const panel = machine?.panels.find((entry) => entry.id === receipt.model);
     const engine = panel && engineFor(panel, catalog.engines, receipt.series);
@@ -57,7 +57,7 @@ export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedP
 
     const file = resultFile(root, machine.id, panel.id);
     const snapshot = readJson(file);
-    validateSnapshot(snapshot, machine, panel, catalog.engines);
+    validateSnapshot(snapshot, machine, panel, catalog);
     const series = snapshot.series[receipt.series] ?? { display: "curve_and_table", streams: {} };
     const routes = new Set();
     let updated = 0;
@@ -88,7 +88,7 @@ export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedP
       const own = { ...Object.fromEntries(Object.entries(snapshot.series).filter(([id]) => engineFor(panel, catalog.engines, id).self)),
         [receipt.series]: series };
       snapshot.series = { ...own, ...Object.fromEntries(rivals) };
-      validateSnapshot(snapshot, machine, panel, catalog.engines);
+      validateSnapshot(snapshot, machine, panel, catalog);
     }
     const files = [];
     if (syncDocs) {

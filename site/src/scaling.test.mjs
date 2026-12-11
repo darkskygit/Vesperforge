@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { models, machines, abortGiB, machine, headlineRuns, engines } from "./data/index.js";
-import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesLabel, shortStop, isSelf, firstStop, defaultAt, compareSemver, formatVersionSpan, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
+import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesCheckpoint, seriesLabel, shortStop, isSelf, firstStop, defaultAt, compareSemver, formatVersionSpan, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { gain, num } from "./format.js";
@@ -166,12 +166,14 @@ test("the readout shows all measured runtimes, honest trailing leads, and stops"
   assert.ok(one.includes(`>${num(q.runs[1].omlx.decode)}<`));
   assert.ok(one.includes(`>${num(q.runs[1].omlx_spec.decode)}<`));
   assert.ok(one.includes(`>${num(q.runs[1].inferd.decode)}<`));
-  // At 1M W=1 decode, VF leads every runtime including inferd (235.3 vs 157.0 exact).
-  assert.doesNotMatch(one, /class="lead-tag is-behind"/);
-  // At 8K W=1 decode, inferd (exact) leads VF (311.1 vs 293.6), so lead tag must be neutral is-behind.
-  const one8k = readout(q, "1", "decode", 0, ultra);
-  assert.match(one8k, /class="lead-tag is-behind"/);
   assert.ok(one.includes(`At ${q.scaling.stops[last]}<`));
+
+  const comparison = synthetic(2);
+  comparison.scaling[1].vf[0].decode = 90;
+  comparison.scaling[1].vf[1].decode = 120;
+  for (const point of comparison.scaling[1].omlx) point.decode = 100;
+  assert.match(readout(comparison, "1", "decode", 0, ultra), /class="lead-tag is-behind">−10%/);
+  assert.match(readout(comparison, "1", "decode", 1, ultra), /class="lead-tag">\+20%/);
 
   // On Flash-Next 1M W=4 both oMLX modes aborted above 218 GiB.
   const flash = ultra.models[1];
@@ -500,6 +502,8 @@ test("every machine and model stamps audited Vesperforge version metadata across
   assert.equal(formatVersionSpan(["0.0.22"]), "v0.0.22");
 
   const semverRe = /^\d+\.\d+\.\d+$/;
+  const panelVersions = [];
+  const tableVersions = [];
   for (const hw of machines) {
     for (const m of hw.models) {
       assert.ok(m.seriesVersion?.vf, `${hw.id}/${m.id} missing seriesVersion.vf`);
@@ -507,7 +511,17 @@ test("every machine and model stamps audited Vesperforge version metadata across
         assert.ok(isSelf(id), `${hw.id}/${m.id} seriesVersion key ${id} must be self`);
         assert.match(v, semverRe, `${hw.id}/${m.id} seriesVersion.${id} invalid semver ${v}`);
       }
-      assert.ok(modelVersionSpan(m).startsWith("v"), `${hw.id}/${m.id} modelVersionSpan`);
+      const panelVersion = modelVersionSpan(m);
+      assert.ok(panelVersion.startsWith("v"), `${hw.id}/${m.id} modelVersionSpan`);
+      panelVersions.push("Vesperforge " + panelVersion);
+      for (const run of Object.values(m.runs)) {
+        for (const [id, point] of Object.entries(run)) {
+          if (!isSelf(id)) continue;
+          const version = point.vfVersion ?? m.seriesVersion[id];
+          assert.match(version ?? "", semverRe);
+          tableVersions.push("v" + version);
+        }
+      }
       for (const w of ["1", "4"]) {
         for (const [id, pts] of Object.entries(m.scaling?.[w] ?? {})) {
           if (!isSelf(id) || !Array.isArray(pts)) continue;
@@ -521,22 +535,16 @@ test("every machine and model stamps audited Vesperforge version metadata across
     }
   }
 
-  const benchHtml = benchmarks();
-  assert.ok(benchHtml.includes("Vesperforge v0.0.14"));
-  assert.ok(benchHtml.includes("Vesperforge v0.0.3 to v0.0.8"));
-  assert.ok(benchHtml.includes("Vesperforge v0.0.21 to v0.0.22"));
-  assert.ok(benchHtml.includes('class="legend-ver"'));
+  assert.deepEqual([...benchmarks().matchAll(/class="panel-ver">([^<]+)</g)].map((match) => match[1]), panelVersions);
+  assert.deepEqual([...fullTable().matchAll(/class="t-ver">([^<]+)</g)].map((match) => match[1]), tableVersions);
 
-  const pro = machines.find((h) => h.id === "m5-pro");
-  const proAnima = pro.models.find((m) => m.id === "anima-turbo");
-  assert.equal(seriesVersionSpan(proAnima, "vf"), "v0.0.21 to v0.0.22");
-  assert.ok(readout(proAnima, "1", "seconds", 0, pro).includes(">v0.0.21<"));
-  assert.ok(readout(proAnima, "1", "seconds", 2, pro).includes(">v0.0.22<"));
-
-  const table = fullTable();
-  assert.ok(table.includes('class="t-ver">v0.0.14</span>'));
-  assert.ok(table.includes('class="t-ver">v0.0.17</span>'));
-  assert.ok(table.includes('class="t-ver">v0.0.19</span>'));
+  const mixed = synthetic(2);
+  mixed.seriesVersion = { vf: "1.2.3" };
+  mixed.scaling[1].vf[1].vfVersion = "1.2.4";
+  assert.equal(seriesVersionSpan(mixed, "vf"), "v1.2.3 to v1.2.4");
+  assert.ok(scalePanel(mixed, machine).includes('class="legend-ver">v1.2.3 to v1.2.4<'));
+  assert.ok(readout(mixed, "1", "decode", 0, machine).includes(">v1.2.3<"));
+  assert.ok(readout(mixed, "1", "decode", 1, machine).includes(">v1.2.4<"));
 });
 
 test("a chart caption renders its takeaway and optional native run notes", () => {
@@ -580,8 +588,16 @@ test("panel headers and table rows show the measured checkpoint for each format"
   }
   const table = fullTable();
   assert.match(table, /<span class="t-sub">200K, 1 session<\/span><span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/th>/);
-  assert.match(table, /Vesperforge \(GGUF\) <span class="t-ver">v0\.0\.29<\/span><span class="t-ckpt">ggml-org\/Qwen4-35B-A3B-GGUF \(Q4_K_M\)<\/span>/);
-  assert.match(table, /Vesperforge \(GGUF\) <span class="t-ver">v0\.0\.20<\/span><span class="t-ckpt">unsloth\/Qwen3\.8-27B-GGUF \(Q4_0\)<\/span>/);
+  const pro = machines.find(({ id }) => id === "m5-pro");
+  for (const id of ["qwen4", "q27"]) {
+    const model = pro.models.find((entry) => entry.id === id);
+    const run = model.runs[1].vf_gguf;
+    const version = run.vfVersion ?? model.seriesVersion.vf_gguf;
+    const stop = run.ctx === model.contextByStream?.[1] ? undefined : run.ctx;
+    const label = seriesLabel(model, "vf_gguf", stop);
+    const checkpoint = render("span", { className: "t-ckpt", children: seriesCheckpoint(model, "vf_gguf") });
+    assert.ok(table.includes(`${label} <span class="t-ver">v${version}</span>${checkpoint}`), `${pro.id}/${id}`);
+  }
   assert.doesNotMatch(table, /table-note/);
 });
 

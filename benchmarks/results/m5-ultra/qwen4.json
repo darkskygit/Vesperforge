@@ -28,7 +28,13 @@
               "benchGuardOk": true,
               "wallSeconds": 5.69,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "818a8f497a4faac788a7611a95f84aa57bf9901945eae000783e0f27926079a5"
+              "cellDigest": "294316577f510927665e58f71e3b2851d1f889c30cacff8b46d48716431ce8a6",
+              "inputTokens": [
+                7620
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "32K": {
@@ -52,7 +58,13 @@
               "benchGuardOk": true,
               "wallSeconds": 8.13,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "437fc5f2e49666feb286c647d471e17c0a372fb1cf26f3d0a75eab7b24fa89c4"
+              "cellDigest": "e1c3ab9b1f2d521345101910eb5bb7863cb53338c83ee65d68c4fdce0c6bef1e",
+              "inputTokens": [
+                30338
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "64K": {
@@ -76,7 +88,13 @@
               "benchGuardOk": true,
               "wallSeconds": 11.92,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "5d5d77220ddb9b6761d47f192a9e6c84128ca11b338fbe961d7d64a768f8f16c"
+              "cellDigest": "7482b8830abb8e7f6d4ddf00b7c944a25d6bb5d437278deacb5044c7a9d98e74",
+              "inputTokens": [
+                65917
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "128K": {
@@ -100,7 +118,13 @@
               "benchGuardOk": true,
               "wallSeconds": 19.06,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "d03619fdd90bf3aca0bf83f1b0fd9508200f38231283ff69ba758609df2e31cc"
+              "cellDigest": "2bffff2e43a908470178ad2f051a6e17f5b71099978c6cb916b74236f9c363c9",
+              "inputTokens": [
+                131040
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "256K": {
@@ -124,7 +148,13 @@
               "benchGuardOk": true,
               "wallSeconds": 34.34,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "928a43238705905196a0706de276808459a1af329e7bac81da56ab5a6a6b89fb"
+              "cellDigest": "59d23c64ec28837f1b66fe15515b92f1e54f3fc43b7a1d9aa1544da4ff6d852d",
+              "inputTokens": [
+                259672
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "512K": {
@@ -148,7 +178,13 @@
               "benchGuardOk": true,
               "wallSeconds": 70.11,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "449ec3aea41400d4f5ea24f849d645790d9d3d530ccd125beeb02eec9c9543ec"
+              "cellDigest": "9a2bc173f7af9ddd6a88dff1f8ca336954ca91380eb481cb119e4a4559e6ad31",
+              "inputTokens": [
+                524104
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "1M": {
@@ -172,7 +208,13 @@
               "benchGuardOk": true,
               "wallSeconds": 156.51,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "8e298d1142f70f3ee755a76e7477bf7205ddbc9528b9246a86f9b91eeb9008c6"
+              "cellDigest": "e3aa886818cb31106a16966e5fdc5708382aba121e144e758506910bc8d37e07",
+              "inputTokens": [
+                1040000
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           }
         },
@@ -198,7 +240,19 @@
               "benchGuardOk": true,
               "wallSeconds": 10.13,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "934eb496d8c02430708df5e5aebbfa10f79e653db187878f37bc18d4e6449dcd"
+              "cellDigest": "9e2dc7ed508ae545c88daba86d592a7e37593cc64afd5a64c86dc9abcc4639dd",
+              "inputTokens": [
+                7620,
+                11057,
+                9940,
+                10870
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "32K": {
@@ -222,7 +276,19 @@
               "benchGuardOk": true,
               "wallSeconds": 19.07,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "b2a4ec6bb0fd8bafb3bc6c4f88ff5cdb6b028d8de4a33bbc665edfdf7071696c"
+              "cellDigest": "b537653ef88eaf30628a164501051e24ea507cf57d4b2b77c73b3a4c9f3e16ee",
+              "inputTokens": [
+                30338,
+                36644,
+                31276,
+                32047
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "64K": {
@@ -246,7 +312,19 @@
               "benchGuardOk": true,
               "wallSeconds": 33.29,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "11cf2c81191aead4de14180d99b95930f647244e79e8a45e6a9216471d4f8824"
+              "cellDigest": "ad3623bff538dc19104cbd31dc3e0b22a3cdae92af632314b2512e331200886d",
+              "inputTokens": [
+                65917,
+                66765,
+                63987,
+                67377
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "128K": {
@@ -270,7 +348,19 @@
               "benchGuardOk": true,
               "wallSeconds": 62.41,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "a30564584657ad09038c6d364fd76872d5958af0198e3bdad1d2ee5e2fc72980"
+              "cellDigest": "f0c878e4e6ab49a1beb9d07f24b309ae7adc9f2513eafa3c06ae70c681823fce",
+              "inputTokens": [
+                131040,
+                131713,
+                128697,
+                133530
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "256K": {
@@ -294,7 +384,19 @@
               "benchGuardOk": true,
               "wallSeconds": 127.08,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "17809608071b3f436f8d89c9ff40a0195dab6f9bc34552f5c84d86db076460c7"
+              "cellDigest": "2e5fb372b481f46227387fcd50524475be2a048d36afb0ab992e40aee8029339",
+              "inputTokens": [
+                259672,
+                265263,
+                262481,
+                260218
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "512K": {
@@ -318,7 +420,19 @@
               "benchGuardOk": true,
               "wallSeconds": 277.08,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "3853e63fcff6f599b8d34586bb7b094d33b5e231b84e8b16eb7442d414f86795"
+              "cellDigest": "49cf13acb8ac82e7e31a20efad15d390a62d9b79ef4b440c3019b0000afa2123",
+              "inputTokens": [
+                524104,
+                524213,
+                524422,
+                526672
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "1M": {
@@ -342,7 +456,19 @@
               "benchGuardOk": true,
               "wallSeconds": 662.57,
               "measuredAt": "2026-12-11T23:07:48Z",
-              "cellDigest": "5f52f434d72847650a213646689393f23b9e7baec2cb909abfdcdff0ddb343d7"
+              "cellDigest": "2c6dfeabd5bd607ba521c55dd223aecb7207816fca7efb1bcaaaa8447f038b93",
+              "inputTokens": [
+                1040000,
+                1040000,
+                1040000,
+                1040000
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           }
         }

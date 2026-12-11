@@ -122,6 +122,24 @@
             "$ref": "#/$defs/machine"
           },
           "minItems": 1
+        },
+        "promptTokenRanges": {
+          "description": "Inclusive validation bounds for submitted benchmark stops. Counts alone do not identify a prompt or set engine limits.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*[KM]$"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
         }
       },
       "required": [
@@ -129,7 +147,8 @@
         "hero",
         "engines",
         "catalogExtras",
-        "machines"
+        "machines",
+        "promptTokenRanges"
       ],
       "additionalProperties": false
     },
@@ -408,6 +427,19 @@
                 }
               }
             }
+          }
+        },
+        "fixedInputTokens": {
+          "description": "Exact per-stream input token counts for fixed stops in the primary text series.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*[KM]$"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1
           }
         }
       },
@@ -785,6 +817,12 @@
             "cellDigest": {
               "type": "string",
               "pattern": "^[0-9a-f]{64}$"
+            },
+            "inputTokens": {
+              "$ref": "#/$defs/inputTokens"
+            },
+            "outputTokens": {
+              "$ref": "#/$defs/outputTokens"
             }
           },
           "required": [
@@ -799,6 +837,46 @@
             "cellDigest"
           ],
           "additionalProperties": false
+        }
+      ]
+    },
+    "textProvenance": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/provenance"
+        },
+        {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "const": "legacy_imported_0065b411"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "inputTokens",
+                "outputTokens"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "nonTextProvenance": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/provenance"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "inputTokens": false,
+            "outputTokens": false
+          }
         }
       ]
     },
@@ -818,22 +896,11 @@
                 }
               ]
             },
-            "provenance": {
-              "$ref": "#/$defs/provenance"
-            },
+            "provenance": {},
             "status": {
               "const": "ok"
             },
-            "metrics": {
-              "oneOf": [
-                {
-                  "$ref": "#/$defs/textMetrics"
-                },
-                {
-                  "$ref": "#/$defs/imageMetrics"
-                }
-              ]
-            }
+            "metrics": {}
           },
           "required": [
             "engineVersion",
@@ -841,7 +908,31 @@
             "status",
             "metrics"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "metrics": {
+                  "$ref": "#/$defs/textMetrics"
+                },
+                "provenance": {
+                  "$ref": "#/$defs/textProvenance"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "properties": {
+                "metrics": {
+                  "$ref": "#/$defs/imageMetrics"
+                },
+                "provenance": {
+                  "$ref": "#/$defs/nonTextProvenance"
+                }
+              }
+            }
+          ]
         },
         {
           "type": "object",
@@ -858,7 +949,7 @@
               ]
             },
             "provenance": {
-              "$ref": "#/$defs/provenance"
+              "$ref": "#/$defs/nonTextProvenance"
             },
             "status": {
               "const": "aborted"
@@ -905,7 +996,7 @@
               ]
             },
             "provenance": {
-              "$ref": "#/$defs/provenance"
+              "$ref": "#/$defs/nonTextProvenance"
             },
             "status": {
               "const": "stalled"
@@ -941,7 +1032,7 @@
               ]
             },
             "provenance": {
-              "$ref": "#/$defs/provenance"
+              "$ref": "#/$defs/nonTextProvenance"
             },
             "status": {
               "const": "timeout"
@@ -1059,15 +1150,12 @@
         "status": {
           "const": "ok"
         },
-        "metrics": {
-          "oneOf": [
-            {
-              "$ref": "#/$defs/textMetrics"
-            },
-            {
-              "$ref": "#/$defs/imageMetrics"
-            }
-          ]
+        "metrics": {},
+        "inputTokens": {
+          "$ref": "#/$defs/inputTokens"
+        },
+        "outputTokens": {
+          "$ref": "#/$defs/outputTokens"
         }
       },
       "required": [
@@ -1081,7 +1169,31 @@
         "status",
         "metrics"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "metrics": {
+              "$ref": "#/$defs/textMetrics"
+            }
+          },
+          "required": [
+            "inputTokens",
+            "outputTokens"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "metrics": {
+              "$ref": "#/$defs/imageMetrics"
+            },
+            "inputTokens": false,
+            "outputTokens": false
+          }
+        }
+      ]
     },
     "semver": {
       "type": "string",
@@ -1172,6 +1284,25 @@
           ]
         }
       ]
+    },
+    "inputTokens": {
+      "description": "CLI-measured input token counts in request submission order.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "outputTokens": {
+      "description": "CLI-measured output token counts in request submission order.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "const": 128
+      }
     }
   }
 }

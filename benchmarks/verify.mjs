@@ -20,6 +20,7 @@ function validType(value, type) {
   if (type === "array") return Array.isArray(value);
   if (type === "null") return value === null;
   if (type === "number") return Number.isFinite(value);
+  if (type === "integer") return Number.isSafeInteger(value);
   return typeof value === type;
 }
 
@@ -30,6 +31,7 @@ function validUtc(value) {
 
 // The schema uses a small, closed set of Draft 2020-12 keywords.
 function validate(value, rule, path) {
+  if (rule === false) reject(path, "is not allowed");
   if (rule.$ref) return validate(value, schema.$defs[rule.$ref.slice("#/$defs/".length)], path);
   if (rule.type && !validType(value, rule.type)) reject(path, "must have type " + rule.type);
   if (Object.hasOwn(rule, "const") && value !== rule.const) reject(path, "must equal " + JSON.stringify(rule.const));
@@ -55,8 +57,11 @@ function validate(value, rule, path) {
   if (rule.minimum !== undefined && value < rule.minimum) reject(path, "is below its minimum");
   if (rule.exclusiveMinimum !== undefined && value <= rule.exclusiveMinimum) reject(path, "must exceed its minimum");
   if (rule.minItems && value.length < rule.minItems) reject(path, "must have more items");
+  if (rule.maxItems && value.length > rule.maxItems) reject(path, "must have fewer items");
   if (rule.uniqueItems && new Set(value).size !== value.length) reject(path, "must have unique items");
-  if (rule.items) value.forEach((item, index) => validate(item, rule.items, path + "[" + index + "]"));
+  if (rule.items) {
+    for (const [index, item] of value.entries()) validate(item, rule.items, path + "[" + index + "]");
+  }
   if (rule.type !== "object") return;
   for (const key of rule.required ?? []) {
     if (!Object.hasOwn(value, key)) reject(path + "." + key, "is required");
@@ -160,11 +165,48 @@ function validateTargets(panel, targets, path) {
   }
 }
 
-export function validateSnapshot(snapshot, machine, panel, engines) {
+export function validateCatalog(catalog) {
+  checkPublicData(catalog, "catalog.json");
+  validateShape(catalog, "catalog", "catalog.json");
+  for (const [stop, [min, max]] of Object.entries(catalog.promptTokenRanges)) {
+    if (min > max) reject("catalog.json.promptTokenRanges." + stop, "has an inverted token range");
+  }
+}
+
+function validatePromptStops(panel, ranges, path) {
+  const fixed = Object.keys(panel.fixedInputTokens ?? {});
+  if (panel.modality !== "text") {
+    if (fixed.length) reject(path, "sets fixed token counts on an image panel");
+    return;
+  }
+  for (const stop of panel.stops) {
+    if (!Object.hasOwn(ranges, stop)) reject(path, "has no prompt token range for " + stop);
+  }
+  for (const stop of fixed) {
+    if (!panel.stops.includes(stop)) reject(path, "sets a fixed token count for unknown stop " + stop);
+  }
+}
+
+function validateTokenEvidence({ inputTokens, outputTokens }, width, range, path) {
+  const count = Number(width);
+  if (inputTokens.length !== count || outputTokens.length !== count) {
+    reject(path, "inputTokens and outputTokens must each contain " + count + " entries");
+  }
+  const [min, max] = range;
+  for (const [index, tokens] of inputTokens.entries()) {
+    if (tokens < min || tokens > max) {
+      const expected = min === max ? String(min) : min + " to " + max;
+      reject(path + ".provenance.inputTokens[" + index + "]", "must contain " + expected + " prompt tokens");
+    }
+  }
+}
+
+export function validateSnapshot(snapshot, machine, panel, { engines, promptTokenRanges }) {
   const path = machine.id + "/" + panel.id;
   checkPublicData(snapshot, path);
   validateShape(snapshot, "result", path);
   if (snapshot.machine !== machine.id || snapshot.model !== panel.id) reject(path, "has mismatched snapshot identity");
+  validatePromptStops(panel, promptTokenRanges, path);
   const ids = Object.keys(snapshot.series);
   if (ids[0] !== "vf") reject(path, "must list vf first");
   let rivalSeen = false;
@@ -188,6 +230,11 @@ export function validateSnapshot(snapshot, machine, panel, engines) {
           reject(cellPath, "falls outside the series targets");
         }
         validateCell(cell, machine, panel, engine, cellPath);
+        if (panel.modality === "text" && cell.status === "ok" && cell.provenance.source === "measured") {
+          const fixed = id === "vf" ? panel.fixedInputTokens?.[stop] : undefined;
+          const range = fixed === undefined ? promptTokenRanges[stop] : [fixed, fixed];
+          validateTokenEvidence(cell.provenance, width, range, cellPath);
+        }
       }
     }
   }
@@ -257,7 +304,7 @@ function verifyStore(root, store) {
           }
         }
       }
-      validateSnapshot(results.get(key), machine, panel, catalog.engines);
+      validateSnapshot(results.get(key), machine, panel, catalog);
     }
   }
   for (const file of resultPaths(join(root, "benchmarks", "results"))) {
@@ -361,8 +408,7 @@ export function verifyBenchmarks(root = defaultRepoRoot) {
   const catalogPath = join(root, "benchmarks", "catalog.json");
   // Validate identities before using catalog values to resolve result paths.
   const catalog = readJson(catalogPath);
-  checkPublicData(catalog, "catalog.json");
-  validateShape(catalog, "catalog", "catalog.json");
+  validateCatalog(catalog);
   const store = loadBenchmarkStore(root, catalog);
   verifyStore(root, store);
   for (const machine of projectBenchmarkView(store).machines) {

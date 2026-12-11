@@ -9,82 +9,152 @@
         "1": {
           "8K": {
             "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 5175.6,
-              "decode": 122.8,
-              "memory": 103.4,
-              "tg_active": 123.4,
-              "e2e": 2.6,
-              "ttft_min": 1.6,
-              "ttft_max": 1.6
+              "prefill": 3498,
+              "decode": 128.7,
+              "memory": 103.2,
+              "tg_active": 129.5,
+              "e2e": 3.2,
+              "ttft_min": 2.2,
+              "ttft_max": 2.2
             },
+            "engineVersion": "0.0.32",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.32",
+              "tarballSha256": "7e7c49a01a02a6f285982a49bbaad304d789342e354361a8a75e3a2a3040b921",
+              "binarySha256": "bab76a67e6ae71f8eb403cb2a874c538a1c7943eaf8a6491af80de332df3fdc9",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 20.85,
+              "measuredAt": "2026-12-11T05:37:18Z",
+              "cellDigest": "3fbc5c722c3ae34b17a5b0f07e30df562f355e286c7e878a0fdd395d26e9f0f5",
+              "inputTokens": [
+                7620
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "32K": {
             "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 5145.6,
-              "decode": 122.6,
-              "memory": 105,
-              "tg_active": 123.6,
-              "e2e": 7.4,
-              "ttft_min": 6.4,
-              "ttft_max": 6.4
+              "prefill": 4922.8,
+              "decode": 90.6,
+              "memory": 107.5,
+              "tg_active": 91.3,
+              "e2e": 7.6,
+              "ttft_min": 6.2,
+              "ttft_max": 6.2
             },
+            "engineVersion": "0.0.32",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.32",
+              "tarballSha256": "7e7c49a01a02a6f285982a49bbaad304d789342e354361a8a75e3a2a3040b921",
+              "binarySha256": "bab76a67e6ae71f8eb403cb2a874c538a1c7943eaf8a6491af80de332df3fdc9",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 20.73,
+              "measuredAt": "2026-12-11T05:37:18Z",
+              "cellDigest": "c1c3da11139f6ae1e4b0a3d8d5e35373d0f34e790b87d38aad11889a8917f7f1",
+              "inputTokens": [
+                30338
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "64K": {
             "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 5098.8,
-              "decode": 124.8,
-              "memory": 107.2,
-              "tg_active": 126.2,
-              "e2e": 13.9,
-              "ttft_min": 12.9,
-              "ttft_max": 12.9
+              "prefill": 5037.2,
+              "decode": 86.3,
+              "memory": 109.1,
+              "tg_active": 87.1,
+              "e2e": 14.6,
+              "ttft_min": 13.1,
+              "ttft_max": 13.1
             },
+            "engineVersion": "0.0.32",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.32",
+              "tarballSha256": "7e7c49a01a02a6f285982a49bbaad304d789342e354361a8a75e3a2a3040b921",
+              "binarySha256": "bab76a67e6ae71f8eb403cb2a874c538a1c7943eaf8a6491af80de332df3fdc9",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 28.01,
+              "measuredAt": "2026-12-11T05:37:18Z",
+              "cellDigest": "917e5b77db3a90a237912c6beb74749c8e26ceadf13d5c330c143a49a7fb8f96",
+              "inputTokens": [
+                65917
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "128K": {
             "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 4994.2,
-              "decode": 121,
-              "memory": 111.9,
-              "tg_active": 122,
-              "e2e": 27.3,
-              "ttft_min": 26.2,
-              "ttft_max": 26.2
+              "prefill": 4975.3,
+              "decode": 121.4,
+              "memory": 112.2,
+              "tg_active": 123,
+              "e2e": 27.4,
+              "ttft_min": 26.3,
+              "ttft_max": 26.3
             },
+            "engineVersion": "0.0.32",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.32",
+              "tarballSha256": "7e7c49a01a02a6f285982a49bbaad304d789342e354361a8a75e3a2a3040b921",
+              "binarySha256": "bab76a67e6ae71f8eb403cb2a874c538a1c7943eaf8a6491af80de332df3fdc9",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 40.74,
+              "measuredAt": "2026-12-11T05:37:18Z",
+              "cellDigest": "eee1dbd4b7664b55737b3156ae8cb9b23177239c3bf835f7049c883833de51f7",
+              "inputTokens": [
+                131040
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "256K": {
             "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 4832.8,
-              "decode": 119.8,
-              "memory": 115.3,
-              "tg_active": 120.8,
-              "e2e": 55.3,
-              "ttft_min": 54.2,
-              "ttft_max": 54.2
+              "prefill": 4831.1,
+              "decode": 102.5,
+              "memory": 115,
+              "tg_active": 103.4,
+              "e2e": 55,
+              "ttft_min": 53.8,
+              "ttft_max": 53.8
             },
+            "engineVersion": "0.0.32",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.32",
+              "tarballSha256": "7e7c49a01a02a6f285982a49bbaad304d789342e354361a8a75e3a2a3040b921",
+              "binarySha256": "bab76a67e6ae71f8eb403cb2a874c538a1c7943eaf8a6491af80de332df3fdc9",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 68.2,
+              "measuredAt": "2026-12-11T05:37:18Z",
+              "cellDigest": "a6c6be2f2b693bd349db9343c211166e20919abcd4c2bd5b5499f7567de09a88",
+              "inputTokens": [
+                259672
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "512K": {
@@ -123,66 +193,146 @@
         "4": {
           "8K": {
             "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 4738.5,
-              "decode": 201.8,
-              "memory": 105.7,
-              "tg_active": 202.8,
-              "e2e": 9.4,
-              "ttft_min": 6.9,
-              "ttft_max": 6.9
+              "prefill": 4395.5,
+              "decode": 211.3,
+              "memory": 109.3,
+              "tg_active": 213.2,
+              "e2e": 11.4,
+              "ttft_min": 9,
+              "ttft_max": 9
             },
+            "engineVersion": "0.0.32",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.32",
+              "tarballSha256": "7e7c49a01a02a6f285982a49bbaad304d789342e354361a8a75e3a2a3040b921",
+              "binarySha256": "bab76a67e6ae71f8eb403cb2a874c538a1c7943eaf8a6491af80de332df3fdc9",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 24.62,
+              "measuredAt": "2026-12-11T05:37:18Z",
+              "cellDigest": "2b9fca433b9648c44a857b47c74cd2fa1eb1c9a8aad2e1e119523f455bccdb4b",
+              "inputTokens": [
+                7620,
+                11057,
+                9940,
+                10870
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "32K": {
             "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 4730.6,
-              "decode": 194.7,
-              "memory": 108.4,
-              "tg_active": 196.2,
-              "e2e": 30.3,
-              "ttft_min": 27.7,
-              "ttft_max": 27.7
+              "prefill": 4639.5,
+              "decode": 198.6,
+              "memory": 111.7,
+              "tg_active": 200.2,
+              "e2e": 30.6,
+              "ttft_min": 28.1,
+              "ttft_max": 28.1
             },
+            "engineVersion": "0.0.32",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.32",
+              "tarballSha256": "7e7c49a01a02a6f285982a49bbaad304d789342e354361a8a75e3a2a3040b921",
+              "binarySha256": "bab76a67e6ae71f8eb403cb2a874c538a1c7943eaf8a6491af80de332df3fdc9",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 44.25,
+              "measuredAt": "2026-12-11T05:37:18Z",
+              "cellDigest": "c2b0c969b8cb8d080cc2afbfa07988c01a2a3d9d30b5381352c7a847d0580879",
+              "inputTokens": [
+                30338,
+                36644,
+                31276,
+                32047
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "64K": {
             "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 4690.5,
-              "decode": 191.7,
-              "memory": 113.4,
-              "tg_active": 193.4,
-              "e2e": 58.5,
-              "ttft_min": 55.9,
-              "ttft_max": 55.9
+              "prefill": 4661.2,
+              "decode": 209.6,
+              "memory": 115,
+              "tg_active": 210.9,
+              "e2e": 59.1,
+              "ttft_min": 56.6,
+              "ttft_max": 56.6
             },
+            "engineVersion": "0.0.32",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.32",
+              "tarballSha256": "7e7c49a01a02a6f285982a49bbaad304d789342e354361a8a75e3a2a3040b921",
+              "binarySha256": "bab76a67e6ae71f8eb403cb2a874c538a1c7943eaf8a6491af80de332df3fdc9",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 72.53,
+              "measuredAt": "2026-12-11T05:37:18Z",
+              "cellDigest": "524a316b05d52592186435ef33eb015e37b8afca7abed9c4ec07b51359d662b0",
+              "inputTokens": [
+                65917,
+                66765,
+                63987,
+                67377
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "128K": {
             "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 4604.7,
-              "decode": 183,
-              "memory": 121.6,
-              "tg_active": 184.6,
-              "e2e": 116.6,
-              "ttft_min": 113.9,
-              "ttft_max": 113.9
+              "prefill": 4593.2,
+              "decode": 211.7,
+              "memory": 121.7,
+              "tg_active": 212.9,
+              "e2e": 116.7,
+              "ttft_min": 114.3,
+              "ttft_max": 114.3
             },
+            "engineVersion": "0.0.32",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.32",
+              "tarballSha256": "7e7c49a01a02a6f285982a49bbaad304d789342e354361a8a75e3a2a3040b921",
+              "binarySha256": "bab76a67e6ae71f8eb403cb2a874c538a1c7943eaf8a6491af80de332df3fdc9",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 130.48,
+              "measuredAt": "2026-12-11T05:37:18Z",
+              "cellDigest": "54339de43ed11d79f1f9bf0033f8887d9f1f03db972bbc6c47ddb43c279ead77",
+              "inputTokens": [
+                131040,
+                131713,
+                128697,
+                133530
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "256K": {

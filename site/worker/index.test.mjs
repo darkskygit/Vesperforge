@@ -218,9 +218,13 @@ test("fullTable groups merged format variants and discloses M5 Max fallback stop
 
 test("DeepSeek Flash four-session 200K peak agrees with the README", () => {
   const model = models.find((entry) => entry.name === "DeepSeek-V4.1-Flash");
-  assert.equal(model.scaling[4].vf.find((point) => point.ctx === "200K").memory, 208.7);
-  assert.match(model.scaling.note.summary, /\b200K\b.*\b208\.7 GiB\b/);
+  const snapshot = JSON.parse(readFileSync(new URL(`../../benchmarks/results/m5-ultra/${model.id}.json`, import.meta.url), "utf8"));
+  const { memory } = snapshot.series.vf.streams[4]["200K"].metrics;
+  assert.equal(model.scaling[4].vf.find((point) => point.ctx === "200K").memory, memory);
+  const { summary, details } = model.scaling.note;
+  assert.ok([summary, ...details].some((line) => line.includes("200K") && line.includes(num(memory) + " GiB")));
   assert.ok(model.scaling.note.details.some((detail) => detail.includes("native DSpark drafter") && detail.includes("Concurrent runs decode without drafting")));
   const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
-  assert.match(readme, /^\| DeepSeek-V4\.1-Flash \| SafeTensors \| 200K \| 4 \| Vesperforge \|[^\n]+\| 208\.7 \|$/m);
+  const row = readme.split("\n").find((line) => line.startsWith("| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge |"));
+  assert.ok(row?.endsWith(`| ${num(memory)} |`));
 });

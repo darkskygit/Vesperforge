@@ -75,8 +75,18 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    natural conversation boundaries from `8K` to `512K` and retains
    `1,040,000` tokens per stream at `1M`. Historical M5 Ultra competitors
    used fixed lengths at the shorter stops. The M5 Max SafeTensors
-   `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` sweeps use fixed target lengths,
-   with `998,000` tokens at `1M` for Flash-Next.
+   `Qwen4-35B-A3B` sweep uses fixed target lengths.
+
+   The M5 Ultra `Qwen3.8-Flash-Next` v0.0.32 sweep cuts prompts at natural
+   conversation boundaries within the native 262,144-token context. It
+   covers `8K` to `256K` at `W=1` and `8K` to `128K` at `W=4`. The five
+   remaining Vesperforge points use the fixed-length v0.0.14 measurements.
+   The retained `W=4` `256K` point is within the native context. The retained
+   `512K` and `1M` points use 4× YaRN, with 998,000 tokens per stream at `1M`.
+
+   M5 Ultra `DeepSeek-V4.1-Flash` has v0.0.35 measurements from `8K` to
+   `200K` at `W=1` and from `8K` to `128K` at `W=4`. The four-stream
+   `200K` point retains its v0.0.22 measurement.
 
    `Ling-3.2-air` and `Inkling-2-Mini` use re-tokenized prompts capped at
    `target - 256` (`7,936`, `199,744`, `999,744`). Ling truncates longer
@@ -232,31 +242,31 @@ The tables below mirror language-model measurements from `benchmarks/results/` a
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge | 1.6 | 1.6 | 2.6 | 123.4 | 122.8 | 103.4 |
+| 8K | 1 | Vesperforge | 2.2 | 2.2 | 3.2 | 129.5 | 128.7 | 103.2 |
 | 8K | 1 | oMLX | 1.7 | 1.7 | 2.7 | 117.6 | 117.6 | 103.1 |
 | 8K | 1 | oMLX Lightning | 1.7 | 1.7 | 3.4 | 77.1 | 77.1 | 105.4 |
-| 32K | 1 | Vesperforge | 6.4 | 6.4 | 7.4 | 123.6 | 122.6 | 105.0 |
+| 32K | 1 | Vesperforge | 6.2 | 6.2 | 7.6 | 91.3 | 90.6 | 107.5 |
 | 32K | 1 | oMLX | 6.4 | 6.4 | 7.5 | 111.5 | 111.5 | 104.1 |
-| 64K | 1 | Vesperforge | 12.9 | 12.9 | 13.9 | 126.2 | 124.8 | 107.2 |
+| 64K | 1 | Vesperforge | 13.1 | 13.1 | 14.6 | 87.1 | 86.3 | 109.1 |
 | 64K | 1 | oMLX | 12.8 | 12.8 | 14.0 | 105.2 | 105.2 | 105.2 |
-| 128K | 1 | Vesperforge | 26.2 | 26.2 | 27.3 | 122.0 | 121.0 | 111.9 |
+| 128K | 1 | Vesperforge | 26.3 | 26.3 | 27.4 | 123.0 | 121.4 | 112.2 |
 | 128K | 1 | oMLX | 25.8 | 25.8 | 27.2 | 95.1 | 95.1 | 107.9 |
 | 128K | 1 | oMLX Lightning | 26.7 | 26.7 | 28.1 | 87.2 | 87.2 | 110.4 |
-| 256K | 1 | Vesperforge | 54.2 | 54.2 | 55.3 | 120.8 | 119.8 | 115.3 |
+| 256K | 1 | Vesperforge | 53.8 | 53.8 | 55.0 | 103.4 | 102.5 | 115.0 |
 | 256K | 1 | oMLX | 53.3 | 53.3 | 54.7 | 88.7 | 88.7 | 113.8 |
 | 512K | 1 | Vesperforge | 115.2 | 115.2 | 116.2 | 129.0 | 127.1 | 122.0 |
 | 512K | 1 | oMLX | 115.2 | 115.2 | 116.8 | 77.8 | 77.8 | 127.6 |
 | 1M | 1 | Vesperforge | 242.5 | 242.5 | 243.4 | 148.0 | 146.5 | 134.1 |
 | 1M | 1 | oMLX | 252.5 | 252.5 | 254.5 | 65.6 | 65.6 | 163.5 |
 | 1M | 1 | oMLX Lightning | 263.8 | 263.8 | 267.5 | 34.4 | 34.4 | 153.1 |
-| 8K | 4 | Vesperforge | 6.9 | 6.9 | 9.4 | 202.8 | 201.8 | 105.7 |
+| 8K | 4 | Vesperforge | 9.0 | 9.0 | 11.4 | 213.2 | 211.3 | 109.3 |
 | 8K | 4 | oMLX | 3.7 | 11.9 | 13.6 | 144.7 | 51.5 | 103.6 |
 | 8K | 4 | oMLX Lightning | 2.1 | 11.3 | 13.3 | 109.0 | 45.3 | 105.4 |
-| 32K | 4 | Vesperforge | 27.7 | 27.7 | 30.3 | 196.2 | 194.7 | 108.4 |
+| 32K | 4 | Vesperforge | 28.1 | 28.1 | 30.6 | 200.2 | 198.6 | 111.7 |
 | 32K | 4 | oMLX | 20.9 | 27.2 | 29.2 | 138.9 | 61.2 | 108.7 |
-| 64K | 4 | Vesperforge | 55.9 | 55.9 | 58.5 | 193.4 | 191.7 | 113.4 |
+| 64K | 4 | Vesperforge | 56.6 | 56.6 | 59.1 | 210.9 | 209.6 | 115.0 |
 | 64K | 4 | oMLX | 46.3 | 53.1 | 55.3 | 128.1 | 56.7 | 112.5 |
-| 128K | 4 | Vesperforge | 113.9 | 113.9 | 116.6 | 184.6 | 183.0 | 121.6 |
+| 128K | 4 | Vesperforge | 114.3 | 114.3 | 116.7 | 212.9 | 211.7 | 121.7 |
 | 128K | 4 | oMLX | 98.7 | 106.3 | 109.2 | 102.4 | 48.1 | 124.9 |
 | 128K | 4 | oMLX Lightning | 101.5 | 110.8 | 114.4 | 81.1 | 39.6 | 126.6 |
 | 256K | 4 | Vesperforge | 234.9 | 234.9 | 237.8 | 183.5 | 180.2 | 134.8 |
@@ -296,15 +306,15 @@ The tables below mirror language-model measurements from `benchmarks/results/` a
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge | 5.7 | 5.7 | 7.7 | 65.2 | 65.1 | 210.8 |
-| 32K | 1 | Vesperforge | 24.2 | 24.2 | 26.1 | 68.1 | 67.8 | 211.1 |
-| 64K | 1 | Vesperforge | 48.0 | 48.0 | 51.1 | 41.7 | 41.5 | 211.4 |
-| 128K | 1 | Vesperforge | 95.0 | 95.0 | 98.6 | 35.3 | 35.2 | 212.1 |
-| 200K | 1 | Vesperforge | 147.3 | 147.3 | 150.5 | 40.5 | 40.5 | 212.7 |
-| 8K | 4 | Vesperforge | 39.3 | 39.3 | 45.6 | 80.2 | 80.2 | 205.7 |
-| 32K | 4 | Vesperforge | 97.9 | 97.9 | 104.6 | 75.6 | 75.6 | 205.8 |
-| 64K | 4 | Vesperforge | 187.3 | 187.3 | 194.3 | 72.3 | 72.2 | 205.9 |
-| 128K | 4 | Vesperforge | 365.2 | 365.2 | 372.8 | 67.0 | 67.0 | 207.2 |
+| 8K | 1 | Vesperforge | 6.6 | 6.6 | 8.5 | 65.7 | 65.5 | 210.8 |
+| 32K | 1 | Vesperforge | 24.8 | 24.8 | 26.7 | 69.1 | 68.9 | 211.2 |
+| 64K | 1 | Vesperforge | 48.2 | 48.2 | 51.2 | 42.5 | 42.4 | 211.3 |
+| 128K | 1 | Vesperforge | 95.2 | 95.2 | 98.7 | 36.2 | 36.1 | 212.1 |
+| 200K | 1 | Vesperforge | 147.7 | 147.7 | 150.8 | 40.9 | 40.9 | 212.7 |
+| 8K | 4 | Vesperforge | 39.8 | 39.8 | 45.9 | 82.5 | 82.5 | 205.6 |
+| 32K | 4 | Vesperforge | 95.7 | 95.7 | 102.3 | 76.6 | 76.5 | 205.8 |
+| 64K | 4 | Vesperforge | 188.2 | 188.2 | 195.2 | 72.5 | 72.4 | 206.2 |
+| 128K | 4 | Vesperforge | 369.8 | 369.8 | 377.6 | 65.4 | 65.3 | 207.3 |
 | 200K | 4 | Vesperforge | 567.9 | 567.9 | 576.4 | 60.4 | 60.4 | 208.7 |
 
 #### Ling-3.2-air

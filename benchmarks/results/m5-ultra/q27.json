@@ -28,7 +28,13 @@
               "benchGuardOk": true,
               "wallSeconds": 7.73,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "56427a393e436d8ff5dad991289ca73ed0652dd131ee426395b96b746c5a58c8"
+              "cellDigest": "75307f965bc2b1053eef23c7a449733105e4f7a899fca9a2bea985837654f62a",
+              "inputTokens": [
+                7063
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "32K": {
@@ -52,7 +58,13 @@
               "benchGuardOk": true,
               "wallSeconds": 24.34,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "a5f6c72aaa6490de693c751e3608dcc046da254cd073e1cf1d2158d49205a2fd"
+              "cellDigest": "99bebb3c28cae081133fe91bfc19687ca691bed53bc40ad7deabd94a70ea1f51",
+              "inputTokens": [
+                32758
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "64K": {
@@ -76,7 +88,13 @@
               "benchGuardOk": true,
               "wallSeconds": 51.28,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "e9fd0946f3426ab1dc01621319a00cecce35cca020a936adc5adca8e2882006e"
+              "cellDigest": "081e96a569ba70e1be1ef5c1f955c3db43544385d270a3c555b4fc688e60f4a1",
+              "inputTokens": [
+                64995
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "128K": {
@@ -100,7 +118,13 @@
               "benchGuardOk": true,
               "wallSeconds": 128.12,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "3d9f76c26c1079ec54514aa0348a9afe951c35099e8005624a6c52a0f3335d1f"
+              "cellDigest": "595182d967c37845eab1f42b2e3ea28a3c6c001d79981e683e3644e1be255158",
+              "inputTokens": [
+                131884
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "200K": {
@@ -124,7 +148,13 @@
               "benchGuardOk": true,
               "wallSeconds": 235.35,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "ce387ae7d118936772f80bc57978192b793d0c393aee0c311041ad65c6ee0cb3"
+              "cellDigest": "51e19e717405147735a7026c77c795b9d96d71c09a819f4f99de969c8be2d1b2",
+              "inputTokens": [
+                200391
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           }
         },
@@ -150,7 +180,19 @@
               "benchGuardOk": true,
               "wallSeconds": 24.06,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "a29aae252a6c0cce5313b1ed80724f63291345f2233b5fc7bf75d809703d42aa"
+              "cellDigest": "0dc7c19f7bb743caef6b8d566319770f8e4f73ec66bea0aa9a96598f1a7c7732",
+              "inputTokens": [
+                7063,
+                8423,
+                8945,
+                7582
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "32K": {
@@ -174,7 +216,19 @@
               "benchGuardOk": true,
               "wallSeconds": 90.09,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "1b9258853c54f393f2920efd34aa890f0d29e4b45ae9b4c744b85daf39524bc0"
+              "cellDigest": "b705050c89946c82505b16fa1bbd3f039233cef7d4973b81ca06454cbef7d6be",
+              "inputTokens": [
+                32758,
+                33617,
+                32924,
+                33060
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "64K": {
@@ -198,7 +252,19 @@
               "benchGuardOk": true,
               "wallSeconds": 198.99,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "6903bb4a2d9de5c624eb555d6f35579bc940407831adcea133a7780886f42218"
+              "cellDigest": "d8c292018761c277076983c08d7f24efbd89213f8e155ff8cab15efb3a3db23b",
+              "inputTokens": [
+                64995,
+                66467,
+                65577,
+                65129
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "128K": {
@@ -222,7 +288,19 @@
               "benchGuardOk": true,
               "wallSeconds": 502.19,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "ac48d099809c31683def463f2e263f530dd10d208ff9e3540131c745d2e27a2e"
+              "cellDigest": "f6425548f3c162a151f7120fb79d4a6fec205842636853229aba37d501fd9fe2",
+              "inputTokens": [
+                131884,
+                130556,
+                131209,
+                131132
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "200K": {
@@ -246,7 +324,19 @@
               "benchGuardOk": true,
               "wallSeconds": 1021.55,
               "measuredAt": "2026-12-11T22:11:50Z",
-              "cellDigest": "3382f9a934ea774727a98c0c0a802bd8d27b8c4f8fe89e8ea6d12b3e30f0d139"
+              "cellDigest": "cf980b13315fb8dc622fe96f321f262c915bfd7aeeb3e397d96ef403dfeddb4b",
+              "inputTokens": [
+                200391,
+                202584,
+                221849,
+                221073
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           }
         }

@@ -1,5 +1,39 @@
 {
   "schemaVersion": 1,
+  "promptTokenRanges": {
+    "8K": [
+      6000,
+      12000
+    ],
+    "32K": [
+      24000,
+      40960
+    ],
+    "64K": [
+      49152,
+      81920
+    ],
+    "128K": [
+      98304,
+      163840
+    ],
+    "200K": [
+      175000,
+      225000
+    ],
+    "256K": [
+      229376,
+      294912
+    ],
+    "512K": [
+      458752,
+      589824
+    ],
+    "1M": [
+      950000,
+      1048576
+    ]
+  },
   "hero": {
     "model": "qwen4",
     "streams": 1
@@ -155,6 +189,9 @@
             "512K",
             "1M"
           ],
+          "fixedInputTokens": {
+            "1M": 1040000
+          },
           "streamTargets": {
             "1": "1M",
             "4": "1M"
@@ -238,7 +275,7 @@
           "inputs": "Text, images",
           "weights": "SafeTensors, GGUF",
           "context": "1M",
-          "contextNote": "998,000-token engineering sessions",
+          "contextNote": "Engineering sessions up to 998,000 tokens",
           "checkpoint": "4-bit MLX SafeTensors",
           "seriesCheckpoint": {},
           "seriesFormat": {},
@@ -251,12 +288,16 @@
             "512K",
             "1M"
           ],
+          "fixedInputTokens": {
+            "1M": 998000
+          },
           "streamTargets": {
             "1": "1M",
             "4": "1M"
           },
           "methodologyNotes": [
-            "Offline multi-turn engineering sessions use fixed input lengths.",
+            "The latest sweep cuts prompts at conversation turns within the native context.",
+            "Retained measurements use fixed-length prompts. The extended-context points use YaRN scaling.",
             "The SafeTensors checkpoint includes a speculative head. Vesperforge can stream embedding tables from disk under memory pressure.",
             "Dotted lines bridge unmeasured stops."
           ],
@@ -316,7 +357,7 @@
             "4": "200K"
           },
           "methodologyNotes": [
-            "Prompts end at natural conversation boundaries.",
+            "Prompts end at natural conversation boundaries. The longest concurrent point comes from an earlier release.",
             "Single-stream runs use the native DSpark drafter with bit-exact verification. Concurrent runs decode without drafting and measure the union of active decode windows.",
             "oMLX did not serve this checkpoint."
           ],
@@ -344,6 +385,11 @@
             "200K",
             "1M"
           ],
+          "fixedInputTokens": {
+            "8K": 7936,
+            "200K": 199744,
+            "1M": 999744
+          },
           "streamTargets": {
             "1": "1M",
             "4": "1M"
@@ -384,6 +430,11 @@
             "200K",
             "1M"
           ],
+          "fixedInputTokens": {
+            "8K": 7936,
+            "200K": 199744,
+            "1M": 999744
+          },
           "streamTargets": {
             "1": "1M",
             "4": "200K"
