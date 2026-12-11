@@ -1,21 +1,29 @@
 //! Wire contracts of the ACP front end, run over in-memory pipes against a scripted model.
 
+use std::convert::Infallible;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use vf_harness::builtin::{self, guard::PermissionMode};
 use vf_harness::ext::{
     BoxFuture, Contribution, Item, Origin, Registry, Tool, ToolCtx, ToolOutput, ToolSpec,
 };
 use vf_harness::kernel::model::{
-    Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
+    Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq, Usage,
 };
-use vf_harness::kernel::{KernelConfig, SessionKernel};
+use vf_harness::kernel::{KernelConfig, SessionKernel, db};
 use vf_harness_proto::tree::{ExecClass, SessionAddr};
 
 /// Answers by the last message: `hello` streams a thought and a message, `call <tool> [path]`
@@ -75,6 +83,29 @@ impl Model for ScriptModel {
                         thought: None,
                     }];
                 }
+                Some(Message::User { text, .. }) if text == "mcp chain" => {
+                    turn.tool_calls.push(mcp_call("echo"));
+                    turn.usage = usage(10, 2, 3, 4);
+                }
+                Some(Message::ToolResult {
+                    call_id,
+                    content,
+                    is_error,
+                }) if call_id == "mcp-echo" && content == "echoed\nagain" && !is_error => {
+                    turn.tool_calls.push(mcp_call("fail"));
+                    turn.usage = usage(20, 5, 6, 7);
+                }
+                Some(Message::ToolResult {
+                    call_id,
+                    content,
+                    is_error,
+                }) if call_id == "mcp-fail"
+                    && content == "remote refused [redacted]"
+                    && is_error =>
+                {
+                    turn.text = "saw the MCP failure".to_owned();
+                    turn.usage = usage(30, 8, 9, 10);
+                }
                 Some(Message::User { text, .. }) if text == "hang" => {
                     sink(Delta::Reasoning("waiting".to_owned()));
                     std::future::pending::<()>().await;
@@ -84,6 +115,25 @@ impl Model for ScriptModel {
             }
             Ok(turn)
         })
+    }
+}
+
+fn mcp_call(name: &str) -> ToolCallReq {
+    ToolCallReq {
+        call_id: format!("mcp-{name}"),
+        name: format!("mcp__docs__{name}"),
+        args: json!({ "query": "sample" }),
+        thought: None,
+    }
+}
+
+fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> Usage {
+    Usage {
+        input: Some(input),
+        output: Some(output),
+        cache_read: Some(cache_read),
+        cache_write: Some(cache_write),
+        reasoning: None,
     }
 }
 
@@ -130,15 +180,20 @@ struct Harness {
     kernel: SessionKernel,
     model: Arc<ScriptModel>,
     probe: Arc<Counter>,
+    registry: Arc<Registry>,
 }
 
 /// Built-in tools and guard in `ask` mode, plus `lookup` (a read) and `probe` (a shell call that
 /// the core guard sends to a human).
 fn start(dir: &Path) -> Harness {
+    start_with_mode(dir, PermissionMode::Ask)
+}
+
+fn start_with_mode(dir: &Path, mode: PermissionMode) -> Harness {
     let model = Arc::new(ScriptModel::default());
     let lookup = Counter::new("lookup", ExecClass::Read, "lookup result");
     let probe = Counter::new("probe", ExecClass::Shell, "probed");
-    let mut contribs = builtin::core_contributions(PermissionMode::Ask);
+    let mut contribs = builtin::core_contributions(mode);
     for tool in [lookup, probe.clone()] {
         contribs.push(Contribution {
             origin: Origin::Core,
@@ -147,16 +202,18 @@ fn start(dir: &Path) -> Harness {
             item: Item::Tool(tool),
         });
     }
+    let registry = Arc::new(Registry::new(contribs));
     let kernel = SessionKernel::start(KernelConfig {
         data_dir: dir.to_path_buf(),
         model: model.clone(),
-        registry: Arc::new(Registry::new(contribs)),
+        registry: registry.clone(),
     })
     .unwrap();
     Harness {
         kernel,
         model,
         probe,
+        registry,
     }
 }
 
@@ -670,7 +727,7 @@ async fn load_replays_a_persisted_session_before_answering_and_resume_replays_no
         )
         .await;
     let resp = c.response(&id).await;
-    assert_eq!(resp["result"], json!({}), "{resp}");
+    assert_eq!(resp["result"], json!({ "configOptions": [] }), "{resp}");
     let replay = updates(&c.frames[mark..]);
     let shape: Vec<(String, String)> = replay
         .iter()
@@ -721,7 +778,7 @@ async fn load_replays_a_persisted_session_before_answering_and_resume_replays_no
             json!({ "sessionId": session, "cwd": dir.path(), "mcpServers": [] }),
         )
         .await;
-    assert_eq!(resumed, json!({}));
+    assert_eq!(resumed, json!({ "configOptions": [] }));
     assert!(updates(&c.frames[mark..]).is_empty(), "resume replayed history");
     let missing = c
         .call(
@@ -873,7 +930,8 @@ async fn bad_frames_get_standard_errors_and_the_connection_keeps_working() {
         )
         .await;
     let mcp = c.response(&mcp).await;
-    assert_eq!(mcp["error"]["data"]["lacks"], "tools", "{mcp}");
+    assert_eq!(mcp["error"]["code"], -32602, "{mcp}");
+    assert_eq!(mcp["error"]["data"]["transport"], "stdio", "{mcp}");
     let session = c.new_session(dir.path()).await;
     let image = c
         .call(
@@ -895,5 +953,558 @@ async fn bad_frames_get_standard_errors_and_the_connection_keeps_working() {
             has("method") || has("result") || has("error"),
             "frame is neither message nor response: {frame}"
         );
+    }
+}
+
+const MCP_BEARER: &str = "Bearer fictional-mcp-token-91f6";
+const MCP_SESSION: &str = "fictional-mcp-session-8c14";
+
+#[derive(Default)]
+struct MockMcp {
+    calls: Mutex<Vec<Value>>,
+    init_started: Notify,
+    tool_started: Notify,
+    hang_init: bool,
+    sse_init: bool,
+    second_page: Option<&'static str>,
+}
+
+fn open_sse(text: String) -> Response {
+    use futures_util::StreamExt;
+    let first = futures_util::stream::once(async move { Ok::<_, Infallible>(text) });
+    let stream = first.chain(futures_util::stream::pending());
+    (
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+async fn mcp_endpoint(
+    State(mock): State<Arc<MockMcp>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assert_eq!(headers[header::AUTHORIZATION], MCP_BEARER);
+    assert_eq!(
+        headers[header::ACCEPT],
+        "application/json, text/event-stream"
+    );
+    assert_eq!(body["jsonrpc"], "2.0");
+    mock.calls.lock().unwrap().push(body.clone());
+    let method = body["method"].as_str().unwrap();
+    if method == "initialize" {
+        assert_eq!(body["params"]["protocolVersion"], "2025-11-25");
+        assert!(!headers.contains_key("mcp-session-id"));
+        mock.init_started.notify_one();
+        if mock.hang_init {
+            return open_sse(": waiting\n\n".to_owned());
+        }
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": body["id"],
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "mock", "version": "1" },
+            },
+        });
+        let mut response = if mock.sse_init {
+            open_sse(format!(
+                "id: 0\r\ndata: \r\n\r\n: waiting\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\
+                 \"method\":\"notifications/message\"}}\r\n\r\nevent: message\r\ndata: {reply}\r\n\r\n"
+            ))
+        } else {
+            Json(reply).into_response()
+        };
+        response
+            .headers_mut()
+            .insert("mcp-session-id", MCP_SESSION.parse().unwrap());
+        if mock.sse_init {
+            response
+                .headers_mut()
+                .insert("mcp-protocol-version", "2025-06-18".parse().unwrap());
+        }
+        return response;
+    }
+    assert_eq!(headers["mcp-session-id"], MCP_SESSION);
+    assert_eq!(headers["mcp-protocol-version"], "2025-06-18");
+    let spec = |name: &str| {
+        json!({
+            "name": name,
+            "description": format!("mock {name}"),
+            "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } },
+        })
+    };
+    let result = match method {
+        "notifications/initialized" => {
+            assert!(body.get("id").is_none());
+            return StatusCode::ACCEPTED.into_response();
+        }
+        "tools/list" if body["params"]["cursor"].is_null() => {
+            json!({ "tools": [spec("echo")], "nextCursor": "second-page" })
+        }
+        "tools/list" => {
+            assert_eq!(body["params"]["cursor"], "second-page");
+            match mock.second_page {
+                Some("cycle") => json!({ "tools": [], "nextCursor": "second-page" }),
+                Some(name) => json!({ "tools": [spec(name)] }),
+                None => json!({ "tools": [spec("fail"), spec("hang")] }),
+            }
+        }
+        "tools/call" => match body["params"]["name"].as_str().unwrap() {
+            "echo" => {
+                assert_eq!(body["params"]["arguments"], json!({ "query": "sample" }));
+                json!({ "content": [
+                    { "type": "text", "text": "echoed" },
+                    { "type": "text", "text": "again" },
+                ] })
+            }
+            "fail" => json!({
+                "content": [{ "type": "text", "text": format!("remote refused {MCP_BEARER}") }],
+                "isError": true,
+            }),
+            "hang" => {
+                mock.tool_started.notify_one();
+                return open_sse(": waiting\n\n".to_owned());
+            }
+            _ => panic!("unexpected tool name"),
+        },
+        _ => panic!("unexpected MCP method {method}"),
+    };
+    let reply = json!({ "jsonrpc": "2.0", "id": body["id"], "result": result });
+    if method == "tools/call" && mock.sse_init {
+        open_sse(format!("data: {reply}\n\n"))
+    } else {
+        Json(reply).into_response()
+    }
+}
+
+async fn run_mcp(mock: Arc<MockMcp>) -> (String, oneshot::Sender<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/mcp", post(mcp_endpoint))
+        .with_state(mock);
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    (url, stop, server)
+}
+
+fn mcp_servers(url: &str, list: bool) -> Value {
+    let headers = if list {
+        json!([{ "name": "Authorization", "value": MCP_BEARER }])
+    } else {
+        json!({ "Authorization": MCP_BEARER })
+    };
+    json!([{ "type": "http", "name": "docs", "url": url, "headers": headers }])
+}
+
+fn main_addr(session: &str) -> SessionAddr {
+    SessionAddr {
+        session: session.to_owned(),
+        branch: "main".to_owned(),
+    }
+}
+
+fn assert_mcp_credentials_absent(dir: &Path) {
+    use rusqlite::types::ValueRef;
+    let conn = db::open(&dir.join("harness.sqlite")).unwrap();
+    let mut tables = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+        .unwrap();
+    let names = tables.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    for name in names {
+        let name = name.unwrap();
+        let escaped = name.replace('"', "\"\"");
+        let mut table = conn
+            .prepare(&format!("SELECT * FROM \"{escaped}\""))
+            .unwrap();
+        let width = table.column_count();
+        let mut rows = table.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for col in 0..width {
+                if let ValueRef::Text(data) | ValueRef::Blob(data) = row.get_ref(col).unwrap() {
+                    for secret in ["fictional-mcp-token-91f6", MCP_SESSION] {
+                        assert!(
+                            !data
+                                .windows(secret.len())
+                                .any(|part| part == secret.as_bytes()),
+                            "MCP credential stored in table {name}, column {col}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_mcp_tools_page_and_run_through_the_guard_with_turn_usage() {
+    for mode in [PermissionMode::Ask, PermissionMode::FullAccess] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = start_with_mode(dir.path(), mode);
+        let is_ask = mode == PermissionMode::Ask;
+        let mock = Arc::new(MockMcp {
+            sse_init: is_ask,
+            ..MockMcp::default()
+        });
+        let (url, stop, server) = run_mcp(mock.clone()).await;
+        let (mut c, task) = connect(&h.kernel);
+        let init = c.initialize(json!({})).await;
+        assert_eq!(
+            init["agentCapabilities"]["mcpCapabilities"],
+            json!({ "http": true, "sse": false })
+        );
+        let opened = c
+            .result(
+                "session/new",
+                json!({
+                    "cwd": dir.path(),
+                    "mcpServers": mcp_servers(&url, is_ask),
+                }),
+            )
+            .await;
+        assert_eq!(opened["configOptions"], json!([]));
+        let session = opened["sessionId"].as_str().unwrap();
+        let tool = h
+            .registry
+            .pin(&main_addr(session))
+            .tool("mcp__docs__echo")
+            .unwrap();
+        assert_eq!(tool.spec().class, ExecClass::Mcp);
+        assert_eq!(
+            tool.spec().parameters["properties"]["query"]["type"],
+            "string"
+        );
+        let id = c
+            .call(
+                "session/prompt",
+                Client::prompt_params(session, "mcp chain"),
+            )
+            .await;
+        let start = c.frames.len();
+        if is_ask {
+            for (name, calls_before_approval) in [("echo", 4), ("fail", 5)] {
+                let ask = c
+                    .until(|f| is_request(f, "session/request_permission"))
+                    .await;
+                assert_eq!(ask["params"]["sessionId"], session);
+                assert_eq!(
+                    ask["params"]["toolCall"]["title"],
+                    format!("mcp__docs__{name}")
+                );
+                assert_eq!(mock.calls.lock().unwrap().len(), calls_before_approval);
+                c.reply(
+                    &ask["id"],
+                    json!({
+                        "outcome": { "outcome": "selected", "optionId": "allow_once" }
+                    }),
+                )
+                .await;
+            }
+        }
+        let resp = c.response(&id).await;
+        assert_eq!(resp["result"]["stopReason"], "end_turn", "{resp}");
+        assert_eq!(
+            resp["result"]["usage"],
+            json!({
+                "inputTokens": 60,
+                "outputTokens": 15,
+                "cachedReadTokens": 18,
+                "cachedWriteTokens": 21,
+                "totalTokens": 114,
+            })
+        );
+        assert_eq!(resp["result"]["_meta"]["vesperforge.dev/usage"]["used"], 57);
+        let updates = updates(&c.frames[start..]);
+        assert_eq!(
+            joined(&updates, "agent_message_chunk"),
+            "saw the MCP failure"
+        );
+        let ended: Vec<_> = of_kind(&updates, "tool_call_update")
+            .into_iter()
+            .filter(|u| u.get("content").is_some())
+            .map(|u| (u["status"].as_str().unwrap(), tool_text(u)))
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                ("completed", "echoed\nagain"),
+                ("failed", "remote refused [redacted]")
+            ]
+        );
+        assert_eq!(
+            c.frames[start..]
+                .iter()
+                .filter(|f| is_request(f, "session/request_permission"))
+                .count(),
+            if is_ask { 2 } else { 0 },
+        );
+        assert_eq!(
+            mock.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|v| v["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/list",
+                "tools/call",
+                "tools/call"
+            ],
+        );
+        assert_mcp_credentials_absent(dir.path());
+        c.close_input();
+        task.await.unwrap().unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn http_mcp_reattach_and_disconnect_close_only_their_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with_mode(dir.path(), PermissionMode::FullAccess);
+    let mock = Arc::new(MockMcp::default());
+    let (url, stop, server) = run_mcp(mock.clone()).await;
+    let (mut c, task) = connect(&h.kernel);
+    c.initialize(json!({})).await;
+    let opened = c
+        .result(
+            "session/new",
+            json!({
+                "cwd": dir.path(),
+                "mcpServers": mcp_servers(&url, true),
+            }),
+        )
+        .await;
+    let session = opened["sessionId"].as_str().unwrap();
+    let addr = main_addr(session);
+    let other = c.new_session(dir.path()).await;
+    assert!(
+        h.registry
+            .pin(&main_addr(&other))
+            .tool("mcp__docs__hang")
+            .is_none()
+    );
+    let old = h.registry.pin(&addr).tool("mcp__docs__hang").unwrap();
+
+    let prompt = c
+        .call(
+            "session/prompt",
+            Client::prompt_params(session, "call mcp__docs__hang"),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), mock.tool_started.notified())
+        .await
+        .unwrap();
+    let resume = c
+        .call("session/resume", json!({ "sessionId": session }))
+        .await;
+    let mark = c.frames.len();
+    let resumed = c.response(&resume).await;
+    assert_eq!(resumed["result"]["configOptions"], json!([]), "{resumed}");
+    let ended = c.frames[mark..]
+        .iter()
+        .find(|f| is_response(f, &prompt))
+        .unwrap();
+    assert_eq!(ended["result"]["stopReason"], "cancelled");
+    assert!(h.registry.pin(&addr).tool("mcp__docs__hang").is_none());
+
+    let (mut next, next_task) = connect(&h.kernel);
+    next.initialize(json!({})).await;
+    next.result(
+        "session/load",
+        json!({
+            "sessionId": session,
+            "cwd": dir.path(),
+            "mcpServers": mcp_servers(&url, false),
+        }),
+    )
+    .await;
+    let current = h.registry.pin(&addr).tool("mcp__docs__hang").unwrap();
+    let stale = c
+        .call(
+            "session/prompt",
+            Client::prompt_params(session, "call mcp__docs__hang"),
+        )
+        .await;
+    assert_eq!(c.response(&stale).await["error"]["code"], -32602);
+    c.close_input();
+    task.await.unwrap().unwrap();
+    assert!(h.registry.pin(&addr).tool("mcp__docs__hang").is_some());
+    let mark = mock.calls.lock().unwrap().len();
+    let ctx = ToolCtx {
+        workspace: dir.path().to_owned(),
+    };
+    assert_eq!(
+        old.call(json!({}), &ctx).await,
+        ToolOutput::error("MCP session closed")
+    );
+    assert_eq!(mock.calls.lock().unwrap().len(), mark);
+
+    let prompt = next
+        .call(
+            "session/prompt",
+            Client::prompt_params(session, "call mcp__docs__hang"),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), mock.tool_started.notified())
+        .await
+        .unwrap();
+    next.close_input();
+    assert_eq!(
+        next.response(&prompt).await["result"]["stopReason"],
+        "cancelled"
+    );
+    next_task.await.unwrap().unwrap();
+    assert!(h.registry.pin(&addr).tool("mcp__docs__hang").is_none());
+    let mark = mock.calls.lock().unwrap().len();
+    assert_eq!(
+        current.call(json!({}), &ctx).await,
+        ToolOutput::error("MCP session closed")
+    );
+    assert_eq!(mock.calls.lock().unwrap().len(), mark);
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn http_mcp_discovery_is_cancelled_on_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path());
+    let mock = Arc::new(MockMcp {
+        hang_init: true,
+        ..MockMcp::default()
+    });
+    let (url, stop, server) = run_mcp(mock.clone()).await;
+    let (mut c, task) = connect(&h.kernel);
+    c.initialize(json!({})).await;
+    let open = c
+        .call(
+            "session/new",
+            json!({
+                "cwd": dir.path(),
+                "mcpServers": mcp_servers(&url, false),
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), mock.init_started.notified())
+        .await
+        .unwrap();
+    c.close_input();
+    assert_eq!(
+        c.response(&open).await["error"]["message"],
+        "the client disconnected"
+    );
+    task.await.unwrap().unwrap();
+    let conn = db::open(&dir.path().join("harness.sqlite")).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM session", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_mcp_transports_get_invalid_params_on_each_attach_method() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path());
+    let (mut c, task) = connect(&h.kernel);
+    c.initialize(json!({})).await;
+    let session = c.new_session(dir.path()).await;
+    for method in ["session/new", "session/load", "session/resume"] {
+        for transport in ["sse", "stdio", "unknown"] {
+            let req = c
+                .call(
+                    method,
+                    json!({
+                        "sessionId": session,
+                        "cwd": dir.path(),
+                        "mcpServers": [{ "type": transport, "name": "docs" }],
+                    }),
+                )
+                .await;
+            let error = c.response(&req).await["error"].clone();
+            assert_eq!(error["code"], -32602, "{error}");
+            assert_eq!(error["data"]["transport"], transport, "{error}");
+        }
+    }
+    c.close_input();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn invalid_mcp_discovery_never_publishes_a_partial_tool_set() {
+    for (second_page, code, message) in [
+        ("", -32602, "invalid or duplicate MCP tool name"),
+        ("echo", -32602, "invalid or duplicate MCP tool name"),
+        ("cycle", -32000, "repeated tool list cursor"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = start(dir.path());
+        let mock = Arc::new(MockMcp {
+            second_page: Some(second_page),
+            ..MockMcp::default()
+        });
+        let (url, stop, server) = run_mcp(mock).await;
+        let (mut c, task) = connect(&h.kernel);
+        c.initialize(json!({})).await;
+        let session = c.new_session(dir.path()).await;
+        let resume = c
+            .call(
+                "session/resume",
+                json!({
+                    "sessionId": session,
+                    "mcpServers": mcp_servers(&url, false),
+                }),
+            )
+            .await;
+        let error = c.response(&resume).await["error"].clone();
+        assert_eq!(error["code"], code, "{error}");
+        assert!(
+            error["message"].as_str().unwrap().contains(message),
+            "{error}"
+        );
+        assert!(
+            h.registry
+                .pin(&main_addr(&session))
+                .tool("mcp__docs__echo")
+                .is_none()
+        );
+        assert_eq!(
+            c.prompt(&session, "hello").await.0["result"]["stopReason"],
+            "end_turn"
+        );
+        c.close_input();
+        task.await.unwrap().unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

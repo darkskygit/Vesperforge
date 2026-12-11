@@ -84,6 +84,14 @@ pub enum ServerEvent {
         used: u64,
         #[serde(default)]
         size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_write_tokens: Option<u64>,
     },
     ApprovalRequested {
         session_uid: String,
@@ -264,6 +272,20 @@ mod tests {
     }
 
     #[test]
+    fn usage_without_token_details_keeps_its_wire_shape() -> Result<(), serde_json::Error> {
+        let legacy = json!({
+            "type": "usage_updated",
+            "session_uid": "s1",
+            "branch_id": "main",
+            "used": 42,
+            "size": null,
+        });
+        let event: ServerEvent = serde_json::from_value(legacy.clone())?;
+        assert_eq!(serde_json::to_value(event)?, legacy);
+        Ok(())
+    }
+
+    #[test]
     fn events_and_action_roundtrip_json() {
         let events = vec![
             ServerEvent::TokenDelta {
@@ -335,6 +357,10 @@ mod tests {
                 branch_id: "main".to_owned(),
                 used: 5120,
                 size: Some(131_072),
+                input_tokens: Some(4_096),
+                output_tokens: Some(1_024),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             },
             ServerEvent::ApprovalRequested {
                 session_uid: "s1".to_owned(),

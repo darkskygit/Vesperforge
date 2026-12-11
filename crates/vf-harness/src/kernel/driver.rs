@@ -13,7 +13,7 @@ use vf_harness_proto::events::{ApprovalDecision, ApprovalId, ContentPart, Envelo
 use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
 
 use super::model::{
-    Delta, ModelRequest, ModelTurn, ProjectionInput, ToolCallReq, live_images, project,
+    Delta, ModelRequest, ModelTurn, ProjectionInput, ToolCallReq, Usage, live_images, project,
 };
 use super::sandbox_action::{self, Grant, Offer};
 use super::tree::{self, NewNode};
@@ -871,7 +871,8 @@ impl SessionKernel {
                 )?;
             }
             tx.execute("UPDATE run SET draft_json = '' WHERE id = ?1", [start.run_id])?;
-            if let (Some(input), Some(output)) = (turn.usage.input, turn.usage.output) {
+            let Usage { input, output, cache_read, cache_write, .. } = turn.usage;
+            if [input, output, cache_read, cache_write].iter().any(Option::is_some) {
                 envs.push(tree::log(
                     tx,
                     start.session_id,
@@ -881,11 +882,15 @@ impl SessionKernel {
                     ServerEvent::UsageUpdated {
                         session_uid: addr.session.clone(),
                         branch_id: addr.branch.clone(),
-                        used: input
-                            .saturating_add(output)
-                            .saturating_add(turn.usage.cache_read.unwrap_or(0))
-                            .saturating_add(turn.usage.cache_write.unwrap_or(0)),
+                        used: input.unwrap_or(0)
+                            .saturating_add(output.unwrap_or(0))
+                            .saturating_add(cache_read.unwrap_or(0))
+                            .saturating_add(cache_write.unwrap_or(0)),
                         size: None,
+                        input_tokens: input,
+                        output_tokens: output,
+                        cache_read_tokens: cache_read,
+                        cache_write_tokens: cache_write,
                     },
                 )?);
             }

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
+use tokio::sync::watch;
 use vf_harness_proto::tree::{ExecClass, SessionAddr};
 use vf_harness_proto::view::PluginView;
 
@@ -357,11 +358,16 @@ struct Layer {
     plugins: BTreeMap<PathBuf, WorkspacePlugins>,
 }
 
+struct Overlay {
+    layer: Arc<Layer>,
+    owner: Option<watch::Sender<()>>,
+}
+
 /// Global contributions plus one in-memory `Origin::Session` overlay per session branch.
 pub struct Registry {
     counter: AtomicU64,
     global: RwLock<Arc<Layer>>,
-    overlays: RwLock<HashMap<SessionAddr, Arc<Layer>>>,
+    overlays: RwLock<HashMap<SessionAddr, Overlay>>,
 }
 
 impl Registry {
@@ -480,6 +486,15 @@ impl Registry {
         addr: &SessionAddr,
         contribs: Vec<Contribution>,
     ) -> Result<u64, OverlayError> {
+        self.publish_host_overlay(addr, contribs, None)
+    }
+
+    pub(crate) fn publish_host_overlay(
+        &self,
+        addr: &SessionAddr,
+        contribs: Vec<Contribution>,
+        owner: Option<watch::Sender<()>>,
+    ) -> Result<u64, OverlayError> {
         let global = self
             .global
             .read()
@@ -512,13 +527,30 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
                 addr.clone(),
-                Arc::new(Layer {
-                    rev,
-                    items: sorted(items),
-                    plugins: BTreeMap::new(),
-                }),
+                Overlay {
+                    layer: Arc::new(Layer {
+                        rev,
+                        items: sorted(items),
+                        plugins: BTreeMap::new(),
+                    }),
+                    owner,
+                },
             );
         Ok(rev)
+    }
+
+    pub(crate) fn remove_host_overlay(&self, addr: &SessionAddr, owner: &watch::Receiver<()>) {
+        let mut overlays = self
+            .overlays
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if overlays
+            .get(addr)
+            .and_then(|overlay| overlay.owner.as_ref())
+            .is_some_and(|current| current.subscribe().same_channel(owner))
+        {
+            overlays.remove(addr);
+        }
     }
 
     /// Refreshes one durable section while keeping the contributions mounted by this process.
@@ -532,7 +564,7 @@ impl Registry {
             .overlays
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let old = overlays.get(addr);
+        let old = overlays.get(addr).map(|overlay| &overlay.layer);
         let matches_key = |item: &Contribution| {
             matches!(&item.item, Item::Section { key, .. } if key == section_key)
         };
@@ -555,14 +587,17 @@ impl Registry {
         items.extend(section);
         let plugins = old.map_or_else(BTreeMap::new, |layer| layer.plugins.clone());
         let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
-        overlays.insert(
-            addr.clone(),
-            Arc::new(Layer {
-                rev,
-                items: sorted(items),
-                plugins,
-            }),
-        );
+        let layer = Arc::new(Layer {
+            rev,
+            items: sorted(items),
+            plugins,
+        });
+        match overlays.get_mut(addr) {
+            Some(overlay) => overlay.layer = layer,
+            None => {
+                overlays.insert(addr.clone(), Overlay { layer, owner: None });
+            }
+        }
     }
 
     /// The global snapshot merged with the overlay of `addr`.
@@ -593,7 +628,7 @@ impl Registry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(addr)
-            .cloned();
+            .map(|overlay| overlay.layer.clone());
         let mut items = global.items.clone();
         let mut rev = global.rev;
         if let Some(layer) = overlay {

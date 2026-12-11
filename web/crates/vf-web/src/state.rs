@@ -1372,6 +1372,7 @@ impl ClientState {
                 branch_id: _,
                 used,
                 size,
+                ..
             } => {
                 if !self.matches_session(&session_uid) {
                     return;
@@ -3020,6 +3021,10 @@ mod tests {
                 branch_id: "main".to_owned(),
                 used: 1200,
                 size: Some(8192),
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             },
         });
         assert_eq!(st.usage, Some((1200, Some(8192))));

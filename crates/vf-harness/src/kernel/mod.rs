@@ -165,6 +165,33 @@ pub struct HostInjection {
     pub contributions: Vec<Contribution>,
 }
 
+/// Keeps a host overlay attached until its owner drops it or another host replaces it.
+pub(crate) struct HostOverlay {
+    registry: Arc<Registry>,
+    addr: SessionAddr,
+    owner: watch::Receiver<()>,
+}
+
+impl HostOverlay {
+    pub(crate) fn addr(&self) -> &SessionAddr {
+        &self.addr
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.owner.has_changed().is_ok()
+    }
+
+    pub(crate) fn close(&self) {
+        self.registry.remove_host_overlay(&self.addr, &self.owner);
+    }
+}
+
+impl Drop for HostOverlay {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Where a subscription starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cursor {
@@ -663,12 +690,22 @@ impl SessionKernel {
         cwd: PathBuf,
         host: HostInjection,
     ) -> Result<SessionAddr, KernelError> {
+        self.open_host(cwd, host, None).await.map(|(addr, _)| addr)
+    }
+
+    pub(crate) async fn open_host(
+        &self,
+        cwd: PathBuf,
+        host: HostInjection,
+        owner: Option<watch::Sender<()>>,
+    ) -> Result<(SessionAddr, Option<HostOverlay>), KernelError> {
         let addr = SessionAddr {
             session: uuid::Uuid::now_v7().to_string(),
             branch: "main".to_owned(),
         };
         let prompt_blob = self.store_host_prompt(host.system_prompt.as_deref())?;
-        let config = self.mount(&addr, host, prompt_blob)?;
+        let overlay = self.host_overlay(&addr, owner.as_ref());
+        let config = self.mount(&addr, host, prompt_blob, owner)?;
         let envs = self.write(|tx| {
             let now = db::now_ms();
             tx.execute(
@@ -687,21 +724,34 @@ impl SessionKernel {
         })?;
         self.emit(envs);
         self.refresh_plugins(&addr, &cwd).await?;
-        Ok(addr)
+        Ok((addr, overlay))
     }
 
     /// Re-attaches a host to an existing branch and republishes its overlay. A host without a
     /// system prompt keeps the one the branch already has. A changed injection is recorded as a
     /// `config` node when the branch is idle.
-    pub async fn attach(
+    pub async fn attach(&self, addr: &SessionAddr, host: HostInjection) -> Result<(), KernelError> {
+        self.attach_host(addr, host, None).await.map(|_| ())
+    }
+
+    pub(crate) async fn attach_host(
         &self,
         addr: &SessionAddr,
         mut host: HostInjection,
-    ) -> Result<(), KernelError> {
+        owner: Option<watch::Sender<()>>,
+    ) -> Result<Option<HostOverlay>, KernelError> {
+        let overlay = self.host_overlay(addr, owner.as_ref());
         let supplied_blob = self.store_host_prompt(host.system_prompt.as_deref())?;
         let envs = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
             let b = tree::branch(tx, s.id, addr)?;
+            let active = active_run(tx, s.id, &addr.branch)?.is_some();
+            if active && owner.is_some() {
+                return Err(KernelError::Busy(format!(
+                    "branch {} already has a running turn",
+                    addr.branch
+                )));
+            }
             let prompt_blob = if host.system_prompt.is_some() {
                 supplied_blob
             } else if let Some((text, hash)) = Self::stored_host_prompt(tx, b.head)? {
@@ -710,11 +760,11 @@ impl SessionKernel {
             } else {
                 None
             };
-            let Some(mounted) = self.mount(addr, host, prompt_blob)? else {
+            let Some(mounted) = self.mount(addr, host, prompt_blob, owner)? else {
                 return Ok(Vec::new());
             };
             let meta = &mounted.meta;
-            if active_run(tx, s.id, &addr.branch)?.is_some() {
+            if active {
                 return Ok(Vec::new());
             }
             let path = tree::path(tx, &addr.session, b.head)?;
@@ -732,7 +782,19 @@ impl SessionKernel {
         })?;
         self.emit(envs);
         self.refresh_plugins(addr, &self.workspace(addr)?).await?;
-        Ok(())
+        Ok(overlay)
+    }
+
+    fn host_overlay(
+        &self,
+        addr: &SessionAddr,
+        owner: Option<&watch::Sender<()>>,
+    ) -> Option<HostOverlay> {
+        owner.map(|owner| HostOverlay {
+            registry: self.inner.registry.clone(),
+            addr: addr.clone(),
+            owner: owner.subscribe(),
+        })
     }
 
     fn store_host_prompt(&self, prompt: Option<&str>) -> Result<Option<String>, KernelError> {
@@ -797,13 +859,14 @@ impl SessionKernel {
         addr: &SessionAddr,
         host: HostInjection,
         prompt_blob: Option<String>,
+        owner: Option<watch::Sender<()>>,
     ) -> Result<Option<Mounted>, KernelError> {
         let mut contribs = host.contributions;
         contribs.extend(host.system_prompt.map(prompt_section));
         if contribs.is_empty() {
             self.inner
                 .registry
-                .publish_overlay(addr, Vec::new())
+                .publish_host_overlay(addr, Vec::new(), owner)
                 .map_err(|err| KernelError::Invalid(err.to_string()))?;
             return Ok(None);
         }
@@ -823,7 +886,7 @@ impl SessionKernel {
         let rev = self
             .inner
             .registry
-            .publish_overlay(addr, contribs)
+            .publish_host_overlay(addr, contribs, owner)
             .map_err(|err| KernelError::Invalid(err.to_string()))?;
         Ok(Some(Mounted {
             meta: json!({ "source": "host", "registry_rev": rev, "tools": tools, "sections": sections }),
@@ -904,7 +967,7 @@ impl SessionKernel {
                 content,
                 expected_head,
                 turn_key,
-            } => self.prompt(addr, op, content, expected_head, turn_key),
+            } => self.prompt(addr, op, content, expected_head, turn_key, None),
             KernelCommand::Steer {
                 addr,
                 op,
@@ -970,6 +1033,15 @@ impl SessionKernel {
         }
     }
 
+    pub(crate) fn prompt_host(
+        &self,
+        overlay: &HostOverlay,
+        op: OpId,
+        content: Vec<ContentPart>,
+    ) -> Result<Ack, KernelError> {
+        self.prompt(overlay.addr.clone(), op, content, None, None, Some(overlay))
+    }
+
     fn prompt(
         &self,
         addr: SessionAddr,
@@ -977,6 +1049,7 @@ impl SessionKernel {
         content: Vec<ContentPart>,
         expected_head: Option<i64>,
         turn_key: Option<String>,
+        overlay: Option<&HostOverlay>,
     ) -> Result<Ack, KernelError> {
         if content.is_empty() {
             return Err(KernelError::Invalid("prompt content is empty".to_owned()));
@@ -993,6 +1066,9 @@ impl SessionKernel {
         );
         let (ack, envs, start) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
+            if overlay.is_some_and(|overlay| !overlay.is_open()) {
+                return Err(KernelError::Conflict("the host overlay has closed".to_owned()));
+            }
             if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
                 return Ok((duplicate_ack(&env), Vec::new(), None));
             }
@@ -1149,6 +1225,12 @@ impl SessionKernel {
                 "the running turn belongs to another process".to_owned(),
             ));
         }
+        let mut ack = self.cancel_run(run_id)?;
+        ack.branch = Some(addr.branch.clone());
+        Ok(ack)
+    }
+
+    pub(crate) fn cancel_run(&self, run_id: i64) -> Result<Ack, KernelError> {
         match lock(&self.inner.live).get(&run_id) {
             Some(cancel) => {
                 // The driver may finish on its own first. Then there is nothing left to stop.
@@ -1162,7 +1244,6 @@ impl SessionKernel {
         }
         Ok(Ack {
             run: Some(run_id),
-            branch: Some(addr.branch.clone()),
             status: Some("cancelling".to_owned()),
             ..Ack::default()
         })

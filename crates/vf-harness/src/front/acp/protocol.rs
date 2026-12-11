@@ -269,6 +269,7 @@ pub struct Turn {
     /// Calls the client saw start but not end.
     open: BTreeSet<i64>,
     used: Option<u64>,
+    usage: Option<[u64; 4]>,
     error: Option<(String, String)>,
 }
 
@@ -281,6 +282,7 @@ impl Turn {
             outputs: HashMap::new(),
             open: BTreeSet::new(),
             used: None,
+            usage: None,
             error: None,
         }
     }
@@ -340,7 +342,27 @@ impl Turn {
                 }
                 None => Vec::new(),
             },
-            ServerEvent::UsageUpdated { used, size, .. } => {
+            ServerEvent::UsageUpdated {
+                used,
+                size,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                ..
+            } => {
+                let counts = [
+                    *input_tokens,
+                    *output_tokens,
+                    *cache_read_tokens,
+                    *cache_write_tokens,
+                ];
+                if counts.iter().any(Option::is_some) {
+                    let total = self.usage.get_or_insert([0; 4]);
+                    for (sum, count) in total.iter_mut().zip(counts) {
+                        *sum = sum.saturating_add(count.unwrap_or(0));
+                    }
+                }
                 self.used = Some(*used);
                 match size {
                     Some(size) => vec![update(
@@ -372,6 +394,15 @@ impl Turn {
         let mut out = json!({ "stopReason": stop });
         if let Some(used) = self.used {
             out["_meta"] = json!({ "vesperforge.dev/usage": { "used": used } });
+        }
+        if let Some([input, output, cache_read, cache_write]) = self.usage {
+            out["usage"] = json!({
+                "inputTokens": input,
+                "outputTokens": output,
+                "cachedReadTokens": cache_read,
+                "cachedWriteTokens": cache_write,
+                "totalTokens": input.saturating_add(output).saturating_add(cache_read).saturating_add(cache_write),
+            });
         }
         out
     }
