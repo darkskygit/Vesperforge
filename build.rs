@@ -133,6 +133,7 @@ fn main() {
             "_vf_dsv41_cohort_prefill_p",
             "_vf_dsv41_verify_step",
             "_vf_dsv41_copy_step",
+            "_vf_dsv41_copy_batch_step",
             "_vf_dsv41_copy_ready",
             "_vf_dsv41_copy_stats",
             "_vf_dsv41_dspark_stats",

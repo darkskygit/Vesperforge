@@ -8,6 +8,8 @@
 #include "deepseek41_snapshot.hpp"
 #include "precision.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -119,6 +121,34 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      std::span<const uint32_t> stop_tokens = {},
                                      Array* out_logits = nullptr,
                                      bool maintain_dspark = true);
+
+inline constexpr int MAX_COHORT_VERIFY_ROWS = 6;
+inline constexpr size_t MAX_COHORT_VERIFY_LANES = 4;
+
+struct VerifyCohortLane {
+    Session* session = nullptr;
+    std::span<const int32_t> tokens;
+    std::span<const uint8_t> is_image;
+    int max_emit = 1;
+    std::span<const uint32_t> stop_tokens;
+};
+
+struct CopyBatchStep {
+    std::array<uint32_t, MAX_COHORT_VERIFY_ROWS> emitted{};
+    uint32_t count = 0;
+    uint32_t drafted = 0;
+    uint32_t accepted = 0;
+    bool nonfinite = false;
+};
+
+// Verify up to six causal rows from two to four independent sessions.
+// A non-finite retained row leaves every session at its input frontier.
+std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
+    const Model& model,
+    std::span<const VerifyCohortLane> lanes,
+    const EngramBatchInput* engram_inputs,
+    vf::precision::Plan plan,
+    Array* out_logits = nullptr);
 
 // Propose up to max_drafts speculative tokens from the checkpoint-local DSpark drafter
 // without mutating session state.

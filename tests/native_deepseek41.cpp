@@ -2796,7 +2796,34 @@ void test_copy_history_unanchored() {
                      "anchored propose must return successors after draft1");
     }
 
-    std::printf("[CopyHistory] unanchored n=4/6, wrap, stop, reset, rebuild and anchored parity PASS\n");
+    {
+        CopyHistory h(3);
+        const std::vector<uint32_t> history{1, 2, 3, 4, 5, 6, 70, 71, 91, 92, 93, 4, 5};
+        h.append(history);
+        std::array<uint32_t, 2> out{};
+        require_true(h.propose_unanchored(6, 2, out, never_stop) == 2,
+                     "three-token suffix must match the earlier occurrence");
+        require_true(h.propose_unanchored(6, 2, out, never_stop, 6) == 0,
+                     "six-token prefix must reject the shorter false match");
+
+        const std::array<uint32_t, 5> prefix{1, 2, 3, 4, 5};
+        h.append(prefix);
+        require_true(h.propose_unanchored(6, 2, out, never_stop, 6) == 2 &&
+                     out == std::array<uint32_t, 2>{70, 71},
+                     "six-token prefix must return the exact match successors");
+
+        // Evict the first three tokens while preserving the indexed match and its successors.
+        const std::vector<uint32_t> filler(static_cast<size_t>(CopyHistory::window) - history.size() + 3 - 10,
+                                           1000);
+        h.append(filler);
+        h.append(prefix);
+        require_true(h.propose_unanchored(6, 2, out, never_stop) == 2,
+                     "wrapped history must retain the short suffix");
+        require_true(h.propose_unanchored(6, 2, out, never_stop, 6) == 0,
+                     "wrapped history must reject a prefix that spans evicted tokens");
+    }
+
+    std::puts("[CopyHistory] suffix confirmation, wrap, stop, reset and anchored parity PASS");
 }
 
 void test_speculative_verify_zero_ulp() {
@@ -3102,7 +3129,191 @@ void test_speculative_verify_zero_ulp() {
                      "snapshot_verify post-rollback next-step logits diverged");
     }
 
-    std::printf("[speculative verify] K=1..4 type23+type33+mxfp8+woa8+engram+SWA wrap+snapshot 0-ULP PASS\n");
+    // Each lane starts from an independent anchor near a ring wrap or a compression frontier.
+    struct Frontier {
+        std::vector<uint8_t> anchor;
+        std::vector<std::vector<uint8_t>> blocks;
+    };
+    std::vector<Frontier> frontiers;
+    for (const int start : {cfg.swa_ring_size - 2, cfg.swa_ring_size - 1, 33, 263}) {
+        Session session(cfg);
+        std::vector<Session*> sessions{&session};
+        std::vector<int32_t> prompt(static_cast<size_t>(start));
+        for (int r = 0; r < start; ++r) prompt[r] = (start + r * 23) % cfg.vocab_size;
+        const auto eng = make_engram(session, prompt, nullptr);
+        std::vector<Array> logits;
+        forward_prefill_cohort(model, sessions, {{prompt, {}, true, false, false}}, &eng,
+                               vf::precision::exact, false, logits);
+        frontiers.push_back({export_anchor(session, snap_id), export_blocks(session, snap_id)});
+    }
+
+    struct CohortCase {
+        const char* name;
+        std::vector<int> lengths;
+        std::vector<uint32_t> accepted;
+        int stop_lane = -1;
+        int budget_lane = -1;
+        int bad_lane = -1;
+        int bad_row = -1;
+    };
+    const std::vector<CohortCase> cohort_cases{
+        {"two", {4, 2}, {3, 0}},
+        {"three", {1, 3, 2}, {0, 1, 0}},
+        {"four_stop", {3, 1, 1, 1}, {2, 0, 0, 0}, 0},
+        {"four_budget", {2, 2, 1, 1}, {0, 1, 0, 0}, -1, 1},
+        {"four_anchors", {1, 1, 1, 1}, {0, 0, 0, 0}},
+        {"nonfinite_tail", {2, 1, 1}, {0, 0, 0}, -1, -1, 0, 1},
+        {"nonfinite_anchor", {2, 1, 2, 1}, {1, 0, 1, 0}, -1, -1, 3, 0},
+    };
+
+    for (const auto& c : cohort_cases) {
+        const size_t width = c.lengths.size();
+        const bool abort = c.bad_row == 0;
+        const std::string tag = std::string("verify_cohort_") + c.name;
+        std::vector<Session> batched;
+        batched.reserve(width);
+        std::vector<std::vector<int32_t>> inputs(width);
+        std::vector<std::vector<uint32_t>> stops(width);
+        std::vector<Array> expected_logits;
+        std::vector<uint32_t> first_predictions(width);
+        for (size_t i = 0; i < width; ++i) {
+            batched.emplace_back(cfg);
+            import_snapshot(batched.back(), frontiers[i].blocks, frontiers[i].anchor, snap_id);
+            Session oracle(cfg);
+            import_snapshot(oracle, frontiers[i].blocks, frontiers[i].anchor, snap_id);
+
+            auto& tokens = inputs[i];
+            int32_t token = 37 + static_cast<int32_t>(i) * 11;
+            for (int r = 0; r < c.lengths[i]; ++r) {
+                tokens.push_back(token);
+                const auto [lg, pred] = run_seq_1row(oracle, {token}, nullptr);
+                expected_logits.push_back(lg);
+                if (r == 0) {
+                    first_predictions[i] = pred[0];
+                    if (static_cast<int>(i) == c.stop_lane) stops[i].push_back(pred[0]);
+                }
+                token = static_cast<int32_t>(pred[0]);
+                if (static_cast<uint32_t>(r) == c.accepted[i]) token = (token + 1) % cfg.vocab_size;
+            }
+        }
+
+        std::optional<Model> poison_model;
+        if (c.bad_lane >= 0) {
+            int poison = cfg.vocab_size - 1;
+            while (poison == static_cast<int>(first_predictions[c.bad_lane]) ||
+                   std::any_of(inputs.begin(), inputs.end(), [&](const auto& tokens) {
+                       return std::find(tokens.begin(), tokens.end(), poison) != tokens.end();
+                   })) {
+                --poison;
+            }
+            inputs[c.bad_lane][c.bad_row] = poison;
+            poison_model = model;
+            const auto embed_key = model.key("embed.weight");
+            const auto nan = std::numeric_limits<float>::quiet_NaN();
+            auto bad_embedding = mx::full({1, cfg.hidden_size}, nan, mx::bfloat16);
+            poison_model->weights.tensors.at(embed_key) = mx::slice_update(
+                model.weights.get(embed_key), bad_embedding, {poison, 0}, {poison + 1, cfg.hidden_size});
+        }
+
+        std::vector<VerifyCohortLane> lanes;
+        EngramBatchInput engram;
+        for (size_t i = 0; i < width; ++i) {
+            const auto& tokens = inputs[i];
+            const auto lane_engram = make_engram(batched[i], tokens, nullptr);
+            for (const auto& [layer, data] : lane_engram.by_layer) {
+                auto [it, inserted] = engram.by_layer.try_emplace(layer, data);
+                if (!inserted) {
+                    auto& all = it->second;
+                    all.fp8_weights = mx::concatenate({*all.fp8_weights, *data.fp8_weights}, 0);
+                    all.ue8m0_scales = mx::concatenate({*all.ue8m0_scales, *data.ue8m0_scales}, 0);
+                    all.token_mask = mx::concatenate({*all.token_mask, *data.token_mask}, 0);
+                }
+            }
+            const int max_emit = static_cast<int>(i) == c.budget_lane ? 1 : c.lengths[i];
+            lanes.push_back({&batched[i], tokens, {}, max_emit, stops[i]});
+        }
+
+        Array logits(0.0f);
+        const auto& active_model = poison_model ? *poison_model : model;
+        const auto results = forward_verify_cohort(active_model, lanes, &engram, vf::precision::exact, &logits);
+        int offset = 0;
+        for (size_t i = 0; i < width; ++i) {
+            const bool bad_lane = static_cast<int>(i) == c.bad_lane;
+            for (int r = 0; r < c.lengths[i]; ++r) {
+                auto row = mx::slice(logits, {offset, 0}, {offset + 1, cfg.vocab_size});
+                if (bad_lane && r == c.bad_row) {
+                    require_true(!mx::all(mx::isfinite(row)).item<bool>(),
+                                 tag + " fixture must produce a non-finite row");
+                } else {
+                    require_true(compare_exact_f32(expected_logits[offset], row, tag).equal,
+                                 tag + " cohort row differs from serial logits");
+                }
+                ++offset;
+            }
+
+            Session serial(cfg);
+            import_snapshot(serial, frontiers[i].blocks, frontiers[i].anchor, snap_id);
+            const auto& result = results[i];
+            const uint32_t kept = abort ? 0 : (static_cast<int>(i) == c.stop_lane ||
+                static_cast<int>(i) == c.budget_lane ? 1 : 1 + c.accepted[i]);
+            require_true(result.nonfinite == (abort && bad_lane) && result.count == kept,
+                         tag + " non-finite flag or committed count differs");
+            require_true(result.drafted + 1 == static_cast<uint32_t>(c.lengths[i]),
+                         tag + " draft count differs");
+
+            auto& actual = batched[i];
+            auto& tokens = inputs[i];
+            int32_t next = 37 + static_cast<int32_t>(i) * 11;
+            if (kept > 0) {
+                require_true(result.accepted == c.accepted[i], tag + " acceptance differs");
+                const auto [lg, pred] = run_seq_1row(serial, {tokens.begin(), tokens.begin() + kept}, nullptr);
+                (void)lg;
+                require_true(std::equal(pred.begin(), pred.end(), result.emitted.begin()),
+                             tag + " emitted tokens differ from serial decode");
+                next = static_cast<int32_t>(result.emitted[kept - 1]);
+            }
+            assert_sessions_bit_equal(actual, serial, tag);
+            if (i == 0 && std::string_view(c.name) == "four_budget") {
+                require_true(actual.cursor % 2 == 1 && actual.ratio2_pending[0].has_pending &&
+                             actual.ratio2_pending[0].pending_pos == actual.cursor - 1,
+                             tag + " rejected second row must restore the even input's ratio-2 state");
+            }
+            for (int step = 0; step < 3; ++step) {
+                const auto [actual_row, actual_pred] = run_seq_1row(actual, {next}, nullptr);
+                const auto [serial_row, serial_pred] = run_seq_1row(serial, {next}, nullptr);
+                require_true(actual_pred == serial_pred && compare_exact_f32(serial_row, actual_row, tag).equal,
+                             tag + " continuation differs from serial decode");
+                next = static_cast<int32_t>(serial_pred[0]);
+                assert_sessions_bit_equal(actual, serial, tag);
+            }
+        }
+    }
+
+    {
+        Session a(cfg), b(cfg), ref_a(cfg), ref_b(cfg);
+        import_snapshot(a, frontiers[0].blocks, frontiers[0].anchor, snap_id);
+        import_snapshot(ref_a, frontiers[0].blocks, frontiers[0].anchor, snap_id);
+        import_snapshot(b, frontiers[1].blocks, frontiers[1].anchor, snap_id);
+        import_snapshot(ref_b, frontiers[1].blocks, frontiers[1].anchor, snap_id);
+        const std::array<int32_t, 2> tokens{37, 48};
+        const std::array<VerifyCohortLane, 2> lanes{{{&a, tokens, {}, 2, {}},
+                                                   {&b, std::span{tokens}.first(1), {}, 1, {}}}};
+        EngramBatchInput failing_engram;
+        failing_engram.provider = [](int, int, std::span<const size_t>) -> std::optional<EngramLayerInput> {
+            throw std::runtime_error("injected cohort Engram failure");
+        };
+        bool threw = false;
+        try {
+            (void)forward_verify_cohort(model, lanes, &failing_engram, vf::precision::exact);
+        } catch (const std::runtime_error& err) {
+            threw = std::string_view(err.what()) == "injected cohort Engram failure";
+        }
+        require_true(threw, "cohort Engram failure must propagate");
+        assert_sessions_bit_equal(a, ref_a, "cohort exception rollback for draft lane");
+        assert_sessions_bit_equal(b, ref_b, "cohort exception rollback for one-row lane");
+    }
+
+    std::puts("[speculative verify] single and ragged cohort rows match serial decode at 0 ULP");
 }
 
 void test_compact_candidate_cone() {
@@ -3258,6 +3469,11 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-indexer") {
             test_shared_indexer_scores();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--copy-verify") {
+            test_copy_history_unanchored();
+            test_speculative_verify_zero_ulp();
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();

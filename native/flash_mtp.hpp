@@ -289,14 +289,19 @@ public:
         append(tokens);
     }
 
+    // Allocate storage before a caller commits the corresponding model state.
+    void prepare_append() {
+        if (ring_.empty()) {
+            index_.resize(slots);
+            ring_.resize(static_cast<size_t>(window));
+        }
+    }
+
     void append(std::span<const uint32_t> tokens) {
         if (tokens.empty()) {
             return;
         }
-        if (ring_.empty()) {
-            ring_.assign(static_cast<size_t>(window), 0);
-            index_.assign(slots, 0);
-        }
+        prepare_append();
         std::array<uint32_t, max_ngram> key{};
         for (const auto token : tokens) {
             ring_[static_cast<size_t>(length_ % window)] = token;
@@ -330,15 +335,28 @@ public:
 
     // Copy rows after [tok0] without a draft anchor: tokens that followed the newest earlier
     // occurrence of (last ngram-1 committed inputs, tok0). Writes at most `limit` tokens to
-    // `out` and stops before the first token `stops` accepts.
+    // `out` and stops before the first token `stops` accepts. A longer `min_prefix`
+    // confirms the remaining prefix tokens in the ring before copying a draft.
     template<class Stops>
-    int propose_unanchored(uint32_t tok0, int limit, std::span<uint32_t> out, Stops&& stops) const {
+    int propose_unanchored(uint32_t tok0, int limit, std::span<uint32_t> out, Stops&& stops,
+                           size_t min_prefix = 0) const {
         if (limit <= 0) {
             return 0;
         }
         const auto match = find_match(tok0, 1);
         if (!match) {
             return 0;
+        }
+        if (min_prefix > static_cast<size_t>(ngram_)) {
+            const int64_t oldest = std::max<int64_t>(0, length_ - window);
+            if (min_prefix > static_cast<size_t>(*match - oldest + 1)) {
+                return 0;
+            }
+            for (int64_t p = ngram_; p < static_cast<int64_t>(min_prefix); ++p) {
+                if (at(*match - p) != at(length_ - p)) {
+                    return 0;
+                }
+            }
         }
         return copy_from(*match + 1, limit, out, std::forward<Stops>(stops));
     }

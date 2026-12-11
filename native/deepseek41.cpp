@@ -270,16 +270,16 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
 
     std::vector<Array> o_parts;
     o_parts.reserve(sessions.size());
-    const bool exact_multi_row = sessions.size() == 1 && exact_lanes && lane_lengths[0] > 1;
     const bool verify_split =
         split_attn &&
         sparse_attn_split_supported(cfg.num_heads, cfg.head_dim, cfg.swa_main_group_size,
                                     cfg.global_kv_group_size);
-    split_attn = split_attn && total_n == static_cast<int>(sessions.size()) &&
-                 std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; }) &&
-                 sparse_attn_split_supported(cfg.num_heads, cfg.head_dim, cfg.swa_main_group_size,
-                                             cfg.global_kv_group_size);
+    const bool single_rows = total_n == static_cast<int>(sessions.size()) &&
+        std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; });
+    const bool cohort_split = verify_split && (single_rows ||
+        (exact_lanes && sessions.size() > 1 && ratio > 0 && total_n <= kSparseSplitMaxLanes));
     std::vector<SparseAttnLane> split_lanes;
+    if (cohort_split) split_lanes.reserve(static_cast<size_t>(total_n));
     int offset = 0;
     for (size_t i = 0; i < sessions.size(); ++i) {
         const int len = lane_lengths[i];
@@ -296,40 +296,52 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          {offset + len, cfg.index_n_heads, cfg.index_head_dim});
             iw_lane = single ? *iw_all : mx::slice(*iw_all, {offset, 0}, {offset + len, cfg.index_n_heads});
         }
-        if (exact_multi_row) {
-            auto o_lane = attention_forward_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
-                                                       start_positions[i], layer, *sessions[i],
-                                                       shared_attns[i], model.weights, lp,
-                                                       single_row_mqa8, verify_split);
-            o_parts.push_back(std::move(o_lane));
-            offset += len;
-            continue;
-        }
-        if (split_attn) {
-            split_lanes.push_back(attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+        const bool exact_multi_row = exact_lanes && len > 1;
+        if (cohort_split) {
+            if (exact_multi_row) {
+                auto rows = attention_prepare_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                          start_positions[i], layer, *sessions[i],
-                                                         shared_attns[i], model.weights, lp,
-                                                         exact_lanes, skip_owner_compress, swa_valid_start));
-            offset += len;
-            continue;
+                                                         shared_attns[i], model.weights, lp);
+                for (auto& row : rows) split_lanes.push_back(std::move(row));
+            } else {
+                split_lanes.push_back(attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                             start_positions[i], layer, *sessions[i],
+                                                             shared_attns[i], model.weights, lp,
+                                                             exact_lanes, skip_owner_compress, swa_valid_start));
+            }
+        } else if (exact_multi_row) {
+            o_parts.push_back(attention_forward_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                            start_positions[i], layer, *sessions[i],
+                                                            shared_attns[i], model.weights, lp,
+                                                            single_row_mqa8, verify_split));
+        } else if (verify_split && len == 1) {
+            const auto lane = attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                      start_positions[i], layer, *sessions[i],
+                                                      shared_attns[i], model.weights, lp,
+                                                      exact_lanes, skip_owner_compress, swa_valid_start);
+            const auto o_lane = sparse_attn_split_gpu({lane}, model.weights.get(ap + ".attn_sink"),
+                                                       cfg.swa_main_group_size, cfg.global_kv_group_size);
+            o_parts.push_back(attention_finish_lane(o_lane, lane, cfg));
+        } else {
+            o_parts.push_back(attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                      start_positions[i], layer, *sessions[i],
+                                                      shared_attns[i], model.weights, lp,
+                                                      exact_lanes, skip_owner_compress, swa_valid_start,
+                                                      single_row_mqa8));
         }
-        auto o_lane = attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
-                                             start_positions[i], layer, *sessions[i],
-                                             shared_attns[i], model.weights, lp,
-                                             exact_lanes, skip_owner_compress, swa_valid_start,
-                                             single_row_mqa8);
-        o_parts.push_back(std::move(o_lane));
         offset += len;
     }
-    if (split_attn) {
+    if (cohort_split) {
         const Array o_split = sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
                                                     cfg.swa_main_group_size, cfg.global_kv_group_size);
-        for (size_t i = 0; i < split_lanes.size(); ++i) {
-            const int row = static_cast<int>(i);
-            const Array o_lane = split_lanes.size() == 1
+        int row = 0;
+        for (const int len : lane_lengths) {
+            if (len <= 0) continue;
+            const Array o_lane = len == total_n
                 ? o_split
-                : mx::slice(o_split, {row, 0, 0}, {row + 1, cfg.num_heads, cfg.head_dim});
-            o_parts.push_back(attention_finish_lane(o_lane, split_lanes[i], cfg));
+                : mx::slice(o_split, {row, 0, 0}, {row + len, cfg.num_heads, cfg.head_dim});
+            o_parts.push_back(attention_finish_lane(o_lane, split_lanes[static_cast<size_t>(row)], cfg));
+            row += len;
         }
     }
     Array o_all = (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
@@ -360,6 +372,16 @@ void append_state_roots(const Session& session, std::vector<Array>& roots) {
         if (pending.has_pending) {
             roots.push_back(*pending.kv_f32);
             roots.push_back(*pending.score_f32);
+        }
+    }
+}
+
+void append_verify_state_roots(const Session& session, std::vector<Array>& roots) {
+    append_state_roots(session, roots);
+    for (const auto& tape : session.active_step->ratio2_tape) {
+        for (const auto& entry : tape) {
+            roots.push_back(entry.kv_f32);
+            roots.push_back(entry.score_f32);
         }
     }
 }
@@ -1089,6 +1111,156 @@ VerifyStepResult forward_verify_step(const Model& model,
             session.rollback_step(mark, 0);
             session.commit_step(mark);
         }
+        throw;
+    }
+}
+
+std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
+    const Model& model,
+    std::span<const VerifyCohortLane> lanes,
+    const EngramBatchInput* engram_inputs,
+    vf::precision::Plan plan,
+    Array* out_logits) {
+    static_assert(MAX_COHORT_VERIFY_ROWS == kSparseSplitMaxLanes);
+    if (plan != vf::precision::exact || lanes.size() < 2 || lanes.size() > MAX_COHORT_VERIFY_LANES) {
+        throw std::invalid_argument("DeepSeek cohort verification needs two to four exact lanes");
+    }
+
+    std::vector<Session*> sessions;
+    std::vector<int> starts;
+    std::vector<int> lengths;
+    std::vector<std::vector<uint8_t>> image_masks(lanes.size());
+    std::vector<const std::vector<uint8_t>*> masks(lanes.size(), nullptr);
+    std::array<int32_t, MAX_COHORT_VERIFY_ROWS> tokens{};
+    sessions.reserve(lanes.size());
+    starts.reserve(lanes.size());
+    lengths.reserve(lanes.size());
+
+    int total_rows = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        if (lane.session == nullptr || lane.session->active_step ||
+            std::find(sessions.begin(), sessions.end(), lane.session) != sessions.end()) {
+            throw std::invalid_argument("invalid DeepSeek cohort verify session");
+        }
+        const int ring_slack = lane.session->config.swa_ring_size - lane.session->config.window_size;
+        if (lane.tokens.empty() || lane.tokens.size() > 4 || lane.max_emit <= 0 ||
+            static_cast<int>(lane.tokens.size()) > ring_slack ||
+            (!lane.is_image.empty() && lane.is_image.size() != lane.tokens.size()) ||
+            lane.tokens.size() > static_cast<size_t>(MAX_COHORT_VERIFY_ROWS - total_rows)) {
+            throw std::invalid_argument("invalid DeepSeek cohort verify rows");
+        }
+        const int rows = static_cast<int>(lane.tokens.size());
+        lane.session->check_capacity(rows);
+        sessions.push_back(lane.session);
+        starts.push_back(lane.session->cursor);
+        lengths.push_back(rows);
+        if (!lane.is_image.empty()) {
+            image_masks[i].assign(lane.is_image.begin(), lane.is_image.end());
+            masks[i] = &image_masks[i];
+        }
+        std::copy(lane.tokens.begin(), lane.tokens.end(), tokens.begin() + total_rows);
+        total_rows += rows;
+    }
+    for (Session* session : sessions) {
+        if (session->cone.active) flush_cone_tail(model, *session, plan);
+    }
+
+    std::array<uint64_t, MAX_COHORT_VERIFY_LANES> marks{};
+    size_t marked = 0;
+    const auto discard = [&] {
+        for (size_t i = 0; i < marked; ++i) {
+            sessions[i]->rollback_step(marks[i], 0);
+            sessions[i]->commit_step(marks[i]);
+        }
+        marked = 0;
+    };
+
+    try {
+        for (Session* session : sessions) {
+            marks[marked] = session->save_step_mark();
+            ++marked;
+        }
+
+        const auto& cfg = model.config;
+        const char* mqa8_env = std::getenv("VESPERFORGE_DSV41_MQA8_DECODE");
+        const bool single_row_mqa8 = mqa8_env == nullptr || std::strcmp(mqa8_env, "0") != 0;
+        const char* split_env = std::getenv("VESPERFORGE_DSV41_SPLIT_ATTN");
+        const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
+
+        auto tok_buf = mx::allocator::malloc(static_cast<size_t>(total_rows) * sizeof(int32_t));
+        std::memcpy(tok_buf.buffer().raw_ptr(), tokens.data(), static_cast<size_t>(total_rows) * sizeof(int32_t));
+        Array tok_arr(std::move(tok_buf), {total_rows}, mx::int32);
+        auto emb = model.weights.embedding(tok_arr, model.key("embed"));
+        if (emb.dtype() != mx::bfloat16) emb = mx::astype(emb, mx::bfloat16);
+        Array h = mx::broadcast_to(mx::expand_dims(emb, 1), {total_rows, cfg.hc_mult, cfg.hidden_size});
+        Array pre_mix = make_identity_pre_mix(total_rows, cfg.hc_mult);
+
+        std::vector<LaneSharedAttn> shared_attns(lanes.size());
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions, starts, lengths,
+                                                       masks, shared_attns, engram_inputs, true, false, 0,
+                                                       single_row_mqa8, {}, split_attn);
+            h = std::move(h_next);
+            pre_mix = std::move(pre_next);
+            if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+                std::vector<Array> roots{h, pre_mix};
+                for (const Session* session : sessions) append_verify_state_roots(*session, roots);
+                mx::async_eval(std::move(roots));
+            }
+        }
+
+        Array logits = final_readout(model, h, pre_mix, true);
+        Array readout = vf::verify_readout(logits);
+        std::vector<Array> roots{readout};
+        if (out_logits != nullptr) roots.push_back(logits);
+        for (const Session* session : sessions) append_verify_state_roots(*session, roots);
+        mx::eval(std::move(roots));
+        if (out_logits != nullptr) *out_logits = std::move(logits);
+
+        std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> results{};
+        const uint32_t* row = readout.data<uint32_t>();
+        bool any_nonfinite = false;
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const auto& lane = lanes[i];
+            auto& result = results[i];
+            result.drafted = static_cast<uint32_t>(lengths[i] - 1);
+            while (result.accepted < result.drafted && row[2 * result.accepted] &&
+                   row[2 * result.accepted + 1] == static_cast<uint32_t>(lane.tokens[result.accepted + 1])) {
+                ++result.accepted;
+            }
+
+            const uint32_t limit = std::min(1 + result.accepted, static_cast<uint32_t>(lane.max_emit));
+            for (uint32_t j = 0; j < limit; ++j) {
+                if (!row[2 * j]) {
+                    result.nonfinite = true;
+                    any_nonfinite = true;
+                    break;
+                }
+                const uint32_t token = row[2 * j + 1];
+                result.emitted[result.count++] = token;
+                if (std::find(lane.stop_tokens.begin(), lane.stop_tokens.end(), token) != lane.stop_tokens.end()) {
+                    break;
+                }
+            }
+            row += 2 * lengths[i];
+        }
+        if (any_nonfinite) {
+            discard();
+            for (auto& result : results) result.count = 0;
+            return results;
+        }
+
+        // Keep every mark active until all lane rollbacks have succeeded.
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            sessions[i]->cursor += lengths[i];
+            sessions[i]->rollback_step(marks[i], static_cast<int>(results[i].count),
+                                       lanes[i].tokens.data(), masks[i] ? masks[i]->data() : nullptr);
+        }
+        for (size_t i = 0; i < marked; ++i) sessions[i]->commit_step(marks[i]);
+        return results;
+    } catch (...) {
+        discard();
         throw;
     }
 }

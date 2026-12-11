@@ -79,6 +79,16 @@ verifies every proposed token with the exact decode path.
 DeepSeek-V4.1-Flash batches decode across up to four lanes and prefills in
 1,024-token chunks (`<= 4,096` ragged cohort rows) with phase-aware MLX buffer
 cache limits (`1.5 GiB` during prefill, dropping to `1.0 GiB` during decode).
+Greedy decode with two to four lanes verifies copied continuations in up to
+six rows total. A lane first checks a six-token suffix against its existing
+history ring. Matched lanes receive one draft each in rotating order before
+any lane receives another. A lane can request more drafts after it keeps all
+its drafts on the previous tick. Drafts fit within the KV slab capacity of
+the next plain decode. Compression layers share one sparse
+attention dispatch across the verified rows. A miss across the whole cohort
+uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that path
+on every tick or set `VESPERFORGE_DSV41_COPY_BATCH_NGRAM` to check a prefix of
+3 to 16 tokens.
 The `auto` plan can combine those chunks in a shared-weight prefill cohort.
 `exact` runs the chunks of each lane individually. By default, prefill skips
 expired upper decoder layers outside the trailing replay window and replays the

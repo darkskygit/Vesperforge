@@ -3452,6 +3452,78 @@ impl TextModel {
         self.decode_batch_readout(lanes, None, None, None).map(|(tokens, _)| tokens)
     }
 
+    /// Verify lossless copy drafts across two to four ready DeepSeek sessions.
+    pub fn decode_copy_batch(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32, usize)],
+    ) -> Result<[DeepSeekCopyBatchStep; 4], TextError> {
+        if self.kind != ModelKind::DeepSeek41 || !(2..=4).contains(&lanes.len()) {
+            return Err(TextError::other(
+                "copy batch needs two to four DeepSeek sessions".into(),
+            ));
+        }
+        let max_rows = if lanes.len() == 2 { 4 } else { 3 };
+        let mut inputs = [NativeDeepSeekCopyBatchLane::default(); 4];
+        let mut max_projected = 0;
+        let mut growth = 0;
+        for (input, (session, token, max_emit)) in inputs.iter_mut().zip(lanes.iter()) {
+            if !std::ptr::eq(session.model, self) || !session.ready || *max_emit == 0 {
+                return Err(TextError::other(
+                    "copy batch lanes must be ready sessions of one model with a positive budget"
+                        .into(),
+                ));
+            }
+            session.check_ids(&[*token], session.consumed)?;
+            let cap = (*max_emit).min(max_rows).min(session.context_left());
+            session
+                .next_position
+                .checked_add(cap as i32)
+                .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
+            // Native drafting stays within the KV capacity that a plain decode would use.
+            let projected = session.consumed + 1;
+            max_projected = max_projected.max(projected);
+            growth += session.projected_kv_growth(session.consumed, projected);
+            *input = NativeDeepSeekCopyBatchLane {
+                session: session.native.as_ptr(),
+                token: *token,
+                max_emit: cap as i32,
+            };
+        }
+        let plans: Vec<_> = lanes.iter().map(|(session, _, _)| session.plan).collect();
+        let plan = resolve_decode_batch_plan(&plans)?;
+        self.maybe_evict_resident_tables(false, max_projected, growth)?;
+
+        let mut steps = [DeepSeekCopyBatchStep::default(); 4];
+        for (session, _, _) in lanes.iter_mut() {
+            session.ready = false;
+        }
+        native_call(|err, cap| unsafe {
+            vf_dsv41_copy_batch_step(
+                inputs.as_ptr(),
+                lanes.len(),
+                plan.bits(),
+                steps.as_mut_ptr(),
+                err,
+                cap,
+            )
+        })?;
+        let nonfinite = steps.iter().any(|step| step.nonfinite);
+        for ((session, _, _), step) in lanes.iter_mut().zip(&steps) {
+            debug_assert!(step.accepted <= step.drafted);
+            debug_assert!(step.count <= step.accepted + 1);
+            debug_assert_eq!(step.count == 0, nonfinite);
+            session.consumed += step.count as usize;
+            session.next_position += step.count as i32;
+            session.ready = true;
+        }
+        if nonfinite {
+            return Err(TextError::other(
+                "non-finite DeepSeek copy batch logits".into(),
+            ));
+        }
+        Ok(steps)
+    }
+
     /// Decode one tick and report a device-side health record per lane. A lane with
     /// non-finite logits reports `finite == 0` instead of failing the tick. All lanes must
     /// share one precision plan.
@@ -7148,6 +7220,30 @@ struct NativeDecodeLane {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NativeDeepSeekCopyBatchLane {
+    session: *mut c_void,
+    token: u32,
+    max_emit: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DeepSeekCopyBatchStep {
+    emitted: [u32; 6],
+    count: u32,
+    drafted: u32,
+    accepted: u32,
+    nonfinite: bool,
+}
+
+impl DeepSeekCopyBatchStep {
+    pub fn committed(&self) -> &[u32] {
+        &self.emitted[..self.count as usize]
+    }
+}
+
+#[repr(C)]
 struct NativeMtpLane {
     session: *mut c_void,
     tok0: u32,
@@ -7672,6 +7768,14 @@ unsafe extern "C" {
     fn vf_dsv41_copy_ready(session: *const c_void) -> bool;
     fn vf_dsv41_copy_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_dspark_stats(session: *const c_void, out: *mut u64);
+    fn vf_dsv41_copy_batch_step(
+        lanes: *const NativeDeepSeekCopyBatchLane,
+        count: usize,
+        plan: u32,
+        out: *mut DeepSeekCopyBatchStep,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn vf_dsv41_copy_step(
         session: *mut c_void, token: u32, max_emit: i32, plan: u32,
         out_emitted: *mut u32, out_emitted_count: *mut usize,
@@ -7734,6 +7838,78 @@ mod tests {
         assert_eq!(offset_of!(NativeDFlash2BatchLane, remaining_budget), 16);
         assert_eq!(offset_of!(NativeDFlash2BatchLane, sample), 24);
         assert_eq!(size_of::<NativeDFlash2BatchLane>(), 56);
+    }
+
+    #[test]
+    fn deepseek_copy_batch_ffi_layout() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(size_of::<NativeDeepSeekCopyBatchLane>(), 16);
+        assert_eq!(align_of::<NativeDeepSeekCopyBatchLane>(), 8);
+        assert_eq!(offset_of!(NativeDeepSeekCopyBatchLane, session), 0);
+        assert_eq!(offset_of!(NativeDeepSeekCopyBatchLane, token), 8);
+        assert_eq!(offset_of!(NativeDeepSeekCopyBatchLane, max_emit), 12);
+
+        assert_eq!(size_of::<DeepSeekCopyBatchStep>(), 40);
+        assert_eq!(align_of::<DeepSeekCopyBatchStep>(), 4);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, emitted), 0);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, count), 24);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, drafted), 28);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, accepted), 32);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, nonfinite), 36);
+    }
+
+    #[test]
+    fn deepseek_copy_batch_shares_rows_and_matches_serial_decode() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let model = TextModel::load_batch(&fixture.0).unwrap();
+        let prompt: Vec<u32> = (32..=47).chain([64, 65, 66, 67]).chain(32..47).collect();
+        let make_lane = || {
+            let mut lane = model.session(128).unwrap();
+            lane.set_precision_mode(PrecisionMode::Exact);
+            lane.prefill(&prompt).unwrap();
+            lane
+        };
+        let mut actual: Vec<_> = (0..4).map(|_| make_lane()).collect();
+        let mut serial: Vec<_> = (0..4).map(|_| make_lane()).collect();
+
+        for (anchor, expected_drafts) in [(47, 2), (99, 0)] {
+            let mut lanes: Vec<_> = actual
+                .iter_mut()
+                .enumerate()
+                .map(|(i, session)| (session, anchor, if i == 3 { 1 } else { 3 }))
+                .collect();
+            let steps = model.decode_copy_batch(&mut lanes).unwrap();
+            assert_eq!(
+                steps.iter().map(|step| step.drafted).sum::<u32>(),
+                expected_drafts
+            );
+            assert!(steps.iter().all(|step| step.drafted <= 1));
+            assert_eq!(steps[3].drafted, 0);
+            assert_eq!(steps[3].count, 1);
+
+            for ((session, step), reference) in actual.iter_mut().zip(steps).zip(&mut serial) {
+                let mut token = anchor;
+                for &expected in step.committed() {
+                    token = reference.decode(token).unwrap().token_id;
+                    assert_eq!(token, expected);
+                }
+                assert_eq!(session.consumed, reference.consumed);
+                assert_eq!(session.next_position, reference.next_position);
+            }
+        }
+        for (session, reference) in actual.iter_mut().zip(&mut serial) {
+            let actual = session.decode(111).unwrap();
+            let serial = reference.decode(111).unwrap();
+            assert_eq!(actual.token_id, serial.token_id);
+            assert!(
+                actual
+                    .logits
+                    .iter()
+                    .zip(&serial.logits)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
     }
 
     #[test]

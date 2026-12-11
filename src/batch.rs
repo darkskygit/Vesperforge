@@ -1767,10 +1767,27 @@ fn decode_tick<'model>(
             return Ok(true);
         }
     }
+    // VESPERFORGE_DSV41_COPY_BATCH=0 runs the ordinary decode path for comparison.
+    let copy_batch = ready.len() >= 2
+        && !run.observe_margins
+        && model.kind() == precision::ModelKind::DeepSeek41
+        && std::env::var_os("VESPERFORGE_DSV41_COPY_BATCH").as_deref()
+            != Some(std::ffi::OsStr::new("0"));
     let mut ready = ready.as_slice();
     for &width in text_engine::decode_widths(ready.len()) {
         let (group, rest) = ready.split_at(width);
-        decode_group(model, slots, group, run)?;
+        if copy_batch
+            && width >= 2
+            && group.iter().any(|&slot| {
+                slots[slot]
+                    .as_ref()
+                    .is_some_and(|lane| lane.session.copy_ready())
+            })
+        {
+            decode_copy_batch(model, slots, group, run)?;
+        } else {
+            decode_group(model, slots, group, run)?;
+        }
         ready = rest;
     }
     Ok(true)
@@ -1998,6 +2015,55 @@ fn decode_copy<'model>(
             let lane = slots[slot].take().expect("ready slot");
             let line_no = lane.line_no;
             run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_copy_batch<'model>(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'model>>],
+    ready: &[usize],
+    run: &mut Run<'_, 'model>,
+) -> CliResult<()> {
+    let mut batch_slots = Vec::with_capacity(ready.len());
+    let mut inputs = Vec::with_capacity(ready.len());
+    for (slot, lane) in slots.iter_mut().enumerate() {
+        if !ready.contains(&slot) {
+            continue;
+        }
+        let lane = lane.as_mut().expect("ready slot");
+        let token = *lane.generation.ids.last().expect("decode input token");
+        let remaining = lane.generation.limit - lane.generation.ids.len();
+        batch_slots.push(slot);
+        inputs.push((&mut lane.session, token, remaining));
+    }
+    let width = batch_slots.len();
+    let start = Instant::now();
+    let result = model.decode_copy_batch(&mut inputs);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    let ready_at = finished - run.started;
+    drop(inputs);
+    match result {
+        Ok(steps) => {
+            let timed = batch_slots
+                .iter()
+                .any(|&slot| !slots[slot].as_ref().expect("active slot").warmup);
+            run.stats.record_decode(width, elapsed, timed);
+            for (&slot, step) in batch_slots.iter().zip(steps) {
+                let lane = slots[slot].as_mut().expect("active slot");
+                lane.record_decode(width, elapsed);
+                let warmup = lane.warmup;
+                run.accept_committed(slots, slot, step.committed(), warmup, ready_at)?;
+            }
+        }
+        Err(err) => {
+            for &slot in &batch_slots {
+                let lane = slots[slot].take().expect("active slot");
+                let line_no = lane.line_no;
+                run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
+            }
         }
     }
     Ok(())

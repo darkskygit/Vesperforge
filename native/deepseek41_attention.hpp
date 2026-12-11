@@ -2773,23 +2773,12 @@ inline Array attention_forward_lane(const Array& x_norm,
     return attention_finish_lane(o, lane, cfg);
 }
 
-// Row-exact causal multi-row attention for single-session speculative verification.
-// Shares Q/KV RoPE, SWA ring write, compressor update and index-key dequantization across
-// all rows while keeping each row's indexer and sparse attention bit-identical to sequential
-// single-row decode.
-inline Array attention_forward_exact_rows(const Array& x_norm,
-                                          const Array& q_in,
-                                          const Array& wkv_in,
-                                          const std::optional<Array>& iq_in,
-                                          const std::optional<Array>& iw_in,
-                                          int start_pos,
-                                          int layer,
-                                          Session& session,
-                                          LaneSharedAttn& shared,
-                                          const Weights& weights,
-                                          const std::string& layer_prefix,
-                                          bool single_row_mqa8,
-                                          bool split_attn) {
+// Prepare causal rows with one SWA ring write and shared index-key dequantization.
+inline std::vector<SparseAttnLane> attention_prepare_exact_rows(
+    const Array& x_norm, const Array& q_in, const Array& wkv_in,
+    const std::optional<Array>& iq_in, const std::optional<Array>& iw_in,
+    int start_pos, int layer, Session& session, LaneSharedAttn& shared,
+    const Weights& weights, const std::string& layer_prefix) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
     const int swa_valid_start = shared.swa_valid_start;
@@ -2947,16 +2936,35 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
                                            0, true, has_global_r});
     }
 
-    const Array& attn_sink = weights.get(p + ".attn_sink");
+    return row_lanes;
+}
+
+inline Array attention_forward_exact_rows(const Array& x_norm,
+                                          const Array& q_in,
+                                          const Array& wkv_in,
+                                          const std::optional<Array>& iq_in,
+                                          const std::optional<Array>& iw_in,
+                                          int start_pos,
+                                          int layer,
+                                          Session& session,
+                                          LaneSharedAttn& shared,
+                                          const Weights& weights,
+                                          const std::string& layer_prefix,
+                                          bool single_row_mqa8,
+                                          bool split_attn) {
+    const Config& cfg = session.config;
+    const auto row_lanes = attention_prepare_exact_rows(x_norm, q_in, wkv_in, iq_in, iw_in,
+                                                        start_pos, layer, session, shared, weights,
+                                                        layer_prefix);
+    const Array& attn_sink = weights.get(layer_prefix + ".attn.attn_sink");
     Array o(0.0f);
     if (split_attn && sparse_attn_split_supported(cfg.num_heads, cfg.head_dim,
                                                   cfg.swa_main_group_size, cfg.global_kv_group_size)) {
         o = sparse_attn_split_gpu(row_lanes, attn_sink, cfg.swa_main_group_size, cfg.global_kv_group_size);
     } else {
         std::vector<Array> parts;
-        parts.reserve(static_cast<size_t>(seqlen));
-        for (int r = 0; r < seqlen; ++r) {
-            const auto& lane = row_lanes[static_cast<size_t>(r)];
+        parts.reserve(row_lanes.size());
+        for (const auto& lane : row_lanes) {
             parts.push_back(sparse_attn_gpu(lane.q, lane.swa_src, lane.global_main, lane.topk_idxs,
                                             attn_sink, lane.start_pos, lane.window_size, lane.ring_size,
                                             lane.swa_valid_start, lane.swa_base, lane.use_ring,
@@ -2965,7 +2973,8 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
         }
         o = (parts.size() == 1) ? std::move(parts[0]) : mx::concatenate(parts, 0);
     }
-    return rope::apply_partial_traditional_gpu(o, inv_freqs, start_pos, 1, cfg.rope_head_dim, true);
+    return rope::apply_partial_traditional_gpu(o, row_lanes.front().inv_freqs, start_pos,
+                                             1, cfg.rope_head_dim, true);
 }
 
 // Cohort output projection: act_quant + grouped wo_a + wo_b across all lanes once per layer.
