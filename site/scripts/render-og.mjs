@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32 } from "node:zlib";
 import { MARK, MARKS, OG_THEME, OG_THEMES, markPath, faviconSvg } from "../src/brand.js";
-import { ogReadouts } from "../src/render.js";
+import { ogReadouts } from "../src/data/preview.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const url = (p) => pathToFileURL(join(root, p)).href;

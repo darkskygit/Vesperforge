@@ -4,9 +4,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import worker from "./index.js";
-import { gain, num, ogReadouts, modelList, modelStrip, fullTable } from "../src/render.js";
+import { gain, num } from "../src/format.js";
+import { ogReadouts } from "../src/data/preview.js";
 import { MARK, MARKS, markPath } from "../src/brand.js";
-import { models, machines, catalogExtras, hero } from "../src/data/benchmarks.js";
+import { models, machines, catalogExtras, hero } from "../src/data/index.js";
 
 /** An ASSETS binding that answers every request with one status and content type. */
 function assets(status, type) {
@@ -95,8 +96,10 @@ for (const page of ["index.html", "404.html"]) {
     const file = new URL(page, dist);
     assert.ok(existsSync(file), `missing ${file.pathname}: run npm run build first`);
     const html = readFileSync(file, "utf8");
+    assert.match(html, /^<!doctype html>/i);
     assert.doesNotMatch(html, /\sstyle=/);
     assert.doesNotMatch(html, /<style[\s>]/);
+    if (page === "404.html") assert.deepEqual(html.match(/<script[^>]*>/g), ['<script src="/theme.js">']);
     for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) assert.ok(/\ssrc=/.test(m[1]) && !m[2].trim(), m[0]);
   });
 }
@@ -144,15 +147,15 @@ test("the page installs with Homebrew only", () => {
 test("the link preview and icons are linked and shipped", () => {
   const html = readFileSync(new URL("index.html", dist), "utf8");
   for (const tag of [
-    '<meta property="og:image" content="https://vesperforge.dev/og.png" />',
-    '<meta property="og:image:width" content="1200" />',
-    '<meta property="og:image:height" content="630" />',
-    '<meta property="og:image:type" content="image/png" />',
-    '<meta name="twitter:card" content="summary_large_image" />',
-    '<meta name="twitter:image" content="https://vesperforge.dev/og.png" />',
-    '<link rel="apple-touch-icon" href="/apple-touch-icon.png" />',
+    '<meta property="og:image" content="https://vesperforge.dev/og.png"/>',
+    '<meta property="og:image:width" content="1200"/>',
+    '<meta property="og:image:height" content="630"/>',
+    '<meta property="og:image:type" content="image/png"/>',
+    '<meta name="twitter:card" content="summary_large_image"/>',
+    '<meta name="twitter:image" content="https://vesperforge.dev/og.png"/>',
+    '<link rel="apple-touch-icon" href="/apple-touch-icon.png"/>',
   ]) assert.ok(html.includes(tag), tag);
-  assert.match(html, /<meta property="og:image:alt" content="[^"]+" \/>/);
+  assert.match(html, /<meta property="og:image:alt" content="[^"]+"\/>/);
   for (const file of ["og.png", "apple-touch-icon.png", "favicon.svg"]) assert.ok(existsSync(new URL(file, dist)), `dist/${file}`);
   const og = readFileSync(new URL("og.png", dist));
   assert.deepEqual([og.readUInt32BE(16), og.readUInt32BE(20)], [1200, 630]);
@@ -168,7 +171,7 @@ test("the link preview and icons are linked and shipped", () => {
 
 test("the brand mark is one of the candidates and the same everywhere", () => {
   assert.ok(MARKS[MARK]);
-  for (const page of ["index.html", "404.html"]) assert.ok(readFileSync(new URL(page, dist), "utf8").includes(`<path d="${markPath()}" />`), page);
+  for (const page of ["index.html", "404.html"]) assert.ok(readFileSync(new URL(page, dist), "utf8").includes(`<path d="${markPath()}"></path>`), page);
   assert.ok(readFileSync(new URL("favicon.svg", dist), "utf8").includes(`d="${markPath()}"`));
 });
 
@@ -181,9 +184,9 @@ test("the preview's figures come from the data", () => {
 });
 
 test("the model strip and supported models list include catalog extras", () => {
-  const strip = modelStrip();
-  const list = modelList();
   const html = readFileSync(new URL("index.html", dist), "utf8");
+  const strip = html.match(/<ul class="strip-list">[\s\S]*?<\/ul>/)?.[0] ?? "";
+  const list = html.match(/<ul class="model-list"[^>]*>[\s\S]*?<\/ul>/)?.[0] ?? "";
   for (const extra of catalogExtras) {
     assert.ok(list.includes(extra.name), `modelList missing ${extra.name}`);
     assert.ok(html.includes(extra.name), `index.html missing ${extra.name}`);
@@ -195,7 +198,8 @@ test("the model strip and supported models list include catalog extras", () => {
 });
 
 test("fullTable groups merged format variants and discloses M5 Max fallback stop", () => {
-  const table = fullTable();
+  const html = readFileSync(new URL("index.html", dist), "utf8");
+  const table = html.match(/<table class="full-table">[\s\S]*?<\/table>/)?.[0] ?? "";
   assert.ok(table.includes("Vesperforge (SafeTensors)"));
   assert.ok(table.includes("Vesperforge (GGUF)"));
   assert.ok(table.includes("Vesperforge (GGUF, 128K)"));

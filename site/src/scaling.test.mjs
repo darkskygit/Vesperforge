@@ -3,10 +3,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
-import { models, machines, abortGiB, machine, headlineRuns, engines } from "./data/benchmarks.js";
-import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesLabel, shortStop, isSelf, firstStop, readout, scaleChart, scalePanel, defaultAt, compareSemver, formatVersionSpan, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
-import { benchmarks, benchNote, fullTable } from "./render.js";
-import { esc, gain, leadTag, num } from "./format.js";
+import { models, machines, abortGiB, machine, headlineRuns, engines } from "./data/index.js";
+import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesLabel, shortStop, isSelf, firstStop, defaultAt, compareSemver, formatVersionSpan, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { gain, num } from "./format.js";
+
+const prerender = new URL("../node_modules/.cache/vesperforge-site/prerender.cjs", import.meta.url);
+const built = new URL("../dist/index.html", import.meta.url);
+if (!existsSync(prerender) || !existsSync(built)) {
+  throw new Error("run npm run build first to generate the prerenderer and dist/index.html");
+}
+const { default: components } = await import(prerender);
+
+const render = (Component, props) => renderToStaticMarkup(createElement(Component, props));
+const benchmarks = () => render(components.Benchmarks);
+const benchNote = () => render(components.BenchNote);
+const fullTable = () => render(components.FullTable);
+const leadTag = (value, rival, lowerWins) => render(components.LeadTag, { value, rival, lowerWins });
+const readout = (model, streams, metricKey, index, hw) => render(components.ScalingReadout, { model, streams, metricKey, index, hw });
+const scaleChart = (model, streams, hw) => render(components.ScalingChart, { model, streams, hw });
+const scalePanel = (model, hw) => render(components.ScalePanel, { model, hw });
 
 const strip = ({ ctx, res, ...rest }) => rest;
 
@@ -208,7 +225,7 @@ for (const n of [2, 3, 5, 6, 9]) {
 
 test("the chart code names no model and counts no stops", () => {
   const allIds = new Set(machines.flatMap((hw) => hw.models.map((m) => m.id)));
-  for (const f of ["scaling.js", "site.js"]) {
+  for (const f of ["scaling.js", "components/ScalingChart.jsx", "components/ScalingReadout.jsx"]) {
     const src = readFileSync(new URL(f, import.meta.url), "utf8");
     for (const id of allIds) assert.ok(!src.includes(`"${id}"`), `${f} names ${id}`);
     assert.doesNotMatch(src, /\b7\b/, `${f} has a literal 7`);
@@ -217,8 +234,7 @@ test("the chart code names no model and counts no stops", () => {
   assert.doesNotMatch(css, /\.scale[^{]*\[data-i=/, "site.css places a stop by index");
 });
 
-const built = new URL("../dist/index.html", import.meta.url);
-test("the built page draws every machine's scaled models as charts and the rest as bars", { skip: !existsSync(built) && "run npm run build first" }, () => {
+test("the built page draws every machine's scaled models as charts and the rest as bars", () => {
   const html = readFileSync(built, "utf8");
   for (const [hi, hw] of machines.entries()) {
     assert.ok(html.includes(`data-hw-panel="${hw.id}"`), `missing hardware panel ${hw.id}`);
@@ -232,6 +248,10 @@ test("the built page draws every machine's scaled models as charts and the rest 
         const wantCharts = ["1", "4"].filter((w) => m.scaling[w]?.vf).length;
         assert.match(panel, new RegExp(`class="scale" data-hw="${hw.id}" data-model="${m.id}" data-show="${wantMetric}"`));
         assert.equal((panel.match(/class="scale-chart"/g) ?? []).length, wantCharts);
+        for (const { key } of metricsForScaling(m)) {
+          const layers = panel.match(new RegExp(`class="scale-layer" data-metric="${key}"`, "g"));
+          assert.equal(layers?.length, wantCharts, `${pid}: ${key} layers`);
+        }
       } else {
         assert.doesNotMatch(panel, /class="scale"/);
         if (!m.image) assert.equal((panel.match(/Prefill speed/g) ?? []).length, 2, `${hw.id}/${m.name}: prefill in the panel`);
@@ -421,9 +441,9 @@ test("transparency metrics (tg_active, e2e, ttft_max) render cleanly and show em
   assert.ok(roTtft.includes(">8.2 / 8.2<"));
   assert.ok(roTtft.includes(">5.0 / 9.8<"));
   const roMiss = readout(m, "1", "e2e", 1, machine);
-  assert.ok(roMiss.includes(">&mdash;<"));
+  assert.ok(roMiss.includes(">—<"));
   const roTtftMiss = readout(m, "1", "ttft_max", 1, machine);
-  assert.ok(roTtftMiss.includes(">&mdash; / 71.1<"));
+  assert.ok(roTtftMiss.includes(">— / 71.1<"));
   for (const mod of machines.flatMap((h) => h.models).filter((x) => !x.image && x.scaling)) {
     for (const w of ["1", "4"]) {
       for (const [id, pts] of Object.entries(mod.scaling[w] ?? {})) {
@@ -475,8 +495,8 @@ test("timeout state renders cleanly in readouts and the summary table for inferd
   assert.ok(fourMem.includes(">188.9 timeout<"));
 
   const table = fullTable();
-  assert.match(table, /inferd exact \(SafeTensors\)<span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>188\.9<\/td>/);
-  assert.match(table, /inferd fast \(SafeTensors\)<span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>183\.4<\/td>/);
+  assert.match(table, /inferd exact \(SafeTensors\)<span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/td><td class="na" colSpan="2">timeout \(1,800 s\)<\/td><td>188\.9<\/td>/);
+  assert.match(table, /inferd fast \(SafeTensors\)<span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/td><td class="na" colSpan="2">timeout \(1,800 s\)<\/td><td>183\.4<\/td>/);
 });
 
 test("every machine and model stamps audited Vesperforge version metadata across panels, legends, readouts and table", () => {
@@ -558,7 +578,7 @@ test("panel headers and table rows show the measured checkpoint for each format"
       for (const id of ids) {
         if (!isSelf(id)) continue;
         const checkpoint = model.seriesCheckpoint?.[id] ?? model.checkpoint;
-        assert.ok(head.includes(`<span class="panel-ckpt">${esc(checkpoint)}</span>`), `${hw.id}/${model.id}/${id}`);
+        assert.ok(head.includes(render("span", { className: "panel-ckpt", children: checkpoint })), `${hw.id}/${model.id}/${id}`);
       }
       assert.match(head, /class="panel-ver">Vesperforge v[^<]+<\/span><span class="panel-ckpt">/);
     }

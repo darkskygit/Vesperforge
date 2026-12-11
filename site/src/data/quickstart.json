@@ -1,0 +1,6 @@
+{
+  "cmd-install": "brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge\nbrew install vesperforge",
+  "cmd-prompt": "vesperforge --model ~/models/Qwen4-35B-A3B \\\n  --prompt 'Explain unified memory in two sentences.'",
+  "cmd-serve": "printf '%s\\n' '[models.qwen4]' 'kind = \"text\"' \"path = \\\"$HOME/models/Qwen4-35B-A3B\\\"\" \\\n  'lane_base_bytes = 21474836480' 'lane_bytes_per_token = 139264' > serve.toml\nvesperforge-serve --config serve.toml",
+  "cmd-image": "curl http://127.0.0.1:8080/v1/responses \\\n  -H 'content-type: application/json' \\\n  -d '{\"model\": \"qwen4\", \"stream\": true, \"input\": \"Hello\"}'"
+}

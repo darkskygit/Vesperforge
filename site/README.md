@@ -1,12 +1,13 @@
 # vesperforge.dev
 
-The Vesperforge landing page: static HTML built by Vite, served by a Cloudflare Worker. It lives
-apart from the Rust workspace and shares nothing with it.
+Rspack prerenders the Vesperforge landing page and the 404 page at build time. The Cloudflare
+Worker serves both from `dist/`. React hydrates the landing page from a hashed script, and the 404
+page loads only the prepaint theme script. The site builds independently of the Rust workspace.
 
 ```sh
 npm ci
-npm run dev             # Vite on :5173
-npm run build           # dist/
+npm run dev             # watch and serve through the Worker on :5173
+npm run build           # prerender HTML and extract hashed assets to dist/
 npm test                # after a build: the Worker's headers, the rendered numbers, no inline styles
 npm run check           # after a build: the static gates (scripts/check.mjs)
 npm run og              # redraw public/og.png, apple-touch-icon.png, favicon.svg (needs Chrome)
@@ -15,11 +16,13 @@ npm run preview         # build and start wrangler dev
 npm run deploy          # build, test, check, then wrangler deploy
 ```
 
+The dev server rebuilds the static pages on source changes. Refresh the browser to load a new build.
+
 ## Numbers
 
-Every figure on the page is in `src/data/benchmarks.js`. `src/render.js` turns it into the hero
-readout, the memory map, the benchmark panels and the full table at build time (`vite.config.js`
-replaces each `<!-- render:name -->` in `index.html`), so the page paints complete without script.
+Every figure on the page is in `src/data/benchmarks.js`. The React components and link preview
+generator read it through `src/data/index.js`. The build renders the hero readout, the memory map,
+all benchmark panels and the full table so the page paints complete without script.
 The leads (`+42%`, `2.9×`) are computed from the values; change a value and rebuild.
 
 A `machines` array holds each hardware profile (256 GB M5 Ultra, 64 GB M5 Max and 64 GB M5 Pro) with its own
@@ -44,8 +47,8 @@ spans, and explicit `×` stop markers where a runtime halted. Each panel opens a
 each stream's headline row from that stop (falling back to the last measured stop when a format
 stops earlier). Nothing in the code names a model or counts stops: fill in `scaling` for another
 model and rebuild. A chart caption uses `note.summary` for its takeaway and `note.details`
-for the optional list under Run notes. Every metric and stop is in the built page, and `src/site.js` only flips `data-show`,
-`aria-checked`, `hidden` and `.is-at` and redraws the readouts.
+for the optional list under Run notes. Every metric and stop is in the built page. React switches `data-show`,
+`aria-checked`, `hidden` and `.is-at` and updates the readouts.
 
 ## Design
 
@@ -60,7 +63,7 @@ for the optional list under Run notes. Every metric and stop is in the built pag
 
 The mark is one filled path on a 32 × 32 grid in `src/brand.js`, drawn in `currentColor`. Three
 candidates live there (`a` press-brake V-die, `b` Vesper horizon, `c` interlocked VF); `MARK` picks
-the one the header and footer render at build time (`<!-- render:brand-mark -->`).
+the one the header and footer render at build time (`src/components/Brand.jsx`).
 
 `npm run og` draws `public/og.png` (1200 × 630, `og:image` and `twitter:image`),
 `public/apple-touch-icon.png` (180 × 180) and `public/favicon.svg` from that mark, the tokens and

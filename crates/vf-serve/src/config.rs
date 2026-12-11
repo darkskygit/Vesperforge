@@ -535,14 +535,9 @@ mod tests {
             .split_once("\n```")
             .unwrap()
             .0;
-        let site = include_str!("../../../site/index.html");
-        let snippet = site
-            .split_once("<code id=\"cmd-serve\">")
-            .unwrap()
-            .1
-            .split_once("</code>")
-            .unwrap()
-            .0;
+        let site: serde_json::Value =
+            serde_json::from_str(include_str!("../../../site/src/data/quickstart.json")).unwrap();
+        let snippet = site["cmd-serve"].as_str().unwrap();
         let (write_config, launch) = snippet.split_once("\nvesperforge-serve ").unwrap();
         assert_eq!(launch, "--config serve.toml");
         let temp = tempfile::tempdir().unwrap();

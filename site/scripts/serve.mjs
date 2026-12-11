@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 import worker from "../worker/index.js";
 
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
-const port = Number(process.argv[2] ?? process.env.PORT ?? 8788);
 
 const TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -42,11 +41,17 @@ export const ASSETS = {
   },
 };
 
-const server = createServer(async (req, res) => {
-  const request = new Request(`http://localhost:${port}${req.url}`, { method: req.method, headers: req.headers });
-  const out = await worker.fetch(request, { ASSETS });
-  res.writeHead(out.status, Object.fromEntries(out.headers));
-  res.end(Buffer.from(await out.arrayBuffer()));
-});
+export function serve(port) {
+  const server = createServer(async (req, res) => {
+    const request = new Request(`http://localhost:${port}${req.url}`, { method: req.method, headers: req.headers });
+    const out = await worker.fetch(request, { ASSETS });
+    res.writeHead(out.status, Object.fromEntries(out.headers));
+    res.end(Buffer.from(await out.arrayBuffer()));
+  });
 
-server.listen(port, "127.0.0.1", () => console.log(`http://127.0.0.1:${port}/ (pid ${process.pid})`));
+  server.listen(port, "127.0.0.1", () => console.log(`http://127.0.0.1:${port}/ (pid ${process.pid})`));
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  serve(Number(process.argv[2] ?? process.env.PORT ?? 8788));
+}

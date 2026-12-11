@@ -1,6 +1,6 @@
 // The Vesperforge mark: one filled path on a 32 × 32 grid, drawn in currentColor (the page sets
 // fill: var(--ink)), so it follows the theme. Three candidates; `MARK` picks the one the site ships.
-// Changing `MARK` changes the header and footer (src/render.js) and, after `npm run og`, the
+// Changing `MARK` changes the header and footer and, after `npm run og`, the
 // favicon, the touch icon and the link preview image in public/.
 
 export const MARKS = {
@@ -30,10 +30,6 @@ export const markPath = (id = MARK) => {
   if (!m) throw new Error(`no mark "${id}" (one of ${Object.keys(MARKS).join(", ")})`);
   return m.d;
 };
-
-/** The header (22 px) and footer (16 px) mark. */
-export const brandMark = (cls = "brand-mark", id = MARK) =>
-  `<svg viewBox="0 0 32 32" class="${cls}" aria-hidden="true"><path d="${markPath(id)}" /></svg>`;
 
 /** The favicon: the mark in the page's ink on a graphite tile, legible on light and dark tab bars. */
 export const faviconSvg = (id = MARK) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">

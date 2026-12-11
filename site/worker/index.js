@@ -50,7 +50,7 @@ export default {
       h.set("content-security-policy", CSP);
       h.set("cache-control", "public, max-age=300");
     } else if (url.pathname.startsWith("/assets/") && res.ok) {
-      // Vite's content-hashed files never change under their name.
+      // Content-hashed assets never change under their name.
       h.set("cache-control", "public, max-age=31536000, immutable");
     } else if (res.ok) {
       // public/: favicon.svg, og.png, apple-touch-icon.png, theme.js, robots.txt, under fixed names.

@@ -5,7 +5,7 @@ import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import worker, { CSP } from "../worker/index.js";
-import { ogReadouts } from "../src/render.js";
+import { ogReadouts } from "../src/data/preview.js";
 import { MARK, markPath } from "../src/brand.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -85,6 +85,14 @@ const text = index
 const JARGON = ["Sinkhorn", "seg_nax", "HC_BULK", "row_exact_qmv", "ULP", "KDA", "QSA", "GDN", "MLA", "F_NOCACHE", "NOCACHE", "MTP", "NAX", "Gumbel", "DiT", "SessionTransaction", "cohort", "QMV", "PLE", "minijinja", "oQ4e", "oQ4", "int8_convrot", "u32"];
 for (const term of JARGON) if (new RegExp(`(^|[^\\w-])${term}([^\\w-]|$)`).test(text)) fail(`index.html: internal term "${term}" in the page copy`);
 
+// Public files keep their fixed names and exact bytes.
+for (const source of files("public", [])) {
+  const target = join(root, "dist", relative("public", source));
+  if (!existsSync(target) || !readFileSync(target).equals(readFileSync(join(root, source)))) {
+    fail(`${source}: missing or altered in dist`);
+  }
+}
+
 // ---------------------------------------------------------------- link preview and icons
 // Chat apps and social sites read og:image and the touch icon; a missing one is an empty card.
 const meta = (attr, name) => index.match(new RegExp(`<meta ${attr}="${name}" content="([^"]*)"`))?.[1];
@@ -106,9 +114,9 @@ for (const [attr, name] of [["property", "og:image:alt"], ["name", "twitter:imag
   }
 }
 for (const [p, h] of Object.entries(html)) {
-  if (!h.includes('<link rel="apple-touch-icon" href="/apple-touch-icon.png" />')) fail(`${p}: no apple-touch-icon link`);
-  if (!h.includes('<link rel="icon" type="image/svg+xml" href="/favicon.svg" />')) fail(`${p}: no favicon link`);
-  if (!h.includes(`<path d="${markPath()}" />`)) fail(`${p}: the brand mark is not mark "${MARK}" from src/brand.js`);
+  if (!h.includes('<link rel="apple-touch-icon" href="/apple-touch-icon.png"/>')) fail(`${p}: no apple-touch-icon link`);
+  if (!h.includes('<link rel="icon" type="image/svg+xml" href="/favicon.svg"/>')) fail(`${p}: no favicon link`);
+  if (!h.includes(`<path d="${markPath()}"></path>`)) fail(`${p}: the brand mark is not mark "${MARK}" from src/brand.js`);
 }
 /** Width, height and tEXt chunks of a PNG. */
 function png(p) {
@@ -154,6 +162,7 @@ const ungated = gated ? siteCss.replace(gated[0], "") : siteCss;
 if (/transition(-property|-duration)?\s*:/.test(ungated)) fail("src/site.css: a transition outside the reduced-motion and data-ready gate");
 if (/style-src[^;]*unsafe-inline/.test(CSP)) fail("worker: the CSP allows unsafe-inline styles");
 if (/\sstyle\s*=/.test(css)) fail("dist css: unexpected");
+if (/data:(?:font\/|application\/(?:font|x-font))/i.test(css)) fail("dist css: embedded font data");
 
 // ---------------------------------------------------------------- open-source hygiene
 // Nothing local leaks into what ships: no home directories, private addresses or email addresses.

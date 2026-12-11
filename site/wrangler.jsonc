@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  // vesperforge.dev: static pages built by Vite (dist). The Worker sends www to the apex, answers
+  // vesperforge.dev: prerendered pages in dist. The Worker sends www to the apex, answers
   // /healthz and adds security and cache headers; everything else is the assets.
   "name": "vesperforge-site",
   "main": "worker/index.js",
