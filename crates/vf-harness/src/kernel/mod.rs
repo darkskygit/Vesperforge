@@ -15,6 +15,7 @@ pub mod model;
 mod rollback;
 mod sandbox_action;
 pub mod secret;
+mod tool_action;
 mod tree;
 
 use std::collections::HashMap;
@@ -37,7 +38,7 @@ use vf_harness_proto::tree::{Branch, Node, NodeKind, OpId, SessionAddr};
 
 use crate::ext::{Contribution, Item, Origin, Registry};
 use lock::ProcLock;
-use model::{Model, SKIPPED_TEXT, UNKNOWN_TEXT};
+use model::Model;
 use tree::NewNode;
 
 pub use secret::Secret;
@@ -50,6 +51,10 @@ pub enum KernelError {
     NotFound(String),
     Busy(String),
     Stale(String),
+    StaleView {
+        expected: u64,
+        current: u64,
+    },
     Conflict(String),
     Invalid(String),
     Unsupported(String),
@@ -72,6 +77,7 @@ impl KernelError {
             Self::NotFound(_) => "not_found",
             Self::Busy(_) => "busy",
             Self::Stale(_) => "stale",
+            Self::StaleView { .. } => "stale_view",
             Self::Conflict(_) => "conflict",
             Self::Invalid(_) => "invalid",
             Self::Unsupported(_) => "unsupported",
@@ -86,6 +92,9 @@ impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rejected { message, .. } => f.write_str(message),
+            Self::StaleView { expected, current } => {
+                write!(f, "view revision {expected} does not match {current}")
+            }
             Self::Db(err) => write!(f, "database: {err}"),
             Self::Io(err) => write!(f, "io: {err}"),
             Self::Model { kind, message } => write!(f, "model {kind}: {message}"),
@@ -226,6 +235,7 @@ pub struct PathSnapshot {
     pub addr: SessionAddr,
     pub head: Option<i64>,
     pub rev: u64,
+    pub view_revision: u64,
     pub nodes: Vec<Node>,
     /// The active run, if any.
     pub run: Option<RunView>,
@@ -573,10 +583,13 @@ impl SessionKernel {
         &self.inner.owner
     }
 
-    /// Current registry revision for the host view of a branch.
+    /// Durable revision of the branch projection.
     pub fn view_revision(&self, addr: &SessionAddr) -> Result<u64, KernelError> {
-        let workspace = self.workspace(addr)?;
-        Ok(self.inner.registry.pin_for_workspace(addr, &workspace).rev)
+        self.with_db(|conn| {
+            let session = tree::session(conn, &addr.session)?;
+            tree::branch(conn, session.id, addr)?;
+            Ok(tree::last_seq(conn, session.id, &addr.branch)? + 1)
+        })
     }
 
     /// Counts for the recovery page. Reading them proves the database answers.
@@ -713,7 +726,7 @@ impl SessionKernel {
         let live = self
             .inner
             .registry
-            .pin_for_workspace(addr, &self.workspace(addr)?)
+            .pin(addr)
             .sections()
             .into_iter()
             .find_map(|(key, text)| (key == HOST_PROMPT_KEY).then_some(text));
@@ -739,6 +752,17 @@ impl SessionKernel {
                 .map(Some)
                 .map_err(|err| KernelError::Blob(err.to_string()))
         })
+    }
+
+    /// Restores the durable system prompt without writing a new configuration.
+    pub fn restore_host_overlay(&self, addr: &SessionAddr) -> Result<(), KernelError> {
+        if !self.inner.registry.has_overlay(addr) {
+            let sections = self.host_prompt(addr)?.map(prompt_section);
+            self.inner
+                .registry
+                .publish_overlay_if_absent(addr, sections.into_iter().collect());
+        }
+        Ok(())
     }
 
     /// Publishes the host overlay of `addr`. An empty injection clears the overlay a previous
@@ -858,7 +882,10 @@ impl SessionKernel {
                 content,
                 expected_head,
                 turn_key,
-            } => self.prompt(addr, op, content, expected_head, turn_key),
+            } => {
+                self.restore_host_overlay(&addr)?;
+                self.prompt(addr, op, content, expected_head, turn_key)
+            }
             KernelCommand::Steer {
                 addr,
                 op,
@@ -907,8 +934,17 @@ impl SessionKernel {
                 instance,
                 action_id,
                 input,
-                ..
-            } if instance == "host" => self.host_action(&addr, &op, &action_id, &input).await,
+                view_revision,
+            } if instance == "host" => {
+                let kernel = self.clone();
+                tokio::spawn(async move {
+                    kernel
+                        .dispatch_host_action(&addr, &op, view_revision, &action_id, &input)
+                        .await
+                })
+                .await
+                .map_err(|err| KernelError::Io(std::io::Error::other(err)))?
+            }
             KernelCommand::Action { .. } => Err(KernelError::Unsupported(
                 "view actions are not available in this build".to_owned(),
             )),
@@ -957,7 +993,7 @@ impl SessionKernel {
             let mut envs = Vec::new();
             let mut parent = b.head;
             for (call_node, call_id, state) in tree::dangling_calls(tx, &path)? {
-                let body = if state.as_deref() == Some("unknown") { UNKNOWN_TEXT } else { SKIPPED_TEXT };
+                let body = tool_action::settle_skipped_exec(tx, call_node, state.as_deref())?;
                 let id = tree::insert_node(
                     tx,
                     s.id,
@@ -1420,7 +1456,8 @@ impl SessionKernel {
             let conn: &Connection = &tx;
             let s = tree::session(conn, &addr.session)?;
             let b = tree::branch(conn, s.id, addr)?;
-            let nodes = tree::path(conn, &addr.session, b.head)?;
+            let mut nodes = tree::path(conn, &addr.session, b.head)?;
+            tool_action::restore_unknown_status(conn, s.id, &mut nodes)?;
             let run = conn
                 .query_row(
                     &format!(
@@ -1481,7 +1518,7 @@ impl SessionKernel {
             let stage_layout = layout::saved_layout(conn, &s.workspace_root)?;
             let file_rollback_files = rollback::file_rows(conn, &nodes)?;
             let usage = tree::latest_usage(conn, s.id, &addr.branch)?;
-            Ok(PathSnapshot { addr: addr.clone(), head: b.head, rev: b.rev, nodes, run, approvals, steer, plugins, branches, stage_layout, file_rollback_files, usage, last_seq })
+            Ok(PathSnapshot { addr: addr.clone(), head: b.head, rev: b.rev, view_revision: last_seq + 1, nodes, run, approvals, steer, plugins, branches, stage_layout, file_rollback_files, usage, last_seq })
         })?;
         for node in &mut snapshot.nodes {
             self.clear_expired_grant(node);
@@ -1495,7 +1532,8 @@ impl SessionKernel {
         let owners: Vec<String> = self.with_db(|conn| {
             let sql = format!(
                 "SELECT owner FROM run WHERE {LIVE} AND owner != ?1
-                 UNION SELECT owner FROM file_rollback_file WHERE state = 'intent' AND owner != ?1"
+                 UNION SELECT owner FROM file_rollback_file WHERE state = 'intent' AND owner != ?1
+                 UNION SELECT owner FROM host_action_pending WHERE owner != ?1"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([&self.inner.owner], |row| row.get(0))?;
@@ -1537,6 +1575,7 @@ impl SessionKernel {
                 "UPDATE file_rollback_file SET state = 'unknown', updated_ms = ?2 WHERE owner = ?1 AND state = 'intent'",
                 params![owner, db::now_ms()]
             )?;
+            tx.execute("DELETE FROM host_action_pending WHERE owner = ?1", [owner])?;
             Ok((runs.len(), envs))
         })?;
         self.emit(envs);

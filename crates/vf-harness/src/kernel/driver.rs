@@ -53,6 +53,15 @@ pub(crate) async fn drive(
     mut cancel: watch::Receiver<bool>,
 ) {
     let outcome = step_loop(&kernel, &addr, &start, &mut cancel).await;
+    finish_drive(&kernel, &addr, &start, outcome);
+}
+
+fn finish_drive(
+    kernel: &SessionKernel,
+    addr: &SessionAddr,
+    start: &RunStart,
+    outcome: Result<End, KernelError>,
+) {
     let (status, reason, error) = match outcome {
         Ok(End::Done) => (None, None, None),
         Ok(End::Fenced) => (Some("interrupted"), Some("forked"), None),
@@ -67,7 +76,7 @@ pub(crate) async fn drive(
                     tx,
                     start.session_id,
                     None,
-                    &addr,
+                    addr,
                     Some(start.run_id),
                     ServerEvent::Error {
                         code: err.code().to_owned(),
@@ -76,7 +85,7 @@ pub(crate) async fn drive(
                     },
                 )?);
             }
-            envs.extend(kernel.close_run(tx, &addr, start.run_id, start.epoch, status, reason)?);
+            envs.extend(kernel.close_run(tx, addr, start.run_id, start.epoch, status, reason)?);
             Ok(envs)
         });
         match closed {
@@ -85,6 +94,45 @@ pub(crate) async fn drive(
         }
     }
     lock(&kernel.inner.live).remove(&start.run_id);
+}
+
+impl SessionKernel {
+    pub(super) fn start_tool_retry(&self, addr: SessionAddr, retry: super::tool_action::ToolRetry) {
+        let super::tool_action::ToolRetry {
+            start,
+            call_node,
+            call,
+        } = retry;
+        let (tx, rx) = watch::channel(false);
+        lock(&self.inner.live).insert(start.run_id, tx);
+        let kernel = self.clone();
+        tokio::spawn(async move {
+            let outcome = async {
+                kernel.refresh_plugins(&addr, &start.workspace).await?;
+                let snapshot = kernel.pin_workspace(&addr)?;
+                let fenced = run_tool(
+                    kernel.clone(),
+                    addr.clone(),
+                    start.clone(),
+                    Principal::root(start.run_id),
+                    snapshot,
+                    call_node,
+                    call,
+                    rx.clone(),
+                )
+                .await?;
+                if *rx.borrow() {
+                    Ok(End::Cancelled)
+                } else if fenced || !kernel.finish_if_idle(&addr, &start)? {
+                    Ok(End::Fenced)
+                } else {
+                    Ok(End::Done)
+                }
+            }
+            .await;
+            finish_drive(&kernel, &addr, &start, outcome);
+        });
+    }
 }
 
 async fn cancelled(rx: &mut watch::Receiver<bool>) {
@@ -113,10 +161,7 @@ async fn step_loop(
             return Ok(End::Fenced);
         }
         kernel.refresh_plugins(addr, &start.workspace).await?;
-        let snap = kernel
-            .inner
-            .registry
-            .pin_for_workspace(addr, &start.workspace);
+        let snap = kernel.pin_workspace(addr)?;
         let (req, step_base_seq) = kernel.build_request(addr, start, &snap)?;
         let draft = Mutex::new(Draft::default());
         let sink = |delta: Delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
@@ -377,10 +422,7 @@ async fn run_tool(
         return Ok(false);
     }
 
-    let current = kernel
-        .inner
-        .registry
-        .pin_for_workspace(&addr, &start.workspace);
+    let current = kernel.pin_workspace(&addr)?;
     let refreshed = sandbox.and_then(|outcome| {
         sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
     });

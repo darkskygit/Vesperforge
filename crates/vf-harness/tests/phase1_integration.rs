@@ -173,7 +173,7 @@ impl Harness {
                 addr: addr.clone(),
                 op: self.op(),
                 instance: "host".to_owned(),
-                view_revision: 1,
+                view_revision: self.kernel.view_revision(addr).unwrap(),
                 action_id: name.to_owned(),
                 input,
             })
@@ -366,8 +366,9 @@ async fn trust_activates_only_this_workspace_and_reload_retains_the_published_ha
     );
     assert!(!h.trust.is_trusted(h.workspace.path(), id, hash).unwrap());
     assert!(
-        h.registry
-            .pin_for_workspace(&h.addr, h.workspace.path())
+        h.kernel
+            .pin_workspace(&h.addr)
+            .unwrap()
             .tool("repo.check")
             .is_none()
     );
@@ -444,8 +445,9 @@ async fn trust_activates_only_this_workspace_and_reload_retains_the_published_ha
     .await
     .unwrap();
     assert!(
-        h.registry
-            .pin_for_workspace(&h.addr, h.workspace.path())
+        h.kernel
+            .pin_workspace(&h.addr)
+            .unwrap()
             .tool("repo.check")
             .is_none()
     );
@@ -457,8 +459,9 @@ async fn trust_activates_only_this_workspace_and_reload_retains_the_published_ha
     .await
     .unwrap();
     assert!(
-        h.registry
-            .pin_for_workspace(&h.addr, h.workspace.path())
+        h.kernel
+            .pin_workspace(&h.addr)
+            .unwrap()
             .tool("repo.check")
             .is_some()
     );
@@ -891,11 +894,15 @@ async fn a_failed_or_cancelled_trust_does_not_persist_an_entry() {
     let op = h.op();
     let command = |name: &str| KernelCommand::Action {
         addr: h.addr.clone(),
-        op: op.clone(),
+        op: if name == "trust_plugin" {
+            op.clone()
+        } else {
+            h.op()
+        },
         instance: "host".to_owned(),
-        view_revision: 1,
+        view_revision: h.kernel.view_revision(&h.addr).unwrap(),
         action_id: name.to_owned(),
-        input: json!({"plugin_id": id, "content_hash": pending.content_hash}),
+        input: json!({"plugin_id": id, "content_hash": pending.content_hash, "op_id": op.0}),
     };
     let (trust, ()) = tokio::join!(h.kernel.dispatch(command("trust_plugin")), async {
         event(&mut events, |ev| matches!(ev,

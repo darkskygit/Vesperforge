@@ -299,6 +299,8 @@ pub struct PathSnapshot {
     pub head: Option<i64>,
     pub rev: u64,
     #[serde(default)]
+    pub view_revision: u64,
+    #[serde(default)]
     pub last_seq: i64,
     #[serde(default)]
     pub nodes: Vec<Node>,
@@ -379,6 +381,14 @@ pub struct PluginRegistration {
     pub previous_trust: Option<PreviousTrustInfo>,
     #[serde(default)]
     pub reload_report: Option<ReloadReport>,
+    #[serde(default)]
+    pub diagnostic: Option<ManifestDiagnostic>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManifestDiagnostic {
+    pub pointer: String,
+    pub message: String,
 }
 
 impl PluginRegistration {
@@ -425,6 +435,7 @@ impl Default for PluginRegistration {
             needs_trust: false,
             previous_trust: None,
             reload_report: None,
+            diagnostic: None,
         }
     }
 }
@@ -834,8 +845,7 @@ impl ClientState {
         if plugin.needs_trust {
             self.trusted_hashes.remove(&key);
         }
-        let needs_trust =
-            plugin.needs_trust && matches!(plugin.tier, PluginTier::B | PluginTier::C1);
+        let needs_trust = plugin.needs_trust && !plugin.disabled;
         self.boundary
             .set_needs_trust(&plugin.plugin_id, &plugin.content_hash, needs_trust);
         if needs_trust {
@@ -843,6 +853,18 @@ impl ClientState {
                 .insert(plugin.plugin_id.clone(), plugin.into_trust_request());
         } else {
             self.pending_trust_requests.remove(&plugin.plugin_id);
+        }
+        if let Some(diagnostic) = &plugin.diagnostic {
+            self.boundary.record_degraded(
+                &plugin.plugin_id,
+                &plugin.content_hash,
+                SlotDiagnostic {
+                    stage: "validate".to_owned(),
+                    code: "invalid_manifest".to_owned(),
+                    message: diagnostic.message.clone(),
+                    pointer: Some(diagnostic.pointer.clone()),
+                },
+            );
         }
         if let Some(report) = &plugin.reload_report {
             self.boundary.record_reload_failure(
@@ -976,7 +998,7 @@ impl ClientState {
             nodes: snap.nodes,
             execs: Vec::new(),
             last_seq: u64::try_from(snap.last_seq).unwrap_or(0),
-            view_revision: 1,
+            view_revision: snap.view_revision,
             plugins: snap.plugins,
             models: Vec::new(),
         });
@@ -1081,6 +1103,7 @@ impl ClientState {
         }
         if env.seq > 0 {
             self.last_seq = env.seq;
+            self.view_revision = self.view_revision.max(env.seq + 1);
         }
         self.connection = ConnectionStatus::Connected;
 
@@ -1223,7 +1246,7 @@ impl ClientState {
                 view_revision,
                 slots: _,
             } => {
-                self.view_revision = view_revision;
+                self.view_revision = self.view_revision.max(view_revision);
             }
             ServerEvent::RunState {
                 session_uid,
@@ -1478,7 +1501,7 @@ impl ClientState {
                 expected_revision,
                 current_revision,
             } => {
-                self.view_revision = current_revision;
+                self.view_revision = self.view_revision.max(current_revision);
                 let msg = format!(
                     "View updated (rev {expected_revision} -> {current_revision}). Refresh and retry."
                 );
@@ -1805,14 +1828,7 @@ impl ClientState {
     ) -> Option<ClientIntent> {
         let session_uid = self.session.as_ref()?.uid.clone();
         let branch_id = self.session.as_ref()?.active_branch.clone();
-        if let Some(overlay) = self.execs.get_mut(&call_node_id) {
-            overlay.adopted_from_branch = Some(source_branch.to_owned());
-        }
         let op_id = self.next_op_id();
-        self.toast = Some(ToastMessage {
-            text: format!("Adopted result from {source_branch}. 0 reruns."),
-            tone: Tone::Success,
-        });
         Some(ClientIntent::AdoptReceipt {
             session_uid,
             branch_id,
@@ -2929,6 +2945,7 @@ mod tests {
             },
             head: Some(1),
             rev: 4,
+            view_revision: 1,
             last_seq: 0,
             nodes: vec![sample_node(1, None, NodeKind::Config, "model=qwen4")],
             run: Some(PathRunView {
@@ -3136,6 +3153,7 @@ mod tests {
             },
             head: None,
             rev: 0,
+            view_revision: 1,
             last_seq: 0,
             nodes: Vec::new(),
             run: None,
@@ -3304,6 +3322,7 @@ mod tests {
             },
             head: None,
             rev: 1,
+            view_revision: 1,
             last_seq: 1,
             nodes: Vec::new(),
             run: None,

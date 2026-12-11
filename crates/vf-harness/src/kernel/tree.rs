@@ -278,7 +278,21 @@ pub(crate) fn find_op(
         Some(_) => Err(KernelError::Conflict(format!(
             "op {op_id} was used with a different request"
         ))),
-        None => Ok(None),
+        None => {
+            let pending: Option<String> = conn.query_row(
+                "SELECT fingerprint FROM host_action_pending WHERE session_id = ?1 AND op_id = ?2",
+                params![session_id, op_id], |row| row.get(0),
+            ).optional()?;
+            match pending {
+                Some(stored) if stored == fingerprint => {
+                    Err(KernelError::Busy(format!("op {op_id} is still running")))
+                }
+                Some(_) => Err(KernelError::Conflict(format!(
+                    "op {op_id} was used with a different request"
+                ))),
+                None => Ok(None),
+            }
+        }
     }
 }
 

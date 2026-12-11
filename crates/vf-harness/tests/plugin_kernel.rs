@@ -2,6 +2,7 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -187,7 +188,7 @@ async fn preview_and_reload_publish_declarations_only_in_the_granted_workspace()
     assert_eq!(error.stage, ReloadStage::Handshake);
     assert!(
         registry
-            .pin_for_workspace(&addr(), workspace.path())
+            .pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new())
             .views()
             .is_empty()
     );
@@ -197,7 +198,7 @@ async fn preview_and_reload_publish_declarations_only_in_the_granted_workspace()
         .plugin_reload(&host, workspace.path(), &directory)
         .await
         .unwrap();
-    let pinned = registry.pin_for_workspace(&addr(), workspace.path());
+    let pinned = registry.pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new());
     assert_eq!(pinned.rev, published.revision);
     assert_eq!(
         pinned.sections(),
@@ -222,7 +223,7 @@ async fn preview_and_reload_publish_declarations_only_in_the_granted_workspace()
     assert!(registry.pin(&addr()).commands().is_empty());
     assert!(
         registry
-            .pin_for_workspace(&addr(), other.path())
+            .pin_for_workspace(&addr(), other.path(), &BTreeSet::new())
             .commands()
             .is_empty()
     );
@@ -276,7 +277,7 @@ async fn reload_keeps_last_known_good_until_all_stages_pass() {
         .plugin_reload(&host, workspace.path(), &directory)
         .await
         .unwrap();
-    let pinned = registry.pin_for_workspace(&addr(), workspace.path());
+    let pinned = registry.pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new());
     let malformed = DECLARATIVE.replace("when = \"true\"", "when = \"(\"");
     plugin(workspace.path(), &malformed);
     let err = registry
@@ -299,7 +300,7 @@ async fn reload_keeps_last_known_good_until_all_stages_pass() {
     assert_eq!(err.diagnostic.pointer, "/self_test/0/decision");
     assert_eq!(
         registry
-            .pin_for_workspace(&addr(), workspace.path())
+            .pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new())
             .sections(),
         pinned.sections()
     );
@@ -320,7 +321,7 @@ async fn reload_keeps_last_known_good_until_all_stages_pass() {
         .plugin_reload(&host, workspace.path(), &directory)
         .await
         .unwrap();
-    let latest = registry.pin_for_workspace(&addr(), workspace.path());
+    let latest = registry.pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new());
     assert!(second.revision > first.revision);
     assert_eq!(
         latest.sections(),
@@ -337,7 +338,7 @@ async fn reload_keeps_last_known_good_until_all_stages_pass() {
     registry.publish_global(vec![core("Updated core")]);
     assert_eq!(
         registry
-            .pin_for_workspace(&addr(), workspace.path())
+            .pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new())
             .sections()[0]
             .1,
         "Updated core"
@@ -552,7 +553,7 @@ async fn process_contract() {
     assert!(untrusted.diagnostic.message.contains("untrusted"));
     assert!(
         registry
-            .pin_for_workspace(&addr(), workspace.path())
+            .pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new())
             .tool("repo.check")
             .is_none()
     );
@@ -573,7 +574,7 @@ async fn process_contract() {
         .plugin_reload(&host, workspace.path(), &directory)
         .await
         .unwrap();
-    let snap = registry.pin_for_workspace(&addr(), workspace.path());
+    let snap = registry.pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new());
     let tool = snap.tool("repo.check").unwrap();
     struct OverlayTool(ToolSpec);
 
@@ -599,7 +600,7 @@ async fn process_contract() {
             }],
         )
         .unwrap();
-    let scoped = registry.pin_for_workspace(&addr(), workspace.path());
+    let scoped = registry.pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new());
     assert!(Arc::ptr_eq(&scoped.tool("repo.check").unwrap(), &tool));
     assert!(!Arc::ptr_eq(
         &registry.pin(&addr()).tool("repo.check").unwrap(),
@@ -664,7 +665,7 @@ async fn process_contract() {
         .unwrap();
     assert!(
         registry
-            .pin_for_workspace(&addr(), workspace.path())
+            .pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new())
             .tool("repo.check")
             .is_some()
     );

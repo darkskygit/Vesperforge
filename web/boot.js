@@ -59,7 +59,18 @@ function nextFallbackOpId() {
   return `op-${instanceOpPrefix}-host-${id}`;
 }
 
+function recoveryUrl(session, branch) {
+  const url = new URL("/recovery", window.location.origin);
+  if (session) url.searchParams.set("session", session);
+  if (session && branch) url.searchParams.set("branch", branch);
+  return url.pathname + url.search;
+}
+
+const bootRecovery = bootRing0?.querySelector('a[href="/recovery"]');
+if (bootRecovery) bootRecovery.href = recoveryUrl(params.get("session"), params.get("branch") || "main");
+
 function syncUrlLocation(sessionUid, branchId) {
+  if (bootRecovery) bootRecovery.href = recoveryUrl(sessionUid, branchId);
   if (!window.history || typeof window.history.replaceState !== "function") return;
   const url = new URL(window.location.href);
   if (sessionUid) {
@@ -83,6 +94,8 @@ function isSafeSurfaceEntrypoint(ep) {
     ep.includes(":") ||
     ep.includes("//") ||
     ep.includes("..") ||
+    ep.includes("?") ||
+    ep.includes("#") ||
     ep.includes("\\")
   ) {
     return false;
@@ -296,13 +309,22 @@ function syncDomAnchors(frame) {
       const visible = anchor.visible && !securityDialogOpen && anchor.rect.w > 0 && height >= 16;
 
       activeSurfaceIds.add(anchor.id);
+      const url = new URL(ep, window.location.origin);
+      const session = client.active_session_uid();
+      if (session) url.searchParams.set("session", session);
       let entry = surfaceFrames.get(anchor.id);
+      if (entry && entry.iframe.src !== url.href) {
+        entry.port?.close();
+        entry.iframe.remove();
+        surfaceFrames.delete(anchor.id);
+        entry = null;
+      }
       if (!entry && visible) {
         const iframe = document.createElement("iframe");
         iframe.className = "vf-surface-frame";
         iframe.setAttribute("sandbox", "allow-scripts");
         iframe.referrerPolicy = "no-referrer";
-        iframe.src = ep;
+        iframe.src = url.href;
         entry = {
           iframe,
           surfaceId: anchor.kind.surface_id || "",
@@ -313,6 +335,7 @@ function syncDomAnchors(frame) {
         };
         iframe.addEventListener("load", () => {
           if (!iframe.contentWindow) return;
+          entry.port?.close();
           const channel = new MessageChannel();
           entry.port = channel.port1;
           channel.port1.start();
@@ -484,6 +507,11 @@ async function sendCommand(command) {
     };
     try {
       client.handle_action_response_json(jsonBody(effective));
+      if (effective.status === "stale_view" && command.addr &&
+          command.addr.session === client.active_session_uid() &&
+          command.addr.branch === client.active_branch_id()) {
+        await loadBranchSnapshot(command.addr.session, command.addr.branch);
+      }
       scheduleRender();
     } catch (err) {
       console.error("handle_action_response failed", err);
@@ -534,7 +562,9 @@ async function executeIntent(intent) {
     case "navigate_url":
       if (typeof intent.url === "string" && /^\/(?![\/\\])/.test(intent.url)) {
         const target = new URL(intent.url, window.location.origin);
-        if (target.pathname === "/") {
+        if (target.pathname === "/recovery") {
+          window.location.assign(recoveryUrl(activeSid, activeBid));
+        } else if (target.pathname === "/") {
           const current = new URL(window.location.href);
           for (const [k, v] of current.searchParams.entries()) {
             if (k !== "safe" && !target.searchParams.has(k)) {
@@ -638,7 +668,7 @@ async function executeIntent(intent) {
         await sendCommand({
           type: "action",
           addr: { session: intent.session_uid || activeSid || "", branch: intent.branch_id || activeBid || "main" },
-          op: intent.op_id || nextFallbackOpId(),
+          op: intent.kind === "cancel_plugin_trust" ? nextFallbackOpId() : intent.op_id || nextFallbackOpId(),
           instance: "host",
           view_revision: viewRev,
           action_id: intent.kind,

@@ -17,6 +17,13 @@ CREATE TABLE IF NOT EXISTS session (
     archived        INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS session_plugin_disabled (
+    session_id      INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    plugin_id       TEXT NOT NULL,
+    updated_ms      INTEGER NOT NULL,
+    PRIMARY KEY (session_id, plugin_id)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS generation (
     id              INTEGER PRIMARY KEY,
     session_id      INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
@@ -196,6 +203,14 @@ CREATE INDEX IF NOT EXISTS idx_change_log_branch
 CREATE INDEX IF NOT EXISTS idx_change_log_usage
     ON change_log(session_id, json_extract(payload_json, '$.addr.branch'), seq)
     WHERE json_extract(payload_json, '$.ev.type') = 'usage_updated';
+
+CREATE TABLE IF NOT EXISTS host_action_pending (
+    session_id      INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    op_id           TEXT NOT NULL,
+    fingerprint     TEXT NOT NULL,
+    owner           TEXT NOT NULL,
+    PRIMARY KEY (session_id, op_id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS op_receipt (
     session_id      INTEGER NOT NULL,

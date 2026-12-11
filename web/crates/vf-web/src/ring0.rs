@@ -496,21 +496,27 @@ pub fn render_health_popover(
         .filter(|r| !r.disabled && r.state == PluginHealthState::Healthy)
         .collect();
 
+    let disabled: Vec<_> = records.iter().copied().filter(|rec| rec.disabled).collect();
+    let groups: [(&str, &[&PluginHealthRecord]); 5] = [
+        ("ISOLATED", &isolated),
+        ("ROLLED BACK", &rolled_back),
+        ("DEGRADED", &degraded),
+        ("NEEDS TRUST", &needs_trust),
+        ("DISABLED", &disabled),
+    ];
     let header_h = 36.0;
-    let content_h = measure_popover_content_h(
-        state,
-        &isolated,
-        &rolled_back,
-        &degraded,
-        &needs_trust,
-        &healthy,
-        u,
-    );
+    let content_h = measure_popover_content_h(state, &groups, &healthy, u);
     let pop_h = (header_h + content_h + 2.0 * u).min(max_h);
     let rect = Rect::new(px, py, pop_w, pop_h);
 
     scene.fill_rect(rect, theme.color(mode, "popover"), geom.radius_lg());
-    scene.stroke_rect(rect, theme.color(mode, "border"), 1.0, geom.radius_lg(), false);
+    scene.stroke_rect(
+        rect,
+        theme.color(mode, "border"),
+        1.0,
+        geom.radius_lg(),
+        false,
+    );
     scene.push_hit(HitRegion {
         id: "health_pop:bg".to_owned(),
         rect,
@@ -623,13 +629,6 @@ pub fn render_health_popover(
         return;
     }
 
-    let groups: [(&str, &[&PluginHealthRecord]); 4] = [
-        ("ISOLATED", &isolated),
-        ("ROLLED BACK", &rolled_back),
-        ("DEGRADED", &degraded),
-        ("NEEDS TRUST", &needs_trust),
-    ];
-
     for (label, list) in groups {
         if list.is_empty() {
             continue;
@@ -648,17 +647,7 @@ pub fn render_health_popover(
         );
         cy += 2.0 * u + xs.line_height + u;
         for rec in list {
-            cy = render_popover_row(
-                state,
-                rec,
-                rect.x,
-                cy,
-                rect.w,
-                theme,
-                mode,
-                measurer,
-                scene,
-            );
+            cy = render_popover_row(state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene);
             scene.line(
                 rect.x,
                 cy,
@@ -700,15 +689,7 @@ pub fn render_health_popover(
         if state.popover_healthy_expanded {
             for rec in &healthy {
                 cy = render_popover_row(
-                    state,
-                    rec,
-                    rect.x,
-                    cy,
-                    rect.w,
-                    theme,
-                    mode,
-                    measurer,
-                    scene,
+                    state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene,
                 );
             }
         }
@@ -719,23 +700,15 @@ pub fn render_health_popover(
 
 fn measure_popover_content_h(
     state: &ClientState,
-    isolated: &[&PluginHealthRecord],
-    rolled_back: &[&PluginHealthRecord],
-    degraded: &[&PluginHealthRecord],
-    needs_trust: &[&PluginHealthRecord],
+    groups: &[(&str, &[&PluginHealthRecord])],
     healthy: &[&PluginHealthRecord],
     u: f32,
 ) -> f32 {
-    if isolated.is_empty()
-        && rolled_back.is_empty()
-        && degraded.is_empty()
-        && needs_trust.is_empty()
-        && healthy.is_empty()
-    {
+    if groups.iter().all(|(_, list)| list.is_empty()) && healthy.is_empty() {
         return 40.0;
     }
     let mut h = 0.0_f32;
-    for list in [isolated, rolled_back, degraded, needs_trust] {
+    for &(_, list) in groups {
         if list.is_empty() {
             continue;
         }
@@ -755,14 +728,26 @@ fn measure_popover_content_h(
     h
 }
 
+fn has_manifest_diagnostic(rec: &PluginHealthRecord) -> bool {
+    rec.last_diagnostic
+        .as_ref()
+        .is_some_and(|diag| diag.code == "invalid_manifest")
+}
+
+fn overflow_height(rec: &PluginHealthRecord) -> f32 {
+    if has_manifest_diagnostic(rec) {
+        54.0
+    } else {
+        76.0
+    }
+}
+
 fn popover_row_height(state: &ClientState, rec: &PluginHealthRecord) -> f32 {
     let mut h = 28.0;
     if rec.reload_report.is_some() || rec.last_diagnostic.is_some() {
         h += 20.0;
     }
-    if rec.state != PluginHealthState::Healthy {
-        h += 32.0;
-    }
+    h += 32.0;
     if state.popover_expanded_details.contains(&rec.plugin_id) {
         if rec.reload_report.is_some() {
             h += 64.0;
@@ -771,7 +756,7 @@ fn popover_row_height(state: &ClientState, rec: &PluginHealthRecord) -> f32 {
         }
     }
     if state.popover_overflow_plugin.as_deref() == Some(rec.plugin_id.as_str()) {
-        h += 76.0;
+        h += overflow_height(rec);
     }
     h
 }
@@ -794,32 +779,40 @@ fn render_popover_row(
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
     let pad_x = 3.0 * u;
 
-    let (glyph, col, state_word) = match rec.state {
-        PluginHealthState::BreakerOpen => (
-            "(x)",
-            theme.color(mode, "status-error"),
-            format!("isolated after {} failures", rec.strikes.max(3)),
-        ),
-        PluginHealthState::NeedsTrust => (
-            "(?)",
-            theme.color(mode, "popover-foreground"),
-            "read-only preview".to_owned(),
-        ),
-        PluginHealthState::RolledBack => (
-            "(!)",
-            theme.color(mode, "status-warning"),
-            "running last known good".to_owned(),
-        ),
-        PluginHealthState::Degraded => (
-            "(!)",
-            theme.color(mode, "status-warning"),
-            "degraded".to_owned(),
-        ),
-        PluginHealthState::Healthy => (
-            "(o)",
-            theme.color(mode, "status-success"),
-            "healthy".to_owned(),
-        ),
+    let (glyph, col, state_word) = if rec.disabled {
+        (
+            "(-)",
+            theme.color(mode, "muted-foreground"),
+            "disabled".to_owned(),
+        )
+    } else {
+        match rec.state {
+            PluginHealthState::BreakerOpen => (
+                "(x)",
+                theme.color(mode, "status-error"),
+                format!("isolated after {} failures", rec.strikes.max(3)),
+            ),
+            PluginHealthState::NeedsTrust => (
+                "(?)",
+                theme.color(mode, "popover-foreground"),
+                "read-only preview".to_owned(),
+            ),
+            PluginHealthState::RolledBack => (
+                "(!)",
+                theme.color(mode, "status-warning"),
+                "running last known good".to_owned(),
+            ),
+            PluginHealthState::Degraded => (
+                "(!)",
+                theme.color(mode, "status-warning"),
+                "degraded".to_owned(),
+            ),
+            PluginHealthState::Healthy => (
+                "(o)",
+                theme.color(mode, "status-success"),
+                "healthy".to_owned(),
+            ),
+        }
     };
 
     scene.text(
@@ -897,9 +890,9 @@ fn render_popover_row(
         cy += 20.0;
     } else if let Some(diag) = &rec.last_diagnostic {
         let ptr = diag.pointer.as_deref().unwrap_or("");
-        let span = rec
-            .strike_span_s
-            .map_or_else(String::new, |s| format!("   {} times in {s} s", rec.strikes));
+        let span = rec.strike_span_s.map_or_else(String::new, |s| {
+            format!("   {} times in {s} s", rec.strikes)
+        });
         let line = if ptr.is_empty() {
             format!("{}  {}{span}", diag.stage, diag.code)
         } else {
@@ -920,7 +913,7 @@ fn render_popover_row(
         cy += 20.0;
     }
 
-    if rec.state != PluginHealthState::Healthy {
+    {
         let mut bx = x + w - pad_x;
         let payload_id = serde_json::json!({
             "plugin_id": rec.plugin_id,
@@ -928,7 +921,7 @@ fn render_popover_row(
         })
         .to_string();
 
-        if rec.state == PluginHealthState::NeedsTrust {
+        if rec.state == PluginHealthState::NeedsTrust && !rec.disabled {
             let btn_w = 96.0;
             bx -= btn_w;
             let brect = Rect::new(bx, cy + 4.0, btn_w, 24.0);
@@ -988,7 +981,11 @@ fn render_popover_row(
             let reload_w = 58.0;
             bx -= reload_w;
             let reload_rect = Rect::new(bx, cy + 4.0, reload_w, 24.0);
-            scene.fill_rect(reload_rect, theme.color(mode, "secondary"), geom.radius_sm());
+            scene.fill_rect(
+                reload_rect,
+                theme.color(mode, "secondary"),
+                geom.radius_sm(),
+            );
             scene.text(
                 reload_rect.x + 10.0,
                 reload_rect.y + 4.0,
@@ -1089,7 +1086,11 @@ fn render_popover_row(
             );
         } else if let Some(diag) = &rec.last_diagnostic {
             let box_rect = Rect::new(x + pad_x + 24.0, cy, w - 2.0 * pad_x - 24.0, 38.0);
-            scene.fill_rect(box_rect, theme.color(mode, "code-background"), geom.radius_sm());
+            scene.fill_rect(
+                box_rect,
+                theme.color(mode, "code-background"),
+                geom.radius_sm(),
+            );
             scene.text(
                 box_rect.x + 8.0,
                 box_rect.y + 4.0,
@@ -1122,7 +1123,8 @@ fn render_popover_row(
 
     if state.popover_overflow_plugin.as_deref() == Some(rec.plugin_id.as_str()) {
         let menu_w = 196.0;
-        let menu_rect = Rect::new(x + w - pad_x - menu_w, cy, menu_w, 72.0);
+        let height = overflow_height(rec);
+        let menu_rect = Rect::new(x + w - pad_x - menu_w, cy, menu_w, height - 4.0);
         scene.fill_rect(menu_rect, theme.color(mode, "popover"), geom.radius_sm());
         scene.stroke_rect(
             menu_rect,
@@ -1131,12 +1133,17 @@ fn render_popover_row(
             geom.radius_sm(),
             false,
         );
+        let toggle = if rec.disabled {
+            ("Enable for this session", "ring0:enable_plugin")
+        } else {
+            ("Disable for this session", "ring0:disable_plugin")
+        };
         let items = [
-            ("Disable for this session", "ring0:disable_plugin"),
-            ("Copy diagnostics", "ring0:copy_plugin_diagnostics"),
-            ("Copy plugin path", "ring0:copy_plugin_path"),
+            (!has_manifest_diagnostic(rec)).then_some(toggle),
+            Some(("Copy diagnostics", "ring0:copy_plugin_diagnostics")),
+            Some(("Copy plugin path", "ring0:copy_plugin_path")),
         ];
-        for (idx, (lbl, act)) in items.iter().enumerate() {
+        for (idx, (lbl, act)) in items.into_iter().flatten().enumerate() {
             let row = Rect::new(
                 menu_rect.x + 4.0,
                 menu_rect.y + 4.0 + (idx as f32) * 22.0,
@@ -1146,7 +1153,7 @@ fn render_popover_row(
             scene.text(
                 row.x + 6.0,
                 row.y + 3.0,
-                *lbl,
+                lbl,
                 theme.color(mode, "popover-foreground"),
                 xs.size,
                 xs.line_height,
@@ -1159,11 +1166,11 @@ fn render_popover_row(
                 id: format!("health_pop:ov:{}:{idx}", rec.plugin_id),
                 rect: row,
                 cursor: CursorKind::Pointer,
-                action: (*act).to_owned(),
+                action: act.to_owned(),
                 payload: rec.plugin_id.clone(),
             });
         }
-        cy += 76.0;
+        cy += height;
     }
 
     cy
@@ -1279,7 +1286,11 @@ pub fn render_reload_strip(
     let reload_w = if is_reloading { 86.0 } else { 58.0 };
     rx -= reload_w;
     let reload_rect = Rect::new(rx, strip.y + 4.0, reload_w, 24.0);
-    scene.fill_rect(reload_rect, theme.color(mode, "secondary"), geom.radius_sm());
+    scene.fill_rect(
+        reload_rect,
+        theme.color(mode, "secondary"),
+        geom.radius_sm(),
+    );
     if is_reloading {
         let phase = ((now_ms / 16) % 360) as f32;
         scene.spinner(
@@ -1327,7 +1338,13 @@ pub fn render_reload_strip(
     let det_w = 58.0;
     rx -= det_w;
     let det_rect = Rect::new(rx, strip.y + 4.0, det_w, 24.0);
-    scene.stroke_rect(det_rect, theme.color(mode, "border"), 1.0, geom.radius_sm(), false);
+    scene.stroke_rect(
+        det_rect,
+        theme.color(mode, "border"),
+        1.0,
+        geom.radius_sm(),
+        false,
+    );
     scene.text(
         det_rect.x + 10.0,
         det_rect.y + 4.0,
@@ -1350,7 +1367,10 @@ pub fn render_reload_strip(
 
     let avail_text_w = (rx - strip.x - 4.0 * u).max(60.0);
     let mut tx = strip.x + 3.0 * u;
-    if let Some((rec, report)) = active_failures.first().filter(|_| active_failures.len() == 1) {
+    if let Some((rec, report)) = active_failures
+        .first()
+        .filter(|_| active_failures.len() == 1)
+    {
         let lead = format!("! {} reload failed", rec.plugin_id);
         let lead_w = measurer.measure_width(&lead, sm.size, false);
         scene.text(
@@ -1540,7 +1560,11 @@ fn render_reload_stages_block(
 
     if let Some((msg, ptr)) = failed_diag {
         let diag_rect = Rect::new(x, y + 22.0, w, 34.0);
-        scene.fill_rect(diag_rect, theme.color(mode, "code-background"), geom.radius_sm());
+        scene.fill_rect(
+            diag_rect,
+            theme.color(mode, "code-background"),
+            geom.radius_sm(),
+        );
         let txt = if let Some(p) = ptr {
             format!("{msg}  {p}")
         } else {

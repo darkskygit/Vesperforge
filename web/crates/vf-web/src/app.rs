@@ -2220,12 +2220,11 @@ impl VfWebApp {
                     });
                 }
             }
-            "ring0:disable_plugin" => {
-                self.state.boundary.set_disabled(payload, true);
+            "ring0:disable_plugin" | "ring0:enable_plugin" => {
                 self.state.popover_overflow_plugin = None;
                 intents.push(ClientIntent::TogglePluginDisabled {
                     plugin_id: payload.to_owned(),
-                    disabled: true,
+                    disabled: action == "ring0:disable_plugin",
                 });
             }
             "ring0:copy_plugin_diagnostics" => {
@@ -5180,6 +5179,43 @@ mod tests {
     use vf_harness_proto::tree::{Branch, Node, SessionMeta};
 
     #[test]
+    fn invalid_manifest_is_visible_in_the_degraded_health_group() {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.state
+            .register_plugin_entry(crate::state::PluginRegistration {
+                plugin_id: "broken".to_owned(),
+                diagnostic: Some(crate::state::ManifestDiagnostic {
+                    pointer: "/view/0/title".to_owned(),
+                    message: "missing required field".to_owned(),
+                }),
+                ..Default::default()
+            });
+        assert_eq!(app.state.boundary.summary().degraded, 1);
+        app.health_popover_open = true;
+        app.state.popover_overflow_plugin = Some("broken".to_owned());
+        let frame = app.render_frame(1440.0, 1000.0, 1.0);
+        for expected in ["degraded", "DEGRADED", "/view/0/title"] {
+            assert!(
+                frame.scene.commands.iter().any(|command| matches!(command,
+                    vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains(expected)
+                )),
+                "missing {expected}"
+            );
+        }
+        assert!(
+            frame
+                .scene
+                .hit_regions
+                .iter()
+                .any(|region| region.action == "ring0:copy_plugin_diagnostics")
+        );
+        assert!(!frame.scene.hit_regions.iter().any(|region| matches!(
+            region.action.as_str(),
+            "ring0:enable_plugin" | "ring0:disable_plugin"
+        )));
+    }
+
+    #[test]
     fn full_app_renders_all_phase0_surfaces_and_syncs_composer_dom_anchor() {
         let mut app = VfWebApp::new(ThemeMode::Dark, false);
         app.load_snapshot(SessionSnapshot {
@@ -7089,6 +7125,7 @@ mod tests {
             },
             head: Some(1),
             rev: 1,
+            view_revision: 1,
             last_seq: 1,
             nodes: Vec::new(),
             run: None,
@@ -7271,6 +7308,7 @@ mod tests {
             },
             head: None,
             rev: 1,
+            view_revision: 1,
             last_seq: 1,
             nodes: Vec::new(),
             run: None,
@@ -7356,6 +7394,7 @@ mod tests {
             },
             head: None,
             rev: 1,
+            view_revision: 1,
             last_seq: 1,
             nodes: Vec::new(),
             run: None,
@@ -7450,6 +7489,7 @@ mod tests {
             },
             head: None,
             rev: 1,
+            view_revision: 1,
             last_seq: 1,
             nodes: Vec::new(),
             run: None,

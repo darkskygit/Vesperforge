@@ -2,6 +2,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -150,7 +151,7 @@ async fn failed_js_self_test_retains_the_previous_revision() {
         preview.content_hash,
     );
     let tool = registry
-        .pin_for_workspace(&addr(), &workspace)
+        .pin_for_workspace(&addr(), &workspace, &BTreeSet::new())
         .tool("test.echo")
         .unwrap();
     assert_eq!(
@@ -178,7 +179,7 @@ async fn js_execution_limits_count_toward_the_circuit_breaker() {
             .await
             .unwrap();
         let tool = registry
-            .pin_for_workspace(&addr(), &workspace)
+            .pin_for_workspace(&addr(), &workspace, &BTreeSet::new())
             .tool("test.echo")
             .unwrap();
         let ctx = ToolCtx {
@@ -208,7 +209,7 @@ async fn js_execution_limits_count_toward_the_circuit_breaker() {
         }
         assert!(
             registry
-                .pin_for_workspace(&addr(), &workspace)
+                .pin_for_workspace(&addr(), &workspace, &BTreeSet::new())
                 .tool("test.echo")
                 .is_none()
         );
@@ -267,7 +268,7 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
     write_plugin(&other, "plugin", MANIFEST, SCRIPT);
 
     let tool = registry
-        .pin_for_workspace(&addr(), &workspace)
+        .pin_for_workspace(&addr(), &workspace, &BTreeSet::new())
         .tool("test.echo")
         .unwrap();
     assert_eq!(
@@ -283,7 +284,7 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
     );
     assert!(
         registry
-            .pin_for_workspace(&addr(), &other)
+            .pin_for_workspace(&addr(), &other, &BTreeSet::new())
             .tool("test.echo")
             .is_none()
     );

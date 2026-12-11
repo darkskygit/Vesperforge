@@ -4,6 +4,7 @@
 
 mod assets;
 mod recovery;
+mod surface;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -12,11 +13,11 @@ use std::time::Instant;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Form, OriginalUri, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Json, Response};
+use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::json;
@@ -47,7 +48,11 @@ struct AppState {
 /// Bearer token that a listener asks of every request. It keeps only the SHA-256 of the token,
 /// so neither a log line nor a memory dump of the server shows the token itself.
 #[derive(Clone)]
-pub struct AccessToken([u8; 32]);
+pub struct AccessToken {
+    bearer: [u8; 32],
+    cookie: String,
+    surface_key: [u8; 32],
+}
 
 impl AccessToken {
     /// Refuses an empty token.
@@ -55,27 +60,126 @@ impl AccessToken {
         if token.expose().is_empty() {
             return Err("the access token is empty".to_owned());
         }
-        Ok(Self(Sha256::digest(token.expose().as_bytes()).into()))
+        let bearer = Sha256::digest(token.expose().as_bytes()).into();
+        let mut cookie = Sha256::new();
+        cookie.update(b"vf-harness browser session\0");
+        cookie.update(token.expose().as_bytes());
+        let mut surface_key = Sha256::new();
+        surface_key.update(b"vf-harness surface key\0");
+        surface_key.update(token.expose().as_bytes());
+        Ok(Self {
+            bearer,
+            surface_key: surface_key.finalize().into(),
+            cookie: format!("{:x}", cookie.finalize()),
+        })
     }
 
     /// Compares in time that depends on neither the token nor the presented value.
     fn admits(&self, presented: &[u8]) -> bool {
         let digest = Sha256::digest(presented);
-        let diff = self
-            .0
+        constant_time_eq(&self.bearer, &digest)
+    }
+
+    fn admits_cookie(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get_all(header::COOKIE)
             .iter()
-            .zip(digest.iter())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-        std::hint::black_box(diff) == 0
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().strip_prefix("vf_session="))
+            .any(|cookie| constant_time_eq(self.cookie.as_bytes(), cookie.as_bytes()))
     }
 }
 
-/// Puts the access policy of a listener bound to `addr` on `app`. With a token every route asks
-/// for `Authorization: Bearer <token>`. Without one only a loopback address may serve, because
+fn constant_time_eq(expected: &[u8], presented: &[u8]) -> bool {
+    let diff = expected
+        .iter()
+        .enumerate()
+        .fold(expected.len() ^ presented.len(), |diff, (i, byte)| {
+            diff | usize::from(byte ^ presented.get(i).copied().unwrap_or(0))
+        });
+    std::hint::black_box(diff) == 0
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    token: String,
+    #[serde(default)]
+    next: String,
+}
+
+fn login_page(next: &str, invalid: bool) -> Response {
+    let message = if invalid {
+        "<p>Invalid access token.</p>"
+    } else {
+        ""
+    };
+    (StatusCode::UNAUTHORIZED, [(header::CACHE_CONTROL, "no-store")], Html(format!(
+        r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>Harness sign in</title><h1>Sign in</h1>{message}
+<form method="post" action="/auth/token"><input type="hidden" name="next" value="{}"><label>Access token <input name="token" type="password" required autofocus></label><button>Sign in</button></form></html>"#,
+        recovery::escape(next)
+    ))).into_response()
+}
+
+async fn login(
+    State(token): State<AccessToken>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    if !recovery::same_origin(&uri, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let next = if form.next.starts_with('/')
+        && !form.next.starts_with("//")
+        && !form.next.contains('\\')
+        && !form.next.chars().any(char::is_control)
+    {
+        form.next.as_str()
+    } else {
+        "/"
+    };
+    if !token.admits(form.token.as_bytes()) {
+        return login_page(next, true);
+    }
+    let secure = if uri.scheme_str() == Some("https")
+        || headers
+            .get(header::ORIGIN)
+            .is_some_and(|origin| origin.as_bytes().starts_with(b"https://"))
+    {
+        "; Secure"
+    } else {
+        ""
+    };
+    (
+        StatusCode::SEE_OTHER,
+        [
+            (header::LOCATION, next.to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (
+                header::SET_COOKIE,
+                format!(
+                    "vf_session={}; HttpOnly; SameSite=Strict; Path=/{secure}",
+                    token.cookie
+                ),
+            ),
+        ],
+    )
+        .into_response()
+}
+
+/// Protects the router with bearer or browser session authentication. Without a token
+/// only a loopback address may serve, because
 /// the routes run prompts, settle approvals and read the workspace.
 pub fn guard(app: Router, addr: SocketAddr, token: Option<AccessToken>) -> Result<Router, String> {
     match token {
-        Some(token) => Ok(app.layer(middleware::from_fn_with_state(token, require_token))),
+        Some(token) => Ok(app
+            .layer(middleware::from_fn_with_state(token.clone(), require_token))
+            .merge(
+                Router::new()
+                    .route("/auth/token", post(login))
+                    .with_state(token),
+            )),
         None if addr.ip().is_loopback() => Ok(app),
         None => Err(format!(
             "{addr} is not a loopback address. Set VF_HARNESS_TOKEN to serve on it"
@@ -83,14 +187,53 @@ pub fn guard(app: Router, addr: SocketAddr, token: Option<AccessToken>) -> Resul
     }
 }
 
-async fn require_token(State(token): State<AccessToken>, request: Request, next: Next) -> Response {
+async fn require_token(
+    State(token): State<AccessToken>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|path| path.as_str() == surface::ASSET_ROUTE)
+    {
+        request.extensions_mut().insert(token);
+        return next.run(request).await;
+    }
     let admitted = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
         .is_some_and(|presented| token.admits(presented));
     if admitted {
+        request.extensions_mut().insert(token);
         return next.run(request).await;
+    }
+    if token.admits_cookie(request.headers()) {
+        if !request.method().is_safe() && !recovery::same_origin(request.uri(), request.headers()) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        request.extensions_mut().insert(token);
+        return next.run(request).await;
+    }
+    if request.method() == axum::http::Method::GET
+        && request
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|mime| mime.trim().split(';').next() == Some("text/html"))
+            })
+    {
+        return login_page(
+            request
+                .uri()
+                .path_and_query()
+                .map_or("/", |url| url.as_str()),
+            false,
+        );
     }
     (
         StatusCode::UNAUTHORIZED,
@@ -119,6 +262,11 @@ pub fn router_with_web_dir(kernel: SessionKernel, web_dir: Option<PathBuf>) -> R
         .route("/recovery/theme.css", get(recovery::theme))
         .route("/recovery/diagnostics", get(recovery::diagnostics))
         .route("/recovery/stage-layout/reset", post(recovery::reset_layout))
+        .route(
+            "/recovery/plugins/disable-all",
+            post(recovery::disable_plugins),
+        )
+        .merge(surface::routes())
         .route(
             "/v1/sessions/{session}/branches/{branch}/rollback/preflight",
             get(rollback_preflight),
@@ -150,24 +298,30 @@ pub fn router_with_web_dir(kernel: SessionKernel, web_dir: Option<PathBuf>) -> R
 }
 
 fn error(err: KernelError) -> Response {
-    let status = match err {
-        KernelError::NotFound(_) => StatusCode::NOT_FOUND,
-        KernelError::Busy(_) | KernelError::Stale(_) | KernelError::Conflict(_) => {
-            StatusCode::CONFLICT
-        }
-        KernelError::Invalid(_) => StatusCode::BAD_REQUEST,
-        KernelError::Rejected { code, .. } => match code {
-            "layout_unknown" | "layout_ineligible" => StatusCode::BAD_REQUEST,
-            _ => StatusCode::CONFLICT,
-        },
-        KernelError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
+    let status = error_status(&err);
     (
         status,
         Json(json!({ "code": err.code(), "message": err.to_string() })),
     )
         .into_response()
+}
+
+fn error_status(err: &KernelError) -> StatusCode {
+    match err {
+        KernelError::NotFound(_) => StatusCode::NOT_FOUND,
+        KernelError::Busy(_)
+        | KernelError::Stale(_)
+        | KernelError::StaleView { .. }
+        | KernelError::Conflict(_) => StatusCode::CONFLICT,
+        KernelError::Invalid(_) => StatusCode::BAD_REQUEST,
+        KernelError::Rejected { code, .. } => match *code {
+            "surface_forbidden" => StatusCode::FORBIDDEN,
+            "layout_unknown" | "layout_ineligible" => StatusCode::BAD_REQUEST,
+            _ => StatusCode::CONFLICT,
+        },
+        KernelError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 #[derive(Deserialize)]
@@ -196,30 +350,32 @@ async fn open_session(State(state): State<AppState>, Json(body): Json<OpenBody>)
 }
 
 async fn command(State(state): State<AppState>, Json(cmd): Json<KernelCommand>) -> Response {
-    if let KernelCommand::Action {
-        addr,
-        op,
-        view_revision,
-        ..
-    } = &cmd
-    {
-        let addr = addr.clone();
+    if let KernelCommand::Action { op, .. } = &cmd {
         let op_id = op.0.clone();
-        let reported_revision = *view_revision;
-        let response = match state.kernel.dispatch(cmd).await {
-            Ok(_) => ActionResponse::Accepted {
-                op_id,
-                rev: state
-                    .kernel
-                    .view_revision(&addr)
-                    .unwrap_or(reported_revision),
-            },
-            Err(err) => ActionResponse::Rejected {
-                code: err.code().to_owned(),
-                message: err.to_string(),
-            },
+        let (status, response) = match state.kernel.dispatch(cmd).await {
+            Ok(ack) => (
+                StatusCode::OK,
+                ActionResponse::Accepted {
+                    op_id,
+                    rev: ack.seq.unwrap_or_default() + 1,
+                },
+            ),
+            Err(KernelError::StaleView { expected, current }) => (
+                StatusCode::CONFLICT,
+                ActionResponse::StaleView {
+                    expected_revision: expected,
+                    current_revision: current,
+                },
+            ),
+            Err(err) => (
+                error_status(&err),
+                ActionResponse::Rejected {
+                    code: err.code().to_owned(),
+                    message: err.to_string(),
+                },
+            ),
         };
-        return Json(response).into_response();
+        return (status, Json(response)).into_response();
     }
     match state.kernel.dispatch(cmd).await {
         Ok(ack) if ack.result.is_some() => Json(ack.result).into_response(),
@@ -282,6 +438,9 @@ async fn snapshot(
     Path((session, branch)): Path<(String, String)>,
 ) -> Response {
     let addr = SessionAddr { session, branch };
+    if let Err(err) = state.kernel.restore_host_overlay(&addr) {
+        return error(err);
+    }
     if let Err(err) = state.kernel.refresh_workspace_plugins(&addr).await {
         return error(err);
     }

@@ -362,7 +362,6 @@ pub struct Registry {
     counter: AtomicU64,
     global: RwLock<Arc<Layer>>,
     overlays: RwLock<HashMap<SessionAddr, Arc<Layer>>>,
-    disabled_plugins: RwLock<HashMap<String, BTreeSet<String>>>,
 }
 
 impl Registry {
@@ -375,7 +374,6 @@ impl Registry {
                 plugins: BTreeMap::new(),
             })),
             overlays: RwLock::new(HashMap::new()),
-            disabled_plugins: RwLock::new(HashMap::new()),
         }
     }
 
@@ -523,40 +521,49 @@ impl Registry {
         Ok(rev)
     }
 
-    pub(crate) fn set_plugin_disabled(&self, addr: &SessionAddr, id: &str, disabled: bool) {
-        let mut by_session = self
-            .disabled_plugins
+    pub(crate) fn publish_overlay_if_absent(&self, addr: &SessionAddr, items: Vec<Contribution>) {
+        self.overlays
             .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if disabled {
-            by_session
-                .entry(addr.session.clone())
-                .or_default()
-                .insert(id.to_owned());
-        } else if let Some(plugins) = by_session.get_mut(&addr.session) {
-            plugins.remove(id);
-        }
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(addr.clone())
+            .or_insert_with(|| {
+                Arc::new(Layer {
+                    rev: self.counter.fetch_add(1, Ordering::SeqCst) + 1,
+                    items,
+                    plugins: BTreeMap::new(),
+                })
+            });
     }
 
-    pub(crate) fn plugin_disabled(&self, addr: &SessionAddr, id: &str) -> bool {
-        self.disabled_plugins
+    pub(crate) fn has_overlay(&self, addr: &SessionAddr) -> bool {
+        self.overlays
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&addr.session)
-            .is_some_and(|plugins| plugins.contains(id))
+            .contains_key(addr)
     }
 
     /// The global snapshot merged with the overlay of `addr`.
     pub fn pin(&self, addr: &SessionAddr) -> RegistrySnapshot {
-        self.pin_inner(addr, None)
+        self.pin_inner(addr, None, &BTreeSet::new())
     }
 
-    /// Pin the same base and session overlay along with the given workspace's plugins.
-    pub fn pin_for_workspace(&self, addr: &SessionAddr, workspace: &Path) -> RegistrySnapshot {
-        self.pin_inner(addr, workspace.canonicalize().ok().as_deref())
+    /// Combines a workspace registry with its caller's disabled plugin set.
+    /// Session callers use the kernel pin, which reads the set from the session database.
+    pub fn pin_for_workspace(
+        &self,
+        addr: &SessionAddr,
+        workspace: &Path,
+        disabled: &BTreeSet<String>,
+    ) -> RegistrySnapshot {
+        self.pin_inner(addr, workspace.canonicalize().ok().as_deref(), disabled)
     }
 
-    fn pin_inner(&self, addr: &SessionAddr, workspace: Option<&Path>) -> RegistrySnapshot {
+    fn pin_inner(
+        &self,
+        addr: &SessionAddr,
+        workspace: Option<&Path>,
+        disabled: &BTreeSet<String>,
+    ) -> RegistrySnapshot {
         let global = self.global_layer();
         let overlay = self
             .overlays
@@ -586,8 +593,7 @@ impl Registry {
                     plugins
                         .values()
                         .filter(|plugin| {
-                            !self.plugin_disabled(addr, &plugin.manifest.id)
-                                && plugin.source_is_current()
+                            !disabled.contains(&plugin.manifest.id) && plugin.source_is_current()
                         })
                         .cloned()
                         .collect()
@@ -774,7 +780,8 @@ reason = "project restriction"
             .plugin_reload(&host, workspace.path(), Path::new("."))
             .await
             .unwrap();
-        let snapshot = registry.pin_for_workspace(&addr("main"), workspace.path());
+        let snapshot =
+            registry.pin_for_workspace(&addr("main"), workspace.path(), &BTreeSet::new());
         let principal = Principal::root(7);
         let decide = |args: Value| {
             snapshot.decide(&GuardInput {
@@ -861,7 +868,8 @@ esac
             .plugin_reload(&host, workspace.path(), Path::new("."))
             .await
             .unwrap();
-        let snapshot = registry.pin_for_workspace(&addr("main"), workspace.path());
+        let snapshot =
+            registry.pin_for_workspace(&addr("main"), workspace.path(), &BTreeSet::new());
         let principal = Principal::root(7);
         let decide = |args: Value| {
             snapshot.decide(&GuardInput {

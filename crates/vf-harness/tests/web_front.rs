@@ -334,3 +334,552 @@ async fn off_loopback_listener_needs_a_token_and_every_route_checks_it() {
         .unwrap();
     assert_eq!(snapshot.status(), 200);
 }
+
+#[cfg(unix)]
+const SURFACE_MANIFEST: &str = r#"
+id = "demo-surface"
+version = "1.0"
+capabilities = ["L0", "L4"]
+
+[[section]]
+key = "demo.instructions"
+text = "Fictional plugin instructions."
+
+[[view]]
+id = "panel"
+title = "Surface"
+spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_id = "panel", entrypoint = "/plugins/demo-surface/surfaces/panel.html" } }
+"#;
+
+async fn serve_router(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+fn web_kernel(data: &std::path::Path, model: Arc<dyn Model>) -> SessionKernel {
+    SessionKernel::start(KernelConfig {
+        data_dir: data.to_path_buf(),
+        model,
+        registry: Arc::new(Registry::new(Vec::new())),
+    })
+    .unwrap()
+}
+
+async fn json_response(response: reqwest::Response) -> Value {
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn web_snapshot(client: &reqwest::Client, base: &str, addr: &Value) -> Value {
+    json_response(
+        client
+            .get(format!(
+                "{base}/v1/sessions/{}/branches/{}",
+                addr["session"].as_str().unwrap(),
+                addr["branch"].as_str().unwrap()
+            ))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trusted_surface_and_session_disable_share_the_durable_workspace_policy() {
+    use std::fs;
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace_alias = data.path().join("workspace-link");
+    std::os::unix::fs::symlink(workspace.path(), &workspace_alias).unwrap();
+    let dir = workspace.path().join(".vf/plugins/demo-surface");
+    let surfaces = dir.join("surfaces");
+    fs::create_dir_all(&surfaces).unwrap();
+    fs::write(dir.join("plugin.toml"), SURFACE_MANIFEST).unwrap();
+    fs::write(surfaces.join("panel.html"), "<p>approved surface</p>").unwrap();
+    fs::write(dir.join("outside.html"), "<p>outside surfaces</p>").unwrap();
+    std::os::unix::fs::symlink(dir.join("outside.html"), surfaces.join("link.html")).unwrap();
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let base = serve_router(router(kernel)).await;
+    let other_kernel = web_kernel(data.path(), Arc::new(Echo));
+    let other = serve_router(router(other_kernel.clone())).await;
+    let addr = json_response(
+        post_json(
+            &client,
+            format!("{base}/v1/sessions"),
+            json!({"cwd": workspace_alias, "system_prompt": "Workspace fixture"}),
+        )
+        .await,
+    )
+    .await;
+    let session = addr["session"].as_str().unwrap();
+    let surface = |path: &str| format!("/plugins/demo-surface/surfaces/{path}?session={session}");
+    let get = |base: &str, path: &str| client.get(format!("{base}{}", surface(path))).send();
+    let snap = web_snapshot(&client, &base, &addr).await;
+    let plugin = &snap["plugins"][0];
+    assert_eq!(plugin["plugin_id"], "demo-surface", "{plugin}");
+    assert_eq!(plugin["needs_trust"], true, "{plugin}");
+    assert_eq!(get(&base, "panel.html").await.unwrap().status(), 403);
+    let action = |op: &str, rev: &Value, action_id: &str, input: Value| {
+        json!({
+            "type": "action", "addr": addr, "instance": "host", "op": op,
+            "view_revision": rev, "action_id": action_id, "input": input,
+        })
+    };
+    let trust = action(
+        "trust",
+        &snap["view_revision"],
+        "trust_plugin",
+        json!({"plugin_id": "demo-surface", "content_hash": snap["plugins"][0]["content_hash"]}),
+    );
+    json_response(post_json(&client, format!("{base}/v1/commands"), trust).await).await;
+    let redirect = get(&other, "panel.html").await.unwrap();
+    assert_eq!(redirect.status(), 302);
+    let asset_path = redirect.headers()["location"].to_str().unwrap().to_owned();
+    assert_eq!(
+        asset_path,
+        format!("/surfaces/{session}/local/demo-surface/panel.html")
+    );
+    let page = client
+        .get(format!("{other}{asset_path}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    let csp = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.starts_with("sandbox allow-scripts; default-src 'none';"));
+    assert!(csp.contains(&format!("{other}/surfaces/{session}/local/demo-surface/")));
+    assert_eq!(page.headers()["access-control-allow-origin"], "*");
+    assert_eq!(page.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(page.headers()["cache-control"], "no-store");
+    assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(page.text().await.unwrap(), "<p>approved surface</p>");
+    for path in [
+        "link.html",
+        "%2E%2E%2Foutside.html",
+        "%2Fpanel.html",
+        "plugin.toml",
+    ] {
+        assert!(
+            matches!(get(&base, path).await.unwrap().status().as_u16(), 403 | 404),
+            "{path}"
+        );
+    }
+    let token = "surface-route-test";
+    let protected = serve_router(
+        guard(
+            router(other_kernel.clone()),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(AccessToken::new(Secret::new(token.to_owned())).unwrap()),
+        )
+        .unwrap(),
+    )
+    .await;
+    let redirected = client
+        .get(format!("{protected}{}", surface("panel.html")))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redirected.status(), 302);
+    let ticket_path = redirected.headers()["location"].to_str().unwrap();
+    let ticket = ticket_path.split('/').nth(3).unwrap();
+    assert_ne!(ticket, "local");
+    assert_eq!(
+        client
+            .get(format!("{protected}{ticket_path}"))
+            .header("origin", "null")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let wrong_path = ticket_path.replace("/demo-surface/", "/different-plugin/");
+    assert_eq!(
+        client
+            .get(format!("{protected}{wrong_path}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for path in ["/recovery", "/blob/abcd", "/v1/sessions/x/branches/main"] {
+        assert_eq!(
+            client
+                .get(format!("{protected}{path}"))
+                .bearer_auth(ticket)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+
+    fs::write(surfaces.join("panel.html"), "<p>changed surface</p>").unwrap();
+    assert_eq!(get(&base, "panel.html").await.unwrap().status(), 403);
+    let changed = web_snapshot(&client, &base, &addr).await;
+    assert_eq!(changed["plugins"][0]["needs_trust"], true);
+    assert_eq!(changed["plugins"][0]["previous_trust"]["adds"], json!([]));
+    assert_eq!(
+        changed["plugins"][0]["previous_trust"]["removes"],
+        json!([])
+    );
+    fs::write(surfaces.join("panel.html"), "<p>approved surface</p>").unwrap();
+    let before_disable = web_snapshot(&client, &base, &addr).await;
+
+    let disable = action(
+        "disable",
+        &before_disable["view_revision"],
+        "toggle_plugin_disabled",
+        json!({"plugin_id": "demo-surface", "disabled": true}),
+    );
+    let first =
+        json_response(post_json(&client, format!("{base}/v1/commands"), disable.clone()).await)
+            .await;
+    assert_eq!(get(&other, "panel.html").await.unwrap().status(), 403);
+    assert_eq!(
+        client
+            .get(format!("{other}{asset_path}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let snap_other = web_snapshot(&client, &other, &addr).await;
+    assert_eq!(snap_other["plugins"][0]["disabled"], true);
+    let stale = action(
+        "stale",
+        &before_disable["view_revision"],
+        "toggle_plugin_disabled",
+        json!({"plugin_id": "demo-surface", "disabled": false}),
+    );
+    let rejected = post_json(&client, format!("{other}/v1/commands"), stale).await;
+    assert_eq!(rejected.status(), 409);
+    assert_eq!(
+        serde_json::from_str::<Value>(&rejected.text().await.unwrap()).unwrap()["status"],
+        "stale_view"
+    );
+
+    let enable = action(
+        "enable",
+        &snap_other["view_revision"],
+        "toggle_plugin_disabled",
+        json!({"plugin_id": "demo-surface", "disabled": false}),
+    );
+    json_response(post_json(&client, format!("{other}/v1/commands"), enable).await).await;
+    let session_addr = serde_json::from_value(addr.clone()).unwrap();
+    assert!(
+        other_kernel
+            .pin_workspace(&session_addr)
+            .unwrap()
+            .sections()
+            .iter()
+            .any(|(key, _)| key == "demo.instructions")
+    );
+    let replay =
+        json_response(post_json(&client, format!("{other}/v1/commands"), disable.clone()).await)
+            .await;
+    assert_eq!(replay, first);
+    assert_eq!(get(&base, "panel.html").await.unwrap().status(), 302);
+    let mut conflict = disable;
+    conflict["input"]["disabled"] = json!(false);
+    let rejected = post_json(&client, format!("{other}/v1/commands"), conflict).await;
+    assert_eq!(rejected.status(), 409);
+    assert_eq!(
+        serde_json::from_str::<Value>(&rejected.text().await.unwrap()).unwrap()["code"],
+        "conflict"
+    );
+
+    let snap = web_snapshot(&client, &base, &addr).await;
+    let fork = json_response(post_json(&client, format!("{base}/v1/commands"),
+        json!({"type": "fork", "addr": addr, "op": "fork", "at": snap["head"], "name": "Recovery"})).await).await;
+    let branch = fork["branch"].as_str().unwrap();
+    let query = format!("session={session}&branch={branch}");
+    let recovery = format!("{base}/recovery?{query}");
+    let page = client
+        .get(&recovery)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("demo-surface"));
+    assert!(page.contains(&format!("href=\"/?session={session}&amp;branch={branch}\"")));
+    assert!(page.contains(&format!(
+        "href=\"/?safe=1&amp;session={session}&amp;branch={branch}\""
+    )));
+    let nonce = page
+        .split("name=\"nonce\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let post = |site: &str, nonce: &str| {
+        client
+            .post(format!("{base}/recovery/plugins/disable-all?{query}"))
+            .header("sec-fetch-site", site)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("nonce={nonce}"))
+            .send()
+    };
+    assert_eq!(post("same-origin", "wrong").await.unwrap().status(), 403);
+    assert_eq!(post("cross-site", nonce).await.unwrap().status(), 403);
+    let response = post("same-origin", nonce).await.unwrap();
+    assert_eq!(response.status(), 303);
+    assert_eq!(
+        response.headers()["location"].to_str().unwrap(),
+        format!("/recovery?{query}")
+    );
+    assert_eq!(get(&other, "panel.html").await.unwrap().status(), 403);
+    assert_eq!(post("same-origin", nonce).await.unwrap().status(), 403);
+
+    fs::write(
+        dir.join("plugin.toml"),
+        SURFACE_MANIFEST.replace("title = \"Surface\"\n", ""),
+    )
+    .unwrap();
+    let snap = web_snapshot(&client, &base, &addr).await;
+    assert_eq!(snap["plugins"][0]["diagnostic"]["pointer"], "/view/0/title");
+    assert_eq!(snap["plugins"][0]["content_hash"], "");
+    let page = client
+        .get(recovery)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("/view/0/title"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn corrected_manifest_reloads_by_its_diagnostic_directory() {
+    let data = tempfile::tempdir().unwrap();
+    let plugins = data.path().join(".vf/plugins");
+    let manifest = plugins.join("placeholder/plugin.toml");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    let good = r#"id = "real-id"
+version = "1"
+[[view]]
+id = "panel"
+title = "Panel"
+spec = { slot = { slot = "sidebar_right" }, root = { kind = "text", value = "Fixed" } }
+"#;
+    std::fs::write(&manifest, good.replace("title = \"Panel\"\n", "")).unwrap();
+    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let addr = kernel
+        .open(data.path().to_path_buf(), Default::default())
+        .await
+        .unwrap();
+    let bad = kernel.snapshot(&addr).unwrap();
+    assert_eq!(bad.plugins[0]["plugin_id"], "placeholder");
+    assert_eq!(bad.plugins[0]["disabled"], false);
+    assert_eq!(bad.plugins[0]["diagnostic"]["pointer"], "/view/0/title");
+    std::fs::write(manifest, good).unwrap();
+    let app = serve_router(router(kernel.clone())).await;
+    let client = reqwest::Client::new();
+    json_response(
+        post_json(
+            &client,
+            format!("{app}/v1/commands"),
+            json!({
+                "type": "action", "addr": addr, "instance": "host", "op": "reload-repaired",
+                "view_revision": bad.view_revision, "action_id": "reload_plugin",
+                "input": {"plugin_id": "placeholder", "content_hash": ""},
+            }),
+        )
+        .await,
+    )
+    .await;
+    let repaired = kernel.snapshot(&addr).unwrap();
+    assert_eq!(repaired.plugins.len(), 1);
+    assert_eq!(repaired.plugins[0]["plugin_id"], "real-id");
+    assert!(repaired.plugins[0]["diagnostic"].is_null());
+}
+
+#[derive(Default)]
+struct RecordingModel(std::sync::Mutex<Vec<ModelRequest>>);
+
+impl Model for RecordingModel {
+    fn family(&self) -> &str {
+        "recording"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        req: ModelRequest,
+        sink: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        self.0.lock().unwrap().push(req);
+        Box::pin(async move {
+            sink(Delta::Text("recorded".to_owned()));
+            Ok(ModelTurn {
+                text: "recorded".to_owned(),
+                ..ModelTurn::default()
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn http_restart_restores_the_system_prompt_without_appending_configuration() {
+    let data = tempfile::tempdir().unwrap();
+    let client = reqwest::Client::new();
+    let original = serve_router(router(web_kernel(data.path(), Arc::new(Echo)))).await;
+    let addr = json_response(
+        post_json(
+            &client,
+            format!("{original}/v1/sessions"),
+            json!({"cwd": data.path(), "system_prompt": "Follow the fictional fixture."}),
+        )
+        .await,
+    )
+    .await;
+    let session = addr["session"].as_str().unwrap();
+    let original_snap = web_snapshot(&client, &original, &addr).await;
+
+    for (i, load_snapshot) in [true, false].into_iter().enumerate() {
+        let model = Arc::new(RecordingModel::default());
+        let kernel = web_kernel(data.path(), model.clone());
+        let base = serve_router(router(kernel.clone())).await;
+        if load_snapshot {
+            let snap = web_snapshot(&client, &base, &addr).await;
+            assert_eq!(snap["nodes"], original_snap["nodes"]);
+        }
+        let stream_addr = serde_json::from_value(addr.clone()).unwrap();
+        let mut events = kernel
+            .subscribe(&stream_addr, vf_harness::kernel::Cursor::Live)
+            .unwrap();
+        let response = post_json(
+            &client,
+            format!("{base}/v1/commands"),
+            json!({
+                "type": "prompt", "addr": addr, "op": format!("prompt-{i}"),
+                "content": [{"type": "text", "text": "Hello"}],
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            use vf_harness_proto::events::{RunPhase, ServerEvent};
+            while let Some(env) = events.next().await {
+                match env.ev {
+                    ServerEvent::RunState {
+                        phase: RunPhase::Done,
+                        ..
+                    } => return,
+                    ServerEvent::Error { .. }
+                    | ServerEvent::RunState {
+                        phase:
+                            RunPhase::Aborted
+                            | RunPhase::Interrupted
+                            | RunPhase::Failed
+                            | RunPhase::Fenced,
+                        ..
+                    } => panic!("resumed turn failed: {:?}", env.ev),
+                    _ => {}
+                }
+            }
+            panic!("turn stream ended before completion");
+        })
+        .await
+        .unwrap();
+        let request = &model.0.lock().unwrap()[0];
+        assert!(request.messages.iter().any(|message| matches!(message,
+            vf_harness::kernel::model::Message::System { text } if text == "Follow the fictional fixture."
+        )));
+        let snapshot = kernel.snapshot(&stream_addr).unwrap();
+        assert_eq!(
+            snapshot
+                .nodes
+                .iter()
+                .filter(|node| node.kind == vf_harness_proto::tree::NodeKind::Config)
+                .count(),
+            1,
+            "{session}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn browser_authentication_uses_a_derived_cookie_for_recovery_and_events() {
+    let data = tempfile::tempdir().unwrap();
+    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let addr = kernel
+        .open(data.path().to_path_buf(), Default::default())
+        .await
+        .unwrap();
+    let token = "fictional-browser-token";
+    let app = guard(
+        router(kernel),
+        "127.0.0.1:0".parse().unwrap(),
+        Some(AccessToken::new(Secret::new(token.to_owned())).unwrap()),
+    )
+    .unwrap();
+    let base = serve_router(app).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let page = client
+        .get(format!("{base}/recovery"))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 401);
+    assert!(
+        page.text()
+            .await
+            .unwrap()
+            .contains("action=\"/auth/token\"")
+    );
+    let login = |site: &str, value: &str| {
+        client
+            .post(format!("{base}/auth/token"))
+            .header("sec-fetch-site", site)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("token={value}&next=%2Frecovery"))
+            .send()
+    };
+    assert_eq!(login("cross-site", token).await.unwrap().status(), 403);
+    assert_eq!(login("same-origin", "wrong").await.unwrap().status(), 401);
+    let response = login("same-origin", token).await.unwrap();
+    assert_eq!(response.status(), 303);
+    assert_eq!(response.headers()["location"], "/recovery");
+    let cookie = response.headers()["set-cookie"].to_str().unwrap();
+    assert!(cookie.contains("HttpOnly; SameSite=Strict; Path=/") && !cookie.contains(token));
+    let cookie = cookie.split(';').next().unwrap();
+    for path in [
+        "/recovery".to_owned(),
+        format!("/v1/sessions/{}/branches/main/events", addr.session),
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{base}{path}"))
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+}

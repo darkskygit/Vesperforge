@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Form, OriginalUri, State};
+use axum::extract::{Form, OriginalUri, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 
@@ -74,7 +74,69 @@ fn uptime(secs: u64) -> String {
     }
 }
 
-pub(super) async fn page(State(state): State<AppState>) -> Response {
+#[derive(Default, Deserialize)]
+pub(super) struct Target {
+    session: Option<String>,
+    branch: Option<String>,
+}
+
+impl Target {
+    fn fields(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("session", self.session.as_deref()),
+            ("branch", self.branch.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+    }
+
+    fn url(&self, path: &str) -> String {
+        let mut url = path.to_owned();
+        for (key, value) in self.fields() {
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(key);
+            url.push('=');
+            for byte in value.bytes() {
+                if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                    url.push(char::from(byte));
+                } else {
+                    url.push_str(&format!("%{byte:02X}"));
+                }
+            }
+        }
+        url
+    }
+
+    fn inputs(&self) -> String {
+        self.fields()
+            .map(|(key, value)| {
+                format!(
+                    r#"<input type="hidden" name="{key}" value="{}">"#,
+                    escape(value)
+                )
+            })
+            .collect()
+    }
+}
+
+fn issue_nonce(state: &AppState) -> String {
+    state
+        .recovery_nonces
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .issue(Instant::now())
+}
+
+fn valid_form(state: &AppState, uri: &Uri, headers: &HeaderMap, nonce: &str) -> bool {
+    same_origin(uri, headers)
+        && state
+            .recovery_nonces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .consume(nonce, Instant::now())
+}
+
+pub(super) async fn page(State(state): State<AppState>, Query(target): Query<Target>) -> Response {
     let version = env!("CARGO_PKG_VERSION");
     let up = uptime(state.started.elapsed().as_secs());
     let database = match state.kernel.health() {
@@ -87,7 +149,11 @@ pub(super) async fn page(State(state): State<AppState>) -> Response {
             escape(&err.to_string())
         ),
     };
-    let layouts = stage_layouts(&state);
+    let layouts = stage_layouts(&state, &target);
+    let projects = project_plugins(&state, &target);
+    let open_app = escape(&target.url("/"));
+    let safe_app = escape(&target.url("/?safe=1"));
+    let session_inputs = target.inputs();
     let html = Html(format!(
         r#"<!doctype html>
 <html lang="en">
@@ -99,7 +165,7 @@ pub(super) async fn page(State(state): State<AppState>) -> Response {
 <style>{STYLE}</style>
 </head>
 <body>
-<div class="bar"><span class="title">Harness recovery</span><a href="/">Open app</a><a href="/?safe=1">Safe app</a></div>
+<div class="bar"><span class="title">Harness recovery</span><a href="{open_app}">Open app</a><a href="{safe_app}">Safe app</a></div>
 <main>
 <h1>Recovery</h1>
 <p class="muted">Core is running. Plugins are not loaded on this page.</p>
@@ -107,12 +173,12 @@ pub(super) async fn page(State(state): State<AppState>) -> Response {
 <h2>Status</h2>
 <div class="row"><span class="label">Core</span><span><span class="ok">running</span> <span class="muted">v{version}, uptime {up}</span></span></div>
 <div class="row"><span class="label">Database</span><span>{database}</span></div>
-<div class="row"><span class="label">Plugins</span><span class="muted">No plugins installed. Nothing to recover.</span></div>
 </section>
+{projects}
 <section>
 <h2>Safe mode</h2>
 <p>Open the app with every plugin UI contribution ignored.</p>
-<form method="get" action="/"><input type="hidden" name="safe" value="1"><button type="submit">Open in safe mode</button></form>
+<form method="get" action="/"><input type="hidden" name="safe" value="1">{session_inputs}<button type="submit">Open in safe mode</button></form>
 </section>
 {layouts}
 <section>
@@ -127,21 +193,51 @@ pub(super) async fn page(State(state): State<AppState>) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], html).into_response()
 }
 
-fn layout_form(row_id: &str, nonce: &str, title: &str) -> String {
+fn project_plugins(state: &AppState, target: &Target) -> String {
+    let content = (|| {
+        let Some(addr) = state.kernel.recovery_address(target.session.as_deref(), target.branch.as_deref())? else {
+            return Ok("<p>No project plugins installed.</p>".to_owned());
+        };
+        let entries = state.kernel.recovery_plugins(&addr)?;
+        if entries.is_empty() {
+            return Ok("<p>No project plugins installed.</p>".to_owned());
+        }
+        let mut content = String::from("<ul>");
+        for entry in entries {
+            let id = escape(entry["plugin_id"].as_str().unwrap_or_default());
+            let diagnostic = &entry["diagnostic"];
+            let status = if !diagnostic.is_null() {
+                format!("{} {}", escape(diagnostic["pointer"].as_str().unwrap_or_default()), escape(diagnostic["message"].as_str().unwrap_or_default()))
+            } else if entry["disabled"].as_bool() == Some(true) {
+                "Disabled for this session".to_owned()
+            } else if entry["needs_trust"].as_bool() == Some(true) {
+                "Awaiting trust".to_owned()
+            } else {
+                "Available".to_owned()
+            };
+            content.push_str(&format!("<li>{id} <span class=\"muted\">{status}</span></li>"));
+        }
+        let target = Target { session: Some(addr.session), branch: target.branch.clone() };
+        let action = escape(&target.url("/recovery/plugins/disable-all"));
+        let nonce = issue_nonce(state);
+        content.push_str(&format!(r#"</ul><form method="post" action="{action}"><input type="hidden" name="nonce" value="{nonce}"><button type="submit">Disable all project plugins</button></form>"#));
+        Ok::<_, crate::kernel::KernelError>(content)
+    })().unwrap_or_else(|err| format!(r#"<p class="err">{}</p>"#, escape(&err.to_string())));
+    format!("<section><h2>Project plugins</h2>{content}</section>")
+}
+
+fn layout_form(target: &Target, row_id: &str, nonce: &str, title: &str) -> String {
+    let action = escape(&target.url("/recovery/stage-layout/reset"));
     format!(
-        r#"<form method="post" action="/recovery/stage-layout/reset"><input type="hidden" name="row_id" value="{row_id}"><input type="hidden" name="nonce" value="{nonce}"><button type="submit">{title}</button></form>"#
+        r#"<form method="post" action="{action}"><input type="hidden" name="row_id" value="{row_id}"><input type="hidden" name="nonce" value="{nonce}"><button type="submit">{title}</button></form>"#
     )
 }
 
-fn stage_layouts(state: &AppState) -> String {
+fn stage_layouts(state: &AppState, target: &Target) -> String {
     let content = match state.kernel.saved_stage_layouts() {
         Ok(rows) if rows.is_empty() => "<p>No saved stage layouts.</p>".to_owned(),
         Ok(rows) => {
-            let nonce = state
-                .recovery_nonces
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .issue(Instant::now());
+            let nonce = issue_nonce(state);
             let mut content = String::new();
             for row in rows {
                 let plugin = match &row.layout {
@@ -154,10 +250,10 @@ fn stage_layouts(state: &AppState) -> String {
                     r#"<div class="row"><span>{}</span><span>{}</span>{plugin}{}</div>"#,
                     escape(&row.workspace_root),
                     escape(&row.title),
-                    layout_form(&row.id.to_string(), &nonce, "Reset")
+                    layout_form(target, &row.id.to_string(), &nonce, "Reset")
                 ));
             }
-            content.push_str(&layout_form("all", &nonce, "Reset all"));
+            content.push_str(&layout_form(target, "all", &nonce, "Reset all"));
             content
         }
         Err(err) => format!(r#"<p class="err">{}</p>"#, escape(&err.to_string())),
@@ -171,7 +267,7 @@ pub(super) struct ResetForm {
     nonce: String,
 }
 
-fn same_origin(uri: &Uri, headers: &HeaderMap) -> bool {
+pub(super) fn same_origin(uri: &Uri, headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return site.as_bytes() == b"same-origin";
     }
@@ -193,6 +289,7 @@ fn same_origin(uri: &Uri, headers: &HeaderMap) -> bool {
 pub(super) async fn reset_layout(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
+    Query(target): Query<Target>,
     headers: HeaderMap,
     form: Result<Form<ResetForm>, axum::extract::rejection::FormRejection>,
 ) -> Response {
@@ -200,13 +297,7 @@ pub(super) async fn reset_layout(
     let Ok(Form(form)) = form else {
         return forbidden();
     };
-    if !same_origin(&uri, &headers)
-        || !state
-            .recovery_nonces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .consume(&form.nonce, Instant::now())
-    {
+    if !valid_form(&state, &uri, &headers, &form.nonce) {
         return forbidden();
     }
     let id = if form.row_id == "all" {
@@ -221,9 +312,50 @@ pub(super) async fn reset_layout(
         Some(id)
     };
     match state.kernel.reset_stage_layouts(id) {
-        Ok(()) => (StatusCode::SEE_OTHER, [(header::LOCATION, "/recovery")]).into_response(),
+        Ok(()) => redirect(&target),
         Err(err) => error(err),
     }
+}
+
+#[derive(Deserialize)]
+pub(super) struct DisableForm {
+    nonce: String,
+}
+
+pub(super) async fn disable_plugins(
+    State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    Query(target): Query<Target>,
+    headers: HeaderMap,
+    form: Result<Form<DisableForm>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    let Ok(Form(form)) = form else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !valid_form(&state, &uri, &headers, &form.nonce) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = (|| {
+        if let Some(addr) = state
+            .kernel
+            .recovery_address(target.session.as_deref(), target.branch.as_deref())?
+        {
+            state.kernel.disable_project_plugins(&addr)?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => redirect(&target),
+        Err(err) => error(err),
+    }
+}
+
+fn redirect(target: &Target) -> Response {
+    (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, target.url("/recovery"))],
+    )
+        .into_response()
 }
 
 pub(super) async fn theme() -> Response {
@@ -257,7 +389,7 @@ pub(super) async fn diagnostics(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-fn escape(text: &str) -> String {
+pub(super) fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

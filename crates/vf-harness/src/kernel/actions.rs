@@ -1,16 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use vf_harness_proto::events::ServerEvent;
+use vf_harness_proto::events::{Envelope, ServerEvent};
 use vf_harness_proto::ext::{Origin, PluginRunner, SandboxMode};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
-use super::{Ack, KernelError, SessionKernel, lock, tree};
+use super::{Ack, KernelError, SessionKernel, lock, op_fingerprint, tree};
+use crate::ext::breaker::Health;
 use crate::ext::manifest::Manifest;
 use crate::ext::reload::{PluginPreview, ReloadAuthorization, ReloadRollback, ReloadStage};
+use crate::ext::trust::{PluginContent, surface_mime};
 
 pub(super) struct PendingReload {
     addr: SessionAddr,
@@ -48,11 +50,12 @@ fn directories(workspace: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn needs_grant(manifest: &Manifest) -> bool {
-    matches!(
-        manifest.runner,
-        PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
-    )
+fn needs_grant(preview: &PluginPreview) -> bool {
+    preview.has_surfaces
+        || matches!(
+            preview.manifest.runner,
+            PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
+        )
 }
 
 fn string<'a>(input: &'a Value, field: &str) -> Result<&'a str, KernelError> {
@@ -66,6 +69,38 @@ fn permission_text(item: &Value) -> String {
     let verb = item["verb"].as_str().unwrap_or_default();
     let detail = item["detail"].as_str().unwrap_or_default();
     format!("{verb} {detail}")
+}
+
+pub(super) fn disabled_plugins(
+    conn: &Connection,
+    session: i64,
+) -> Result<BTreeSet<String>, KernelError> {
+    let mut stmt =
+        conn.prepare_cached("SELECT plugin_id FROM session_plugin_disabled WHERE session_id = ?1")?;
+    Ok(stmt
+        .query_map([session], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn update_disabled(
+    conn: &Connection,
+    session: i64,
+    id: &str,
+    disabled: bool,
+) -> Result<(), KernelError> {
+    if disabled {
+        conn.execute(
+            "INSERT INTO session_plugin_disabled (session_id, plugin_id, updated_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT (session_id, plugin_id) DO UPDATE SET updated_ms = excluded.updated_ms",
+            params![session, id, super::db::now_ms()],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM session_plugin_disabled WHERE session_id = ?1 AND plugin_id = ?2",
+            params![session, id],
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn plugin_registrations(
@@ -85,11 +120,110 @@ pub(super) fn plugin_registrations(
          ) WHERE position = 1
              AND COALESCE(json_extract(payload_json, '$.ev.value.removed'), 0) = 0",
     )?;
+    let disabled = disabled_plugins(conn, session)?;
     let rows = stmt.query_map(params![session, branch], |row| row.get::<_, String>(0))?;
     rows.map(|value| {
-        serde_json::from_str(&value?).map_err(|err| KernelError::Invalid(err.to_string()))
+        let mut entry: Value =
+            serde_json::from_str(&value?).map_err(|err| KernelError::Invalid(err.to_string()))?;
+        entry["disabled"] = json!(
+            entry["plugin_id"]
+                .as_str()
+                .is_some_and(|id| disabled.contains(id))
+        );
+        Ok(entry)
     })
     .collect()
+}
+
+fn disabled_events(
+    tx: &Transaction<'_>,
+    addr: &SessionAddr,
+    session: i64,
+    id: &str,
+    disabled: bool,
+) -> Result<Vec<Envelope>, KernelError> {
+    let mut envs = Vec::new();
+    for branch in tree::branches(tx, session, &addr.session)? {
+        let target = SessionAddr {
+            session: addr.session.clone(),
+            branch: branch.id,
+        };
+        let registration = plugin_registrations(tx, session, &target.branch)?
+            .into_iter()
+            .find(|entry| entry["plugin_id"] == id && entry["diagnostic"].is_null());
+        if let Some(mut value) = registration {
+            value["disabled"] = json!(disabled);
+            envs.push(tree::log(
+                tx,
+                session,
+                None,
+                &target,
+                None,
+                ServerEvent::DocPatch {
+                    session_uid: addr.session.clone(),
+                    scope: "plugin_trust".to_owned(),
+                    plugin_id: id.to_owned(),
+                    branch_id: Some(target.branch.clone()),
+                    key: None,
+                    value,
+                },
+            )?);
+        }
+    }
+    Ok(envs)
+}
+
+fn check_revision(
+    tx: &Transaction<'_>,
+    session: i64,
+    addr: &SessionAddr,
+    expected: u64,
+) -> Result<(), KernelError> {
+    tree::branch(tx, session, addr)?;
+    let current = tree::last_seq(tx, session, &addr.branch)? + 1;
+    if expected != current {
+        return Err(KernelError::StaleView { expected, current });
+    }
+    Ok(())
+}
+
+fn action_receipt(
+    tx: &Transaction<'_>,
+    session: i64,
+    addr: &SessionAddr,
+    op: &OpId,
+    ack: &Ack,
+) -> Result<Envelope, KernelError> {
+    tree::log(
+        tx,
+        session,
+        Some(&op.0),
+        addr,
+        ack.run,
+        ServerEvent::DocPatch {
+            session_uid: addr.session.clone(),
+            scope: "host_action".to_owned(),
+            plugin_id: "core".to_owned(),
+            branch_id: Some(addr.branch.clone()),
+            key: None,
+            value: json!({ "node": ack.node, "status": ack.status, "branch": ack.branch }),
+        },
+    )
+}
+
+fn receipt_ack(env: &Envelope, duplicate: bool) -> Ack {
+    let ServerEvent::DocPatch { value, .. } = &env.ev else {
+        unreachable!("host action receipt")
+    };
+    Ack {
+        seq: env.seq,
+        run: env.run,
+        node: value["node"].as_i64(),
+        status: value["status"].as_str().map(str::to_owned),
+        branch: value["branch"].as_str().map(str::to_owned),
+        duplicate,
+        result: None,
+    }
 }
 
 impl SessionKernel {
@@ -99,6 +233,99 @@ impl SessionKernel {
             tree::branch(conn, session.id, addr)?;
             Ok(PathBuf::from(session.workspace_root))
         })
+    }
+
+    /// Pins the session overlay and project plugins using the current database policy.
+    pub fn pin_workspace(
+        &self,
+        addr: &SessionAddr,
+    ) -> Result<crate::ext::RegistrySnapshot, KernelError> {
+        let (workspace, disabled) = self.with_db(|conn| {
+            let session = tree::session(conn, &addr.session)?;
+            tree::branch(conn, session.id, addr)?;
+            let disabled = disabled_plugins(conn, session.id)?;
+            Ok((PathBuf::from(session.workspace_root), disabled))
+        })?;
+        Ok(self
+            .inner
+            .registry
+            .pin_for_workspace(addr, &workspace, &disabled))
+    }
+
+    /// Selects an explicit session or the most recently opened active workspace.
+    pub fn recovery_address(
+        &self,
+        session: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<Option<SessionAddr>, KernelError> {
+        self.with_db(|conn| {
+            let uid = match session {
+                Some(uid) => Some(uid.to_owned()),
+                None => conn.query_row("SELECT uid FROM session WHERE archived = 0 ORDER BY created_ms DESC, id DESC LIMIT 1", [], |row| row.get(0)).optional()?,
+            };
+            let Some(session) = uid else { return Ok(None) };
+            let addr = SessionAddr { session, branch: branch.unwrap_or("main").to_owned() };
+            let s = tree::session(conn, &addr.session)?;
+            tree::branch(conn, s.id, &addr)?;
+            Ok(Some(addr))
+        })
+    }
+
+    /// Reads the exact asset bytes covered by a project plugin's trust grant.
+    pub fn plugin_surface(
+        &self,
+        session: &str,
+        id: &str,
+        path: &str,
+    ) -> Result<(Vec<u8>, &'static str), KernelError> {
+        let denied = || KernelError::Rejected {
+            code: "surface_forbidden",
+            message: "plugin surface is not available to this session",
+        };
+        let missing = || KernelError::NotFound("plugin surface is missing".to_owned());
+        if path.split('/').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.contains('\\')
+                || part.chars().any(char::is_control)
+        }) {
+            return Err(denied());
+        }
+        let mime = surface_mime(Path::new(path)).ok_or_else(denied)?;
+        let addr = self
+            .recovery_address(Some(session), None)?
+            .ok_or_else(missing)?;
+        let workspace = self
+            .workspace(&addr)?
+            .canonicalize()
+            .map_err(|_| missing())?;
+        let disabled =
+            self.with_db(|conn| disabled_plugins(conn, tree::session(conn, &addr.session)?.id))?;
+        if disabled.contains(id) {
+            return Err(denied());
+        }
+        let mut found = None;
+        let host = &self.inner.plugin_host;
+        for mut content in directories(&workspace)
+            .iter()
+            .filter_map(|directory| PluginContent::read(&workspace, directory).ok())
+        {
+            if content.validated.manifest.id != id {
+                continue;
+            }
+            if found.is_some()
+                || !host.trusted(&workspace, id, &content.hash)?
+                || host.breaker_for(&workspace)?.health(id, &content.hash) == Health::Quarantined
+            {
+                return Err(denied());
+            }
+            found = Some(content.surfaces.remove(&Path::new("surfaces").join(path)));
+        }
+        found
+            .flatten()
+            .map(|bytes| (bytes, mime))
+            .ok_or_else(missing)
     }
 
     pub(super) fn doc_patch(
@@ -195,19 +422,27 @@ impl SessionKernel {
         let host = &self.inner.plugin_host;
         let paths = directories(&workspace);
         let mut candidates: BTreeMap<String, Vec<(&Path, PluginPreview)>> = BTreeMap::new();
+        let mut diagnostics = BTreeMap::new();
         for path in &paths {
-            if let Ok(preview) = PluginPreview::read(&workspace, path) {
-                candidates
+            match PluginPreview::read(&workspace, path) {
+                Ok(preview) => candidates
                     .entry(preview.manifest.id.clone())
                     .or_default()
-                    .push((path, preview));
+                    .push((path, preview)),
+                Err(diagnostic) => {
+                    diagnostics.insert(path.as_path(), diagnostic);
+                }
             }
         }
 
-        let registered = self.with_db(|conn| {
+        let (registered, disabled) = self.with_db(|conn| {
             let session = tree::session(conn, &addr.session)?;
-            plugin_registrations(conn, session.id, &addr.branch)
+            Ok((
+                plugin_registrations(conn, session.id, &addr.branch)?,
+                disabled_plugins(conn, session.id)?,
+            ))
         })?;
+        let mut ids_by_path = BTreeMap::new();
         for mut registration in registered {
             let (Some(id), Some(path)) = (
                 registration["plugin_id"].as_str().map(ToOwned::to_owned),
@@ -216,12 +451,16 @@ impl SessionKernel {
                 continue;
             };
             let path = Path::new(path);
+            ids_by_path.insert(path.to_owned(), id.clone());
             let overwritten = candidates.iter().any(|(current_id, entries)| {
                 current_id != &id && entries.iter().any(|(candidate, _)| *candidate == path)
             });
             let removed = !candidates.contains_key(&id)
                 && (!paths.iter().any(|present| present == path) || overwritten);
             let ambiguous = candidates.get(&id).is_some_and(|entries| entries.len() > 1);
+            if diagnostics.contains_key(path) {
+                registry.remove_workspace_plugin(&workspace, &id);
+            }
             if removed || ambiguous {
                 registry.remove_workspace_plugin(&workspace, &id);
                 registration["removed"] = json!(true);
@@ -232,15 +471,34 @@ impl SessionKernel {
             }
         }
 
+        for (path, diagnostic) in diagnostics {
+            let published_id = registry.plugin_id_at(&workspace, path);
+            let id = ids_by_path
+                .get(path)
+                .map(String::as_str)
+                .or(published_id.as_deref())
+                .or_else(|| path.file_name().and_then(|name| name.to_str()))
+                .unwrap_or(".vf");
+            if candidates.contains_key(id) {
+                continue;
+            }
+            registry.remove_workspace_plugin(&workspace, id);
+            self.doc_patch(addr, "plugin_trust", id, None, json!({
+                "plugin_id": id, "plugin_path": path, "content_hash": "", "origin": Origin::Project,
+                "disabled": disabled.contains(id), "diagnostic": diagnostic,
+            }))?;
+        }
+
         for (id, entries) in candidates {
             let [(path, preview)] = entries.as_slice() else {
                 registry.remove_workspace_plugin(&workspace, &id);
                 continue;
             };
             let hash = &preview.content_hash;
-            let trusted = !needs_grant(&preview.manifest) || host.trusted(&workspace, &id, hash)?;
+            let trusted = !needs_grant(preview) || host.trusted(&workspace, &id, hash)?;
             let published = registry.plugin_doc(&workspace, &id);
             if trusted
+                && !disabled.contains(&id)
                 && published
                     .as_ref()
                     .is_none_or(|doc| doc.content_hash != *hash)
@@ -269,6 +527,7 @@ impl SessionKernel {
     fn plugin_permissions(
         &self,
         manifest: &Manifest,
+        has_surfaces: bool,
     ) -> (&'static str, Option<String>, Vec<Value>) {
         let mut permissions = Vec::new();
         let mut permission = |verb: &str, detail: String, risk: &str| {
@@ -299,6 +558,13 @@ impl SessionKernel {
             }
             PluginRunner::ServiceRef { .. } => ("C2", None),
         };
+        if has_surfaces {
+            permission(
+                "Runs",
+                "scripts in an isolated browser frame".to_owned(),
+                "elevated",
+            );
+        }
         for point in &manifest.capabilities.points {
             let (verb, risk) = match point.as_str() {
                 "prepare_tool_args" | "pre_request" => ("Rewrites", "elevated"),
@@ -325,7 +591,7 @@ impl SessionKernel {
     ) -> Result<(), KernelError> {
         let manifest = &preview.manifest;
         let id = &manifest.id;
-        let (tier, summary, permissions) = self.plugin_permissions(manifest);
+        let (tier, summary, permissions) = self.plugin_permissions(manifest, preview.has_surfaces);
         let mut previous_trust = None;
         if !trusted {
             let workspace = self.workspace(addr)?;
@@ -339,7 +605,7 @@ impl SessionKernel {
                     .registry
                     .plugin_doc(&workspace, id)
                     .filter(|doc| doc.content_hash == hash)
-                    .map(|doc| self.plugin_permissions(&doc.manifest).2);
+                    .map(|doc| self.plugin_permissions(&doc.manifest, doc.has_surfaces).2);
                 let (adds, removes) = old_permissions.as_ref().map_or_else(
                     || (Vec::new(), Vec::new()),
                     |old| {
@@ -366,6 +632,8 @@ impl SessionKernel {
                 );
             }
         }
+        let disabled =
+            self.with_db(|conn| disabled_plugins(conn, tree::session(conn, &addr.session)?.id))?;
         self.doc_patch(
             addr,
             "plugin_trust",
@@ -383,10 +651,132 @@ impl SessionKernel {
                 "permissions": permissions,
                 "sandbox_summary": summary,
                 "needs_trust": !trusted,
-                "disabled": self.inner.registry.plugin_disabled(addr, id),
+                "disabled": disabled.contains(id),
                 "previous_trust": previous_trust,
             }),
         )
+    }
+
+    /// Discovers plugins for recovery without activating a plugin provider.
+    pub fn recovery_plugins(&self, addr: &SessionAddr) -> Result<Vec<Value>, KernelError> {
+        let workspace = self.workspace(addr)?;
+        let Ok(workspace) = workspace.canonicalize() else {
+            return Ok(Vec::new());
+        };
+        let disabled =
+            self.with_db(|conn| disabled_plugins(conn, tree::session(conn, &addr.session)?.id))?;
+        directories(&workspace).into_iter().map(|path| match PluginPreview::read(&workspace, &path) {
+            Ok(preview) => Ok(json!({
+                "plugin_id": preview.manifest.id, "disabled": disabled.contains(&preview.manifest.id),
+                "needs_trust": needs_grant(&preview) && !self.inner.plugin_host.trusted(&workspace, &preview.manifest.id, &preview.content_hash)?,
+            })),
+            Err(diagnostic) => Ok(json!({ "plugin_id": path, "diagnostic": diagnostic })),
+        }).collect()
+    }
+
+    pub fn disable_project_plugins(&self, addr: &SessionAddr) -> Result<(), KernelError> {
+        let workspace = self.workspace(addr)?.canonicalize()?;
+        let ids: BTreeSet<_> = directories(&workspace)
+            .iter()
+            .filter_map(|path| {
+                PluginPreview::read(&workspace, path)
+                    .ok()
+                    .map(|preview| preview.manifest.id)
+            })
+            .collect();
+        let envs = self.write(|tx| {
+            let session = tree::session(tx, &addr.session)?;
+            let mut envs = Vec::new();
+            for id in ids {
+                update_disabled(tx, session.id, &id, true)?;
+                envs.extend(disabled_events(tx, addr, session.id, &id, true)?);
+            }
+            Ok(envs)
+        })?;
+        self.emit(envs);
+        Ok(())
+    }
+
+    pub(super) async fn dispatch_host_action(
+        &self,
+        addr: &SessionAddr,
+        op: &OpId,
+        revision: u64,
+        action: &str,
+        input: &Value,
+    ) -> Result<Ack, KernelError> {
+        let fingerprint = op_fingerprint(
+            "host_action",
+            json!({ "addr": addr, "revision": revision, "action": action, "input": input }),
+        );
+        let transactional = matches!(
+            action,
+            "toggle_plugin_disabled"
+                | "adopt_receipt"
+                | "run_tool_here"
+                | "mark_tool_skipped"
+                | "resolve_unknown_exec"
+        );
+        let (session, ack, envs, retry) = self.write(|tx| {
+            let session = tree::session(tx, &addr.session)?;
+            if let Some(receipt) = tree::find_op(tx, session.id, &op.0, &fingerprint)? {
+                return Ok((session.id, Some(receipt_ack(&receipt, true)), Vec::new(), None));
+            }
+            check_revision(tx, session.id, addr, revision)?;
+            if transactional {
+                tree::claim_op(tx, session.id, &op.0, &fingerprint)?;
+                let (ack, mut envs, retry) = if action == "toggle_plugin_disabled" {
+                    let id = string(input, "plugin_id")?;
+                    let disabled = input["disabled"].as_bool().ok_or_else(|| KernelError::Invalid("missing disabled flag".to_owned()))?;
+                    let valid = plugin_registrations(tx, session.id, &addr.branch)?.into_iter()
+                        .any(|entry| entry["plugin_id"] == id && entry["diagnostic"].is_null());
+                    if !valid {
+                        return Err(KernelError::NotFound("workspace plugin is missing".to_owned()));
+                    }
+                    update_disabled(tx, session.id, id, disabled)?;
+                    (Ack::default(), disabled_events(tx, addr, session.id, id, disabled)?, None)
+                } else {
+                    self.tool_action(tx, addr, session.id, PathBuf::from(session.workspace_root), action, input)?
+                };
+                let receipt = action_receipt(tx, session.id, addr, op, &ack)?;
+                let ack = receipt_ack(&receipt, false);
+                envs.push(receipt);
+                return Ok((session.id, Some(ack), envs, retry));
+            }
+            tx.execute("INSERT INTO host_action_pending (session_id, op_id, fingerprint, owner) VALUES (?1, ?2, ?3, ?4)",
+                params![session.id, op.0, fingerprint, self.inner.owner])?;
+            Ok((session.id, None, Vec::new(), None))
+        })?;
+        self.emit(envs);
+        if let Some(retry) = retry {
+            self.start_tool_retry(addr.clone(), retry);
+        }
+        if let Some(ack) = ack {
+            if action == "toggle_plugin_disabled"
+                && input["disabled"] == false
+                && let Err(err) = self.refresh_workspace_plugins(addr).await
+            {
+                eprintln!("vf-harness: could not refresh enabled plugins: {err}");
+            }
+            return Ok(ack);
+        }
+
+        let result = self.host_action(addr, op, action, input).await;
+        let finish = self.write(|tx| {
+            tx.execute(
+                "DELETE FROM host_action_pending WHERE session_id = ?1 AND op_id = ?2",
+                params![session, op.0],
+            )?;
+            let Ok(ack) = &result else { return Ok(None) };
+            tree::claim_op(tx, session, &op.0, &fingerprint)?;
+            action_receipt(tx, session, addr, op, ack).map(Some)
+        })?;
+        if let Some(receipt) = finish {
+            let ack = receipt_ack(&receipt, false);
+            self.emit(vec![receipt]);
+            return Ok(ack);
+        }
+        result
     }
 
     pub(super) async fn host_action(
@@ -407,38 +797,11 @@ impl SessionKernel {
                 if let Some(pending) =
                     lock(&self.inner.plugin_reloads).get(&(workspace, id.to_owned()))
                     && pending.addr == *addr
-                    && pending.op.as_ref() == Some(op)
+                    && pending.op.as_ref().is_some_and(|op| input["op_id"] == op.0)
                     && pending.hash == hash
                 {
                     pending.cancel.send_replace(true);
                 }
-                return Ok(Ack::default());
-            }
-            "toggle_plugin_disabled" => {
-                let id = string(input, "plugin_id")?;
-                let disabled = input["disabled"]
-                    .as_bool()
-                    .ok_or_else(|| KernelError::Invalid("missing disabled flag".to_owned()))?;
-                let workspace = self.workspace(addr)?.canonicalize()?;
-                let matching: Vec<_> = directories(&workspace)
-                    .into_iter()
-                    .filter_map(|path| {
-                        let preview = PluginPreview::read(&workspace, &path).ok()?;
-                        (preview.manifest.id == id).then_some((path, preview))
-                    })
-                    .collect();
-                let [(path, preview)] = matching.as_slice() else {
-                    return Err(KernelError::Stale(
-                        "workspace plugin is missing or ambiguous".to_owned(),
-                    ));
-                };
-                let trusted = !needs_grant(&preview.manifest)
-                    || self
-                        .inner
-                        .plugin_host
-                        .trusted(&workspace, id, &preview.content_hash)?;
-                self.inner.registry.set_plugin_disabled(addr, id, disabled);
-                self.register_plugin(addr, path, preview, trusted)?;
                 return Ok(Ack::default());
             }
             "trust_plugin" | "reload_plugin" | "retry_plugin" => {}
@@ -448,9 +811,51 @@ impl SessionKernel {
                 )));
             }
         }
-        let id = string(input, "plugin_id")?;
-        let hash = string(input, "content_hash")?;
+        let requested_id = string(input, "plugin_id")?;
+        let recovery_path = if action == "reload_plugin" && input["content_hash"] == "" {
+            Some(self.with_db(|conn| {
+                let session = tree::session(conn, &addr.session)?;
+                plugin_registrations(conn, session.id, &addr.branch)?
+                    .into_iter()
+                    .find(|entry| {
+                        entry["plugin_id"] == requested_id && !entry["diagnostic"].is_null()
+                    })
+                    .and_then(|entry| entry["plugin_path"].as_str().map(PathBuf::from))
+                    .ok_or_else(|| KernelError::Invalid("missing content_hash".to_owned()))
+            })?)
+        } else {
+            None
+        };
         let workspace = self.workspace(addr)?.canonicalize()?;
+        let paths = directories(&workspace);
+        let recovered = recovery_path
+            .as_ref()
+            .map(|path| {
+                if !paths.contains(path) {
+                    return Err(KernelError::NotFound(
+                        "workspace plugin is missing".to_owned(),
+                    ));
+                }
+                PluginPreview::read(&workspace, path)
+                    .map_err(|err| KernelError::Invalid(err.to_string()))
+            })
+            .transpose()?;
+        let id = recovered
+            .as_ref()
+            .map_or(requested_id, |preview| preview.manifest.id.as_str());
+        let hash = if let Some(preview) = &recovered {
+            preview.content_hash.as_str()
+        } else {
+            string(input, "content_hash")?
+        };
+        if self.with_db(|conn| {
+            Ok(disabled_plugins(conn, tree::session(conn, &addr.session)?.id)?.contains(id))
+        })? {
+            return Err(KernelError::Rejected {
+                code: "plugin_disabled",
+                message: "the project plugin is disabled for this session",
+            });
+        }
         let registry = &self.inner.registry;
         let host = &self.inner.plugin_host;
         let published = registry.plugin_doc(&workspace, id);
@@ -477,7 +882,7 @@ impl SessionKernel {
         }
         let trust = action == "trust_plugin";
         let mut candidate = None;
-        for path in directories(&workspace) {
+        for path in paths {
             if let Ok(preview) = PluginPreview::read(&workspace, &path)
                 && preview.manifest.id == id
             {
@@ -488,6 +893,15 @@ impl SessionKernel {
                 }
                 candidate = Some((path, preview));
             }
+        }
+        if let Some(path) = &recovery_path
+            && candidate.as_ref().is_none_or(|(current_path, preview)| {
+                current_path != path || preview.content_hash != hash
+            })
+        {
+            return Err(KernelError::Stale(
+                "plugin changed while validating its manifest".to_owned(),
+            ));
         }
         let directory = match &candidate {
             Some((path, _)) => path.clone(),
@@ -501,9 +915,9 @@ impl SessionKernel {
             }
         };
         if trust
-            && candidate.as_ref().is_none_or(|(_, preview)| {
-                preview.content_hash != hash || !needs_grant(&preview.manifest)
-            })
+            && candidate
+                .as_ref()
+                .is_none_or(|(_, preview)| preview.content_hash != hash || !needs_grant(preview))
         {
             return Err(KernelError::Stale(
                 "plugin has no matching trust request".to_owned(),
@@ -511,10 +925,19 @@ impl SessionKernel {
         }
         if !trust
             && let Some((path, preview)) = &candidate
-            && needs_grant(&preview.manifest)
+            && needs_grant(preview)
             && !host.trusted(&workspace, id, &preview.content_hash)?
         {
             self.register_plugin(addr, path, preview, false)?;
+            if requested_id != id {
+                self.doc_patch(
+                    addr,
+                    "plugin_trust",
+                    requested_id,
+                    None,
+                    json!({"removed": true}),
+                )?;
+            }
             self.doc_patch(
                 addr,
                 "plugin_reload",
@@ -572,6 +995,15 @@ impl SessionKernel {
                     && preview.content_hash == reloaded.content_hash
                 {
                     self.register_plugin(addr, &path, &preview, true)?;
+                    if requested_id != id {
+                        self.doc_patch(
+                            addr,
+                            "plugin_trust",
+                            requested_id,
+                            None,
+                            json!({"removed": true}),
+                        )?;
+                    }
                 }
                 Ok(Ack::default())
             }

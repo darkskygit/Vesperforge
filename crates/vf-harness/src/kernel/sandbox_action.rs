@@ -369,11 +369,7 @@ impl SessionKernel {
         if allow {
             let grant: Grant = serde_json::from_value(input["grant"].clone())
                 .map_err(|_| KernelError::Invalid("invalid sandbox grant".to_owned()))?;
-            let revision = self
-                .inner
-                .registry
-                .pin_for_workspace(addr, &offer.run.workspace)
-                .policy_revision();
+            let revision = self.pin_workspace(addr)?.policy_revision();
             if grant != offer.grant {
                 return Err(KernelError::Stale(
                     "sandbox grant does not match this call".to_owned(),

@@ -1,5 +1,6 @@
 //! Bind grants to workspace identity and the exact bytes of a plugin.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ pub(crate) struct PluginContent {
     pub directory: PathBuf,
     pub hash: String,
     pub entry: Option<Vec<u8>>,
+    pub surfaces: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 impl PluginContent {
@@ -62,14 +64,82 @@ impl PluginContent {
             Ok::<_, Diagnostic>(bytes)
         })
         .transpose()?;
+        let surfaces = read_surfaces(&root, &directory)?;
+        for (path, bytes) in &surfaces {
+            hash_part(&mut hasher, b"surface");
+            hash_part(&mut hasher, path.as_os_str().as_encoded_bytes());
+            hash_part(&mut hasher, bytes);
+        }
         Ok(Self {
             validated,
             workspace,
             directory,
             hash: format!("{:x}", hasher.finalize()),
             entry,
+            surfaces,
         })
     }
+}
+
+pub(crate) fn surface_mime(path: &Path) -> Option<&'static str> {
+    Some(match path.extension()?.to_str()? {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "woff2" => "font/woff2",
+        _ => return None,
+    })
+}
+
+fn read_surfaces(root: &File, directory: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, Diagnostic> {
+    fn collect(
+        root: &File,
+        directory: &Path,
+        relative: &Path,
+        assets: &mut BTreeMap<PathBuf, Vec<u8>>,
+        budget: &mut u64,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth > 16 {
+            return Err(io::Error::other("surface directory is too deep"));
+        }
+        for entry in fs::read_dir(directory.join(relative))? {
+            let entry = entry?;
+            let path = relative.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                collect(root, directory, &path, assets, budget, depth + 1)?;
+            } else if kind.is_file() && surface_mime(&path).is_some() {
+                if assets.len() >= 512 {
+                    return Err(io::Error::other("too many surface files"));
+                }
+                let bytes = safe_files::read(root, &path, *budget)?;
+                *budget -= bytes.len() as u64;
+                assets.insert(path, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    let relative = Path::new("surfaces");
+    let mut assets = BTreeMap::new();
+    let read = || -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+        match fs::symlink_metadata(directory.join(relative)) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("expected a surface directory")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(assets),
+            Err(err) => return Err(err),
+        }
+        let mut budget = ENTRY_LIMIT;
+        collect(root, directory, relative, &mut assets, &mut budget, 0)?;
+        Ok(assets)
+    };
+    read().map_err(|err| Diagnostic::new("/surfaces", err))
 }
 
 fn hash_part(hasher: &mut Sha256, bytes: &[u8]) {

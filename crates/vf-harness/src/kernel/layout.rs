@@ -132,7 +132,7 @@ impl SessionKernel {
                     let view = doc.manifest.views.iter().find(|view| &view.id == template_id)
                         .ok_or_else(unknown)?;
                     if !doc.trusted
-                        || self.inner.registry.plugin_disabled(addr, plugin_id)
+                        || super::actions::disabled_plugins(tx, session.id)?.contains(plugin_id)
                         || doc.health == crate::ext::breaker::Health::Quarantined
                         || validate_stage_layout(&view.spec).is_err()
                     {

@@ -157,12 +157,14 @@ pub struct PluginDoc {
     pub content_hash: String,
     pub trusted: bool,
     pub health: Health,
+    pub has_surfaces: bool,
 }
 
 /// Static declarations from a workspace candidate. Preview has no registration or process access.
 pub struct PluginPreview {
     pub manifest: Manifest,
     pub content_hash: String,
+    pub(crate) has_surfaces: bool,
     rules: Rules,
 }
 
@@ -178,6 +180,7 @@ impl PluginPreview {
         Ok(Self {
             manifest,
             content_hash: content.hash,
+            has_surfaces: !content.surfaces.is_empty(),
             rules,
         })
     }
@@ -194,6 +197,7 @@ pub(crate) struct PluginGate {
     directory: PathBuf,
     staging_trust: AtomicBool,
     requires_trust: bool,
+    reads_source_at_runtime: bool,
     trust: Arc<TrustStore>,
     breaker: Arc<CircuitBreaker>,
 }
@@ -292,15 +296,14 @@ pub(crate) struct PublishedPlugin {
     pub manifest: Manifest,
     pub items: Vec<Contribution>,
     pub rules: Arc<Rules>,
+    has_surfaces: bool,
 }
 
 impl PublishedPlugin {
     pub(crate) fn source_is_current(&self) -> bool {
-        !matches!(
-            self.manifest.runner,
-            PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
-        ) || PluginContent::read(&self.gate.workspace, &self.gate.directory)
-            .is_ok_and(|source| source.hash == self.gate.hash)
+        !self.gate.reads_source_at_runtime
+            || PluginContent::read(&self.gate.workspace, &self.gate.directory)
+                .is_ok_and(|source| source.hash == self.gate.hash)
     }
 
     fn doc(&self) -> PluginDoc {
@@ -309,11 +312,22 @@ impl PublishedPlugin {
             content_hash: self.gate.hash.clone(),
             trusted: self.gate.trusted(),
             health: self.gate.health(),
+            has_surfaces: self.has_surfaces,
         }
     }
 }
 
 impl Registry {
+    pub(crate) fn plugin_id_at(&self, workspace: &Path, relative: &Path) -> Option<String> {
+        let layer = self.global_layer();
+        let directory = workspace.join(relative);
+        layer
+            .plugins
+            .get(workspace)?
+            .iter()
+            .find_map(|(id, plugin)| (plugin.gate.directory == directory).then(|| id.clone()))
+    }
+
     /// Stage a plugin against the current global revision and atomically replace its workspace entry.
     pub async fn plugin_reload(
         &self,
@@ -484,17 +498,20 @@ async fn prepare(
     let breaker = host
         .breaker_for(&content.workspace)
         .map_err(|err| Diagnostic::new("", err))?;
+    let has_surfaces = !content.surfaces.is_empty();
+    let reads_source_at_runtime = has_surfaces
+        || matches!(
+            manifest.runner,
+            PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
+        );
     let gate = Arc::new(PluginGate {
         workspace: content.workspace,
         plugin_id: manifest.id.clone(),
         hash: content.hash,
         directory: content.directory,
         staging_trust: AtomicBool::new(staging_trust),
-        requires_trust: !allow_declarative
-            || matches!(
-                manifest.runner,
-                PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
-            ),
+        requires_trust: !allow_declarative || reads_source_at_runtime,
+        reads_source_at_runtime,
         trust: host.trust.clone(),
         breaker,
     });
@@ -632,6 +649,7 @@ async fn prepare(
             manifest,
             items,
             rules,
+            has_surfaces,
         },
         process,
     ))
