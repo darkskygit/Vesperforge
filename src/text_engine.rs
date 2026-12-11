@@ -826,7 +826,7 @@ impl TextEngine {
             if self.slot(slot).readout.greedy() {
                 facts.plan
             } else {
-                facts.plan.for_active_decode_width(1, facts.guard_nax_width)
+                facts.plan.for_sampled_decode()
             }
         }).collect();
         let effective = precision::effective_decode_plans_with_nax_guard(&plans, |i| facts[i].guard_nax_width);
@@ -2853,6 +2853,12 @@ mod tests {
         let mut lane = StepFake { replay: Some(Ok(9)), ..StepFake::default() };
         let replayed = settle_mtp_step(&mut lane, 5, failed_step, true).unwrap();
         assert_eq!((replayed.committed(), replayed.proposal()), (&[9][..], None));
+
+        // C_VERIFY_NAX_SDPA stays active at W=1 regardless of the QMV width guard.
+        let sdpa = Plan::C_VERIFY_NAX_SDPA;
+        assert_eq!(lossy_lanes(&[sdpa], &[true]), [true]);
+        assert_eq!(lossy_lanes(&[nax | sdpa], &[true]), [true]);
+        assert_eq!((nax | sdpa).for_sampled_decode(), Plan::EXACT);
     }
 
     #[test]

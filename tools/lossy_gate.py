@@ -36,6 +36,7 @@ K_MASK = 0x0000_0F00
 W_MASK = 0x000F_F000
 DFLASH_QMM = 0x80
 C_VERIFY_NAX_QMV = 1 << 20
+C_VERIFY_NAX_SDPA = 1 << 21
 FAST_MASK = 0x7F00_0000
 
 THRESHOLDS = {
@@ -377,9 +378,10 @@ def summarize_fr256(record):
     }
 
 
-def summarize_width(records, mtp=False, require_nax=False):
+def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=False):
+    require_observed = require_nax or require_nax_sdpa
     divergent, invalid, unexercised = [], [], []
-    distinct_divergent, nax_unexercised, bit_inconsistent = [], [], []
+    distinct_divergent, nax_unexercised, nax_sdpa_unexercised, bit_inconsistent = [], [], [], []
     for record in records:
         rid = record.get("id")
         seeds, steps = record.get("seeds_equal"), record.get("steps")
@@ -404,9 +406,14 @@ def summarize_width(records, mtp=False, require_nax=False):
             continue
         if not seeds or any(step is not None for lane in divergence.values() for step in lane):
             divergent.append(rid)
-        if require_nax:
+        if require_observed:
             if record.get("bit_exact_self_consistent") is not True:
                 bit_inconsistent.append(rid)
+            distinct = record.get("distinct_divergence_by_width")
+            if not (isinstance(distinct, dict) and set(distinct) == set(divergence)
+                    and all(distinct[str(w)] == [None] * w for w in widths)):
+                distinct_divergent.append(rid)
+        if require_nax:
             counts = record.get("nax_verify_calls_by_width")
             if not isinstance(counts, dict) or set(counts) != set(divergence):
                 nax_unexercised.append(rid)
@@ -415,10 +422,15 @@ def summarize_width(records, mtp=False, require_nax=False):
                     f"{rid}(M={w * (2 if mtp else 1)})"
                     for w in widths if type(counts[str(w)]) is not int or counts[str(w)] <= 0
                 )
-            distinct = record.get("distinct_divergence_by_width")
-            if not (isinstance(distinct, dict) and set(distinct) == set(divergence)
-                    and all(distinct[str(w)] == [None] * w for w in widths)):
-                distinct_divergent.append(rid)
+        if require_nax_sdpa:
+            counts = record.get("nax_verify_sdpa_calls_by_width")
+            if not isinstance(counts, dict) or set(counts) != set(divergence):
+                nax_sdpa_unexercised.append(rid)
+            else:
+                nax_sdpa_unexercised.extend(
+                    f"{rid}(M={w * (2 if mtp else 1)})"
+                    for w in widths if type(counts[str(w)]) is not int or counts[str(w)] <= 0
+                )
         if mtp:
             verifies = record.get("mtp_verify_steps_by_width")
             if not (isinstance(verifies, dict) and set(verifies) == set(divergence)
@@ -429,9 +441,12 @@ def summarize_width(records, mtp=False, require_nax=False):
     result = {"probes": len(records), "divergent": divergent, "invalid": invalid}
     if mtp:
         result["unexercised"] = unexercised
+    if require_observed:
+        result.update(distinct_divergent=distinct_divergent, bit_inconsistent=bit_inconsistent)
     if require_nax:
-        result.update(distinct_divergent=distinct_divergent, nax_unexercised=nax_unexercised,
-                      bit_inconsistent=bit_inconsistent)
+        result["nax_unexercised"] = nax_unexercised
+    if require_nax_sdpa:
+        result["nax_sdpa_unexercised"] = nax_sdpa_unexercised
     return result
 
 
@@ -490,9 +505,18 @@ def summarize(records, plan=0):
     if by_op["fr256"]:
         summary["fr256"] = [summarize_fr256(r) for r in by_op["fr256"]]
     if by_op["width"]:
-        summary["width"] = summarize_width(by_op["width"], require_nax=bool(plan & C_VERIFY_NAX_QMV))
+        summary["width"] = summarize_width(
+            by_op["width"],
+            require_nax=bool(plan & C_VERIFY_NAX_QMV),
+            require_nax_sdpa=bool(plan & C_VERIFY_NAX_SDPA),
+        )
     if by_op["mtp"]:
-        summary["mtp"] = summarize_width(by_op["mtp"], mtp=True, require_nax=bool(plan & C_VERIFY_NAX_QMV))
+        summary["mtp"] = summarize_width(
+            by_op["mtp"],
+            mtp=True,
+            require_nax=bool(plan & C_VERIFY_NAX_QMV),
+            require_nax_sdpa=bool(plan & C_VERIFY_NAX_SDPA),
+        )
     if by_op["needles"]:
         summary["needles"] = summarize_needles(by_op["needles"])
     return summary
@@ -577,13 +601,18 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
                             present and not mtp["divergent"]))
         checks.append(check("mtp_verify_exercised", mtp and mtp["unexercised"], [],
                             present and not mtp["invalid"] and not mtp["unexercised"]))
-    if plan & C_VERIFY_NAX_QMV:
+    if plan & (C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA):
         for stage in ("width", "mtp"):
             if stage in required or stage in summary:
                 evidence = summary.get(stage)
                 present = evidence is not None and evidence["probes"] > 0 and not evidence["invalid"]
-                checks.append(check(f"{stage}_nax_verify_exercised", evidence and evidence["nax_unexercised"], [],
-                                    present and not evidence["nax_unexercised"]))
+                if plan & C_VERIFY_NAX_QMV:
+                    checks.append(check(f"{stage}_nax_verify_exercised", evidence and evidence["nax_unexercised"], [],
+                                        present and not evidence["nax_unexercised"]))
+                if plan & C_VERIFY_NAX_SDPA:
+                    checks.append(check(f"{stage}_nax_sdpa_exercised",
+                                        evidence and evidence["nax_sdpa_unexercised"], [],
+                                        present and not evidence["nax_sdpa_unexercised"]))
                 checks.append(check(f"{stage}_distinct_invariance_divergent",
                                     evidence and evidence["distinct_divergent"], [],
                                     present and not evidence["distinct_divergent"]))

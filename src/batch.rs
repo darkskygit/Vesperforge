@@ -731,12 +731,16 @@ fn external_draft_plan(
     prefer_wide: bool,
     mtp_loaded: bool,
     has_nax_verify: impl FnOnce() -> bool,
+    has_nax_sdpa: impl FnOnce() -> bool,
     plan: Plan,
 ) -> Result<(Plan, bool), (&'static str, String)> {
     if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast) && plan.is_exact() && prefer_wide {
         let mut wide = precision::try_resolve(mode, kind, context, width).map_err(|err| ("precision_plan", err))?;
         if wide.contains(Plan::C_VERIFY_NAX_QMV) && !(mtp_loaded && has_nax_verify()) {
             wide = wide.without(Plan::C_VERIFY_NAX_QMV);
+        }
+        if wide.contains(Plan::C_VERIFY_NAX_SDPA) && !(mtp_loaded && has_nax_sdpa()) {
+            wide = wide.without(Plan::C_VERIFY_NAX_SDPA);
         }
         if !wide.for_decode().is_exact() {
             return Ok((wide, false));
@@ -763,6 +767,7 @@ fn lane_plan(
     external_draft: bool,
     mtp_loaded: bool,
     has_nax_verify: impl FnOnce() -> bool,
+    has_nax_sdpa: impl FnOnce() -> bool,
 ) -> Result<(Plan, bool), (&'static str, String)> {
     let budget = input_tokens.checked_add(limit).ok_or((
         "context_limit",
@@ -782,6 +787,7 @@ fn lane_plan(
             !special && !override_set,
             mtp_loaded,
             has_nax_verify,
+            has_nax_sdpa,
             precision::try_resolve_for_draft(mode, kind, budget, decode_width, true)
                 .map_err(|err| ("precision_plan", err))?,
         )?
@@ -790,7 +796,13 @@ fn lane_plan(
             .map_err(|err| ("precision_plan", err))?;
         (plan, false)
     };
-    let plan = if special { plan.for_decode_width(1) } else { plan };
+    let plan = if special && !use_external_draft {
+        plan.for_sampled_decode()
+    } else if special {
+        plan.for_decode_width(1)
+    } else {
+        plan
+    };
     Ok((plan_for_batch_lane(plan, use_external_draft), use_external_draft))
 }
 
@@ -913,6 +925,7 @@ fn admit<'model>(
         model.dflash2_loaded() && lane_core.supports_dflash2(),
         model.mtp_loaded(),
         || model.has_nax_verify(),
+        || model.has_nax_sdpa(),
     )?;
     session.set_precision_mode(mode);
     session
@@ -1750,8 +1763,8 @@ fn select_decode_tick_slots(
     rotation: &mut Rotation,
     guard_nax: impl Fn(usize) -> bool,
 ) -> Option<(Plan, Vec<usize>, Vec<usize>)> {
-    let raw_plans: Vec<Plan> = active.iter().map(|&(slot, plan, special)| {
-        if special { plan.for_active_decode_width(1, guard_nax(slot)) } else { plan }
+    let raw_plans: Vec<Plan> = active.iter().map(|&(_, plan, special)| {
+        if special { plan.for_sampled_decode() } else { plan }
     }).collect();
     let effective = precision::effective_decode_plans_with_nax_guard(&raw_plans, |i| guard_nax(active[i].0));
     let plan = rotation.choose(&effective)?;
@@ -2192,7 +2205,7 @@ fn decode_copy_batch<'model>(
 fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: &mut Run<'_, 'model>) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
-    let lossy_step = !lane.session.decode_plan_for_width(1).for_decode().is_exact();
+    let lossy_step = !lane.session.decode_plan_for_width(1).for_sampled_decode().for_decode().is_exact();
     let mask = lane.core.mask();
     let start = Instant::now();
     let result = lane.session.decode_sampled(token, &lane.core.spec, mask.as_ref().map(|m| m.words.as_slice()), None);
@@ -2673,6 +2686,12 @@ fn batch_decode_tick_guards_scheduled_nax_without_counting_sampled_peers() {
     assert_eq!(select(&[(0, plan, false)], false), (plan, vec![], vec![0]));
     assert_eq!(select(&[(0, plan, false), (1, plan, false)], true), (plan, vec![], vec![0, 1]));
     assert_eq!(select(&[(0, plan, false), (1, plan, true)], true), (Plan::EXACT, vec![1], vec![0]));
+
+    let sdpa = Plan::C_VERIFY_NAX_SDPA;
+    assert_eq!(select(&[(0, sdpa, false)], true), (sdpa, vec![], vec![0]));
+    assert_eq!(select(&[(0, sdpa, true)], true), (Plan::EXACT, vec![0], vec![]));
+    assert_eq!(select(&[(0, plan | sdpa, false)], true), (sdpa, vec![], vec![0]));
+    assert_eq!(select(&[(0, plan | sdpa, true)], false), (Plan::EXACT, vec![0], vec![]));
 }
 
 #[cfg(test)]
@@ -3468,6 +3487,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let mut nax_verify = [0u64; 9];
     unsafe { vf_nax_verify_qmv_counts(nax_verify.as_mut_ptr()) };
     summary["nax_verify_qmv_calls_by_width"] = json!(nax_verify);
+    summary["nax_verify_sdpa_calls_by_width"] = json!(vesperforge::text::nax_verify_sdpa_calls_by_width());
     summary["qwen27_paired_four_projections"] = json!(qwen_modes[0]);
     summary["qwen27_stock_m4_layers"] = json!(qwen_modes[1]);
     summary["qwen27_stock_m4_projections"] = json!(qwen_modes[2]);
@@ -3850,7 +3870,7 @@ mod tests {
 
         let kind = precision::ModelKind::Qwen27;
         assert_eq!(
-            external_draft_plan(PrecisionMode::Auto, kind, 8192, 4, false, true, || true, Plan::EXACT).unwrap(),
+            external_draft_plan(PrecisionMode::Auto, kind, 8192, 4, false, true, || true, || true, Plan::EXACT).unwrap(),
             (Plan::EXACT, true)
         );
         let mut stats = Stats::default();
@@ -3876,7 +3896,7 @@ mod tests {
         let no_probe = || -> bool { panic!("must not probe NAX") };
         let resolve = |input: usize, width: usize, external_draft: bool, mtp: bool, has_nax: Option<bool>| {
             let probe = move || has_nax.expect("must not probe NAX");
-            lane_plan(kind, PrecisionMode::Auto, (input, 128), width, false, external_draft, mtp, probe).unwrap()
+            lane_plan(kind, PrecisionMode::Auto, (input, 128), width, false, external_draft, mtp, probe, no_probe).unwrap()
         };
         // Full budgets from the 32K edge up to 1M tokens.
         for input in [1_024, 32_639, 32_640, 32_641, 65_409, 204_672, 1_048_448] {
@@ -3898,11 +3918,11 @@ mod tests {
         assert_eq!(check_context_limit(32_641, 128, None).unwrap(), 32_768);
         // Sampled or constrained lanes never take the multi-lane plan.
         assert_eq!(
-            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, false, true, no_probe).unwrap(),
+            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, false, true, no_probe, no_probe).unwrap(),
             (Plan::EXACT, false)
         );
         assert_eq!(
-            lane_plan(kind, PrecisionMode::Auto, (usize::MAX, 1), 4, false, false, true, no_probe).unwrap_err().0,
+            lane_plan(kind, PrecisionMode::Auto, (usize::MAX, 1), 4, false, false, true, no_probe, no_probe).unwrap_err().0,
             "context_limit"
         );
     }
@@ -3936,7 +3956,7 @@ mod tests {
                         has_nax
                     };
                     assert_eq!(
-                        external_draft_plan(mode, kind, 8192, width, !override_set, mtp, probe, plan).unwrap(),
+                        external_draft_plan(mode, kind, 8192, width, !override_set, mtp, probe, || has_nax, plan).unwrap(),
                         expected,
                         "width {width} mtp {mtp} nax {has_nax} mode {mode:?} raw {raw:?}"
                     );

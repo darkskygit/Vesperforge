@@ -8088,7 +8088,7 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
         auto& state = *static_cast<vf::Session*>(session);
         vf::precision::Scope scope(vf::call_context(&state.model, plan,
                                                     vf::precision::Phase::decode, nullptr, 1));
-        const bool candidate = (plan & vf::precision::c_verify_nax_qmv) != 0;
+        const bool candidate = (plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa)) != 0;
         if (candidate && !logits) {
             const vf::MtpLane lane{&state, tok0, draft1, position, max_rows};
             if (state.flash_mtp) {
@@ -8139,8 +8139,25 @@ extern "C" bool vf_text_model_has_nax_verify(const void* handle) noexcept {
     }
 }
 
+extern "C" bool vf_text_model_has_nax_sdpa(const void* handle) noexcept {
+    const auto* model = static_cast<const vf::Model*>(handle);
+    try {
+        return model && model->dense_27b && vf::qwen27_pair_sdpa::nax_available();
+    } catch (...) {
+        return false;
+    }
+}
+
 extern "C" void vf_nax_verify_qmv_counts(uint64_t* out) noexcept {
     std::copy_n(vf::nax_verify_qmv::calls.begin(), vf::nax_verify_qmv::calls.size(), out);
+}
+
+extern "C" void vf_nax_verify_sdpa_counts(uint64_t* out, size_t len) noexcept {
+    if (!out) {
+        return;
+    }
+    const size_t n = std::min(len, vf::qwen27_pair_sdpa::nax_calls.size());
+    std::copy_n(vf::qwen27_pair_sdpa::nax_calls.begin(), n, out);
 }
 
 extern "C" void vf_flash_mtp_batch_counts(uint64_t* out) noexcept {

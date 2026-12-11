@@ -1514,16 +1514,13 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             (model.session_unbounded()?, remaining, prompt_tokens.max(1))
         }
     };
-    let mut plan = precision::try_resolve_for_draft(options.precision, model.kind(), plan_context, 1, loaded_dflash2.is_some())?;
-    if loaded_dflash2.is_none() {
-        plan = plan.without(Plan::C_QWEN_DFLASH_QMM);
-    } else if !plan.allows_dflash2(model.kind()) {
-        return Err(format!(
-            "--draft-model does not support precision plan {plan:?} for {:?}",
-            model.kind()
-        ).into());
-    }
-    session.set_plan(plan)?;
+    let plan = precision::try_resolve_for_draft(
+        options.precision, model.kind(), plan_context, 1, loaded_dflash2.is_some(),
+    )?;
+    let plan = normalize_prompt_plan(plan, model.kind(), loaded_dflash2.is_some(), sampling_active)?;
+    session.set_scheduled_plan(plan)?;
+    let plan = session.plan();
+    let mtp = prompt_mtp_for_plan(mtp, plan, model.kind());
     session.set_stop_ids(&chat.eos_ids());
     if mtp != MtpMode::Off {
         session.enable_mtp()?;
@@ -2578,6 +2575,52 @@ fn context_cache_reopen_collects_unhit_segments_and_preserves_leased_and_new_key
 
     drop(store);
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn normalize_prompt_plan(
+    mut plan: Plan,
+    kind: precision::ModelKind,
+    has_dflash2: bool,
+    sampling_active: bool,
+) -> Result<Plan, String> {
+    if !has_dflash2 {
+        plan = plan.without(Plan::C_QWEN_DFLASH_QMM);
+        if sampling_active {
+            plan = plan.for_sampled_decode();
+        }
+    } else if !plan.allows_dflash2(kind) {
+        return Err(format!("--draft-model does not support precision plan {plan:?} for {kind:?}"));
+    }
+    Ok(plan)
+}
+
+fn prompt_mtp_for_plan(mtp: MtpMode, plan: Plan, kind: precision::ModelKind) -> MtpMode {
+    if mtp != MtpMode::Off && !plan.for_decode_width(1).allows_mtp(kind) {
+        MtpMode::Off
+    } else {
+        mtp
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
+    use precision::ModelKind::*;
+    let sdpa = Plan::C_VERIFY_NAX_SDPA;
+    let combined = Plan::C_VERIFY_NAX_QMV | sdpa;
+    assert_eq!(normalize_prompt_plan(sdpa, Qwen27, false, true), Ok(Plan::EXACT));
+    assert_eq!(normalize_prompt_plan(combined, Qwen27, false, true), Ok(Plan::EXACT));
+    assert_eq!(normalize_prompt_plan(sdpa, Qwen27, false, false), Ok(sdpa));
+    assert_eq!(normalize_prompt_plan(Plan::C_QWEN_DFLASH_QMM, Qwen27, false, false), Ok(Plan::EXACT));
+    assert_eq!(normalize_prompt_plan(Plan::C_QWEN_DFLASH_QMM, Qwen27, true, false), Ok(Plan::C_QWEN_DFLASH_QMM));
+    assert!(normalize_prompt_plan(sdpa, Qwen27, true, false).is_err());
+
+    assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, sdpa, Qwen27), MtpMode::Draft);
+    assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, combined, Qwen27), MtpMode::Draft);
+    assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, sdpa, Qwen4Moe35B), MtpMode::Off);
+    assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, sdpa, FlashNext), MtpMode::Off);
+    assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, Plan::C_VERIFY_NAX_QMV, Qwen4Moe35B), MtpMode::Draft);
+    assert_eq!(prompt_mtp_for_plan(MtpMode::Off, Plan::EXACT, Qwen27), MtpMode::Off);
 }
 
 #[cfg(test)]

@@ -52,6 +52,7 @@ def width_record(op, widths=(1, 2, 4), **overrides):
 def nax_width_record(op, widths=(1, 2, 4), **overrides):
     return width_record(op, widths, **overrides) | {
         "nax_verify_calls_by_width": {str(width): 100 for width in widths},
+        "nax_verify_sdpa_calls_by_width": {str(width): 100 for width in widths},
         "distinct_divergence_by_width": {str(width): [None] * width for width in widths},
         "bit_exact_self_consistent": True,
         "token_trajectory_match": True,
@@ -723,6 +724,39 @@ class SuiteAndCliTest(unittest.TestCase):
                 self.assertFalse(result["pass"])
                 failures = [c for c in result["checks"] if not c["pass"]]
                 self.assertEqual(failures, [gate.check(f"{op}_bit_exact_inconsistent", [op], [], False)])
+
+    def test_nax_sdpa_and_combined_plans_check_per_bit_counters(self):
+        combined = gate.C_VERIFY_NAX_QMV | gate.C_VERIFY_NAX_SDPA
+        for op in ("width", "mtp"):
+            good = nax_width_record(op)
+            sdpa_only = {k: v for k, v in good.items() if k != "nax_verify_calls_by_width"}
+            self.assertTrue(gate.receipt(gate.C_VERIFY_NAX_SDPA, "C", [sdpa_only], required=(op,))["pass"])
+            self.assertTrue(gate.receipt(combined, "C", [good], required=(op,))["pass"])
+            for width in good["widths"]:
+                with self.subTest(op=op, plan="sdpa", width=width):
+                    zero_sdpa = sdpa_only | {
+                        "nax_verify_sdpa_calls_by_width": sdpa_only["nax_verify_sdpa_calls_by_width"]
+                        | {str(width): 0}
+                    }
+                    result = gate.receipt(gate.C_VERIFY_NAX_SDPA, "C", [zero_sdpa], required=(op,))
+                    self.assertFalse(result["pass"])
+                    self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]],
+                                     [f"{op}_nax_sdpa_exercised"])
+                for field, check_name in (
+                    ("nax_verify_calls_by_width", f"{op}_nax_verify_exercised"),
+                    ("nax_verify_sdpa_calls_by_width", f"{op}_nax_sdpa_exercised"),
+                ):
+                    with self.subTest(op=op, plan="combined", width=width, field=field):
+                        zero_one = good | {field: good[field] | {str(width): 0}}
+                        result = gate.receipt(combined, "C", [zero_one], required=(op,))
+                        self.assertFalse(result["pass"])
+                        self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]], [check_name])
+            with self.subTest(op=op, plan="sdpa_bit_inconsistent"):
+                bad_bits = sdpa_only | {"bit_exact_self_consistent": False}
+                result = gate.receipt(gate.C_VERIFY_NAX_SDPA, "C", [bad_bits], required=(op,))
+                self.assertFalse(result["pass"])
+                self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]],
+                                 [f"{op}_bit_exact_inconsistent"])
 
     def test_run_forwards_dflash_options_and_records_effective_rows(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -96,7 +96,9 @@ fn main() {
         for symbol in [
             "_vf_text_decode",
             "_vf_nax_verify_qmv_counts",
+            "_vf_nax_verify_sdpa_counts",
             "_vf_text_model_has_nax_verify",
+            "_vf_text_model_has_nax_sdpa",
             "_vf_text_forward",
             "_vf_text_session_new",
             "_vf_glm_set_mmap_embedding",

@@ -33,7 +33,7 @@ use vesperforge::{
     load_policy,
     precision::{ModelKind, Plan, VfHealth},
     protocol::SamplingSpec,
-    text::{MTP_VERIFY_ROWS, TextModel, TextSession},
+    text::{MTP_VERIFY_ROWS, TextModel, TextSession, nax_verify_sdpa_calls_by_width},
 };
 
 unsafe extern "C" {
@@ -623,7 +623,7 @@ impl Gate {
 
     fn width_trajectories(&self, specs: &[(&[u32], usize)]) -> Result<Vec<ProbeTrace>> {
         let mut lanes = Vec::with_capacity(specs.len());
-        let observed = self.plan.contains(Plan::C_VERIFY_NAX_QMV);
+        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
         for (slot, &(prompt, steps)) in specs.iter().enumerate() {
             let mut session = self.session(probe_context(prompt, steps)?, self.plan)?;
             let seed = session.prefill(prompt)?.token_id;
@@ -666,7 +666,8 @@ impl Gate {
         let mut seeds_equal = true;
         let mut distinct_by_width = serde_json::Map::new();
         let mut calls_by_width = serde_json::Map::new();
-        let observed = self.plan.contains(Plan::C_VERIFY_NAX_QMV);
+        let mut sdpa_calls_by_width = serde_json::Map::new();
+        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
         let mut bit_exact = true;
         if self.draft.is_some() {
             let mut single = self.session(probe_context(prompt, steps)?, self.plan)?;
@@ -707,9 +708,12 @@ impl Gate {
             let reference = self.width_trajectories(&[(prompt, steps)])?.remove(0);
             for &width in widths {
                 let before = nax_verify_calls_by_width()[width];
+                let sdpa_before = nax_verify_sdpa_calls_by_width()[width];
                 let traces = self.width_trajectories(&vec![(prompt, steps); width])?;
                 let hits = nax_verify_calls_by_width()[width] - before;
+                let sdpa_hits = nax_verify_sdpa_calls_by_width()[width] - sdpa_before;
                 calls_by_width.insert(width.to_string(), json!(hits));
+                sdpa_calls_by_width.insert(width.to_string(), json!(sdpa_hits));
                 seeds_equal &= traces.iter().all(|trace| trace.seed == reference.seed);
                 let divergence: Vec<_> = traces.iter().map(|trace| first_divergence(&reference.tokens, &trace.tokens)).collect();
                 first_by_width.insert(width.to_string(), json!(divergence));
@@ -735,6 +739,7 @@ impl Gate {
             "bit_exact_self_consistent": observed.then_some(bit_exact),
             "token_trajectory_match": token_match,
             "nax_verify_calls_by_width": calls_by_width,
+            "nax_verify_sdpa_calls_by_width": sdpa_calls_by_width,
             "distinct_divergence_by_width": distinct_by_width,
         });
         if let Some(legacy) = legacy {
@@ -743,9 +748,9 @@ impl Gate {
         Ok(row)
     }
 
-    fn mtp_trajectories(&self, specs: &[(&[u32], usize)], require_shrink: bool) -> Result<(Vec<ProbeTrace>, usize, u64)> {
+    fn mtp_trajectories(&self, specs: &[(&[u32], usize)], require_shrink: bool) -> Result<(Vec<ProbeTrace>, usize, u64, u64)> {
         let width = specs.len();
-        let observed = self.plan.contains(Plan::C_VERIFY_NAX_QMV);
+        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
         let model = self.model()?;
         let mut lanes = Vec::with_capacity(width);
         for (slot, &(prompt, steps)) in specs.iter().enumerate() {
@@ -757,6 +762,7 @@ impl Gate {
         let mut full_width_steps = 0;
         let mut singleton = false;
         let mut hits = 0;
+        let mut sdpa_hits = 0;
         let mut submitted_by_lane = vec![0; width];
         while lanes.iter().any(|(slot, _, _, trace)| trace.tokens.len() < specs[*slot].1) {
             let mut inputs = Vec::with_capacity(width);
@@ -783,6 +789,7 @@ impl Gate {
             let submitted = inputs.len();
             let mut probabilities = observed.then(|| vec![[0.0; MTP_VERIFY_ROWS]; submitted]);
             let before = nax_verify_calls_by_width()[2 * width];
+            let sdpa_before = nax_verify_sdpa_calls_by_width()[2 * width];
             let results = match submitted {
                 0 => Vec::new(),
                 1 => {
@@ -794,6 +801,7 @@ impl Gate {
             };
             if submitted == width {
                 hits += nax_verify_calls_by_width()[2 * width] - before;
+                sdpa_hits += nax_verify_sdpa_calls_by_width()[2 * width] - sdpa_before;
                 full_width_steps += 1;
             }
             singleton |= submitted == 1;
@@ -831,7 +839,7 @@ impl Gate {
             }
             traces.push(trace);
         }
-        Ok((traces, full_width_steps, hits))
+        Ok((traces, full_width_steps, hits, sdpa_hits))
     }
 
     fn mtp(&mut self, id: &str, prompt: &[u32], steps: usize, widths: &[usize]) -> Result<Value> {
@@ -862,29 +870,32 @@ impl Gate {
         }
 
         let (seed, plain) = self.greedy_trajectory(prompt, steps)?;
-        let observed = self.plan.contains(Plan::C_VERIFY_NAX_QMV);
+        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
         let reference = observed.then(|| self.mtp_trajectories(&[(prompt, steps)], false)).transpose()?
-            .map(|(mut traces, _, _)| traces.remove(0));
+            .map(|(mut traces, _, _, _)| traces.remove(0));
         let mut first_by_width = serde_json::Map::new();
         let mut verify_by_width = serde_json::Map::new();
         let mut distinct_by_width = serde_json::Map::new();
         let mut calls_by_width = serde_json::Map::new();
+        let mut sdpa_calls_by_width = serde_json::Map::new();
         let mut seeds_equal = true;
         let mut bit_exact = true;
         for &width in widths {
-            let (traces, full_width_steps, hits) = self.mtp_trajectories(&vec![(prompt, steps); width], false)?;
+            let (traces, full_width_steps, hits, sdpa_hits) =
+                self.mtp_trajectories(&vec![(prompt, steps); width], false)?;
             seeds_equal &= traces.iter().all(|trace| trace.seed == seed);
             let divergence: Vec<_> = traces.iter().map(|trace| first_divergence(&plain, &trace.tokens)).collect();
             first_by_width.insert(width.to_string(), json!(divergence));
             verify_by_width.insert(width.to_string(), json!(full_width_steps));
             calls_by_width.insert(width.to_string(), json!(hits));
+            sdpa_calls_by_width.insert(width.to_string(), json!(sdpa_hits));
             if let Some(reference) = &reference {
                 bit_exact &= traces.iter().all(|trace| trace.readout_bits == reference.readout_bits);
                 let specs = shrinking_inputs(prompt, steps, width, true)?;
-                let (traces, _, _) = self.mtp_trajectories(&specs, true)?;
+                let (traces, _, _, _) = self.mtp_trajectories(&specs, true)?;
                 let mut divergence = Vec::with_capacity(width);
                 for (spec, trace) in specs.iter().zip(traces) {
-                    let (mut single, _, _) = self.mtp_trajectories(&[*spec], false)?;
+                    let (mut single, _, _, _) = self.mtp_trajectories(&[*spec], false)?;
                     let reference = single.remove(0);
                     divergence.push(reference.divergence(&trace));
                     bit_exact &= trace.readout_bits == reference.readout_bits;
@@ -899,6 +910,7 @@ impl Gate {
             "bit_exact_self_consistent": observed.then_some(bit_exact),
             "token_trajectory_match": token_match,
             "nax_verify_calls_by_width": calls_by_width,
+            "nax_verify_sdpa_calls_by_width": sdpa_calls_by_width,
             "distinct_divergence_by_width": distinct_by_width,
         }))
     }

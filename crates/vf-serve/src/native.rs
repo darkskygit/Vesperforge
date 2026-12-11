@@ -544,7 +544,7 @@ fn request_lane_plan(
     let context = budget.max_tokens as usize;
     let plan = text_engine::try_lane_plan(kind, mode, context, if greedy { width } else { 1 })
         .map_err(crate::text_api::invalid)?;
-    Ok(if greedy { plan } else { plan.for_decode_width(1) })
+    Ok(if greedy { plan } else { plan.for_sampled_decode() })
 }
 
 #[cfg(test)]
@@ -569,7 +569,7 @@ fn request_lane_plan_applies_readout_width_and_candidate_errors() {
             match &candidate {
                 Ok(plan) => {
                     let expected = plan.unwrap_or(default_plan);
-                    let expected = if greedy { expected } else { expected.for_decode_width(1) };
+                    let expected = if greedy { expected } else { expected.for_sampled_decode() };
                     assert_eq!(result.unwrap(), expected, "{model:?} width {width} greedy {greedy}");
                 }
                 Err(message) => {

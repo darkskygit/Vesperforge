@@ -295,14 +295,19 @@ fn resolve_decode_batch_plan(plans: &[Plan], guard_nax: impl Fn(usize) -> bool) 
     }
 }
 
+fn single_decode_plan(plan: Plan, guard_nax: bool, sampled: bool) -> Plan {
+    let plan = plan.for_active_decode_width(1, guard_nax);
+    if sampled { plan.for_sampled_decode() } else { plan }
+}
+
 fn resolve_sampled_decode_batch_plan(
     plans: &mut [Plan],
     sampling: &[(&SamplingSpec, Option<&[u32]>)],
     guard_nax: impl Fn(usize) -> bool,
 ) -> Result<Plan, TextError> {
-    for (lane, (plan, &(spec, mask))) in plans.iter_mut().zip(sampling).enumerate() {
+    for (plan, &(spec, mask)) in plans.iter_mut().zip(sampling) {
         if !(spec.temperature <= 0.0 && mask.is_none()) {
-            *plan = plan.for_active_decode_width(1, guard_nax(lane));
+            *plan = plan.for_sampled_decode();
         }
     }
     resolve_decode_batch_plan(plans, guard_nax)
@@ -1053,6 +1058,11 @@ impl TextModel {
     /// Check whether this model can use the NAX verify projection.
     pub fn has_nax_verify(&self) -> bool {
         unsafe { vf_text_model_has_nax_verify(self.native.as_ptr()) }
+    }
+
+    /// Check whether this model can use the NAX BF16 decode SDPA kernel.
+    pub fn has_nax_sdpa(&self) -> bool {
+        unsafe { vf_text_model_has_nax_sdpa(self.native.as_ptr()) }
     }
 
     /// Check whether the native MTP verifier can return committed-row probabilities.
@@ -3647,7 +3657,7 @@ impl TextModel {
             let health = health.map(|records| &mut records[0]);
             return if let Some(margins) = margins {
                 let mut result = session.output();
-                session.decode_with_readout(*token, Readout::Logits(&mut result), health)?;
+                session.decode_with_readout(*token, Readout::Logits(&mut result), health, false)?;
                 margins[0] = top_two_margin(&result.logits);
                 Ok((vec![result.token_id], [1; 4]))
             } else {
@@ -4656,12 +4666,19 @@ impl TextSession<'_> {
     /// Install an admitted plan, keeping explicit candidate runs active at any width.
     pub fn set_scheduled_plan(&mut self, plan: Plan) -> Result<(), TextError> {
         let mut plan = plan.validate().map_err(TextError::other)?;
+        let override_plan = crate::precision::candidate_plan_override().map_err(TextError::other)?;
         let mut guard = plan.contains(Plan::C_VERIFY_NAX_QMV)
-            && crate::precision::candidate_plan_override().map_err(TextError::other)?
+            && override_plan
                 .is_none_or(|candidate| !candidate.contains(Plan::C_VERIFY_NAX_QMV));
         if guard && !self.model.has_nax_verify() {
             plan = plan.without(Plan::C_VERIFY_NAX_QMV);
             guard = false;
+        }
+        let scheduled_sdpa = plan.contains(Plan::C_VERIFY_NAX_SDPA)
+            && override_plan
+                .is_none_or(|candidate| !candidate.contains(Plan::C_VERIFY_NAX_SDPA));
+        if scheduled_sdpa && !self.model.has_nax_sdpa() {
+            plan = plan.without(Plan::C_VERIFY_NAX_SDPA);
         }
         self.plan = plan;
         self.guard_nax_width = guard;
@@ -5414,7 +5431,7 @@ impl TextSession<'_> {
     /// Decode one token and return the full logits for sampling or inspection.
     pub fn decode(&mut self, token_id: u32) -> Result<TextOutput, TextError> {
         let mut output = self.output();
-        self.decode_with_readout(token_id, Readout::Logits(&mut output), None)?;
+        self.decode_with_readout(token_id, Readout::Logits(&mut output), None, false)?;
         Ok(output)
     }
 
@@ -5433,11 +5450,11 @@ impl TextSession<'_> {
     ) -> Result<u32, TextError> {
         if !self.device_argmax {
             let mut output = self.output();
-            self.decode_with_readout(token_id, Readout::Logits(&mut output), health)?;
+            self.decode_with_readout(token_id, Readout::Logits(&mut output), health, false)?;
             return Ok(output.token_id);
         }
         let mut next_token = 0;
-        self.decode_with_readout(token_id, Readout::Token(&mut next_token), health)?;
+        self.decode_with_readout(token_id, Readout::Token(&mut next_token), health, false)?;
         Ok(next_token)
     }
 
@@ -5456,7 +5473,7 @@ impl TextSession<'_> {
         let abs_pos = self.consumed as u64 + 1;
         self.with_sampling(spec, abs_pos, mask, |session| {
             let mut next_token = 0;
-            session.decode_with_readout(token_id, Readout::Token(&mut next_token), health)?;
+            session.decode_with_readout(token_id, Readout::Token(&mut next_token), health, true)?;
             Ok(next_token)
         })
     }
@@ -5516,7 +5533,7 @@ impl TextSession<'_> {
     }
 
     fn decode_with_readout(
-        &mut self, token_id: u32, output: Readout<'_>, health: Option<&mut VfHealth>,
+        &mut self, token_id: u32, output: Readout<'_>, health: Option<&mut VfHealth>, sampled: bool,
     ) -> Result<(), TextError> {
         if !self.ready {
             return Err(TextError::other("prefill is required before decode".into()));
@@ -5531,6 +5548,7 @@ impl TextSession<'_> {
             ForwardMode::Decode,
             output,
             health,
+            sampled,
         )?;
         self.consumed += 1;
         self.next_position += 1;
@@ -6011,7 +6029,7 @@ impl TextSession<'_> {
         mode: ForwardMode,
         output: Readout<'_>,
     ) -> Result<(), TextError> {
-        self.forward_observed(token_ids, positions, spans, mode, output, None)
+        self.forward_observed(token_ids, positions, spans, mode, output, None, false)
     }
 
     fn forward_observed(
@@ -6022,11 +6040,12 @@ impl TextSession<'_> {
         mode: ForwardMode,
         output: Readout<'_>,
         health: Option<&mut VfHealth>,
+        sampled: bool,
     ) -> Result<(), TextError> {
         let decoding = matches!(mode, ForwardMode::Decode);
         // Prefill drops decode-only knobs. Decode applies the current width to the stored plan.
         let plan = if decoding {
-            self.decode_plan_for_width(1)
+            single_decode_plan(self.plan, self.guard_nax_width, sampled)
         } else {
             self.plan.for_prefill()
         }
@@ -7434,8 +7453,17 @@ fn cohort_ple_lookahead<'a>(
         .collect()
 }
 
+/// Read thread-local NAX decode SDPA launch counts indexed by total rows (1..=8).
+pub fn nax_verify_sdpa_calls_by_width() -> [u64; 9] {
+    let mut calls = [0u64; 9];
+    unsafe { vf_nax_verify_sdpa_counts(calls.as_mut_ptr(), calls.len()) };
+    calls
+}
+
 unsafe extern "C" {
     fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;
+    fn vf_text_model_has_nax_sdpa(model: *const c_void) -> bool;
+    fn vf_nax_verify_sdpa_counts(out: *mut u64, len: usize);
     fn vf_text_model_has_dflash2(model: *const c_void) -> bool;
     fn vf_text_model_load_dflash2(
         handle: *mut c_void,
@@ -8868,7 +8896,7 @@ mod tests {
         };
         let weights = [7; 32];
         for ragged in [false, true] {
-            for plan in [Plan::C_QWEN_WIDE_M4, Plan::C_VERIFY_NAX_QMV] {
+            for plan in [Plan::C_QWEN_WIDE_M4, Plan::C_VERIFY_NAX_QMV, Plan::C_VERIFY_NAX_SDPA] {
                 assert_eq!(
                     layout.session_cache_domain(weights, plan, true, ragged),
                     layout.session_cache_domain(weights, Plan::EXACT, true, ragged),
@@ -9266,8 +9294,30 @@ mod tests {
         let sampling = [(&greedy, None), (&sampled, None)];
         assert_eq!(resolve_sampled_decode_batch_plan(&mut [candidate; 2], &sampling, |_| true).unwrap(),
                    Plan::EXACT);
-        assert_eq!(resolve_sampled_decode_batch_plan(&mut [candidate; 2], &sampling, |_| false).unwrap(),
-                   candidate);
+        assert!(resolve_sampled_decode_batch_plan(&mut [candidate; 2], &sampling, |_| false).is_err());
+        assert_eq!(resolve_sampled_decode_batch_plan(&mut [candidate; 2], &[(&sampled, None); 2], |_| false).unwrap(),
+                   Plan::EXACT);
+
+        let sdpa = Plan::C_VERIFY_NAX_SDPA;
+        let combined = candidate | sdpa;
+        let mask_words = [1u32];
+        assert_eq!(resolve_decode_batch_plan(&[sdpa], |_| true).unwrap(), sdpa);
+        assert_eq!(single_decode_plan(sdpa, false, true), Plan::EXACT);
+        assert_eq!(single_decode_plan(sdpa, true, true), Plan::EXACT);
+        assert_eq!(single_decode_plan(sdpa, false, false), sdpa);
+        assert_eq!(single_decode_plan(combined, false, true), Plan::EXACT);
+        assert_eq!(single_decode_plan(combined, false, false), combined);
+        assert_eq!(
+            resolve_sampled_decode_batch_plan(&mut [sdpa], &[(&greedy, Some(&mask_words[..]))], |_| false).unwrap(),
+            Plan::EXACT
+        );
+        assert_eq!(
+            resolve_sampled_decode_batch_plan(&mut [sdpa; 2], &[(&greedy, Some(&mask_words[..])); 2], |_| false).unwrap(),
+            Plan::EXACT
+        );
+        assert_eq!(resolve_sampled_decode_batch_plan(&mut [sdpa; 2], &[(&sampled, None); 2], |_| false).unwrap(),
+                   Plan::EXACT);
+        assert!(resolve_sampled_decode_batch_plan(&mut [sdpa; 2], &sampling, |_| true).is_err());
     }
 
     #[test]
