@@ -532,23 +532,31 @@ fn unsupported(message: &str) -> Fault {
     Fault::new("unsupported_backend", message)
 }
 
+/// Precision plan of one lane. It keys on the full prompt plus generation budget that admission
+/// reserves for the lane, the same cell the batch CLI checks.
 fn request_lane_plan(
     kind: precision::ModelKind,
     mode: PrecisionMode,
-    context: usize,
+    budget: &LaneBudget,
     width: usize,
     greedy: bool,
 ) -> Result<Plan> {
+    let context = budget.max_tokens as usize;
     let plan = text_engine::try_lane_plan(kind, mode, context, if greedy { width } else { 1 })
         .map_err(crate::text_api::invalid)?;
     Ok(if greedy { plan } else { plan.for_decode_width(1) })
+}
+
+#[cfg(test)]
+fn budget_of(max_tokens: u64) -> LaneBudget {
+    LaneBudget { base: 0, per_token: 0, step_tokens: 0, max_tokens, deepseek41: None }
 }
 
 #[test]
 fn request_lane_plan_applies_readout_width_and_candidate_errors() {
     let candidate = precision::candidate_plan_override();
     for (greedy, default_plan) in [(true, Plan::C_QWEN_WIDE_M4), (false, Plan::EXACT)] {
-        let result = request_lane_plan(precision::ModelKind::Qwen27, PrecisionMode::Auto, 8192, 4, greedy);
+        let result = request_lane_plan(precision::ModelKind::Qwen27, PrecisionMode::Auto, &budget_of(8192), 4, greedy);
         match &candidate {
             Ok(plan) => {
                 let expected = plan.unwrap_or(default_plan);
@@ -1723,13 +1731,23 @@ impl TextEngineBackend for NativeText {
             .as_ref()
             .map(|meta| (meta.layout, meta.width, meta.streaming_weights.clone()));
 
-        let (lane_base_bytes, lane_bytes_per_token, plan, mtp, snapshots) =
+        let (lane_base_bytes, lane_bytes_per_token) = match &loaded_snapshot {
+            Some((layout, _, _)) => self
+                .inkling2_plain_lane_memory
+                .filter(|_| !layout.mtp_loaded())
+                .unwrap_or((self.lane_base_bytes, self.lane_bytes_per_token)),
+            None => (self.lane_base_bytes, self.lane_bytes_per_token),
+        };
+        let budget = LaneBudget {
+            base: lane_base_bytes,
+            per_token: lane_bytes_per_token,
+            step_tokens: self.lane_reserve_tokens,
+            max_tokens: size,
+            deepseek41: self.deepseek41_lane_memory,
+        };
+        let (plan, mtp, snapshots) =
             if let Some((layout, width, streaming)) = loaded_snapshot {
-                let (base, per_tok) = self
-                    .inkling2_plain_lane_memory
-                    .filter(|_| !layout.mtp_loaded())
-                    .unwrap_or((self.lane_base_bytes, self.lane_bytes_per_token));
-                let plan = request_lane_plan(layout.kind(), self.precision, size as usize, width, greedy)?;
+                let plan = request_lane_plan(layout.kind(), self.precision, &budget, width, greedy)?;
                 let mtp = !matches!(
                     layout.kind(),
                     vesperforge::precision::ModelKind::Inkling2
@@ -1759,25 +1777,12 @@ impl TextEngineBackend for NativeText {
                             weights: streaming.clone(),
                         }
                     });
-                (base, per_tok, plan, mtp, snapshots)
+                (plan, mtp, snapshots)
             } else {
                 // Model is currently Cold in Phase A. Defer layout/plan/MTP/snapshot
                 // binding to Phase C `finalize_loaded` after admission loads the model.
-                (
-                    self.lane_base_bytes,
-                    self.lane_bytes_per_token,
-                    vesperforge::precision::Plan::EXACT,
-                    false,
-                    None,
-                )
+                (vesperforge::precision::Plan::EXACT, false, None)
             };
-        let budget = LaneBudget {
-            base: lane_base_bytes,
-            per_token: lane_bytes_per_token,
-            step_tokens: self.lane_reserve_tokens,
-            max_tokens: size,
-            deepseek41: self.deepseek41_lane_memory,
-        };
         let constraint = grammar.map(Constraint::new);
         let readout = Readout {
             mask: constraint.as_ref().map(Constraint::mask),
@@ -1844,9 +1849,7 @@ impl TextEngineBackend for NativeText {
         streaming.verify().map_err(|error| weights_changed(&error))?;
         let greedy = prepared.lane.readout.spec.is_greedy_unconstrained()
             && prepared.lane.readout.mask.is_none();
-        let plan = request_lane_plan(
-            layout.kind(), self.precision, prepared.budget.max_tokens as usize, width, greedy,
-        )?;
+        let plan = request_lane_plan(layout.kind(), self.precision, &prepared.budget, width, greedy)?;
         let mtp = !matches!(
             layout.kind(),
             vesperforge::precision::ModelKind::Inkling2
@@ -4917,6 +4920,93 @@ mod gguf_tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn prepared_budget_keys_the_lane_plan_at_the_32k_bucket_edge() {
+        if precision::candidate_plan_override() != Ok(None) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ckpt = dir.path();
+        std::fs::write(
+            ckpt.join("config.json"),
+            json!({
+                "model_type": "qwen3_5",
+                "max_position_embeddings": 65536,
+                "vocab_size": 16,
+                "eos_token_id": 0
+            }).to_string(),
+        ).unwrap();
+        write_minimal_tokenizer(ckpt);
+        // One token per word, so the prompt length follows the input.
+        let path = ckpt.join("tokenizer.json");
+        let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        tokenizer["pre_tokenizer"] = json!({"type": "WhitespaceSplit"});
+        std::fs::write(&path, tokenizer.to_string()).unwrap();
+        let mut header = json!({
+            "language_model.model.embed_tokens.weight": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}
+        }).to_string().into_bytes();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+        shard.extend(header);
+        shard.extend([0; 4]);
+        std::fs::write(ckpt.join("model.safetensors"), shard).unwrap();
+        let native = NativeText::load(TextModelConfig {
+            id: "budget-test".to_owned(),
+            checkpoint: ckpt.to_path_buf(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 4096,
+            precision: PrecisionMode::Auto,
+            convert_target: None,
+            quant_cache_dir: None,
+        }).unwrap();
+        let prepare = |words: usize, limit: u64, temperature: f32| {
+            native.prepare(TextRequest {
+                scope: ContextScope::Durable,
+                context_store: Arc::new(NoContextStore),
+                id: "budget-test".into(),
+                model: native.models().remove(0),
+                input: json!(vec!["hello"; words].join(" ")),
+                instructions: None,
+                reasoning: Value::Null,
+                history: Vec::new(),
+                tools: Vec::new(),
+                tool_choice: json!("none"),
+                parallel_tool_calls: true,
+                sampling: vesperforge::protocol::SamplingSpec {
+                    max_output_tokens: Some(limit),
+                    temperature,
+                    ..Default::default()
+                },
+                generate: true,
+            }).unwrap()
+        };
+        // Template tokens around the input, measured once.
+        let overhead = prepare(1, 1, 0.0).lane.open.prompt.len() - 1;
+        // The plan the loaded model binds for a prompt of `count` tokens and 128 output tokens.
+        let plan = |count: usize, temperature: f32| {
+            let prepared = prepare(count - overhead, 128, temperature);
+            assert_eq!(prepared.lane.open.prompt.len(), count);
+            let readout = &prepared.lane.readout;
+            let greedy = readout.spec.is_greedy_unconstrained() && readout.mask.is_none();
+            let lane = request_lane_plan(precision::ModelKind::Qwen27, PrecisionMode::Auto, &prepared.budget, 4, greedy);
+            (prepared.budget.max_tokens, lane.unwrap())
+        };
+        let (short_budget, short) = plan(1_024, 0.0);
+        assert_eq!((short_budget, short), (1_152, Plan::C_QWEN_WIDE_M4));
+        assert_eq!(plan(1_024, 0.7).1, Plan::EXACT);
+        // Full budgets 32,767 to 32,770: the same cells the batch CLI admission test checks.
+        for (count, wide) in [(32_639, true), (32_640, true), (32_641, false), (32_642, false)] {
+            let (max_tokens, lane) = plan(count, 0.0);
+            assert_eq!(max_tokens, count as u64 + 128);
+            let expected = if wide { Plan::C_QWEN_WIDE_M4 } else { Plan::EXACT };
+            assert_eq!(lane, expected, "count {count}");
+            assert_eq!(precision::effective_decode_plans(&[lane; 4]), vec![expected; 4]);
+            let mixed = [short, short, short, lane];
+            assert_eq!(precision::effective_decode_plans(&mixed), vec![expected; 4], "mixed count {count}");
+        }
     }
 
     #[test]

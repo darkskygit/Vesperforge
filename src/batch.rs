@@ -734,6 +734,47 @@ fn external_draft_plan(
     Ok((plan, true))
 }
 
+/// Resolve the precision plan of one admitted lane.
+///
+/// The certification key is the prompt plus the full generation budget, the same key the
+/// HTTP admission uses. KV capacity stays at `batch_context`, one token less, because the
+/// last generated token never enters the cache.
+fn lane_plan(
+    kind: precision::ModelKind,
+    mode: PrecisionMode,
+    (input_tokens, limit): (usize, usize),
+    max_width: usize,
+    special: bool,
+    external_draft: bool,
+) -> Result<(Plan, bool), (&'static str, String)> {
+    let budget = input_tokens.checked_add(limit).ok_or((
+        "context_limit",
+        format!("input_tokens ({input_tokens}) plus max_tokens ({limit}) overflows context size"),
+    ))?;
+    // Only greedy lanes can use the certified wide decode group.
+    let decode_width = if special { 1 } else { max_width };
+    let (plan, use_external_draft) = if external_draft {
+        let override_set = precision::candidate_plan_override()
+            .map_err(|err| ("precision_plan", err))?
+            .is_some();
+        external_draft_plan(
+            mode,
+            kind,
+            budget,
+            decode_width,
+            !special && !override_set,
+            precision::try_resolve_for_draft(mode, kind, budget, decode_width, true)
+                .map_err(|err| ("precision_plan", err))?,
+        )?
+    } else {
+        let plan = text_engine::try_lane_plan(kind, mode, budget, decode_width)
+            .map_err(|err| ("precision_plan", err))?;
+        (plan, false)
+    };
+    let plan = if special { plan.for_decode_width(1) } else { plan };
+    Ok((plan_for_batch_lane(plan, use_external_draft), use_external_draft))
+}
+
 fn admit<'model>(
     model: &'model TextModel,
     chat: &Chat,
@@ -844,28 +885,14 @@ fn admit<'model>(
     let mut session = model
         .session(context)
         .map_err(|err| ("context_limit", err.to_string()))?;
-    // Only greedy lanes can use the certified wide decode group.
-    let decode_width = if special { 1 } else { max_width };
-    let (plan, use_external_draft) = if model.dflash2_loaded() && lane_core.supports_dflash2() {
-        let override_set = precision::candidate_plan_override()
-            .map_err(|err| ("precision_plan", err))?
-            .is_some();
-        external_draft_plan(
-            mode,
-            model.kind(),
-            context,
-            decode_width,
-            !special && !override_set,
-            precision::try_resolve_for_draft(mode, model.kind(), context, decode_width, true)
-                .map_err(|err| ("precision_plan", err))?,
-        )?
-    } else {
-        let plan = text_engine::try_lane_plan(model.kind(), mode, context, decode_width)
-            .map_err(|err| ("precision_plan", err))?;
-        (plan, false)
-    };
-    let plan = if special { plan.for_decode_width(1) } else { plan };
-    let plan = plan_for_batch_lane(plan, use_external_draft);
+    let (plan, use_external_draft) = lane_plan(
+        model.kind(),
+        mode,
+        (input_tokens, limit),
+        max_width,
+        special,
+        model.dflash2_loaded() && lane_core.supports_dflash2(),
+    )?;
     session.set_precision_mode(mode);
     session
         .set_plan(plan)
@@ -3595,6 +3622,43 @@ mod tests {
         assert!(!stats.dflash2_sampling_active);
         stats.record_dflash2(Some(verified), 2, &[7], true);
         assert!(stats.dflash2_sampling_active);
+    }
+
+    #[test]
+    fn lane_plan_keys_certification_on_full_budget_at_the_32k_bucket_edge() {
+        if precision::candidate_plan_override() != Ok(None) {
+            return;
+        }
+        let kind = precision::ModelKind::Qwen27;
+        let resolve = |input: usize, limit: usize, external_draft: bool| {
+            lane_plan(kind, PrecisionMode::Auto, (input, limit), 4, false, external_draft).unwrap()
+        };
+        // Full budgets 32,767 to 32,770: the same cells the HTTP admission test checks.
+        for (input, wide) in [(32_639, true), (32_640, true), (32_641, false), (32_642, false)] {
+            let expected = if wide { Plan::C_QWEN_WIDE_M4 } else { Plan::EXACT };
+            assert_eq!(resolve(input, 128, false), (expected, false), "input {input}");
+            assert_eq!(resolve(input, 128, true), (expected, !wide), "draft input {input}");
+            // Four lanes in the same bucket keep their plan in the decode group.
+            assert_eq!(precision::effective_decode_plans(&[expected; 4]), vec![expected; 4]);
+            // Three short lanes and one lane at this budget: the wide group forms only
+            // when all four share the certified plan.
+            let short = resolve(1_024, 128, false).0;
+            assert_eq!(short, Plan::C_QWEN_WIDE_M4);
+            let mixed = [short, short, short, expected];
+            let group = if wide { Plan::C_QWEN_WIDE_M4 } else { Plan::EXACT };
+            assert_eq!(precision::effective_decode_plans(&mixed), vec![group; 4], "mixed input {input}");
+        }
+        // KV capacity keeps the one token shorter context.
+        assert_eq!(check_context_limit(32_641, 128, None).unwrap(), 32_768);
+        // Sampled or constrained lanes never take the wide plan.
+        assert_eq!(
+            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, false).unwrap(),
+            (Plan::EXACT, false)
+        );
+        assert_eq!(
+            lane_plan(kind, PrecisionMode::Auto, (usize::MAX, 1), 4, false, false).unwrap_err().0,
+            "context_limit"
+        );
     }
 
     #[test]

@@ -56,7 +56,8 @@ without unbounded blocking.
 - Decode takes the ready lanes of one precision plan, at most four per tick from
   a rotating cursor, so every lane advances when more than four are ready.
   Greedy lanes on their MTP timeline verify `2W` rows in one exact trunk pass.
-  Four greedy Qwen3.8-27B lanes with contexts up to 32,768 tokens use ordinary
+  Four greedy Qwen3.8-27B lanes whose prompt plus generation budget fits in
+  32,768 tokens use ordinary
   wide decode when they share the certified plan. Smaller groups, mixed exact
   groups and longer contexts can verify MTP pairs under the exact plan while
   their timelines are ready.

@@ -34,7 +34,9 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    `src/precision.rs`, `AUTO_CERTIFIED` contains a single certified plan:
    `C_QWEN_WIDE_M4` for `Qwen3.8-27B` four-stream decode up to `32K` context.
    Under `--precision auto`, concurrent streams (`W > 1`) also share ragged
-   cohort prefill tails while keeping batched decode row-exact, so exact
+   cohort prefill tails while keeping batched decode row-exact, except for
+   four greedy `Qwen3.8-27B` streams whose prompt plus generation budget fits
+   in `32K` tokens, which use the certified `C_QWEN_WIDE_M4` wide decode. Exact
    width-invariance across `W=1` and `W > 1` is only guaranteed under
    `--precision exact`. Every other model, context length and batch width runs
    bit-exact (`0 ULP`) fused kernels under `--precision auto`, including all

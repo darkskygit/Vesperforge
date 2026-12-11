@@ -51,7 +51,9 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 ### Exact by default
 
 - `--precision exact` (`Plan::EXACT`) is bit-exact: same input, same tokens, on every width and every run. `--precision auto`
-  shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. A fused kernel
+  shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. The exception
+  is the `AUTO_CERTIFIED` plan `C_QWEN_WIDE_M4`: four greedy Qwen3.8-27B lanes whose prompt plus generation budget fits
+  in 32,768 tokens use certified wide decode (`docs/runtime.md`). A fused kernel
   enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph,
   with four approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
   bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
