@@ -284,7 +284,7 @@ pub struct Certification {
 }
 
 /// Version of the certification table. Bump it when certification changes.
-pub const CERTIFICATION_VERSION: u32 = 5;
+pub const CERTIFICATION_VERSION: u32 = 6;
 
 /// Certified `auto` promotions. An entry qualifies in one of two ways. It passes the full
 /// offline lossy gate and the un-truncated paired session benchmark blind holdout. Or it is a
@@ -292,9 +292,10 @@ pub const CERTIFICATION_VERSION: u32 = 5;
 /// rollback, width and MTP receipt and a paired session benchmark without accuracy loss. The
 /// lossy gate thresholds stay the same for both.
 ///
-/// `C_VERIFY_NAX_QMV` qualifies as such an exception for Qwen3.8-27B and Qwen4-35B-A3B.
-/// Two to four greedy lanes use it at every context length. One lane and GPUs without NAX
-/// keep `Plan::EXACT`.
+/// `C_VERIFY_NAX_QMV` qualifies as such an exception for two to four greedy lanes on Qwen3.8-27B
+/// and Qwen4-35B-A3B at every context length on NAX GPUs. `C_VERIFY_NAX_SDPA` qualifies as such
+/// an exception for one to four greedy lanes on Qwen3.8-27B at every context length on NAX GPUs.
+/// `--precision exact`, sampled or constrained lanes and GPUs without NAX keep `Plan::EXACT`.
 pub const AUTO_CERTIFIED: &[Certification] = &[
     Certification {
         model: ModelKind::Qwen27,
@@ -311,6 +312,14 @@ pub const AUTO_CERTIFIED: &[Certification] = &[
         external_draft: false,
         plan: Plan::C_VERIFY_NAX_QMV,
         receipt_sha256: "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c",
+    },
+    Certification {
+        model: ModelKind::Qwen27,
+        buckets: (0, 5),
+        widths: (1, 4),
+        external_draft: false,
+        plan: Plan::C_VERIFY_NAX_SDPA,
+        receipt_sha256: "96edf7e2453839233ff1f3dafd80608eac935f27f2481e960a7e55a30c9b7ac8",
     },
 ];
 
@@ -596,7 +605,13 @@ mod tests {
         let qmm = parse_candidate_plan_override(Some("0x80")).unwrap();
         for width in [1, 2, 4] {
             for draft in [false, true] {
-                let auto = if width >= 2 && !draft { Plan::C_VERIFY_NAX_QMV } else { Plan::EXACT };
+                let auto = if draft {
+                    Plan::EXACT
+                } else if width >= 2 {
+                    Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA
+                } else {
+                    Plan::C_VERIFY_NAX_SDPA
+                };
                 for (mode, candidate, expected) in [
                     (PrecisionMode::Auto, None, auto),
                     (PrecisionMode::Auto, qmm, Plan::C_QWEN_DFLASH_QMM),
@@ -616,14 +631,15 @@ mod tests {
             1, 8192, 8193, 16_384, 16_385, 32_768, 32_769, 65_536, 65_537, 204_800, 262_144, 262_145,
             1_000_000, 1_048_576, usize::MAX,
         ];
-        for (model, certified) in [(Qwen27, true), (Qwen4Moe35B, true), (FlashNext, false)] {
+        for model in [Qwen27, Qwen4Moe35B, FlashNext] {
             for context in contexts {
                 for width in 1..=5 {
                     for external_draft in [false, true] {
-                        let auto = if certified && !external_draft && (2..=4).contains(&width) {
-                            Plan::C_VERIFY_NAX_QMV
-                        } else {
-                            Plan::EXACT
+                        let auto = match (model, external_draft, width) {
+                            (Qwen27, false, 1) => Plan::C_VERIFY_NAX_SDPA,
+                            (Qwen27, false, 2..=4) => Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA,
+                            (Qwen4Moe35B, false, 2..=4) => Plan::C_VERIFY_NAX_QMV,
+                            _ => Plan::EXACT,
                         };
                         for (mode, expected) in [(PrecisionMode::Auto, auto), (PrecisionMode::Exact, Plan::EXACT)] {
                             assert_eq!(
@@ -776,7 +792,25 @@ mod tests {
         assert_eq!(parse_candidate_plan_override(Some("C_VERIFY_NAX_SDPA")), Ok(Some(sdpa)));
         assert_eq!(parse_candidate_plan_override(Some("0x200000")), Ok(Some(sdpa)));
         assert_eq!(parse_candidate_plan_override(Some("0x300000")), Ok(Some(combined)));
-        assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.plan.contains(sdpa)));
+        let certified: Vec<_> = AUTO_CERTIFIED.iter().filter(|entry| entry.plan.contains(sdpa)).collect();
+        assert_eq!(certified.len(), 1);
+        let entry = certified[0];
+        assert_eq!(
+            (entry.model, entry.buckets, entry.widths, entry.external_draft, entry.plan),
+            (Qwen27, (0, CONTEXT_BUCKETS.len() - 1), (1, 4), false, sdpa)
+        );
+        for context in [1, 8192, 65_536, 1_048_576] {
+            assert_eq!(auto_plan_for(Qwen27, context, 1), sdpa);
+            for width in 2..=4 {
+                assert_eq!(auto_plan_for(Qwen27, context, width), combined);
+                assert_eq!(auto_plan_for(Qwen4Moe35B, context, width), Plan::C_VERIFY_NAX_QMV);
+            }
+            assert_eq!(auto_plan_for(Qwen4Moe35B, context, 1), Plan::EXACT);
+            for width in 1..=4 {
+                assert_eq!(auto_plan_for(FlashNext, context, width), Plan::EXACT);
+                assert_eq!(auto_plan_for_draft(Qwen27, context, width, true), Plan::EXACT);
+            }
+        }
         for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
             assert_eq!(sdpa.allows_mtp(kind), kind == Qwen27);
             assert_eq!(combined.allows_mtp(kind), kind == Qwen27);
@@ -862,17 +896,18 @@ mod tests {
     #[test]
     fn certified_tables_match_gate_receipts() {
         use ModelKind::*;
-        assert_eq!(CERTIFICATION_VERSION, 5);
+        assert_eq!(CERTIFICATION_VERSION, 6);
         let receipts = [
-            (Qwen27, "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e"),
-            (Qwen4Moe35B, "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c"),
+            (Qwen27, Plan::C_VERIFY_NAX_QMV, "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e"),
+            (Qwen4Moe35B, Plan::C_VERIFY_NAX_QMV, "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c"),
+            (Qwen27, Plan::C_VERIFY_NAX_SDPA, "96edf7e2453839233ff1f3dafd80608eac935f27f2481e960a7e55a30c9b7ac8"),
         ];
         assert_eq!(AUTO_CERTIFIED.len(), receipts.len());
         assert!(FAST_CERTIFIED.is_empty());
-        for (entry, (model, sha256)) in AUTO_CERTIFIED.iter().zip(receipts) {
+        for (entry, (model, plan, sha256)) in AUTO_CERTIFIED.iter().zip(receipts) {
             assert_eq!(
                 (entry.model, entry.plan, entry.receipt_sha256),
-                (model, Plan::C_VERIFY_NAX_QMV, sha256)
+                (model, plan, sha256)
             );
             assert!(entry.plan.validate().is_ok());
             assert!(!entry.plan.is_exact());
@@ -885,10 +920,11 @@ mod tests {
             for context in [1, 8192, 8193, 32_768, 32_769, 65_536, 65_537, 204_800, 1_000_000] {
                 for width in 1..=4 {
                     assert_eq!(resolve(PrecisionMode::Exact, model, context, width), Plan::EXACT);
-                    let expected = if matches!(model, Qwen27 | Qwen4Moe35B) && width >= 2 {
-                        Plan::C_VERIFY_NAX_QMV
-                    } else {
-                        Plan::EXACT
+                    let expected = match (model, width) {
+                        (Qwen27, 1) => Plan::C_VERIFY_NAX_SDPA,
+                        (Qwen27, 2..=4) => Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA,
+                        (Qwen4Moe35B, 2..=4) => Plan::C_VERIFY_NAX_QMV,
+                        _ => Plan::EXACT,
                     };
                     assert_eq!(auto_plan_for(model, context, width), expected);
                     assert_eq!(resolve_with_candidate(PrecisionMode::Auto, model, context, width, false, None), expected);

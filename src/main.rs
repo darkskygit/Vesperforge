@@ -17,14 +17,14 @@ use chat::{Chat, CliResult};
 use serde_json::json;
 use vesperforge::dialect::{Codec, ControlIds, Dialect, DialectKind};
 use vesperforge::load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput};
-use vesperforge::precision::{self, Plan, PrecisionMode};
+use vesperforge::precision::{self, Plan, PrecisionMode, VfHealth};
 use vesperforge::protocol::{SamplingSpec, SemanticEvent, StopReason};
 use vesperforge::quant_convert;
 use vesperforge::sentinel::SentinelMode;
 use vesperforge::sampling::{SampleParams, reference_sample};
 use vesperforge::session_cache::{CacheScope, SessionCache};
 use vesperforge::stream_parser::{ParserConfig, StreamParser, ThinkParser};
-use vesperforge::text::{TextError, TextOutput, TextSession};
+use vesperforge::text::{CopyStep, DFlash2Step, MtpStep, SavepointId, TextError, TextOutput, TextSession};
 use vesperforge::vision::{self, Vision};
 
 const DEFAULT_MODEL: &str = "models/Qwen3.8-Flash-Next-oQ4e-mtp";
@@ -152,6 +152,161 @@ impl MtpMode {
     }
 }
 
+/// Session operations for single-prompt decoding. Tests drive the step logic with a fake.
+trait PromptSession {
+    type Savepoint: Copy;
+
+    fn decode_plan_for_width(&self, width: usize) -> Plan;
+    fn set_plan(&mut self, plan: Plan) -> Result<(), TextError>;
+    fn savepoint(&mut self) -> Result<Self::Savepoint, TextError>;
+    fn rollback(&mut self, id: Self::Savepoint) -> Result<(), TextError>;
+    fn commit(&mut self, id: Self::Savepoint) -> Result<(), TextError>;
+    fn decode_greedy(&mut self, token: u32) -> Result<u32, TextError>;
+    fn decode_greedy_observed(
+        &mut self,
+        token: u32,
+        health: Option<&mut VfHealth>,
+    ) -> Result<u32, TextError>;
+    fn decode_sampled(
+        &mut self,
+        token: u32,
+        spec: &SamplingSpec,
+        mask: Option<&[u32]>,
+        health: Option<&mut VfHealth>,
+    ) -> Result<u32, TextError>;
+    fn mtp_ready(&self) -> bool;
+    fn can_verify_mtp_pair(&self) -> bool;
+    fn mtp_draft(&mut self, token: u32) -> Result<u32, TextError>;
+    fn mtp_verify(&mut self, token: u32, draft: u32, max_rows: usize) -> Result<MtpStep, TextError>;
+    fn copy_ready(&self) -> bool;
+    fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError>;
+    fn dflash2_active(&self) -> bool;
+    fn dflash2_verify_step(
+        &mut self,
+        token: u32,
+        max_rows: usize,
+        spec: &SamplingSpec,
+    ) -> Result<DFlash2Step, TextError>;
+}
+
+impl PromptSession for TextSession<'_> {
+    type Savepoint = SavepointId;
+
+    fn decode_plan_for_width(&self, width: usize) -> Plan {
+        TextSession::decode_plan_for_width(self, width)
+    }
+
+    fn set_plan(&mut self, plan: Plan) -> Result<(), TextError> {
+        TextSession::set_plan(self, plan)
+    }
+
+    fn savepoint(&mut self) -> Result<SavepointId, TextError> {
+        TextSession::savepoint(self)
+    }
+
+    fn rollback(&mut self, id: SavepointId) -> Result<(), TextError> {
+        TextSession::rollback(self, id)
+    }
+
+    fn commit(&mut self, id: SavepointId) -> Result<(), TextError> {
+        TextSession::commit(self, id)
+    }
+
+    fn decode_greedy(&mut self, token: u32) -> Result<u32, TextError> {
+        TextSession::decode_greedy(self, token)
+    }
+
+    fn decode_greedy_observed(
+        &mut self,
+        token: u32,
+        health: Option<&mut VfHealth>,
+    ) -> Result<u32, TextError> {
+        TextSession::decode_greedy_observed(self, token, health)
+    }
+
+    fn decode_sampled(
+        &mut self,
+        token: u32,
+        spec: &SamplingSpec,
+        mask: Option<&[u32]>,
+        health: Option<&mut VfHealth>,
+    ) -> Result<u32, TextError> {
+        TextSession::decode_sampled(self, token, spec, mask, health)
+    }
+
+    fn mtp_ready(&self) -> bool {
+        TextSession::mtp_ready(self)
+    }
+
+    fn can_verify_mtp_pair(&self) -> bool {
+        TextSession::can_verify_mtp_pair(self)
+    }
+
+    fn mtp_draft(&mut self, token: u32) -> Result<u32, TextError> {
+        TextSession::mtp_draft(self, token)
+    }
+
+    fn mtp_verify(&mut self, token: u32, draft: u32, max_rows: usize) -> Result<MtpStep, TextError> {
+        TextSession::mtp_verify(self, token, draft, max_rows)
+    }
+
+    fn copy_ready(&self) -> bool {
+        TextSession::copy_ready(self)
+    }
+
+    fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError> {
+        TextSession::copy_step(self, token, max_emit)
+    }
+
+    fn dflash2_active(&self) -> bool {
+        TextSession::dflash2_active(self)
+    }
+
+    fn dflash2_verify_step(
+        &mut self,
+        token: u32,
+        max_rows: usize,
+        spec: &SamplingSpec,
+    ) -> Result<DFlash2Step, TextError> {
+        TextSession::dflash2_verify_step(self, token, max_rows, spec)
+    }
+}
+
+fn replay_exact<S: PromptSession>(session: &mut S, last: u32) -> Result<u32, TextError> {
+    session.set_plan(Plan::EXACT)?;
+    let mut health = VfHealth::default();
+    let token = session.decode_greedy_observed(last, Some(&mut health))?;
+    if health.is_finite() {
+        Ok(token)
+    } else {
+        Err(TextError::from("the lane produced non-finite logits after exact replay"))
+    }
+}
+
+fn decode_greedy_step<S: PromptSession>(session: &mut S, last: u32) -> Result<u32, TextError> {
+    let lossy = !session.decode_plan_for_width(1).for_decode().is_exact();
+    if !lossy {
+        return session.decode_greedy(last);
+    }
+    let sp = session.savepoint()?;
+    let mut health = VfHealth::default();
+    let token = match session.decode_greedy_observed(last, Some(&mut health)) {
+        Ok(token) => token,
+        Err(err) => {
+            let _ = session.rollback(sp);
+            let _ = session.commit(sp);
+            return Err(err);
+        }
+    };
+    if health.is_finite() {
+        session.commit(sp)?;
+        return Ok(token);
+    }
+    session.rollback(sp)?;
+    session.commit(sp)?;
+    replay_exact(session, last)
+}
+
 /// Supplies tokens one at a time from plain decode or a verified draft block.
 struct Decoder {
     mode: MtpMode,
@@ -178,7 +333,7 @@ impl Decoder {
 
     /// Return the token after `last`. `remaining` counts the tokens the caller
     /// can still emit, including the returned one.
-    fn next(&mut self, session: &mut TextSession<'_>, last: u32, remaining: usize)
+    fn next<S: PromptSession>(&mut self, session: &mut S, last: u32, remaining: usize)
         -> Result<u32, TextError> {
         if let Some(token) = self.queue.pop_front() {
             return Ok(token);
@@ -192,29 +347,36 @@ impl Decoder {
             return session.decode_sampled(last, &self.sampling, None, None);
         }
         match self.mode {
-            MtpMode::Draft if remaining >= 2 && session.can_verify_mtp_pair() => {
+            MtpMode::Draft if remaining >= 2 && session.can_verify_mtp_pair() && session.mtp_ready() => {
+                let lossy = !session.decode_plan_for_width(1).for_decode().is_exact();
                 let draft = match self.draft.take() {
                     Some(draft) => draft,
                     None => session.mtp_draft(last)?,
                 };
                 let step = session.mtp_verify(last, draft, remaining)?;
                 if step.count == 0 {
+                    self.draft = None;
+                    if lossy {
+                        return replay_exact(session, last);
+                    }
                     return Err(TextError::from("non-finite MTP verification logits"));
                 }
                 self.draft = step.proposal();
                 self.queue.extend(&step.committed()[1..]);
                 Ok(step.tokens[0])
             }
-            MtpMode::Probe => {
+            MtpMode::Probe if session.mtp_ready() => {
                 let draft = match self.draft.take() {
                     Some(draft) => draft,
                     None => session.mtp_draft(last)?,
                 };
-                let next = session.decode_greedy(last)?;
+                let next = decode_greedy_step(session, last)?;
                 self.probe_drafts += 1;
                 self.probe_hits += u64::from(draft == next);
-                if remaining >= 2 {
+                if remaining >= 2 && session.mtp_ready() {
                     self.draft = Some(session.mtp_draft(next)?);
+                } else {
+                    self.draft = None;
                 }
                 Ok(next)
             }
@@ -225,7 +387,7 @@ impl Decoder {
             }
             _ => {
                 self.draft = None;
-                session.decode_greedy(last)
+                decode_greedy_step(session, last)
             }
         }
     }
@@ -2696,5 +2858,244 @@ fn quant_cache_env_opt_in_and_cli_precedence() {
             unused_convert_warnings(&cli_wins.convert, cli_wins.quant_cache_from_cli, false, &checkpoint);
         assert_eq!(cli_warnings.len(), 1);
         assert!(cli_warnings[0].contains("--quant-cache") && cli_warnings[0].contains("is ignored"));
+    }
+}
+
+#[cfg(test)]
+mod prompt_decoder_tests {
+    use super::*;
+    use vesperforge::text::MTP_VERIFY_ROWS;
+
+    struct FakePromptSession {
+        plan: Plan,
+        mtp_ready: bool,
+        can_verify_mtp_pair: bool,
+        greedy_tokens: VecDeque<u32>,
+        observed_outcomes: VecDeque<Result<(u32, bool), &'static str>>,
+        mtp_verify_steps: VecDeque<MtpStep>,
+        calls: Vec<&'static str>,
+    }
+
+    impl FakePromptSession {
+        fn new(plan: Plan) -> Self {
+            Self {
+                plan,
+                mtp_ready: false,
+                can_verify_mtp_pair: false,
+                greedy_tokens: VecDeque::new(),
+                observed_outcomes: VecDeque::new(),
+                mtp_verify_steps: VecDeque::new(),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl PromptSession for FakePromptSession {
+        type Savepoint = u8;
+
+        fn decode_plan_for_width(&self, _width: usize) -> Plan {
+            self.plan
+        }
+
+        fn set_plan(&mut self, plan: Plan) -> Result<(), TextError> {
+            self.calls.push("set_plan");
+            self.plan = plan;
+            Ok(())
+        }
+
+        fn savepoint(&mut self) -> Result<u8, TextError> {
+            self.calls.push("savepoint");
+            Ok(1)
+        }
+
+        fn rollback(&mut self, _id: u8) -> Result<(), TextError> {
+            self.calls.push("rollback");
+            self.mtp_ready = false;
+            self.can_verify_mtp_pair = false;
+            Ok(())
+        }
+
+        fn commit(&mut self, _id: u8) -> Result<(), TextError> {
+            self.calls.push("commit");
+            Ok(())
+        }
+
+        fn decode_greedy(&mut self, _token: u32) -> Result<u32, TextError> {
+            self.calls.push("decode_greedy");
+            Ok(self.greedy_tokens.pop_front().expect("queued greedy token"))
+        }
+
+        fn decode_greedy_observed(
+            &mut self,
+            _token: u32,
+            health: Option<&mut VfHealth>,
+        ) -> Result<u32, TextError> {
+            self.calls.push("decode_greedy_observed");
+            match self.observed_outcomes.pop_front().expect("queued observed outcome") {
+                Ok((token, finite)) => {
+                    if let Some(health) = health {
+                        health.finite = u8::from(finite);
+                    }
+                    Ok(token)
+                }
+                Err(message) => Err(TextError::from(message)),
+            }
+        }
+
+        fn decode_sampled(
+            &mut self,
+            _token: u32,
+            _spec: &SamplingSpec,
+            _mask: Option<&[u32]>,
+            _health: Option<&mut VfHealth>,
+        ) -> Result<u32, TextError> {
+            unreachable!("sampled decode not exercised")
+        }
+
+        fn mtp_ready(&self) -> bool {
+            self.mtp_ready
+        }
+
+        fn can_verify_mtp_pair(&self) -> bool {
+            self.can_verify_mtp_pair
+        }
+
+        fn mtp_draft(&mut self, _token: u32) -> Result<u32, TextError> {
+            assert!(self.mtp_ready, "mtp_draft called while mtp_ready is false");
+            self.calls.push("mtp_draft");
+            Ok(42)
+        }
+
+        fn mtp_verify(&mut self, _token: u32, _draft: u32, _max_rows: usize) -> Result<MtpStep, TextError> {
+            self.calls.push("mtp_verify");
+            let step = self.mtp_verify_steps.pop_front().expect("queued mtp_verify step");
+            if step.count == 0 {
+                self.mtp_ready = false;
+            }
+            Ok(step)
+        }
+
+        fn copy_ready(&self) -> bool {
+            false
+        }
+
+        fn copy_step(&mut self, _token: u32, _max_emit: usize) -> Result<CopyStep, TextError> {
+            unreachable!("copy step not exercised")
+        }
+
+        fn dflash2_active(&self) -> bool {
+            false
+        }
+
+        fn dflash2_verify_step(
+            &mut self,
+            _token: u32,
+            _max_rows: usize,
+            _spec: &SamplingSpec,
+        ) -> Result<DFlash2Step, TextError> {
+            unreachable!("dflash2 step not exercised")
+        }
+    }
+
+    #[test]
+    fn prompt_decoder_off_mode_handles_exact_lossy_and_rollback_replay() {
+        let mut decoder = Decoder::new(MtpMode::Off, false, SamplingSpec::default());
+
+        let mut exact = FakePromptSession::new(Plan::EXACT);
+        exact.greedy_tokens.push_back(7);
+        assert_eq!(decoder.next(&mut exact, 1, 4).unwrap(), 7);
+        assert_eq!(exact.calls, ["decode_greedy"]);
+
+        let mut finite_lossy = FakePromptSession::new(Plan::C_VERIFY_NAX_SDPA);
+        finite_lossy.observed_outcomes.push_back(Ok((9, true)));
+        assert_eq!(decoder.next(&mut finite_lossy, 1, 4).unwrap(), 9);
+        assert_eq!(finite_lossy.plan, Plan::C_VERIFY_NAX_SDPA);
+        assert_eq!(finite_lossy.calls, ["savepoint", "decode_greedy_observed", "commit"]);
+
+        let mut replayed = FakePromptSession::new(Plan::C_VERIFY_NAX_SDPA);
+        replayed.observed_outcomes.push_back(Ok((9, false)));
+        replayed.observed_outcomes.push_back(Ok((11, true)));
+        assert_eq!(decoder.next(&mut replayed, 1, 4).unwrap(), 11);
+        assert_eq!(replayed.plan, Plan::EXACT);
+        assert_eq!(
+            replayed.calls,
+            ["savepoint", "decode_greedy_observed", "rollback", "commit", "set_plan", "decode_greedy_observed"]
+        );
+
+        let mut replay_non_finite = FakePromptSession::new(Plan::C_VERIFY_NAX_SDPA);
+        replay_non_finite.observed_outcomes.push_back(Ok((9, false)));
+        replay_non_finite.observed_outcomes.push_back(Ok((11, false)));
+        assert_eq!(
+            decoder.next(&mut replay_non_finite, 1, 4).unwrap_err().to_string(),
+            "the lane produced non-finite logits after exact replay"
+        );
+        assert_eq!(replay_non_finite.plan, Plan::EXACT);
+
+        let mut decode_err = FakePromptSession::new(Plan::C_VERIFY_NAX_SDPA);
+        decode_err.observed_outcomes.push_back(Err("device error"));
+        assert_eq!(decoder.next(&mut decode_err, 1, 4).unwrap_err().to_string(), "device error");
+        assert_eq!(decode_err.calls, ["savepoint", "decode_greedy_observed", "rollback", "commit"]);
+    }
+
+    #[test]
+    fn prompt_decoder_draft_mode_replays_lossy_zero_count_and_errors_on_exact() {
+        let zero_step = MtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: u32::MAX };
+
+        let mut decoder = Decoder::new(MtpMode::Draft, false, SamplingSpec::default());
+        let mut lossy = FakePromptSession::new(Plan::C_VERIFY_NAX_SDPA);
+        lossy.mtp_ready = true;
+        lossy.can_verify_mtp_pair = true;
+        lossy.mtp_verify_steps.push_back(zero_step);
+        lossy.observed_outcomes.push_back(Ok((13, true)));
+        lossy.greedy_tokens.push_back(15);
+        assert_eq!(decoder.next(&mut lossy, 1, 4).unwrap(), 13);
+        assert!(!lossy.mtp_ready);
+        assert!(lossy.can_verify_mtp_pair);
+        assert_eq!(lossy.plan, Plan::EXACT);
+        assert_eq!(decoder.draft, None);
+        assert_eq!(lossy.calls, ["mtp_draft", "mtp_verify", "set_plan", "decode_greedy_observed"]);
+        assert_eq!(decoder.next(&mut lossy, 13, 3).unwrap(), 15);
+        assert_eq!(lossy.calls.last(), Some(&"decode_greedy"));
+
+        let mut exact_decoder = Decoder::new(MtpMode::Draft, false, SamplingSpec::default());
+        let mut exact = FakePromptSession::new(Plan::EXACT);
+        exact.mtp_ready = true;
+        exact.can_verify_mtp_pair = true;
+        exact.mtp_verify_steps.push_back(zero_step);
+        assert_eq!(
+            exact_decoder.next(&mut exact, 1, 4).unwrap_err().to_string(),
+            "non-finite MTP verification logits"
+        );
+        assert_eq!(exact.calls, ["mtp_draft", "mtp_verify"]);
+    }
+
+    #[test]
+    fn prompt_decoder_probe_mode_disables_draft_after_lossy_rollback_and_continues_exact() {
+        let mut decoder = Decoder::new(MtpMode::Probe, false, SamplingSpec::default());
+        let mut session = FakePromptSession::new(Plan::C_VERIFY_NAX_SDPA);
+        session.mtp_ready = true;
+        session.observed_outcomes.push_back(Ok((5, false)));
+        session.observed_outcomes.push_back(Ok((17, true)));
+        session.greedy_tokens.push_back(19);
+
+        assert_eq!(decoder.next(&mut session, 1, 4).unwrap(), 17);
+        assert!(!session.mtp_ready);
+        assert_eq!(session.plan, Plan::EXACT);
+        assert_eq!(decoder.draft, None);
+        assert_eq!(
+            session.calls,
+            [
+                "mtp_draft",
+                "savepoint",
+                "decode_greedy_observed",
+                "rollback",
+                "commit",
+                "set_plan",
+                "decode_greedy_observed",
+            ]
+        );
+
+        assert_eq!(decoder.next(&mut session, 17, 3).unwrap(), 19);
+        assert_eq!(session.calls.last(), Some(&"decode_greedy"));
     }
 }

@@ -56,18 +56,24 @@ without unbounded blocking.
 - Decode takes the ready lanes of one precision plan, at most four per tick from
   a rotating cursor, so every lane advances when more than four are ready.
   Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass. The
-  pass stays row-exact outside the certified route. In `--precision auto`,
-  two to four greedy lanes on Qwen3.8-27B or Qwen4-35B-A3B take the certified
-  `C_VERIFY_NAX_QMV` affine NAX projections at every context length on NAX
-  GPUs and keep verifying MTP pairs. One lane, sampled or constrained lanes,
-  GPUs without NAX and `--precision exact` use the exact plan on these models.
-  The plan displaces `--draft-model` only when the native MTP head is loaded
-  and the GPU has NAX. The batch CLI loads no MTP head with `--draft-model`,
-  so the draft model stays there.
-  The scheduler requires at least two matching lanes
-  to use a scheduler-selected `C_VERIFY_NAX_QMV` plan on a device call. An
-  explicit candidate override or direct session plan keeps the bit at width one.
-  Flash-Next uses `C_VERIFY_NAX_QMV` only as an explicit candidate.
+  pass stays row-exact outside the certified routes. In `--precision auto`,
+  one to four greedy lanes on Qwen3.8-27B take the certified
+  `C_VERIFY_NAX_SDPA` decode attention at every context length on NAX GPUs,
+  and two to four greedy lanes on Qwen3.8-27B or Qwen4-35B-A3B take the
+  certified `C_VERIFY_NAX_QMV` affine NAX projections (giving Qwen3.8-27B
+  `C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA` at width two to four) while keeping
+  MTP pair verification active. Sampled or constrained lanes, Qwen4-35B-A3B at
+  width one, GPUs without NAX and `--precision exact` use the exact plan on
+  these models. Certified multi-lane plans (`width >= 2`) displace
+  `--draft-model` only when the native MTP head is loaded and the GPU has NAX.
+  At width one, `--draft-model` always stays active. The batch CLI loads no MTP
+  head with `--draft-model`, so the draft model stays there at every width.
+  The scheduler requires at least two matching lanes to use a
+  scheduler-selected `C_VERIFY_NAX_QMV` plan on a device call. When a
+  multi-lane Qwen3.8-27B cohort shrinks to one lane, the scheduler strips
+  `C_VERIFY_NAX_QMV` and keeps `C_VERIFY_NAX_SDPA` active. An explicit
+  candidate override or direct session plan keeps `C_VERIFY_NAX_QMV` at width
+  one. Flash-Next uses `C_VERIFY_NAX_QMV` only as an explicit candidate.
   Remaining greedy, sampled and constrained lanes can share a batched step that reads each
   weight once. The GPU samples each row with its own parameters and mask.
 - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged

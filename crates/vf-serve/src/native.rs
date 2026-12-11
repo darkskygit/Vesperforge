@@ -558,12 +558,13 @@ fn request_lane_plan_applies_readout_width_and_candidate_errors() {
 
     let candidate = precision::candidate_plan_override();
     let budget = budget_of(8192);
-    for (model, certified) in [(Qwen27, true), (Qwen4Moe35B, true), (FlashNext, false)] {
+    for model in [Qwen27, Qwen4Moe35B, FlashNext] {
         for (greedy, width) in [(true, 1), (true, 2), (true, 3), (true, 4), (true, 5), (false, 4)] {
-            let default_plan = if certified && greedy && (2..=4).contains(&width) {
-                Plan::C_VERIFY_NAX_QMV
-            } else {
-                Plan::EXACT
+            let default_plan = match (model, greedy, width) {
+                (Qwen27, true, 1) => Plan::C_VERIFY_NAX_SDPA,
+                (Qwen27, true, 2..=4) => Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA,
+                (Qwen4Moe35B, true, 2..=4) => Plan::C_VERIFY_NAX_QMV,
+                _ => Plan::EXACT,
             };
             let result = request_lane_plan(model, PrecisionMode::Auto, &budget, width, greedy);
             match &candidate {
@@ -5013,7 +5014,7 @@ mod gguf_tests {
             let lane = request_lane_plan(precision::ModelKind::Qwen27, PrecisionMode::Auto, &prepared.budget, 4, greedy);
             (prepared.budget.max_tokens, lane.unwrap())
         };
-        let nax = Plan::C_VERIFY_NAX_QMV;
+        let nax = Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA;
         let (short_budget, short) = plan(1_024, 0.0);
         assert_eq!((short_budget, short), (1_152, nax));
         assert_eq!(plan(1_024, 0.7).1, Plan::EXACT);
