@@ -1,0 +1,1177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vesperforge benchmark catalog and results",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/catalog"
+    },
+    {
+      "$ref": "#/$defs/result"
+    }
+  ],
+  "$defs": {
+    "catalog": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "hero": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+            },
+            "streams": {
+              "enum": [
+                1,
+                4
+              ]
+            }
+          },
+          "required": [
+            "model",
+            "streams"
+          ],
+          "additionalProperties": false
+        },
+        "engines": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "self": {
+                "type": "boolean"
+              },
+              "family": {
+                "type": "string",
+                "minLength": 1
+              },
+              "version": {
+                "type": "string",
+                "minLength": 1
+              },
+              "tone": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "catalogExtras": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "stripNames": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "kind": {
+                "type": "string",
+                "minLength": 1
+              },
+              "inputs": {
+                "type": "string",
+                "minLength": 1
+              },
+              "weights": {
+                "type": "string",
+                "minLength": 1
+              },
+              "context": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "name",
+              "stripNames",
+              "kind",
+              "inputs",
+              "weights",
+              "context"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "machines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/machine"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "hero",
+        "engines",
+        "catalogExtras",
+        "machines"
+      ],
+      "additionalProperties": false
+    },
+    "machine": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "chip": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spec": {
+          "type": "string",
+          "minLength": 1
+        },
+        "readmeHost": {
+          "type": "string",
+          "minLength": 1
+        },
+        "memoryGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "abortGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "hwMatch": {
+          "type": "object",
+          "properties": {
+            "chip": {
+              "type": "string",
+              "minLength": 1
+            },
+            "memoryGiB": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "modelIdentifier": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "chip",
+            "memoryGiB"
+          ],
+          "additionalProperties": false
+        },
+        "panels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/panel"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "chip",
+        "spec",
+        "readmeHost",
+        "memoryGiB",
+        "abortGiB",
+        "hwMatch",
+        "panels"
+      ],
+      "additionalProperties": false
+    },
+    "panel": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "shortFamily": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modality": {
+          "enum": [
+            "text",
+            "image"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "inputs": {
+          "type": "string",
+          "minLength": 1
+        },
+        "weights": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1
+        },
+        "contextNote": {
+          "type": "string",
+          "minLength": 1
+        },
+        "contextByStream": {
+          "type": "object",
+          "properties": {
+            "1": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+            },
+            "4": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "checkpoint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "seriesCheckpoint": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "seriesFormat": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "stops": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "streamTargets": {
+          "type": "object",
+          "properties": {
+            "1": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+            },
+            "4": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "seriesTargets": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "1": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+              },
+              "4": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+              }
+            },
+            "required": [],
+            "additionalProperties": false
+          }
+        },
+        "defaultStop": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+        },
+        "methodologyNotes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "readme": {
+          "$ref": "#/$defs/readme"
+        },
+        "docs": {
+          "$ref": "#/$defs/docs"
+        },
+        "seriesEngines": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          }
+        },
+        "capExcludedStop": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+        },
+        "capExcludedSeconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "seriesStops": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": false,
+            "properties": {
+              "1": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+                }
+              },
+              "4": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+                }
+              }
+            }
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "shortFamily",
+        "modality",
+        "kind",
+        "inputs",
+        "weights",
+        "context",
+        "contextNote",
+        "checkpoint",
+        "seriesCheckpoint",
+        "seriesFormat",
+        "stops",
+        "streamTargets",
+        "methodologyNotes",
+        "readme"
+      ],
+      "additionalProperties": false
+    },
+    "readme": {
+      "type": "object",
+      "properties": {
+        "readmeModel": {
+          "type": "string",
+          "minLength": 1
+        },
+        "readmeFormat": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "readmeRuntime": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "omitRows": {
+          "type": "object",
+          "properties": {
+            "1": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+              },
+              "uniqueItems": true
+            },
+            "4": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+              },
+              "uniqueItems": true
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "formatGroups": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          }
+        },
+        "seriesOrder": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "uniqueItems": true
+        },
+        "active": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "enum": [
+              "always",
+              "never"
+            ]
+          }
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "docs": {
+      "type": "object",
+      "properties": {
+        "seriesOrder": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "uniqueItems": true
+        },
+        "omitCells": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "result": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "machine": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "series": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/series"
+          },
+          "required": [
+            "vf"
+          ],
+          "properties": {
+            "vf": {
+              "$ref": "#/$defs/selfSeries"
+            },
+            "vf_gguf": {
+              "$ref": "#/$defs/selfSeries"
+            },
+            "vf_bf16": {
+              "$ref": "#/$defs/selfSeries"
+            }
+          }
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "machine",
+        "model",
+        "series"
+      ],
+      "additionalProperties": false
+    },
+    "series": {
+      "type": "object",
+      "properties": {
+        "display": {
+          "enum": [
+            "curve_and_table",
+            "table_only"
+          ]
+        },
+        "streams": {
+          "type": "object",
+          "properties": {
+            "1": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/cell"
+              },
+              "minProperties": 1
+            },
+            "4": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/cell"
+              },
+              "minProperties": 1
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "tableOnlyStreams": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "1",
+              "4"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "display",
+        "streams"
+      ],
+      "additionalProperties": false
+    },
+    "textMetrics": {
+      "type": "object",
+      "properties": {
+        "prefill": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "decode": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "memory": {
+          "type": "number",
+          "minimum": 0
+        },
+        "tg_active": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "e2e": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ttft_min": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ttft_max": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "prefill",
+        "decode",
+        "memory",
+        "tg_active",
+        "e2e",
+        "ttft_min",
+        "ttft_max"
+      ],
+      "additionalProperties": false
+    },
+    "imageMetrics": {
+      "type": "object",
+      "properties": {
+        "seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "memory": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seconds",
+        "memory"
+      ],
+      "additionalProperties": false
+    },
+    "provenance": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "legacy_imported_0065b411"
+            }
+          },
+          "required": [
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "measured"
+            },
+            "releaseTag": {
+              "type": "string",
+              "pattern": "^v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"
+            },
+            "tarballSha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "binarySha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "swapDeltaMib": {
+              "const": 0
+            },
+            "benchGuardOk": {
+              "const": true
+            },
+            "wallSeconds": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "measuredAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?Z$"
+            },
+            "cellDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "source",
+            "releaseTag",
+            "tarballSha256",
+            "binarySha256",
+            "swapDeltaMib",
+            "benchGuardOk",
+            "wallSeconds",
+            "measuredAt",
+            "cellDigest"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "cell": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "engineVersion": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "provenance": {
+              "$ref": "#/$defs/provenance"
+            },
+            "status": {
+              "const": "ok"
+            },
+            "metrics": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/textMetrics"
+                },
+                {
+                  "$ref": "#/$defs/imageMetrics"
+                }
+              ]
+            }
+          },
+          "required": [
+            "engineVersion",
+            "provenance",
+            "status",
+            "metrics"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "engineVersion": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "provenance": {
+              "$ref": "#/$defs/provenance"
+            },
+            "status": {
+              "const": "aborted"
+            },
+            "abortReason": {
+              "enum": [
+                "memory_guard",
+                "swap_guard",
+                "engine_error"
+              ]
+            },
+            "memory": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "provenance",
+            "status",
+            "abortReason",
+            "memory"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "engineVersion": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "provenance": {
+              "$ref": "#/$defs/provenance"
+            },
+            "status": {
+              "const": "stalled"
+            },
+            "memory": {
+              "type": "number",
+              "minimum": 0
+            },
+            "stallDetail": {
+              "const": "0% GPU"
+            }
+          },
+          "required": [
+            "provenance",
+            "status",
+            "memory",
+            "stallDetail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "engineVersion": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "provenance": {
+              "$ref": "#/$defs/provenance"
+            },
+            "status": {
+              "const": "timeout"
+            },
+            "timeoutSeconds": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "memory": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "provenance",
+            "status",
+            "timeoutSeconds",
+            "memory"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "receipt": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "series": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "releaseTag": {
+          "type": "string",
+          "pattern": "^v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"
+        },
+        "tarballSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "binarySha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "cells": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/receiptCell"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "machine",
+        "model",
+        "series",
+        "releaseTag",
+        "tarballSha256",
+        "binarySha256",
+        "cells"
+      ],
+      "additionalProperties": false
+    },
+    "receiptCell": {
+      "type": "object",
+      "properties": {
+        "series": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "streams": {
+          "enum": [
+            1,
+            4,
+            "1",
+            "4"
+          ]
+        },
+        "stop": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+        },
+        "swapDeltaMib": {
+          "const": 0
+        },
+        "benchGuardOk": {
+          "const": true
+        },
+        "wallSeconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "measuredAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?Z$"
+        },
+        "cellDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "metrics": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/textMetrics"
+            },
+            {
+              "$ref": "#/$defs/imageMetrics"
+            }
+          ]
+        }
+      },
+      "required": [
+        "streams",
+        "stop",
+        "swapDeltaMib",
+        "benchGuardOk",
+        "wallSeconds",
+        "measuredAt",
+        "cellDigest",
+        "status",
+        "metrics"
+      ],
+      "additionalProperties": false
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"
+    },
+    "releaseTag": {
+      "type": "string",
+      "pattern": "^v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "selfSeries": {
+      "type": "object",
+      "properties": {
+        "display": {
+          "enum": [
+            "curve_and_table",
+            "table_only"
+          ]
+        },
+        "streams": {
+          "type": "object",
+          "properties": {
+            "1": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/selfCell"
+              },
+              "minProperties": 1
+            },
+            "4": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*[KM]$|^[1-9][0-9]*×[1-9][0-9]*$"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/selfCell"
+              },
+              "minProperties": 1
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "tableOnlyStreams": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "1",
+              "4"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "display",
+        "streams"
+      ],
+      "additionalProperties": false
+    },
+    "selfCell": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/cell"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "engineVersion": {
+              "$ref": "#/$defs/semver"
+            },
+            "status": {
+              "const": "ok"
+            }
+          },
+          "required": [
+            "engineVersion",
+            "status"
+          ]
+        }
+      ]
+    }
+  }
+}

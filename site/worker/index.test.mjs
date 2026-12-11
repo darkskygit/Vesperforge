@@ -6,6 +6,7 @@ import { readFileSync, existsSync } from "node:fs";
 import worker from "./index.js";
 import { gain, num } from "../src/format.js";
 import { ogReadouts } from "../src/data/preview.js";
+import { abortLabel } from "../src/scaling.js";
 import { MARK, MARKS, markPath } from "../src/brand.js";
 import { models, machines, catalogExtras, hero } from "../src/data/index.js";
 
@@ -114,10 +115,19 @@ test("the page shows the numbers from every machine in the data file", () => {
       const pid = hi === 0 ? `panel-${m.id}` : `panel-${hw.id}-${m.id}`;
       assert.ok(html.includes(`id="${pid}"`), pid);
       for (const run of Object.values(m.runs)) for (const r of Object.values(run)) {
-        for (const v of [r.decode, r.memory, r.seconds, r.prefill]) if (typeof v === "number") assert.ok(html.includes(`>${num(v)}<`), `${hw.id}/${m.name}: ${num(v)}`);
+        if (r.aborted && typeof r.memory === "number") {
+          const label = abortLabel(r) ?? "Stopped";
+          assert.ok(html.includes(`>${label} at ${num(r.memory)} GiB<`), `${hw.id}/${m.name}: ${label}`);
+        } else {
+          for (const v of [r.decode, r.memory, r.seconds, r.prefill]) {
+            if (typeof v === "number") assert.ok(html.includes(`>${num(v)}<`), `${hw.id}/${m.name}: ${num(v)}`);
+          }
+        }
       }
     }
   }
+  assert.match(html, /class="na" colSpan="3">Swap guard at 49\.2 GiB</i);
+  assert.match(html, /class="na" colSpan="3">Swap guard</i);
   assert.equal((html.match(/role="tabpanel"/g) ?? []).length, totalPanels);
   assert.equal((html.match(/role="tabpanel"[^>]*hidden/g) ?? []).length, totalPanels - machines.length);
 });
@@ -209,8 +219,8 @@ test("fullTable groups merged format variants and discloses M5 Max fallback stop
 test("DeepSeek Flash four-session 200K peak agrees with the README", () => {
   const model = models.find((entry) => entry.name === "DeepSeek-V4.1-Flash");
   assert.equal(model.scaling[4].vf.find((point) => point.ctx === "200K").memory, 208.7);
-  assert.match(model.scaling.note.summary, /Four 200K sessions peak at 208\.7 GiB with speculative drafting disabled/);
-  assert.ok(model.scaling.note.details.some((detail) => detail.includes("One session uses the native 3-layer DSpark drafter")));
+  assert.match(model.scaling.note.summary, /\b200K\b.*\b208\.7 GiB\b/);
+  assert.ok(model.scaling.note.details.some((detail) => detail.includes("native DSpark drafter") && detail.includes("Concurrent runs decode without drafting")));
   const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
   assert.match(readme, /^\| DeepSeek-V4\.1-Flash \| SafeTensors \| 200K \| 4 \| Vesperforge \|[^\n]+\| 208\.7 \|$/m);
 });

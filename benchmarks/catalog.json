@@ -1,0 +1,1177 @@
+{
+  "schemaVersion": 1,
+  "hero": {
+    "model": "qwen4",
+    "streams": 1
+  },
+  "engines": {
+    "vf": {
+      "name": "Vesperforge",
+      "self": true
+    },
+    "vf_gguf": {
+      "name": "Vesperforge",
+      "self": true,
+      "tone": "is-self-alt"
+    },
+    "vf_bf16": {
+      "name": "Vesperforge",
+      "self": true,
+      "tone": "is-self-alt"
+    },
+    "omlx": {
+      "name": "oMLX",
+      "version": "0.8.4 to 0.8.6rc1",
+      "tone": "tone-1"
+    },
+    "omlx_spec": {
+      "name": "oMLX Lightning",
+      "version": "0.8.5 to 0.8.6rc1",
+      "tone": "tone-2"
+    },
+    "inferd": {
+      "name": "inferd exact",
+      "family": "inferd",
+      "version": "0.7.0 to 0.7.3",
+      "tone": "tone-3"
+    },
+    "inferd_fast": {
+      "name": "inferd fast",
+      "family": "inferd",
+      "version": "0.7.0 to 0.7.3",
+      "tone": "tone-4"
+    },
+    "llama": {
+      "name": "llama.cpp",
+      "version": "b13019 to b13132",
+      "tone": "tone-4"
+    },
+    "vllm": {
+      "name": "vllm-metal",
+      "version": "0.34.0",
+      "tone": "tone-2"
+    },
+    "sglang": {
+      "name": "SGLang-MLX",
+      "tone": "tone-3"
+    },
+    "comfy": {
+      "name": "ComfyUI",
+      "tone": "tone-1"
+    },
+    "diffusers": {
+      "name": "Diffusers MPS",
+      "version": "0.43.0",
+      "tone": "tone-1"
+    },
+    "mflux": {
+      "name": "mflux",
+      "version": "0.24.0",
+      "tone": "tone-1"
+    },
+    "sdcpp": {
+      "name": "stable-diffusion.cpp",
+      "tone": "tone-2"
+    }
+  },
+  "catalogExtras": [
+    {
+      "name": "ERNIE-5.5-Flash-Preview",
+      "stripNames": [
+        "ERNIE-5.5-Flash-Preview"
+      ],
+      "kind": "Mixture of experts",
+      "inputs": "Text",
+      "weights": "SafeTensors",
+      "context": "200K to 1M tokens"
+    },
+    {
+      "name": "MiniMax-H3-Image",
+      "stripNames": [
+        "MiniMax-H3-Image"
+      ],
+      "kind": "Image generation",
+      "inputs": "Text to image",
+      "weights": "SafeTensors",
+      "context": "1024 × 1024"
+    },
+    {
+      "name": "Real-ESRGAN, Real-CUGAN",
+      "stripNames": [
+        "Real-ESRGAN",
+        "Real-CUGAN"
+      ],
+      "kind": "Super-resolution",
+      "inputs": "Image to image",
+      "weights": "SafeTensors, PyTorch",
+      "context": "2×, 3×, 4×"
+    }
+  ],
+  "machines": [
+    {
+      "id": "m5-ultra",
+      "name": "Mac Studio",
+      "chip": "Apple M5 Ultra",
+      "spec": "256 GB unified memory",
+      "readmeHost": "M5 Ultra (256 GiB)",
+      "memoryGiB": 256,
+      "abortGiB": 218,
+      "hwMatch": {
+        "chip": "Apple M5 Ultra",
+        "memoryGiB": 256,
+        "modelIdentifier": "Mac17,15"
+      },
+      "panels": [
+        {
+          "id": "qwen4",
+          "name": "Qwen4-35B-A3B",
+          "shortFamily": "Qwen4",
+          "modality": "text",
+          "kind": "Mixture of experts",
+          "inputs": "Text, images",
+          "weights": "SafeTensors, GGUF",
+          "context": "1M",
+          "contextNote": "Engineering sessions, 1,040,000 tokens at full context",
+          "checkpoint": "4-bit MLX SafeTensors",
+          "seriesCheckpoint": {
+            "vf_gguf": "ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M)",
+            "llama": "ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M)"
+          },
+          "seriesFormat": {
+            "vf": "SafeTensors",
+            "vf_gguf": "GGUF",
+            "omlx": "SafeTensors",
+            "omlx_spec": "SafeTensors",
+            "inferd": "SafeTensors",
+            "inferd_fast": "SafeTensors",
+            "llama": "GGUF"
+          },
+          "stops": [
+            "8K",
+            "32K",
+            "64K",
+            "128K",
+            "256K",
+            "512K",
+            "1M"
+          ],
+          "streamTargets": {
+            "1": "1M",
+            "4": "1M"
+          },
+          "seriesTargets": {
+            "vf_gguf": {
+              "1": "1M",
+              "4": "1M"
+            }
+          },
+          "methodologyNotes": [
+            "The latest SafeTensors sweep cuts shorter prompts at conversation turns and uses a fixed length at full context.",
+            "Earlier rival sweeps used fixed-length prompts at the shorter stops.",
+            "The SafeTensors checkpoint includes a speculative head. The chart uses the standard GGUF checkpoint without a speculative head.",
+            "llama.cpp uses unified KV where supported. inferd starts a fresh server for each measurement.",
+            "Dotted lines bridge unmeasured stops."
+          ],
+          "readme": {
+            "formatGroups": [
+              [
+                "vf",
+                "omlx",
+                "omlx_spec",
+                "inferd",
+                "inferd_fast"
+              ],
+              [
+                "vf_gguf",
+                "llama"
+              ]
+            ],
+            "readmeRuntime": {
+              "inferd": "`inferd 0.7.3` (`exact`, BF16 KV)",
+              "inferd_fast": "`inferd 0.7.3` (`fast`, 8-bit KV)",
+              "llama": "`llama.cpp b13132` (`-kvu`)",
+              "4:llama": "`llama.cpp b13019`"
+            },
+            "omitRows": {
+              "4": [
+                "inferd",
+                "inferd_fast"
+              ]
+            }
+          },
+          "docs": {
+            "seriesOrder": [
+              "vf",
+              "vf_gguf",
+              "omlx",
+              "omlx_spec",
+              "inferd",
+              "inferd_fast",
+              "llama"
+            ],
+            "omitCells": [
+              "4:1M:inferd",
+              "4:1M:inferd_fast"
+            ]
+          },
+          "seriesStops": {
+            "vf_gguf": {
+              "1": [
+                "8K",
+                "128K",
+                "1M"
+              ],
+              "4": [
+                "8K",
+                "128K",
+                "1M"
+              ]
+            }
+          }
+        },
+        {
+          "id": "flash",
+          "name": "Qwen3.8-Flash-Next",
+          "shortFamily": "Flash-Next",
+          "modality": "text",
+          "kind": "Mixture of experts",
+          "inputs": "Text, images",
+          "weights": "SafeTensors, GGUF",
+          "context": "1M",
+          "contextNote": "998,000-token engineering sessions",
+          "checkpoint": "4-bit MLX SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "8K",
+            "32K",
+            "64K",
+            "128K",
+            "256K",
+            "512K",
+            "1M"
+          ],
+          "streamTargets": {
+            "1": "1M",
+            "4": "1M"
+          },
+          "methodologyNotes": [
+            "Offline multi-turn engineering sessions use fixed input lengths.",
+            "The SafeTensors checkpoint includes a speculative head. Vesperforge can stream embedding tables from disk under memory pressure.",
+            "Dotted lines bridge unmeasured stops."
+          ],
+          "readme": {}
+        },
+        {
+          "id": "glm",
+          "name": "GLM-5.3-Flash",
+          "shortFamily": "GLM",
+          "modality": "text",
+          "kind": "Mixture of experts",
+          "inputs": "Text, images",
+          "weights": "SafeTensors, GGUF",
+          "context": "200K",
+          "contextNote": "8K to 200K engineering sessions",
+          "checkpoint": "4-bit MLX SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "8K",
+            "32K",
+            "64K",
+            "128K",
+            "200K"
+          ],
+          "streamTargets": {
+            "1": "200K",
+            "4": "200K"
+          },
+          "methodologyNotes": [
+            "Vesperforge and oMLX use the same SafeTensors checkpoint and natural conversation boundaries."
+          ],
+          "readme": {}
+        },
+        {
+          "id": "deepseek41",
+          "name": "DeepSeek-V4.1-Flash",
+          "shortFamily": "DeepSeek",
+          "modality": "text",
+          "kind": "Mixture of experts",
+          "inputs": "Text",
+          "weights": "SafeTensors",
+          "context": "200K",
+          "contextNote": "8K to 200K engineering sessions",
+          "checkpoint": "iQ-MLX 3.0 bpw SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "8K",
+            "32K",
+            "64K",
+            "128K",
+            "200K"
+          ],
+          "streamTargets": {
+            "1": "200K",
+            "4": "200K"
+          },
+          "methodologyNotes": [
+            "Prompts end at natural conversation boundaries.",
+            "Single-stream runs use the native DSpark drafter with bit-exact verification. Concurrent runs decode without drafting and measure the union of active decode windows.",
+            "oMLX did not serve this checkpoint."
+          ],
+          "readme": {
+            "active": {
+              "4:vf": "always"
+            }
+          }
+        },
+        {
+          "id": "ling32",
+          "name": "Ling-3.2-air",
+          "shortFamily": "Ling",
+          "modality": "text",
+          "kind": "Mixture of experts",
+          "inputs": "Text",
+          "weights": "SafeTensors",
+          "context": "1M",
+          "contextNote": "8K to 1M engineering sessions",
+          "checkpoint": "inclusionAI/Ling-3.2-air (FP8)",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "8K",
+            "200K",
+            "1M"
+          ],
+          "streamTargets": {
+            "1": "1M",
+            "4": "1M"
+          },
+          "methodologyNotes": [
+            "Longer transcripts are truncated at the prompt budget without repetition.",
+            "Single-stream runs use the checkpoint's native NextN speculative head."
+          ],
+          "readme": {
+            "readmeFormat": {
+              "vf": "SafeTensors (`FP8`)"
+            },
+            "active": {
+              "1:vf": "always",
+              "4:vf": "always"
+            }
+          }
+        },
+        {
+          "id": "inkling2",
+          "name": "Inkling-2-Mini",
+          "shortFamily": "Inkling",
+          "modality": "text",
+          "kind": "Looped mixture of experts",
+          "inputs": "Text",
+          "weights": "SafeTensors",
+          "context": "200K / 1M",
+          "contextNote": "8K to 1M engineering sessions",
+          "contextByStream": {
+            "1": "1M",
+            "4": "200K"
+          },
+          "checkpoint": "thinkingmachines/Inkling-2-Mini (NVFP4/MXFP8)",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "8K",
+            "200K",
+            "1M"
+          ],
+          "streamTargets": {
+            "1": "1M",
+            "4": "200K"
+          },
+          "methodologyNotes": [
+            "Shorter transcripts are concatenated before truncation to the prompt budget.",
+            "Single-stream runs use the native DSpark drafter. Concurrent runs decode without drafting."
+          ],
+          "readme": {
+            "readmeFormat": {
+              "vf": "SafeTensors (`NVFP4`/`MXFP8`)"
+            },
+            "active": {
+              "1:vf": "always",
+              "4:vf": "always"
+            }
+          }
+        },
+        {
+          "id": "q27",
+          "name": "Qwen3.8-27B",
+          "shortFamily": "Qwen",
+          "modality": "text",
+          "kind": "Dense",
+          "inputs": "Text, images",
+          "weights": "SafeTensors, GGUF",
+          "context": "200K",
+          "contextNote": "8K to 200K engineering sessions",
+          "checkpoint": "4-bit MLX SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "8K",
+            "32K",
+            "64K",
+            "128K",
+            "200K"
+          ],
+          "streamTargets": {
+            "1": "200K",
+            "4": "200K"
+          },
+          "methodologyNotes": [
+            "Vesperforge and oMLX use the same SafeTensors checkpoint. The prompts end at natural conversation boundaries.",
+            "The full table includes vllm-metal and SGLang-MLX."
+          ],
+          "readme": {
+            "active": {
+              "1:vf": "always"
+            },
+            "readmeRuntime": {
+              "vllm": "`vllm-metal 0.34.0`",
+              "sglang": "`SGLang-MLX`"
+            }
+          }
+        },
+        {
+          "id": "moss",
+          "name": "MOSS-Image",
+          "shortFamily": "MOSS",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": "SafeTensors, LoRA",
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 50 steps (CFG 3, Euler)",
+          "checkpoint": "MOSS-Image-SFT SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "All measured runs execute every layer on each denoising step.",
+            "Vesperforge uses native BF16 block projections, an FP32 residual trunk, the compact Diffusers VAE and staged unloading.",
+            "ComfyUI is shown in the full table, including the prior multi-image queue measurement."
+          ],
+          "readme": {
+            "readmeModel": "MOSS-Image, 50 steps",
+            "readmeRuntime": {
+              "mflux": "`mflux 0.24.0` (`BF16`)"
+            }
+          }
+        },
+        {
+          "id": "krea2",
+          "name": "Krea 2",
+          "shortFamily": "Krea 2",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": "SafeTensors, LoRA",
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 8 steps (Turbo, 8-bit vs BF16)",
+          "checkpoint": "Comfy-Org/Krea-2 Turbo (rotated 8-bit)",
+          "seriesCheckpoint": {
+            "vf_bf16": "Comfy-Org/Krea-2 Turbo (BF16)",
+            "mflux": "Krea 2 Turbo (8-bit)",
+            "sdcpp": "Krea 2 Turbo (8-bit)",
+            "diffusers": "Comfy-Org/Krea-2 Turbo (BF16)"
+          },
+          "seriesFormat": {
+            "vf": "8-bit",
+            "vf_bf16": "BF16",
+            "mflux": "8-bit",
+            "sdcpp": "8-bit",
+            "diffusers": "BF16"
+          },
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "seriesTargets": {
+            "vf_bf16": {
+              "1": "2048×2048"
+            }
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "Vesperforge runs the Turbo checkpoint in rotated weights and in full precision.",
+            "The stable-diffusion.cpp curve uses flash attention and CPU VAE offloading.",
+            "The full table includes Diffusers on MPS."
+          ],
+          "readme": {
+            "readmeModel": "Krea 2 Turbo, 8 steps"
+          }
+        },
+        {
+          "id": "anima-turbo",
+          "name": "Anima Turbo",
+          "shortFamily": "Anima Turbo",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": "SafeTensors, LoRA",
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 10 steps (CFG 1)",
+          "checkpoint": "Anima Turbo SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "Vesperforge uses tiled VAE decoding. stable-diffusion.cpp uses flash attention and CPU VAE offloading."
+          ],
+          "readme": {
+            "readmeModel": "Anima Turbo, 10 steps"
+          }
+        },
+        {
+          "id": "anima-base",
+          "name": "Anima Base",
+          "shortFamily": "Anima Base",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": "SafeTensors, LoRA",
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 30 steps (CFG 4)",
+          "checkpoint": "Anima Base SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "stable-diffusion.cpp uses flash attention and CPU VAE offloading."
+          ],
+          "readme": {
+            "readmeModel": "Anima Base, 30 steps"
+          }
+        }
+      ]
+    },
+    {
+      "id": "m5-max",
+      "name": "Mac Studio",
+      "chip": "Apple M5 Max",
+      "spec": "64 GB unified memory",
+      "readmeHost": "M5 Max (64 GiB)",
+      "memoryGiB": 64,
+      "abortGiB": 52,
+      "hwMatch": {
+        "chip": "Apple M5 Max",
+        "memoryGiB": 64,
+        "modelIdentifier": "Mac17,14"
+      },
+      "panels": [
+        {
+          "id": "qwen4",
+          "name": "Qwen4-35B-A3B",
+          "shortFamily": "Qwen4",
+          "modality": "text",
+          "kind": "Mixture of experts",
+          "inputs": "Text, images",
+          "weights": null,
+          "context": "128K / 256K",
+          "contextNote": "8K to 256K sessions on 64 GB unified memory",
+          "contextByStream": {
+            "1": "256K",
+            "4": "128K"
+          },
+          "checkpoint": "4-bit MLX SafeTensors",
+          "seriesCheckpoint": {
+            "vf_gguf": "ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M)"
+          },
+          "seriesFormat": {
+            "vf": "SafeTensors",
+            "vf_gguf": "GGUF",
+            "omlx": "SafeTensors",
+            "omlx_spec": "SafeTensors"
+          },
+          "stops": [
+            "8K",
+            "32K",
+            "128K",
+            "256K"
+          ],
+          "streamTargets": {
+            "1": "256K",
+            "4": "128K"
+          },
+          "seriesTargets": {
+            "vf_gguf": {
+              "1": "128K",
+              "4": "128K"
+            }
+          },
+          "methodologyNotes": [
+            "SafeTensors prompts use fixed input lengths. GGUF prompts end at natural conversation boundaries.",
+            "The SafeTensors checkpoint includes a speculative head. The standard GGUF checkpoint has no speculative head.",
+            "Vesperforge streams embedding tables from disk. Dotted lines bridge unmeasured stops."
+          ],
+          "readme": {
+            "formatGroups": [
+              [
+                "vf",
+                "omlx",
+                "omlx_spec",
+                "inferd",
+                "inferd_fast"
+              ],
+              [
+                "vf_gguf",
+                "llama"
+              ]
+            ]
+          },
+          "seriesStops": {
+            "vf_gguf": {
+              "1": [
+                "8K",
+                "128K"
+              ],
+              "4": [
+                "8K",
+                "128K"
+              ]
+            }
+          }
+        },
+        {
+          "id": "q27",
+          "name": "Qwen3.8-27B",
+          "shortFamily": "Qwen",
+          "modality": "text",
+          "kind": "Dense",
+          "inputs": "Text, images",
+          "weights": null,
+          "context": "64K / 200K",
+          "contextNote": "8K to 200K sessions on 64 GB unified memory",
+          "contextByStream": {
+            "1": "200K",
+            "4": "64K"
+          },
+          "checkpoint": "4-bit MLX SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "8K",
+            "64K",
+            "200K"
+          ],
+          "streamTargets": {
+            "1": "200K",
+            "4": "64K"
+          },
+          "methodologyNotes": [
+            "The benchmark uses the dense SafeTensors checkpoint."
+          ],
+          "readme": {
+            "readmeRuntime": {
+              "inferd": "`inferd 0.7.0` (`exact`)",
+              "inferd_fast": "`inferd 0.7.0` (`fast`)"
+            }
+          }
+        },
+        {
+          "id": "moss",
+          "name": "MOSS-Image",
+          "shortFamily": "MOSS",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 50 steps on 64 GB unified memory",
+          "checkpoint": "MOSS-Image-SFT SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "All measured runs execute every layer on each denoising step.",
+            "Vesperforge uses native BF16 block projections, an FP32 residual trunk, sequential guidance for large latent grids and staged unloading.",
+            "mflux keeps its text encoder resident."
+          ],
+          "readme": {
+            "readmeModel": "MOSS-Image, 50 steps",
+            "readmeRuntime": {
+              "mflux": "`mflux 0.24.0` (`BF16`)"
+            }
+          }
+        },
+        {
+          "id": "krea2",
+          "name": "Krea 2",
+          "shortFamily": "Krea 2",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 8 steps (Turbo) on 64 GB unified memory",
+          "checkpoint": "Comfy-Org/Krea-2 Turbo (rotated 8-bit)",
+          "seriesCheckpoint": {
+            "vf_bf16": "Comfy-Org/Krea-2 Turbo (BF16)",
+            "mflux": "Krea 2 Turbo (8-bit)",
+            "sdcpp": "Krea 2 Turbo (8-bit)"
+          },
+          "seriesFormat": {
+            "vf": "8-bit",
+            "vf_bf16": "BF16",
+            "mflux": "8-bit",
+            "sdcpp": "8-bit"
+          },
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "seriesTargets": {
+            "vf_bf16": {
+              "1": "2048×2048"
+            }
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "The benchmark uses the Turbo checkpoint. stable-diffusion.cpp uses flash attention."
+          ],
+          "readme": {
+            "readmeModel": "Krea 2 Turbo, 8 steps",
+            "omitRows": {
+              "1": [
+                "mflux"
+              ]
+            }
+          }
+        },
+        {
+          "id": "anima-turbo",
+          "name": "Anima Turbo",
+          "shortFamily": "Anima Turbo",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 10 steps (CFG 1) on 64 GB unified memory",
+          "checkpoint": "Anima Turbo SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "Vesperforge uses tiled VAE decoding. stable-diffusion.cpp uses flash attention and CPU VAE offloading."
+          ],
+          "readme": {
+            "readmeModel": "Anima Turbo, 10 steps",
+            "omitRows": {
+              "1": [
+                "mflux"
+              ]
+            }
+          }
+        },
+        {
+          "id": "anima-base",
+          "name": "Anima Base",
+          "shortFamily": "Anima Base",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 30 steps (CFG 4) on 64 GB unified memory",
+          "checkpoint": "Anima Base SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "stable-diffusion.cpp uses flash attention. The historical comparison also records CPU VAE offloading."
+          ],
+          "readme": {
+            "readmeModel": "Anima Base, 30 steps"
+          }
+        }
+      ]
+    },
+    {
+      "id": "m5-pro",
+      "name": "Mac mini",
+      "chip": "Apple M5 Pro",
+      "spec": "64 GB unified memory",
+      "readmeHost": "M5 Pro (64 GiB)",
+      "memoryGiB": 64,
+      "abortGiB": 52,
+      "hwMatch": {
+        "chip": "Apple M5 Pro",
+        "memoryGiB": 64
+      },
+      "panels": [
+        {
+          "id": "qwen4",
+          "name": "Qwen4-35B-A3B",
+          "shortFamily": "Qwen4",
+          "modality": "text",
+          "kind": "Mixture of experts",
+          "inputs": "Text, images",
+          "weights": null,
+          "context": "128K / 256K",
+          "contextNote": "8K to 256K sessions on 64 GB unified memory",
+          "contextByStream": {
+            "1": "256K",
+            "4": "128K"
+          },
+          "checkpoint": "4-bit MLX SafeTensors",
+          "seriesCheckpoint": {
+            "vf_gguf": "ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M)",
+            "llama": "ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M)"
+          },
+          "seriesFormat": {
+            "vf": "SafeTensors",
+            "vf_gguf": "GGUF",
+            "omlx": "SafeTensors",
+            "omlx_spec": "SafeTensors",
+            "llama": "GGUF"
+          },
+          "stops": [
+            "8K",
+            "32K",
+            "128K",
+            "256K"
+          ],
+          "streamTargets": {
+            "1": "256K",
+            "4": "128K"
+          },
+          "seriesTargets": {
+            "vf_gguf": {
+              "1": "256K",
+              "4": "128K"
+            }
+          },
+          "methodologyNotes": [
+            "The SafeTensors checkpoint includes a speculative head. The standard GGUF checkpoint has no speculative head.",
+            "llama.cpp uses unified KV. The full table shows the depths measured for each width."
+          ],
+          "readme": {
+            "formatGroups": [
+              [
+                "vf",
+                "omlx",
+                "omlx_spec",
+                "inferd",
+                "inferd_fast"
+              ],
+              [
+                "vf_gguf",
+                "llama"
+              ]
+            ],
+            "readmeFormat": {
+              "vf_gguf": "GGUF (`Q4_K_M`)",
+              "llama": "GGUF (`Q4_K_M`)"
+            },
+            "readmeRuntime": {
+              "omlx": "oMLX `0.8.6rc1`",
+              "omlx_spec": "oMLX Lightning `0.8.6rc1`",
+              "llama": "`llama.cpp b13132` (`-kvu`)"
+            }
+          }
+        },
+        {
+          "id": "q27",
+          "name": "Qwen3.8-27B",
+          "shortFamily": "Qwen",
+          "modality": "text",
+          "kind": "Dense",
+          "inputs": "Text, images",
+          "weights": null,
+          "context": "64K / 200K",
+          "contextNote": "8K to 200K sessions on 64 GB unified memory",
+          "contextByStream": {
+            "1": "200K",
+            "4": "64K"
+          },
+          "checkpoint": "4-bit MLX SafeTensors",
+          "seriesCheckpoint": {
+            "vf_gguf": "unsloth/Qwen3.8-27B-GGUF (Q4_0)",
+            "llama": "unsloth/Qwen3.8-27B-GGUF (Q4_0)"
+          },
+          "seriesFormat": {
+            "vf": "SafeTensors",
+            "vf_gguf": "GGUF",
+            "omlx": "SafeTensors",
+            "llama": "GGUF"
+          },
+          "stops": [
+            "8K",
+            "64K",
+            "200K"
+          ],
+          "streamTargets": {
+            "1": "200K",
+            "4": "64K"
+          },
+          "seriesTargets": {
+            "vf_gguf": {
+              "1": "200K",
+              "4": "64K"
+            }
+          },
+          "methodologyNotes": [
+            "Vesperforge and oMLX use the same SafeTensors checkpoint.",
+            "Vesperforge automatically uses the embedded speculative head in the Unsloth GGUF checkpoint. llama.cpp uses unified KV."
+          ],
+          "readme": {
+            "readmeFormat": {
+              "vf_gguf": "GGUF (`Q4_0`)"
+            },
+            "readmeRuntime": {
+              "omlx": "oMLX `0.8.5`"
+            },
+            "seriesOrder": [
+              "vf",
+              "omlx",
+              "vf_gguf",
+              "llama"
+            ],
+            "active": {
+              "4:vf": "always",
+              "4:vf_gguf": "always"
+            }
+          }
+        },
+        {
+          "id": "krea2",
+          "name": "Krea 2",
+          "shortFamily": "Krea 2",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 8 steps (Turbo) on 64 GB unified memory",
+          "checkpoint": "Comfy-Org/Krea-2 Turbo (rotated 8-bit)",
+          "seriesCheckpoint": {
+            "vf_bf16": "Comfy-Org/Krea-2 Turbo (BF16)",
+            "mflux": "Krea 2 Turbo (8-bit)",
+            "sdcpp": "Krea 2 Turbo (BF16)",
+            "mflux_bf16": "Krea 2 Turbo (BF16)"
+          },
+          "seriesFormat": {
+            "vf": "8-bit",
+            "vf_bf16": "BF16",
+            "mflux": "8-bit",
+            "sdcpp": "BF16",
+            "mflux_bf16": "BF16"
+          },
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "seriesTargets": {
+            "vf_bf16": {
+              "1": "2048×2048"
+            }
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "The mflux curve uses rotated weights. The full table also includes its full-precision run.",
+            "stable-diffusion.cpp uses flash attention with full-precision weights."
+          ],
+          "readme": {
+            "readmeModel": "Krea 2 Turbo, 8 steps",
+            "seriesOrder": [
+              "vf",
+              "vf_bf16",
+              "mflux",
+              "mflux_bf16",
+              "sdcpp"
+            ]
+          },
+          "seriesEngines": {
+            "mflux_bf16": "mflux"
+          }
+        },
+        {
+          "id": "anima-turbo",
+          "name": "Anima Turbo",
+          "shortFamily": "Anima Turbo",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 10 steps (CFG 1) on 64 GB unified memory",
+          "checkpoint": "Anima Turbo SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "Vesperforge uses tiled VAE decoding. stable-diffusion.cpp uses flash attention and CPU VAE offloading."
+          ],
+          "readme": {
+            "readmeModel": "Anima Turbo, 10 steps"
+          }
+        },
+        {
+          "id": "anima-base",
+          "name": "Anima Base",
+          "shortFamily": "Anima Base",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 30 steps (CFG 4) on 64 GB unified memory",
+          "checkpoint": "Anima Base SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "stable-diffusion.cpp uses flash attention and CPU VAE offloading."
+          ],
+          "readme": {
+            "readmeModel": "Anima Base, 30 steps"
+          }
+        },
+        {
+          "id": "moss",
+          "name": "MOSS-Image",
+          "shortFamily": "MOSS",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 1536², 50 steps on 64 GB unified memory",
+          "checkpoint": "MOSS-Image-SFT SafeTensors",
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536"
+          ],
+          "streamTargets": {
+            "1": "1536×1536"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "All measured runs execute every layer on each denoising step.",
+            "Vesperforge uses native BF16 block projections, an FP32 residual trunk, the compact Diffusers VAE and staged unloading.",
+            "mflux keeps its text encoder resident."
+          ],
+          "readme": {
+            "readmeModel": "MOSS-Image, 50 steps",
+            "readmeRuntime": {
+              "mflux": "`mflux 0.24.0` (`BF16`)"
+            }
+          },
+          "capExcludedStop": "2048×2048",
+          "capExcludedSeconds": 1200
+        }
+      ]
+    }
+  ]
+}

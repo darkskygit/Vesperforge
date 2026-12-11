@@ -1,0 +1,209 @@
+{
+  "schemaVersion": 1,
+  "machine": "m5-max",
+  "model": "krea2",
+  "series": {
+    "vf": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 3.5,
+              "memory": 14.1
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "768×768": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 7.8,
+              "memory": 14.4
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1024×1024": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 14.3,
+              "memory": 14.9
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1536×1536": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 40.8,
+              "memory": 17
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "2048×2048": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 96.7,
+              "memory": 20
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    },
+    "vf_bf16": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 8.1,
+              "memory": 24.9
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "768×768": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 13.6,
+              "memory": 25.1
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1024×1024": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 22.6,
+              "memory": 25.8
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1536×1536": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 54.3,
+              "memory": 27.7
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "2048×2048": {
+            "status": "ok",
+            "engineVersion": "0.0.19",
+            "metrics": {
+              "seconds": 114.5,
+              "memory": 30.6
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    },
+    "mflux": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "status": "ok",
+            "engineVersion": "0.24.0",
+            "metrics": {
+              "seconds": 13.2,
+              "memory": 33
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "768×768": {
+            "status": "ok",
+            "engineVersion": "0.24.0",
+            "metrics": {
+              "seconds": 19.7,
+              "memory": 40.4
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1024×1024": {
+            "status": "aborted",
+            "engineVersion": "0.24.0",
+            "abortReason": "swap_guard",
+            "memory": null,
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    },
+    "sdcpp": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "status": "ok",
+            "engineVersion": null,
+            "metrics": {
+              "seconds": 24.4,
+              "memory": 14
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "768×768": {
+            "status": "ok",
+            "engineVersion": null,
+            "metrics": {
+              "seconds": 54.4,
+              "memory": 14.1
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1024×1024": {
+            "status": "ok",
+            "engineVersion": null,
+            "metrics": {
+              "seconds": 99.8,
+              "memory": 14.2
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "machine": "m5-ultra",
+  "model": "inkling2",
+  "series": {
+    "vf": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "8K": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 2880.6,
+              "decode": 71.1,
+              "memory": 23.9,
+              "tg_active": 71.1,
+              "e2e": 4.5,
+              "ttft_min": 2.8,
+              "ttft_max": 2.8
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "200K": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 2548.6,
+              "decode": 54.8,
+              "memory": 30,
+              "tg_active": 54.8,
+              "e2e": 80.7,
+              "ttft_min": 78.4,
+              "ttft_max": 78.4
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1M": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 980.3,
+              "decode": 6.7,
+              "memory": 58.2,
+              "tg_active": 6.7,
+              "e2e": 1038.9,
+              "ttft_min": 1019.9,
+              "ttft_max": 1019.9
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        },
+        "4": {
+          "8K": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 4902.8,
+              "decode": 90.7,
+              "memory": 24.8,
+              "tg_active": 90.8,
+              "e2e": 12.1,
+              "ttft_min": 6.5,
+              "ttft_max": 6.5
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "200K": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 2804.1,
+              "decode": 51,
+              "memory": 47.5,
+              "tg_active": 51,
+              "e2e": 294.9,
+              "ttft_min": 284.9,
+              "ttft_max": 284.9
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    }
+  }
+}

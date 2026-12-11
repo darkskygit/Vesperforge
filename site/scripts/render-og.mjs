@@ -1,4 +1,4 @@
-// The brand images in public/, drawn from src/brand.js (the mark) and src/data/benchmarks.js (the
+// The brand images in public/, drawn from src/brand.js (the mark) and the canonical benchmark snapshots (the
 // figures) with the site's own tokens and fonts, in headless Chrome:
 //   public/og.png               1200 × 630 link preview (og:image, twitter:image)
 //   public/apple-touch-icon.png 180 × 180
@@ -9,7 +9,7 @@
 //   npm run og -- --mark=c --out=shots/c
 //   npm run og -- --og-theme=z --out=shots/z   # a candidate preview layout (OG_THEME in src/brand.js)
 //
-// Rerun after changing benchmarks.js or the mark: og.png carries the figures it was drawn from
+// Rerun after changing the benchmark snapshots or the mark. og.png carries the figures it was drawn from
 // (a PNG tEXt chunk) and scripts/check.mjs fails when they no longer match the data.
 // Needs Google Chrome installed (or CHROME_PATH); it never downloads a browser.
 import { writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -45,7 +45,7 @@ const svg = (id, cls) => `<svg class="${cls}" viewBox="0 0 32 32" aria-hidden="t
  * card keeps its edge on dark chat themes.
  */
 export function ogHtml(id = MARK, theme = OG_THEME) {
-  const r = ogReadouts();
+  const r = ogReadouts({ mark: id, ogTheme: theme });
   const cells = [
     { kicker: `${r.context} prefill`, value: r.prefill, unit: "tok/s, one session" },
     { kicker: `4×${r.context} decode`, value: r.fourDecode, unit: "tok/s, 35B MoE" },
@@ -197,7 +197,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     { html: touchHtml(id), width: 180, height: 180 },
   ]);
   // The stamp names the mark and layout it was drawn with, so a candidate never passes for the shipped one.
-  const key = ogReadouts().key.replace(/^mark=\w+;og=\w+/, `mark=${id};og=${theme}`);
+  const key = ogReadouts({ mark: id, ogTheme: theme }).key;
   writeFileSync(join(outDir, "og.png"), stamp(og, OG_KEYWORD, key));
   writeFileSync(join(outDir, "apple-touch-icon.png"), touch);
   writeFileSync(join(outDir, "favicon.svg"), faviconSvg(id));

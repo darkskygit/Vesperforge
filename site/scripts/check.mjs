@@ -139,7 +139,7 @@ for (const [p, w, h] of [["dist/og.png", 1200, 630], ["dist/apple-touch-icon.png
   if (!img || img.width !== w || img.height !== h) fail(`${p}: not a ${w} × ${h} PNG`);
   else if (img.bytes > 600 * 1024) fail(`${p}: ${(img.bytes / 1024).toFixed(0)} KB, over the 600 KB some apps fetch`);
 }
-// og.png prints figures from benchmarks.js: it must have been drawn from the data as it is now.
+// og.png prints figures from the benchmark snapshots: it must have been drawn from the data as it is now.
 const og = existsSync(join(root, "dist/og.png")) && png("dist/og.png");
 if (og && og.text["vesperforge:og"] !== ogReadouts().key) fail(`dist/og.png was drawn from other figures, another mark or another preview layout (run npm run og):\n  png:  ${og.text["vesperforge:og"]}\n  data: ${ogReadouts().key}`);
 if (!existsSync(join(root, "dist/favicon.svg"))) fail("dist/favicon.svg is missing");
@@ -165,6 +165,11 @@ if (/\sstyle\s*=/.test(css)) fail("dist css: unexpected");
 if (/data:(?:font\/|application\/(?:font|x-font))/i.test(css)) fail("dist css: embedded font data");
 
 // ---------------------------------------------------------------- open-source hygiene
+const browserOnly = /["'`]node:[a-z][\w/.-]*["'`]|readFileSync|\/Users\/|provenance|tarballSha256|binarySha256|cellDigest/i;
+for (const file of files("dist/assets")) {
+  if (file.endsWith(".js") && browserOnly.test(read(file))) fail(`${file}: includes server-only benchmark data or APIs`);
+}
+
 // Nothing local leaks into what ships: no home directories, private addresses or email addresses.
 // Maintainers can add their own patterns without committing them: SITE_DENY="one,two" (regexes).
 const LEAKS = [/\/(Users|home)\/[\w.-]+/, /\b(10\.\d+|192\.168)\.\d+\.\d+\b/, /[\w.+-]+@[\w-]+\.[a-z]{2,}\b/i];

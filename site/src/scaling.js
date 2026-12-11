@@ -166,6 +166,11 @@ export function toneClass(id) {
 export const timeoutText = (t) =>
   typeof t === "number" && Number.isFinite(t) ? `timeout (${t.toLocaleString("en-US")} s)` : "timeout";
 
+export const abortLabel = (point) => ({
+  swap_guard: "Swap guard",
+  engine_error: "Engine error",
+})[point.abortReason];
+
 export const isFinished = (p) => Boolean(p && !p.aborted && !p.stalled && !p.timeout);
 
 /** The stop a panel opens on: configured `defaultStop` if finished, else last stop where `vf` ran in all available streams. */

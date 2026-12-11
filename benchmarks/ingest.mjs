@@ -1,0 +1,122 @@
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import { join } from "node:path";
+import { defaultRepoRoot, engineFor, isCurve, isMain, loadBenchmarkStore, readJson, resultFile, seriesStops } from "./project.mjs";
+import { planDocs } from "./sync-docs.mjs";
+import { replaceFiles, withRepositoryLock } from "./storage.mjs";
+import { checkPublicData, compareVersions, validateCell, validateShape, validateSnapshot } from "./verify.mjs";
+
+function receiptCell(receipt, input) {
+  const { series, streams, stop, swapDeltaMib, benchGuardOk, wallSeconds, measuredAt, cellDigest, ...result } = input;
+  return {
+    ...result,
+    engineVersion: receipt.releaseTag.slice(1),
+    provenance: {
+      source: "measured",
+      releaseTag: receipt.releaseTag,
+      tarballSha256: receipt.tarballSha256,
+      binarySha256: receipt.binarySha256,
+      swapDeltaMib, benchGuardOk, wallSeconds, measuredAt, cellDigest,
+    },
+  };
+}
+
+function checkReplacement(current, next, expectedPrev, force, route) {
+  const digest = current?.provenance.cellDigest;
+  if (isDeepStrictEqual(current, next)) return false;
+  if (digest === next.provenance.cellDigest) throw new Error(route + " reuses a digest for different evidence");
+  if (expectedPrev !== undefined && digest !== expectedPrev) throw new Error(route + " changed since the expected digest");
+  if (!current || force) return true;
+  const order = compareVersions(next.engineVersion, current.engineVersion);
+  if (order < 0) throw new Error(route + " would downgrade v" + current.engineVersion + " to v" + next.engineVersion);
+  if (order === 0 && current.provenance.source === "measured" && expectedPrev === undefined) throw new Error(route + " already has different evidence for this release");
+  return true;
+}
+
+function orderStops(panel, points) {
+  return Object.fromEntries(panel.stops.filter((stop) => Object.hasOwn(points, stop)).map((stop) => [stop, points[stop]]));
+}
+
+export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedPrev, force = false, syncDocs = false } = {}) {
+  checkPublicData(receipt, "receipt");
+  validateShape(receipt, "receipt", "receipt");
+  if (expectedPrev !== undefined) {
+    validateShape(expectedPrev, "hash", "expected previous digest");
+    if (receipt.cells.length !== 1) throw new Error("An expected digest requires a single receipt cell");
+  }
+  return withRepositoryLock(root, () => {
+    const catalog = readJson(join(root, "benchmarks", "catalog.json"));
+    checkPublicData(catalog, "catalog.json");
+    validateShape(catalog, "catalog", "catalog.json");
+    const machine = catalog.machines.find((entry) => entry.id === receipt.machine);
+    const panel = machine?.panels.find((entry) => entry.id === receipt.model);
+    const engine = panel && engineFor(panel, catalog.engines, receipt.series);
+    const targets = receipt.series === "vf" ? panel?.streamTargets : panel?.seriesTargets?.[receipt.series];
+    if (!machine || !panel || !engine?.self || !targets) {
+      throw new Error("Receipt must name a Vesperforge series supported by the panel");
+    }
+
+    const file = resultFile(root, machine.id, panel.id);
+    const snapshot = readJson(file);
+    validateSnapshot(snapshot, machine, panel, catalog.engines);
+    const series = snapshot.series[receipt.series] ?? { display: "curve_and_table", streams: {} };
+    const routes = new Set();
+    let updated = 0;
+    for (const input of receipt.cells) {
+      const width = String(input.streams);
+      const route = [receipt.series, width, input.stop].join(":");
+      if (input.series !== undefined && input.series !== receipt.series) throw new Error(route + " names another series");
+      if (routes.has(route)) throw new Error(route + " occurs more than once in the receipt");
+      routes.add(route);
+      const current = series.streams[width]?.[input.stop];
+      const eligible = isCurve(series, width) ? seriesStops(panel, receipt.series, width).includes(input.stop)
+        : current && panel.stops.includes(input.stop);
+      if (!eligible) {
+        throw new Error(route + " falls outside the series targets");
+      }
+      const next = receiptCell(receipt, input);
+      validateCell(next, machine, panel, engine, route);
+      if (checkReplacement(current, next, expectedPrev, force, route)) {
+        const points = series.streams[width] ?? {};
+        points[input.stop] = next;
+        series.streams[width] = orderStops(panel, points);
+        updated++;
+      }
+    }
+
+    if (updated) {
+      const rivals = Object.entries(snapshot.series).filter(([id]) => !engineFor(panel, catalog.engines, id).self);
+      const own = { ...Object.fromEntries(Object.entries(snapshot.series).filter(([id]) => engineFor(panel, catalog.engines, id).self)),
+        [receipt.series]: series };
+      snapshot.series = { ...own, ...Object.fromEntries(rivals) };
+      validateSnapshot(snapshot, machine, panel, catalog.engines);
+    }
+    const files = [];
+    if (syncDocs) {
+      const store = loadBenchmarkStore(root, catalog);
+      store.results.set(machine.id + "/" + panel.id, snapshot);
+      files.push(...planDocs(root, store));
+    }
+    if (updated) files.unshift([file, JSON.stringify(snapshot, null, 2) + "\n"]);
+    replaceFiles(files);
+    return updated;
+  });
+}
+
+if (isMain(import.meta.url)) {
+  try {
+    const { values, positionals } = parseArgs({
+      allowPositionals: true,
+      options: { "expected-prev": { type: "string" }, force: { type: "boolean" }, "sync-docs": { type: "boolean" } },
+    });
+    if (positionals.length !== 1) {
+      throw new Error("Usage: node benchmarks/ingest.mjs <receipt.json> [--expected-prev <cellDigest>] [--force] [--sync-docs]");
+    }
+    const updated = await ingestReceipt(readJson(positionals[0]), {
+      expectedPrev: values["expected-prev"], force: values.force, syncDocs: values["sync-docs"],
+    });
+    console.log("Updated " + updated + " benchmark cells");
+  } catch (error) {
+    process.exitCode = 1;
+    console.error(error.message);
+  }
+}

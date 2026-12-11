@@ -1,0 +1,193 @@
+{
+  "schemaVersion": 1,
+  "machine": "m5-ultra",
+  "model": "anima-turbo",
+  "series": {
+    "vf": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "seconds": 0.8,
+              "memory": 5
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "768×768": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "seconds": 1.7,
+              "memory": 5
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1024×1024": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "seconds": 2.7,
+              "memory": 5
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1536×1536": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "seconds": 7.1,
+              "memory": 5.2
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "2048×2048": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "seconds": 15.6,
+              "memory": 6
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    },
+    "mflux": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "status": "ok",
+            "engineVersion": "0.24.0",
+            "metrics": {
+              "seconds": 2.8,
+              "memory": 24.3
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "768×768": {
+            "status": "ok",
+            "engineVersion": "0.24.0",
+            "metrics": {
+              "seconds": 4.3,
+              "memory": 31.6
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1024×1024": {
+            "status": "ok",
+            "engineVersion": "0.24.0",
+            "metrics": {
+              "seconds": 5.6,
+              "memory": 50.3
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1536×1536": {
+            "status": "ok",
+            "engineVersion": "0.24.0",
+            "metrics": {
+              "seconds": 10.7,
+              "memory": 80
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "2048×2048": {
+            "status": "ok",
+            "engineVersion": "0.24.0",
+            "metrics": {
+              "seconds": 20.9,
+              "memory": 142.6
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    },
+    "sdcpp": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "status": "ok",
+            "engineVersion": null,
+            "metrics": {
+              "seconds": 39.3,
+              "memory": 4.7
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "768×768": {
+            "status": "ok",
+            "engineVersion": null,
+            "metrics": {
+              "seconds": 27.2,
+              "memory": 5.1
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1024×1024": {
+            "status": "ok",
+            "engineVersion": null,
+            "metrics": {
+              "seconds": 43.8,
+              "memory": 8.3
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1536×1536": {
+            "status": "ok",
+            "engineVersion": null,
+            "metrics": {
+              "seconds": 229.8,
+              "memory": 5.2
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "2048×2048": {
+            "status": "ok",
+            "engineVersion": null,
+            "metrics": {
+              "seconds": 438.8,
+              "memory": 5.6
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,6 +1,6 @@
 import { engines } from "../data/index.js";
 import { num } from "../format.js";
-import { defaultHardware, formatMetricCell, isFinished, isSelf, metricOf, metricsForScaling, pointVersion, seriesIds, seriesLabel, streamTitle, timeoutText, toneClass } from "../scaling.js";
+import { abortLabel, defaultHardware, formatMetricCell, isFinished, isSelf, metricOf, metricsForScaling, pointVersion, seriesIds, seriesLabel, streamTitle, timeoutText, toneClass } from "../scaling.js";
 import { LeadTag } from "./Bar.jsx";
 
 function ReadoutFigure({ tone, variant, name, text, unit = "", status }) {
@@ -16,8 +16,11 @@ function RivalFigure({ id, point, metric, hw, model }) {
   const kind = { tone: toneClass(id), variant: isSelf(id) ? "is-self-alt" : "", name: seriesLabel(model, id) };
   if (!point) return <ReadoutFigure {...kind} text="—" status="is-untested" />;
   if (point.aborted) {
+    const label = abortLabel(point);
+    const hasMemory = point.memory != null || !label;
     const memory = point.memory == null ? `>${hw.abortGiB}` : `${num(point.memory)} stopped`;
-    return <ReadoutFigure {...kind} text={metric.key === "memory" ? memory : "Stopped"} unit={metric.key === "memory" ? metric.unit : ""} status="is-stopped" />;
+    const showMemory = metric.key === "memory" && hasMemory;
+    return <ReadoutFigure {...kind} text={showMemory ? memory : label ?? "Stopped"} unit={showMemory ? metric.unit : ""} status="is-stopped" />;
   }
   if (point.stalled || point.timeout) {
     const hasMemory = metric.key === "memory" && point.memory != null;

@@ -20,10 +20,11 @@ The dev server rebuilds the static pages on source changes. Refresh the browser 
 
 ## Numbers
 
-Every figure on the page is in `src/data/benchmarks.js`. The React components and link preview
-generator read it through `src/data/index.js`. The build renders the hero readout, the memory map,
+The site reads the canonical [benchmark data](../benchmarks/) through `src/data/index.js`.
+The site and link preview share the benchmark view. The browser build omits receipt evidence.
+The build renders the hero readout, the memory map,
 all benchmark panels and the full table so the page paints complete without script.
-The leads (`+42%`, `2.9×`) are computed from the values; change a value and rebuild.
+The leads (`+42%`, `2.9×`) are computed from the values; ingest the measurements and rebuild.
 
 A `machines` array holds each hardware profile (256 GB M5 Ultra, 64 GB M5 Max and 64 GB M5 Pro) with its own
 unified memory ceiling, safety guard and model list. The benchmark panel switches between machines
@@ -67,14 +68,14 @@ the one the header and footer render at build time (`src/components/Brand.jsx`).
 
 `npm run og` draws `public/og.png` (1200 × 630, `og:image` and `twitter:image`),
 `public/apple-touch-icon.png` (180 × 180) and `public/favicon.svg` from that mark, the tokens and
-the site's fonts, with the hero figures from `src/data/benchmarks.js`. The mark, the name, a short
+the site's fonts, with the hero figures from the benchmark view. The mark, the name, a short
 line and one plate of three figures sit in a single block under 600 px wide in the middle, so chat
 apps that crop the preview to a centered square (often shown at 108 px) keep all of it, and the
 ground is never near-black, so the card keeps its edge on dark chat themes. `OG_THEME` in
 `src/brand.js` picks the layout (`x` anodized silver, `y` white spec card on silver, `z` cobalt);
 `npm run og -- --og-theme=z --out=shots/z` or `npm run og -- --mark=b --out=shots/b` draws a
 candidate elsewhere. og.png carries the figures it was drawn from; `npm run check` fails when
-`benchmarks.js` or `MARK` changes without a redraw.
+the benchmark figures, `MARK` or `OG_THEME` change without a redraw.
 
 ## Worker
 
@@ -89,7 +90,7 @@ and `www.vesperforge.dev` as custom domains.
 `scripts/check.mjs` fails on: a `style=` attribute, `<style>` or inline script in `dist`, a middle
 dot joining text, a link or load to anywhere but the repository and the site, a `$` prompt or markup
 inside a copied `<code>`, build-from-source instructions on the page, implementation jargon in the
-page copy, local path or address leaks in shipped files, a color literal outside `src/tokens.css`,
+page copy, local paths, addresses or receipt evidence in shipped files, a color literal outside `src/tokens.css`,
 a font weight other than 400 or 500, an animation or a transition outside the reduced-motion gate,
 a CSP, `/healthz`, redirect, `wrangler.jsonc` or 404 that differs from the above, and a missing or
 stale `og:image`, `twitter:image`, touch icon or favicon.

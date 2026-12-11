@@ -1,0 +1,500 @@
+{
+  "schemaVersion": 1,
+  "machine": "m5-ultra",
+  "model": "q27",
+  "series": {
+    "vf": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "8K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 1783.2,
+              "decode": 69.7,
+              "memory": 18.5,
+              "tg_active": 69.7,
+              "e2e": 5.8,
+              "ttft_min": 4,
+              "ttft_max": 4
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 7.73,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "56427a393e436d8ff5dad991289ca73ed0652dd131ee426395b96b746c5a58c8"
+            }
+          },
+          "32K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 1577.2,
+              "decode": 67.6,
+              "memory": 21.7,
+              "tg_active": 67.6,
+              "e2e": 22.6,
+              "ttft_min": 20.8,
+              "ttft_max": 20.8
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 24.34,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "a5f6c72aaa6490de693c751e3608dcc046da254cd073e1cf1d2158d49205a2fd"
+            }
+          },
+          "64K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 1364.2,
+              "decode": 65.4,
+              "memory": 24.3,
+              "tg_active": 65.4,
+              "e2e": 49.6,
+              "ttft_min": 47.6,
+              "ttft_max": 47.6
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 51.28,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "e9fd0946f3426ab1dc01621319a00cecce35cca020a936adc5adca8e2882006e"
+            }
+          },
+          "128K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 1063.1,
+              "decode": 54.6,
+              "memory": 28.7,
+              "tg_active": 54.6,
+              "e2e": 126.4,
+              "ttft_min": 124.1,
+              "ttft_max": 124.1
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 128.12,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "3d9f76c26c1079ec54514aa0348a9afe951c35099e8005624a6c52a0f3335d1f"
+            }
+          },
+          "200K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 867.9,
+              "decode": 46.8,
+              "memory": 33.1,
+              "tg_active": 46.8,
+              "e2e": 233.6,
+              "ttft_min": 230.9,
+              "ttft_max": 230.9
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 235.35,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "ce387ae7d118936772f80bc57978192b793d0c393aee0c311041ad65c6ee0cb3"
+            }
+          }
+        },
+        "4": {
+          "8K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 1772.7,
+              "decode": 150.1,
+              "memory": 22.8,
+              "tg_active": 150.2,
+              "e2e": 21.4,
+              "ttft_min": 18.1,
+              "ttft_max": 18.1
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 24.06,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "a29aae252a6c0cce5313b1ed80724f63291345f2233b5fc7bf75d809703d42aa"
+            }
+          },
+          "32K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 1570,
+              "decode": 127.1,
+              "memory": 29.3,
+              "tg_active": 128,
+              "e2e": 88.3,
+              "ttft_min": 84.3,
+              "ttft_max": 84.3
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 90.09,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "1b9258853c54f393f2920efd34aa890f0d29e4b45ae9b4c744b85daf39524bc0"
+            }
+          },
+          "64K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 1358.2,
+              "decode": 121.4,
+              "memory": 37.6,
+              "tg_active": 121.9,
+              "e2e": 197.2,
+              "ttft_min": 193,
+              "ttft_max": 193
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 198.99,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "6903bb4a2d9de5c624eb555d6f35579bc940407831adcea133a7780886f42218"
+            }
+          },
+          "128K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 1060.6,
+              "decode": 91,
+              "memory": 54.6,
+              "tg_active": 91.7,
+              "e2e": 500.4,
+              "ttft_min": 494.8,
+              "ttft_max": 494.8
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 502.19,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "ac48d099809c31683def463f2e263f530dd10d208ff9e3540131c745d2e27a2e"
+            }
+          },
+          "200K": {
+            "status": "ok",
+            "metrics": {
+              "prefill": 835.3,
+              "decode": 71.4,
+              "memory": 75.4,
+              "tg_active": 71.9,
+              "e2e": 1019.8,
+              "ttft_min": 1012.7,
+              "ttft_max": 1012.7
+            },
+            "engineVersion": "0.0.35",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "e1163be81eee0af9e1da24c7c8906a511ffe6eb2840eed0eb274cbc4e96cac3b",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 1021.55,
+              "measuredAt": "2026-12-11T22:11:50Z",
+              "cellDigest": "3382f9a934ea774727a98c0c0a802bd8d27b8c4f8fe89e8ea6d12b3e30f0d139"
+            }
+          }
+        }
+      }
+    },
+    "omlx": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "8K": {
+            "status": "ok",
+            "engineVersion": "0.8.5",
+            "metrics": {
+              "prefill": 1624.8,
+              "decode": 45,
+              "memory": 20.2,
+              "tg_active": 45,
+              "e2e": 7.2,
+              "ttft_min": 4.3,
+              "ttft_max": 4.3
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "32K": {
+            "status": "ok",
+            "engineVersion": "0.8.5",
+            "metrics": {
+              "prefill": 1495.2,
+              "decode": 40.9,
+              "memory": 21.7,
+              "tg_active": 40.9,
+              "e2e": 25,
+              "ttft_min": 21.9,
+              "ttft_max": 21.9
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "64K": {
+            "status": "ok",
+            "engineVersion": "0.8.5",
+            "metrics": {
+              "prefill": 1299.9,
+              "decode": 37.4,
+              "memory": 23.6,
+              "tg_active": 37.4,
+              "e2e": 53.4,
+              "ttft_min": 50,
+              "ttft_max": 50
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "128K": {
+            "status": "ok",
+            "engineVersion": "0.8.5",
+            "metrics": {
+              "prefill": 1014.3,
+              "decode": 32.1,
+              "memory": 27.8,
+              "tg_active": 32.1,
+              "e2e": 134,
+              "ttft_min": 130,
+              "ttft_max": 130
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "200K": {
+            "status": "ok",
+            "engineVersion": "0.8.4",
+            "metrics": {
+              "prefill": 862,
+              "decode": 26.6,
+              "memory": 34,
+              "tg_active": 26.6,
+              "e2e": 237.3,
+              "ttft_min": 232.5,
+              "ttft_max": 232.5
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        },
+        "4": {
+          "8K": {
+            "status": "ok",
+            "engineVersion": "0.8.5",
+            "metrics": {
+              "prefill": 1446.4,
+              "decode": 49.8,
+              "memory": 23.5,
+              "tg_active": 86.3,
+              "e2e": 26.1,
+              "ttft_min": 15.9,
+              "ttft_max": 22.1
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "32K": {
+            "status": "ok",
+            "engineVersion": "0.8.5",
+            "metrics": {
+              "prefill": 1426.9,
+              "decode": 35.6,
+              "memory": 32.1,
+              "tg_active": 68.5,
+              "e2e": 97.4,
+              "ttft_min": 83.1,
+              "ttft_max": 92.8
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "64K": {
+            "status": "ok",
+            "engineVersion": "0.8.5",
+            "metrics": {
+              "prefill": 1263.7,
+              "decode": 30.5,
+              "memory": 42.6,
+              "tg_active": 56.7,
+              "e2e": 213.1,
+              "ttft_min": 196.4,
+              "ttft_max": 207.5
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "128K": {
+            "status": "ok",
+            "engineVersion": "0.8.5",
+            "metrics": {
+              "prefill": 1004,
+              "decode": 24.2,
+              "memory": 69.7,
+              "tg_active": 41.4,
+              "e2e": 531.4,
+              "ttft_min": 510.4,
+              "ttft_max": 522.7
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "200K": {
+            "status": "ok",
+            "engineVersion": "0.8.4",
+            "metrics": {
+              "prefill": 833.1,
+              "decode": 5.2,
+              "memory": 105.6,
+              "tg_active": 21.9,
+              "e2e": 1028.8,
+              "ttft_min": 931.2,
+              "ttft_max": 1015.3
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    },
+    "vllm": {
+      "display": "table_only",
+      "streams": {
+        "1": {
+          "200K": {
+            "status": "ok",
+            "engineVersion": "0.34.0",
+            "metrics": {
+              "prefill": 646.5,
+              "decode": 27.4,
+              "memory": 71.7,
+              "tg_active": 27.4,
+              "e2e": 314.6,
+              "ttft_min": 310,
+              "ttft_max": 310
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        },
+        "4": {
+          "200K": {
+            "status": "ok",
+            "engineVersion": "0.34.0",
+            "metrics": {
+              "prefill": 548.1,
+              "decode": 0.4,
+              "memory": 97.8,
+              "tg_active": 1.6,
+              "e2e": 1548.7,
+              "ttft_min": 397.5,
+              "ttft_max": 1543.5
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    },
+    "sglang": {
+      "display": "table_only",
+      "streams": {
+        "1": {
+          "200K": {
+            "status": "ok",
+            "engineVersion": null,
+            "metrics": {
+              "prefill": 815.5,
+              "decode": 29.4,
+              "memory": 58.1,
+              "tg_active": 29.4,
+              "e2e": 250.1,
+              "ttft_min": 245.7,
+              "ttft_max": 245.7
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        },
+        "4": {
+          "200K": {
+            "status": "aborted",
+            "engineVersion": null,
+            "abortReason": "memory_guard",
+            "memory": null,
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    }
+  }
+}

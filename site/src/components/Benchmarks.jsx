@@ -1,7 +1,7 @@
 import { memo, useState } from "react";
 import { engines, machines } from "../data/index.js";
 import { num } from "../format.js";
-import { isSelf, modelVersionSpan, seriesCheckpoint, seriesLabel, timeoutText } from "../scaling.js";
+import { abortLabel, isSelf, modelVersionSpan, seriesCheckpoint, seriesLabel, timeoutText } from "../scaling.js";
 import { Bar, LeadTag } from "./Bar.jsx";
 import { ChoiceButton } from "./ChoiceButton.jsx";
 import { ScalePanel } from "./ScalingChart.jsx";
@@ -35,9 +35,9 @@ function BarRow({ model, id, metric, hw, max, reading }) {
   let value = reading[metric.key];
   let label;
   if (halted) {
-    value = memory ? reading.memory ?? (reading.aborted ? hw.abortGiB : null) : null;
+    value = memory ? reading.memory ?? (reading.aborted && !abortLabel(reading) ? hw.abortGiB : null) : null;
     if (value != null) label = reading.memory == null ? `>${hw.abortGiB}` : num(value);
-    else label = reading.aborted ? "Stopped" : (reading.stalled ? "Stalled" : timeoutText(reading.timeout));
+    else label = reading.aborted ? abortLabel(reading) ?? "Stopped" : (reading.stalled ? "Stalled" : timeoutText(reading.timeout));
   } else {
     label = num(value);
   }
@@ -77,7 +77,8 @@ function Metric({ model, metric, hw }) {
 }
 
 function BarMetrics({ model, hw }) {
-  const aborted = Object.values(model.runs).some((run) => Object.values(run).some((result) => result.aborted));
+  const hitMemoryGuard = Object.values(model.runs).some((run) => Object.values(run).some((result) =>
+    result.aborted && !abortLabel(result)));
   return (
     <>
       <div className="metrics">
@@ -86,7 +87,7 @@ function BarMetrics({ model, hw }) {
         ))}
       </div>
       {model.note && <p className="panel-note">{model.note}</p>}
-      {aborted && <p className="panel-note"><span className="note-swatch" aria-hidden="true"></span>{`Stopped: the runtime passed ${hw.abortGiB} GiB of memory and was halted before it could finish.`}</p>}
+      {hitMemoryGuard && <p className="panel-note"><span className="note-swatch" aria-hidden="true"></span>{`Stopped: the runtime passed ${hw.abortGiB} GiB of memory and was halted before it could finish.`}</p>}
     </>
   );
 }

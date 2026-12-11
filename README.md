@@ -8,17 +8,18 @@ generation and super-resolution natively on Apple unified memory. One
 `vesperforge-serve` OpenAI-compatible daemon on your `PATH`, with no Python
 interpreter or virtual environment.
 
-On a single 256 GB Mac Studio, Vesperforge prefills 1M-token prompts at over
-`6,900 tok/s`, delivers up to `8.3×` higher four-stream `200K`-token union-window
-decode throughput than [oMLX](https://github.com/jundot/omlx), and stays tens of
-gigabytes inside unified memory where other runtimes abort. Built on
-[Apple MLX](https://github.com/ml-explore/mlx) with select Metal kernels adapted
+<!-- benchmarks:hero -->
+On a single 256 GB Mac Studio, Vesperforge runs Qwen4-35B-A3B at 1M context.
+It prefills at `6,859 tok/s` and decodes at `264.1 tok/s` in one session.
+Four 1M-token sessions reach `357.2 tok/s`, `30.3×` the throughput of [oMLX Lightning](https://github.com/jundot/omlx).
+Built on [Apple MLX](https://github.com/ml-explore/mlx) with select Metal kernels adapted
 from [oMLX](https://github.com/jundot/omlx) (see [THIRD_PARTY.md](THIRD_PARTY.md)),
 Vesperforge runs bit-exact fused kernels by default (`--precision auto`), with
 a small set of verified fast paths documented under
 [Precision and fallback](#precision-and-fallback) and
 [`docs/benchmarks.md`](docs/benchmarks.md). Pass `--precision exact` to enforce
 canonical reference arithmetic everywhere.
+<!-- /benchmarks:hero -->
 
 ## Why Vesperforge
 
@@ -146,22 +147,24 @@ layouts match. Pass `--quant-cache DIR` (or `quant_cache_dir` in
 ## Performance
 
 Primary text tables below report **Offline CLI Microbench** runs (`vesperforge
---streams W`) against HTTP/CLI baselines on the same checkpoints and greedy
-settings (`oMLX` `0.8.6rc1` on M5 Ultra `1M` and M5 Pro `Qwen4-35B-A3B`,
-`0.8.5` on M5 Max and M5 Pro `Qwen3.8-27B`, `0.8.4` at `200K`, `oMLX Lightning`
+--streams W`) alongside HTTP and CLI baselines. Text runs use greedy
+decoding and share checkpoints where supported. The baselines include
+`oMLX` (`0.8.6rc1` on M5 Ultra `1M` and M5 Pro `Qwen4-35B-A3B`,
+`0.8.5` on M5 Max and M5 Pro `Qwen3.8-27B`, `0.8.4` at `200K`), `oMLX Lightning`
 `0.8.6rc1` on M5 Ultra and M5 Pro / `0.8.5` on M5 Max, `inferd 0.7.3` on M5
 Ultra / `0.7.0` on M5 Max, `llama.cpp` `b13132` with `-kvu` unified KV on M5
 Ultra and M5 Pro / `b13019` `1M W=4` stall, `vllm-metal 0.34.0`, `SGLang-MLX`
-and ComfyUI).
-`GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, `Qwen3.8-27B`, M5 Pro `Qwen4-35B-A3B`
-and M5 Max `Qwen4-35B-A3B` GGUF use natural conversation turn cuts (`~200K` to
-`1M`), M5 Ultra/Max SafeTensors `Qwen4-35B-A3B` (`1,040,000` at `1M`) and
-`Qwen3.8-Flash-Next` (`998,000` at `1M`) use fixed target-length slices, and
-re-tokenized `target - 256` capped transcripts (`7,936`, `199,744` and
-`999,744`) are used by `Ling-3.2-air` (upper-bound truncated without
-repetition) and `Inkling-2-Mini` (all `8K`, `200K` and `1M` stops concat
-shorter transcripts via `ids + ids` before truncating to `target - 256`). `W` is the number of
-concurrent streams, `TG` is generated tokens (`out - 1`) over the union of
+and ComfyUI.
+
+On M5 Ultra, the Vesperforge v0.0.35 SafeTensors sweep for Qwen4-35B-A3B cuts
+prompts at natural conversation boundaries from `8K` to `512K` and uses
+`1,040,000` tokens per stream at `1M`. Historical competitor rows at the
+shorter stops use fixed-length prompts. Context labels indicate target
+depths. See the [prompt and checkpoint rules](docs/benchmarks.md#precision-and-fairness-rules)
+for the other models and hosts.
+
+`W` is the number of submitted concurrent streams. The active decode width
+can vary with runtime scheduling. `TG` is generated tokens (`out - 1`) over the union of
 active `[first_token, last_token]` decode intervals (with steady-state
 `tg_active` in parentheses where clean post-warmup isolation exists), `E2E` is
 batch wall time from admission to last token, `TTFT` is `min / max` time to
@@ -175,14 +178,15 @@ scaling curves.
 
 ### Apple M5 Ultra (256 GiB): language models
 
+<!-- benchmarks:m5-ultra-text -->
 | Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
 | --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | SafeTensors | 1M | 1 | Vesperforge | 6,934.9 | 235.3 (248.7) | 150.5 | 150.0 | 64.1 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 1 | Vesperforge | 6,859.4 | 264.1 (280.7) | 152.1 | 151.6 | 64.2 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX | 6,522.6 | 90.5 | 160.8 | 159.4 | 96.4 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX Lightning | 6,147.1 | 61.3 | 171.3 | 169.2 | 84.0 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.3` (`exact`, BF16 KV) | 2,208.1 | 114.6 | 472.1 | 471.0 | 187.2 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.3` (`fast`, 8-bit KV) | 2,214.9 | 114.8 | 470.7 | 469.6 | 181.7 |
-| Qwen4-35B-A3B | SafeTensors | 1M | 4 | Vesperforge | 6,082.2 | 314.3 (320.1) | 685.6 | 684.0 / 684.0 | 131.7 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 4 | Vesperforge | 6,336.8 | 357.2 (365.1) | 657.9 | 656.5 / 656.5 | 131.7 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | >218 (aborted) |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX Lightning | 6,041.8 | 11.8 (16.9) | 715.0 | 672.0 / 688.5 | 183.7 |
 | Qwen4-35B-A3B | GGUF | 1M | 1 | Vesperforge | 6,522.5 | 90.8 (92.5) | 160.8 | 159.4 | 63.6 |
@@ -209,10 +213,11 @@ scaling curves.
 | Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 862.0 | 26.6 | 237.3 | 232.5 | 34.0 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | `vllm-metal 0.34.0` | 646.5 | 27.4 | 314.6 | 310.0 | 71.7 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | `SGLang-MLX` | 815.5 | 29.4 | 250.1 | 245.7 | 58.1 |
-| Qwen3.8-27B | SafeTensors | 200K | 4 | Vesperforge | 835.3 | 71.4 (71.9) | 1,019.8 | 1,012.7 / 1,012.7 | 75.5 |
+| Qwen3.8-27B | SafeTensors | 200K | 4 | Vesperforge | 835.3 | 71.4 (71.9) | 1,019.8 | 1,012.7 / 1,012.7 | 75.4 |
 | Qwen3.8-27B | SafeTensors | 200K | 4 | oMLX | 833.1 | 5.2 (21.9) | 1,028.8 | 931.2 / 1,015.3 | 105.6 |
 | Qwen3.8-27B | SafeTensors | 200K | 4 | `vllm-metal 0.34.0` | 548.1 | 0.4 (1.6) | 1,548.7 | 397.5 / 1,543.5 | 97.8 |
 | Qwen3.8-27B | SafeTensors | 200K | 4 | `SGLang-MLX` | n/a | n/a | n/a | n/a | >218 (aborted) |
+<!-- /benchmarks:m5-ultra-text -->
 
 ### Apple M5 Max (64 GiB): language models
 
@@ -220,6 +225,7 @@ On 64 GiB unified memory (`52 GiB` safety guard), automatic `F_NOCACHE` disk
 streaming saves `7.5` to `13.5 GiB` against oMLX default (up to `14.2 GiB` vs
 oMLX Lightning).
 
+<!-- benchmarks:m5-max-text -->
 | Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
 | --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
 | Qwen4-35B-A3B | SafeTensors | 256K | 1 | Vesperforge | 3,269.4 | 104.0 | 81.4 | 80.2 | 35.3 |
@@ -236,9 +242,11 @@ oMLX Lightning).
 | Qwen3.8-27B | SafeTensors | 64K | 4 | oMLX | 670.8 | 9.2 (13.8) | n/a | n/a / 390.8 | 42.9 |
 | Qwen3.8-27B | SafeTensors | 64K | 4 | `inferd 0.7.0` (`exact`) | 916.9 | 1.7 | n/a | n/a / 286.1 | 51.4 |
 | Qwen3.8-27B | SafeTensors | 64K | 4 | `inferd 0.7.0` (`fast`) | n/a | n/a | n/a | n/a | stopped at 51.4 |
+<!-- /benchmarks:m5-max-text -->
 
 ### Apple M5 Pro (64 GiB): language models
 
+<!-- benchmarks:m5-pro-text -->
 | Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
 | --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
 | Qwen4-35B-A3B | SafeTensors | 256K | 1 | Vesperforge | 1,892.0 | 80.9 (82.9) | 148.9 | 147.4 | 38.4 |
@@ -257,9 +265,11 @@ oMLX Lightning).
 | Qwen3.8-27B | SafeTensors | 64K | 4 | Vesperforge | 314.9 | 16.6 (16.6) | 895.6 | 865.0 / 865.0 | 35.4 |
 | Qwen3.8-27B | SafeTensors | 64K | 4 | oMLX `0.8.5` | 302.5 | 6.0 (24.5) | 910.3 | 825.6 / 900.3 | 38.4 |
 | Qwen3.8-27B | GGUF (`Q4_0`) | 64K | 4 | Vesperforge | 325.0 | 18.3 (18.3) | 865.8 | 838.1 / 838.1 | 40.1 |
+<!-- /benchmarks:m5-pro-text -->
 
 ### Image generation (M5 Ultra, M5 Max and M5 Pro)
 
+<!-- benchmarks:images -->
 | Host | Model | Format | Size | W | Runtime | s/image | Memory GiB |
 | --- | --- | --- | --- | --: | --- | --: | --: |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 58.4 | 16.0 |
@@ -286,6 +296,7 @@ oMLX Lightning).
 | M5 Max (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 4.1 | 9.9 |
 | M5 Max (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 57.6 | 8.0 |
 | M5 Max (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 22.1 | 9.9 |
+| M5 Max (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | n/a | 49.2 (swap guard) |
 | M5 Max (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 92.1 | 4.7 |
 | M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 33.4 | 14.6 |
 | M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 46.6 | 25.6 |
@@ -300,6 +311,7 @@ oMLX Lightning).
 | M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 189.3 | 8.0 |
 | M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 230.6 | 15.9 |
 | M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 255.5 | 25.4 |
+<!-- /benchmarks:images -->
 
 All rows run the release binaries with default flags (`--precision auto`) and
 no environment overrides. The [benchmark panels and full table](https://vesperforge.dev/#benchmarks)

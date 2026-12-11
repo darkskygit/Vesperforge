@@ -75,6 +75,14 @@ export default [
     module: {
       rules: [
         jsx,
+        {
+          include: join(context, "../benchmarks/results"),
+          test: /\.json$/,
+          type: "json",
+          parser: {
+            parse: (source) => JSON.parse(source, (key, value) => key === "provenance" ? undefined : value),
+          },
+        },
         { test: /\.css$/i, type: "css" },
         { test: /\.(woff2?|ttf|otf|svg|ico|png|jpe?g|gif|webp|avif)$/i, type: "asset/resource" },
       ],

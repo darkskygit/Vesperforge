@@ -1,7 +1,7 @@
 import { Fragment } from "react";
 import { machines } from "../data/index.js";
 import { num } from "../format.js";
-import { isSelf, pointVersion, seriesCheckpoint, seriesLabel, timeoutText } from "../scaling.js";
+import { abortLabel, isSelf, pointVersion, seriesCheckpoint, seriesLabel, timeoutText } from "../scaling.js";
 
 function Cell({ value }) {
   return value == null ? <td className="na">n/a</td> : <td>{num(value)}</td>;
@@ -9,7 +9,9 @@ function Cell({ value }) {
 
 function ResultCells({ model, result, guard }) {
   if (result.aborted) {
-    const message = result.memory == null ? `Stopped above ${guard} GiB` : `Stopped at ${num(result.memory)} GiB`;
+    const label = abortLabel(result);
+    const message = result.memory == null ? label ?? `Stopped above ${guard} GiB`
+      : `${label ?? "Stopped"} at ${num(result.memory)} GiB`;
     return <td className="na" colSpan="3">{message}</td>;
   }
   if (result.stalled || result.timeout) {

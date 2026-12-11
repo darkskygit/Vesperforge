@@ -87,12 +87,7 @@ for (const hw of machines) {
             }
           }
           if (headPt) {
-            const expected = strip(headPt);
-            const want = expected.aborted
-              ? (expected.memory != null ? { aborted: true, memory: expected.memory } : { aborted: true })
-              : expected.timeout
-                ? { timeout: expected.timeout, ...(expected.memory != null ? { memory: expected.memory } : {}) }
-                : expected;
+            const want = strip(headPt);
             if (headIdx !== lastVf) want[stopKey] = stops[headIdx];
             assert.deepEqual(m.runs[w][id], want, `${hw.id}/${m.id} W=${w}/${id} runs`);
           } else {

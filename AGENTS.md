@@ -160,10 +160,11 @@ Run the narrowest check that proves or falsifies a change before escalating to f
 
 ## Numbers and the site
 
-- `README.md` (section Performance) and `site/src/data/benchmarks.js` hold one data set. Change both in the same commit.
+- `benchmarks/` holds the benchmark data. Ingest release receipts with
+  `node benchmarks/ingest.mjs <receipt.json> --sync-docs` so README and the benchmark guide update with the site.
 - Publish only numbers from release binaries with default flags (`--precision auto`) and no environment overrides.
   Give absolute values. Keep rows that did not improve.
-- After a change to `site/src/data/benchmarks.js` or `site/src/brand.js`, run:
+- After a change to benchmark data or `site/src/brand.js`, run `node benchmarks/verify.mjs` after these site checks:
 
   ```sh
   cd site && npm ci && npm run og && npm run build && npm test && npm run check

@@ -1,0 +1,112 @@
+{
+  "schemaVersion": 1,
+  "machine": "m5-ultra",
+  "model": "ling32",
+  "series": {
+    "vf": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "8K": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 3313.9,
+              "decode": 82.3,
+              "memory": 126.2,
+              "tg_active": 82.3,
+              "e2e": 3.9,
+              "ttft_min": 2.3,
+              "ttft_max": 2.3
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "200K": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 2011.5,
+              "decode": 54.4,
+              "memory": 126.7,
+              "tg_active": 54.4,
+              "e2e": 101.6,
+              "ttft_min": 99.3,
+              "ttft_max": 99.3
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1M": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 746.8,
+              "decode": 19,
+              "memory": 132.7,
+              "tg_active": 19,
+              "e2e": 1345.5,
+              "ttft_min": 1338.8,
+              "ttft_max": 1338.8
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        },
+        "4": {
+          "8K": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 3406,
+              "decode": 137.4,
+              "memory": 123.3,
+              "tg_active": 137.4,
+              "e2e": 13,
+              "ttft_min": 9.3,
+              "ttft_max": 9.3
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "200K": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 1885.1,
+              "decode": 78,
+              "memory": 127.3,
+              "tg_active": 78,
+              "e2e": 430.4,
+              "ttft_min": 423.8,
+              "ttft_max": 423.8
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          },
+          "1M": {
+            "status": "ok",
+            "engineVersion": "0.0.22",
+            "metrics": {
+              "prefill": 652,
+              "decode": 28.1,
+              "memory": 152.2,
+              "tg_active": 28.1,
+              "e2e": 6151.6,
+              "ttft_min": 6133.6,
+              "ttft_max": 6133.6
+            },
+            "provenance": {
+              "source": "legacy_imported_0065b411"
+            }
+          }
+        }
+      }
+    }
+  }
+}
