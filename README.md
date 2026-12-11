@@ -205,11 +205,11 @@ scaling curves.
 | Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 652.0 | 28.1 (28.1) | 6,151.6 | 6,133.6 / 6,133.6 | 152.2 |
 | Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 980.3 | 6.7 (6.7) | 1,038.9 | 1,019.9 | 58.2 |
 | Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 200K | 4 | Vesperforge | 2,804.1 | 51.0 (51.0) | 294.9 | 284.9 / 284.9 | 47.5 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 870.6 | 39.9 (40.0) | 233.5 | 230.2 | 30.4 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 867.9 | 46.8 (46.8) | 233.6 | 230.9 | 33.1 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 862.0 | 26.6 | 237.3 | 232.5 | 34.0 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | `vllm-metal 0.34.0` | 646.5 | 27.4 | 314.6 | 310.0 | 71.7 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | `SGLang-MLX` | 815.5 | 29.4 | 250.1 | 245.7 | 58.1 |
-| Qwen3.8-27B | SafeTensors | 200K | 4 | Vesperforge | 839.4 | 43.1 | 1,019.7 | 1,007.8 / 1,007.8 | 75.4 |
+| Qwen3.8-27B | SafeTensors | 200K | 4 | Vesperforge | 835.3 | 71.4 (71.9) | 1,019.8 | 1,012.7 / 1,012.7 | 75.5 |
 | Qwen3.8-27B | SafeTensors | 200K | 4 | oMLX | 833.1 | 5.2 (21.9) | 1,028.8 | 931.2 / 1,015.3 | 105.6 |
 | Qwen3.8-27B | SafeTensors | 200K | 4 | `vllm-metal 0.34.0` | 548.1 | 0.4 (1.6) | 1,548.7 | 397.5 / 1,543.5 | 97.8 |
 | Qwen3.8-27B | SafeTensors | 200K | 4 | `SGLang-MLX` | n/a | n/a | n/a | n/a | >218 (aborted) |

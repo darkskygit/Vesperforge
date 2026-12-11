@@ -364,7 +364,7 @@ const GLM_ULTRA_SCALING = {
 const Q27_ULTRA_SCALING = {
   stops: STOPS_200K,
   note: {
-    summary: "At four 200K sessions, Vesperforge generates 43.1 tok/s and oMLX generates 5.2 tok/s.",
+    summary: "At four 200K sessions, Vesperforge generates 71.4 tok/s and oMLX generates 5.2 tok/s.",
     details: [
       "Real multi-turn sessions were cut at natural conversation turns. Vesperforge and oMLX use the same 4-bit SafeTensors checkpoint and prompts, with 0.0 MiB host swap growth.",
       "The full table includes 200K runs with vllm-metal and SGLang-MLX.",
@@ -372,11 +372,11 @@ const Q27_ULTRA_SCALING = {
   },
   1: {
     vf: [
-      { ctx: "8K", prefill: 1769.7, decode: 76.0, memory: 18.2, tg_active: null, e2e: 5.7, ttft_min: 4.0, ttft_max: 4.0 },
-      { ctx: "32K", prefill: 1571.4, decode: 63.6, memory: 20.0, tg_active: null, e2e: 22.8, ttft_min: 20.8, ttft_max: 20.8 },
-      { ctx: "64K", prefill: 1363.0, decode: 60.4, memory: 22.0, tg_active: null, e2e: 49.8, ttft_min: 47.7, ttft_max: 47.7 },
-      { ctx: "128K", prefill: 1064.2, decode: 49.0, memory: 26.3, tg_active: null, e2e: 126.5, ttft_min: 123.9, ttft_max: 123.9 },
-      { ctx: "200K", prefill: 870.6, decode: 39.9, memory: 30.4, tg_active: 40.0, e2e: 233.5, ttft_min: 230.2, ttft_max: 230.2, vfVersion: "0.0.3" },
+      { ctx: "8K", prefill: 1783.2, decode: 69.7, memory: 18.5, tg_active: 69.7, e2e: 5.8, ttft_min: 4.0, ttft_max: 4.0 },
+      { ctx: "32K", prefill: 1577.2, decode: 67.6, memory: 21.7, tg_active: 67.6, e2e: 22.6, ttft_min: 20.8, ttft_max: 20.8 },
+      { ctx: "64K", prefill: 1364.2, decode: 65.4, memory: 24.3, tg_active: 65.4, e2e: 49.6, ttft_min: 47.6, ttft_max: 47.6 },
+      { ctx: "128K", prefill: 1063.1, decode: 54.6, memory: 28.7, tg_active: 54.6, e2e: 126.4, ttft_min: 124.1, ttft_max: 124.1 },
+      { ctx: "200K", prefill: 867.9, decode: 46.8, memory: 33.1, tg_active: 46.8, e2e: 233.6, ttft_min: 230.9, ttft_max: 230.9 },
     ],
     omlx: [
       { ctx: "8K", prefill: 1624.8, decode: 45.0, memory: 20.2, tg_active: 45.0, e2e: 7.2, ttft_min: 4.3, ttft_max: 4.3 },
@@ -388,11 +388,11 @@ const Q27_ULTRA_SCALING = {
   },
   4: {
     vf: [
-      { ctx: "8K", prefill: 1760.4, decode: 94.8, memory: 23.0, tg_active: null, e2e: 23.5, ttft_min: 18.2, ttft_max: 18.2 },
-      { ctx: "32K", prefill: 1567.7, decode: 78.7, memory: 29.3, tg_active: null, e2e: 90.9, ttft_min: 84.4, ttft_max: 84.4 },
-      { ctx: "64K", prefill: 1358.7, decode: 69.7, memory: 37.7, tg_active: null, e2e: 200.3, ttft_min: 193.0, ttft_max: 193.0 },
-      { ctx: "128K", prefill: 1057.8, decode: 54.4, memory: 55.0, tg_active: null, e2e: 505.4, ttft_min: 496.1, ttft_max: 496.1 },
-      { ctx: "200K", prefill: 839.4, decode: 43.1, memory: 75.4, tg_active: null, e2e: 1019.7, ttft_min: 1007.8, ttft_max: 1007.8, vfVersion: "0.0.3" },
+      { ctx: "8K", prefill: 1772.7, decode: 150.1, memory: 22.8, tg_active: 150.2, e2e: 21.4, ttft_min: 18.1, ttft_max: 18.1 },
+      { ctx: "32K", prefill: 1570.0, decode: 127.1, memory: 29.3, tg_active: 128.0, e2e: 88.3, ttft_min: 84.3, ttft_max: 84.3 },
+      { ctx: "64K", prefill: 1358.2, decode: 121.4, memory: 37.6, tg_active: 121.9, e2e: 197.2, ttft_min: 193.0, ttft_max: 193.0 },
+      { ctx: "128K", prefill: 1060.6, decode: 91.0, memory: 54.6, tg_active: 91.7, e2e: 500.4, ttft_min: 494.8, ttft_max: 494.8 },
+      { ctx: "200K", prefill: 835.3, decode: 71.4, memory: 75.5, tg_active: 71.9, e2e: 1019.8, ttft_min: 1012.7, ttft_max: 1012.7 },
     ],
     omlx: [
       { ctx: "8K", prefill: 1446.4, decode: 49.8, memory: 23.5, tg_active: 86.3, e2e: 26.1, ttft_min: 15.9, ttft_max: 22.1 },
@@ -1254,7 +1254,7 @@ export const machines = [
         weights: "SafeTensors, GGUF",
         context: "200K",
         contextNote: "8K to 200K engineering sessions",
-        seriesVersion: { vf: "0.0.8" },
+        seriesVersion: { vf: "0.0.35" },
         scaling: Q27_ULTRA_SCALING,
         runs: headlineRuns(Q27_ULTRA_SCALING, {
           1: {
