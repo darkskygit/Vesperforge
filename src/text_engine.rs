@@ -32,7 +32,10 @@ use crate::{
     protocol::SamplingSpec,
     scheduler::Rotation,
     session_cache::{CacheScope, Domain, Restored, SnapshotPlan},
-    text::{CohortOrder, CohortPrefill, CopyStep, MtpStep, StreamingWeights, TextError, TextModel, TextSession},
+    text::{
+        CohortOrder, CohortPrefill, CopyStep, MTP_VERIFY_ROWS, MtpStep, SavepointId, StreamingWeights, TextError,
+        TextModel, TextSession,
+    },
 };
 
 /// Lanes that one batched device call takes.
@@ -273,7 +276,8 @@ pub trait Device {
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
     /// Run one cohort step of two to four greedy lanes.
     fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>>;
-    /// Decode one greedy token for each lane. A lane with non-finite logits fails.
+    /// Decode one greedy token for each lane. A lossy lane with non-finite logits replays the step
+    /// with the exact plan. A lane that stays non-finite fails.
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>>;
     /// Decode one token through the lane's sampling readout.
     fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, TextError>;
@@ -1085,6 +1089,117 @@ impl<'m> ModelDevice<'m> {
     }
 }
 
+/// Session operations of a lossy decode step. Tests drive the step logic with a fake.
+trait StepSession {
+    type Savepoint: Copy;
+    fn savepoint(&mut self) -> Result<Self::Savepoint, TextError>;
+    fn rollback(&mut self, savepoint: Self::Savepoint) -> Result<(), TextError>;
+    fn commit(&mut self, savepoint: Self::Savepoint) -> Result<(), TextError>;
+    /// Switch to the exact plan at the step frontier and decode `input` with it.
+    fn replay_exact(&mut self, input: u32) -> Result<u32, TextError>;
+}
+
+impl StepSession for TextSession<'_> {
+    type Savepoint = SavepointId;
+
+    fn savepoint(&mut self) -> Result<SavepointId, TextError> {
+        TextSession::savepoint(self)
+    }
+
+    fn rollback(&mut self, savepoint: SavepointId) -> Result<(), TextError> {
+        TextSession::rollback(self, savepoint)
+    }
+
+    fn commit(&mut self, savepoint: SavepointId) -> Result<(), TextError> {
+        TextSession::commit(self, savepoint)
+    }
+
+    fn replay_exact(&mut self, input: u32) -> Result<u32, TextError> {
+        self.set_plan(Plan::EXACT)?;
+        let mut health = VfHealth::default();
+        let token = self.decode_greedy_observed(input, Some(&mut health))?;
+        if health.is_finite() {
+            Ok(token)
+        } else {
+            Err(TextError::other("the lane produced non-finite logits after exact replay".into()))
+        }
+    }
+}
+
+/// Whether each lane of one device call runs a lossy plan, with the normalization the call uses.
+fn lossy_lanes(plans: &[Plan], guards: &[bool]) -> Vec<bool> {
+    precision::effective_decode_plans_with_nax_guard(plans, |lane| guards[lane])
+        .into_iter()
+        .map(|plan| !plan.for_decode().is_exact())
+        .collect()
+}
+
+/// Take a step savepoint for each lane that decodes with a lossy plan. A lane whose savepoint
+/// fails leaves the call with that error, and the other lanes are planned again without it.
+fn step_savepoints<S: StepSession + ?Sized>(
+    sessions: &mut [&mut S], plans: &[Plan], guards: &[bool],
+) -> (Vec<Option<S::Savepoint>>, Vec<Option<TextError>>) {
+    let mut failed: Vec<Option<TextError>> = sessions.iter().map(|_| None).collect();
+    loop {
+        let live: Vec<usize> = (0..sessions.len()).filter(|&lane| failed[lane].is_none()).collect();
+        let live_plans: Vec<Plan> = live.iter().map(|&lane| plans[lane]).collect();
+        let live_guards: Vec<bool> = live.iter().map(|&lane| guards[lane]).collect();
+        let mut savepoints: Vec<Option<S::Savepoint>> = sessions.iter().map(|_| None).collect();
+        let mut replan = false;
+        for (&lane, lossy) in live.iter().zip(lossy_lanes(&live_plans, &live_guards)) {
+            if lossy {
+                match sessions[lane].savepoint() {
+                    Ok(savepoint) => savepoints[lane] = Some(savepoint),
+                    Err(error) => {
+                        failed[lane] = Some(error);
+                        replan = true;
+                    }
+                }
+            }
+        }
+        if !replan {
+            return (savepoints, failed);
+        }
+        for (session, savepoint) in sessions.iter_mut().zip(savepoints) {
+            if let Some(savepoint) = savepoint {
+                let _ = session.commit(savepoint);
+            }
+        }
+    }
+}
+
+/// Finish one decode step. A lossy lane with non-finite logits rolls back to its step savepoint
+/// without a copy and replays `input` with the exact plan.
+fn settle_decode_step<S: StepSession + ?Sized>(
+    session: &mut S, input: u32, token: u32, finite: bool, savepoint: Option<S::Savepoint>,
+) -> Result<u32, TextError> {
+    let Some(savepoint) = savepoint else {
+        return if finite { Ok(token) } else { Err(TextError::other("the lane produced non-finite logits".into())) };
+    };
+    if finite {
+        session.commit(savepoint)?;
+        return Ok(token);
+    }
+    session.rollback(savepoint)?;
+    session.commit(savepoint)?;
+    session.replay_exact(input)
+}
+
+/// Finish one MTP step. A non-finite lane returns `count == 0` at its input frontier, so a lossy
+/// lane replays `token` with the exact plan.
+fn settle_mtp_step<S: StepSession + ?Sized>(
+    session: &mut S, token: u32, step: MtpStep, lossy: bool,
+) -> Result<MtpStep, TextError> {
+    if step.count > 0 || !lossy {
+        return Ok(step);
+    }
+    session.replay_exact(token).map(|next| {
+        let mut tokens = [0; MTP_VERIFY_ROWS];
+        tokens[0] = next;
+        MtpStep { tokens, count: 1, draft: u32::MAX }
+    })
+}
+
 impl Device for ModelDevice<'_> {
     fn allows_mtp(&self, plan: Plan) -> bool {
         plan.allows_mtp(self.model.kind())
@@ -1208,19 +1323,43 @@ impl Device for ModelDevice<'_> {
             rest = tail;
             let slots: Vec<usize> = part.iter().map(|&(slot, _)| slot).collect();
             let mut group = self.group(&slots);
-            let mut inputs: Vec<(&mut TextSession<'_>, u32)> =
-                group.iter_mut().zip(part).map(|(lane, &(_, token))| (&mut lane.session, token)).collect();
-            let mut health = vec![VfHealth::default(); width];
-            match model.decode_batch_observed(&mut inputs, None, &mut health) {
-                Ok(tokens) => outcomes.extend(tokens.into_iter().zip(&health).map(|(token, health)| {
-                    if health.is_finite() {
-                        Ok(token)
-                    } else {
-                        Err(TextError::other("the lane produced non-finite logits".into()))
-                    }
-                })),
-                Err(error) => outcomes.extend(part.iter().map(|_| Err(error.clone()))),
+            let mut sessions: Vec<&mut TextSession<'_>> = group.iter_mut().map(|lane| &mut lane.session).collect();
+            let plans: Vec<Plan> = sessions.iter().map(|session| session.plan()).collect();
+            let guards: Vec<bool> = sessions.iter().map(|session| session.guards_nax_width()).collect();
+            // Only lanes that decode with a lossy plan in this call pay for a step savepoint.
+            let (savepoints, failed) = step_savepoints(&mut sessions, &plans, &guards);
+            let mut results: Vec<Option<Result<u32, TextError>>> = failed.into_iter().map(|error| error.map(Err)).collect();
+            let mut live = Vec::with_capacity(width);
+            let mut inputs: Vec<(&mut TextSession<'_>, u32)> = Vec::with_capacity(width);
+            for (lane, (session, &(_, token))) in sessions.into_iter().zip(part).enumerate() {
+                if results[lane].is_none() {
+                    live.push(lane);
+                    inputs.push((session, token));
+                }
             }
+            if !inputs.is_empty() {
+                let mut health = vec![VfHealth::default(); inputs.len()];
+                match model.decode_batch_observed(&mut inputs, None, &mut health) {
+                    Ok(tokens) => {
+                        for (((session, input), token), (&lane, health)) in
+                            inputs.iter_mut().zip(tokens).zip(live.iter().zip(&health))
+                        {
+                            results[lane] =
+                                Some(settle_decode_step(&mut **session, *input, token, health.is_finite(), savepoints[lane]));
+                        }
+                    }
+                    Err(error) => {
+                        for ((session, _), &lane) in inputs.iter_mut().zip(&live) {
+                            if let Some(savepoint) = savepoints[lane] {
+                                let _ = session.rollback(savepoint);
+                                let _ = session.commit(savepoint);
+                            }
+                            results[lane] = Some(Err(error.clone()));
+                        }
+                    }
+                }
+            }
+            outcomes.extend(results.into_iter().map(|result| result.expect("every lane has an outcome")));
         }
         outcomes
     }
@@ -1257,8 +1396,16 @@ impl Device for ModelDevice<'_> {
             .zip(lanes)
             .map(|(lane, &(_, token, draft, max_rows))| (&mut lane.session, token, draft, max_rows))
             .collect();
+        let plans: Vec<Plan> = inputs.iter().map(|(session, _, _, _)| session.plan()).collect();
+        let guards: Vec<bool> = inputs.iter().map(|(session, _, _, _)| session.guards_nax_width()).collect();
+        let lossy = lossy_lanes(&plans, &guards);
         match model.mtp_verify_batch(&mut inputs) {
-            Ok(steps) => steps.into_iter().map(Ok).collect(),
+            Ok(steps) => inputs
+                .iter_mut()
+                .zip(steps)
+                .zip(lossy)
+                .map(|(((session, token, _, _), step), lossy)| settle_mtp_step(&mut **session, *token, step, lossy))
+                .collect(),
             Err(error) => lanes.iter().map(|_| Err(error.clone())).collect(),
         }
     }
@@ -2230,9 +2377,6 @@ mod tests {
     #[test]
     fn qwen27_mtp_verifies_narrow_and_mixed_groups_and_decodes_a_full_wide_group() {
         let wide = Plan::C_QWEN_WIDE_M4;
-        // Mixed auto lanes straddle the upper context boundary of the certified plan.
-        assert_eq!(precision::auto_plan_for(ModelKind::Qwen27, 32 * 1024, 4), wide);
-        assert_eq!(precision::auto_plan_for(ModelKind::Qwen27, 32 * 1024 + 1, 4), Plan::EXACT);
         for plans in [
             vec![wide],
             vec![wide; 2],
@@ -2620,6 +2764,95 @@ mod tests {
         assert_eq!(failed, [lanes[1]]);
         assert_eq!(tokens_of(&events, lanes[0]).len(), 3);
         assert_eq!(tokens_of(&events, lanes[2]).len(), 3);
+    }
+
+    #[derive(Default)]
+    struct StepFake {
+        fail_savepoint: bool,
+        replay: Option<Result<u32, TextError>>,
+        calls: Vec<&'static str>,
+    }
+
+    impl StepSession for StepFake {
+        type Savepoint = u8;
+
+        fn savepoint(&mut self) -> Result<u8, TextError> {
+            self.calls.push("savepoint");
+            if self.fail_savepoint { Err(TextError::other("savepoint failed".into())) } else { Ok(0) }
+        }
+
+        fn rollback(&mut self, _: u8) -> Result<(), TextError> {
+            self.calls.push("rollback");
+            Ok(())
+        }
+
+        fn commit(&mut self, _: u8) -> Result<(), TextError> {
+            self.calls.push("commit");
+            Ok(())
+        }
+
+        fn replay_exact(&mut self, _: u32) -> Result<u32, TextError> {
+            self.calls.push("replay");
+            self.replay.clone().expect("no replay expected")
+        }
+    }
+
+    fn plan_steps(lanes: &mut [StepFake], plans: &[Plan], guards: &[bool]) -> (Vec<Option<u8>>, Vec<Option<String>>) {
+        let mut sessions: Vec<&mut StepFake> = lanes.iter_mut().collect();
+        let (savepoints, failed) = step_savepoints(&mut sessions, plans, guards);
+        (savepoints, failed.into_iter().map(|error| error.map(|error| error.to_string())).collect())
+    }
+
+    #[test]
+    fn lossy_lane_without_a_savepoint_fails_alone_and_its_siblings_settle() {
+        let nax = Plan::C_VERIFY_NAX_QMV;
+        let failing = || StepFake { fail_savepoint: true, ..StepFake::default() };
+        let mut lanes = [StepFake::default(), failing(), StepFake::default()];
+        let (savepoints, failed) = plan_steps(&mut lanes, &[nax; 3], &[false; 3]);
+        assert_eq!(savepoints, [Some(0), None, Some(0)]);
+        assert_eq!(failed, [None, Some("savepoint failed".to_owned()), None]);
+        for lane in [0, 2] {
+            assert_eq!(settle_decode_step(&mut lanes[lane], 5, 7, true, savepoints[lane]).unwrap(), 7);
+            // The first plan releases its savepoint before the lanes are planned again.
+            assert_eq!(lanes[lane].calls, ["savepoint", "commit", "savepoint", "commit"]);
+        }
+        assert_eq!(lanes[1].calls, ["savepoint"]);
+
+        // A guarded lane left alone decodes exact, so it keeps no savepoint and never replays.
+        let mut lanes = [StepFake::default(), failing()];
+        let (savepoints, failed) = plan_steps(&mut lanes, &[nax; 2], &[true; 2]);
+        assert_eq!(savepoints, [None, None]);
+        assert_eq!(failed, [None, Some("savepoint failed".to_owned())]);
+        let error = settle_decode_step(&mut lanes[0], 5, 7, false, None).unwrap_err();
+        assert_eq!(error.to_string(), "the lane produced non-finite logits");
+        assert_eq!(lanes[0].calls, ["savepoint", "commit"]);
+    }
+
+    #[test]
+    fn guarded_nax_beside_exact_takes_no_savepoint_and_keeps_replay_errors() {
+        let nax = Plan::C_VERIFY_NAX_QMV;
+        assert_eq!(lossy_lanes(&[nax, Plan::EXACT], &[true, true]), [false, false]);
+        assert_eq!(lossy_lanes(&[nax, nax], &[true, true]), [true, true]);
+        assert_eq!(lossy_lanes(&[nax], &[false]), [true]);
+
+        let mut lanes = [StepFake::default(), StepFake::default()];
+        let (savepoints, failed) = plan_steps(&mut lanes, &[nax, Plan::EXACT], &[true, true]);
+        assert_eq!(savepoints, [None, None]);
+        assert_eq!(failed, [None, None]);
+        let error = settle_decode_step(&mut lanes[0], 5, 7, false, savepoints[0]).unwrap_err();
+        assert_eq!(error.to_string(), "the lane produced non-finite logits");
+        assert!(lanes.iter().all(|lane| lane.calls.is_empty()));
+
+        // A replay error reaches the caller unchanged.
+        let mut lane = StepFake { replay: Some(Err(TextError::other("device lost".into()))), ..StepFake::default() };
+        assert_eq!(settle_decode_step(&mut lane, 5, 7, false, Some(0)).unwrap_err().to_string(), "device lost");
+        assert_eq!(lane.calls, ["rollback", "commit", "replay"]);
+        let failed_step = MtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: u32::MAX };
+        assert_eq!(settle_mtp_step(&mut lane, 5, failed_step, true).unwrap_err().to_string(), "device lost");
+        assert_eq!(settle_mtp_step(&mut StepFake::default(), 5, failed_step, false).unwrap(), failed_step);
+        let mut lane = StepFake { replay: Some(Ok(9)), ..StepFake::default() };
+        let replayed = settle_mtp_step(&mut lane, 5, failed_step, true).unwrap();
+        assert_eq!((replayed.committed(), replayed.proposal()), (&[9][..], None));
     }
 
     #[test]

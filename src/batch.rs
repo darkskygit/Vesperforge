@@ -718,16 +718,26 @@ fn plan_for_batch_lane(plan: Plan, use_external_draft: bool) -> Plan {
     }
 }
 
+/// Choose between a certified plan and `--draft-model` for one lane.
+///
+/// `C_VERIFY_NAX_QMV` displaces the draft model only when the native MTP head is loaded and the
+/// GPU has NAX. Otherwise the lane would lose both drafters. `has_nax_verify` runs only then.
+#[allow(clippy::too_many_arguments)]
 fn external_draft_plan(
     mode: PrecisionMode,
     kind: precision::ModelKind,
     context: usize,
     width: usize,
     prefer_wide: bool,
+    mtp_loaded: bool,
+    has_nax_verify: impl FnOnce() -> bool,
     plan: Plan,
 ) -> Result<(Plan, bool), (&'static str, String)> {
     if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast) && plan.is_exact() && prefer_wide {
-        let wide = precision::try_resolve(mode, kind, context, width).map_err(|err| ("precision_plan", err))?;
+        let mut wide = precision::try_resolve(mode, kind, context, width).map_err(|err| ("precision_plan", err))?;
+        if wide.contains(Plan::C_VERIFY_NAX_QMV) && !(mtp_loaded && has_nax_verify()) {
+            wide = wide.without(Plan::C_VERIFY_NAX_QMV);
+        }
         if !wide.for_decode().is_exact() {
             return Ok((wide, false));
         }
@@ -743,6 +753,7 @@ fn external_draft_plan(
 /// The certification key is the prompt plus the full generation budget, the same key the
 /// HTTP admission uses. KV capacity stays at `batch_context`, one token less, because the
 /// last generated token never enters the cache.
+#[allow(clippy::too_many_arguments)]
 fn lane_plan(
     kind: precision::ModelKind,
     mode: PrecisionMode,
@@ -750,12 +761,14 @@ fn lane_plan(
     max_width: usize,
     special: bool,
     external_draft: bool,
+    mtp_loaded: bool,
+    has_nax_verify: impl FnOnce() -> bool,
 ) -> Result<(Plan, bool), (&'static str, String)> {
     let budget = input_tokens.checked_add(limit).ok_or((
         "context_limit",
         format!("input_tokens ({input_tokens}) plus max_tokens ({limit}) overflows context size"),
     ))?;
-    // Only greedy lanes can use the certified wide decode group.
+    // Only greedy lanes can use a certified multi-lane decode plan.
     let decode_width = if special { 1 } else { max_width };
     let (plan, use_external_draft) = if external_draft {
         let override_set = precision::candidate_plan_override()
@@ -767,6 +780,8 @@ fn lane_plan(
             budget,
             decode_width,
             !special && !override_set,
+            mtp_loaded,
+            has_nax_verify,
             precision::try_resolve_for_draft(mode, kind, budget, decode_width, true)
                 .map_err(|err| ("precision_plan", err))?,
         )?
@@ -896,6 +911,8 @@ fn admit<'model>(
         max_width,
         special,
         model.dflash2_loaded() && lane_core.supports_dflash2(),
+        model.mtp_loaded(),
+        || model.has_nax_verify(),
     )?;
     session.set_precision_mode(mode);
     session
@@ -3136,7 +3153,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                             && !lane.session.dflash2_active()
                             && lane.core.supports_dflash2();
                         if !options.quiet && draft_yielded && !run.noted_wide_draft {
-                            eprintln!("vesperforge: note: using certified wide decode instead of --draft-model");
+                            eprintln!("vesperforge: note: using certified decode plan instead of --draft-model");
                             run.noted_wide_draft = true;
                         }
                         if !options.quiet && !run.noted_lane_draft_disabled {
@@ -3833,7 +3850,7 @@ mod tests {
 
         let kind = precision::ModelKind::Qwen27;
         assert_eq!(
-            external_draft_plan(PrecisionMode::Auto, kind, 8192, 4, false, Plan::EXACT).unwrap(),
+            external_draft_plan(PrecisionMode::Auto, kind, 8192, 4, false, true, || true, Plan::EXACT).unwrap(),
             (Plan::EXACT, true)
         );
         let mut stats = Stats::default();
@@ -3850,38 +3867,42 @@ mod tests {
     }
 
     #[test]
-    fn lane_plan_keys_certification_on_full_budget_at_the_32k_bucket_edge() {
+    fn lane_plan_keys_certification_on_full_budget_across_every_context_bucket() {
         if precision::candidate_plan_override() != Ok(None) {
             return;
         }
         let kind = precision::ModelKind::Qwen27;
-        let resolve = |input: usize, limit: usize, external_draft: bool| {
-            lane_plan(kind, PrecisionMode::Auto, (input, limit), 4, false, external_draft).unwrap()
+        let nax = Plan::C_VERIFY_NAX_QMV;
+        let no_probe = || -> bool { panic!("must not probe NAX") };
+        let resolve = |input: usize, width: usize, external_draft: bool, mtp: bool, has_nax: Option<bool>| {
+            let probe = move || has_nax.expect("must not probe NAX");
+            lane_plan(kind, PrecisionMode::Auto, (input, 128), width, false, external_draft, mtp, probe).unwrap()
         };
-        // Full budgets 32,767 to 32,770: the same cells the HTTP admission test checks.
-        for (input, wide) in [(32_639, true), (32_640, true), (32_641, false), (32_642, false)] {
-            let expected = if wide { Plan::C_QWEN_WIDE_M4 } else { Plan::EXACT };
-            assert_eq!(resolve(input, 128, false), (expected, false), "input {input}");
-            assert_eq!(resolve(input, 128, true), (expected, !wide), "draft input {input}");
-            // Four lanes in the same bucket keep their plan in the decode group.
-            assert_eq!(precision::effective_decode_plans(&[expected; 4]), vec![expected; 4]);
-            // Three short lanes and one lane at this budget: the wide group forms only
-            // when all four share the certified plan.
-            let short = resolve(1_024, 128, false).0;
-            assert_eq!(short, Plan::C_QWEN_WIDE_M4);
-            let mixed = [short, short, short, expected];
-            let group = if wide { Plan::C_QWEN_WIDE_M4 } else { Plan::EXACT };
-            assert_eq!(precision::effective_decode_plans(&mixed), vec![group; 4], "mixed input {input}");
+        // Full budgets from the 32K edge up to 1M tokens.
+        for input in [1_024, 32_639, 32_640, 32_641, 65_409, 204_672, 1_048_448] {
+            for width in 1..=4 {
+                let multi = width >= 2;
+                // Without a draft model the lane never probes NAX. The scheduled plan strips the bit there.
+                let expected = if multi { nax } else { Plan::EXACT };
+                assert_eq!(resolve(input, width, false, true, None), (expected, false), "input {input} width {width}");
+                // The CLI loads no MTP head with a draft model, so the draft model stays without a probe.
+                assert_eq!(resolve(input, width, true, false, None), (Plan::EXACT, true), "draft input {input} width {width}");
+                let drafted = if multi { (nax, false) } else { (Plan::EXACT, true) };
+                let probed = if multi { Some(true) } else { None };
+                assert_eq!(resolve(input, width, true, true, probed), drafted, "mtp draft input {input} width {width}");
+                let probed = if multi { Some(false) } else { None };
+                assert_eq!(resolve(input, width, true, true, probed), (Plan::EXACT, true), "mtp draft input {input} width {width}");
+            }
         }
         // KV capacity keeps the one token shorter context.
         assert_eq!(check_context_limit(32_641, 128, None).unwrap(), 32_768);
-        // Sampled or constrained lanes never take the wide plan.
+        // Sampled or constrained lanes never take the multi-lane plan.
         assert_eq!(
-            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, false).unwrap(),
+            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, false, true, no_probe).unwrap(),
             (Plan::EXACT, false)
         );
         assert_eq!(
-            lane_plan(kind, PrecisionMode::Auto, (usize::MAX, 1), 4, false, false).unwrap_err().0,
+            lane_plan(kind, PrecisionMode::Auto, (usize::MAX, 1), 4, false, false, true, no_probe).unwrap_err().0,
             "context_limit"
         );
     }
@@ -3891,27 +3912,42 @@ mod tests {
         let kind = precision::ModelKind::Qwen27;
         let qmm = Plan::C_QWEN_DFLASH_QMM;
         for width in [1, 2, 4] {
-            let expected = if width == 4 { (Plan::C_QWEN_WIDE_M4, false) } else { (Plan::EXACT, true) };
-            for (mode, raw, plan, expected) in [
-                (PrecisionMode::Auto, None, Plan::EXACT, expected),
-                (PrecisionMode::Auto, Some(""), Plan::EXACT, expected),
-                (PrecisionMode::Fast, Some("   "), Plan::EXACT, expected),
-                (PrecisionMode::Auto, Some("0x80"), qmm, (qmm, true)),
-                (PrecisionMode::Fast, Some("0x80"), qmm, (qmm, true)),
-                (PrecisionMode::Exact, None, Plan::EXACT, (Plan::EXACT, true)),
-                (PrecisionMode::Exact, Some("0x80"), Plan::EXACT, (Plan::EXACT, true)),
-            ] {
-                let override_set = precision::parse_candidate_plan_override(raw)
-                    .unwrap()
-                    .is_some();
-                assert_eq!(
-                    external_draft_plan(mode, kind, 8192, width, !override_set, plan).unwrap(),
-                    expected
-                );
-                let bare = plan_for_batch_lane(plan, false);
-                assert_eq!(bare, Plan::EXACT);
-                assert!(text_engine::session_mtp(precision::ModelKind::Qwen27, true, bare, true));
-                assert!(text_engine::lane_mtp(precision::ModelKind::Qwen27, true, bare, true));
+            for (mtp, has_nax) in [(false, false), (false, true), (true, false), (true, true)] {
+                let expected = if width >= 2 && mtp && has_nax {
+                    (Plan::C_VERIFY_NAX_QMV, false)
+                } else {
+                    (Plan::EXACT, true)
+                };
+                for (mode, raw, plan, expected) in [
+                    (PrecisionMode::Auto, None, Plan::EXACT, expected),
+                    (PrecisionMode::Auto, Some(""), Plan::EXACT, expected),
+                    (PrecisionMode::Fast, Some("   "), Plan::EXACT, expected),
+                    (PrecisionMode::Auto, Some("0x80"), qmm, (qmm, true)),
+                    (PrecisionMode::Fast, Some("0x80"), qmm, (qmm, true)),
+                    (PrecisionMode::Exact, None, Plan::EXACT, (Plan::EXACT, true)),
+                    (PrecisionMode::Exact, Some("0x80"), Plan::EXACT, (Plan::EXACT, true)),
+                ] {
+                    let override_set = precision::parse_candidate_plan_override(raw)
+                        .unwrap()
+                        .is_some();
+                    let probes = std::cell::Cell::new(0);
+                    let probe = || {
+                        probes.set(probes.get() + 1);
+                        has_nax
+                    };
+                    assert_eq!(
+                        external_draft_plan(mode, kind, 8192, width, !override_set, mtp, probe, plan).unwrap(),
+                        expected,
+                        "width {width} mtp {mtp} nax {has_nax} mode {mode:?} raw {raw:?}"
+                    );
+                    // Only a certified NAX plan with a loaded MTP head probes the GPU.
+                    let certified = width >= 2 && mode != PrecisionMode::Exact && !override_set;
+                    assert_eq!(probes.get(), usize::from(certified && mtp), "width {width} mtp {mtp} mode {mode:?}");
+                    let bare = plan_for_batch_lane(plan, false);
+                    assert_eq!(bare, Plan::EXACT);
+                    assert!(text_engine::session_mtp(precision::ModelKind::Qwen27, true, bare, true));
+                    assert!(text_engine::lane_mtp(precision::ModelKind::Qwen27, true, bare, true));
+                }
             }
         }
     }

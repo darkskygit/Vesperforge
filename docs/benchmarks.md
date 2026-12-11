@@ -32,15 +32,15 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    default `--precision auto` and no `VESPERFORGE_*` environment overrides.
 3. **`AUTO_CERTIFIED` and approved `--precision auto` exceptions:** In
    `src/precision.rs`, `AUTO_CERTIFIED` contains a single certified plan:
-   `C_QWEN_WIDE_M4` for `Qwen3.8-27B` four-stream decode up to `32K` context.
-   Under `--precision auto`, concurrent streams (`W > 1`) also share ragged
-   cohort prefill tails while keeping batched decode row-exact, except for
-   four greedy `Qwen3.8-27B` streams whose prompt plus generation budget fits
-   in `32K` tokens, which use the certified `C_QWEN_WIDE_M4` wide decode. Exact
+   `C_VERIFY_NAX_QMV` for two to four greedy `Qwen3.8-27B` streams at every
+   context length on NAX GPUs. It keeps `2W` MTP verification active. Under
+   `--precision auto`, concurrent streams (`W > 1`) also share ragged cohort
+   prefill tails while keeping batched decode row-exact, except for these
+   `Qwen3.8-27B` streams. `W=1` and GPUs without NAX run `Plan::EXACT`. Exact
    width-invariance across `W=1` and `W > 1` is only guaranteed under
    `--precision exact`. Every other model, context length and batch width runs
-   bit-exact (`0 ULP`) fused kernels under `--precision auto`, including all
-   `1M` and `200K` headline benchmarks, with four approved exceptions: QSA
+   bit-exact (`0 ULP`) fused kernels under `--precision auto`, with five
+   approved exceptions: QSA
    sparse prefill attention on NAX and non-NAX GPUs keeps bit-exact block
    selection and chunk/cohort self-consistency while verifying attention output
    against stock within tolerance, `MOSS-Image` `--precision auto` defaults to
@@ -55,7 +55,9 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    4-SG Split-D prefill attention and `BF16` absorbed MLA matmul in `auto` and
    `fast` verified within tolerance against the `FP32` reference (while
    `--precision exact`, single-row and batched decode, and DSpark verification
-   keep bit-exact `FP32`/reference paths).
+   keep bit-exact `FP32`/reference paths), and `Qwen3.8-27B`
+   `C_VERIFY_NAX_QMV` affine NAX decode projections verify against the `FP32`
+   reference within tolerance for two to four greedy streams on NAX GPUs.
 4. **Real multi-turn sessions:** Text prompts come from long multi-turn
    engineering sessions: (1) `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`,
    `Qwen3.8-27B`, M5 Pro `Qwen4-35B-A3B` and M5 Max `Qwen4-35B-A3B` GGUF cut at

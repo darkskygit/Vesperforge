@@ -555,8 +555,13 @@ fn budget_of(max_tokens: u64) -> LaneBudget {
 #[test]
 fn request_lane_plan_applies_readout_width_and_candidate_errors() {
     let candidate = precision::candidate_plan_override();
-    for (greedy, default_plan) in [(true, Plan::C_QWEN_WIDE_M4), (false, Plan::EXACT)] {
-        let result = request_lane_plan(precision::ModelKind::Qwen27, PrecisionMode::Auto, &budget_of(8192), 4, greedy);
+    for (greedy, width, default_plan) in [
+        (true, 1, Plan::EXACT),
+        (true, 2, Plan::C_VERIFY_NAX_QMV),
+        (true, 4, Plan::C_VERIFY_NAX_QMV),
+        (false, 4, Plan::EXACT),
+    ] {
+        let result = request_lane_plan(precision::ModelKind::Qwen27, PrecisionMode::Auto, &budget_of(8192), width, greedy);
         match &candidate {
             Ok(plan) => {
                 let expected = plan.unwrap_or(default_plan);
@@ -4931,7 +4936,7 @@ mod gguf_tests {
     }
 
     #[test]
-    fn prepared_budget_keys_the_lane_plan_at_the_32k_bucket_edge() {
+    fn prepared_budget_keys_the_lane_plan_across_the_32k_bucket_edge() {
         if precision::candidate_plan_override() != Ok(None) {
             return;
         }
@@ -5002,18 +5007,16 @@ mod gguf_tests {
             let lane = request_lane_plan(precision::ModelKind::Qwen27, PrecisionMode::Auto, &prepared.budget, 4, greedy);
             (prepared.budget.max_tokens, lane.unwrap())
         };
+        let nax = Plan::C_VERIFY_NAX_QMV;
         let (short_budget, short) = plan(1_024, 0.0);
-        assert_eq!((short_budget, short), (1_152, Plan::C_QWEN_WIDE_M4));
+        assert_eq!((short_budget, short), (1_152, nax));
         assert_eq!(plan(1_024, 0.7).1, Plan::EXACT);
-        // Full budgets 32,767 to 32,770: the same cells the batch CLI admission test checks.
-        for (count, wide) in [(32_639, true), (32_640, true), (32_641, false), (32_642, false)] {
+        // Full budgets 32,767 to 32,770: the certified plan keeps the lane on both sides of the edge.
+        for count in [32_639, 32_640, 32_641, 32_642] {
             let (max_tokens, lane) = plan(count, 0.0);
             assert_eq!(max_tokens, count as u64 + 128);
-            let expected = if wide { Plan::C_QWEN_WIDE_M4 } else { Plan::EXACT };
-            assert_eq!(lane, expected, "count {count}");
-            assert_eq!(precision::effective_decode_plans(&[lane; 4]), vec![expected; 4]);
-            let mixed = [short, short, short, lane];
-            assert_eq!(precision::effective_decode_plans(&mixed), vec![expected; 4], "mixed count {count}");
+            assert_eq!(lane, nax, "count {count}");
+            assert_eq!(precision::effective_decode_plans(&[short, short, short, lane]), vec![nax; 4], "count {count}");
         }
     }
 

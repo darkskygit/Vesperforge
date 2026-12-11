@@ -52,26 +52,33 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 
 - `--precision exact` (`Plan::EXACT`) is bit-exact: same input, same tokens, on every width and every run. `--precision auto`
   shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. The exception
-  is the `AUTO_CERTIFIED` plan `C_QWEN_WIDE_M4`: four greedy Qwen3.8-27B lanes whose prompt plus generation budget fits
-  in 32,768 tokens use certified wide decode (`docs/runtime.md`). A fused kernel
+  is the `AUTO_CERTIFIED` plan `C_VERIFY_NAX_QMV`: two to four greedy Qwen3.8-27B lanes on NAX GPUs use affine NAX
+  decode projections at every context length and keep `2W` MTP verification active (`docs/runtime.md`).
+  `--precision exact` and `W = 1` stay bit-exact. A fused kernel
   enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph,
-  with four approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
+  with five approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
   bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
   stock reference within tolerance, `MOSS-Image` `--precision auto` defaults to native `BF16` block projections with an
   `FP32` residual trunk (while `--precision exact` keeps `TF32`/`FP32` and `VESPERFORGE_MOSS_FP16_PROJ=1` or
-  `VESPERFORGE_MOSS_FP16_SDPA=1` enables the opt-in prescaled `FP16` paths), Ling-3.2 fused Metal kernels, and ERNIE-5.5
-  prefill kernels (`Plan::C_ERNIE55_PREFILL`). Ling-3.2 uses paged Flash-MLA and block-FP8 matrix MoE prefill in
+  `VESPERFORGE_MOSS_FP16_SDPA=1` enables the opt-in prescaled `FP16` paths), Ling-3.2 fused Metal kernels, ERNIE-5.5
+  prefill kernels (`Plan::C_ERNIE55_PREFILL`), and Qwen3.8-27B affine NAX decode projections (`Plan::C_VERIFY_NAX_QMV`).
+  Ling-3.2 uses paged Flash-MLA and block-FP8 matrix MoE prefill in
   `auto` and `fast`, and reference prefill for long chunks in `exact`. The 2-pass paged MLA decode
   path keeps bit-exact single-row, batched-decode, and NextN verify self-consistency in every mode,
   with outputs verified against the FP32 reference within tolerance. ERNIE-5.5 uses Metal 4 NAX 4-SG Split-D prefill
   attention and BF16 absorbed MLA matmul in `auto` and `fast` (verified within tolerance against the FP32 reference),
   while `--precision exact`, single-row and batched decode, and DSpark verification keep bit-exact FP32/reference paths.
+  Qwen3.8-27B `C_VERIFY_NAX_QMV` runs for two to four greedy lanes on NAX GPUs. Its projections are verified against the
+  FP32 reference within tolerance, with structural rollback, width and MTP parity and a non-inferior paired session
+  benchmark. `--precision exact`, `W = 1`, sampled or constrained lanes and GPUs without NAX keep bit-exact paths.
 - Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
   `native/precision_env.hpp`. That header is for test and probe harnesses only.
 - Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated
   from lossy requests.
 - A lossy plan is an explicit `Plan` bit. It enters `AUTO_CERTIFIED` only after `tools/lossy_gate.py` (which drives
-  `vesperforge-lossy-gate`) and the paired real-session check `tools/session_bench_eval.py` both pass. A lossy lane
+  `vesperforge-lossy-gate`) and the paired real-session check `tools/session_bench_eval.py` both pass, or as a named
+  FP32 reference tolerance exception above with an all-green structural rollback, width and MTP receipt and a paired
+  session benchmark without accuracy loss. Never relax the `tools/lossy_gate.py` thresholds to admit a plan. A lossy lane
   must roll back to the exact plan through `SessionTransaction` (`native/session_transaction.hpp`) without a copy.
 - `VESPERFORGE_*` variables select the stock control in an A/B run. The default is the qualified path. Document each
   one next to the code that reads it.
@@ -89,8 +96,9 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 
 - Serve concurrent streams with ragged cohort prefill and batched decode. Never fall back to serial queues. Never turn
   off MTP to make batching work.
-- Batched decode reads each weight once for all ready lanes (`native/row_exact_qmv.hpp`) and keeps each row's
-  reduction order, so `W > 1` matches `W = 1` at `0 ULP`. Batched MTP verifies `2W` rows in one trunk pass.
+- Batched decode reads each weight once for all ready lanes (`native/row_exact_qmv.hpp`). On exact routes it keeps
+  each row's reduction order, so `W > 1` matches `W = 1` at `0 ULP`. Batched MTP verifies `2W` rows in one trunk pass.
+  Two to four greedy Qwen3.8-27B lanes on NAX GPUs use the certified `C_VERIFY_NAX_QMV` affine NAX projections instead.
 - Build every custom kernel in `native/` with `vf::metal_kernel` (`native/metal_kernel.hpp`), never
   `mx::fast::metal_kernel`. On an older GPU without NAX a pipeline can allow fewer threads than a launch asks for,
   and MLX then refuses the launch.

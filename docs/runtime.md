@@ -55,12 +55,15 @@ without unbounded blocking.
 
 - Decode takes the ready lanes of one precision plan, at most four per tick from
   a rotating cursor, so every lane advances when more than four are ready.
-  Greedy lanes on their MTP timeline verify `2W` rows in one exact trunk pass.
-  Four greedy Qwen3.8-27B lanes whose prompt plus generation budget fits in
-  32,768 tokens use ordinary
-  wide decode when they share the certified plan. Smaller groups, mixed exact
-  groups and longer contexts can verify MTP pairs under the exact plan while
-  their timelines are ready. The scheduler requires at least two matching lanes
+  Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass. The
+  pass is exact on every route except one. Two to four greedy Qwen3.8-27B lanes
+  on a NAX GPU take the certified `C_VERIFY_NAX_QMV` affine NAX projections at
+  every context length and keep verifying MTP pairs under them. One lane,
+  sampled or constrained lanes and GPUs without NAX run the exact plan. The
+  plan displaces `--draft-model` only when the native MTP head is loaded and
+  the GPU has NAX. The batch CLI loads no MTP head with `--draft-model`, so
+  the draft model stays there.
+  The scheduler requires at least two matching lanes
   to use a scheduler-selected `C_VERIFY_NAX_QMV` plan on a device call. An
   explicit candidate override or direct session plan keeps the bit at width one.
   Remaining greedy, sampled and constrained lanes can share a batched step that reads each
