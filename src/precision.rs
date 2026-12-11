@@ -271,7 +271,7 @@ pub struct Certification {
 }
 
 /// Version of the certification table. Bump it when certification changes.
-pub const CERTIFICATION_VERSION: u32 = 4;
+pub const CERTIFICATION_VERSION: u32 = 5;
 
 /// Certified `auto` promotions. An entry qualifies in one of two ways. It passes the full
 /// offline lossy gate and the un-truncated paired session benchmark blind holdout. Or it is a
@@ -279,16 +279,27 @@ pub const CERTIFICATION_VERSION: u32 = 4;
 /// rollback, width and MTP receipt and a paired session benchmark without accuracy loss. The
 /// lossy gate thresholds stay the same for both.
 ///
-/// `C_VERIFY_NAX_QMV` qualifies as such an exception. Two to four greedy lanes use it at every
-/// context length. One lane and GPUs without NAX keep `Plan::EXACT`.
-pub const AUTO_CERTIFIED: &[Certification] = &[Certification {
-    model: ModelKind::Qwen27,
-    buckets: (0, 5),
-    widths: (2, 4),
-    external_draft: false,
-    plan: Plan::C_VERIFY_NAX_QMV,
-    receipt_sha256: "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e",
-}];
+/// `C_VERIFY_NAX_QMV` qualifies as such an exception for Qwen3.8-27B and Qwen4-35B-A3B.
+/// Two to four greedy lanes use it at every context length. One lane and GPUs without NAX
+/// keep `Plan::EXACT`.
+pub const AUTO_CERTIFIED: &[Certification] = &[
+    Certification {
+        model: ModelKind::Qwen27,
+        buckets: (0, 5),
+        widths: (2, 4),
+        external_draft: false,
+        plan: Plan::C_VERIFY_NAX_QMV,
+        receipt_sha256: "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e",
+    },
+    Certification {
+        model: ModelKind::Qwen4Moe35B,
+        buckets: (0, 5),
+        widths: (2, 4),
+        external_draft: false,
+        plan: Plan::C_VERIFY_NAX_QMV,
+        receipt_sha256: "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c",
+    },
+];
 
 /// Knobs `fast` may add on top of `auto` once blind-holdout certification passes.
 pub const FAST_CERTIFIED: &[Certification] = &[];
@@ -586,19 +597,30 @@ mod tests {
     }
 
     #[test]
-    fn qwen27_nax_verify_certification_covers_every_context_from_two_to_four_lanes() {
-        for context in [1, 8192, 32_768, 32_769, 65_536, 65_537, 204_800, 1_048_576, usize::MAX] {
-            for width in 1..=5 {
-                let expected = if (2..=4).contains(&width) { Plan::C_VERIFY_NAX_QMV } else { Plan::EXACT };
-                assert_eq!(
-                    resolve_with_candidate(PrecisionMode::Auto, ModelKind::Qwen27, context, width, false, None),
-                    expected,
-                    "context {context} width {width}",
-                );
-                assert_eq!(
-                    resolve_with_candidate(PrecisionMode::Exact, ModelKind::Qwen27, context, width, false, None),
-                    Plan::EXACT,
-                );
+    fn nax_verify_certification_checks_context_width_and_external_draft() {
+        use ModelKind::*;
+        let contexts = [
+            1, 8192, 8193, 16_384, 16_385, 32_768, 32_769, 65_536, 65_537, 204_800, 262_144, 262_145,
+            1_000_000, 1_048_576, usize::MAX,
+        ];
+        for (model, certified) in [(Qwen27, true), (Qwen4Moe35B, true), (FlashNext, false)] {
+            for context in contexts {
+                for width in 1..=5 {
+                    for external_draft in [false, true] {
+                        let auto = if certified && !external_draft && (2..=4).contains(&width) {
+                            Plan::C_VERIFY_NAX_QMV
+                        } else {
+                            Plan::EXACT
+                        };
+                        for (mode, expected) in [(PrecisionMode::Auto, auto), (PrecisionMode::Exact, Plan::EXACT)] {
+                            assert_eq!(
+                                resolve_with_candidate(mode, model, context, width, external_draft, None),
+                                expected,
+                                "{model:?} {mode:?} context {context} width {width} external draft {external_draft}",
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -700,14 +722,15 @@ mod tests {
         assert_eq!(plan.for_decode(), plan);
         assert_eq!(parse_candidate_plan_override(Some("C_VERIFY_NAX_QMV")), Ok(Some(plan)));
         assert_eq!(parse_candidate_plan_override(Some("0x100000")), Ok(Some(plan)));
-        let certified: Vec<_> = AUTO_CERTIFIED.iter().filter(|entry| entry.plan.contains(plan)).collect();
-        assert_eq!(certified.len(), 1);
-        let entry = certified[0];
-        assert_eq!(
-            (entry.model, entry.buckets, entry.widths, entry.external_draft),
-            (Qwen27, (0, CONTEXT_BUCKETS.len() - 1), (2, 4), false)
-        );
-        assert!(!AUTO_CERTIFIED.iter().any(|entry| matches!(entry.model, Qwen4Moe35B | FlashNext)));
+        let certified: Vec<_> = AUTO_CERTIFIED.iter().filter(|entry| entry.plan == plan).collect();
+        assert_eq!(certified.len(), 2);
+        for (entry, model) in certified.into_iter().zip([Qwen27, Qwen4Moe35B]) {
+            assert_eq!(
+                (entry.model, entry.buckets, entry.widths, entry.external_draft),
+                (model, (0, CONTEXT_BUCKETS.len() - 1), (2, 4), false)
+            );
+        }
+        assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.model == FlashNext));
         for width in 1..=8 {
             assert_eq!(plan.for_decode_width(width), plan);
         }
@@ -789,10 +812,19 @@ mod tests {
 
     #[test]
     fn certified_tables_match_gate_receipts() {
-        assert_eq!(CERTIFICATION_VERSION, 4);
-        assert_eq!(AUTO_CERTIFIED.len(), 1);
+        use ModelKind::*;
+        assert_eq!(CERTIFICATION_VERSION, 5);
+        let receipts = [
+            (Qwen27, "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e"),
+            (Qwen4Moe35B, "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c"),
+        ];
+        assert_eq!(AUTO_CERTIFIED.len(), receipts.len());
         assert!(FAST_CERTIFIED.is_empty());
-        for entry in AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED.iter()) {
+        for (entry, (model, sha256)) in AUTO_CERTIFIED.iter().zip(receipts) {
+            assert_eq!(
+                (entry.model, entry.plan, entry.receipt_sha256),
+                (model, Plan::C_VERIFY_NAX_QMV, sha256)
+            );
             assert!(entry.plan.validate().is_ok());
             assert!(!entry.plan.is_exact());
             assert!(entry.buckets.0 <= entry.buckets.1 && entry.buckets.1 < CONTEXT_BUCKETS.len());
@@ -800,18 +832,18 @@ mod tests {
             assert_eq!(entry.receipt_sha256.len(), 64);
             assert!(entry.receipt_sha256.bytes().all(|b| b.is_ascii_hexdigit()));
         }
-        for model in [ModelKind::Qwen27, ModelKind::FlashNext, ModelKind::Qwen4Moe35B, ModelKind::Glm53, ModelKind::Moss] {
+        for model in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, Moss] {
             for context in [1, 8192, 8193, 32_768, 32_769, 65_536, 65_537, 204_800, 1_000_000] {
                 for width in 1..=4 {
                     assert_eq!(resolve(PrecisionMode::Exact, model, context, width), Plan::EXACT);
-                    let expected = if model == ModelKind::Qwen27 && width >= 2 {
+                    let expected = if matches!(model, Qwen27 | Qwen4Moe35B) && width >= 2 {
                         Plan::C_VERIFY_NAX_QMV
                     } else {
                         Plan::EXACT
                     };
                     assert_eq!(auto_plan_for(model, context, width), expected);
-                    assert_eq!(resolve(PrecisionMode::Auto, model, context, width), expected);
-                    assert_eq!(resolve(PrecisionMode::Fast, model, context, width), expected);
+                    assert_eq!(resolve_with_candidate(PrecisionMode::Auto, model, context, width, false, None), expected);
+                    assert_eq!(resolve_with_candidate(PrecisionMode::Fast, model, context, width, false, None), expected);
                 }
             }
         }

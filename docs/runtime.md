@@ -56,16 +56,18 @@ without unbounded blocking.
 - Decode takes the ready lanes of one precision plan, at most four per tick from
   a rotating cursor, so every lane advances when more than four are ready.
   Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass. The
-  pass is exact on every route except one. Two to four greedy Qwen3.8-27B lanes
-  on a NAX GPU take the certified `C_VERIFY_NAX_QMV` affine NAX projections at
-  every context length and keep verifying MTP pairs under them. One lane,
-  sampled or constrained lanes and GPUs without NAX run the exact plan. The
-  plan displaces `--draft-model` only when the native MTP head is loaded and
-  the GPU has NAX. The batch CLI loads no MTP head with `--draft-model`, so
-  the draft model stays there.
+  pass stays row-exact outside the certified route. In `--precision auto`,
+  two to four greedy lanes on Qwen3.8-27B or Qwen4-35B-A3B take the certified
+  `C_VERIFY_NAX_QMV` affine NAX projections at every context length on NAX
+  GPUs and keep verifying MTP pairs. One lane, sampled or constrained lanes,
+  GPUs without NAX and `--precision exact` use the exact plan on these models.
+  The plan displaces `--draft-model` only when the native MTP head is loaded
+  and the GPU has NAX. The batch CLI loads no MTP head with `--draft-model`,
+  so the draft model stays there.
   The scheduler requires at least two matching lanes
   to use a scheduler-selected `C_VERIFY_NAX_QMV` plan on a device call. An
   explicit candidate override or direct session plan keeps the bit at width one.
+  Flash-Next uses `C_VERIFY_NAX_QMV` only as an explicit candidate.
   Remaining greedy, sampled and constrained lanes can share a batched step that reads each
   weight once. The GPU samples each row with its own parameters and mask.
 - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged

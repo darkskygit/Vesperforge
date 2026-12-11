@@ -70,8 +70,11 @@ prefill in shared cohorts and decode or verify MTP pairs together. Sampled and
 constrained requests read one row each. In `exact` mode a request never changes
 the tokens of another request. In `auto` mode concurrent lanes share ragged
 cohort prefill tails while batched decode stays row-exact. The exception is two
-to four greedy `Qwen3.8-27B` lanes on a NAX GPU at any context length. They use
-the certified `C_VERIFY_NAX_QMV` decode projections (`docs/runtime.md`).
+to four greedy lanes on `Qwen3.8-27B` or `Qwen4-35B-A3B` on a NAX GPU at any
+context length. They use the certified `C_VERIFY_NAX_QMV` decode projections
+and keep MTP pair verification active. On these models, one lane, sampled or
+constrained requests, GPUs without NAX and `exact` mode keep bit-exact decode
+(`docs/runtime.md`).
 
 ## WebSocket
 

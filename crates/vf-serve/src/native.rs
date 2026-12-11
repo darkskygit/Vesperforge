@@ -554,25 +554,31 @@ fn budget_of(max_tokens: u64) -> LaneBudget {
 
 #[test]
 fn request_lane_plan_applies_readout_width_and_candidate_errors() {
+    use precision::ModelKind::*;
+
     let candidate = precision::candidate_plan_override();
-    for (greedy, width, default_plan) in [
-        (true, 1, Plan::EXACT),
-        (true, 2, Plan::C_VERIFY_NAX_QMV),
-        (true, 4, Plan::C_VERIFY_NAX_QMV),
-        (false, 4, Plan::EXACT),
-    ] {
-        let result = request_lane_plan(precision::ModelKind::Qwen27, PrecisionMode::Auto, &budget_of(8192), width, greedy);
-        match &candidate {
-            Ok(plan) => {
-                let expected = plan.unwrap_or(default_plan);
-                let expected = if greedy { expected } else { expected.for_decode_width(1) };
-                assert_eq!(result.unwrap(), expected);
+    let budget = budget_of(8192);
+    for (model, certified) in [(Qwen27, true), (Qwen4Moe35B, true), (FlashNext, false)] {
+        for (greedy, width) in [(true, 1), (true, 2), (true, 3), (true, 4), (true, 5), (false, 4)] {
+            let default_plan = if certified && greedy && (2..=4).contains(&width) {
+                Plan::C_VERIFY_NAX_QMV
+            } else {
+                Plan::EXACT
+            };
+            let result = request_lane_plan(model, PrecisionMode::Auto, &budget, width, greedy);
+            match &candidate {
+                Ok(plan) => {
+                    let expected = plan.unwrap_or(default_plan);
+                    let expected = if greedy { expected } else { expected.for_decode_width(1) };
+                    assert_eq!(result.unwrap(), expected, "{model:?} width {width} greedy {greedy}");
+                }
+                Err(message) => {
+                    let fault = result.unwrap_err();
+                    assert_eq!(fault.code, "invalid_request");
+                    assert_eq!(&fault.message, message);
+                }
             }
-            Err(message) => {
-                let fault = result.unwrap_err();
-                assert_eq!(fault.code, "invalid_request");
-                assert_eq!(&fault.message, message);
-            }
+            assert_eq!(request_lane_plan(model, PrecisionMode::Exact, &budget, width, greedy).unwrap(), Plan::EXACT);
         }
     }
 }

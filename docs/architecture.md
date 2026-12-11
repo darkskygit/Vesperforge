@@ -31,7 +31,23 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 
 ### Concurrent Decode and `2W`-Row Batched MTP
 - **Cross-lane weight sharing (`row_exact_qmv`)**: Ready lanes (`W = 1..4`) evaluate dense, shared-expert, GDN/KDA, QSA/MLA, and readout projections in one weight pass while preserving per-row reduction order (`0 ULP` vs single-lane decode).
-- **Affine NAX projections**: `C_VERIFY_NAX_QMV` selects split-K BF16 decode projections on NAX GPUs. `AUTO_CERTIFIED` enables it under `--precision auto` for two to four greedy Qwen3.8-27B lanes at every context length, while one lane and GPUs without NAX run `Plan::EXACT`. `VESPERFORGE_CANDIDATE_PLAN=C_VERIFY_NAX_QMV` selects it for one through eight rows for Qwen3.8-27B, Qwen4-35B-A3B, and Flash-Next. The kernel accumulates integer-code products and applies scales and biases in FP32 after each quantization group. FP32 rounding in the group affine terms follows the magnitude of the group products, so cancellation can amplify the error relative to the FP64 reference. If a split accumulates a non-finite result, it recomputes that split with per-element dequantization. If the final sum of the split results is non-finite, it rescales the partials to avoid overflow before cancellation. First candidate use checks that affine scales and biases are finite for 4-, 5-, 6-, and 8-bit weights with groups of 64 or 128. It prewarms the eligible formats. Decode uses the same projection for plain and speculative rows and keeps the existing projection when a tensor is ineligible. A non-finite MTP verification triggers the same exact replay policy as plain decode, including after a cohort shrinks to one lane. In the batch CLI the sentinel replays the whole request with the exact plan (`--sentinel active`). The server rolls the lane back to its step savepoint through `SessionTransaction` without a copy, switches it to the exact plan and replays that step. Batch summaries report projection calls by row count in `nax_verify_qmv_calls_by_width`.
+- **Affine NAX projections**: `C_VERIFY_NAX_QMV` selects split-K BF16 decode projections on NAX GPUs.
+  `AUTO_CERTIFIED` enables it under `--precision auto` for two to four greedy lanes on Qwen3.8-27B or Qwen4-35B-A3B
+  at every context length. One lane, sampled or constrained lanes, GPUs without NAX and `--precision exact` use
+  `Plan::EXACT` for these models. `VESPERFORGE_CANDIDATE_PLAN=C_VERIFY_NAX_QMV` selects the projections for one
+  through eight rows for Qwen3.8-27B, Qwen4-35B-A3B and Flash-Next. Flash-Next uses the projections only as an
+  explicit candidate. The kernel accumulates integer-code products and applies scales and biases in FP32 after
+  each quantization group. FP32 rounding in the group affine terms follows the magnitude of the group products,
+  so cancellation can amplify the error relative to the FP64 reference. If a split accumulates a non-finite
+  result, it recomputes that split with per-element dequantization. If the final sum of the split results is
+  non-finite, it rescales the partials to avoid overflow before cancellation. First use checks that affine scales
+  and biases are finite for 4-, 5-, 6-, and 8-bit weights with groups of 64 or 128. It prewarms the eligible
+  formats. Decode uses the same projection for plain and speculative rows and keeps the existing projection
+  when a tensor is ineligible. In the batch CLI, `--sentinel active` can rewind a lossy request to its prefill
+  frontier and replay it with the exact plan, including after a cohort shrinks to one lane. The server replays
+  a non-finite lossy step with the exact plan. For plain decode it rolls the lane back to its step savepoint
+  through `SessionTransaction` without a copy. MTP verification restores the input frontier before returning
+  a failed step. Batch summaries report projection calls by row count in `nax_verify_qmv_calls_by_width`.
 - **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` rows in a single trunk pass:
   - `flash_batch_qsa` batches both 1-row (`W` rows) and 2-row verify-pair (`2W` rows) sparse block selection (`pair_tokens`) and strided indexed attention (`grid.z = heads * rows`, reading packed selector rows in place without padding or slicing).
   - `GLM-5.3-Flash` `W=1` MTP fuses 2-row `hc_decode_v2`, 2-row `kda_decode_v2`, and batched `absorb_key` / `absorb_value` inside `trunk_pair`. `W=2..4` uses `1R+1W` deferred rank-1 KDA `step_pairs`.
