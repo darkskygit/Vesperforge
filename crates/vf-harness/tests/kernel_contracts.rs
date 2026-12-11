@@ -483,7 +483,7 @@ async fn recovery_seals_dead_runs_marks_intent_unknown_and_spares_live_owner() {
         rusqlite::params![call_x, session_id],
     )
     .unwrap();
-    let insert_run = "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, draft_json, updated_ms) VALUES (?1, ?2, ?3, 9, ?4, 'running', ?5, 0)";
+    let insert_run = "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, draft_json, updated_ms, lock_protocol) VALUES (?1, ?2, ?3, 9, ?4, 'running', ?5, 0, 2)";
     conn.execute(
         insert_run,
         rusqlite::params![session_id, "main", "deadbeef01", call_x, ""],
@@ -491,7 +491,7 @@ async fn recovery_seals_dead_runs_marks_intent_unknown_and_spares_live_owner() {
     .unwrap();
     let dead_tool_run = conn.last_insert_rowid();
     conn.execute(
-        "INSERT INTO exec (call_node_id, run_id, class, state) VALUES (?1, ?2, 'shell', 'intent')",
+        "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'shell', 'intent', 2)",
         rusqlite::params![call_x, dead_tool_run],
     )
     .unwrap();
@@ -808,7 +808,8 @@ async fn approval_waits_durably_and_resolves_once_by_fingerprint() {
 fn concurrent_immediate_writers_never_see_busy_and_one_active_run_per_branch() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("harness.sqlite");
-    db::ensure_schema(&mut db::open(&path).unwrap()).unwrap();
+    let lock = vf_harness::kernel::lock::ProcLock::acquire(&dir.path().join("locks"), "schema").unwrap();
+    db::ensure_schema(&mut db::open(&path).unwrap(), &lock).unwrap();
     let threads: Vec<_> = (0..8)
         .map(|t| {
             let path = path.clone();
@@ -836,7 +837,7 @@ fn concurrent_immediate_writers_never_see_busy_and_one_active_run_per_branch() {
     let conn = db::open(&path).unwrap();
     let run = |branch: &str, status: &str| {
         conn.execute(
-            "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms) VALUES (1, ?1, 'o1', 1, ?2, 0)",
+            "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol) VALUES (1, ?1, 'o1', 1, ?2, 0, 2)",
             rusqlite::params![branch, status],
         )
     };

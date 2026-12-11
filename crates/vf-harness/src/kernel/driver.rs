@@ -354,7 +354,15 @@ async fn run_tool(
         Some(target) => Some(tokio::select! {
             biased;
             () = cancelled(&mut cancel) => return Ok(false),
-            guard = kernel.lock_tool_write(&start.workspace, target, call_node) => guard?,
+            guard = kernel.lock_tool_write(&start.workspace, target, call_node) => match guard {
+                Ok(guard) => guard,
+                // A busy target fails this call only. Sibling calls and the run go on.
+                Err(KernelError::Rejected { code: "rollback_active", message }) => {
+                    let out = ToolOutput::error(message);
+                    return kernel.commit_result(&addr, &start, call_node, &call, out, None);
+                }
+                Err(err) => return Err(err),
+            },
         }),
         None => None,
     };
@@ -465,7 +473,14 @@ async fn run_tool(
         Some(tokio::select! {
             biased;
             () = cancelled(&mut cancel) => return Ok(false),
-            guard = kernel.lock_tool_write(&start.workspace, &valid.target, call_node) => guard?,
+            guard = kernel.lock_tool_write(&start.workspace, &valid.target, call_node) => match guard {
+                Ok(guard) => guard,
+                Err(KernelError::Rejected { code: "rollback_active", message }) => {
+                    let out = ToolOutput::error(message);
+                    return kernel.commit_sandbox_result(&addr, &start, call_node, &call, &out, None, true);
+                }
+                Err(err) => return Err(err),
+            },
         })
     } else {
         None
@@ -896,8 +911,9 @@ impl SessionKernel {
     ) -> Result<(), KernelError> {
         let envs = self.write(|tx| {
             tx.execute(
-                "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![call_node, start.run_id, class.as_str(), state.as_str(), args.to_string(), fp],
+                "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp, lock_protocol)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![call_node, start.run_id, class.as_str(), state.as_str(), args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
             )?;
             Ok(vec![tree::log(tx, start.session_id, None, addr, Some(start.run_id), tool_event(addr, start, call_node, tool, state))?])
         })?;
@@ -955,8 +971,9 @@ impl SessionKernel {
                 return Ok(None);
             }
             tx.execute(
-                "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp) VALUES (?1, ?2, ?3, 'awaiting', ?4, ?5)",
-                params![call_node, start.run_id, class.as_str(), args.to_string(), fp],
+                "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp, lock_protocol)
+                 VALUES (?1, ?2, ?3, 'awaiting', ?4, ?5, ?6)",
+                params![call_node, start.run_id, class.as_str(), args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
             )?;
             let mut envs = vec![tree::log(
                 tx,

@@ -550,8 +550,16 @@ impl SessionKernel {
         let locks_dir = cfg.data_dir.join("locks");
         let owner = uuid::Uuid::new_v4().simple().to_string();
         let lock = ProcLock::acquire(&locks_dir, &owner)?;
-        let mut conn = db::open(&cfg.data_dir.join("harness.sqlite"))?;
-        db::ensure_schema(&mut conn)?;
+        let opened = db::open(&cfg.data_dir.join("harness.sqlite"))
+            .and_then(|mut conn| db::ensure_schema(&mut conn, &lock).map(|()| conn));
+        let conn = match opened {
+            Ok(conn) => conn,
+            Err(err) => {
+                // No run names this owner yet, so its lock file only blocks later starts.
+                let _ = lock.retire();
+                return Err(err);
+            }
+        };
         let (bus, _) = broadcast::channel(1024);
         let kernel = Self {
             sandbox_grants: true,
@@ -1034,9 +1042,9 @@ impl SessionKernel {
                 |row| row.get(0),
             )?;
             tx.execute(
-                "INSERT INTO run (session_id, branch_id, owner, turn_key, epoch, tail_node_id, status, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7)",
-                params![s.id, addr.branch, self.inner.owner, turn_key, epoch, user, db::now_ms()],
+                "INSERT INTO run (session_id, branch_id, owner, turn_key, epoch, tail_node_id, status, updated_ms, lock_protocol)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?8)",
+                params![s.id, addr.branch, self.inner.owner, turn_key, epoch, user, db::now_ms(), db::WRITE_LOCK_PROTOCOL],
             )?;
             let run_id = tx.last_insert_rowid();
             if !tree::cas_head(tx, s.id, &addr.branch, b.head, user)? {

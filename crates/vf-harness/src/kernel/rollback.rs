@@ -165,6 +165,24 @@ pub(super) fn workspace_has_intent(conn: &Connection, root: &Path) -> Result<boo
     rollback_intent_conflicts(conn, root, &[])
 }
 
+/// Whether a rollback intent covers the workspace of a retried call, or the file that call last
+/// locked for writing. The file check reaches a hard link in another workspace.
+pub(super) fn retry_has_intent(conn: &Connection, root: &Path, call: i64) -> Result<bool, KernelError> {
+    let target: Option<String> = conn
+        .query_row(
+            "SELECT write_target FROM exec WHERE call_node_id = ?1",
+            [call],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let targets = match target {
+        Some(target) => write_identities(Path::new(&target), true)?,
+        None => Vec::new(),
+    };
+    rollback_intent_conflicts(conn, root, &targets)
+}
+
 fn rollback_intent_conflicts(
     conn: &Connection,
     root: &Path,
@@ -209,10 +227,7 @@ fn workspace_has_run(
         }
         let path: Option<String> = row.get(1)?;
         if let Some(path) = path {
-            let active = FileIdentity {
-                path: path.into(),
-                inode: row.get(2)?,
-            };
+            let active = FileIdentity::keyed(path.into(), row.get(2)?);
             if targets.iter().any(|target| target.overlaps(&active))
                 || (!targets.is_empty()
                     && FileIdentity::read(&active.path)
@@ -348,7 +363,168 @@ pub(super) fn begin_capture(workspace: &Path, target: &Path) -> Option<WriteCapt
 
 struct FileIdentity {
     path: PathBuf,
+    /// Lock and overlap key of `path` from `name_key`, so every spelling that names one entry
+    /// shares it even before the entry exists.
+    key: Vec<u8>,
     inode: Option<String>,
+}
+
+/// Whether the volume that holds `path` tells names apart by case. A volume that cannot answer
+/// counts as case-insensitive, which only adds shared locks.
+#[cfg(target_os = "macos")]
+fn volume_is_case_sensitive(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(existing) = existing_ancestor(path) else {
+        return false;
+    };
+    let Ok(raw) = std::ffi::CString::new(existing.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `raw` is a NUL-terminated path that outlives the call.
+    unsafe { libc::pathconf(raw.as_ptr(), libc::_PC_CASE_SENSITIVE) == 1 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn volume_is_case_sensitive(_: &Path) -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn existing_ancestor(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
+}
+
+/// Bytes that two spellings of `path` share exactly when the volume resolves them to one entry.
+///
+/// macOS volumes match names under Unicode canonical equivalence, so the key takes the
+/// decomposed form there, and a case-insensitive volume also folds case. Elsewhere only a
+/// case-insensitive volume changes the bytes.
+fn name_key(path: &Path, case_sensitive: bool) -> Vec<u8> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    let Some(text) = path.to_str() else {
+        return if case_sensitive { raw.to_vec() } else { raw.to_ascii_lowercase() };
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(key) = core_foundation::decomposed(text, !case_sensitive) {
+        return key;
+    }
+    if case_sensitive { raw.to_vec() } else { text.to_lowercase().into_bytes() }
+}
+
+/// Unicode decomposition and case folding through CoreFoundation, the library that applies
+/// the same rules as the macOS volumes.
+#[cfg(target_os = "macos")]
+mod core_foundation {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type Index = isize;
+    type StringRef = *mut c_void;
+
+    const ENCODING_UTF8: u32 = 0x0800_0100;
+    const NORMALIZATION_FORM_D: Index = 0;
+    const COMPARE_CASE_INSENSITIVE: usize = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Range {
+        location: Index,
+        length: Index,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            len: Index,
+            encoding: u32,
+            external: u8,
+        ) -> StringRef;
+        fn CFStringCreateMutableCopy(alloc: *const c_void, max: Index, text: StringRef) -> StringRef;
+        fn CFStringNormalize(text: StringRef, form: Index);
+        fn CFStringFold(text: StringRef, options: usize, locale: *const c_void);
+        fn CFStringGetLength(text: StringRef) -> Index;
+        fn CFStringGetBytes(
+            text: StringRef,
+            range: Range,
+            encoding: u32,
+            loss: u8,
+            external: u8,
+            buffer: *mut u8,
+            max: Index,
+            used: *mut Index,
+        ) -> Index;
+        fn CFRelease(object: *const c_void);
+    }
+
+    /// Releases a created CoreFoundation object when dropped.
+    struct Owned(StringRef);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: `Owned` holds the only reference that this module created.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    fn owned(text: StringRef) -> Option<Owned> {
+        (!text.is_null()).then_some(Owned(text))
+    }
+
+    /// Canonical decomposed UTF-8 of `text`, case folded when `fold` is set. `None` when
+    /// CoreFoundation cannot convert the text.
+    pub(super) fn decomposed(text: &str, fold: bool) -> Option<Vec<u8>> {
+        if text.is_empty() {
+            return Some(Vec::new());
+        }
+        let len = Index::try_from(text.len()).ok()?;
+        // SAFETY: every pointer passed below is either null where CoreFoundation allows it or
+        // points at memory that outlives the call, and each created object is released once.
+        unsafe {
+            let source = owned(CFStringCreateWithBytes(
+                ptr::null(),
+                text.as_ptr(),
+                len,
+                ENCODING_UTF8,
+                0,
+            ))?;
+            let name = owned(CFStringCreateMutableCopy(ptr::null(), 0, source.0))?;
+            CFStringNormalize(name.0, NORMALIZATION_FORM_D);
+            if fold {
+                CFStringFold(name.0, COMPARE_CASE_INSENSITIVE, ptr::null());
+                // Folding can yield precomposed characters.
+                CFStringNormalize(name.0, NORMALIZATION_FORM_D);
+            }
+            let range = Range {
+                location: 0,
+                length: CFStringGetLength(name.0),
+            };
+            let mut size: Index = 0;
+            let read = |buffer: *mut u8, max: Index, used: &mut Index| {
+                CFStringGetBytes(
+                    name.0,
+                    range,
+                    ENCODING_UTF8,
+                    0,
+                    0,
+                    buffer,
+                    max,
+                    used,
+                )
+            };
+            if read(ptr::null_mut(), 0, &mut size) != range.length {
+                return None;
+            }
+            let mut bytes = vec![0; usize::try_from(size).ok()?];
+            let mut used: Index = 0;
+            if read(bytes.as_mut_ptr(), size, &mut used) != range.length || used != size {
+                return None;
+            }
+            Some(bytes)
+        }
+    }
 }
 
 impl FileIdentity {
@@ -373,11 +549,25 @@ impl FileIdentity {
         };
         #[cfg(not(unix))]
         let inode = None;
-        Ok(Self { path, inode })
+        Ok(Self::keyed(path, inode))
+    }
+
+    /// Keys an absolute path whose existing directories are already canonical.
+    fn keyed(path: PathBuf, inode: Option<String>) -> Self {
+        let case_sensitive = volume_is_case_sensitive(&path);
+        Self::with_keys(path, inode, case_sensitive)
+    }
+
+    fn with_keys(path: PathBuf, inode: Option<String>, case_sensitive: bool) -> Self {
+        Self {
+            key: name_key(&path, case_sensitive),
+            path,
+            inode,
+        }
     }
 
     fn overlaps(&self, other: &Self) -> bool {
-        self.path == other.path || self.inode.is_some() && self.inode == other.inode
+        self.key == other.key || self.inode.is_some() && self.inode == other.inode
     }
 }
 
@@ -400,7 +590,7 @@ fn write_keys(identities: &[FileIdentity]) -> BTreeSet<Vec<u8>> {
     let mut keys = BTreeSet::new();
     for identity in identities {
         let mut path = b"path:".to_vec();
-        path.extend_from_slice(identity.path.as_os_str().as_encoded_bytes());
+        path.extend_from_slice(&identity.key);
         keys.insert(path);
         if let Some(inode) = &identity.inode {
             keys.insert(inode.as_bytes().to_vec());
@@ -460,13 +650,8 @@ impl SessionKernel {
         let guard = self.lock_file_write(target, true).await?;
         let identity = &guard.identities[0];
         let root = layout::normalized_workspace(workspace)?;
-        self.write(|tx| {
-            if rollback_intent_conflicts(tx, &root, &guard.identities)? {
-                return Err(rejected(
-                    "rollback_active",
-                    "a file rollback is active for this target",
-                ));
-            }
+        // The target is recorded even when a rollback holds it, so a retry can check it first.
+        let busy = self.write(|tx| {
             let updated = tx.execute(
                 "UPDATE exec SET write_target = ?2, write_inode = ?3
                  WHERE call_node_id = ?1 AND state = 'intent'",
@@ -475,8 +660,14 @@ impl SessionKernel {
             if updated != 1 {
                 return Err(KernelError::Stale("file write intent is gone".to_owned()));
             }
-            Ok(())
+            rollback_intent_conflicts(tx, &root, &guard.identities)
         })?;
+        if busy {
+            return Err(rejected(
+                "rollback_active",
+                "a file rollback is active for this target",
+            ));
+        }
         Ok(guard)
     }
 
@@ -605,6 +796,16 @@ fn tracked_range(
 ) -> Result<(BTreeMap<String, FileRange>, Vec<FileRollbackUntrackedCall>), KernelError> {
     let mut files: BTreeMap<String, FileRange> = BTreeMap::new();
     let mut untracked = Vec::new();
+    // Spellings that name one entry, such as `Foo.txt` and `foo.txt` on a case-insensitive
+    // volume, form one range under the first spelling, so the range keeps the oldest before image.
+    let case_sensitive = volume_is_case_sensitive(root);
+    let mut spellings: HashMap<Vec<u8>, String> = HashMap::new();
+    let mut name = |path: String| -> String {
+        spellings
+            .entry(name_key(Path::new(&path), case_sensitive))
+            .or_insert(path)
+            .clone()
+    };
     let mut exec =
         conn.prepare_cached("SELECT class, state, file_path FROM exec WHERE call_node_id = ?1")?;
     let mut changes = conn.prepare_cached(
@@ -618,7 +819,7 @@ fn tracked_range(
         if node.kind == NodeKind::FileRollback {
             let mut rows = settled.query([node.id])?;
             while let Some(row) = rows.next()? {
-                let path: String = row.get(0)?;
+                let path = name(row.get(0)?);
                 let Some(range) = files.get_mut(&path) else {
                     continue;
                 };
@@ -666,7 +867,7 @@ fn tracked_range(
                 }
                 let before = decode(&row.get::<_, String>(1)?)?;
                 let after = decode(&row.get::<_, String>(2)?)?;
-                add_change(&mut files, path, node.id, before, after);
+                add_change(&mut files, name(path), node.id, before, after);
                 tracked = true;
             }
             if !tracked
@@ -677,7 +878,7 @@ fn tracked_range(
             {
                 add_change(
                     &mut files,
-                    relative,
+                    name(relative),
                     node.id,
                     Image::Unavailable,
                     Image::Unavailable,
@@ -1121,12 +1322,12 @@ impl SessionKernel {
                 let outcome = outcome_name(write.initial.outcome);
                 tx.execute(
                     "INSERT INTO file_rollback_file (node_id, file_path, owner, workspace_root, state, outcome,
-                        initial_outcome, saved_blob_hash, updated_ms, restore_json, replaced_mode)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        initial_outcome, saved_blob_hash, updated_ms, restore_json, replaced_mode, lock_protocol)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![node_id, write.initial.path, self.inner.owner, cached.workspace.to_string_lossy(),
                         if pending { "intent" } else { "done" }, (!pending).then_some(outcome), outcome,
                         write.initial.saved_blob_hash, db::now_ms(), encode(&write.restore)?,
-                        write.replaced.as_ref().and_then(|image| image.mode)],
+                        write.replaced.as_ref().and_then(|image| image.mode), db::WRITE_LOCK_PROTOCOL],
                 )?;
             }
             let event = tree::node_event(addr, tree::node(tx, &addr.session, node_id)?);
@@ -1426,6 +1627,50 @@ mod tests {
             registry: Arc::new(Registry::new(Vec::new())),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn spellings_of_one_entry_share_write_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let keyed = |relative: &str, case_sensitive: bool| {
+            FileIdentity::with_keys(root.join(relative), None, case_sensitive)
+        };
+        for (left, right) in [("Foo.txt", "foo.txt"), ("Sub/Foo.txt", "sub/FOO.txt")] {
+            let (a, b) = (keyed(left, false), keyed(right, false));
+            assert!(a.overlaps(&b), "{left} and {right} name one entry");
+            assert_eq!(write_keys(&[a]), write_keys(&[b]));
+            let (a, b) = (keyed(left, true), keyed(right, true));
+            assert!(!a.overlaps(&b), "{left} and {right} stay apart");
+            assert!(write_keys(&[a]).is_disjoint(&write_keys(&[b])));
+        }
+        // A pending inode key never splits a created entry from a pending one.
+        let created = FileIdentity::with_keys(root.join("Foo.txt"), Some("inode:1:2".into()), false);
+        assert!(created.overlaps(&keyed("foo.txt", false)));
+        assert!(write_keys(&[keyed("foo.txt", false)]).is_subset(&write_keys(&[created])));
+
+        // Composed and decomposed spellings name one entry on macOS, at any depth and whether or
+        // not their directories exist yet.
+        let pairs = [("\u{e9}.txt", "e\u{301}.txt"), ("\u{e9}/\u{e9}.txt", "e\u{301}/e\u{301}.txt")];
+        for created in [false, true] {
+            if created {
+                std::fs::create_dir(root.join("\u{e9}")).unwrap();
+            }
+            for (composed, decomposed) in pairs {
+                for case_sensitive in [false, true] {
+                    let (a, b) = (keyed(composed, case_sensitive), keyed(decomposed, case_sensitive));
+                    assert_eq!(a.overlaps(&b), cfg!(target_os = "macos"), "{composed:?} {created}");
+                    assert_eq!(
+                        write_keys(&[a]) == write_keys(&[b]),
+                        cfg!(target_os = "macos"),
+                        "{composed:?} {created}",
+                    );
+                }
+            }
+        }
+        let (upper, lower) = (keyed("\u{c9}/X.txt", false), keyed("e\u{301}/x.txt", false));
+        assert_eq!(upper.overlaps(&lower), cfg!(target_os = "macos"));
+        assert!(!keyed("\u{c9}.txt", true).overlaps(&keyed("\u{e9}.txt", true)));
     }
 
     #[cfg(unix)]

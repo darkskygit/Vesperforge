@@ -270,6 +270,9 @@ pub struct VfWebApp {
     pub rollback_retry: Option<PendingPreflight>,
     pub rollback_queued: Option<(FileRollbackPlan, RollbackRequest, Option<i64>)>,
     pub undo_toast: Option<UndoToast>,
+    /// Session, branch and record of a rollback whose settlement still owes a receipt toast. It
+    /// outlives the toast that announced it and clears when the view moves elsewhere.
+    pending_rollback_toast: Option<(String, String, i64)>,
     pub local_clock_ms: u64,
     pub layout_chip_hovered: bool,
     reset_op: Option<(String, StageLayoutRef)>,
@@ -332,6 +335,7 @@ impl VfWebApp {
             rollback_retry: None,
             rollback_queued: None,
             undo_toast: None,
+            pending_rollback_toast: None,
             local_clock_ms: 0,
             layout_chip_hovered: false,
             reset_op: None,
@@ -501,15 +505,9 @@ impl VfWebApp {
                 branch_id,
                 node_id,
                 ..
-            } if self
-                .state
-                .session
-                .as_ref()
-                .is_some_and(|s| s.uid == *session_uid)
-                && self.state.active_branch_id() == Some(branch_id.as_str())
-                && self.undo_toast.as_ref().is_some_and(|toast| {
-                    toast.action == "rollback:focus_record" && toast.payload == node_id.to_string()
-                }) =>
+            } if self.pending_rollback_toast.as_ref().is_some_and(|(session, branch, node)| {
+                session == session_uid && branch == branch_id && node == node_id
+            }) && self.rollback_view_is(session_uid, branch_id) =>
             {
                 Some(*node_id)
             }
@@ -699,6 +697,13 @@ impl VfWebApp {
             .is_some_and(|t| self.now_ms >= t.until_ms)
         {
             self.undo_toast = None;
+        }
+        if self
+            .pending_rollback_toast
+            .as_ref()
+            .is_some_and(|(session, branch, _)| !self.rollback_view_is(session, branch))
+        {
+            self.pending_rollback_toast = None;
         }
         if self
             .transition
@@ -4576,12 +4581,28 @@ impl VfWebApp {
         }
     }
 
+    fn rollback_view_is(&self, session_uid: &str, branch_id: &str) -> bool {
+        self.state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.uid == session_uid)
+            && self.state.active_branch_id() == Some(branch_id)
+    }
+
     fn show_rollback_receipt(&mut self, node_id: i64) {
         let Some(rows) = self.state.rollback_rows.get(&node_id) else {
             return;
         };
         use FileRollbackOutcome::*;
-        let (text, label, action, tone) = if rows.iter().any(|row| row.outcome == Some(Pending)) {
+        let pending = rows.iter().any(|row| row.outcome == Some(Pending));
+        self.pending_rollback_toast = pending
+            .then(|| {
+                let session = self.state.session.as_ref()?.uid.clone();
+                let branch = self.state.active_branch_id()?.to_owned();
+                Some((session, branch, node_id))
+            })
+            .flatten();
+        let (text, label, action, tone) = if pending {
             (
                 "Rolling back files".to_owned(),
                 "View",
@@ -7717,7 +7738,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_opens_from_a_card_arms_applies_once_and_settles_the_record() {
+    fn rollback_opens_from_a_card_arms_applies_once_and_settles_the_record_after_the_toast_expires() {
         let mut app = phase_two_app();
         app.now_ms = 1000;
         let mut intents = Vec::new();
@@ -7780,6 +7801,10 @@ mod tests {
             app.undo_toast.as_ref().map(|toast| toast.text.as_str()),
             Some("Rolling back files")
         );
+        // The settlement arrives after the pending toast has expired.
+        app.now_ms += 7000;
+        let _ = app.render_frame(1280.0, 800.0, 1.0);
+        assert!(app.undo_toast.is_none());
         app.ingest_server_event(ServerEventEnvelope {
             seq: 10,
             event: vf_harness_proto::events::ServerEvent::FileRollbackSettled {

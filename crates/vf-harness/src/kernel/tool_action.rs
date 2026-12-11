@@ -269,10 +269,10 @@ impl SessionKernel {
         }
         if rerun {
             let root = super::layout::normalized_workspace(&workspace)?;
-            if super::rollback::workspace_has_intent(tx, &root)? {
+            if super::rollback::retry_has_intent(tx, &root, call_id)? {
                 return Err(KernelError::Rejected {
                     code: "rollback_active",
-                    message: "a file rollback is active in this workspace",
+                    message: "a file rollback is active for this workspace or target",
                 });
             }
             let args = call
@@ -304,9 +304,9 @@ impl SessionKernel {
             let epoch: i64 = tx.query_row("SELECT COALESCE(MAX(epoch), 0) + 1 FROM run WHERE session_id = ?1 AND branch_id = ?2",
                 params![session, addr.branch], |row| row.get(0))?;
             tx.execute(
-                "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6)",
-                 params![session, addr.branch, self.inner.owner, epoch, id, db::now_ms()],
+                "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7)",
+                 params![session, addr.branch, self.inner.owner, epoch, id, db::now_ms(), db::WRITE_LOCK_PROTOCOL],
             )?;
             let run_id = tx.last_insert_rowid();
             start = Some(ToolRetry {
@@ -455,10 +455,11 @@ mod tests {
                     call_id: Some(branch), body: "",
                     meta: Some(json!({"tool": "counter", "args": {"name": "fixture"}})),
                 })?;
-                tx.execute("INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms)
-                    VALUES (?1, ?2, ?3, 1, ?4, 'done', 0)", params![session, branch, kernel.owner(), call])?;
+                tx.execute("INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
+                    VALUES (?1, ?2, ?3, 1, ?4, 'done', 0, ?5)", params![session, branch, kernel.owner(), call, db::WRITE_LOCK_PROTOCOL])?;
                 let run = tx.last_insert_rowid();
-                tx.execute("INSERT INTO exec (call_node_id, run_id, class, state) VALUES (?1, ?2, 'read', ?3)", params![call, run, state])?;
+                tx.execute("INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'read', ?3, ?4)",
+                    params![call, run, state, db::WRITE_LOCK_PROTOCOL])?;
                 let head = if state == "done" {
                     tree::insert_node(tx, session, NewNode {
                         parent: Some(call), gen_id: None, kind: NodeKind::ToolResult, call_node_id: Some(call),

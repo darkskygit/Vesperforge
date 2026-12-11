@@ -4,6 +4,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::KernelError;
+use super::lock::ProcLock;
+
+/// File write lock protocol of this build. Every row this build inserts into `run`, `exec` or
+/// `file_rollback_file` carries it, and `ensure_schema` installs triggers that refuse rows from
+/// an older build. The older build takes file write locks under other keys, so it must not keep
+/// writing once a newer process has opened the database.
+pub const WRITE_LOCK_PROTOCOL: i64 = 2;
+
+/// Refuses rows from a build with an older file write lock protocol. Rows inserted before the
+/// upgrade keep the column default and stay readable and updatable.
+const LOCK_PROTOCOL_TRIGGERS: &str = r#"
+CREATE TRIGGER IF NOT EXISTS run_lock_protocol BEFORE INSERT ON run
+WHEN NEW.lock_protocol < 2 BEGIN SELECT RAISE(ABORT, 'data directory requires write lock protocol v2'); END;
+CREATE TRIGGER IF NOT EXISTS exec_lock_protocol BEFORE INSERT ON exec
+WHEN NEW.lock_protocol < 2 BEGIN SELECT RAISE(ABORT, 'data directory requires write lock protocol v2'); END;
+CREATE TRIGGER IF NOT EXISTS file_rollback_file_lock_protocol BEFORE INSERT ON file_rollback_file
+WHEN NEW.lock_protocol < 2 BEGIN SELECT RAISE(ABORT, 'data directory requires write lock protocol v2'); END;
+"#;
 
 /// Schema of `harness.sqlite`. `assetpack` keeps its own `ap_` tables in the same file.
 pub const SCHEMA: &str = r#"
@@ -87,7 +105,8 @@ CREATE TABLE IF NOT EXISTS run (
     tail_node_id    INTEGER REFERENCES node(id),
     status          TEXT NOT NULL CHECK (status IN ('running', 'parked', 'fenced', 'done', 'aborted', 'interrupted', 'failed')),
     draft_json      TEXT NOT NULL DEFAULT '',
-    updated_ms      INTEGER NOT NULL
+    updated_ms      INTEGER NOT NULL,
+    lock_protocol   INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_run_active_branch
     ON run(session_id, branch_id) WHERE status IN ('running', 'parked');
@@ -118,7 +137,8 @@ CREATE TABLE IF NOT EXISTS exec (
     write_inode     TEXT,
     before_recipe   BLOB,
     after_recipe    BLOB,
-    receipt_recipe  BLOB
+    receipt_recipe  BLOB,
+    lock_protocol   INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_exec_run ON exec(run_id);
 
@@ -146,6 +166,7 @@ CREATE TABLE IF NOT EXISTS file_rollback_file (
     error           TEXT,
     updated_ms      INTEGER NOT NULL,
     restore_json    TEXT NOT NULL,
+    lock_protocol   INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (node_id, file_path)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_file_rollback_intent
@@ -256,7 +277,11 @@ pub fn write_tx<T>(
 }
 
 /// Creates every table and index. Safe to run from several processes at once.
-pub fn ensure_schema(conn: &mut Connection) -> Result<(), KernelError> {
+///
+/// `lock` is the instance lock of this process. Before the transaction that installs the write
+/// lock protocol triggers commits, it confirms that no live process of an older build holds a
+/// lock beside it, and the transaction rolls back if one does.
+pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), KernelError> {
     use rusqlite::OptionalExtension;
 
     // Legacy rename keeps every incoming reference pointed at the replacement table.
@@ -297,6 +322,14 @@ pub fn ensure_schema(conn: &mut Connection) -> Result<(), KernelError> {
                      ALTER TABLE file_rollback_file ADD COLUMN preserved_json TEXT NOT NULL DEFAULT '[]';",
                 )?;
             }
+            for table in ["run", "exec", "file_rollback_file"] {
+                if !has_column(tx, table, "lock_protocol")? {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN lock_protocol INTEGER NOT NULL DEFAULT 1"
+                    ))?;
+                }
+            }
+            tx.execute_batch(LOCK_PROTOCOL_TRIGGERS)?;
             if !has_column(tx, "host_action_pending", "state")? {
                 tx.execute_batch(
                     "ALTER TABLE host_action_pending ADD COLUMN state TEXT NOT NULL
@@ -309,6 +342,7 @@ pub fn ensure_schema(conn: &mut Connection) -> Result<(), KernelError> {
                 super::blob::store_options(),
             )
             .map_err(|err| KernelError::Blob(err.to_string()))?;
+            lock.reject_legacy_peers()?;
             Ok(())
         })?;
         let violation = conn
