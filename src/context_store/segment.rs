@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
+use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::Instant;
 
 pub const PAGE_BYTES: usize = 16 * 1024;
@@ -35,7 +36,7 @@ const VERSION: u64 = 2;
 const CELL_COUNT_OFFSET: usize = 96;
 const CELL_DIGESTS_OFFSET: usize = CELL_COUNT_OFFSET + size_of::<u64>();
 const DIGEST_BYTES: usize = 32;
-const CELL_READ_WORKERS: usize = 3;
+const CELL_READ_WORKERS: usize = 8;
 const MAX_CELLS: usize = (PAGE_BYTES - CELL_DIGESTS_OFFSET) / DIGEST_BYTES;
 
 fn hot_length(length: usize, cell_count: usize) -> Option<usize> {
@@ -273,6 +274,113 @@ pub(super) struct SegmentFile {
 }
 
 impl SegmentFile {
+    /// Create, size and stamp a new segment file. The caller registers it.
+    fn create(root: Arc<StoreRoot>, id: u64, path: PathBuf, encrypted: bool) -> io::Result<Arc<Self>> {
+        let crypto = if encrypted { Some(SegmentCrypto::new()?) } else { None };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let segment = Arc::new(Self {
+            file,
+            path,
+            id,
+            crypto,
+            root,
+            leases: AtomicU64::new(0),
+        });
+        let result = (|| {
+            nocache(&segment.file)?;
+            segment.file.set_len(SEGMENT_BYTES)?;
+            let mut page = Page::zero();
+            page.0[..8].copy_from_slice(SEGMENT_MAGIC);
+            put_number(&mut page.0, 8, VERSION);
+            put_number(&mut page.0, 16, id);
+            put_number(&mut page.0, 24, PAGE);
+            let digest = segment.digest(&page.0[..32]);
+            page.0[32..64].copy_from_slice(&digest);
+            segment.transform(0, &mut page.0)?;
+            segment.write(0, &mut [IoSlice::new(&page.0)])?;
+            segment.root.dir.sync_all()
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&segment.path);
+            return Err(error);
+        }
+        Ok(segment)
+    }
+
+    /// Write and sync the leading records that fit from `offset`. Return the
+    /// end of the batch and its directory entries. The caller indexes them.
+    fn write_batch(
+        &self,
+        offset: u64,
+        records: &[WriteRecord<'_>],
+    ) -> io::Result<(u64, Vec<DirectoryEntry>)> {
+        #[cfg(test)]
+        self.root.pass_write_gate();
+        #[cfg(test)]
+        self.root.check_failed_key(records)?;
+        let mut end = offset;
+        let mut entries = Vec::new();
+        let mut headers = Vec::new();
+        let mut encrypted = Vec::new();
+        for record in records.iter().take(MAX_BATCH_RECORDS) {
+            if end + record_extent(record) > SEGMENT_BYTES {
+                break;
+            }
+            let hot_length = hot_length(record.length, record.cell_count)
+                .expect("validated context write layout");
+            let (hot, cells) = record.pages.split_at(padded(hot_length));
+            let entry = DirectoryEntry {
+                id: record.id,
+                offset: end,
+                length: record.length,
+                hot_length,
+                hot_digest: self.digest(hot),
+                cell_digests: cells
+                    .chunks_exact(CELL_BYTES)
+                    .enumerate()
+                    .map(|(index, cell)| self.cell_digest(record.id.key, index, cell))
+                    .collect(),
+            };
+            let (mut directory, mut commit) = entry.encode(self);
+            if self.crypto.is_some() {
+                let mut payload = AlignedPages::new(record.pages.len());
+                payload.bytes_mut().copy_from_slice(record.pages);
+                self.transform(end, &mut directory.0)?;
+                self.transform(end + PAGE, payload.bytes_mut())?;
+                self.transform(entry.next() - PAGE, &mut commit.0)?;
+                encrypted.push(payload);
+            }
+            end = entry.next();
+            entries.push(entry);
+            headers.push((directory, commit));
+        }
+        debug_assert!(!entries.is_empty());
+        let mut buffers = Vec::with_capacity(entries.len() * 3);
+        for (index, (directory, commit)) in headers.iter().enumerate() {
+            let pages = encrypted
+                .get(index)
+                .map_or(records[index].pages, AlignedPages::bytes);
+            buffers.extend([
+                IoSlice::new(&directory.0),
+                IoSlice::new(pages),
+                IoSlice::new(&commit.0),
+            ]);
+        }
+        self.write(offset, &mut buffers)?;
+        self.file.sync_data()?;
+        Ok((end, entries))
+    }
+
+    /// Remove the file of a segment that never joined its set.
+    fn discard(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+
     pub(super) fn has_leases(&self) -> bool {
         self.leases.load(Relaxed) != 0
     }
@@ -736,6 +844,29 @@ struct StoreRoot {
     _lock: File,
     dir: File,
     io: IoCounters,
+    #[cfg(test)]
+    write_gate: Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    failed_key: Mutex<Option<BlockKey>>,
+}
+
+#[cfg(test)]
+impl StoreRoot {
+    fn check_failed_key(&self, records: &[WriteRecord<'_>]) -> io::Result<()> {
+        let failed = *self.failed_key.lock().unwrap();
+        if records.iter().any(|record| Some(record.id.key) == failed) {
+            return Err(io::Error::other("injected context write failure"));
+        }
+        Ok(())
+    }
+
+    fn pass_write_gate(&self) {
+        let gate = self.write_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait();
+            gate.wait();
+        }
+    }
 }
 
 impl SegmentSet {
@@ -768,51 +899,42 @@ impl SegmentSet {
         self.root.path.join(format!("{prefix}-{id:016x}.seg"))
     }
 
-    fn create(&mut self) -> io::Result<(Arc<SegmentFile>, u64)> {
+    /// Reserve the ID of the next segment file.
+    fn reserve(&mut self) -> io::Result<NewSegment> {
         let id = self.next_id;
         self.next_id = id
             .checked_add(1)
             .ok_or_else(|| io::Error::other("segment ID exhausted"))?;
-        let path = self.path(id);
-        let crypto = if self.ephemeral_prefix.is_some() {
-            Some(SegmentCrypto::new()?)
-        } else {
-            None
-        };
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        let segment = Arc::new(SegmentFile {
-            file,
-            path,
-            id,
-            crypto,
+        Ok(NewSegment {
             root: Arc::clone(&self.root),
-            leases: AtomicU64::new(0),
-        });
-        let result = (|| {
-            nocache(&segment.file)?;
-            segment.file.set_len(SEGMENT_BYTES)?;
-            let mut page = Page::zero();
-            page.0[..8].copy_from_slice(SEGMENT_MAGIC);
-            put_number(&mut page.0, 8, VERSION);
-            put_number(&mut page.0, 16, id);
-            put_number(&mut page.0, 24, PAGE);
-            let digest = segment.digest(&page.0[..32]);
-            page.0[32..64].copy_from_slice(&digest);
-            segment.transform(0, &mut page.0)?;
-            segment.write(0, &mut [IoSlice::new(&page.0)])?;
-            self.root.dir.sync_all()
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(&segment.path);
-            return Err(error);
+            id,
+            path: self.path(id),
+            encrypted: self.ephemeral_prefix.is_some(),
+        })
+    }
+
+    /// Choose where a batch whose first record spans `extent` bytes goes.
+    /// Take the active position when the record fits, or reserve a new
+    /// segment. The active segment stays sealed until its batch is published.
+    /// In particular, an encrypted segment must never reuse a CTR offset
+    /// after a failed write.
+    fn claim(&mut self, extent: u64) -> io::Result<Claim> {
+        match self.active.take() {
+            Some((id, offset)) if offset + extent <= SEGMENT_BYTES => {
+                Ok(Claim::Active(Arc::clone(&self.segments[&id]), offset))
+            }
+            _ => self.reserve().map(Claim::New),
         }
-        self.segments.insert(id, Arc::clone(&segment));
-        Ok((segment, PAGE))
+    }
+
+    /// Register a durable batch, index its records and reopen its segment.
+    /// A new segment joins the set only after its first batch is durable.
+    fn publish(&mut self, segment: &Arc<SegmentFile>, end: u64, entries: Vec<DirectoryEntry>) {
+        self.segments.entry(segment.id).or_insert_with(|| Arc::clone(segment));
+        self.active = Some((segment.id, end));
+        for entry in entries {
+            self.index(segment, entry);
+        }
     }
 
     fn recover(&mut self, id: u64, path: PathBuf) -> io::Result<()> {
@@ -893,73 +1015,18 @@ impl SegmentSet {
         Ok(())
     }
 
+    /// Append while holding the set. Collection uses this path.
     pub(super) fn append(&mut self, records: &[WriteRecord<'_>]) -> io::Result<()> {
         let mut remaining = records;
-        while !remaining.is_empty() {
-            let (segment, offset) = match self.active {
-                Some((id, offset)) if offset + record_extent(&remaining[0]) <= SEGMENT_BYTES => {
-                    (Arc::clone(&self.segments[&id]), offset)
+        while let Some(first) = remaining.first() {
+            let (segment, offset, new) = self.claim(record_extent(first))?.open()?;
+            let (end, entries) = segment.write_batch(offset, remaining).inspect_err(|_| {
+                if new {
+                    segment.discard();
                 }
-                _ => self.create()?,
-            };
-            // If any write or flush fails, seal this segment. In particular,
-            // an encrypted segment must never reuse a CTR offset.
-            self.active = None;
-            let mut end = offset;
-            let mut entries = Vec::new();
-            let mut headers = Vec::new();
-            let mut encrypted = Vec::new();
-            for record in remaining.iter().take(MAX_BATCH_RECORDS) {
-                if end + record_extent(record) > SEGMENT_BYTES {
-                    break;
-                }
-                let hot_length = hot_length(record.length, record.cell_count)
-                    .expect("validated context write layout");
-                let (hot, cells) = record.pages.split_at(padded(hot_length));
-                let entry = DirectoryEntry {
-                    id: record.id,
-                    offset: end,
-                    length: record.length,
-                    hot_length,
-                    hot_digest: segment.digest(hot),
-                    cell_digests: cells
-                        .chunks_exact(CELL_BYTES)
-                        .enumerate()
-                        .map(|(index, cell)| segment.cell_digest(record.id.key, index, cell))
-                        .collect(),
-                };
-                let (mut directory, mut commit) = entry.encode(&segment);
-                if segment.crypto.is_some() {
-                    let mut payload = AlignedPages::new(record.pages.len());
-                    payload.bytes_mut().copy_from_slice(record.pages);
-                    segment.transform(end, &mut directory.0)?;
-                    segment.transform(end + PAGE, payload.bytes_mut())?;
-                    segment.transform(entry.next() - PAGE, &mut commit.0)?;
-                    encrypted.push(payload);
-                }
-                end = entry.next();
-                entries.push(entry);
-                headers.push((directory, commit));
-            }
-            debug_assert!(!entries.is_empty());
-            let mut buffers = Vec::with_capacity(entries.len() * 3);
-            for (index, (directory, commit)) in headers.iter().enumerate() {
-                let pages = encrypted
-                    .get(index)
-                    .map_or(remaining[index].pages, AlignedPages::bytes);
-                buffers.extend([
-                    IoSlice::new(&directory.0),
-                    IoSlice::new(pages),
-                    IoSlice::new(&commit.0),
-                ]);
-            }
-            segment.write(offset, &mut buffers)?;
-            segment.file.sync_data()?;
-            self.active = Some((segment.id, end));
+            })?;
             remaining = &remaining[entries.len()..];
-            for entry in entries {
-                self.index(&segment, entry);
-            }
+            self.publish(&segment, end, entries);
         }
         Ok(())
     }
@@ -983,7 +1050,9 @@ impl SegmentSet {
         self.root.dir.sync_all()
     }
 
-    fn capture(&mut self, records: &[WriteRecord<'_>]) -> io::Result<()> {
+    /// The records of a capture batch that are not indexed yet, once each.
+    /// Touch the indexed ones so collection keeps them.
+    fn pending<'a>(&self, records: &[WriteRecord<'a>]) -> io::Result<Vec<WriteRecord<'a>>> {
         let mut unique = HashMap::with_capacity(records.len());
         let mut pending = Vec::new();
         for record in records {
@@ -1008,19 +1077,84 @@ impl SegmentSet {
                 }),
             }
         }
-        self.append(&pending)
+        Ok(pending)
     }
+}
+
+/// A reserved segment ID whose file does not exist yet.
+struct NewSegment {
+    root: Arc<StoreRoot>,
+    id: u64,
+    path: PathBuf,
+    encrypted: bool,
+}
+
+impl NewSegment {
+    fn create(self) -> io::Result<Arc<SegmentFile>> {
+        SegmentFile::create(self.root, self.id, self.path, self.encrypted)
+    }
+}
+
+enum Claim {
+    Active(Arc<SegmentFile>, u64),
+    New(NewSegment),
+}
+
+impl Claim {
+    /// The segment, the batch offset and whether the segment is new. Create a
+    /// new segment file here, outside the set lock.
+    fn open(self) -> io::Result<(Arc<SegmentFile>, u64, bool)> {
+        match self {
+            Self::Active(segment, offset) => Ok((segment, offset, false)),
+            Self::New(reserved) => Ok((reserved.create()?, PAGE, true)),
+        }
+    }
+}
+
+/// Append through short holds of a segment set that `lock` returns. The set
+/// is held only to plan and publish each batch. Hashing, encryption, writes
+/// and syncs run without it. The caller serializes the writers of the set.
+/// A new segment whose first batch does not publish is removed.
+fn append_unlocked<G: DerefMut<Target = SegmentSet>>(
+    lock: impl Fn() -> io::Result<G>,
+    records: &[WriteRecord<'_>],
+) -> io::Result<()> {
+    let pending = lock()?.pending(records)?;
+    let mut remaining = pending.as_slice();
+    while let Some(first) = remaining.first() {
+        let claim = lock()?.claim(record_extent(first))?;
+        let (segment, offset, new) = claim.open()?;
+        let published = segment.write_batch(offset, remaining).and_then(|(end, entries)| {
+            let count = entries.len();
+            lock()?.publish(&segment, end, entries);
+            Ok(count)
+        });
+        match published {
+            Ok(count) => remaining = &remaining[count..],
+            Err(error) => {
+                if new {
+                    segment.discard();
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn record_extent(record: &WriteRecord<'_>) -> u64 {
     2 * PAGE + record.pages.len() as u64
 }
 
+/// Lock order is `maintenance`, then `io_writer`, then `set`. `io_writer`
+/// serializes persistent disk writes, so a capture holds `set` only to plan
+/// and publish a batch, never across hashing, writes or syncs.
 #[derive(Clone)]
 pub struct ContextStore {
     pub(super) set: Arc<Mutex<SegmentSet>>,
+    pub(super) io_writer: Arc<Mutex<()>>,
     flights: Arc<Singleflight<Payload>>,
-    maintenance: Arc<RwLock<()>>,
+    pub(super) maintenance: Arc<RwLock<()>>,
 }
 
 impl ContextStore {
@@ -1052,6 +1186,10 @@ impl ContextStore {
             _lock: lock,
             dir,
             io: IoCounters::default(),
+            #[cfg(test)]
+            write_gate: Mutex::new(None),
+            #[cfg(test)]
+            failed_key: Mutex::new(None),
         });
         let mut set = SegmentSet::new(root, None);
         let mut segments = BTreeMap::new();
@@ -1083,26 +1221,36 @@ impl ContextStore {
         }
         Ok(Self {
             set: Arc::new(Mutex::new(set)),
+            io_writer: Arc::default(),
             flights: Arc::default(),
             maintenance: Arc::default(),
         })
     }
 
     /// Run periodic collection away from the device owner. An in-progress
-    /// capture can finish before collection takes the segment lock.
+    /// capture can finish before collection takes the writer lock.
     pub fn collect_maintenance(&self, watermarks: super::gc::Watermarks) -> io::Result<()> {
         let _maintenance = self.maintenance.write().unwrap();
         self.advance_generation();
-        self.collect(watermarks).map(|_| ())
+        self.collect_locked(watermarks).map(|_| ())
     }
 
-    /// A device capture is optional. Skip it while maintenance or the writer
-    /// owns the segment index. Keep the guard for the whole capture so
-    /// maintenance cannot start a disk operation between index probes.
+    /// A device capture is optional. Skip it while collection runs. A disk
+    /// write in progress holds the index only to plan and publish a batch, so
+    /// it never skips a capture. Keep the guard for the whole capture so
+    /// collection cannot start between index probes.
     pub(crate) fn try_capture(&self) -> Option<RwLockReadGuard<'_, ()>> {
-        let maintenance = self.maintenance.try_read().ok()?;
-        drop(self.set.try_lock().ok()?);
-        Some(maintenance)
+        self.maintenance.try_read().ok()
+    }
+
+    /// Whether a committed record of `key` is indexed. Touch it like a lease
+    /// without pinning its segment.
+    pub fn contains(&self, key: BlockKey) -> bool {
+        let set = self.set.lock().unwrap();
+        set.index
+            .get(&key)
+            .inspect(|entry| entry.last_use.store(set.generation, Relaxed))
+            .is_some()
     }
 
     pub fn lease(&self, key: BlockKey) -> Option<BlockLease> {
@@ -1164,13 +1312,44 @@ impl ContextStore {
             target: Arc::new(EphemeralState {
                 closed: AtomicBool::new(false),
                 set: RwLock::new(set),
+                io_writer: Mutex::new(()),
             }),
             flights: Singleflight::default(),
         })
     }
 
+    /// Persist a batch from the write-behind writer. Hash, write and sync
+    /// without the index lock so device captures and leases keep running.
     pub(super) fn capture(&self, records: &[WriteRecord<'_>]) -> io::Result<()> {
-        self.set.lock().unwrap().capture(records)
+        let _writer = self.io_writer.lock().unwrap();
+        append_unlocked(|| Ok(self.set.lock().unwrap()), records)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_maintenance(&self) -> RwLockWriteGuard<'_, ()> {
+        self.maintenance.write().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_writer(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.io_writer.lock().unwrap()
+    }
+
+    /// Fail every segment write that would include `key`.
+    #[cfg(test)]
+    pub(crate) fn fail_writes_of(&self, key: BlockKey) {
+        let root = Arc::clone(&self.set.lock().unwrap().root);
+        *root.failed_key.lock().unwrap() = Some(key);
+    }
+
+    /// Stop the next segment write after it starts. The writer meets the
+    /// returned barrier twice: once on entry and once to resume.
+    #[cfg(test)]
+    pub(crate) fn pause_next_write(&self) -> Arc<std::sync::Barrier> {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let root = Arc::clone(&self.set.lock().unwrap().root);
+        *root.write_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
     }
 }
 
@@ -1186,22 +1365,52 @@ pub(super) type EphemeralTarget = Arc<EphemeralState>;
 pub(super) struct EphemeralState {
     closed: AtomicBool,
     set: RwLock<Option<SegmentSet>>,
+    /// Serializes the disk writes of this connection like `ContextStore::io_writer`.
+    io_writer: Mutex<()>,
 }
 
+impl EphemeralState {
+    /// The connection's segment set, or an error once it disconnected.
+    fn live(&self) -> io::Result<LiveSet<'_>> {
+        let live = self.set.write().unwrap();
+        if self.closed.load(Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ephemeral context disconnected",
+            ));
+        }
+        if live.is_none() {
+            return Err(io::Error::other("ephemeral cold capture disabled"));
+        }
+        Ok(LiveSet(live))
+    }
+}
+
+/// A write guard over a connection's set that `EphemeralState::live` checked.
+struct LiveSet<'a>(RwLockWriteGuard<'a, Option<SegmentSet>>);
+
+impl Deref for LiveSet<'_> {
+    type Target = SegmentSet;
+
+    fn deref(&self) -> &SegmentSet {
+        self.0.as_ref().expect("a live connection set")
+    }
+}
+
+impl DerefMut for LiveSet<'_> {
+    fn deref_mut(&mut self) -> &mut SegmentSet {
+        self.0.as_mut().expect("a live connection set")
+    }
+}
+
+/// Persist a batch of one connection. Disconnect does not wait for the disk
+/// write, and a batch that finishes after it fails to publish.
 pub(super) fn capture_ephemeral(
     target: &EphemeralTarget,
     records: &[WriteRecord<'_>],
 ) -> io::Result<()> {
-    let mut live = target.set.write().unwrap();
-    if target.closed.load(Acquire) {
-        return Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "ephemeral context disconnected",
-        ));
-    }
-    live.as_mut()
-        .ok_or_else(|| io::Error::other("ephemeral cold capture disabled"))?
-        .capture(records)
+    let _writer = target.io_writer.lock().unwrap();
+    append_unlocked(|| target.live(), records)
 }
 
 impl EphemeralStore {
@@ -1368,14 +1577,13 @@ mod tests {
         ));
         {
             let store = ContextStore::open(&path).unwrap();
-            let (plain, _) = store.set.lock().unwrap().create().unwrap();
+            let plain = store.set.lock().unwrap().reserve().unwrap().create().unwrap();
             let ephemeral = store.ephemeral(EphemeralColdPolicy::Encrypted).unwrap();
-            let (encrypted, _) = ephemeral
+            let encrypted = ephemeral
                 .target
-                .set
-                .write()
+                .live()
                 .unwrap()
-                .as_mut()
+                .reserve()
                 .unwrap()
                 .create()
                 .unwrap();
@@ -1391,33 +1599,45 @@ mod tests {
     }
 
     #[test]
-    fn device_capture_skips_a_busy_segment_index_or_collection() {
+    fn device_capture_skips_only_during_collection() {
         let nonce = super::super::crypto::random::<8>().unwrap();
         let path = std::env::temp_dir()
             .join(format!("context-capture-{:016x}", u64::from_ne_bytes(nonce)));
         let store = ContextStore::open(&path).unwrap();
+        // Release each held lock before joining, so a probe that blocks fails
+        // its timeout instead of hanging the test.
         let attempt = || {
             let worker = store.clone();
             let (tx, rx) = std::sync::mpsc::channel();
-            let thread = std::thread::spawn(move || tx.send(worker.try_capture().is_some()));
-            let result = rx.recv_timeout(std::time::Duration::from_secs(5));
-            (result, thread)
+            let thread = std::thread::spawn(move || {
+                let _ = tx.send(worker.try_capture().is_some());
+            });
+            (rx.recv_timeout(std::time::Duration::from_secs(5)), thread)
         };
-        let held_index = store.set.lock().unwrap();
-        let (index_result, index_thread) = attempt();
-        drop(held_index);
-        let _ = index_thread.join().unwrap();
+        let held_writer = store.io_writer.lock().unwrap();
+        let (writing, writing_thread) = attempt();
+        let concurrent: Vec<_> = (0..4).map(|_| attempt()).collect();
+        drop(held_writer);
+        writing_thread.join().unwrap();
+        let concurrent: Vec<_> = concurrent
+            .into_iter()
+            .map(|(result, thread)| {
+                thread.join().unwrap();
+                result
+            })
+            .collect();
 
         let held_gc = store.maintenance.write().unwrap();
-        let (gc_result, gc_thread) = attempt();
+        let (collecting, collecting_thread) = attempt();
         drop(held_gc);
-        let _ = gc_thread.join().unwrap();
+        collecting_thread.join().unwrap();
 
         assert!(store.try_capture().is_some());
         drop(store);
         fs::remove_dir_all(path).unwrap();
-        assert_eq!(index_result, Ok(false));
-        assert_eq!(gc_result, Ok(false));
+        assert_eq!(writing, Ok(true));
+        assert_eq!(concurrent, [Ok(true); 4]);
+        assert_eq!(collecting, Ok(false));
     }
 
     #[test]

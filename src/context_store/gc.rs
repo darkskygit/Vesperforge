@@ -34,14 +34,23 @@ impl ContextStore {
     /// watermark. Compact retained records only when the destination has room
     /// in an existing segment, so each successful pass returns capacity.
     ///
-    /// Run away from the inference owner; this operation reads and writes disk.
+    /// Run away from the inference owner. Device captures skip while it runs.
     pub fn collect(&self, watermarks: Watermarks) -> io::Result<Collection> {
+        let _maintenance = self.maintenance.write().unwrap();
+        self.collect_locked(watermarks)
+    }
+
+    /// Collect under the maintenance lock. This reads and writes disk, so it
+    /// holds the writer lock and then the segment index. The write-behind
+    /// writer waits and finds its active segment as published.
+    pub(super) fn collect_locked(&self, watermarks: Watermarks) -> io::Result<Collection> {
         if watermarks.low_bytes > watermarks.high_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "inverted cache watermarks",
             ));
         }
+        let _writer = self.io_writer.lock().unwrap();
         let mut set = self.set.lock().unwrap();
         let before_bytes = set.segments.len() as u64 * SEGMENT_BYTES;
         let mut report = Collection {

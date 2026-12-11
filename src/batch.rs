@@ -3041,7 +3041,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         .map(|dir| crate::open_context_cache(dir, options.quiet)).transpose()?.flatten();
     let snapshot_scope = context_cache.as_ref().map(|cache| -> CliResult<_> {
         let weights = model.fingerprint_source_weights(options.convert.cache.as_deref())?;
-        Ok((CacheScope::durable(cache.clone()), weights))
+        Ok((CacheScope::durable(cache.clone()).waiting_for_ring(), weights))
     }).transpose()?;
     let moe_routes = model.flash_moe_routes()?;
     if !options.quiet && let Some(routes) = &moe_routes {

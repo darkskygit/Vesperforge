@@ -8,7 +8,7 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,8 @@ struct Pending {
     len: usize,
     cell_count: usize,
     ticket: CaptureTicket,
+    /// Records this one must not outlive. It is dropped when any of them failed.
+    requires: Vec<CaptureTicket>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,6 +142,8 @@ struct Shared {
     arena: Arena,
     queue: Mutex<Queue>,
     ready: Condvar,
+    /// Signaled under the queue lock when the writer frees ring space or stops.
+    drained: Condvar,
     /// Mutated only under the queue lock; includes reservations held by the writer.
     used: AtomicU64,
     skipped_full: AtomicU64,
@@ -174,6 +178,7 @@ impl WriteBehindRing {
                 ..Queue::default()
             }),
             ready: Condvar::new(),
+            drained: Condvar::new(),
             used: AtomicU64::new(0),
             skipped_full: AtomicU64::new(0),
             skipped_busy: AtomicU64::new(0),
@@ -182,6 +187,7 @@ impl WriteBehindRing {
         let writer = thread::Builder::new()
             .name("context-write-behind".into())
             .spawn(move || {
+                let _stop = StopOnExit(&worker);
                 drain(&worker, &store);
             })?;
         Ok(Self {
@@ -205,7 +211,20 @@ impl WriteBehindRing {
         cell_count: usize,
         ticket: &CaptureTicket,
     ) -> Enqueue {
-        self.enqueue(Target::Persistent, id, bytes, cell_count, ticket)
+        self.try_enqueue_paged_after(id, bytes, cell_count, ticket, &[])
+    }
+
+    /// Queue a paged record that the writer drops without writing it when a
+    /// ticket in `requires` failed, so it never becomes durable without them.
+    pub(crate) fn try_enqueue_paged_after(
+        &self,
+        id: RecordId,
+        bytes: &[u8],
+        cell_count: usize,
+        ticket: &CaptureTicket,
+        requires: &[CaptureTicket],
+    ) -> Enqueue {
+        self.enqueue(Target::Persistent, id, bytes, cell_count, ticket, requires)
     }
 
     pub fn try_enqueue_ephemeral(
@@ -227,13 +246,27 @@ impl WriteBehindRing {
         cell_count: usize,
         ticket: &CaptureTicket,
     ) -> Enqueue {
+        self.try_enqueue_ephemeral_paged_after(store, id, bytes, cell_count, ticket, &[])
+    }
+
+    /// Queue an encrypted paged record with the same requirements as
+    /// `try_enqueue_paged_after`.
+    pub(crate) fn try_enqueue_ephemeral_paged_after(
+        &self,
+        store: &EphemeralStore,
+        id: RecordId,
+        bytes: &[u8],
+        cell_count: usize,
+        ticket: &CaptureTicket,
+        requires: &[CaptureTicket],
+    ) -> Enqueue {
         if store.policy == EphemeralColdPolicy::MemoryOnly {
             return Enqueue::SkippedMemoryOnly;
         }
         let Some(target) = store.capture_target() else {
             return Enqueue::Closed;
         };
-        self.enqueue(Target::Ephemeral(target), id, bytes, cell_count, ticket)
+        self.enqueue(Target::Ephemeral(target), id, bytes, cell_count, ticket, requires)
     }
 
     fn enqueue(
@@ -243,6 +276,7 @@ impl WriteBehindRing {
         bytes: &[u8],
         cell_count: usize,
         ticket: &CaptureTicket,
+        requires: &[CaptureTicket],
     ) -> Enqueue {
         if !valid_layout(bytes.len(), cell_count) {
             return Enqueue::InvalidSize;
@@ -264,18 +298,9 @@ impl WriteBehindRing {
             return Enqueue::Closed;
         }
         let used = self.shared.used.load(Ordering::Relaxed);
-        if used == 0 {
-            queue.cursor = 0;
-        }
-        let (start, skip) = if queue.cursor + size > capacity {
-            (0, capacity - queue.cursor)
-        } else {
-            (queue.cursor, 0)
-        };
-        let reserved = size + skip;
-        if reserved > capacity - used {
+        let Some((start, reserved)) = span(queue.cursor, used, capacity, size) else {
             return self.skip_full();
-        }
+        };
         if ticket
             .0
             .compare_exchange(
@@ -299,6 +324,7 @@ impl WriteBehindRing {
             len: bytes.len(),
             cell_count,
             ticket: ticket.clone(),
+            requires: requires.to_vec(),
         });
         queue.cursor = (start + size) % capacity;
         self.shared.used.store(used + reserved, Ordering::Relaxed);
@@ -309,6 +335,28 @@ impl WriteBehindRing {
 
     pub fn capacity_bytes(&self) -> u64 {
         self.shared.arena.bytes()
+    }
+
+    /// Block until a payload of `bytes` fits the ring, and return true. Return
+    /// false when it can never fit or the writer stopped. An offline run waits
+    /// here so it keeps every record without a larger ring.
+    pub fn wait_for_space(&self, bytes: usize) -> bool {
+        let capacity = self.capacity_bytes();
+        let size = padded(bytes) as u64;
+        if size > capacity {
+            return false;
+        }
+        let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if queue.closed {
+                return false;
+            }
+            let used = self.shared.used.load(Ordering::Relaxed);
+            if span(queue.cursor, used, capacity, size).is_some() {
+                return true;
+            }
+            queue = self.shared.drained.wait(queue).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     fn skip_full(&self) -> Enqueue {
@@ -345,6 +393,31 @@ impl Drop for WriteBehindRing {
     }
 }
 
+/// The start and the reserved bytes of a contiguous span of `size` bytes after
+/// `cursor`, wrapping to zero when the tail is too short, or `None` when the
+/// ring lacks room. An empty ring starts again at zero.
+fn span(cursor: u64, used: u64, capacity: u64, size: u64) -> Option<(u64, u64)> {
+    let cursor = if used == 0 { 0 } else { cursor };
+    let (start, skip) = if cursor + size > capacity {
+        (0, capacity - cursor)
+    } else {
+        (cursor, 0)
+    };
+    let reserved = size + skip;
+    (reserved <= capacity - used).then_some((start, reserved))
+}
+
+/// Close the queue when the writer exits, also by panic, so no producer
+/// waits for space that the writer will never free.
+struct StopOnExit<'a>(&'a Shared);
+
+impl Drop for StopOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.queue.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        self.0.drained.notify_all();
+    }
+}
+
 fn drain(shared: &Shared, store: &ContextStore) {
     let mut batch = Vec::with_capacity(MAX_BATCH_RECORDS);
     loop {
@@ -359,8 +432,10 @@ fn drain(shared: &Shared, store: &ContextStore) {
         let mut size = 0;
         let mut reserved = 0;
         loop {
+            // Stop at 4 MiB so each write frees its ring space promptly.
             while let Some(pending) = queue.pending.front() {
                 if batch.len() == MAX_BATCH_RECORDS
+                    || size >= BATCH_BYTES
                     || batch
                         .first()
                         .is_some_and(|first: &Pending| !first.target.same_as(&pending.target))
@@ -383,9 +458,18 @@ fn drain(shared: &Shared, store: &ContextStore) {
         }
         drop(queue);
 
+        // Earlier batches are final, and a failure inside this batch stops its
+        // later writes. So a record whose requirement already failed is the
+        // only one that could become durable without it. Fail it unwritten.
+        for entry in &batch {
+            if entry.requires.iter().any(|dep| dep.status() == CaptureStatus::Failed) {
+                entry.ticket.0.store(CaptureStatus::Failed as u8, Ordering::Release);
+            }
+        }
         let result = {
             let records: Vec<_> = batch
                 .iter()
+                .filter(|entry| entry.ticket.status() == CaptureStatus::Pending)
                 .map(|entry| WriteRecord {
                     id: entry.id,
                     length: entry.len,
@@ -395,6 +479,7 @@ fn drain(shared: &Shared, store: &ContextStore) {
                 })
                 .collect();
             match &batch[0].target {
+                _ if records.is_empty() => Ok(()),
                 Target::Persistent => store.capture(&records),
                 Target::Ephemeral(target) => capture_ephemeral(target, &records),
             }
@@ -409,10 +494,14 @@ fn drain(shared: &Shared, store: &ContextStore) {
                 // SAFETY: capture has returned and the pages are still reserved.
                 unsafe { shared.arena.clear(entry.start as usize, padded(entry.len)) };
             }
-            entry.ticket.0.store(status as u8, Ordering::Release);
+            if entry.ticket.status() == CaptureStatus::Pending {
+                entry.ticket.0.store(status as u8, Ordering::Release);
+            }
         }
-        let _queue = shared.queue.lock().unwrap();
+        let queue = shared.queue.lock().unwrap();
         shared.used.fetch_sub(reserved, Ordering::Relaxed);
+        drop(queue);
+        shared.drained.notify_all();
     }
 }
 
@@ -478,6 +567,68 @@ mod tests {
         assert_eq!(ring.skipped_ring_full(), 4);
         ring.finish().unwrap();
         assert!(ticket.durable());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn four_lanes_capture_while_the_writer_is_inside_a_disk_write() {
+        let nonce = super::super::crypto::random::<8>().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("context-ring-lanes-{:016x}", u64::from_ne_bytes(nonce)));
+        let store = ContextStore::open(&root).unwrap();
+        let ring = WriteBehindRing::with_capacity(store.clone(), 16 * PAGE_BYTES as u64).unwrap();
+        let record = |lane: u8, kind: PayloadKind| RecordId {
+            key: BlockKey([lane * 2 + kind as u8; 32]),
+            kind,
+            end: 256 * (lane as u64 + 1),
+        };
+        let bytes = |id: RecordId| [id.key.0[0] + 1; PAGE_BYTES];
+        let queue = |id: RecordId| {
+            let ticket = CaptureTicket::default();
+            loop {
+                match ring.try_enqueue(id, &bytes(id), &ticket) {
+                    Enqueue::Queued => return ticket,
+                    Enqueue::SkippedBusy => thread::yield_now(),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+
+        // An earlier batch enters its disk write and stops there.
+        let gate = store.pause_next_write();
+        let earlier = record(4, PayloadKind::Anchor);
+        let mut tickets = vec![queue(earlier)];
+        gate.wait();
+        // The device owner captures four lanes in one tick while that write is in flight.
+        // Record the checks and resume the writer before asserting, so a failed check
+        // never leaves the writer stopped.
+        let mut ids = vec![earlier];
+        let (mut captured, mut index_free) = (Vec::new(), Vec::new());
+        for lane in 0..4 {
+            let capture = store.try_capture();
+            captured.push(capture.is_some());
+            index_free.push(store.set.try_lock().is_ok());
+            for kind in [PayloadKind::Attention, PayloadKind::Anchor] {
+                ids.push(record(lane, kind));
+                tickets.push(queue(record(lane, kind)));
+            }
+            drop(capture);
+        }
+        let durable_while_paused = tickets.iter().any(CaptureTicket::durable);
+        gate.wait();
+        ring.finish().unwrap();
+        assert_eq!(captured, [true; 4], "a disk write never skips a capture");
+        assert_eq!(index_free, [true; 4], "a disk write must not hold the index");
+        assert!(!durable_while_paused);
+        assert!(tickets.iter().all(CaptureTicket::durable));
+        drop(store);
+
+        let store = ContextStore::open(&root).unwrap();
+        for id in ids {
+            let payload = store.restore(id.key).unwrap().unwrap();
+            assert_eq!((*payload).as_ref(), bytes(id));
+        }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

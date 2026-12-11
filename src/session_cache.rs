@@ -107,6 +107,8 @@ impl SessionCache {
 pub struct CacheScope {
     cache: Arc<SessionCache>,
     ephemeral: Option<Arc<EphemeralStore>>,
+    /// Wait for ring space instead of skipping a record.
+    wait_for_ring: bool,
 }
 
 /// Keys of one checkpoint and one session identity.
@@ -275,11 +277,18 @@ pub(crate) unsafe extern "C" fn drop_snapshot_context(context: *mut c_void) {
 
 impl CacheScope {
     pub fn durable(cache: Arc<SessionCache>) -> Self {
-        Self { cache, ephemeral: None }
+        Self { cache, ephemeral: None, wait_for_ring: false }
     }
 
     pub fn ephemeral(cache: Arc<SessionCache>, store: Arc<EphemeralStore>) -> Self {
-        Self { cache, ephemeral: Some(store) }
+        Self { cache, ephemeral: Some(store), wait_for_ring: false }
+    }
+
+    /// Wait for the writer to free ring space instead of skipping a record, so an offline
+    /// run keeps every snapshot it exports. A server scope never waits.
+    pub fn waiting_for_ring(mut self) -> Self {
+        self.wait_for_ring = true;
+        self
     }
 
     fn target(&self) -> usize {
@@ -328,21 +337,33 @@ impl CacheScope {
         cell_count: usize,
         ticket: &CaptureTicket,
     ) -> Enqueue {
+        self.try_enqueue_after(id, bytes, cell_count, ticket, &[])
+    }
+
+    /// Queue a hot region followed by contiguous cells in this request's scope. The record is
+    /// never written when a ticket in `requires` failed.
+    fn try_enqueue_after(
+        &self,
+        id: RecordId,
+        bytes: &[u8],
+        cell_count: usize,
+        ticket: &CaptureTicket,
+        requires: &[CaptureTicket],
+    ) -> Enqueue {
         match &self.ephemeral {
             Some(store) => self
                 .cache
                 .ring
-                .try_enqueue_ephemeral_paged(store, id, bytes, cell_count, ticket),
+                .try_enqueue_ephemeral_paged_after(store, id, bytes, cell_count, ticket, requires),
             None => self
                 .cache
                 .ring
-                .try_enqueue_paged(id, bytes, cell_count, ticket),
+                .try_enqueue_paged_after(id, bytes, cell_count, ticket, requires),
         }
     }
 
     fn present(&self, key: BlockKey) -> bool {
-        self.ephemeral.as_ref().is_some_and(|store| store.contains(key))
-            || self.cache.store.lease(key).is_some()
+        self.ephemeral.as_ref().is_some_and(|store| store.contains(key)) || self.cache.store.contains(key)
     }
 
     fn read(&self, key: BlockKey) -> Option<Arc<Payload>> {
@@ -657,9 +678,6 @@ impl CacheScope {
                     && meta_id.is_some_and(|id| !stored(id.key, &queued))
                     && self.present(tip.key)
                     && ragged_chain.iter().all(|block| self.present(block.key))
-                    && self.anchor_parts(domain, parent, end).is_some_and(|(_, parts)| {
-                        (1..parts).all(|part| self.present(domain.anchor(parent, end, part).key))
-                    })
                 {
                     return Some(tip.key);
                 }
@@ -683,7 +701,7 @@ impl CacheScope {
             let exported = export(&missing, &mut |record| match record {
                 SnapshotRecord::Block { end, bytes, cells } => {
                     let id = chain[end / SNAPSHOT_BLOCK - 1];
-                    let ok = self.enqueue(&mut queued, target, id, bytes, cells);
+                    let ok = self.enqueue(&mut queued, target, id, bytes, cells, &[]).is_some();
                     if ok {
                         queued_blocks += 1;
                     }
@@ -694,6 +712,8 @@ impl CacheScope {
             return (exported && queued_blocks == missing.len()).then_some(parent);
         }
         let meta_stored = meta_id.is_none_or(|id| shared_prefix == 0 || stored(id.key, &queued));
+        // A stored first anchor part implies the other parts, because it is written only after
+        // them. This check reads no payload.
         if stored(tip.key, &queued) && missing.is_empty() && meta_stored {
             return Some(tip.key);
         }
@@ -701,7 +721,7 @@ impl CacheScope {
         let exported = export(&missing, &mut |record| match record {
             SnapshotRecord::Block { end, bytes, cells } => {
                 let id = chain[end / SNAPSHOT_BLOCK - 1];
-                self.enqueue(&mut queued, target, id, bytes, cells)
+                self.enqueue(&mut queued, target, id, bytes, cells, &[]).is_some()
             }
             SnapshotRecord::Anchor { bytes, .. } => {
                 let head = bytes.len().min(MAX_PAYLOAD_BYTES - ANCHOR_HEADER);
@@ -709,18 +729,23 @@ impl CacheScope {
                 let mut first = Vec::with_capacity(head + ANCHOR_HEADER);
                 first.extend_from_slice(&(parts as u64).to_le_bytes());
                 first.extend_from_slice(&bytes[..head]);
+                // The first part names the part count. Queue it last and require the metadata
+                // and every other part, so it never becomes durable without them.
+                let mut requires = Vec::with_capacity(parts);
+                let mut queue = |id, bytes: &[u8], requires: &mut Vec<CaptureTicket>| {
+                    self.enqueue(&mut queued, target, id, bytes, 0, &[]).map(|ticket| requires.push(ticket)).is_some()
+                };
                 let meta_ok = match meta_id {
                     Some(id) if shared_prefix > 0 => {
-                        self.enqueue(&mut queued, target, id, &(shared_prefix as u64).to_le_bytes(), 0)
+                        queue(id, &(shared_prefix as u64).to_le_bytes(), &mut requires)
                     }
                     _ => true,
                 };
                 complete = meta_ok
-                    && self.enqueue(&mut queued, target, tip, &first, 0)
                     && bytes[head..].chunks(MAX_PAYLOAD_BYTES).enumerate().all(|(index, part)| {
-                        let id = domain.anchor(parent, end, index as u64 + 1);
-                        self.enqueue(&mut queued, target, id, part, 0)
-                    });
+                        queue(domain.anchor(parent, end, index as u64 + 1), part, &mut requires)
+                    })
+                    && self.enqueue(&mut queued, target, tip, &first, 0, &requires).is_some();
                 complete
             }
         });
@@ -734,22 +759,25 @@ impl CacheScope {
         id: RecordId,
         bytes: &[u8],
         cells: usize,
-    ) -> bool {
+        requires: &[CaptureTicket],
+    ) -> Option<CaptureTicket> {
+        if self.wait_for_ring && !self.cache.ring.wait_for_space(bytes.len()) {
+            return None;
+        }
         let ticket = CaptureTicket::default();
         // A busy queue is the writer popping records, which holds the lock for a few
         // instructions. Only a full ring, a closed scope or an invalid size skips the capture.
         let outcome = loop {
-            let outcome = self.try_enqueue_paged(id, bytes, cells, &ticket);
+            let outcome = self.try_enqueue_after(id, bytes, cells, &ticket, requires);
             if !matches!(outcome, Enqueue::SkippedBusy) {
                 break outcome;
             }
             std::hint::spin_loop();
         };
-        let queued_now = matches!(outcome, Enqueue::Queued);
-        if queued_now {
-            queued.insert((target, id.key), ticket);
-        }
-        queued_now
+        matches!(outcome, Enqueue::Queued).then(|| {
+            queued.insert((target, id.key), ticket.clone());
+            ticket
+        })
     }
 }
 
@@ -1353,6 +1381,120 @@ mod tests {
     }
 
     #[test]
+    fn split_anchor_queues_its_first_part_last() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let dir = std::env::temp_dir().join(format!("vf-anchor-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // The ring fits the block and a first part of one full payload, but not the second
+        // part as well while the writer is stopped.
+        let ring_bytes = (PAGE_BYTES + MAX_PAYLOAD_BYTES) as u64;
+        let cache = Arc::new(SessionCache::with_ring_capacity(ContextStore::open(&dir).unwrap(), ring_bytes).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let domain = Domain::new([5; 32], vec![2]);
+        let tokens: Vec<u32> = (0..256).collect();
+        let parent = domain.blocks(&tokens, 256)[0].key;
+        let anchor = vec![7; MAX_PAYLOAD_BYTES];
+        let writer = cache.store().hold_writer();
+        let tip = scope.store(&domain, &tokens, 256, |ends, sink| {
+            ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                && sink(SnapshotRecord::Anchor { end: 256, bytes: &anchor })
+        });
+        drop(writer);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let store = ContextStore::open(&dir).unwrap();
+        assert_eq!(tip, None);
+        assert!(store.contains(domain.anchor(parent, 256, 1).key));
+        assert!(!store.contains(domain.anchor(parent, 256, 0).key));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn waiting_scope_keeps_a_snapshot_larger_than_the_ring() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let dir = std::env::temp_dir().join(format!("vf-ring-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ring_bytes = 2 * PAGE_BYTES as u64;
+        let cache = Arc::new(SessionCache::with_ring_capacity(ContextStore::open(&dir).unwrap(), ring_bytes).unwrap());
+        let domain = Domain::new([8; 32], vec![4]);
+        let tokens: Vec<u32> = (0..1024).collect();
+        // Four blocks and the anchor take five ring pages.
+        let tip = CacheScope::durable(cache.clone()).waiting_for_ring().store(&domain, &tokens, 1024, |ends, sink| {
+            ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                && sink(SnapshotRecord::Anchor { end: 1024, bytes: b"anchor" })
+        });
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let scope = CacheScope::durable(Arc::new(SessionCache::open(&dir).unwrap()));
+        let plan = scope.probe(&domain, &tokens, &[1024]).expect("a complete snapshot");
+        assert_eq!(Some(plan.tip), tip);
+        assert_eq!(scope.load(&plan).unwrap().anchor(), b"anchor");
+        drop(scope);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn storing_a_stored_snapshot_again_reads_no_payload() {
+        let dir = std::env::temp_dir().join(format!("vf-anchor-noread-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let domain = Domain::new([9; 32], vec![5]);
+        let tokens: Vec<u32> = (0..512).collect();
+        let tip = CacheScope::durable(cache.clone()).store(&domain, &tokens, 512, |ends, sink| {
+            ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
+        });
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        // A second lane over the same prompt finds every record stored without reading one.
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let before = cache.store().io_counters().read_bytes;
+        let again = CacheScope::durable(cache.clone()).store(&domain, &tokens, 512, |_, _| {
+            panic!("a stored snapshot should not export again");
+        });
+        let read = cache.store().io_counters().read_bytes - before;
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(tip.is_some());
+        assert_eq!(again, tip);
+        assert_eq!(read, 0);
+    }
+
+    #[test]
+    fn failed_anchor_part_keeps_its_first_part_unwritten() {
+        let dir = std::env::temp_dir().join(format!("vf-anchor-failed-part-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // The first part fills the whole ring, so it waits until the batch with the second
+        // part has failed and is queued in a later batch.
+        let cache = Arc::new(
+            SessionCache::with_ring_capacity(ContextStore::open(&dir).unwrap(), MAX_PAYLOAD_BYTES as u64).unwrap(),
+        );
+        let domain = Domain::new([10; 32], vec![6]);
+        let tokens: Vec<u32> = (0..256).collect();
+        let parent = domain.blocks(&tokens, 256)[0].key;
+        cache.store().fail_writes_of(domain.anchor(parent, 256, 1).key);
+        let anchor = vec![3; MAX_PAYLOAD_BYTES];
+        let queued = CacheScope::durable(cache.clone()).waiting_for_ring().store(&domain, &tokens, 256, |ends, sink| {
+            ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                && sink(SnapshotRecord::Anchor { end: 256, bytes: &anchor })
+        });
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let scope = CacheScope::durable(Arc::new(SessionCache::open(&dir).unwrap()));
+        let tip_stored = scope.lease(domain.anchor(parent, 256, 0).key).is_some();
+        let plan = scope.probe(&domain, &tokens, &[256]);
+        drop(scope);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(queued.is_some());
+        assert!(!tip_stored);
+        assert!(plan.is_none());
+    }
+
+    #[test]
     fn mixed_writer_keeps_a_complete_pure_ragged_snapshot() {
         let dir = std::env::temp_dir().join(format!("vf-ragged-pure-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1607,8 +1749,8 @@ mod tests {
             .anchor(Some(v1_block.key), SNAPSHOT_BLOCK as u64, &[], &[anchor_feature])
             .unwrap();
         let mut queued = HashMap::new();
-        assert!(scope.enqueue(&mut queued, 0, v1_block, b"legacy-v1-block", 0));
-        assert!(scope.enqueue(&mut queued, 0, v1_anchor, b"legacy-v1-anchor", 0));
+        assert!(scope.enqueue(&mut queued, 0, v1_block, b"legacy-v1-block", 0, &[]).is_some());
+        assert!(scope.enqueue(&mut queued, 0, v1_anchor, b"legacy-v1-anchor", 0, &[]).is_some());
         drop(queued);
         drop(scope);
         Arc::into_inner(cache).unwrap().finish().unwrap();

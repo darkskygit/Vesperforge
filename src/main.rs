@@ -1749,7 +1749,7 @@ fn cached_prefill(
     sampling: &SamplingSpec,
 ) -> CliResult<(u32, usize)> {
     let domain = session.model().session_cache_domain(weights, session);
-    let scope = CacheScope::durable(cache.clone());
+    let scope = CacheScope::durable(cache.clone()).waiting_for_ring();
     let boundaries = session.prefill_boundaries(tokens.len());
     let mut restored = 0;
     session.model().verify_streaming_weights()?;

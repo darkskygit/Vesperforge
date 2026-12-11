@@ -10668,6 +10668,10 @@ mod tests {
             })
             .unwrap();
         drop(export_session);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        let cache = Arc::new(SessionCache::open(&cache_dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
 
         // 2. Unmodified reload still hits and restores the snapshot cleanly.
         let model_a_reloaded = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
@@ -10805,6 +10809,61 @@ mod tests {
         assert_eq!(exported, 0);
         changed(scope.capture(&domain, &mut session, &tokens).map(|_| ()), "publish");
         changed(session.prefill_step_greedy().map(|_| ()), "prefill");
+    }
+
+    #[test]
+    fn collection_skips_a_snapshot_boundary_without_stalling_prefill() {
+        use crate::protocol::SamplingSpec;
+        use crate::session_cache::{CacheScope, SessionCache};
+        use crate::text_engine::{Device, ModelDevice, Readout, SessionOpen, Snapshots};
+
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let root = &fixture.0;
+        let model = TextModel::load_deepseek41(root, 1, Some(&root.join("digests"))).unwrap();
+        let weights = model.source_weight_fingerprint().unwrap();
+        let tokens: Vec<u32> = (0..257).map(|i| 9 + i % 101).collect();
+        let cache = Arc::new(SessionCache::open(&root.join("kv")).unwrap());
+        let domain = model.layout().session_cache_domain(weights, Plan::EXACT, false, false);
+        let open = || SessionOpen {
+            prompt: tokens.clone(),
+            context: Some(1024),
+            stop_ids: Vec::new(),
+            mode: PrecisionMode::Exact,
+            plan: Plan::EXACT,
+            mtp: false,
+            snapshots: Some(Snapshots {
+                scope: CacheScope::durable(cache.clone()),
+                canonical: domain.clone(),
+                ragged: model.layout().session_cache_domain(weights, Plan::EXACT, false, true),
+                plan: None,
+                restored: None,
+                weights: model.streaming_weights(),
+            }),
+        };
+        let readout = Readout { spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() }, mask: None };
+        let mut device = ModelDevice::new(&model);
+
+        // While collection runs, the boundary capture skips and the lane finishes its prefill.
+        let collection = cache.store().hold_maintenance();
+        device.open(0, open()).unwrap();
+        assert_eq!(device.prefill(0, &readout).unwrap(), None);
+        assert!(device.facts(0).capture_due);
+        assert_eq!(device.capture(0, false).unwrap(), None);
+        assert!(!device.facts(0).capture_due);
+        assert!(device.prefill(0, &readout).unwrap().is_some());
+        drop(collection);
+
+        // After collection, the same boundary of a new lane is stored.
+        device.open(1, open()).unwrap();
+        assert_eq!(device.prefill(1, &readout).unwrap(), None);
+        let tip = device.capture(1, false).unwrap().expect("anchor key");
+        drop(device);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let scope = CacheScope::durable(Arc::new(SessionCache::open(&root.join("kv")).unwrap()));
+        let plan = scope.probe(&domain, &tokens, &[256]).expect("durable snapshot");
+        assert_eq!(plan.tip.0, tip);
+        assert!(scope.load(&plan).is_some());
     }
 
     #[test]

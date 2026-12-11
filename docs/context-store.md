@@ -26,7 +26,7 @@ binding and decrypt from the cell's file offset with AES-256-CTR.
 
 A lease reads the hot region without loading cold cells. Cell reads use one
 uncached positional read per request, and batches return results in request
-order with up to three readers per batch. Full reads verify the hot region
+order with up to eight readers per batch. Full reads verify the hot region
 and every cell. Startup verifies the hot region of the last committed record
 and defers its cold reads until requested. A durable lease protects the
 segment from collection. Disconnect revokes ephemeral leases and removes
@@ -37,8 +37,18 @@ page-aligned write-behind ring. The writer coalesces up to 4 MiB of data (with
 at most a 2 ms coalesce wait, flushing earlier at 128 records or when the
 target store changes) for uncached vectored writes and computes SHA-256
 checksums (or HMAC-SHA256 for encrypted ephemeral segments). A block becomes
-durable after its write completes. If the ring is full or busy, the owner skips
-capture and continues inference.
+durable after its write completes, and each batch frees its ring space when
+it is written. A writer lock serializes the disk writes of a store and its
+collection. The writer holds the segment index only to plan and publish a
+batch, never while it hashes, encrypts, writes or syncs, so lanes keep
+capturing and reading during a disk write. A new segment joins the index
+after its first batch is durable, and the writer removes it if that batch
+fails. A connection that disconnects during a write does not wait for it,
+and the batch then fails. The owner skips a capture while collection runs,
+and the next boundary exports the blocks it missed. If the ring is full, the
+server skips the capture and continues inference. An offline run with
+`--context-cache` waits for the writer to free ring space instead of skipping
+a record. A failed disk write still fails its records in both cases.
 
 ## Residency and acquisition
 
@@ -65,10 +75,13 @@ added to every append-only buffer: K/V, the pooled index bank, latent rows,
 pools and the MTP head caches. The anchor holds the rest of the state at `L`:
 recurrent states, convolution tails, unfinished blocks, PLE token history,
 logical lengths, buffer capacities and the MTP head inputs. An anchor larger
-than one payload splits into parts keyed by part index. The key domain covers
-the source checkpoint fingerprint, the effective post-load weight and
-conversion layout fingerprint, the host snapshot dialect epoch (`v3-nax` on
-NAX GPUs with TF32 enabled, `v3-nax-fp32` on NAX GPUs with
+than one payload splits into parts keyed by part index. The first part names
+the part count. The owner queues it after the metadata and the other parts,
+and the writer drops it unwritten when any of them failed, so a stored first
+part implies its parts and the owner checks it without reading a payload.
+The key domain covers the source checkpoint fingerprint, the effective
+post-load weight and conversion layout fingerprint, the host snapshot dialect
+epoch (`v3-nax` on NAX GPUs with TF32 enabled, `v3-nax-fp32` on NAX GPUs with
 `MLX_ENABLE_TF32=0`, and `v3-non-nax` on non-NAX GPUs), the prefill precision plan, the prefill chunk
 schedule, whether the MTP head runs and whether a multi-lane cohort shaped the
 state (`ragged`). DeepSeek-V4.1 keys also cover a prefill version, so snapshots
