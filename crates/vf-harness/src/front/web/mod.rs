@@ -312,7 +312,8 @@ fn error_status(err: &KernelError) -> StatusCode {
         KernelError::Busy(_)
         | KernelError::Stale(_)
         | KernelError::StaleView { .. }
-        | KernelError::Conflict(_) => StatusCode::CONFLICT,
+        | KernelError::Conflict(_)
+        | KernelError::HostActionFailed(_) => StatusCode::CONFLICT,
         KernelError::Invalid(_) => StatusCode::BAD_REQUEST,
         KernelError::Rejected { code, .. } => match *code {
             "surface_forbidden" => StatusCode::FORBIDDEN,

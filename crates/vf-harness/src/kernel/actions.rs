@@ -240,16 +240,17 @@ impl SessionKernel {
         &self,
         addr: &SessionAddr,
     ) -> Result<crate::ext::RegistrySnapshot, KernelError> {
-        let (workspace, disabled) = self.with_db(|conn| {
+        self.with_db(|conn| {
             let session = tree::session(conn, &addr.session)?;
-            tree::branch(conn, session.id, addr)?;
+            let branch = tree::branch(conn, session.id, addr)?;
             let disabled = disabled_plugins(conn, session.id)?;
-            Ok((PathBuf::from(session.workspace_root), disabled))
-        })?;
-        Ok(self
-            .inner
-            .registry
-            .pin_for_workspace(addr, &workspace, &disabled))
+            self.refresh_host_prompt(conn, addr, branch.head)?;
+            Ok(self.inner.registry.pin_for_workspace(
+                addr,
+                Path::new(&session.workspace_root),
+                &disabled,
+            ))
+        })
     }
 
     /// Selects an explicit session or the most recently opened active workspace.
@@ -761,22 +762,32 @@ impl SessionKernel {
             return Ok(ack);
         }
 
-        let result = self.host_action(addr, op, action, input).await;
-        let finish = self.write(|tx| {
+        let ack = match self.host_action(addr, op, action, input).await {
+            Ok(ack) => ack,
+            Err(err) => {
+                let error = format!("{}: {err}", err.code());
+                self.write(|tx| {
+                    tx.execute(
+                        "UPDATE host_action_pending SET state = 'failed', error = ?3
+                         WHERE session_id = ?1 AND op_id = ?2",
+                        params![session, op.0, error],
+                    )?;
+                    Ok(())
+                })?;
+                return Err(KernelError::HostActionFailed(error));
+            }
+        };
+        let receipt = self.write(|tx| {
             tx.execute(
                 "DELETE FROM host_action_pending WHERE session_id = ?1 AND op_id = ?2",
                 params![session, op.0],
             )?;
-            let Ok(ack) = &result else { return Ok(None) };
             tree::claim_op(tx, session, &op.0, &fingerprint)?;
-            action_receipt(tx, session, addr, op, ack).map(Some)
+            action_receipt(tx, session, addr, op, &ack)
         })?;
-        if let Some(receipt) = finish {
-            let ack = receipt_ack(&receipt, false);
-            self.emit(vec![receipt]);
-            return Ok(ack);
-        }
-        result
+        let ack = receipt_ack(&receipt, false);
+        self.emit(vec![receipt]);
+        Ok(ack)
     }
 
     pub(super) async fn host_action(

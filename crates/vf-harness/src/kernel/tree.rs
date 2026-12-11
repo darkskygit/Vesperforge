@@ -279,19 +279,29 @@ pub(crate) fn find_op(
             "op {op_id} was used with a different request"
         ))),
         None => {
-            let pending: Option<String> = conn.query_row(
-                "SELECT fingerprint FROM host_action_pending WHERE session_id = ?1 AND op_id = ?2",
-                params![session_id, op_id], |row| row.get(0),
+            let action: Option<(String, String, Option<String>)> = conn.query_row(
+                "SELECT fingerprint, state, error FROM host_action_pending
+                 WHERE session_id = ?1 AND op_id = ?2",
+                params![session_id, op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?;
-            match pending {
-                Some(stored) if stored == fingerprint => {
-                    Err(KernelError::Busy(format!("op {op_id} is still running")))
-                }
-                Some(_) => Err(KernelError::Conflict(format!(
+            let Some((stored, state, error)) = action else {
+                return Ok(None);
+            };
+            if stored != fingerprint {
+                return Err(KernelError::Conflict(format!(
                     "op {op_id} was used with a different request"
-                ))),
-                None => Ok(None),
+                )));
             }
+            Err(match (state.as_str(), error) {
+                ("pending", _) => KernelError::Busy(format!("op {op_id} is still running")),
+                ("unknown", _) => KernelError::Rejected {
+                    code: "host_action_unknown",
+                    message: "the host process exited before recording the action result",
+                },
+                ("failed", Some(error)) => KernelError::HostActionFailed(error),
+                _ => KernelError::Invalid("invalid stored host action state".to_owned()),
+            })
         }
     }
 }

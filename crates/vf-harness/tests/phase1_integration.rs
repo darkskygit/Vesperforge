@@ -475,7 +475,7 @@ async fn trust_activates_only_this_workspace_and_reload_retains_the_published_ha
     assert!(h.registry.plugin_doc(h.workspace.path(), id).is_none());
     assert!(matches!(
         h.action(&h.addr, "reload_plugin", input.clone()).await,
-        Err(KernelError::Conflict(_))
+        Err(KernelError::HostActionFailed(message)) if message.contains("duplicate workspace plugin id")
     ));
     fs::remove_dir_all(duplicate).unwrap();
     h.kernel.refresh_workspace_plugins(&h.addr).await.unwrap();
@@ -911,14 +911,17 @@ async fn a_failed_or_cancelled_trust_does_not_persist_an_entry() {
         let input = json!({"plugin_id": id, "content_hash": pending.content_hash});
         assert!(matches!(
             h.action(&h.addr, "trust_plugin", input).await,
-            Err(KernelError::Busy(_))
+            Err(KernelError::HostActionFailed(message)) if message.contains("plugin reload already started")
         ));
         h.kernel
             .dispatch(command("cancel_plugin_trust"))
             .await
             .unwrap();
     },);
-    assert!(matches!(trust, Err(KernelError::Conflict(_))));
+    assert!(matches!(
+        trust,
+        Err(KernelError::HostActionFailed(message)) if message.contains("plugin reload cancelled")
+    ));
     assert!(
         !h.trust
             .is_trusted(h.workspace.path(), id, &pending.content_hash)

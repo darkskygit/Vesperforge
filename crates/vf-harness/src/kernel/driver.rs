@@ -351,7 +351,7 @@ async fn run_tool(
         .then(|| tool.file_write_target(&args, &ctx))
         .flatten();
     let write_gate = match &target {
-        Some(target) => Some(kernel.lock_file_write(target).await),
+        Some(target) => Some(kernel.lock_file_write(&start.workspace, target).await?),
         None => None,
     };
     if *cancel.borrow() {
@@ -458,7 +458,7 @@ async fn run_tool(
         return Ok(true);
     }
     let _write_gate = if class == ExecClass::FsWrite {
-        Some(kernel.lock_file_write(&valid.target).await)
+        Some(kernel.lock_file_write(&start.workspace, &valid.target).await?)
     } else {
         None
     };

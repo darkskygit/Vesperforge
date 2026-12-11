@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::KernelError;
 
@@ -139,6 +139,8 @@ CREATE TABLE IF NOT EXISTS file_rollback_file (
     outcome         TEXT,
     initial_outcome TEXT NOT NULL,
     saved_blob_hash TEXT,
+    replaced_mode   INTEGER,
+    preserved_json  TEXT NOT NULL DEFAULT '[]',
     error           TEXT,
     updated_ms      INTEGER NOT NULL,
     restore_json    TEXT NOT NULL,
@@ -209,6 +211,8 @@ CREATE TABLE IF NOT EXISTS host_action_pending (
     op_id           TEXT NOT NULL,
     fingerprint     TEXT NOT NULL,
     owner           TEXT NOT NULL,
+    state           TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'unknown', 'failed')),
+    error           TEXT,
     PRIMARY KEY (session_id, op_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -279,6 +283,19 @@ pub fn ensure_schema(conn: &mut Connection) -> Result<(), KernelError> {
                 )?;
             }
             tx.execute_batch(SCHEMA)?;
+            if !has_column(tx, "file_rollback_file", "replaced_mode")? {
+                tx.execute_batch(
+                    "ALTER TABLE file_rollback_file ADD COLUMN replaced_mode INTEGER;
+                     ALTER TABLE file_rollback_file ADD COLUMN preserved_json TEXT NOT NULL DEFAULT '[]';",
+                )?;
+            }
+            if !has_column(tx, "host_action_pending", "state")? {
+                tx.execute_batch(
+                    "ALTER TABLE host_action_pending ADD COLUMN state TEXT NOT NULL
+                     DEFAULT 'pending' CHECK (state IN ('pending', 'unknown', 'failed'));
+                     ALTER TABLE host_action_pending ADD COLUMN error TEXT;",
+                )?;
+            }
             assetpack::RusqliteStore::from_connection_with_options(
                 tx,
                 super::blob::store_options(),
@@ -304,6 +321,14 @@ pub fn ensure_schema(conn: &mut Connection) -> Result<(), KernelError> {
     legacy?;
     foreign?;
     Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |row| row.get(0),
+    )
 }
 
 pub fn now_ms() -> i64 {

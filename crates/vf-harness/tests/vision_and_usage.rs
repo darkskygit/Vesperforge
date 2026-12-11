@@ -346,6 +346,59 @@ impl Tool for HostTool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_peer_refreshes_only_the_persisted_host_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (writer, _) = start(dir.path());
+    let (peer, model) = start(dir.path());
+    let host = |text: &str| HostInjection {
+        system_prompt: Some(text.to_owned()),
+        ..HostInjection::default()
+    };
+    let addr = writer.open(dir.path().to_owned(), host("Original prompt.")).await.unwrap();
+    let peer_host = || HostInjection {
+        system_prompt: None,
+        contributions: vec![
+            Contribution {
+                origin: Origin::Session,
+                plugin_id: "host".to_owned(),
+                order: 0,
+                item: Item::Tool(Arc::new(HostTool(ToolSpec {
+                    name: "mcp__client__peer".to_owned(),
+                    description: "Peer tool".to_owned(),
+                    parameters: json!({"type": "object"}),
+                    class: ExecClass::Mcp,
+                }))),
+            },
+            Contribution {
+                origin: Origin::Session,
+                plugin_id: "host".to_owned(),
+                order: 1,
+                item: Item::Section { key: "peer.context".to_owned(), text: "Local context.".to_owned() },
+            },
+        ],
+    };
+    peer.attach(&addr, peer_host()).await.unwrap();
+    let mut events = peer.subscribe(&addr, Cursor::Live).unwrap();
+    let run = |text: &str| Message::System { text: text.to_owned() };
+    first_message(&peer, &addr, &mut events, &model, "before-update").await;
+    writer.attach(&addr, host("New prompt.")).await.unwrap();
+    first_message(&peer, &addr, &mut events, &model, "after-update").await;
+    writer.attach(&addr, host("Newest prompt.")).await.unwrap();
+    peer.attach(&addr, peer_host()).await.unwrap();
+    first_message(&peer, &addr, &mut events, &model, "after-attach").await;
+
+    let seen = model.seen.lock().unwrap();
+    for (request, prompt) in seen.iter().zip(["Original prompt.", "New prompt.", "Newest prompt."]) {
+        let system: Vec<_> = request.messages.iter().filter(|m| matches!(m, Message::System { .. })).cloned().collect();
+        assert_eq!(system.len(), 2);
+        assert!(system.contains(&run(prompt)));
+        assert!(system.contains(&run("Local context.")));
+        assert!(request.tools.iter().any(|tool| tool.name == "mcp__client__peer"));
+    }
+    assert_eq!(seen.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_reattach_drops_the_tools_of_the_previous_host() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, model) = start(dir.path());

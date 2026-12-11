@@ -21,9 +21,19 @@ pub(crate) enum Image<T> {
 pub(crate) struct FileImage {
     pub bytes: Vec<u8>,
     pub modified_ms: Option<i64>,
+    pub mode: Option<u32>,
 }
 
-pub(crate) fn describe(bytes: &[u8], modified_ms: Option<i64>) -> FileRollbackImage {
+impl FileImage {
+    pub(crate) fn describe(&self) -> FileRollbackImage {
+        let mut facts = describe(&self.bytes);
+        facts.modified_ms = self.modified_ms;
+        facts.mode = self.mode;
+        facts
+    }
+}
+
+pub(crate) fn describe(bytes: &[u8]) -> FileRollbackImage {
     let lines = std::str::from_utf8(bytes)
         .ok()
         .filter(|text| !text.contains('\0'))
@@ -32,7 +42,8 @@ pub(crate) fn describe(bytes: &[u8], modified_ms: Option<i64>) -> FileRollbackIm
         hash: assetpack::Hash32::sha3_256(bytes).to_hex(),
         bytes: bytes.len() as u64,
         lines,
-        modified_ms,
+        modified_ms: None,
+        mode: None,
     }
 }
 
@@ -51,7 +62,18 @@ fn read(file: File) -> io::Result<FileImage> {
     if bytes.len() as u64 > CAPTURE_BYTES {
         return Err(io::Error::other("file exceeds the capture limit"));
     }
-    Ok(FileImage { bytes, modified_ms })
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    Ok(FileImage {
+        bytes,
+        modified_ms,
+        mode,
+    })
 }
 
 pub(crate) fn denied(root: &Path, relative: &Path) -> bool {
@@ -91,13 +113,19 @@ pub(crate) fn error_code(err: &io::Error) -> String {
             any(target_arch = "x86_64", target_arch = "aarch64")
         )
     ))]
-    if err.raw_os_error() == Some(safe::ELOOP) {
+    if err.raw_os_error() == Some(libc::ELOOP) {
         return "symlink".to_owned();
     }
     err.to_string()
 }
 
 pub(crate) use safe::Target;
+
+pub(crate) enum Replacement {
+    Applied,
+    Stale,
+    Conflict(String),
+}
 
 #[cfg(any(
     target_os = "macos",
@@ -107,7 +135,7 @@ pub(crate) use safe::Target;
     )
 ))]
 mod safe {
-    use std::ffi::{CStr, CString, OsStr, c_char, c_int};
+    use std::ffi::{CStr, CString, OsStr, c_int};
     use std::fs::{File, OpenOptions, Permissions};
     use std::io::{self, Write};
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -115,46 +143,15 @@ mod safe {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Component, Path};
 
-    use super::{FileImage, denied, read};
+    use super::{FileImage, FileRollbackImage, Replacement, denied, read};
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    const NOFOLLOW_NONBLOCK_CLOEXEC: c_int = 0o400000 | 0o4000 | 0o2000000;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    const NOFOLLOW_NONBLOCK_CLOEXEC: c_int = 0o100000 | 0o4000 | 0o2000000;
-    #[cfg(target_os = "macos")]
-    const NOFOLLOW_NONBLOCK_CLOEXEC: c_int = 0x100 | 0x4 | 0x1000000;
-
-    #[cfg(target_os = "linux")]
-    const CREATE_EXCLUSIVE_WRITE: c_int = 0o100 | 0o200 | 1;
-    #[cfg(target_os = "macos")]
-    const CREATE_EXCLUSIVE_WRITE: c_int = 0x200 | 0x800 | 1;
-
-    #[cfg(target_os = "linux")]
-    pub(super) const ELOOP: c_int = 40;
-    #[cfg(target_os = "macos")]
-    pub(super) const ELOOP: c_int = 62;
-
-    #[cfg(target_os = "linux")]
-    type Mode = u32;
-    #[cfg(target_os = "macos")]
-    type Mode = u16;
-
-    unsafe extern "C" {
-        fn openat(dir: c_int, name: *const c_char, flags: c_int, ...) -> c_int;
-        fn renameat(
-            from_dir: c_int,
-            from: *const c_char,
-            to_dir: c_int,
-            to: *const c_char,
-        ) -> c_int;
-        fn mkdirat(dir: c_int, name: *const c_char, mode: Mode) -> c_int;
-        fn unlinkat(dir: c_int, name: *const c_char, flags: c_int) -> c_int;
-    }
+    const NOFOLLOW_NONBLOCK_CLOEXEC: c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    const CREATE_EXCLUSIVE_WRITE: c_int = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY;
 
     fn open(dir: RawFd, name: &CStr, flags: c_int) -> io::Result<File> {
         // SAFETY: The directory and C string are live. The last argument is the creation mode.
         let fd = unsafe {
-            openat(
+            libc::openat(
                 dir,
                 name.as_ptr(),
                 NOFOLLOW_NONBLOCK_CLOEXEC | flags,
@@ -217,7 +214,7 @@ mod safe {
                 dir = match open(fd, &part, 0) {
                     Err(err) if create_parents && err.kind() == io::ErrorKind::NotFound => {
                         // SAFETY: The directory and checked basename are live.
-                        let made = status(unsafe { mkdirat(fd, part.as_ptr(), 0o777) });
+                        let made = status(unsafe { libc::mkdirat(fd, part.as_ptr(), 0o777) });
                         if let Err(err) = made
                             && err.kind() != io::ErrorKind::AlreadyExists
                         {
@@ -250,58 +247,173 @@ mod safe {
             self.file()?.map(read).transpose()
         }
 
-        /// Returns the prior existence, or None when the target changed during review.
         pub(crate) fn replace(
             &self,
-            bytes: Option<&[u8]>,
-            expected: Option<&str>,
-        ) -> io::Result<Option<bool>> {
-            let fd = self.dir.as_raw_fd();
-            let check = || -> io::Result<Option<bool>> {
-                let actual = self.image()?;
-                let hash = actual
-                    .as_ref()
-                    .map(|image| assetpack::Hash32::sha3_256(&image.bytes).to_hex());
-                Ok((hash.as_deref() == expected).then_some(actual.is_some()))
-            };
-            let Some(bytes) = bytes else {
-                if check()? != Some(true) {
-                    return Ok(None);
-                }
-                return Ok(self.unlink()?.then_some(true));
-            };
-            let tmp = CString::new(format!(".vf-rollback-{}", uuid::Uuid::new_v4().simple()))?;
-            let mut file = open(fd, &tmp, CREATE_EXCLUSIVE_WRITE)?;
-            let result = (|| {
-                file.write_all(bytes)?;
-                let mode = match self.file()? {
-                    Some(current) => current.metadata()?.permissions().mode() & 0o777,
-                    None => 0o644,
-                };
-                file.set_permissions(Permissions::from_mode(mode))?;
-                file.sync_all()?;
-                let Some(existed) = check()? else {
-                    return Ok(None);
-                };
-                // SAFETY: Both basenames are live and relative to the same held directory.
-                status(unsafe { renameat(fd, tmp.as_ptr(), fd, self.name.as_ptr()) })?;
-                Ok(Some(existed))
-            })();
-            if !matches!(result, Ok(Some(_))) {
-                // SAFETY: Only this call's exclusive temporary file is removed.
-                unsafe { unlinkat(fd, tmp.as_ptr(), 0) };
-            }
-            result
+            restore: Option<(&[u8], Option<u32>)>,
+            expected: Option<&FileRollbackImage>,
+            preserve: impl FnMut(FileImage) -> io::Result<()>,
+        ) -> io::Result<Replacement> {
+            self.replace_with(restore, expected, preserve, || {})
         }
 
-        fn unlink(&self) -> io::Result<bool> {
-            // SAFETY: The directory and basename are live. unlinkat does not follow symlinks.
-            match status(unsafe { unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) }) {
-                Ok(()) => Ok(true),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(err),
+        fn replace_with(
+            &self,
+            restore: Option<(&[u8], Option<u32>)>,
+            expected: Option<&FileRollbackImage>,
+            mut preserve: impl FnMut(FileImage) -> io::Result<()>,
+            mut before_rename: impl FnMut(),
+        ) -> io::Result<Replacement> {
+            let matches = match (self.image()?, expected) {
+                (Some(image), Some(expected)) => matches_image(&image, expected),
+                (None, None) => true,
+                _ => false,
+            };
+            if !matches || restore.is_none() && expected.is_none() {
+                return Ok(Replacement::Stale);
             }
+
+            let fd = self.dir.as_raw_fd();
+            let tmp = CString::new(format!(".vf-rollback-{}", uuid::Uuid::new_v4().simple()))?;
+            let staged = restore.map(|(bytes, mode)| (bytes, mode.unwrap_or(0o600) & 0o777));
+            if let Some((bytes, mode)) = staged {
+                let mut file = open(fd, &tmp, CREATE_EXCLUSIVE_WRITE)?;
+                if let Err(err) = (|| {
+                    file.write_all(bytes)?;
+                    file.set_permissions(Permissions::from_mode(mode))?;
+                    file.sync_all()
+                })() {
+                    let _ = unlink(fd, &tmp);
+                    return Err(err);
+                }
+            }
+
+            before_rename();
+            let moved = match (staged, expected) {
+                (Some(_), None) => rename(fd, &tmp, &self.name, Rename::Exclusive),
+                (Some(_), Some(_)) => rename(fd, &tmp, &self.name, Rename::Exchange),
+                (None, _) => rename(fd, &self.name, &tmp, Rename::Exclusive),
+            };
+            if let Err(err) = moved {
+                if staged.is_some() {
+                    unlink(fd, &tmp)?;
+                }
+                return match err.kind() {
+                    io::ErrorKind::AlreadyExists => {
+                        Ok(Replacement::Conflict("file appeared during rollback".to_owned()))
+                    }
+                    io::ErrorKind::NotFound => Ok(Replacement::Stale),
+                    _ if atomic_rename_unsupported(&err) => {
+                        Ok(Replacement::Conflict("atomic rename is unavailable on this filesystem".to_owned()))
+                    }
+                    _ => Err(err),
+                };
+            }
+            let Some(expected) = expected else {
+                return Ok(Replacement::Applied);
+            };
+
+            let settled = (|| {
+                let displaced = read_retained(fd, &tmp)?;
+                if matches_image(&displaced, expected) {
+                    unlink(fd, &tmp)?;
+                    return Ok(Replacement::Applied);
+                }
+                preserve(displaced).map_err(|err| retained_error(&tmp, err))?;
+
+                let changed_again = if let Some((bytes, mode)) = staged {
+                    if self
+                        .image()
+                        .is_ok_and(|image| matches_restore(image.as_ref(), bytes, mode))
+                    {
+                        before_rename();
+                        rename(fd, &tmp, &self.name, Rename::Exchange)
+                            .map_err(|err| retained_error(&tmp, err))?;
+                        // Check what the second exchange actually displaced.
+                        let swapped_back = read_retained(fd, &tmp)?;
+                        let changed = !matches_restore(Some(&swapped_back), bytes, mode);
+                        if changed {
+                            preserve(swapped_back).map_err(|err| retained_error(&tmp, err))?;
+                        }
+                        changed
+                    } else {
+                        true
+                    }
+                } else {
+                    before_rename();
+                    match rename(fd, &tmp, &self.name, Rename::Exclusive) {
+                        Ok(()) => {
+                            return Ok(Replacement::Conflict("file changed during rollback".to_owned()));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => true,
+                        Err(err) => return Err(retained_error(&tmp, err)),
+                    }
+                };
+                unlink(fd, &tmp)?;
+                let message = if changed_again {
+                    "file changed again during rollback"
+                } else {
+                    "file changed during rollback"
+                };
+                Ok(Replacement::Conflict(message.to_owned()))
+            })();
+            Ok(settled.unwrap_or_else(|err: io::Error| Replacement::Conflict(err.to_string())))
         }
+    }
+
+    fn matches_image(image: &FileImage, expected: &FileRollbackImage) -> bool {
+        expected.mode.is_none_or(|mode| image.mode == Some(mode))
+            && assetpack::Hash32::sha3_256(&image.bytes).to_hex() == expected.hash
+    }
+
+    fn matches_restore(image: Option<&FileImage>, bytes: &[u8], mode: u32) -> bool {
+        image.is_some_and(|image| image.bytes == bytes && image.mode == Some(mode))
+    }
+
+    fn retained_error(name: &CStr, err: io::Error) -> io::Error {
+        io::Error::other(format!("file retained as {}: {err}", name.to_string_lossy()))
+    }
+
+    fn read_retained(fd: RawFd, name: &CStr) -> io::Result<FileImage> {
+        open(fd, name, 0)
+            .and_then(read)
+            .map_err(|err| retained_error(name, err))
+    }
+
+    enum Rename {
+        Exclusive,
+        Exchange,
+    }
+
+    fn rename(fd: RawFd, from: &CStr, to: &CStr, mode: Rename) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        let flags = match mode {
+            Rename::Exclusive => libc::RENAME_EXCL,
+            Rename::Exchange => libc::RENAME_SWAP,
+        };
+        #[cfg(target_os = "linux")]
+        let flags = match mode {
+            Rename::Exclusive => libc::RENAME_NOREPLACE,
+            Rename::Exchange => libc::RENAME_EXCHANGE,
+        };
+
+        // SAFETY: Both names are live C strings relative to the same held directory.
+        #[cfg(target_os = "macos")]
+        let result = unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), flags) };
+        // SAFETY: The syscall takes two live directory descriptors, names and the rename flags.
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::syscall(libc::SYS_renameat2, fd, from.as_ptr(), fd, to.as_ptr(), flags) as c_int
+        };
+        status(result)
+    }
+
+    fn atomic_rename_unsupported(err: &io::Error) -> bool {
+        matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL))
+    }
+
+    fn unlink(fd: RawFd, name: &CStr) -> io::Result<()> {
+        // SAFETY: The descriptor and name are live. This removes just the directory entry.
+        status(unsafe { libc::unlinkat(fd, name.as_ptr(), 0) })
     }
 
     fn status(code: c_int) -> io::Result<()> {
@@ -311,24 +423,104 @@ mod safe {
             Err(io::Error::last_os_error())
         }
     }
-
     #[cfg(test)]
     mod tests {
-        use super::Target;
-        use std::{fs, path::Path};
+        use std::cell::Cell;
+        use std::fs;
+
+        use super::*;
 
         #[test]
-        fn unlink_reports_a_target_removed_since_the_file_check() {
+        fn rollback_preserves_external_creations_and_replacements() {
+            for (initial, restore, second_edit) in [
+                (None, Some(&b"rollback"[..]), false),
+                (Some(&b"current"[..]), Some(&b"rollback"[..]), false),
+                (Some(&b"current"[..]), None, false),
+                (Some(&b"current"[..]), Some(&b"rollback"[..]), true),
+                (Some(&b"current"[..]), None, true),
+            ] {
+                let workspace = tempfile::tempdir().unwrap();
+                let root = workspace.path().canonicalize().unwrap();
+                let path = root.join("file");
+                let editor = root.join("editor.tmp");
+                if let Some(initial) = initial {
+                    fs::write(&path, initial).unwrap();
+                }
+                let target = Target::open(&root, Path::new("file")).unwrap();
+                let expected = target.image().unwrap().map(|image| image.describe());
+                let mut preserved = Vec::new();
+                let step = Cell::new(0);
+                let result = target.replace_with(
+                    restore.map(|bytes| (bytes, Some(0o600))),
+                    expected.as_ref(),
+                    |image| {
+                        preserved.push((image.bytes, image.mode));
+                        Ok(())
+                    },
+                    || {
+                        let edit = match step.get() {
+                            0 => Some((&b"editor version"[..], 0o755)),
+                            1 if second_edit => Some((&b"newer editor version"[..], 0o640)),
+                            _ => None,
+                        };
+                        step.set(step.get() + 1);
+                        if let Some((bytes, mode)) = edit {
+                            fs::write(&editor, bytes).unwrap();
+                            fs::set_permissions(&editor, Permissions::from_mode(mode)).unwrap();
+                            fs::rename(&editor, &path).unwrap();
+                        }
+                    },
+                ).unwrap();
+                if initial.is_none() {
+                    assert!(matches!(result, Replacement::Conflict(_)));
+                    assert!(preserved.is_empty());
+                } else {
+                    assert!(matches!(result, Replacement::Conflict(_)));
+                    assert_eq!(preserved[0], (b"editor version".to_vec(), Some(0o755)));
+                    if second_edit && restore.is_some() {
+                        assert_eq!(preserved[1], (b"newer editor version".to_vec(), Some(0o640)));
+                    } else {
+                        assert_eq!(preserved.len(), 1);
+                    }
+                }
+                let image = target.image().unwrap().unwrap();
+                if second_edit && restore.is_none() {
+                    assert_eq!(image.bytes, b"newer editor version");
+                    assert_eq!(image.mode, Some(0o640));
+                } else {
+                    assert_eq!(image.bytes, b"editor version");
+                    assert_eq!(image.mode, Some(0o755));
+                }
+                assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+            }
+        }
+
+        #[test]
+        fn rollback_leaves_displaced_file_when_preservation_fails() {
             let workspace = tempfile::tempdir().unwrap();
             let root = workspace.path().canonicalize().unwrap();
-            let relative = Path::new("added.txt");
-            fs::write(root.join(relative), b"before removal").unwrap();
-            let target = Target::open(&root, relative).unwrap();
-            assert!(target.image().unwrap().is_some());
-            fs::remove_file(root.join(relative)).unwrap();
-            assert!(!target.unlink().unwrap());
+            let path = root.join("file");
+            fs::write(&path, b"current").unwrap();
+            let target = Target::open(&root, Path::new("file")).unwrap();
+            let expected = target.image().unwrap().unwrap().describe();
+            let result = target.replace_with(
+                None,
+                Some(&expected),
+                |_| Err(io::Error::other("store failed")),
+                || {
+                    fs::write(root.join("editor.tmp"), b"editor version").unwrap();
+                    fs::rename(root.join("editor.tmp"), &path).unwrap();
+                },
+            ).unwrap();
+            let Replacement::Conflict(error) = result else {
+                panic!("expected a conflict with the retained file path");
+            };
+            let retained = fs::read_dir(root).unwrap().next().unwrap().unwrap();
+            assert!(error.contains(retained.file_name().to_str().unwrap()));
+            assert_eq!(fs::read(retained.path()).unwrap(), b"editor version");
         }
     }
+
 }
 
 #[cfg(not(any(
@@ -342,7 +534,7 @@ mod safe {
     use std::io;
     use std::path::Path;
 
-    use super::FileImage;
+    use super::{FileImage, FileRollbackImage, Replacement};
 
     pub(crate) struct Target;
 
@@ -364,9 +556,10 @@ mod safe {
 
         pub(crate) fn replace(
             &self,
-            _: Option<&[u8]>,
-            _: Option<&str>,
-        ) -> io::Result<Option<bool>> {
+            _: Option<(&[u8], Option<u32>)>,
+            _: Option<&FileRollbackImage>,
+            _: impl FnMut(FileImage) -> io::Result<()>,
+        ) -> io::Result<Replacement> {
             unreachable!("unsupported target cannot be opened")
         }
     }

@@ -6,13 +6,15 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use vf_harness::builtin::{self, guard::PermissionMode};
-use vf_harness::ext::{BoxFuture, Registry};
+use vf_harness::ext::{BoxFuture, Contribution, Item, Origin, Registry, Tool, ToolCtx, ToolOutput, ToolSpec};
 use vf_harness::front::web::router;
 use vf_harness::kernel::lock::ProcLock;
 use vf_harness::kernel::model::{
@@ -22,7 +24,7 @@ use vf_harness::kernel::{Ack, Cursor, HostInjection, KernelConfig, SessionKernel
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::layout::{BuiltinStageLayout, StageLayoutRef};
 use vf_harness_proto::rollback::*;
-use vf_harness_proto::tree::{NodeKind, OpId, SessionAddr};
+use vf_harness_proto::tree::{ExecClass, NodeKind, OpId, SessionAddr};
 
 struct Script;
 
@@ -69,6 +71,131 @@ impl Model for Script {
                 ..ModelTurn::default()
             })
         })
+    }
+}
+
+struct ControlledWrite {
+    spec: ToolSpec,
+    bytes: &'static [u8],
+    targeted: Notify,
+    wrote: Notify,
+    called: AtomicBool,
+    release: Option<Notify>,
+}
+
+impl ControlledWrite {
+    fn new(bytes: &'static [u8], pause: bool) -> Self {
+        Self {
+            spec: ToolSpec {
+                name: "write".to_owned(),
+                description: "Write fixture bytes".to_owned(),
+                parameters: json!({"type": "object"}),
+                class: ExecClass::FsWrite,
+            },
+            bytes,
+            targeted: Notify::new(),
+            wrote: Notify::new(),
+            called: AtomicBool::new(false),
+            release: pause.then(Notify::new),
+        }
+    }
+}
+
+impl Tool for ControlledWrite {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn file_write_target(&self, _: &serde_json::Value, ctx: &ToolCtx) -> Option<PathBuf> {
+        self.targeted.notify_one();
+        Some(ctx.workspace.join("tracked.txt"))
+    }
+
+    fn call<'a>(&'a self, _: serde_json::Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            self.called.store(true, Ordering::Relaxed);
+            let path = ctx.workspace.join("tracked.txt");
+            fs::write(&path, self.bytes).unwrap();
+            self.wrote.notify_one();
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+            ToolOutput { file_path: Some(path.to_str().unwrap().to_owned()), ..ToolOutput::ok("done") }
+        })
+    }
+}
+
+#[tokio::test]
+async fn independent_kernels_serialize_file_write_images() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().canonicalize().unwrap().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("tracked.txt"), b"original").unwrap();
+    let start = |writer: Arc<ControlledWrite>| {
+        let mut contributions = builtin::core_contributions(PermissionMode::FullAccess);
+        contributions.retain(|item| !matches!(&item.item, Item::Tool(tool) if tool.spec().name == "write"));
+        contributions.push(Contribution {
+            origin: Origin::Core,
+            plugin_id: "fixture".to_owned(),
+            order: 0,
+            item: Item::Tool(writer),
+        });
+        SessionKernel::start(KernelConfig {
+            data_dir: data.path().to_owned(),
+            model: Arc::new(Script),
+            registry: Arc::new(Registry::new(contributions)),
+        }).unwrap()
+    };
+    let first = Arc::new(ControlledWrite::new(b"first write", true));
+    let second = Arc::new(ControlledWrite::new(b"second write", false));
+    let a = start(first.clone());
+    let b = start(second.clone());
+    assert_ne!(a.owner(), b.owner());
+    let a_addr = a.open(root.clone(), HostInjection::default()).await.unwrap();
+    let b_addr = b.open(root.clone(), HostInjection::default()).await.unwrap();
+    let mut a_events = a.subscribe(&a_addr, Cursor::Live).unwrap();
+    let mut b_events = b.subscribe(&b_addr, Cursor::Live).unwrap();
+    a.dispatch(prompt(&a_addr, "a", "write tracked.txt")).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        first.wrote.notified().await;
+        let lock_dir = data.path().join("file-locks");
+        let lock = fs::read_dir(lock_dir).unwrap().next().unwrap().unwrap();
+        let file = fs::OpenOptions::new().write(true).open(lock.path()).unwrap();
+        assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+
+        b.dispatch(prompt(&b_addr, "b", "write tracked.txt")).await.unwrap();
+        second.targeted.notified().await;
+        let blocked = !second.called.load(Ordering::Relaxed);
+        first.release.as_ref().unwrap().notify_one();
+        assert!(blocked, "second write entered while the first still held its images");
+
+        for events in [&mut a_events, &mut b_events] {
+            loop {
+                let event = events.next().await.expect("run ended without a receipt");
+                if let ServerEvent::RunState { phase: RunPhase::Done, .. } = event.ev {
+                    break;
+                }
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(fs::read(root.join("tracked.txt")).unwrap(), b"second write");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+    let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
+    for (addr, expected_before, expected_after) in [
+        (&a_addr, &b"original"[..], &b"first write"[..]),
+        (&b_addr, &b"first write"[..], &b"second write"[..]),
+    ] {
+        let (before, after): (String, String) = conn.query_row(
+            "SELECT f.before_blob_hash, f.after_blob_hash FROM fs_write_file f
+             JOIN node n ON n.id = f.call_node_id JOIN session s ON s.id = n.session_id
+             WHERE s.uid = ?1 AND f.file_path = 'tracked.txt'",
+            [&addr.session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(a.blobs().get(&before).unwrap().unwrap().0, expected_before);
+        assert_eq!(a.blobs().get(&after).unwrap().unwrap().0, expected_after);
     }
 }
 
@@ -488,7 +615,7 @@ async fn rollback_rebuilds_missing_parents_and_marks_removed_added_files_stale()
             .permissions()
             .mode()
             & 0o777,
-        0o644
+        0o600
     );
     assert_eq!(
         fs::read_to_string(f.root.join(existing)).unwrap(),
@@ -512,6 +639,40 @@ async fn rollback_rebuilds_missing_parents_and_marks_removed_added_files_stale()
         let row = rows.iter().find(|row| row.path == path).unwrap();
         assert_eq!(row.outcome, Some(outcome));
         assert!(row.error.is_none());
+    }
+}
+
+#[tokio::test]
+async fn rollback_and_undo_recreate_deleted_files_with_recorded_modes() {
+    let f = Fixture::new().await;
+    let files = [("secret", 0o600u32), ("executable", 0o755)];
+    let paths = files.map(|(path, _)| path);
+    let call = f.seed_call(&[("secret", Some("secret"), None), ("executable", Some("script"), None)]);
+    let conn = f.conn();
+    for (path, mode) in files {
+        conn.execute(
+            "UPDATE fs_write_file SET before_json = json_set(before_json, '$.Present.mode', ?3)
+             WHERE call_node_id = ?1 AND file_path = ?2",
+            params![call, path, mode],
+        ).unwrap();
+    }
+    let restore = f.kernel.dispatch(apply(&f.addr, &f.preflight(), "restore-mode", &paths)).await.unwrap();
+    f.settled(&restore).await;
+    let mode_at = |path| fs::metadata(f.root.join(path)).unwrap().permissions().mode() & 0o777;
+    for (path, mode) in files {
+        assert_eq!(mode_at(path), mode);
+    }
+
+    let undo = |ack: &Ack| f.kernel.rollback_undo_preflight(
+        &f.addr, FileRollbackUndoPreflight { record: ack.node.unwrap() },
+    ).unwrap();
+    let remove = f.kernel.dispatch(apply(&f.addr, &undo(&restore), "undo-restore", &paths)).await.unwrap();
+    f.settled(&remove).await;
+    assert!(paths.iter().all(|path| !f.root.join(path).exists()));
+    let restore_again = f.kernel.dispatch(apply(&f.addr, &undo(&remove), "undo-remove", &paths)).await.unwrap();
+    f.settled(&restore_again).await;
+    for (path, mode) in files {
+        assert_eq!(mode_at(path), mode);
     }
 }
 

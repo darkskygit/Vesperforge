@@ -29,6 +29,7 @@ struct FlashDFlash2Sentinel {
     double disable_threshold = 1.35;
     int low_streak_limit = 4;
     int probe_cooldown_tokens = 64;
+    int rearm_min_committed = 3;
 
     int steps_observed = 0;
     int low_streak = 0;
@@ -59,11 +60,10 @@ struct FlashDFlash2Sentinel {
         ema_accept_len = (1.0 - alpha) * ema_accept_len + alpha * static_cast<double>(committed_tokens);
         if (disabled) {
             cooldown_tokens = 0;
-            if (static_cast<double>(committed_tokens) >= disable_threshold ||
-                ema_accept_len >= disable_threshold) {
+            if (committed_tokens >= rearm_min_committed) {
                 disabled = false;
                 low_streak = 0;
-                ema_accept_len = std::max(ema_accept_len, static_cast<double>(committed_tokens));
+                ema_accept_len = disable_threshold;
             }
             return;
         }

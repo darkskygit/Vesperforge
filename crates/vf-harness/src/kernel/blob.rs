@@ -198,7 +198,9 @@ pub(crate) fn collect_garbage(conn: &mut Connection) -> Result<assetpack::GcRepo
             let mut stmt = tx.prepare(
                 "SELECT before_blob_hash FROM fs_write_file WHERE before_blob_hash IS NOT NULL
                  UNION SELECT after_blob_hash FROM fs_write_file WHERE after_blob_hash IS NOT NULL
-                 UNION SELECT saved_blob_hash FROM file_rollback_file WHERE saved_blob_hash IS NOT NULL",
+                 UNION SELECT saved_blob_hash FROM file_rollback_file WHERE saved_blob_hash IS NOT NULL
+                 UNION SELECT json_extract(image.value, '$.hash')
+                 FROM file_rollback_file, json_each(preserved_json) image",
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {

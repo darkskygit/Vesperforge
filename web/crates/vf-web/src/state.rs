@@ -1985,6 +1985,9 @@ impl ClientState {
                     row.saved_blob_hash = entry.saved_blob_hash.clone();
                 }
                 row.error = entry.error.clone();
+                if !entry.preserved.is_empty() {
+                    row.preserved = entry.preserved.clone();
+                }
             } else {
                 rows.push(FileRollbackFileRow {
                     node_id,
@@ -1993,6 +1996,7 @@ impl ClientState {
                     outcome: Some(entry.outcome),
                     saved_blob_hash: entry.saved_blob_hash.clone(),
                     error: entry.error.clone(),
+                    preserved: entry.preserved.clone(),
                 });
             }
         }

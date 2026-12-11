@@ -91,7 +91,10 @@ KL_NEG_TOL = -1e-6
 
 
 def finite(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def finite_flag(value):
@@ -104,6 +107,10 @@ def valid_kl(value):
 
 def nonneg_finite(value):
     return finite(value) and float(value) >= 0.0
+
+
+def valid_margin(value):
+    return nonneg_finite(value)
 
 
 def _valid_dflash_teacher_record(record, rows, verify_steps):
@@ -202,7 +209,11 @@ def summarize_teacher(records):
                 nll_targets += 1
                 nll_exact += exact
                 nll_cand += candidate
-            if not finite_flag(stats.get("finite")) or not valid_kl(stats.get("kl_full")):
+            if not (
+                finite_flag(stats.get("finite"))
+                and valid_kl(stats.get("kl_full"))
+                and valid_margin(stats.get("exact_margin"))
+            ):
                 nonfinite += 1
                 continue
             kl = max(0.0, float(stats["kl_full"]))

@@ -67,22 +67,14 @@ uint32_t bits(float v) {
 
 // --- top-k ------------------------------------------------------------------------------
 
-uint32_t order_key(float v) {
-    if (std::isnan(v)) return 0u;
-    const uint32_t b = bits(v);
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
-
-struct Entry {
-    uint32_t key;
-    uint32_t idx;
-};
-
-std::vector<Entry> host_topk(const float* row, int valid, int k) {
-    std::vector<Entry> all(static_cast<size_t>(valid));
-    for (int c = 0; c < valid; ++c) all[static_cast<size_t>(c)] = {order_key(row[c]), static_cast<uint32_t>(c)};
-    std::partial_sort(all.begin(), all.begin() + k, all.end(), [](const Entry& a, const Entry& b) {
-        return a.key > b.key || (a.key == b.key && a.idx < b.idx);
+std::vector<int> host_topk(const float* row, int valid, int k) {
+    std::vector<int> all(static_cast<size_t>(valid));
+    for (int c = 0; c < valid; ++c) all[static_cast<size_t>(c)] = c;
+    std::partial_sort(all.begin(), all.begin() + k, all.end(), [row](int a, int b) {
+        const bool a_nan = std::isnan(row[a]), b_nan = std::isnan(row[b]);
+        if (a_nan != b_nan) return b_nan;
+        if (a_nan || row[a] == row[b]) return a < b;
+        return row[a] > row[b];
     });
     all.resize(static_cast<size_t>(k));
     return all;
@@ -123,6 +115,13 @@ void test_topk_span64() {
             row[(r * 23 + 9) % V] = 3.0e38f;
             row[(r * 29 + 1) % V] = -0.0f;
             row[(r * 31 + 2) % V] = 0.0f;
+            if (r == rows - 2) {
+                // The two zeros compete for the last slot across spans.
+                std::fill(row, row + V, -1.0f);
+                std::fill(row, row + k - 1, 1.0f);
+                row[k - 1] = -0.0f;
+                row[V - 1] = 0.0f;
+            }
             if (r == rows - 1) {
                 // Every value equal: the k lowest IDs.
                 std::fill(row, row + V, 1.5f);
@@ -136,14 +135,24 @@ void test_topk_span64() {
         const int32_t* id_ptr = ids.data<int32_t>();
         const float* val_ptr = vals.data<float>();
         for (int r = 0; r < rows; ++r) {
-            const auto want = host_topk(seen.data() + static_cast<size_t>(r) * c.width, c.vocab, k);
+            const float* row = seen.data() + static_cast<size_t>(r) * c.width;
+            const auto want = host_topk(row, c.vocab, k);
+            if (c.adversarial && r == rows - 2) {
+                if (c.dtype == mx::float32) {
+                    check(bits(row[k - 1]) == 0x80000000u && bits(row[c.vocab - 1]) == 0u,
+                          "fixture contains both signs of zero");
+                }
+                check(want.back() == k - 1, "numeric reference chooses the lower zero token ID");
+            }
             for (int j = 0; j < k; ++j) {
                 const size_t at = static_cast<size_t>(r) * k + static_cast<size_t>(j);
                 const auto tag = "topk V=" + std::to_string(c.vocab) + " row " + std::to_string(r) + " rank " +
                                  std::to_string(j);
-                check(id_ptr[at] == static_cast<int32_t>(want[static_cast<size_t>(j)].idx), tag + " token ID");
-                const float expected = seen[static_cast<size_t>(r) * c.width + want[static_cast<size_t>(j)].idx];
-                check(std::isnan(expected) ? std::isnan(val_ptr[at]) : bits(val_ptr[at]) == bits(expected),
+                const int expected_id = want[static_cast<size_t>(j)];
+                check(id_ptr[at] == expected_id, tag + " token ID");
+                const float expected = row[expected_id];
+                const float actual = val_ptr[at];
+                check(std::isnan(expected) ? std::isnan(actual) : bits(actual) == bits(expected),
                       tag + " value bits");
                 ++checked;
             }

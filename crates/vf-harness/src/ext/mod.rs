@@ -521,25 +521,48 @@ impl Registry {
         Ok(rev)
     }
 
-    pub(crate) fn publish_overlay_if_absent(&self, addr: &SessionAddr, items: Vec<Contribution>) {
-        self.overlays
+    /// Refreshes one durable section while keeping the contributions mounted by this process.
+    pub(crate) fn refresh_overlay_section(
+        &self,
+        addr: &SessionAddr,
+        section_key: &str,
+        section: Option<Contribution>,
+    ) {
+        let mut overlays = self
+            .overlays
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(addr.clone())
-            .or_insert_with(|| {
-                Arc::new(Layer {
-                    rev: self.counter.fetch_add(1, Ordering::SeqCst) + 1,
-                    items,
-                    plugins: BTreeMap::new(),
-                })
-            });
-    }
-
-    pub(crate) fn has_overlay(&self, addr: &SessionAddr) -> bool {
-        self.overlays
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(addr)
+            .unwrap_or_else(PoisonError::into_inner);
+        let old = overlays.get(addr);
+        let matches_key = |item: &Contribution| {
+            matches!(&item.item, Item::Section { key, .. } if key == section_key)
+        };
+        fn section_text(item: Option<&Contribution>) -> Option<&str> {
+            match item.map(|item| &item.item) {
+                Some(Item::Section { text, .. }) => Some(text),
+                _ => None,
+            }
+        }
+        let current = old.and_then(|layer| layer.items.iter().rev().find(|item| matches_key(item)));
+        if section_text(current) == section_text(section.as_ref()) {
+            return;
+        }
+        let mut items: Vec<_> = old
+            .into_iter()
+            .flat_map(|layer| &layer.items)
+            .filter(|item| !matches_key(item))
+            .cloned()
+            .collect();
+        items.extend(section);
+        let plugins = old.map_or_else(BTreeMap::new, |layer| layer.plugins.clone());
+        let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        overlays.insert(
+            addr.clone(),
+            Arc::new(Layer {
+                rev,
+                items: sorted(items),
+                plugins,
+            }),
+        );
     }
 
     /// The global snapshot merged with the overlay of `addr`.

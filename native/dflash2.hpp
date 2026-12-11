@@ -394,7 +394,8 @@ inline bool vf_df2_better(uint ak, uint ai, uint bk, uint bi) {
 }
 
 inline uint vf_df2_key(float v) {
-    const uint b = as_type<uint>(v);
+    const uint raw = as_type<uint>(v);
+    const uint b = raw == 0x80000000u ? 0u : raw;
     if ((b & 0x7fffffffu) > 0x7f800000u) {
         return 0u;
     }
@@ -535,7 +536,10 @@ inline const char* topk_merge_source() {
     vf_df2_merge(list, sk, si, rk, ri, tid);
     for (uint j = tid; j < uint(K); j += VF_DF2_TPG) {
         ids[size_t(row) * uint(K) + j] = as_type<int>(ri[j]);
-        vals[size_t(row) * uint(K) + j] = vf_df2_value(rk[j]);
+        // The ranking key merges both zeros. Read the chosen token's signed zero.
+        vals[size_t(row) * uint(K) + j] = rk[j] == 0x80000000u
+            ? float(inp[size_t(row) * size_t(dims[1]) + ri[j]])
+            : vf_df2_value(rk[j]);
     }
     )metal";
 }
@@ -789,17 +793,19 @@ inline std::pair<Array, Array> top_candidates_device(const Array& logits, int va
         "vf_dflash2_topk_bf16_span64", {"inp", "dims"}, {"part_key", "part_idx"},
         detail::topk_span_source(), detail::topk_header());
     static const auto merge_kernel = vf::metal_kernel(
-        "vf_dflash2_topk_merge64", {"part_key", "part_idx"}, {"ids", "vals"},
+        "vf_dflash2_topk_merge64", {"part_key", "part_idx", "inp", "dims"}, {"ids", "vals"},
         detail::topk_merge_source(), detail::topk_header());
     const int rows = logits.shape(0);
     const int32_t dims[2] = {valid_vocab, logits.shape(1)};
-    auto parts = span_kernel({logits, Array(dims, {2}, mx::int32)},
+    const Array shape(dims, {2}, mx::int32);
+    auto parts = span_kernel({logits, shape},
                              {{rows, detail::topk_spans, k}, {rows, detail::topk_spans, k}}, {mx::uint32, mx::uint32},
                              {detail::topk_spans * detail::topk_threads, rows, 1}, {detail::topk_threads, 1, 1},
                              {{"T", logits.dtype()}, {"K", k}}, std::nullopt, false, {});
-    auto out = merge_kernel({parts[0], parts[1]}, {{rows, k}, {rows, k}}, {mx::int32, mx::float32},
+    auto out = merge_kernel({parts[0], parts[1], logits, shape},
+                            {{rows, k}, {rows, k}}, {mx::int32, mx::float32},
                             {detail::topk_threads, rows, 1}, {detail::topk_threads, 1, 1},
-                            {{"K", k}}, std::nullopt, false, {});
+                            {{"T", logits.dtype()}, {"K", k}}, std::nullopt, false, {});
     return {out[0], out[1]};
 }
 

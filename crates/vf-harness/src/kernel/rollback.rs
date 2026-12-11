@@ -1,6 +1,8 @@
 //! Plans reversible file writes from a single branch path and records their settlement.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,7 +13,7 @@ use vf_harness_proto::events::ServerEvent;
 use vf_harness_proto::rollback::*;
 use vf_harness_proto::tree::{Node, NodeKind, OpId, SessionAddr};
 
-use crate::builtin::fs_write::{self, FileImage, Image, Target};
+use crate::builtin::fs_write::{self, FileImage, Image, Replacement, Target};
 
 use super::{
     Ack, KernelError, SessionKernel, blob, branch_moved, db, duplicate_ack, layout, lock,
@@ -84,9 +86,14 @@ fn projection(image: &SavedImage) -> Option<&FileRollbackImage> {
 fn same(left: &SavedImage, right: &SavedImage) -> bool {
     match (left, right) {
         (Image::Missing, Image::Missing) => true,
-        (Image::Present(left), Image::Present(right)) => left.hash == right.hash,
+        (Image::Present(left), Image::Present(right)) => same_facts(left, right),
         _ => false,
     }
+}
+
+fn same_facts(left: &FileRollbackImage, right: &FileRollbackImage) -> bool {
+    left.hash == right.hash
+        && (left.mode.is_none() || right.mode.is_none() || left.mode == right.mode)
 }
 
 fn change(before: &SavedImage, after: &SavedImage) -> FileRollbackChange {
@@ -99,9 +106,7 @@ fn change(before: &SavedImage, after: &SavedImage) -> FileRollbackChange {
 
 fn current(root: &Path, path: &str) -> SavedImage {
     match fs_write::capture(root, Path::new(path)) {
-        Image::Present(image) => {
-            Image::Present(fs_write::describe(&image.bytes, image.modified_ms))
-        }
+        Image::Present(image) => Image::Present(image.describe()),
         Image::Missing => Image::Missing,
         Image::Unavailable => Image::Unavailable,
     }
@@ -184,7 +189,7 @@ pub(super) fn file_rows(
     path: &[Node],
 ) -> Result<Vec<FileRollbackFileRow>, KernelError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT file_path, state, outcome, saved_blob_hash, error FROM file_rollback_file
+        "SELECT file_path, state, outcome, saved_blob_hash, error, preserved_json FROM file_rollback_file
          WHERE node_id = ?1 ORDER BY file_path",
     )?;
     let mut out = Vec::new();
@@ -208,6 +213,7 @@ pub(super) fn file_rows(
                 outcome: outcome.as_deref().map(parse_outcome).transpose()?,
                 saved_blob_hash: row.get(3)?,
                 error: row.get(4)?,
+                preserved: decode(&row.get::<_, String>(5)?)?,
             });
         }
     }
@@ -289,21 +295,87 @@ pub(super) fn begin_capture(workspace: &Path, target: &Path) -> Option<WriteCapt
     })
 }
 
+pub(super) struct FileWriteGuard {
+    locks: Option<(File, tokio::sync::OwnedMutexGuard<()>)>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for FileWriteGuard {
+    fn drop(&mut self) {
+        let locks = self.locks.take();
+        self.runtime.spawn_blocking(move || drop(locks));
+    }
+}
+
+#[cfg(unix)]
+fn flock_write(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: The file descriptor remains open throughout the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn flock_write(file: &File) -> io::Result<()> {
+    file.lock()
+}
+
 impl SessionKernel {
-    pub(super) async fn lock_file_write(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn lock_file_write(
+        &self,
+        workspace: &Path,
+        target: &Path,
+    ) -> Result<FileWriteGuard, KernelError> {
+        let workspace = layout::normalized_workspace(workspace)?;
+        let relative: PathBuf = target
+            .strip_prefix(&workspace)
+            .unwrap_or(target)
+            .components()
+            .collect();
+        let mut key = workspace.as_os_str().as_encoded_bytes().to_vec();
+        key.push(0);
+        key.extend_from_slice(relative.as_os_str().as_encoded_bytes());
+        let key = assetpack::Hash32::sha3_256(&key).to_hex();
+        let dir = self.inner.file_locks_dir.clone();
+        let path = dir.join(format!("{key}.lock"));
         let gate = {
             let mut files = lock(&self.inner.file_writes);
             files.retain(|_, gate| gate.strong_count() > 0);
-            match files.get(path).and_then(std::sync::Weak::upgrade) {
+            match files.get(&key).and_then(std::sync::Weak::upgrade) {
                 Some(gate) => gate,
                 None => {
                     let gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-                    files.insert(path.to_path_buf(), std::sync::Arc::downgrade(&gate));
+                    files.insert(key, std::sync::Arc::downgrade(&gate));
                     gate
                 }
             }
         };
-        gate.lock_owned().await
+        let local = gate.lock_owned().await;
+        let runtime = tokio::runtime::Handle::current();
+        let locks = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            std::fs::create_dir_all(dir)?;
+            // A lock file stays at the same inode across holders.
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)?;
+            flock_write(&file)?;
+            Ok((file, local))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(FileWriteGuard {
+            locks: Some(locks),
+            runtime,
+        })
     }
 
     pub(super) fn finish_capture(
@@ -338,7 +410,7 @@ impl SessionKernel {
     fn save_image(&self, image: Image<FileImage>) -> Result<SavedImage, KernelError> {
         match image {
             Image::Present(image) => {
-                let facts = fs_write::describe(&image.bytes, image.modified_ms);
+                let facts = image.describe();
                 self.blobs().put(&image.bytes, "application/octet-stream")?;
                 Ok(Image::Present(facts))
             }
@@ -396,7 +468,7 @@ fn tracked_range(
         "SELECT file_path, before_json, after_json FROM fs_write_file WHERE call_node_id = ?1 ORDER BY file_path",
     )?;
     let mut settled = conn.prepare_cached(
-        "SELECT file_path, saved_blob_hash, restore_json FROM file_rollback_file
+        "SELECT file_path, saved_blob_hash, restore_json, replaced_mode FROM file_rollback_file
          WHERE node_id = ?1 AND state = 'done' AND outcome IN ('restored', 'deleted', 'recreated')",
     )?;
     for node in nodes {
@@ -408,8 +480,10 @@ fn tracked_range(
                     continue;
                 };
                 let replaced: Option<String> = row.get(1)?;
+                let mode: Option<u32> = row.get(3)?;
                 let previously_expected = match &range.after {
-                    Image::Present(image) => replaced.as_deref() == Some(image.hash.as_str()),
+                    Image::Present(image) => replaced.as_deref() == Some(image.hash.as_str())
+                        && (mode.is_none() || image.mode.is_none() || mode == image.mode),
                     Image::Missing => replaced.is_none(),
                     Image::Unavailable => false,
                 };
@@ -572,7 +646,7 @@ impl SessionKernel {
             let mut originals = BTreeMap::new();
             if !busy {
                 let mut stmt = tx.prepare_cached(
-                    "SELECT file_path, saved_blob_hash, restore_json FROM file_rollback_file
+                    "SELECT file_path, saved_blob_hash, restore_json, replaced_mode FROM file_rollback_file
                      WHERE node_id = ?1 AND state = 'done' AND outcome IN ('restored', 'deleted', 'recreated')",
                 )?;
                 let mut rows = stmt.query([query.record])?;
@@ -582,9 +656,12 @@ impl SessionKernel {
                         continue;
                     }
                     let saved: Option<String> = row.get(1)?;
+                    let mode: Option<u32> = row.get(3)?;
                     let before = match saved {
                         Some(hash) => blob::get(&tx, &hash)?.map_or(Image::Unavailable, |(bytes, _)| {
-                            Image::Present(fs_write::describe(&bytes, None))
+                            let mut image = fs_write::describe(&bytes);
+                            image.mode = mode;
+                            Image::Present(image)
                         }),
                         None => Image::Missing,
                     };
@@ -628,9 +705,9 @@ impl SessionKernel {
             .map(|file| {
                 json!([
                     file.path,
-                    file.before.as_ref().map(|image| &image.hash),
-                    file.after.as_ref().map(|image| &image.hash),
-                    file.current.as_ref().map(|image| &image.hash),
+                    file.before.as_ref().map(|image| (&image.hash, image.mode)),
+                    file.after.as_ref().map(|image| (&image.hash, image.mode)),
+                    file.current.as_ref().map(|image| (&image.hash, image.mode)),
                 ])
             })
             .collect();
@@ -724,7 +801,7 @@ impl SessionKernel {
                 let actual = fs_write::workspace_image(&workspace, Path::new(&file.path))?;
                 let actual_hash = actual
                     .as_ref()
-                    .map(|image| fs_write::describe(&image.bytes, None).hash);
+                    .map(|image| image.describe().hash);
                 if actual_hash.as_ref() != file.current.as_ref().map(|image| &image.hash) {
                     return Err(plan_mismatch());
                 }
@@ -757,6 +834,7 @@ struct WritePlan {
     initial: FileRollbackOutcomeEntry,
     choice: FileRollbackChoice,
     restore: SavedImage,
+    replaced: Option<FileRollbackImage>,
     error: Option<String>,
 }
 
@@ -821,7 +899,9 @@ impl SessionKernel {
                 outcome: FileRollbackOutcome::Kept,
                 saved_blob_hash: None,
                 error: None,
+                preserved: Vec::new(),
             };
+            let mut replaced = None;
             let mut error = None;
             if choice == FileRollbackChoice::RestoreBefore {
                 if matches!(
@@ -833,16 +913,18 @@ impl SessionKernel {
                 initial.outcome = FileRollbackOutcome::Pending;
                 match fs_write::workspace_image(&cached.workspace, Path::new(&file.path)) {
                     Ok(on_disk) => {
-                        let hash = on_disk
-                            .as_ref()
-                            .map(|image| fs_write::describe(&image.bytes, None).hash);
-                        if matches!(&cached.current[&file.path], Image::Unavailable)
-                            || hash.as_ref() != file.current.as_ref().map(|image| &image.hash)
-                        {
+                        let facts = on_disk.as_ref().map(FileImage::describe);
+                        let matches = match (&cached.current[&file.path], &facts) {
+                            (Image::Present(expected), Some(image)) => same_facts(expected, image),
+                            (Image::Missing, None) => true,
+                            _ => false,
+                        };
+                        if !matches {
                             initial.outcome = FileRollbackOutcome::Stale;
                         } else if let Some(image) = on_disk {
                             initial.saved_blob_hash =
                                 Some(self.blobs().put(&image.bytes, "application/octet-stream")?);
+                            replaced = facts;
                         }
                     }
                     Err(err) => error = Some(fs_write::error_code(&err)),
@@ -852,6 +934,7 @@ impl SessionKernel {
                 initial,
                 choice,
                 restore,
+                replaced,
                 error,
             });
         }
@@ -891,11 +974,12 @@ impl SessionKernel {
                 let outcome = outcome_name(write.initial.outcome);
                 tx.execute(
                     "INSERT INTO file_rollback_file (node_id, file_path, owner, workspace_root, state, outcome,
-                        initial_outcome, saved_blob_hash, updated_ms, restore_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        initial_outcome, saved_blob_hash, updated_ms, restore_json, replaced_mode)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![node_id, write.initial.path, self.inner.owner, cached.workspace.to_string_lossy(),
                         if pending { "intent" } else { "done" }, (!pending).then_some(outcome), outcome,
-                        write.initial.saved_blob_hash, db::now_ms(), encode(&write.restore)?],
+                        write.initial.saved_blob_hash, db::now_ms(), encode(&write.restore)?,
+                        write.replaced.as_ref().and_then(|image| image.mode)],
                 )?;
             }
             let event = tree::node_event(addr, tree::node(tx, &addr.session, node_id)?);
@@ -913,8 +997,8 @@ impl SessionKernel {
             let kernel = self.clone();
             let addr = addr.clone();
             let workspace = cached.workspace;
-            tokio::task::spawn_blocking(move || {
-                if let Err(err) = kernel.settle_rollback(&addr, node_id, &workspace, writes) {
+            tokio::spawn(async move {
+                if let Err(err) = kernel.settle_rollback(&addr, node_id, &workspace, writes).await {
                     eprintln!("vf-harness: file rollback {node_id} settlement failed: {err}");
                 }
             });
@@ -922,7 +1006,7 @@ impl SessionKernel {
         Ok(ack)
     }
 
-    fn settle_rollback(
+    async fn settle_rollback(
         &self,
         addr: &SessionAddr,
         node_id: i64,
@@ -931,24 +1015,37 @@ impl SessionKernel {
     ) -> Result<(), KernelError> {
         let mut outcomes = Vec::new();
         for write in writes {
-            let mut entry = write.initial.clone();
-            if entry.outcome == FileRollbackOutcome::Pending {
-                match self.write_rollback_file(root, &write) {
-                    Ok(outcome) => entry.outcome = outcome,
-                    Err(error) => {
-                        entry.outcome = FileRollbackOutcome::Failed;
-                        entry.error = Some(error);
-                    }
+            if write.initial.outcome != FileRollbackOutcome::Pending {
+                outcomes.push(write.initial);
+                continue;
+            }
+            let gate = self
+                .lock_file_write(root, &root.join(&write.initial.path))
+                .await;
+            let kernel = self.clone();
+            let root = root.to_owned();
+            let entry = tokio::task::spawn_blocking(move || -> Result<_, KernelError> {
+                let mut entry = write.initial.clone();
+                let result = match &gate {
+                    Ok(_guard) => kernel.write_rollback_file(node_id, &root, &write, &mut entry),
+                    Err(err) => Err(err.to_string()),
+                };
+                if let Err(error) = result {
+                    entry.outcome = FileRollbackOutcome::Failed;
+                    entry.error = Some(error);
                 }
-                self.write(|tx| {
+                kernel.write(|tx| {
                     tx.execute(
                         "UPDATE file_rollback_file SET state = 'done', outcome = ?3, error = ?4, updated_ms = ?5
                          WHERE node_id = ?1 AND file_path = ?2 AND state = 'intent' AND owner = ?6",
-                        params![node_id, entry.path, outcome_name(entry.outcome), entry.error, db::now_ms(), self.inner.owner],
+                        params![node_id, entry.path, outcome_name(entry.outcome), entry.error, db::now_ms(), kernel.inner.owner],
                     )?;
                     Ok(())
                 })?;
-            }
+                Ok(entry)
+            })
+            .await
+            .map_err(io::Error::other)??;
             outcomes.push(entry);
         }
         let events = self.write(|tx| {
@@ -967,43 +1064,84 @@ impl SessionKernel {
 
     fn write_rollback_file(
         &self,
+        node_id: i64,
         root: &Path,
         write: &WritePlan,
-    ) -> Result<FileRollbackOutcome, String> {
+        entry: &mut FileRollbackOutcomeEntry,
+    ) -> Result<(), String> {
         use FileRollbackOutcome::*;
         if let Some(error) = &write.error {
             return Err(error.clone());
         }
-        let bytes = match &write.restore {
-            Image::Present(image) => Some(
-                self.blob_bytes(&image.hash)
-                    .map_err(|err| err.to_string())?,
-            ),
+        let restore = match &write.restore {
+            Image::Present(image) => Some((
+                self.blob_bytes(&image.hash).map_err(|err| err.to_string())?,
+                image.mode,
+            )),
             Image::Missing => None,
             Image::Unavailable => return Err("no saved copy".to_owned()),
         };
         let path = Path::new(&write.initial.path);
-        let expected = write.initial.saved_blob_hash.as_deref();
-        let create_parents = bytes.is_some() && expected.is_none();
+        let expected = write.replaced.as_ref();
+        let create_parents = restore.is_some() && expected.is_none();
         let target = match Target::open_for_write(root, path, create_parents) {
             Ok(target) => target,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !create_parents => {
-                return Ok(Stale);
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !create_parents => {
+                entry.outcome = Stale;
+                return Ok(());
             }
             Err(err) => return Err(fs_write::error_code(&err)),
         };
-        let existed = target
-            .replace(bytes.as_deref(), expected)
+        let replacement = target
+            .replace(
+                restore.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)),
+                expected,
+                |image| {
+                    let facts = self
+                        .preserve_rollback_image(node_id, &entry.path, image)
+                        .map_err(io::Error::other)?;
+                    entry.preserved.push(facts);
+                    Ok(())
+                },
+            )
             .map_err(|err| fs_write::error_code(&err))?;
-        let Some(existed) = existed else {
-            return Ok(Stale);
+        entry.outcome = match replacement {
+            Replacement::Stale => Stale,
+            Replacement::Conflict(error) => {
+                entry.error = Some(error);
+                Stale
+            }
+            Replacement::Applied => match (expected.is_some(), restore.is_some()) {
+                (_, false) => Deleted,
+                (true, true) => Restored,
+                (false, true) => Recreated,
+            },
         };
-        Ok(match (existed, bytes.is_some()) {
-            (_, false) => Deleted,
-            (true, true) => Restored,
-            (false, true) => Recreated,
-        })
+        Ok(())
     }
+
+    fn preserve_rollback_image(
+        &self,
+        node_id: i64,
+        path: &str,
+        image: FileImage,
+    ) -> Result<FileRollbackImage, KernelError> {
+        let facts = image.describe();
+        self.blobs().put(&image.bytes, "application/octet-stream")?;
+        self.write(|tx| {
+            let updated = tx.execute(
+                "UPDATE file_rollback_file SET preserved_json = json_insert(preserved_json, '$[#]', json(?3))
+                 WHERE node_id = ?1 AND file_path = ?2 AND state = 'intent' AND owner = ?4",
+                params![node_id, path, encode(&facts)?, self.inner.owner],
+            )?;
+            if updated != 1 {
+                return Err(KernelError::Stale("file rollback intent is gone".to_owned()));
+            }
+            Ok(())
+        })?;
+        Ok(facts)
+    }
+
 }
 
 fn initial_ack(
@@ -1026,6 +1164,7 @@ fn initial_ack(
             outcome: parse_outcome(&row.get::<_, String>(1)?)?,
             saved_blob_hash: row.get(2)?,
             error: None,
+            preserved: Vec::new(),
         });
     }
     let result = FileRollbackResult {

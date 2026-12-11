@@ -304,6 +304,23 @@ class VerdictTest(unittest.TestCase):
         self.assertTrue(self.verdict(records, "W")[1])
         self.assertFalse(self.verdict(records, "C")[1])
 
+    def test_all_teacher_top1_flips_fail_with_valid_or_invalid_margins(self):
+        missing = object()
+        for margin in (3, -1, math.nan, math.inf, None, True, 10**400, missing):
+            with self.subTest(margin=margin):
+                records = suite_records()
+                for step in records[1]["steps"]:
+                    stats = step["stats"]
+                    stats.update(exact_top1=1, cand_top1=2)
+                    if margin is missing:
+                        del stats["exact_margin"]
+                    else:
+                        stats["exact_margin"] = margin
+                checks, passed = self.verdict(records, "W")
+                self.assertFalse(passed)
+                failed = {check["name"] for check in checks if not check["pass"]}
+                self.assertIn("high_margin_flip_rate" if margin == 3 else "nonfinite_steps", failed)
+
     def test_missing_stages_and_errors_fail(self):
         records = suite_records()
         self.assertFalse(self.verdict(records[1:], "W")[1])

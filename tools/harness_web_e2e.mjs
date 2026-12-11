@@ -386,48 +386,85 @@ try {
   await until("rendered context usage", () => canvasText("ctx: 40"));
   assert(requests[0].some(message => message.role === "system" && message.content === system));
 
-  const plugin = join(workspace, ".vf", "plugins", "demo-surface");
-  await mkdir(join(plugin, "surfaces"), { recursive: true });
-  await writeFile(join(plugin, "plugin.toml"), `id = "demo-surface"
-version = "1.0"
+  const surfacePath = "/plugins/demo-surface/surfaces/panel.html";
+  const primarySurface = { version: "1.0", text: "First workspace surface", color: "rgb(17, 23, 31)" };
+  const otherSurface = { version: "2.0", text: "Second workspace surface", color: "rgb(72, 86, 104)" };
+  const reloadedSurface = { version: "1.1", text: "Reloaded workspace surface", color: "rgb(33, 61, 94)" };
+  async function installSurface(root, { version, text, color }) {
+    const plugin = join(root, ".vf", "plugins", "demo-surface");
+    const surfaces = join(plugin, "surfaces");
+    await mkdir(surfaces, { recursive: true });
+    await writeFile(join(plugin, "plugin.toml"), `id = "demo-surface"
+version = "${version}"
 capabilities = ["L0", "L4"]
 [[view]]
 id = "panel"
 title = "Demo Surface"
-spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_id = "panel", entrypoint = "/plugins/demo-surface/surfaces/panel.html" } }
+spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_id = "panel", entrypoint = "${surfacePath}" } }
 `);
-  await writeFile(join(plugin, "surfaces", "panel.html"), `<!doctype html><title>Demo Surface</title>
+    await writeFile(join(surfaces, "panel.html"), `<!doctype html><title>Demo Surface</title>
 <link rel="stylesheet" href="./panel.css">
 <script type="module" src="./panel.mjs"></script>
-<p>Demo Surface</p>`);
-  await writeFile(join(plugin, "surfaces", "panel.css"), "body { color: rgb(17, 23, 31); }");
-  await writeFile(join(plugin, "surfaces", "panel.mjs"), `addEventListener("message", event => {
+<p>${text}</p>`);
+    await writeFile(join(surfaces, "panel.css"), `body { color: ${color}; }`);
+    await writeFile(join(surfaces, "panel.mjs"), `addEventListener("message", event => {
   if (event.source === parent && event.data?.kind === "vf:init_port") {
-    event.ports[0].postMessage({ kind: "ready", surface: "demo-surface", color: getComputedStyle(document.body).color });
+    event.ports[0].postMessage({
+      kind: "ready", surface: "demo-surface",
+      text: document.querySelector("p").textContent, color: getComputedStyle(document.body).color,
+    });
   }
 });`);
+  }
+  function surfaceRegistration(branch) {
+    return branch.plugins.find(entry => entry.plugin_id === "demo-surface");
+  }
+  async function openSurface({ text, color }) {
+    if (!await evaluate("Boolean(document.querySelector('.vf-surface-frame'))")) {
+      await click("panel:select_tab", "sidebar.right|demo-surface/panel");
+    }
+    await until(text, () => evaluate(`harnessObservations.ready.some(message =>
+      message.surface === "demo-surface" && message.text === ${JSON.stringify(text)} &&
+      message.color === ${JSON.stringify(color)})`));
+  }
+  const findAsset = (session, name) => [...network.values()].find(record => record.status === 200 &&
+    new URL(record.url).pathname.startsWith(`/surfaces/${session}/`) &&
+    new URL(record.url).pathname.endsWith(`/demo-surface/${name}`));
+
+  await Promise.all([installSurface(workspace, primarySurface), installSurface(otherWorkspace, otherSurface)]);
   await navigate(appQuery());
-  const discovered = (await readBranch()).plugins.find(entry => entry.plugin_id === "demo-surface");
+  const discovered = surfaceRegistration(await readBranch());
   assert.equal(discovered?.needs_trust, true, JSON.stringify(discovered));
   await commandTriggered("trust_plugin", () => click("dialog:approve"));
-  const surfacePath = "/plugins/demo-surface/surfaces/panel.html";
-  if (!await evaluate("Boolean(document.querySelector('.vf-surface-frame'))")) {
-    await click("panel:select_tab", "sidebar.right|demo-surface/panel");
-  }
-  const findAsset = (name) => [...network.values()].find(record => record.status === 200 &&
-    new URL(record.url).pathname.startsWith(`/surfaces/${addr.session}/`) &&
-    new URL(record.url).pathname.endsWith(`/demo-surface/${name}`));
-  const waitForSurface = () => until("surface module and stylesheet ready", () =>
-    evaluate("harnessObservations.ready.some(message => message.surface === 'demo-surface' && message.color === 'rgb(17, 23, 31)')"));
-  await waitForSurface();
+  await openSurface(primarySurface);
   const assets = await Promise.all(["panel.html", "panel.css", "panel.mjs"].map(async name =>
-    (await until(`HTTP 200 for ${name}`, () => findAsset(name))).url));
+    (await until(`HTTP 200 for ${name}`, () => findAsset(addr.session, name))).url));
   const scope = new URL(assets[0]).pathname.split("/")[3];
   assert.notEqual(scope, "local");
   const unauthenticated = await fetch(base + branchPath(), {
     headers: { authorization: `Bearer ${scope}` }, signal: AbortSignal.timeout(5000),
   });
   assert.equal(unauthenticated.status, 401, "surface ticket must not authenticate branch API requests");
+
+  const otherQuery = `/?${new URLSearchParams(otherSession)}`;
+  const otherBranch = `/v1/sessions/${otherSession.session}/branches/${otherSession.branch}`;
+  await navigate(otherQuery);
+  const otherRegistration = surfaceRegistration(await api(otherBranch));
+  assert.equal(otherRegistration?.needs_trust, true, "trust must stay in the first workspace");
+  assert.notEqual(otherRegistration.content_hash, discovered.content_hash);
+  assert.equal((await pageApi(`${surfacePath}?session=${otherSession.session}`)).status, 403);
+  await commandTriggered("trust_plugin", () => click("dialog:approve"));
+  await openSurface(otherSurface);
+  const otherAsset = await until("second workspace surface asset", () => findAsset(otherSession.session, "panel.html"));
+  for (const [asset, from, to] of [
+    [otherAsset.url, otherSession.session, addr.session],
+    [assets[0], addr.session, otherSession.session],
+  ]) {
+    const crossed = new URL(asset).pathname.replace(`/surfaces/${from}/`, `/surfaces/${to}/`);
+    assert.equal((await pageApi(crossed)).status, 403, "a surface ticket must stay in its workspace");
+  }
+  await navigate(appQuery());
+  await openSurface(primarySurface);
   await click("ring0:toggle_health_popover");
   await click("health_pop:toggle_healthy");
   await click("health_pop:toggle_overflow", "demo-surface");
@@ -456,14 +493,28 @@ spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_i
   await click("health_pop:toggle_overflow", "demo-surface");
   await commandTriggered("toggle_plugin_disabled", () => click("ring0:enable_plugin", "demo-surface"));
   await click("ring0:toggle_health_popover");
-  if (!await evaluate("Boolean(document.querySelector('.vf-surface-frame'))")) {
-    await click("panel:select_tab", "sidebar.right|demo-surface/panel");
-  }
-  await waitForSurface();
+  await openSurface(primarySurface);
+
+  const previousHash = surfaceRegistration(await readBranch()).content_hash;
+  await installSurface(workspace, reloadedSurface);
   await click("ring0:toggle_health_popover");
   await click("health_pop:toggle_healthy");
   await commandTriggered("reload_plugin", () => click("ring0:reload_plugin"));
-  await click("ring0:toggle_health_popover");
+  const pending = await until("reload awaiting trust for the changed plugin", async () => {
+    const plugin = surfaceRegistration(await readBranch());
+    return plugin?.needs_trust && plugin.content_hash !== previousHash && plugin;
+  });
+  await commandTriggered("trust_plugin", () => click("dialog:approve"));
+  await until("plugin reload settled in the browser", () => evaluate(`harnessObservations.events.some(event =>
+    event.type === "doc_patch" && event.scope === "plugin_reload" && event.plugin_id === "demo-surface" &&
+    event.value.status === "succeeded" && event.value.content_hash === ${JSON.stringify(pending.content_hash)})`));
+  await until("new plugin active in the branch", async () => {
+    const plugin = surfaceRegistration(await readBranch());
+    return plugin?.needs_trust === false && plugin.content_hash === pending.content_hash;
+  });
+  await navigate(appQuery());
+  await openSurface(reloadedSurface);
+  assert.equal(surfaceRegistration(await api(otherBranch)).content_hash, otherRegistration.content_hash);
 
   await commandTriggered("set_stage_layout", async () => {
     await click("layout:open_gallery");

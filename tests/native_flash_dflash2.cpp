@@ -428,13 +428,13 @@ void test_sentinel_ema_circuit_breaker_and_recovery() {
     s.observe_plain_decode(64);
     CHECK(s.should_use_draft(), "second probe must open after 64 plain tokens");
 
-    // Successful probe recovers EMA >= 1.35 and re-enables drafting.
+    // A successful probe re-enables drafting at the threshold.
     s.observe_step(8);
     CHECK(!s.disabled && s.low_streak == 0 && s.should_use_draft() &&
-          s.ema_accept_len >= s.disable_threshold,
+          s.ema_accept_len == s.disable_threshold,
           "successful probe must re-enable sentinel");
 
-    // Re-trip down near EMA=1.0 and verify a 2-token probe (1 accepted draft) recovers immediately.
+    // Drive the EMA down again to test the minimum accepting probe.
     for (int i = 0; i < 30; ++i) {
         if (s.disabled) {
             s.observe_plain_decode(64);
@@ -444,9 +444,17 @@ void test_sentinel_ema_circuit_breaker_and_recovery() {
     CHECK(s.disabled && s.ema_accept_len < 1.1, "expected low EMA near 1.0");
     s.observe_plain_decode(64);
     s.observe_step(2);
+    CHECK(s.disabled && !s.should_use_draft() && s.cooldown_tokens == 0,
+          "one accepted draft must leave the sentinel disabled");
+    s.observe_plain_decode(64);
+    s.observe_step(3);
     CHECK(!s.disabled && s.low_streak == 0 && s.should_use_draft() &&
-          s.ema_accept_len >= 2.0,
-          "2-token probe must immediately re-enable sentinel and lift EMA");
+          s.ema_accept_len == s.disable_threshold,
+          "two accepted drafts must re-enable at the threshold");
+    for (int i = 0; i < s.low_streak_limit; ++i) {
+        s.observe_step(1);
+    }
+    CHECK(s.disabled, "an isolated accepting probe must allow the sentinel to trip again");
 
     s.reset();
     CHECK(!s.disabled && s.steps_observed == 0 && std::abs(s.ema_accept_len - 2.0) < 1e-9,

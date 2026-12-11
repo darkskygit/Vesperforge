@@ -56,6 +56,7 @@ pub enum KernelError {
         current: u64,
     },
     Conflict(String),
+    HostActionFailed(String),
     Invalid(String),
     Unsupported(String),
     Blob(String),
@@ -79,6 +80,7 @@ impl KernelError {
             Self::Stale(_) => "stale",
             Self::StaleView { .. } => "stale_view",
             Self::Conflict(_) => "conflict",
+            Self::HostActionFailed(_) => "host_action_failed",
             Self::Invalid(_) => "invalid",
             Self::Unsupported(_) => "unsupported",
             Self::Blob(_) => "blob",
@@ -102,6 +104,7 @@ impl fmt::Display for KernelError {
             | Self::Busy(msg)
             | Self::Stale(msg)
             | Self::Conflict(msg)
+            | Self::HostActionFailed(msg)
             | Self::Invalid(msg)
             | Self::Unsupported(msg)
             | Self::Blob(msg) => f.write_str(msg),
@@ -125,7 +128,7 @@ impl From<std::io::Error> for KernelError {
 
 /// Startup configuration.
 pub struct KernelConfig {
-    /// Holds `harness.sqlite` and `locks/`.
+    /// Holds `harness.sqlite`, `locks/` and `file-locks/`.
     pub data_dir: PathBuf,
     pub model: Arc<dyn Model>,
     pub registry: Arc<Registry>,
@@ -290,6 +293,7 @@ fn ends_draft(event: &ServerEvent) -> bool {
 struct Inner {
     db: Mutex<Connection>,
     locks_dir: PathBuf,
+    file_locks_dir: PathBuf,
     owner: String,
     _lock: ProcLock,
     registry: Arc<Registry>,
@@ -297,7 +301,7 @@ struct Inner {
     plugin_reloads: Mutex<HashMap<(PathBuf, String), actions::PendingReload>>,
     sandbox_offers: Mutex<HashMap<i64, sandbox_action::Offer>>,
     rollback_plans: Mutex<HashMap<String, rollback::CachedPlan>>,
-    file_writes: Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>,
+    file_writes: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     model: Arc<dyn Model>,
     bus: broadcast::Sender<BusEvent>,
     live: Mutex<HashMap<i64, watch::Sender<bool>>>,
@@ -554,6 +558,7 @@ impl SessionKernel {
             inner: Arc::new(Inner {
                 db: Mutex::new(conn),
                 locks_dir,
+                file_locks_dir: cfg.data_dir.join("file-locks"),
                 owner,
                 _lock: lock,
                 registry: cfg.registry,
@@ -654,7 +659,8 @@ impl SessionKernel {
             session: uuid::Uuid::now_v7().to_string(),
             branch: "main".to_owned(),
         };
-        let config = self.mount(&addr, host)?;
+        let prompt_blob = self.store_host_prompt(host.system_prompt.as_deref())?;
+        let config = self.mount(&addr, host, prompt_blob)?;
         let envs = self.write(|tx| {
             let now = db::now_ms();
             tx.execute(
@@ -684,18 +690,19 @@ impl SessionKernel {
         addr: &SessionAddr,
         mut host: HostInjection,
     ) -> Result<(), KernelError> {
-        self.with_db(|conn| {
-            let s = tree::session(conn, &addr.session)?;
-            tree::branch(conn, s.id, addr).map(|_| ())
-        })?;
-        if host.system_prompt.is_none() {
-            host.system_prompt = self.host_prompt(addr)?;
-        }
-        let config = self.mount(addr, host)?;
+        let supplied_blob = self.store_host_prompt(host.system_prompt.as_deref())?;
         let envs = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
             let b = tree::branch(tx, s.id, addr)?;
-            let Some(mounted) = config else {
+            let prompt_blob = if host.system_prompt.is_some() {
+                supplied_blob
+            } else if let Some((text, hash)) = Self::stored_host_prompt(tx, b.head)? {
+                host.system_prompt = Some(text);
+                Some(hash)
+            } else {
+                None
+            };
+            let Some(mounted) = self.mount(addr, host, prompt_blob)? else {
                 return Ok(Vec::new());
             };
             let meta = &mounted.meta;
@@ -720,49 +727,59 @@ impl SessionKernel {
         Ok(())
     }
 
-    /// The system prompt a host injected into `addr`: the live overlay first, then the text kept
-    /// on the latest host `config` node of the branch, which survives a restart and a fork.
-    fn host_prompt(&self, addr: &SessionAddr) -> Result<Option<String>, KernelError> {
-        let live = self
-            .inner
-            .registry
-            .pin(addr)
-            .sections()
-            .into_iter()
-            .find_map(|(key, text)| (key == HOST_PROMPT_KEY).then_some(text));
-        if live.is_some() {
-            return Ok(live);
-        }
-        self.with_db(|conn| {
-            let s = tree::session(conn, &addr.session)?;
-            let b = tree::branch(conn, s.id, addr)?;
-            let path = tree::path(conn, &addr.session, b.head)?;
-            let Some(stored) = path
-                .iter()
-                .rev()
-                .find(|n| n.kind == NodeKind::Config && model::meta_str(n, "source") == "host")
-                .and_then(|n| n.blobs.iter().find(|b| b.slot == HOST_PROMPT_KEY))
-            else {
-                return Ok(None);
-            };
-            let (bytes, _) = blob::get(conn, &stored.content_hash)?.ok_or_else(|| {
-                KernelError::Blob(format!("blob {} is missing", stored.content_hash))
-            })?;
-            String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|err| KernelError::Blob(err.to_string()))
-        })
+    fn store_host_prompt(&self, prompt: Option<&str>) -> Result<Option<String>, KernelError> {
+        prompt
+            .map(|text| self.blobs().put(text.as_bytes(), HOST_PROMPT_MIME))
+            .transpose()
     }
 
-    /// Restores the durable system prompt without writing a new configuration.
-    pub fn restore_host_overlay(&self, addr: &SessionAddr) -> Result<(), KernelError> {
-        if !self.inner.registry.has_overlay(addr) {
-            let sections = self.host_prompt(addr)?.map(prompt_section);
-            self.inner
-                .registry
-                .publish_overlay_if_absent(addr, sections.into_iter().collect());
-        }
+    /// Reads the prompt attached to the nearest host configuration on this branch.
+    fn stored_host_prompt(
+        conn: &Connection,
+        head: Option<i64>,
+    ) -> Result<Option<(String, String)>, KernelError> {
+        let hash: Option<String> = conn.query_row(
+            "WITH RECURSIVE ancestors(id, parent_id, host) AS (
+                SELECT id, parent_id, kind = 'config' AND COALESCE(json_extract(meta_json, '$.source') = 'host', 0)
+                FROM node WHERE id = ?1
+                UNION ALL
+                SELECT n.id, n.parent_id, n.kind = 'config' AND COALESCE(json_extract(n.meta_json, '$.source') = 'host', 0)
+                FROM node n JOIN ancestors a ON n.id = a.parent_id WHERE NOT a.host
+             )
+             SELECT lower(hex(b.content_hash)) FROM ancestors a JOIN node_blob b ON b.node_id = a.id
+             WHERE a.host AND b.slot = ?2",
+            params![head, HOST_PROMPT_KEY],
+            |row| row.get(0),
+        ).optional()?;
+        let Some(hash) = hash else {
+            return Ok(None);
+        };
+        let (bytes, _) = blob::get(conn, &hash)?
+            .ok_or_else(|| KernelError::Blob(format!("blob {hash} is missing")))?;
+        let text = String::from_utf8(bytes).map_err(|err| KernelError::Blob(err.to_string()))?;
+        Ok(Some((text, hash)))
+    }
+
+    fn refresh_host_prompt(
+        &self,
+        conn: &Connection,
+        addr: &SessionAddr,
+        head: Option<i64>,
+    ) -> Result<(), KernelError> {
+        let section = Self::stored_host_prompt(conn, head)?.map(|(text, _)| prompt_section(text));
+        self.inner
+            .registry
+            .refresh_overlay_section(addr, HOST_PROMPT_KEY, section);
         Ok(())
+    }
+
+    /// Refreshes the system prompt from the branch without writing a new configuration.
+    pub fn restore_host_overlay(&self, addr: &SessionAddr) -> Result<(), KernelError> {
+        self.with_db(|conn| {
+            let session = tree::session(conn, &addr.session)?;
+            let branch = tree::branch(conn, session.id, addr)?;
+            self.refresh_host_prompt(conn, addr, branch.head)
+        })
     }
 
     /// Publishes the host overlay of `addr`. An empty injection clears the overlay a previous
@@ -771,8 +788,8 @@ impl SessionKernel {
         &self,
         addr: &SessionAddr,
         host: HostInjection,
+        prompt_blob: Option<String>,
     ) -> Result<Option<Mounted>, KernelError> {
-        let prompt = host.system_prompt.clone();
         let mut contribs = host.contributions;
         contribs.extend(host.system_prompt.map(prompt_section));
         if contribs.is_empty() {
@@ -800,9 +817,6 @@ impl SessionKernel {
             .registry
             .publish_overlay(addr, contribs)
             .map_err(|err| KernelError::Invalid(err.to_string()))?;
-        let prompt_blob = prompt
-            .map(|text| self.blobs().put(text.as_bytes(), HOST_PROMPT_MIME))
-            .transpose()?;
         Ok(Some(Mounted {
             meta: json!({ "source": "host", "registry_rev": rev, "tools": tools, "sections": sections }),
             prompt_blob,
@@ -882,10 +896,7 @@ impl SessionKernel {
                 content,
                 expected_head,
                 turn_key,
-            } => {
-                self.restore_host_overlay(&addr)?;
-                self.prompt(addr, op, content, expected_head, turn_key)
-            }
+            } => self.prompt(addr, op, content, expected_head, turn_key),
             KernelCommand::Steer {
                 addr,
                 op,
@@ -1289,23 +1300,6 @@ impl SessionKernel {
             let ack = Ack { seq: env.seq, node: Some(at), branch: Some(new_addr.branch.clone()), ..Ack::default() };
             Ok((ack, vec![env]))
         })?;
-        // The new branch keeps the host system prompt of the point it forks from.
-        if let Some(branch) = &ack.branch {
-            let new_addr = SessionAddr {
-                session: addr.session.clone(),
-                branch: branch.clone(),
-            };
-            let prompt = match self.host_prompt(&new_addr)? {
-                Some(prompt) => Some(prompt),
-                None => self.host_prompt(addr)?,
-            };
-            if let Some(prompt) = prompt {
-                self.inner
-                    .registry
-                    .publish_overlay(&new_addr, vec![prompt_section(prompt)])
-                    .map_err(|err| KernelError::Invalid(err.to_string()))?;
-            }
-        }
         self.emit(envs);
         Ok(ack)
     }
@@ -1533,7 +1527,7 @@ impl SessionKernel {
             let sql = format!(
                 "SELECT owner FROM run WHERE {LIVE} AND owner != ?1
                  UNION SELECT owner FROM file_rollback_file WHERE state = 'intent' AND owner != ?1
-                 UNION SELECT owner FROM host_action_pending WHERE owner != ?1"
+                 UNION SELECT owner FROM host_action_pending WHERE state = 'pending' AND owner != ?1"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([&self.inner.owner], |row| row.get(0))?;
@@ -1575,7 +1569,10 @@ impl SessionKernel {
                 "UPDATE file_rollback_file SET state = 'unknown', updated_ms = ?2 WHERE owner = ?1 AND state = 'intent'",
                 params![owner, db::now_ms()]
             )?;
-            tx.execute("DELETE FROM host_action_pending WHERE owner = ?1", [owner])?;
+            tx.execute(
+                "UPDATE host_action_pending SET state = 'unknown' WHERE owner = ?1 AND state = 'pending'",
+                [owner],
+            )?;
             Ok((runs.len(), envs))
         })?;
         self.emit(envs);
@@ -1728,6 +1725,75 @@ mod tests {
             _sink: &'a (dyn Fn(Delta) + Send + Sync),
         ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
             Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn host_action_replays_success_failure_and_interrupted_outcomes_before_revision_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || SessionKernel::start(KernelConfig {
+            data_dir: dir.path().to_owned(),
+            model: Arc::new(NoModel),
+            registry: Arc::new(Registry::new(Vec::new())),
+        }).unwrap();
+        let kernel = start();
+        let addr = kernel.open(dir.path().to_owned(), HostInjection::default()).await.unwrap();
+        let action = "cancel_plugin_trust";
+        let input = json!({"plugin_id": "sample", "content_hash": "fixture"});
+        let command = |op: &str, revision: u64, input: Value| KernelCommand::Action {
+            addr: addr.clone(),
+            op: OpId(op.to_owned()),
+            instance: "host".to_owned(),
+            view_revision: revision,
+            action_id: action.to_owned(),
+            input,
+        };
+        let succeeded = command("succeeded", kernel.view_revision(&addr).unwrap(), input.clone());
+        let receipt = kernel.dispatch(succeeded.clone()).await.unwrap();
+        let revision = kernel.view_revision(&addr).unwrap();
+        let failed = command("failed", revision, json!({}));
+        let failure = kernel.dispatch(failed.clone()).await.unwrap_err();
+        assert_eq!(failure.code(), "host_action_failed");
+
+        let interrupted = command("interrupted", revision, input.clone());
+        let fingerprint = op_fingerprint(
+            "host_action",
+            json!({"addr": addr, "revision": revision, "action": action, "input": input}),
+        );
+        kernel.write(|tx| {
+            let session = tree::session(tx, &addr.session)?;
+            tx.execute(
+                "INSERT INTO host_action_pending (session_id, op_id, fingerprint, owner)
+                 VALUES (?1, 'interrupted', ?2, ?3)",
+                params![session.id, fingerprint, kernel.owner()],
+            )?;
+            Ok(())
+        }).unwrap();
+        let live_peer = start();
+        let pending = live_peer.dispatch(interrupted.clone()).await.unwrap_err();
+        assert_eq!(pending.code(), "busy");
+
+        kernel.dispatch(KernelCommand::SetConfig {
+            addr: addr.clone(),
+            op: OpId("change-view".to_owned()),
+            key: "fixture".to_owned(),
+            value: json!(true),
+        }).await.unwrap();
+        drop(kernel);
+
+        for _ in 0..2 {
+            let recovered = start();
+            assert!(recovered.view_revision(&addr).unwrap() > revision);
+            let replay = recovered.dispatch(succeeded.clone()).await.unwrap();
+            assert!(replay.duplicate);
+            assert_eq!(replay.seq, receipt.seq);
+            let replay = recovered.dispatch(failed.clone()).await.unwrap_err();
+            assert_eq!(replay.code(), "host_action_failed");
+            assert_eq!(replay.to_string(), failure.to_string());
+            let replay = recovered.dispatch(interrupted.clone()).await.unwrap_err();
+            assert_eq!(replay.code(), "host_action_unknown");
+            let reused = command("interrupted", revision, json!({}));
+            assert_eq!(recovered.dispatch(reused).await.unwrap_err().code(), "conflict");
         }
     }
 
