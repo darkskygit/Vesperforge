@@ -302,20 +302,25 @@ oMLX Lightning).
 | M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 255.5 | 25.4 |
 
 All rows run the release binaries with default flags (`--precision auto`) and
-no environment overrides. `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` and
-`GLM-5.3-Flash` SafeTensors rows run 4-bit quantized MLX checkpoints with a
-speculative head. `DeepSeek-V4.1-Flash` runs the 3-bit mixed-precision MLX checkpoint with its
+no environment overrides. The [benchmark panels and full table](https://vesperforge.dev/#benchmarks)
+label checkpoints using the public repository recorded for each run or the
+measured weight format when the source is unrecorded. The SafeTensors rows
+for `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `GLM-5.3-Flash` and `Qwen3.8-27B`
+describe the 4-bit MLX weights measured in those runs.
+
+The `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` and `GLM-5.3-Flash` SafeTensors
+checkpoints include a speculative head.
+`DeepSeek-V4.1-Flash` runs the 3-bit mixed-precision MLX checkpoint with its
 native 3-layer DSpark speculative drafter at `W=1` (`0 ULP` verification). `Ling-3.2-air`
-runs the native block-`FP8` SafeTensors checkpoint (`120.4 GiB`) with its native
+uses `inclusionAI/Ling-3.2-air` in native block-`FP8` SafeTensors (`120.4 GiB`) with its
 `NextN` speculative head at `W=1` (hitting `2,011.5 / 54.4 tok/s` at `200K W=1`
 and `1,885.1 / 78.0 tok/s` at `200K W=4` in `126.7` to `127.3 GiB`). `Inkling-2-Mini`
-runs the native `NVFP4`/`MXFP8` SafeTensors checkpoint (`18.3 GiB`) with its native
-3-layer DSpark speculative head at `W=1`. `Qwen3.8-27B`
-SafeTensors rows run a 4-bit MLX checkpoint, and its GGUF rows run the Unsloth
-`Q4_0` checkpoint (where Vesperforge automatically activates the embedded
-speculative head at `82.6%` to `87.4%` acceptance). `Qwen4-35B-A3B` GGUF rows run the three-shard `Q4_K_M` checkpoint
-(without a speculative head). On a GGUF checkpoint with a native speculative
-head (`Unsloth UD-Q4_K_XL`), Vesperforge reaches `194.9 tok/s` (`W=1`,
+uses `thinkingmachines/Inkling-2-Mini` in native `NVFP4`/`MXFP8` SafeTensors (`18.3 GiB`) with its
+3-layer DSpark speculative head at `W=1`. `Qwen3.8-27B` GGUF rows run
+`unsloth/Qwen3.8-27B-GGUF` in `Q4_0` (where Vesperforge automatically activates the embedded
+speculative head at `82.6%` to `87.4%` acceptance). `Qwen4-35B-A3B` GGUF rows run
+`ggml-org/Qwen4-35B-A3B-GGUF` in three-shard `Q4_K_M` without a speculative head.
+With the speculative head in `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL`), Vesperforge reaches `194.9 tok/s` (`W=1`,
 `69.0 GiB`) and `234.6 tok/s` (`W=4`, `136.7 GiB`) at `1M` context. `inferd 0.7.3` ran a fresh server per cell (`186.7` to `187.2 GiB` exact, `181.2` to `181.7 GiB` fast) and exceeded its default `1,800 s` `INFERD_EVENT_TIMEOUT` on the fourth stream at `1M W=4` (`188.9 GiB` exact, `183.4 GiB` fast). `MOSS-Image` runs native `BF16` block projections with an `FP32` residual trunk and direct Diffusers compact VAE loading, leading `mflux 0.24.0` across all measured resolutions on both M5 Ultra (`-7.4%` to `-12.7%` time, `-21%` to `-38%` memory across `512×512` to `2048×2048`, with the `W=4` queue row keeping its prior baseline) and M5 Pro (`-9.7%` to `-12.3%` time, `-36.9%` to `-41.9%` memory across `512×512` to `1536×1536`). Full [per-machine TTFT and E2E tables](docs/benchmarks.md#per-machine-ttft-and-e2e-tables), `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL` GGUF results
 and reproduction steps live in [`docs/benchmarks.md`](docs/benchmarks.md) and
 interactively on [vesperforge.dev](https://vesperforge.dev/).

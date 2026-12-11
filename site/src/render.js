@@ -18,6 +18,17 @@ const svgBar = (width, cls) =>
 
 const modelById = (id) => models.find((m) => m.id === id);
 
+const seriesCheckpoint = (model, id) => model.seriesCheckpoint?.[id] ?? model.checkpoint;
+
+const checkpointSpan = (checkpoint, cls = "t-ckpt") =>
+  `<span class="${cls}">${esc(checkpoint)}</span>`;
+
+function panelCheckpoints(model) {
+  const ids = new Set(Object.values(model.runs).flatMap(Object.keys));
+  const checkpoints = new Set([...ids].filter(isSelf).map((id) => seriesCheckpoint(model, id)));
+  return [...checkpoints].map((checkpoint) => checkpointSpan(checkpoint, "panel-ckpt")).join("");
+}
+
 /** Unique DOM id prefix: primary machine keeps short `#tab-<id>` / `#panel-<id>`. */
 const domId = (hw, m, kind, hwIndex) => (hwIndex === 0 ? `${kind}-${m.id}` : `${kind}-${hw.id}-${m.id}`);
 
@@ -117,7 +128,7 @@ export function benchmarks() {
           const ver = modelVersionSpan(m);
           const verBadge = ver ? `<span class="panel-ver">Vesperforge ${esc(ver)}</span>` : "";
           return `<div class="bench-panel" role="tabpanel" id="${domId(hw, m, "panel", hi)}" aria-labelledby="${domId(hw, m, "tab", hi)}" tabindex="0"${i ? " hidden" : ""}>
-  <div class="panel-head"><div class="panel-head-main"><h3 class="panel-title">${esc(m.name)}</h3>${verBadge}</div><p class="panel-ctx">${esc(m.contextNote)}</p></div>
+  <div class="panel-head"><div class="panel-head-main"><h3 class="panel-title">${esc(m.name)}</h3>${verBadge}${panelCheckpoints(m)}</div><p class="panel-ctx">${esc(m.contextNote)}</p></div>
   ${m.scaling ? scalePanel(m, hw) : `<div class="metrics">${metricsFor(m, hw).filter((x) => m.runs[x.streams]).map((x) => metricBlock(m, x, hw)).join("")}</div>${m.note ? `<p class="panel-note">${esc(m.note)}</p>` : ""}${stoppedNote(m, hw)}`}
 </div>`;
         })
@@ -139,17 +150,20 @@ export function fullTable() {
         .flatMap((m) =>
           Object.entries(m.runs).flatMap(([streams, run]) => {
             const ids = Object.keys(run);
+            const checkpoints = new Set(ids.map((id) => seriesCheckpoint(m, id)));
+            const shared = checkpoints.size === 1 ? checkpointSpan(checkpoints.values().next().value) : "";
             const ctxLabel = m.contextByStream?.[streams] ?? m.context;
             const unit = m.image ? (streams === "1" ? "1 image" : `${streams}-image queue`) : streams === "1" ? "1 session" : `${streams} sessions`;
             return ids.map((id, i) => {
               const r = run[id];
               const first = i === 0 ? ` class="group-start"` : "";
-              const label = i === 0 ? `<th scope="rowgroup" rowspan="${ids.length}">${esc(m.name)}<span class="t-sub">${esc(ctxLabel)}, ${unit}</span></th>` : "";
+              const label = i === 0 ? `<th scope="rowgroup" rowspan="${ids.length}">${esc(m.name)}<span class="t-sub">${esc(ctxLabel)}, ${unit}</span>${shared}</th>` : "";
               const rowStop = r.ctx ?? r.res;
               const whoLabel = seriesLabel(m, id, rowStop && rowStop !== ctxLabel ? rowStop : null);
               const ver = pointVersion(m, id, r);
               const verTag = ver ? ` <span class="t-ver">v${esc(ver)}</span>` : "";
-              const who = `<td class="t-engine${isSelf(id) ? " is-self" : ""}">${esc(whoLabel)}${verTag}</td>`;
+              const checkpoint = shared ? "" : checkpointSpan(seriesCheckpoint(m, id));
+              const who = `<td class="t-engine${isSelf(id) ? " is-self" : ""}">${esc(whoLabel)}${verTag}${checkpoint}</td>`;
               if (r.aborted) {
                 const msg = r.memory != null ? `Stopped at ${num(r.memory)} GiB` : `Stopped above ${hw.abortGiB} GiB`;
                 return `<tr${first}>${label}${who}<td class="na" colspan="3">${msg}</td></tr>`;
@@ -173,8 +187,7 @@ export function fullTable() {
     <thead><tr><th scope="col">Model</th><th scope="col">Runtime</th><th scope="col">Prefill<span class="t-sub">tok/s</span></th><th scope="col">Generation<span class="t-sub">tok/s, or s per image</span></th><th scope="col">Peak memory<span class="t-sub">GiB</span></th></tr></thead>
     ${sections}
   </table>
-</div>
-<p class="fine table-note">Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash SafeTensors rows run 4-bit quantized checkpoints with a speculative head. DeepSeek-V4.1-Flash runs the 3-bit mixed-precision SafeTensors checkpoint. One session (W=1) uses the native 3-layer DSpark speculative head. Four concurrent sessions (W=4) decode without drafting. Ling-3.2-air runs the native FP8 SafeTensors checkpoint with its NextN speculative head at W=1, and Inkling-2-Mini runs the native NVFP4 and MXFP8 SafeTensors checkpoint with its 3-layer DSpark speculative head at W=1. Qwen3.8-27B runs 4-bit SafeTensors and Q4_0 GGUF checkpoints. Qwen4-35B-A3B GGUF rows run the three-shard Q4_K_M checkpoint without a speculative head.</p>`;
+</div>`;
 }
 
 /** The hero's readout: the lead figure, its comparison, and three supporting numbers. */
@@ -252,21 +265,28 @@ export function modelStrip() {
 
 /** How the numbers were taken, under the panels. */
 export function benchNote() {
-  const hostItems = machines.map((hw) => `${esc(hw.name)} (${esc(hw.chip)}, ${hw.memoryGiB} GB)`);
-  const hosts = hostItems.length > 2 ? `${hostItems.slice(0, -1).join(", ")} and ${hostItems[hostItems.length - 1]}` : hostItems.join(" and ");
-  const used = new Set(
-    machines.flatMap((hw) =>
-      hw.models.flatMap((m) => [
-        ...Object.values(m.runs).flatMap((run) => Object.keys(run)),
-        ...(m.scaling ? ["1", "4"].flatMap((w) => Object.keys(m.scaling[w] ?? {})) : []),
-      ]),
-    ),
-  );
-  const others = Object.entries(engines)
-    .filter(([id, e]) => !e.self && used.has(id))
-    .map(([, e]) => (e.version ? `${esc(e.name)} (${esc(e.version)})` : esc(e.name)))
-    .join(", ");
-  return `Offline CLI Microbench results measured on ${hosts}, with each Vesperforge cell verified at 0.0 MiB host swap delta. Each panel, chart stop and table row stamps the Vesperforge release it was measured on so older baselines and newly refreshed runs stay distinct. Built on Apple MLX with select Metal kernels adapted from oMLX. Release binaries run default flags against ${others}. Peak memory is the process physical footprint. Union generation speed is generated tokens (excluding the first token) over the active decode interval union, while Steady decode measures active decode-step throughput, Batch E2E measures wall time from admission to last token, TTFT reports earliest and latest first-token latency (unrecorded values render as &mdash; in charts and n/a in the table), and image generation reports seconds per image. Right-aligned offline batch runs trade earlier first-stream TTFT for shared full-width decode steps within a bounded convergence window, whereas continuous-batch HTTP servers release finished lanes early alongside ongoing sibling prefill (lowering union generation speed under active prefill overlap). <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md" class="text-link">Methodology</a>.`;
+  const hosts = machines.map((hw) => `${hw.name} ${hw.chip.replace("Apple ", "")} (${hw.memoryGiB} GB)`).join(", ");
+  const versions = Object.values(engines)
+    .filter((engine) => !engine.self && engine.version)
+    .map(({ name, family, version }) => `${family ?? name} ${version}`);
+  const compared = [...new Set(versions)].join(", ");
+  return `<p>${esc(hosts)}.</p>
+<p>Vesperforge ran offline with default flags and 0.0 MiB host swap growth. Each result shows its release version.</p>
+<p>${esc(compared)}. <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md" class="text-link">Methodology</a></p>
+<details class="bench-details">
+  <summary>Metric definitions</summary>
+  <dl>
+    <div><dt>Union generation</dt><dd>Generated tokens, excluding each stream's first token, divided by the union of active decode intervals.</dd></div>
+    <div><dt>Steady decode</dt><dd>Throughput during active decode steps.</dd></div>
+    <div><dt>Batch E2E</dt><dd>Wall time from admission to the last token.</dd></div>
+    <div><dt>TTFT</dt><dd>Earliest and latest time to first token. Missing values use a dash in charts and n/a in the table.</dd></div>
+    <div><dt>Peak memory</dt><dd>Peak process physical footprint.</dd></div>
+    <div><dt>Image generation</dt><dd>Seconds per image.</dd></div>
+  </dl>
+  <p>Right-aligned offline batches wait within a bounded window to share full-width decode steps, which can increase the first stream's TTFT. Continuous-batch HTTP servers start decoding ready streams while others still prefill. That overlap can lower union generation speed.</p>
+  <p>Other baselines include stable-diffusion.cpp (baf0da07+), ComfyUI and an upstream SGLang-MLX build. inferd exact uses a BF16 KV cache and inferd fast uses an 8-bit KV cache. llama.cpp ran on Metal.</p>
+  <p>Vesperforge uses Apple MLX and adapts select Metal kernels from oMLX.</p>
+</details>`;
 }
 
 /**

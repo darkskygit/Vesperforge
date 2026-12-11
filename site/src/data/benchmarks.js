@@ -9,9 +9,9 @@ export const engines = {
   vf_bf16: { name: "Vesperforge", self: true, tone: "is-self-alt" },
   omlx: { name: "oMLX", version: "0.8.4 to 0.8.6rc1", tone: "tone-1" },
   omlx_spec: { name: "oMLX Lightning", version: "0.8.5 to 0.8.6rc1", tone: "tone-2" },
-  inferd: { name: "inferd exact", version: "0.7.0 to 0.7.3, BF16 KV", tone: "tone-3" },
-  inferd_fast: { name: "inferd fast", version: "0.7.0 to 0.7.3, 8-bit KV", tone: "tone-4" },
-  llama: { name: "llama.cpp", version: "b13019 to b13132 Metal", tone: "tone-4" },
+  inferd: { name: "inferd exact", family: "inferd", version: "0.7.0 to 0.7.3", tone: "tone-3" },
+  inferd_fast: { name: "inferd fast", family: "inferd", version: "0.7.0 to 0.7.3", tone: "tone-4" },
+  llama: { name: "llama.cpp", version: "b13019 to b13132", tone: "tone-4" },
   vllm: { name: "vllm-metal", version: "0.34.0", tone: "tone-2" },
   sglang: { name: "SGLang-MLX", tone: "tone-3" },
   comfy: { name: "ComfyUI", tone: "tone-1" },
@@ -95,7 +95,16 @@ export function headlineRuns(scaling, extraRuns = {}) {
 
 const QWEN4_ULTRA_SCALING = {
   stops: STOPS_1M,
-  note: "Measured on offline multi-turn engineering session slices truncated to fixed target token lengths (8192 through 524288, and 1,040,000 at 1M) with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head. GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head) on Vesperforge and llama.cpp b13132 (-kvu unified KV, keeping the b13019 1M four-session stall at 122.7 GiB and 0% GPU). On a GGUF checkpoint with a native speculative head (Unsloth UD-Q4_K_XL), Vesperforge reaches 194.9 tok/s at one 1M session (69.0 GiB) and 234.6 tok/s across four 1M sessions (136.7 GiB). oMLX Lightning was measured at 8K, 128K, 512K and 1M. inferd 0.7.3 ran a fresh server per cell (186.7 to 187.2 GiB exact, 181.2 to 181.7 GiB fast) and exceeded its default 1,800 s event timeout on the fourth stream at four 1M sessions (188.9 GiB exact, 183.4 GiB fast). Dotted spans bridge unmeasured stops.",
+  note: {
+    summary: "At four 1M sessions, oMLX hits the 218 GiB guard and inferd times out at 1,800 s.",
+    details: [
+      "Offline multi-turn engineering sessions were cut to fixed lengths, from 8192 through 524288 tokens and 1,040,000 at 1M. Host swap growth was 0.0 MiB.",
+      "The 4-bit SafeTensors checkpoint includes a speculative head. Vesperforge and llama.cpp use three-shard Q4_K_M GGUF without one. llama.cpp used b13132 with unified KV (-kvu), except for its b13019 four-session 1M stall at 122.7 GiB and 0% GPU.",
+      "With the native speculative head in unsloth/Qwen4-35B-A3B-GGUF (UD-Q4_K_XL), Vesperforge reaches 194.9 tok/s in one 1M session (69.0 GiB) and 234.6 tok/s across four (136.7 GiB).",
+      "oMLX Lightning ran at 8K, 128K, 512K and 1M. inferd 0.7.3 used a fresh server per cell (186.7 to 187.2 GiB exact, 181.2 to 181.7 GiB fast). Its default event timeout hit the fourth stream (188.9 GiB exact, 183.4 GiB fast).",
+      "Dotted spans bridge unmeasured stops.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 10110.9, decode: 293.6, memory: 35.1, tg_active: 295.7, e2e: 1.2, ttft_min: 0.8, ttft_max: 0.8 },
@@ -212,7 +221,14 @@ const QWEN4_ULTRA_SCALING = {
 
 const FLASH_ULTRA_SCALING = {
   stops: STOPS_1M,
-  note: "Measured on offline multi-turn engineering session slices truncated to fixed target token lengths (8192 through 524288, and 998,000 at 1M) with 0.0 MiB host swap growth on a 4-bit quantized SafeTensors checkpoint with a speculative head. At four 1M sessions, Vesperforge keeps the 29.1 GiB per-layer embedding tables resident within the 240 GiB budget (210.2 GiB peak) and automatically streams from disk under memory pressure (180.7 GiB). Both oMLX configurations hit the 218 GiB memory guard at four 1M sessions. Dotted spans bridge unmeasured stops.",
+  note: {
+    summary: "Both oMLX runs hit the 218 GiB guard at four 1M sessions, while Vesperforge finishes.",
+    details: [
+      "Offline multi-turn engineering sessions were cut to fixed lengths, from 8192 through 524288 tokens and 998,000 at 1M. The 4-bit SafeTensors checkpoint has a speculative head. Host swap growth was 0.0 MiB.",
+      "At four 1M sessions, Vesperforge keeps the 29.1 GiB per-layer embedding tables resident within the 240 GiB budget (210.2 GiB peak). Under memory pressure it streams from disk automatically (180.7 GiB).",
+      "Dotted spans bridge unmeasured stops.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 5175.6, decode: 122.8, memory: 103.4, tg_active: 123.4, e2e: 2.6, ttft_min: 1.6, ttft_max: 1.6 },
@@ -275,7 +291,14 @@ const FLASH_ULTRA_SCALING = {
 
 const DSV41_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth. Single-session runs use the 3-bit mixed-precision SafeTensors checkpoint with its native 3-layer DSpark speculative drafter (bit-exact verification, adaptive 4 drafts below 64K / 3 drafts at 64K and above, confidence cutoff 0.4). Four-session throughput is measured over the union of active decode windows. The 200K W=4 run peaks at 208.7 GiB with DSpark disabled. The 8K to 128K W=4 curves are from the 0.0.20 baseline. oMLX did not serve this checkpoint.",
+  note: {
+    summary: "Four 200K sessions peak at 208.7 GiB with speculative drafting disabled.",
+    details: [
+      "Real multi-turn sessions were cut at natural conversation turns, with 0.0 MiB host swap growth.",
+      "One session uses the native 3-layer DSpark drafter on 3-bit mixed-precision SafeTensors, with bit-exact verification, 4 drafts below 64K, 3 at 64K and above, and a 0.4 confidence cutoff.",
+      "Four-session throughput uses the union of active decode windows. The 8K to 128K four-session curves use the 0.0.20 baseline. oMLX did not serve this checkpoint.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 1073.1, decode: 65.1, memory: 210.8, tg_active: 65.2, e2e: 7.7, ttft_min: 5.7, ttft_max: 5.7 },
@@ -298,7 +321,12 @@ const DSV41_ULTRA_SCALING = {
 
 const GLM_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth on a 4-bit quantized SafeTensors checkpoint with a speculative head, against oMLX on the exact same prompts.",
+  note: {
+    summary: "At four 200K sessions, Vesperforge generates 96.5 tok/s and oMLX generates 23.7 tok/s.",
+    details: [
+      "Vesperforge and oMLX use the same 4-bit SafeTensors checkpoint with a speculative head. Real multi-turn prompts were cut at natural conversation turns, with 0.0 MiB host swap growth.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 1815.0, decode: 72.5, memory: 176.5, tg_active: 72.5, e2e: 5.6, ttft_min: 3.8, ttft_max: 3.8 },
@@ -335,7 +363,13 @@ const GLM_ULTRA_SCALING = {
 
 const Q27_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth on a 4-bit SafeTensors checkpoint against oMLX on the exact same prompts. Additional 200K comparisons against vllm-metal and SGLang-MLX appear in the full table below.",
+  note: {
+    summary: "At four 200K sessions, Vesperforge generates 43.1 tok/s and oMLX generates 5.2 tok/s.",
+    details: [
+      "Real multi-turn sessions were cut at natural conversation turns. Vesperforge and oMLX use the same 4-bit SafeTensors checkpoint and prompts, with 0.0 MiB host swap growth.",
+      "The full table includes 200K runs with vllm-metal and SGLang-MLX.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 1769.7, decode: 76.0, memory: 18.2, tg_active: null, e2e: 5.7, ttft_min: 4.0, ttft_max: 4.0 },
@@ -372,7 +406,13 @@ const Q27_ULTRA_SCALING = {
 
 const LING32_ULTRA_SCALING = {
   stops: STOPS_3_1M,
-  note: "Measured on offline multi-turn engineering transcripts re-tokenized and capped at target - 256 tokens (7,936 at 8K, 199,744 at 200K, 999,744 at 1M, upper-bound truncated without repetition) with 0.0 MiB host swap growth on the native FP8 SafeTensors checkpoint (120.4 GiB) with its native NextN speculative head at one session (87.0% acceptance at 8K, 77.8% at 200K, 60.0% at 1M with 4x YaRN). Four-session runs decode without drafting across 4M live tokens in 152.2 GiB.",
+  note: {
+    summary: "Vesperforge decodes four sessions across 4M live tokens in 152.2 GiB without drafting.",
+    details: [
+      "Multi-turn engineering transcripts were re-tokenized and capped at target minus 256 tokens: 7,936 at 8K, 199,744 at 200K and 999,744 at 1M. Longer transcripts were truncated without repetition. Host swap growth was 0.0 MiB.",
+      "The native FP8 SafeTensors checkpoint uses 120.4 GiB. One session uses its NextN speculative head with 87.0% acceptance at 8K, 77.8% at 200K and 60.0% at 1M with 4× YaRN.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 3313.9, decode: 82.3, memory: 126.2, tg_active: 82.3, e2e: 3.9, ttft_min: 2.3, ttft_max: 2.3 },
@@ -391,7 +431,13 @@ const LING32_ULTRA_SCALING = {
 
 const INKLING2_ULTRA_SCALING = {
   stops: STOPS_3_1M,
-  note: "Measured with 0.0 MiB host swap growth on multi-turn engineering transcripts re-tokenized and capped at target - 256 tokens across all three stops (8K at 7,936, 200K at 199,744, and 1M at 999,744, concatenating shorter transcripts as ids + ids before truncating to target - 256) using the native NVFP4 and MXFP8 SafeTensors checkpoint (18.3 GiB) with its native 3-layer DSpark speculative head at one session. Four-session runs decode without drafting. 1M was measured on one session only.",
+  note: {
+    summary: "One session reaches 1M tokens with the native 3-layer DSpark speculative head.",
+    details: [
+      "Multi-turn engineering transcripts were re-tokenized and capped at target minus 256 tokens: 7,936 at 8K, 199,744 at 200K and 999,744 at 1M. Shorter token sequences were concatenated with themselves before truncation. Host swap growth was 0.0 MiB.",
+      "The native NVFP4 and MXFP8 SafeTensors checkpoint uses 18.3 GiB. Four sessions decode without drafting. Only one session was measured at 1M.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 2880.6, decode: 71.1, memory: 23.9, tg_active: 71.1, e2e: 4.5, ttft_min: 2.8, ttft_max: 2.8 },
@@ -411,7 +457,14 @@ const INKLING2_ULTRA_SCALING = {
 const MOSS_ULTRA_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 256 GB Apple M5 Ultra at 50 steps (CFG 3, all 84 layers per step, no skipped layers) with 0.0 MiB host swap growth. Vesperforge runs native BF16 block projections with an FP32 residual trunk, direct Diffusers compact VAE loading and staged unloading (16.0 to 43.9 GiB, leading mflux in speed by 7.4% to 12.7% while saving 21% to 38% memory across all five resolutions). mflux runs unscaled BF16 with the 9B text encoder resident (25.3 to 66.0 GiB). Single-image and four-image queue ComfyUI baselines (1024×1024) appear in the full table below.",
+  note: {
+    summary: "Vesperforge runs 7.4% to 12.7% faster than mflux and uses 21% to 38% less memory.",
+    details: [
+      "The 256 GB M5 Ultra ran five resolutions at 50 steps (CFG 3, all 84 layers per step, with no skipped layers). Host swap growth was 0.0 MiB.",
+      "Vesperforge uses native BF16 block projections, an FP32 residual trunk, direct Diffusers compact VAE loading and staged unloading (16.0 to 43.9 GiB). mflux runs unscaled BF16 and keeps the 9B text encoder resident (25.3 to 66.0 GiB).",
+      "Single-image and four-image queue ComfyUI baselines at 1024×1024 appear in the full table.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 17.2, memory: 16.0 },
@@ -433,7 +486,15 @@ const MOSS_ULTRA_SCALING = {
 const KREA2_ULTRA_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 256 GB Apple M5 Ultra at 8 steps (Turbo, CFG 1) with 0.0 MiB host swap growth. Vesperforge runs both the 8-bit rotated checkpoint and the BF16 checkpoint across all five resolutions. mflux is plotted in 8-bit (in BF16 mflux measured 8.1 s at 512×512, 13.1 s at 768×768, 20.7 s at 1024×1024 in 70.5 GiB, 48.8 s at 1536×1536 and 100.0 s at 2048×2048 in 162.8 GiB). stable-diffusion.cpp is plotted in 8-bit with flash attention and CPU VAE offloading (in BF16 it measured 30.8 s to 645.0 s across 512×512 to 2048×2048 in 28.1 to 29.0 GiB). Diffusers MPS 0.43.0 (BF16, 1024×1024) appears in the full table below.",
+  note: {
+    summary: "Vesperforge completes all five resolutions in both rotated 8-bit and BF16.",
+    details: [
+      "The 256 GB M5 Ultra ran Turbo at 8 steps (CFG 1), with 0.0 MiB host swap growth.",
+      "The mflux curve shows 8-bit. In BF16 it took 8.1 s at 512×512, 13.1 s at 768×768, 20.7 s at 1024×1024 (70.5 GiB), 48.8 s at 1536×1536 and 100.0 s at 2048×2048 (162.8 GiB).",
+      "The stable-diffusion.cpp curve shows 8-bit with flash attention and CPU VAE offloading. BF16 took 30.8 s to 645.0 s across 512×512 to 2048×2048 in 28.1 to 29.0 GiB.",
+      "Diffusers MPS 0.43.0 (BF16, 1024×1024) appears in the full table.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 2.5, memory: 14.1 },
@@ -469,7 +530,14 @@ const KREA2_ULTRA_SCALING = {
 const ANIMA_TURBO_ULTRA_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 256 GB Apple M5 Ultra at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth. Tiled VAE decoding keeps Vesperforge between 5.0 and 6.0 GiB across all five resolutions (up to 23.8× less memory than mflux at 2048×2048, while leading mflux in speed at every stop). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (its first 512×512 stop recorded a cold CPU VAE spike of 36.2 s before settling to 21.9 s CPU VAE at 768×768).",
+  note: {
+    summary: "Tiled VAE decoding keeps Vesperforge at 5.0 to 6.0 GiB across all five resolutions.",
+    details: [
+      "The 256 GB M5 Ultra ran Turbo at 10 steps (CFG 1, Euler), with 0.0 MiB host swap growth.",
+      "Vesperforge leads mflux in speed at every stop. At 2048×2048, mflux uses 23.8× as much memory.",
+      "stable-diffusion.cpp uses flash attention and CPU VAE offloading. The first 512×512 run recorded a 36.2 s cold CPU VAE spike before settling to 21.9 s CPU VAE at 768×768.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 0.8, memory: 5.0 },
@@ -498,7 +566,13 @@ const ANIMA_TURBO_ULTRA_SCALING = {
 const ANIMA_BASE_ULTRA_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 256 GB Apple M5 Ultra at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. Vesperforge leads mflux at every resolution while using 4.9× to 24.2× less unified memory (5.9 GiB vs 142.6 GiB at 2048×2048). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading.",
+  note: {
+    summary: "Vesperforge leads mflux at all five stops, using 5.9 GiB vs 142.6 GiB at 2048×2048.",
+    details: [
+      "The 256 GB M5 Ultra ran Base at 30 steps (CFG 4, Euler), with 0.0 MiB host swap growth.",
+      "mflux uses 4.9× to 24.2× as much unified memory. stable-diffusion.cpp uses flash attention and CPU VAE offloading.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 3.2, memory: 5.0 },
@@ -526,7 +600,15 @@ const ANIMA_BASE_ULTRA_SCALING = {
 
 const QWEN4_M5MAX_SCALING = {
   stops: STOPS_M5MAX_QWEN4,
-  note: "Measured on 64 GB unified memory using multi-turn engineering session slices (fixed target token lengths for SafeTensors, and natural conversation cuts for GGUF) with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head, streaming per-layer embedding tables from disk to save 7.5 to 13.5 GiB against oMLX (up to 14.2 GiB against oMLX Lightning, which hit the 52 GiB memory guard at four 128K sessions). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head). SafeTensors 256K was measured on one session only, and GGUF was measured at 8K and 128K. Dotted spans bridge unmeasured stops.",
+  note: {
+    summary: "Streaming embedding tables saves 7.5 to 13.5 GiB against oMLX.",
+    details: [
+      "Multi-turn engineering sessions used fixed token lengths for SafeTensors and natural conversation cuts for GGUF on 64 GB unified memory, with 0.0 MiB host swap growth.",
+      "The 4-bit SafeTensors checkpoint includes a speculative head. Disk streaming saves up to 14.2 GiB against oMLX Lightning, which hit the 52 GiB guard at four 128K sessions.",
+      "Three-shard Q4_K_M GGUF excludes the speculative head and was measured at 8K and 128K. SafeTensors 256K was measured on one session only.",
+      "Dotted spans bridge unmeasured stops.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 2862.8, decode: 148.3, memory: 22.7, tg_active: null, e2e: 3.7, ttft_min: 2.9, ttft_max: 2.9 },
@@ -583,7 +665,13 @@ const QWEN4_M5MAX_SCALING = {
 
 const Q27_M5MAX_SCALING = {
   stops: STOPS_M5MAX_Q27,
-  note: "Measured on 64 GB unified memory on a 4-bit SafeTensors checkpoint with 0.0 MiB host swap growth. inferd pre-allocates 50.2 to 51.4 GiB even for a 15 GiB dense checkpoint, and inferd fast was halted by the host memory guard at 51.4 GiB on four 64K sessions. 200K was measured on one session only.",
+  note: {
+    summary: "inferd pre-allocates 50.2 to 51.4 GiB for the 15 GiB dense checkpoint.",
+    details: [
+      "The 4-bit SafeTensors checkpoint ran on 64 GB unified memory with 0.0 MiB host swap growth.",
+      "At four 64K sessions, inferd fast hit the host memory guard at 51.4 GiB. Only one session was measured at 200K.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 1130.4, decode: 32.7, memory: 16.1, tg_active: null, e2e: 11.1, ttft_min: 7.2, ttft_max: 7.2 },
@@ -633,7 +721,14 @@ const Q27_M5MAX_SCALING = {
 const MOSS_M5MAX_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB unified memory at 50 steps (CFG 3, all 84 layers per step, no skipped layers) with 0.0 MiB host swap growth for every published point. Vesperforge runs an FP32 residual trunk with dynamically prescaled FP16 128×64 cooperative projections, sequential CFG above 4,096 latent tokens and staged unloading through 2048×2048 (15.9 to 34.5 GiB, saving 33% to 41% memory vs mflux). mflux runs unscaled BF16 with the 9B text encoder resident (25.2 to 40.2 GiB) and tripped the host swap guard at 2048×2048.",
+  note: {
+    summary: "Vesperforge reaches 2048×2048 within 34.5 GiB, where mflux trips the host swap guard.",
+    details: [
+      "On 64 GB unified memory, all published points ran at 50 steps (CFG 3, all 84 layers per step, with no skipped layers) and 0.0 MiB host swap growth.",
+      "Vesperforge uses an FP32 residual trunk, dynamically prescaled FP16 128×64 cooperative projections, sequential CFG above 4,096 latent tokens and staged unloading. It uses 15.9 to 34.5 GiB, saving 33% to 41% vs mflux.",
+      "mflux runs unscaled BF16 with its 9B text encoder resident (25.2 to 40.2 GiB).",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 25.4, memory: 15.9 },
@@ -655,7 +750,14 @@ const MOSS_M5MAX_SCALING = {
 const KREA2_M5MAX_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Max at 8 steps (Turbo, CFG 1) with 0.0 MiB host swap growth for every published point. Vesperforge runs both the 8-bit rotated checkpoint and the BF16 checkpoint across all five resolutions. mflux is plotted in 8-bit (completing 512×512 and 768×768 in 33.0 to 40.4 GiB before tripping the host swap guard at 1024×1024, and in BF16 it measured 23.2 s at 512×512 in 44.2 GiB before swapping at 768×768). stable-diffusion.cpp (with flash attention enabled) ran the 8-bit checkpoint at 512×512 to 1024×1024 (and 355.7 s at 1024×1024 in BF16, 27.2 GiB) before exceeding the 600 s wall cap at 1536×1536.",
+  note: {
+    summary: "Both Vesperforge formats reach 2048×2048, while 8-bit mflux hits the swap guard at 1024×1024.",
+    details: [
+      "The 64 GB M5 Max ran Turbo at 8 steps (CFG 1), with 0.0 MiB host swap growth for all published points.",
+      "The mflux 8-bit curve completes 512×512 and 768×768 in 33.0 to 40.4 GiB. In BF16 it took 23.2 s at 512×512 in 44.2 GiB and swapped at 768×768.",
+      "stable-diffusion.cpp with flash attention ran 8-bit from 512×512 to 1024×1024, took 355.7 s at 1024×1024 in BF16 (27.2 GiB), and passed the 600 s cap at 1536×1536.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 3.5, memory: 14.1 },
@@ -691,7 +793,14 @@ const KREA2_M5MAX_SCALING = {
 const ANIMA_TURBO_M5MAX_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Max at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth for every published point. Tiled VAE decoding keeps 1536×1536 and 2048×2048 under 5.8 GiB. mflux ran 512×512 and 768×768 in 24.2 to 31.5 GiB before tripping the host swap guard at 1024×1024 (49.2 GiB peak). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its Metal 3D VAE fallback: 66.0 s at 1024×1024, 379.9 s at 1536×1536 and 700.4 s at 2048×2048).",
+  note: {
+    summary: "Tiled decoding keeps both 1536×1536 and 2048×2048 under 5.8 GiB.",
+    details: [
+      "The 64 GB M5 Max ran Turbo at 10 steps (CFG 1, Euler), with 0.0 MiB host swap growth on all published points.",
+      "mflux ran 512×512 and 768×768 in 24.2 to 31.5 GiB and hit the host swap guard at 1024×1024 (49.2 GiB peak).",
+      "stable-diffusion.cpp uses flash attention and CPU VAE offloading. Its slower Metal 3D VAE fallback took 66.0 s at 1024×1024, 379.9 s at 1536×1536 and 700.4 s at 2048×2048.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 1.1, memory: 4.8 },
@@ -720,7 +829,14 @@ const ANIMA_TURBO_M5MAX_SCALING = {
 const ANIMA_BASE_M5MAX_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Max at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth for every published point. mflux ran 512×512 and 768×768 in 24.2 to 31.5 GiB before being halted by host memory pressure at 1024×1024 (49.2 GiB peak). stable-diffusion.cpp exceeded the 900 s wall cap at 2048×2048 (with CPU VAE offloading it measured 22.6 s at 512×512, 49.6 s at 768×768 and 103.7 s at 1024×1024).",
+  note: {
+    summary: "Vesperforge reaches 2048×2048, where stable-diffusion.cpp exceeds the 900 s cap.",
+    details: [
+      "The 64 GB M5 Max ran Base at 30 steps (CFG 4, Euler), with 0.0 MiB host swap growth on all published points.",
+      "mflux ran 512×512 and 768×768 in 24.2 to 31.5 GiB before host memory pressure stopped it at 1024×1024 (49.2 GiB peak).",
+      "With CPU VAE offloading, stable-diffusion.cpp took 22.6 s at 512×512, 49.6 s at 768×768 and 103.7 s at 1024×1024.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 5.0, memory: 4.8 },
@@ -748,7 +864,14 @@ const ANIMA_BASE_M5MAX_SCALING = {
 
 const QWEN4_M5PRO_SCALING = {
   stops: STOPS_M5MAX_QWEN4,
-  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head on Vesperforge 0.0.24 and oMLX 0.8.6rc1 (default and Lightning). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head) on Vesperforge (0.0.24 with 0.0.19 on 8K and 32K W=4) and llama.cpp b13132 (-kvu unified KV). On a GGUF checkpoint with a native speculative head (Unsloth UD-Q4_K_XL), Vesperforge reaches 68.0 tok/s at one 256K session (41.8 GiB) and 73.7 tok/s across four 128K sessions (47.9 GiB vs 0.9 tok/s on llama.cpp). Both oMLX and oMLX Lightning hit the 52 GiB host memory guard at four 128K sessions. 256K was measured on one session only.",
+  note: {
+    summary: "Both oMLX runs hit the 52 GiB guard at four 128K sessions.",
+    details: [
+      "The 64 GB M5 Pro had 0.0 MiB host swap growth. The 4-bit SafeTensors checkpoint includes a speculative head. Vesperforge ran 0.0.24 and both oMLX variants ran 0.8.6rc1.",
+      "Vesperforge 0.0.24 ran three-shard Q4_K_M GGUF without a speculative head, with 0.0.19 retained at four 8K and 32K sessions. llama.cpp b13132 used unified KV (-kvu). Only one session was measured at 256K.",
+      "With the native speculative head in unsloth/Qwen4-35B-A3B-GGUF (UD-Q4_K_XL), Vesperforge reaches 68.0 tok/s in one 256K session (41.8 GiB) and 73.7 tok/s across four 128K sessions (47.9 GiB). llama.cpp reached 0.9 tok/s at four 128K sessions on Q4_K_M.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 2191.1, decode: 93.0, memory: 35.6, tg_active: 94.1, e2e: 5.9, ttft_min: 4.5, ttft_max: 4.5 },
@@ -817,7 +940,14 @@ const QWEN4_M5PRO_SCALING = {
 
 const Q27_M5PRO_SCALING = {
   stops: STOPS_M5MAX_Q27,
-  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth on public long-context source prompts (60.8K to 83.3K tokens across the four 64K sessions). Vesperforge SafeTensors and oMLX 0.8.5 run the 4-bit SafeTensors checkpoint. Vesperforge GGUF and llama.cpp b13132 (-kvu unified KV) run the exact same Unsloth Q4_0 GGUF checkpoint (Vesperforge automatically activates its embedded speculative head at 82.6% to 87.4% acceptance, while llama.cpp exceeded the 1200 s wall cap at 200K W=1 and returned HTTP 400 at four 64K sessions). 200K was measured on one session only.",
+  note: {
+    summary: "On the same Q4_0 GGUF, Vesperforge finishes at 200K where llama.cpp times out.",
+    details: [
+      "The 64 GB M5 Pro used public long-context prompts (60.8K to 83.3K tokens across four 64K sessions) with 0.0 MiB host swap growth. Only one session was measured at 200K.",
+      "Vesperforge and oMLX 0.8.5 use the same 4-bit SafeTensors checkpoint. For the Unsloth Q4_0 GGUF, Vesperforge automatically uses its embedded speculative head (82.6% to 87.4% acceptance).",
+      "llama.cpp b13132 used unified KV (-kvu), passed the 1200 s cap at one 200K session and returned HTTP 400 at four 64K sessions.",
+    ],
+  },
   1: {
     vf: [
       { ctx: "8K", prefill: 453.3, decode: 17.3, memory: 17.1, tg_active: 17.3, e2e: 29.2, ttft_min: 21.9, ttft_max: 21.9 },
@@ -867,7 +997,14 @@ const Q27_M5PRO_SCALING = {
 const KREA2_M5PRO_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Pro at 8 steps (Turbo, CFG 1) with 0.0 MiB host swap growth. Vesperforge runs both the 8-bit rotated checkpoint and the BF16 checkpoint across all five resolutions. mflux is plotted in 8-bit (hitting the 52 GiB host memory guard at 2048×2048 with 53.1 GiB, and in BF16 mflux measured 83.6 s at 1024×1024 in 50.0 GiB and tripped the swap guard at 2048×2048). stable-diffusion.cpp (with flash attention enabled) ran BF16 up to 1024×1024 before exceeding the 900 s wall cap at 1536×1536.",
+  note: {
+    summary: "At 2048×2048, Vesperforge finishes in both formats and 8-bit mflux hits the memory guard.",
+    details: [
+      "The 64 GB M5 Pro ran Turbo at 8 steps (CFG 1), with 0.0 MiB host swap growth for all published points.",
+      "The 8-bit mflux curve crosses the 52 GiB guard at 53.1 GiB. In BF16, mflux took 83.6 s at 1024×1024 in 50.0 GiB and hit the swap guard at 2048×2048.",
+      "stable-diffusion.cpp ran BF16 with flash attention through 1024×1024 and passed the 900 s cap at 1536×1536.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 7.4, memory: 13.8 },
@@ -903,7 +1040,13 @@ const KREA2_M5PRO_SCALING = {
 const ANIMA_TURBO_M5PRO_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Pro at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth. Tiled VAE decoding keeps 1024×1024 through 2048×2048 at 4.8 to 5.7 GiB (8.7× to 10.2× less memory than mflux, while outperforming mflux across all five resolutions). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its default Metal 3D VAE fallback: 133.8 s at 1024×1024) and exceeded the 900 s wall cap at 2048×2048.",
+  note: {
+    summary: "Tiled decoding keeps 1024×1024 through 2048×2048 between 4.8 and 5.7 GiB.",
+    details: [
+      "The 64 GB M5 Pro ran Turbo at 10 steps (CFG 1, Euler), with 0.0 MiB host swap growth. Vesperforge leads mflux in speed at all five resolutions, with mflux using 8.7× to 10.2× as much memory.",
+      "stable-diffusion.cpp uses flash attention and CPU VAE offloading. Its slower default Metal 3D VAE fallback took 133.8 s at 1024×1024. It exceeded the 900 s cap at 2048×2048.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 2.1, memory: 4.7 },
@@ -932,7 +1075,14 @@ const ANIMA_TURBO_M5PRO_SCALING = {
 const ANIMA_BASE_M5PRO_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Pro at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. Vesperforge beats mflux across all five resolutions (1.06× to 1.25× faster) while using 5.1× to 10.2× less unified memory (4.8 GiB vs 49.1 GiB at 1024×1024). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its default Metal 3D VAE fallback: 221.8 s at 1024×1024) and exceeded the 900 s wall cap at 2048×2048.",
+  note: {
+    summary: "At 1024×1024, Vesperforge uses 4.8 GiB and mflux uses 49.1 GiB.",
+    details: [
+      "The 64 GB M5 Pro ran Base at 30 steps (CFG 4, Euler), with 0.0 MiB host swap growth.",
+      "Vesperforge is 1.06× to 1.25× faster than mflux across all five resolutions. mflux uses 5.1× to 10.2× as much unified memory.",
+      "stable-diffusion.cpp uses flash attention and CPU VAE offloading. Its slower default Metal 3D VAE fallback took 221.8 s at 1024×1024. It exceeded the 900 s cap at 2048×2048.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 11.0, memory: 4.7 },
@@ -961,7 +1111,14 @@ const ANIMA_BASE_M5PRO_SCALING = {
 const MOSS_M5PRO_SCALING = {
   stops: STOPS_IMG_4,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Pro at 50 steps (CFG 3, all 84 layers per step, no skipped layers) with 0.0 MiB host swap growth. Vesperforge runs native BF16 block projections with an FP32 residual trunk, direct Diffusers compact VAE loading and staged unloading (15.8 to 23.3 GiB, leading mflux in speed by 9.7% to 12.3% while saving 36.9% to 41.9% memory across all four resolutions), while mflux runs unscaled BF16 keeping the 9B text encoder resident (25.2 to 40.1 GiB). Both runtimes exceeded the 1200 s single-image wall cap at 2048×2048.",
+  note: {
+    summary: "On all four completed resolutions, Vesperforge uses 36.9% to 41.9% less memory than mflux.",
+    details: [
+      "The 64 GB M5 Pro ran at 50 steps (CFG 3, all 84 layers per step, with no skipped layers) and 0.0 MiB host swap growth.",
+      "Vesperforge uses native BF16 block projections, an FP32 residual trunk, direct Diffusers compact VAE loading and staged unloading (15.8 to 23.3 GiB), running 9.7% to 12.3% faster than mflux.",
+      "mflux runs unscaled BF16 and keeps the 9B text encoder resident (25.2 to 40.1 GiB). Both runtimes passed the 1200 s single-image cap at 2048×2048.",
+    ],
+  },
   1: {
     vf: [
       { res: "512×512", seconds: 51.4, memory: 15.9 },
@@ -978,6 +1135,14 @@ const MOSS_M5PRO_SCALING = {
   },
 };
 
+// Checkpoints shared across machines. Use the recorded quantization when the run has no public
+// repository on record. Runtime overrides identify series that use another checkpoint.
+const MLX_4BIT = "4-bit MLX SafeTensors";
+const QWEN4_GGUF = "ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M)";
+const Q27_GGUF = "unsloth/Qwen3.8-27B-GGUF (Q4_0)";
+const KREA2_8BIT = "Comfy-Org/Krea-2 Turbo (rotated 8-bit)";
+const KREA2_BF16 = "Comfy-Org/Krea-2 Turbo (BF16)";
+
 /** Every measured machine, primary first. Each carries its own memory ceiling and model suite. */
 export const machines = [
   {
@@ -990,12 +1155,14 @@ export const machines = [
     models: [
       {
         id: "qwen4",
+        checkpoint: MLX_4BIT,
+        seriesCheckpoint: { vf_gguf: QWEN4_GGUF, llama: QWEN4_GGUF },
         name: "Qwen4-35B-A3B",
         kind: "Mixture of experts",
         inputs: "Text, images",
         weights: "SafeTensors, GGUF",
         context: "1M",
-        contextNote: "1,040,000-token engineering sessions (SafeTensors and GGUF)",
+        contextNote: "1,040,000-token engineering sessions",
         seriesFormat: {
           vf: "SafeTensors",
           vf_gguf: "GGUF",
@@ -1014,6 +1181,7 @@ export const machines = [
       },
       {
         id: "flash",
+        checkpoint: MLX_4BIT,
         name: "Qwen3.8-Flash-Next",
         kind: "Mixture of experts",
         inputs: "Text, images",
@@ -1026,6 +1194,7 @@ export const machines = [
       },
       {
         id: "glm",
+        checkpoint: MLX_4BIT,
         name: "GLM-5.3-Flash",
         kind: "Mixture of experts",
         inputs: "Text, images",
@@ -1038,36 +1207,39 @@ export const machines = [
       },
       {
         id: "deepseek41",
+        checkpoint: "iQ-MLX 3.0 bpw SafeTensors",
         name: "DeepSeek-V4.1-Flash",
         kind: "Mixture of experts",
         inputs: "Text",
         weights: "SafeTensors",
         context: "200K",
-        contextNote: "8K to 200K engineering sessions (3-bit MLX checkpoint)",
+        contextNote: "8K to 200K engineering sessions",
         seriesVersion: { vf: "0.0.21" },
         scaling: DSV41_ULTRA_SCALING,
         runs: headlineRuns(DSV41_ULTRA_SCALING),
       },
       {
         id: "ling32",
+        checkpoint: "inclusionAI/Ling-3.2-air (FP8)",
         name: "Ling-3.2-air",
         kind: "Mixture of experts",
         inputs: "Text",
         weights: "SafeTensors",
         context: "1M",
-        contextNote: "8K to 1M engineering sessions (native FP8 checkpoint)",
+        contextNote: "8K to 1M engineering sessions",
         seriesVersion: { vf: "0.0.22" },
         scaling: LING32_ULTRA_SCALING,
         runs: headlineRuns(LING32_ULTRA_SCALING),
       },
       {
         id: "inkling2",
+        checkpoint: "thinkingmachines/Inkling-2-Mini (NVFP4/MXFP8)",
         name: "Inkling-2-Mini",
         kind: "Looped mixture of experts",
         inputs: "Text",
         weights: "SafeTensors",
         context: "200K / 1M",
-        contextNote: "8K to 1M engineering sessions (native NVFP4 and MXFP8 checkpoint)",
+        contextNote: "8K to 1M engineering sessions",
         contextByStream: { 1: "1M", 4: "200K" },
         seriesVersion: { vf: "0.0.22" },
         scaling: INKLING2_ULTRA_SCALING,
@@ -1075,6 +1247,7 @@ export const machines = [
       },
       {
         id: "q27",
+        checkpoint: MLX_4BIT,
         name: "Qwen3.8-27B",
         kind: "Dense",
         inputs: "Text, images",
@@ -1096,6 +1269,7 @@ export const machines = [
       },
       {
         id: "moss",
+        checkpoint: "MOSS-Image-SFT SafeTensors",
         name: "MOSS-Image",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1119,6 +1293,13 @@ export const machines = [
       },
       {
         id: "krea2",
+        checkpoint: KREA2_8BIT,
+        seriesCheckpoint: {
+          vf_bf16: KREA2_BF16,
+          mflux: "Krea 2 Turbo (8-bit)",
+          sdcpp: "Krea 2 Turbo (8-bit)",
+          diffusers: KREA2_BF16,
+        },
         name: "Krea 2",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1143,6 +1324,7 @@ export const machines = [
       },
       {
         id: "anima-turbo",
+        checkpoint: "Anima Turbo SafeTensors",
         name: "Anima Turbo",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1156,6 +1338,7 @@ export const machines = [
       },
       {
         id: "anima-base",
+        checkpoint: "Anima Base SafeTensors",
         name: "Anima Base",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1179,11 +1362,13 @@ export const machines = [
     models: [
       {
         id: "qwen4",
+        checkpoint: MLX_4BIT,
+        seriesCheckpoint: { vf_gguf: QWEN4_GGUF },
         name: "Qwen4-35B-A3B",
         kind: "Mixture of experts",
         inputs: "Text, images",
         context: "128K / 256K",
-        contextNote: "8K to 256K sessions on 64 GB unified memory (SafeTensors and GGUF)",
+        contextNote: "8K to 256K sessions on 64 GB unified memory",
         contextByStream: { 1: "256K", 4: "128K" },
         seriesFormat: {
           vf: "SafeTensors",
@@ -1197,6 +1382,7 @@ export const machines = [
       },
       {
         id: "q27",
+        checkpoint: MLX_4BIT,
         name: "Qwen3.8-27B",
         kind: "Dense",
         inputs: "Text, images",
@@ -1209,6 +1395,7 @@ export const machines = [
       },
       {
         id: "moss",
+        checkpoint: "MOSS-Image-SFT SafeTensors",
         name: "MOSS-Image",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1221,6 +1408,12 @@ export const machines = [
       },
       {
         id: "krea2",
+        checkpoint: KREA2_8BIT,
+        seriesCheckpoint: {
+          vf_bf16: KREA2_BF16,
+          mflux: "Krea 2 Turbo (8-bit)",
+          sdcpp: "Krea 2 Turbo (8-bit)",
+        },
         name: "Krea 2",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1239,6 +1432,7 @@ export const machines = [
       },
       {
         id: "anima-turbo",
+        checkpoint: "Anima Turbo SafeTensors",
         name: "Anima Turbo",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1251,6 +1445,7 @@ export const machines = [
       },
       {
         id: "anima-base",
+        checkpoint: "Anima Base SafeTensors",
         name: "Anima Base",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1273,11 +1468,13 @@ export const machines = [
     models: [
       {
         id: "qwen4",
+        checkpoint: MLX_4BIT,
+        seriesCheckpoint: { vf_gguf: QWEN4_GGUF, llama: QWEN4_GGUF },
         name: "Qwen4-35B-A3B",
         kind: "Mixture of experts",
         inputs: "Text, images",
         context: "128K / 256K",
-        contextNote: "8K to 256K sessions on 64 GB unified memory (SafeTensors and GGUF)",
+        contextNote: "8K to 256K sessions on 64 GB unified memory",
         contextByStream: { 1: "256K", 4: "128K" },
         seriesFormat: {
           vf: "SafeTensors",
@@ -1292,11 +1489,13 @@ export const machines = [
       },
       {
         id: "q27",
+        checkpoint: MLX_4BIT,
+        seriesCheckpoint: { vf_gguf: Q27_GGUF, llama: Q27_GGUF },
         name: "Qwen3.8-27B",
         kind: "Dense",
         inputs: "Text, images",
         context: "64K / 200K",
-        contextNote: "8K to 200K sessions on 64 GB unified memory (SafeTensors and GGUF)",
+        contextNote: "8K to 200K sessions on 64 GB unified memory",
         contextByStream: { 1: "200K", 4: "64K" },
         seriesFormat: {
           vf: "SafeTensors",
@@ -1310,6 +1509,12 @@ export const machines = [
       },
       {
         id: "krea2",
+        checkpoint: KREA2_8BIT,
+        seriesCheckpoint: {
+          vf_bf16: KREA2_BF16,
+          mflux: "Krea 2 Turbo (8-bit)",
+          sdcpp: "Krea 2 Turbo (BF16)",
+        },
         name: "Krea 2",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1328,6 +1533,7 @@ export const machines = [
       },
       {
         id: "anima-turbo",
+        checkpoint: "Anima Turbo SafeTensors",
         name: "Anima Turbo",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1340,6 +1546,7 @@ export const machines = [
       },
       {
         id: "anima-base",
+        checkpoint: "Anima Base SafeTensors",
         name: "Anima Base",
         kind: "Image generation",
         inputs: "Text to image",
@@ -1352,6 +1559,7 @@ export const machines = [
       },
       {
         id: "moss",
+        checkpoint: "MOSS-Image-SFT SafeTensors",
         name: "MOSS-Image",
         kind: "Image generation",
         inputs: "Text to image",

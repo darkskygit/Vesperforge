@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { models, machines, abortGiB, machine, headlineRuns, engines } from "./data/benchmarks.js";
 import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesLabel, shortStop, isSelf, firstStop, readout, scaleChart, scalePanel, defaultAt, compareSemver, formatVersionSpan, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
-import { benchmarks, fullTable } from "./render.js";
-import { gain, leadTag, num } from "./format.js";
+import { benchmarks, benchNote, fullTable } from "./render.js";
+import { esc, gain, leadTag, num } from "./format.js";
 
 const strip = ({ ctx, res, ...rest }) => rest;
 
@@ -305,7 +305,7 @@ test("image resolution scaling supports lowerWins, defaultStop, shortStop, y=10 
     scaling: {
       stops,
       defaultStop: "1024×1024",
-      note: "Synthetic multi-resolution image test.",
+      note: { summary: "Synthetic multi-resolution image test." },
       1: {
         vf: stops.map((res, i) => ({ res, seconds: (18 + i * 6) / 10, memory: 12 + i * 4 })),
         vf_gguf: stops.map((res, i) => ({ res, seconds: (12 + i * 4) / 10, memory: 9 + i * 3 })),
@@ -330,6 +330,8 @@ test("image resolution scaling supports lowerWins, defaultStop, shortStop, y=10 
   assert.equal(defaultAt(imgModel.scaling), 3, "opens at defaultStop 1024x1024 instead of 2048x2048");
 
   const panel = scalePanel(imgModel, machine);
+  assert.ok(panel.includes("Synthetic multi-resolution image test."));
+  assert.ok(!panel.includes("undefined"));
   assert.match(panel, /data-show="seconds"/);
   assert.ok(panel.includes("Resolution"));
   assert.ok(panel.includes("Time per image"));
@@ -473,8 +475,8 @@ test("timeout state renders cleanly in readouts and the summary table for inferd
   assert.ok(fourMem.includes(">188.9 timeout<"));
 
   const table = fullTable();
-  assert.match(table, /inferd exact \(SafeTensors\)<\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>188\.9<\/td>/);
-  assert.match(table, /inferd fast \(SafeTensors\)<\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>183\.4<\/td>/);
+  assert.match(table, /inferd exact \(SafeTensors\)<span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>188\.9<\/td>/);
+  assert.match(table, /inferd fast \(SafeTensors\)<span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/td><td class="na" colspan="2">timeout \(1,800 s\)<\/td><td>183\.4<\/td>/);
 });
 
 test("every machine and model stamps audited Vesperforge version metadata across panels, legends, readouts and table", () => {
@@ -520,4 +522,62 @@ test("every machine and model stamps audited Vesperforge version metadata across
   assert.ok(table.includes('class="t-ver">v0.0.14</span>'));
   assert.ok(table.includes('class="t-ver">v0.0.17</span>'));
   assert.ok(table.includes('class="t-ver">v0.0.19</span>'));
+});
+
+test("a chart caption renders its takeaway and optional native run notes", () => {
+  const model = models[0];
+  const render = (note) => scalePanel({ ...model, scaling: { ...model.scaling, note } }, machine);
+  assert.doesNotMatch(render(undefined), /class="scale-note"|Run notes/);
+  const short = render({ summary: "Four sessions complete." });
+  assert.match(short, /class="scale-note"><p>Four sessions complete\.<\/p>/);
+  assert.doesNotMatch(short, /<details|Run notes/);
+  const withDetails = render({ summary: "Four sessions complete.", details: ["0.0 MiB swap.", "Memory < 218 GiB."] });
+  assert.match(withDetails, /<details class="scale-details"><summary>Run notes<\/summary><ul><li>0\.0 MiB swap\.<\/li><li>Memory &lt; 218 GiB\.<\/li><\/ul><\/details>/);
+});
+
+test("every measured curve has a brief takeaway and retains its run details", () => {
+  for (const hw of machines) {
+    for (const model of hw.models) {
+      const where = `${hw.id}/${model.id}`;
+      const { summary, details } = model.scaling.note;
+      assert.ok(summary.length > 0 && summary.length <= 100, `${where} takeaway length`);
+      assert.ok(details.length && details.every((item) => item.trim()), `${where} run details`);
+    }
+  }
+});
+
+test("panel headers and table rows show the measured checkpoint for each format", () => {
+  const heads = [...benchmarks().matchAll(/<div class="panel-head-main">([\s\S]*?)<\/div>/g)].map((m) => m[1]);
+  assert.equal(heads.length, machines.flatMap((hw) => hw.models).length);
+  let i = 0;
+  for (const hw of machines) {
+    for (const model of hw.models) {
+      assert.ok(model.checkpoint, `${hw.id}/${model.id} missing checkpoint`);
+      const head = heads[i++];
+      const ids = new Set(Object.values(model.runs).flatMap(Object.keys));
+      for (const id of ids) {
+        if (!isSelf(id)) continue;
+        const checkpoint = model.seriesCheckpoint?.[id] ?? model.checkpoint;
+        assert.ok(head.includes(`<span class="panel-ckpt">${esc(checkpoint)}</span>`), `${hw.id}/${model.id}/${id}`);
+      }
+      assert.match(head, /class="panel-ver">Vesperforge v[^<]+<\/span><span class="panel-ckpt">/);
+    }
+  }
+  const table = fullTable();
+  assert.match(table, /<span class="t-sub">200K, 1 session<\/span><span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/th>/);
+  assert.match(table, /Vesperforge \(GGUF\) <span class="t-ver">v0\.0\.29<\/span><span class="t-ckpt">ggml-org\/Qwen4-35B-A3B-GGUF \(Q4_K_M\)<\/span>/);
+  assert.match(table, /Vesperforge \(GGUF\) <span class="t-ver">v0\.0\.20<\/span><span class="t-ckpt">unsloth\/Qwen3\.8-27B-GGUF \(Q4_0\)<\/span>/);
+  assert.doesNotMatch(table, /table-note/);
+});
+
+test("benchmark definitions fold under three visible lines of benchmark metadata", () => {
+  const html = benchNote();
+  const [overview, details] = html.split('<details class="bench-details">');
+  assert.equal((overview.match(/<p>/g) ?? []).length, 3);
+  assert.match(overview, /0\.0 MiB host swap growth/);
+  assert.match(overview, />Methodology<\/a>/);
+  assert.match(details.trimStart(), /^<summary>Metric definitions<\/summary>/);
+  for (const name of ["Union generation", "Steady decode", "Batch E2E", "TTFT"]) {
+    assert.ok(details.includes(`<dt>${name}</dt>`));
+  }
 });

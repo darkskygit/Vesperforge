@@ -202,18 +202,11 @@ test("fullTable groups merged format variants and discloses M5 Max fallback stop
   assert.ok(table.includes("llama.cpp (GGUF)"));
 });
 
-
-test("fullTable states when DeepSeek drafts and lists both Qwen3.8-27B formats", () => {
-  const table = fullTable();
-  assert.match(table, /One session \(W=1\) uses the native 3-layer DSpark speculative head/);
-  assert.match(table, /Four concurrent sessions \(W=4\) decode without drafting/);
-  assert.match(table, /Qwen3\.8-27B runs 4-bit SafeTensors and Q4_0 GGUF checkpoints/);
-});
-
 test("DeepSeek Flash four-session 200K peak agrees with the README", () => {
   const model = models.find((entry) => entry.name === "DeepSeek-V4.1-Flash");
   assert.equal(model.scaling[4].vf.find((point) => point.ctx === "200K").memory, 208.7);
-  assert.match(model.scaling.note, /200K W=4 run peaks at 208\.7 GiB with DSpark disabled/);
+  assert.match(model.scaling.note.summary, /Four 200K sessions peak at 208\.7 GiB with speculative drafting disabled/);
+  assert.ok(model.scaling.note.details.some((detail) => detail.includes("One session uses the native 3-layer DSpark drafter")));
   const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
   assert.match(readme, /^\| DeepSeek-V4\.1-Flash \| SafeTensors \| 200K \| 4 \| Vesperforge \|[^\n]+\| 208\.7 \|$/m);
 });

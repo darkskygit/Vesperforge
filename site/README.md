@@ -33,8 +33,9 @@ text models plot context lengths (`stops` with `{ ctx, prefill, decode, memory, 
 (`image: true`) plot output resolutions (`stops` with `{ res, seconds, memory }`,
 `{ res, aborted: true, memory? }`, or `null`).
 Models with multiple formats or precisions (such as SafeTensors and GGUF) share one panel via
-`self` engine variants (`vf_gguf`) and `seriesFormat` labels, and each model stamps its measured
-Vesperforge release via `seriesVersion` with optional per-point `vfVersion` overrides for mixed-version cells. Charts draw one metric at a time
+`self` engine variants (`vf_gguf`) and `seriesFormat` labels. Set `checkpoint` to the recorded
+public repository or the measured weight format and use `seriesCheckpoint` for runtime overrides.
+Each model stamps its measured Vesperforge release via `seriesVersion` with optional per-point `vfVersion` overrides for mixed-version cells. Charts draw one metric at a time
 (union generation, steady decode, prefill, batch E2E, TTFT and peak memory for text, or time per
 image and peak memory with a `Lower is better` direction indicator for images), one stream beside
 four (or a single centered chart when only `1` is present), faint dotted connectors across unmeasured
@@ -42,7 +43,8 @@ spans, and explicit `×` stop markers where a runtime halted. Each panel opens a
 `defaultStop` when finished, or the last stop measured across available streams), and `runs` pulls
 each stream's headline row from that stop (falling back to the last measured stop when a format
 stops earlier). Nothing in the code names a model or counts stops: fill in `scaling` for another
-model and rebuild. Every metric and stop is in the built page, and `src/site.js` only flips `data-show`,
+model and rebuild. A chart caption uses `note.summary` for its takeaway and `note.details`
+for the optional list under Run notes. Every metric and stop is in the built page, and `src/site.js` only flips `data-show`,
 `aria-checked`, `hidden` and `.is-at` and redraws the readouts.
 
 ## Design

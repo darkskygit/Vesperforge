@@ -1432,6 +1432,23 @@ pre,
   white-space: nowrap;
 }
 
+.panel-ckpt,
+.t-ckpt {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.panel-ckpt {
+  padding: 1px 7px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-chip);
+  background: var(--ground-sunk);
+  line-height: 18px;
+}
+
 .panel-title {
   font-family: var(--serif);
   font-size: 30px;
@@ -1548,7 +1565,64 @@ pre,
 
 .bench-note {
   margin-top: var(--s-4);
-  max-width: 64em;
+  color: var(--ink-3);
+}
+
+.bench-note > p + p {
+  margin-top: var(--s-1);
+}
+
+.scale-details,
+.bench-details {
+  margin-top: var(--s-1);
+  color: var(--ink-3);
+}
+
+.scale-details summary,
+.bench-details summary {
+  width: fit-content;
+  padding-block: var(--s-1);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.scale-details summary:hover,
+.bench-details summary:hover {
+  color: var(--ink);
+}
+
+/* Keep the disclosure in place when its content changes the page height. */
+:root:has(:is(.scale-details, .bench-details) > summary:is(:focus, :hover)) {
+  overflow-anchor: none;
+}
+
+.scale-details ul {
+  max-width: 72em;
+  margin: var(--s-2) 0 0;
+  padding-inline-start: var(--s-5);
+  list-style: disc;
+}
+
+.scale-details li + li,
+.bench-details p + p {
+  margin-top: var(--s-1);
+}
+
+.bench-details dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-2) var(--s-6);
+  max-width: 70em;
+  margin: var(--s-2) 0 var(--s-3);
+}
+
+.bench-details dt {
+  font-weight: var(--w-medium);
+  color: var(--ink-2);
+}
+
+.bench-details p {
+  max-width: 70em;
 }
 
 @media (max-width: 959.98px) {
@@ -1572,6 +1646,10 @@ pre,
 }
 
 @media (max-width: 639.98px) {
+  .bench-details dl {
+    grid-template-columns: 1fr;
+  }
+
   .panel-head {
     padding: 22px 18px 0;
   }
@@ -2304,7 +2382,7 @@ pre,
   padding: 0 32px 24px;
   font-size: 12px;
   line-height: 18px;
-  color: var(--ink-4);
+  color: var(--ink-3);
 }
 
 @media (max-width: 959.98px) {
@@ -2371,6 +2449,22 @@ pre,
   .scale-figures {
     grid-template-columns: minmax(0, 1fr);
     row-gap: 4px;
+  }
+
+  .scale-fig-name {
+    min-width: 0;
+    align-items: flex-start;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .scale-fig-name .fig-swatch {
+    margin-top: calc(0.5lh - 1px);
+  }
+
+  .scale-fig-num,
+  .scale-fig-unit {
+    flex-shrink: 0;
   }
 
   .scale-fig.is-self .scale-fig-num {
@@ -2455,8 +2549,13 @@ pre,
 }
 
 .full-table th:first-child,
+.full-table thead th:nth-child(2),
 .full-table td.t-engine {
   text-align: left;
+}
+
+.full-table thead th:first-child {
+  width: 25%;
 }
 
 .full-table tbody th {
@@ -2522,9 +2621,9 @@ pre,
   color: var(--ink-3);
 }
 
-.table-note {
-  padding: 14px 22px 18px;
-  border-top: 1px solid var(--line-soft);
+.t-ckpt {
+  display: block;
+  margin-top: 2px;
 }
 
 /* [04] Models */

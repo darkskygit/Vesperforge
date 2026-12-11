@@ -595,7 +595,11 @@ export function scalePanel(model, hw = DEFAULT_HW()) {
     legendItems.push(`<li><span class="legend-stop" aria-hidden="true">×</span>Stopped</li>`);
   }
   const legend = `<ul class="scale-legend" aria-label="Legend">\n  ${legendItems.join("\n  ")}\n</ul>`;
-  const note = model.scaling.note ? `<p class="scale-note">${esc(model.scaling.note)}</p>` : "";
+  const { note } = model.scaling;
+  const details = note?.details?.length
+    ? `<details class="scale-details"><summary>Run notes</summary><ul>${note.details.map((item) => `<li>${esc(item)}</li>`).join("")}</ul></details>`
+    : "";
+  const caption = note ? `<div class="scale-note"><p>${esc(note.summary)}</p>${details}</div>` : "";
   const stopLabelId = `stops-${esc(hw.id)}-${esc(model.id)}`;
   const stopTitle = model?.image ? "Resolution" : "Context";
   const chartsCls = streamsList.length === 1 ? "scale-charts is-single" : "scale-charts";
@@ -606,6 +610,6 @@ export function scalePanel(model, hw = DEFAULT_HW()) {
   </div>
   ${legend}
   <div class="${chartsCls}">${streamsList.map((w) => scaleChart(model, w, hw)).join("")}</div>
-  ${note}
+  ${caption}
 </div>`;
 }
