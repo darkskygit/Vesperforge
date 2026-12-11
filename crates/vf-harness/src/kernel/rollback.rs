@@ -1,6 +1,6 @@
 //! Plans reversible file writes from a single branch path and records their settlement.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -156,32 +156,83 @@ fn plan_file(path: &str, range: &FileRange, current: &SavedImage) -> FileRollbac
     }
 }
 
-fn workspace_matches(conn: &Connection, root: &Path, sql: &str) -> Result<bool, KernelError> {
-    let mut stmt = conn.prepare_cached(sql)?;
-    let roots = stmt.query_map([], |row| row.get::<_, String>(0))?;
-    for path in roots {
-        let path = path?;
-        if layout::normalized_workspace(Path::new(&path)).is_ok_and(|path| path == root) {
+fn overlapping_workspace(root: &Path, other: &str) -> bool {
+    layout::normalized_workspace(Path::new(other))
+        .is_ok_and(|other| root.starts_with(&other) || other.starts_with(root))
+}
+
+pub(super) fn workspace_has_intent(conn: &Connection, root: &Path) -> Result<bool, KernelError> {
+    rollback_intent_conflicts(conn, root, &[])
+}
+
+fn rollback_intent_conflicts(
+    conn: &Connection,
+    root: &Path,
+    targets: &[FileIdentity],
+) -> Result<bool, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT workspace_root, file_path FROM file_rollback_file WHERE state = 'intent'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let other: String = row.get(0)?;
+        if overlapping_workspace(root, &other) {
+            return Ok(true);
+        }
+        let relative: String = row.get(1)?;
+        if !targets.is_empty()
+            && FileIdentity::read(&Path::new(&other).join(relative))
+                .is_ok_and(|identity| targets.iter().any(|target| target.overlaps(&identity)))
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-pub(super) fn workspace_has_intent(conn: &Connection, root: &Path) -> Result<bool, KernelError> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM file_rollback_file WHERE state = 'intent' AND workspace_root = ?1)",
-        [root.to_string_lossy()], |row| row.get(0),
-    )?)
+fn workspace_has_run(
+    conn: &Connection,
+    root: &Path,
+    targets: &[FileIdentity],
+) -> Result<bool, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT s.workspace_root, e.write_target, e.write_inode
+         FROM run r JOIN session s ON s.id = r.session_id
+         LEFT JOIN exec e ON e.run_id = r.id AND e.class = 'fs_write' AND e.state = 'intent'
+         WHERE r.status IN ('running', 'parked') OR (r.status = 'fenced' AND e.call_node_id IS NOT NULL)",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let other: String = row.get(0)?;
+        if overlapping_workspace(root, &other) {
+            return Ok(true);
+        }
+        let path: Option<String> = row.get(1)?;
+        if let Some(path) = path {
+            let active = FileIdentity {
+                path: path.into(),
+                inode: row.get(2)?,
+            };
+            if targets.iter().any(|target| target.overlaps(&active))
+                || (!targets.is_empty()
+                    && FileIdentity::read(&active.path)
+                        .is_ok_and(|live| targets.iter().any(|target| target.overlaps(&live))))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
-fn workspace_has_run(conn: &Connection, root: &Path) -> Result<bool, KernelError> {
-    workspace_matches(conn, root,
-        "SELECT DISTINCT s.workspace_root FROM run r JOIN session s ON s.id = r.session_id
-         WHERE r.status IN ('running', 'parked')
-         OR (r.status = 'fenced' AND EXISTS (
-             SELECT 1 FROM exec e WHERE e.run_id = r.id AND e.class = 'fs_write' AND e.state = 'intent'
-         ))")
+fn rollback_targets<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Vec<FileIdentity> {
+    paths
+        .into_iter()
+        .filter_map(|path| FileIdentity::read(&root.join(path)).ok())
+        .collect()
 }
 
 pub(super) fn file_rows(
@@ -295,87 +346,179 @@ pub(super) fn begin_capture(workspace: &Path, target: &Path) -> Option<WriteCapt
     })
 }
 
+struct FileIdentity {
+    path: PathBuf,
+    inode: Option<String>,
+}
+
+impl FileIdentity {
+    fn read(target: &Path) -> io::Result<Self> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| io::Error::other("missing file parent"))?;
+        let name = target
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing file name"))?;
+        let (_, canonical) =
+            crate::sandbox::resolve_existing_or_lexical(parent).map_err(io::Error::other)?;
+        let path = canonical.join(name);
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => Some(format!("inode:{}:{}", meta.dev(), meta.ino())),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            }
+        };
+        #[cfg(not(unix))]
+        let inode = None;
+        Ok(Self { path, inode })
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.path == other.path || self.inode.is_some() && self.inode == other.inode
+    }
+}
+
+fn write_identities(target: &Path, follow_final_link: bool) -> io::Result<Vec<FileIdentity>> {
+    let target = std::path::absolute(target)?;
+    let entry = FileIdentity::read(&target)?;
+    // Tool writes can follow an in-workspace link. Rollback operates on the entry itself.
+    if follow_final_link {
+        match entry.path.canonicalize() {
+            Ok(path) if path != entry.path => return Ok(vec![FileIdentity::read(&path)?, entry]),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(vec![entry])
+}
+
+fn write_keys(identities: &[FileIdentity]) -> BTreeSet<Vec<u8>> {
+    let mut keys = BTreeSet::new();
+    for identity in identities {
+        let mut path = b"path:".to_vec();
+        path.extend_from_slice(identity.path.as_os_str().as_encoded_bytes());
+        keys.insert(path);
+        if let Some(inode) = &identity.inode {
+            keys.insert(inode.as_bytes().to_vec());
+        }
+    }
+    keys
+}
+
 pub(super) struct FileWriteGuard {
-    locks: Option<(File, tokio::sync::OwnedMutexGuard<()>)>,
-    runtime: tokio::runtime::Handle,
+    identities: Vec<FileIdentity>,
+    // Field drop order closes the OS lock before waking a local waiter.
+    _locks: Vec<(File, tokio::sync::OwnedMutexGuard<()>)>,
 }
 
-impl Drop for FileWriteGuard {
-    fn drop(&mut self) {
-        let locks = self.locks.take();
-        self.runtime.spawn_blocking(move || drop(locks));
-    }
-}
-
-#[cfg(unix)]
-fn flock_write(file: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    loop {
-        // SAFETY: The file descriptor remains open throughout the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn flock_write(file: &File) -> io::Result<()> {
-    file.lock()
+async fn open_write_lock(dir: PathBuf, key: &str) -> io::Result<File> {
+    let path = dir.join(format!("{key}.lock"));
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("vf-file-lock".to_owned())
+        .spawn(move || {
+            let result = (|| {
+                std::fs::create_dir_all(dir)?;
+                // A lock file stays at the same inode across holders.
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(path)?;
+                while !send.is_closed() {
+                    match file.try_lock() {
+                        Ok(()) => return Ok(file),
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            std::thread::park_timeout(Duration::from_millis(10));
+                        }
+                        Err(std::fs::TryLockError::Error(err))
+                            if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(std::fs::TryLockError::Error(err)) => return Err(err),
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "file lock request cancelled",
+                ))
+            })();
+            let _ = send.send(result);
+        })?;
+    receive.await.map_err(io::Error::other)?
 }
 
 impl SessionKernel {
-    pub(super) async fn lock_file_write(
+    pub(super) async fn lock_tool_write(
         &self,
         workspace: &Path,
         target: &Path,
+        call: i64,
     ) -> Result<FileWriteGuard, KernelError> {
-        let workspace = layout::normalized_workspace(workspace)?;
-        let relative: PathBuf = target
-            .strip_prefix(&workspace)
-            .unwrap_or(target)
-            .components()
-            .collect();
-        let mut key = workspace.as_os_str().as_encoded_bytes().to_vec();
-        key.push(0);
-        key.extend_from_slice(relative.as_os_str().as_encoded_bytes());
-        let key = assetpack::Hash32::sha3_256(&key).to_hex();
-        let dir = self.inner.file_locks_dir.clone();
-        let path = dir.join(format!("{key}.lock"));
-        let gate = {
-            let mut files = lock(&self.inner.file_writes);
-            files.retain(|_, gate| gate.strong_count() > 0);
-            match files.get(&key).and_then(std::sync::Weak::upgrade) {
-                Some(gate) => gate,
-                None => {
-                    let gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-                    files.insert(key, std::sync::Arc::downgrade(&gate));
-                    gate
-                }
+        let guard = self.lock_file_write(target, true).await?;
+        let identity = &guard.identities[0];
+        let root = layout::normalized_workspace(workspace)?;
+        self.write(|tx| {
+            if rollback_intent_conflicts(tx, &root, &guard.identities)? {
+                return Err(rejected(
+                    "rollback_active",
+                    "a file rollback is active for this target",
+                ));
             }
-        };
-        let local = gate.lock_owned().await;
-        let runtime = tokio::runtime::Handle::current();
-        let locks = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            std::fs::create_dir_all(dir)?;
-            // A lock file stays at the same inode across holders.
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(path)?;
-            flock_write(&file)?;
-            Ok((file, local))
-        })
-        .await
-        .map_err(io::Error::other)??;
-        Ok(FileWriteGuard {
-            locks: Some(locks),
-            runtime,
-        })
+            let updated = tx.execute(
+                "UPDATE exec SET write_target = ?2, write_inode = ?3
+                 WHERE call_node_id = ?1 AND state = 'intent'",
+                params![call, identity.path.to_string_lossy(), identity.inode],
+            )?;
+            if updated != 1 {
+                return Err(KernelError::Stale("file write intent is gone".to_owned()));
+            }
+            Ok(())
+        })?;
+        Ok(guard)
+    }
+
+    async fn lock_file_write(
+        &self,
+        target: &Path,
+        follow_final_link: bool,
+    ) -> Result<FileWriteGuard, KernelError> {
+        let mut identities = write_identities(target, follow_final_link)?;
+        for _ in 0..4 {
+            let keys = write_keys(&identities);
+            let mut locks = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let key = assetpack::Hash32::sha3_256(key).to_hex();
+                let gate = {
+                    let mut files = lock(&self.inner.file_writes);
+                    files.retain(|_, gate| gate.strong_count() > 0);
+                    match files.get(&key).and_then(std::sync::Weak::upgrade) {
+                        Some(gate) => gate,
+                        None => {
+                            let gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                            files.insert(key.clone(), std::sync::Arc::downgrade(&gate));
+                            gate
+                        }
+                    }
+                };
+                let local = gate.lock_owned().await;
+                let file = open_write_lock(self.inner.file_locks_dir.clone(), &key).await?;
+                locks.push((file, local));
+            }
+            identities = write_identities(target, follow_final_link)?;
+            if write_keys(&identities).is_subset(&keys) {
+                return Ok(FileWriteGuard {
+                    identities,
+                    _locks: locks,
+                });
+            }
+            // Drop the entire set before adding a key that could sort before a held lock.
+        }
+        Err(KernelError::Stale(
+            "file identity changed while acquiring write locks".into(),
+        ))
     }
 
     pub(super) fn finish_capture(
@@ -612,12 +755,12 @@ impl SessionKernel {
                 steps: (path.len() - start) as u64,
                 first_step: start as u64 + 1,
             };
-            let busy = workspace_has_run(&tx, &root)?;
-            let (originals, untracked) = if busy {
-                Default::default()
-            } else {
-                tracked_range(&tx, &root, &path[start..])?
-            };
+            let (mut originals, mut untracked) = tracked_range(&tx, &root, &path[start..])?;
+            let busy = workspace_has_run(&tx, &root, &rollback_targets(&root, originals.keys()))?;
+            if busy {
+                originals.clear();
+                untracked.clear();
+            }
             Ok((root, branch.head, range, originals, untracked, busy))
         })?;
         self.cache_plan(addr, root, head, range, originals, untracked, busy)
@@ -642,9 +785,8 @@ impl SessionKernel {
                 steps: 1,
                 first_step: index as u64 + 1,
             };
-            let busy = workspace_has_run(&tx, &root)?;
             let mut originals = BTreeMap::new();
-            if !busy {
+            {
                 let mut stmt = tx.prepare_cached(
                     "SELECT file_path, saved_blob_hash, restore_json, replaced_mode FROM file_rollback_file
                      WHERE node_id = ?1 AND state = 'done' AND outcome IN ('restored', 'deleted', 'recreated')",
@@ -668,6 +810,10 @@ impl SessionKernel {
                     let after = decode(&row.get::<_, String>(2)?)?;
                     originals.insert(path, FileRange { before, after, calls: Vec::new(), edited_between: false });
                 }
+            }
+            let busy = workspace_has_run(&tx, &root, &rollback_targets(&root, originals.keys()))?;
+            if busy {
+                originals.clear();
             }
             Ok((root, branch.head, range, originals, busy))
         })?;
@@ -947,10 +1093,11 @@ impl SessionKernel {
             if branch.head != cached.head || layout::normalized_workspace(Path::new(&session.workspace_root))? != cached.workspace {
                 return Err(plan_mismatch());
             }
-            if workspace_has_run(tx, &cached.workspace)? {
+            let targets = rollback_targets(&cached.workspace, cached.originals.keys());
+            if workspace_has_run(tx, &cached.workspace, &targets)? {
                 return Err(run_active());
             }
-            if workspace_has_intent(tx, &cached.workspace)? {
+            if rollback_intent_conflicts(tx, &cached.workspace, &targets)? {
                 return Err(rejected("rollback_active", "a file rollback is active in this workspace"));
             }
             let meta = FileRollbackMeta {
@@ -1020,7 +1167,7 @@ impl SessionKernel {
                 continue;
             }
             let gate = self
-                .lock_file_write(root, &root.join(&write.initial.path))
+                .lock_file_write(&root.join(&write.initial.path), false)
                 .await;
             let kernel = self.clone();
             let root = root.to_owned();
@@ -1242,4 +1389,137 @@ fn diff_lines(from: &str, to: &str) -> Vec<FileRollbackDiffLine> {
     }
     lines.extend((0..suffix).map(|i| context(old_end + i, new_end + i)));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::Poll;
+
+    use super::*;
+    use crate::ext::{BoxFuture, Registry};
+    use crate::kernel::KernelConfig;
+    use crate::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+
+    struct NoModel;
+
+    impl Model for NoModel {
+        fn family(&self) -> &str {
+            "none"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _: ModelRequest,
+            _: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn start(data: &Path) -> SessionKernel {
+        SessionKernel::start(KernelConfig {
+            data_dir: data.to_owned(),
+            model: Arc::new(NoModel),
+            registry: Arc::new(Registry::new(Vec::new())),
+        })
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_lock_rechecks_an_inode_created_while_waiting() {
+        let data = tempfile::tempdir().unwrap();
+        let target = data.path().join("new");
+        let kernel = start(data.path());
+        let other = start(data.path());
+        let first = kernel.lock_file_write(&target, false).await.unwrap();
+        let mut acquire = pin!(other.lock_file_write(&target, false));
+        poll_fn(|cx| {
+            assert!(acquire.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        std::fs::write(&target, b"new file").unwrap();
+        drop(first);
+
+        let guard = tokio::time::timeout(Duration::from_secs(5), acquire)
+            .await
+            .unwrap()
+            .unwrap();
+        let alias = data.path().join("alias");
+        std::fs::hard_link(&target, &alias).unwrap();
+        let inode = FileIdentity::read(&alias).unwrap().inode.unwrap();
+        let hash = assetpack::Hash32::sha3_256(inode.as_bytes()).to_hex();
+        let file = OpenOptions::new()
+            .write(true)
+            .open(data.path().join("file-locks").join(format!("{hash}.lock")))
+            .unwrap();
+        assert!(matches!(
+            file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        file.try_lock().unwrap();
+    }
+
+    #[test]
+    fn write_lock_waiters_leave_the_tokio_blocking_pool_free() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let target = data.path().join("file");
+        std::fs::write(&target, b"before").unwrap();
+        let owner = start(data.path());
+        let others: Vec<_> = (0..3).map(|_| start(data.path())).collect();
+
+        let result = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let guard = owner.lock_file_write(&target, false).await.unwrap();
+                let mut tasks = Vec::new();
+                for other in others {
+                    let (ready, waiting) = tokio::sync::oneshot::channel();
+                    let path = target.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let mut acquire = pin!(other.lock_file_write(&path, false));
+                        let mut ready = Some(ready);
+                        let _guard = poll_fn(|cx| {
+                            let state = acquire.as_mut().poll(cx);
+                            if let Some(ready) = ready.take() {
+                                assert!(matches!(state, Poll::Pending));
+                                ready.send(()).unwrap();
+                            }
+                            state
+                        })
+                        .await
+                        .unwrap();
+                        tokio::fs::read(&path).await.unwrap()
+                    }));
+                    waiting.await.unwrap();
+                }
+                assert_eq!(tokio::fs::read(&target).await.unwrap(), b"before");
+                tokio::fs::write(&target, b"after").await.unwrap();
+                drop(guard);
+                for task in tasks {
+                    assert_eq!(task.await.unwrap(), b"after");
+                }
+                for entry in std::fs::read_dir(data.path().join("file-locks")).unwrap() {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .open(entry.unwrap().path())
+                        .unwrap();
+                    file.try_lock().expect("every OS lock must release on drop");
+                }
+            })
+            .await
+        });
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        result.expect("file writes and lock acquisition must finish with one blocking thread");
+    }
 }

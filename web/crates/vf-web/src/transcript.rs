@@ -574,7 +574,13 @@ fn measure_timeline_item(
                         .map(Vec::as_slice)
                         .unwrap_or_default(),
                 );
-                measure_record_card(&rows, state.rollback_save_open.contains(node_id))
+                measure_record_card(
+                    &rows,
+                    state.rollback_save_open.contains(node_id),
+                    width,
+                    theme,
+                    measurer,
+                )
             }
             None => 24.0,
         },

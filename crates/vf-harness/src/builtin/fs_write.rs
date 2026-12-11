@@ -140,8 +140,8 @@ mod safe {
     use std::io::{self, Write};
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::path::{Component, Path};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Component, Path, PathBuf};
 
     use super::{FileImage, FileRollbackImage, Replacement, denied, read};
 
@@ -169,9 +169,62 @@ mod safe {
         CString::new(raw.as_bytes()).map_err(io::Error::other)
     }
 
+    fn directory_id(file: &File) -> io::Result<(u64, u64)> {
+        let meta = file.metadata()?;
+        if !meta.is_dir() {
+            return Err(io::Error::other("expected a directory"));
+        }
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn open_workspace(root: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW_NONBLOCK_CLOEXEC)
+            .open(root)
+    }
+
+    fn open_parent(workspace: File, parent: &Path, create: bool) -> io::Result<File> {
+        let mut dir = workspace;
+        for part in parent.components() {
+            let part = name(part.as_os_str())?;
+            let fd = dir.as_raw_fd();
+            dir = match open(fd, &part, 0) {
+                Err(err) if create && err.kind() == io::ErrorKind::NotFound => {
+                    // SAFETY: The directory and checked basename are live.
+                    let made = status(unsafe { libc::mkdirat(fd, part.as_ptr(), 0o777) });
+                    if let Err(err) = made
+                        && err.kind() != io::ErrorKind::AlreadyExists
+                    {
+                        return Err(err);
+                    }
+                    open(fd, &part, 0)?
+                }
+                result => result?,
+            };
+            directory_id(&dir)?;
+        }
+        Ok(dir)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RenamePhase {
+        Before,
+        After,
+    }
+
+    struct ParentChanged {
+        renamed: bool,
+        error: io::Error,
+    }
+
     pub(crate) struct Target {
         dir: File,
         name: CString,
+        root: PathBuf,
+        parent: PathBuf,
+        workspace_id: (u64, u64),
+        parent_id: (u64, u64),
     }
 
     impl Target {
@@ -201,37 +254,78 @@ mod safe {
             let parent = relative
                 .parent()
                 .ok_or_else(|| io::Error::other("missing parent"))?;
-            let mut dir = OpenOptions::new()
-                .read(true)
-                .custom_flags(NOFOLLOW_NONBLOCK_CLOEXEC)
-                .open(root)?;
-            if !dir.metadata()?.is_dir() {
-                return Err(io::Error::other("workspace must be a directory"));
-            }
-            for part in parent.components() {
-                let part = name(part.as_os_str())?;
-                let fd = dir.as_raw_fd();
-                dir = match open(fd, &part, 0) {
-                    Err(err) if create_parents && err.kind() == io::ErrorKind::NotFound => {
-                        // SAFETY: The directory and checked basename are live.
-                        let made = status(unsafe { libc::mkdirat(fd, part.as_ptr(), 0o777) });
-                        if let Err(err) = made
-                            && err.kind() != io::ErrorKind::AlreadyExists
-                        {
-                            return Err(err);
-                        }
-                        open(fd, &part, 0)?
-                    }
-                    result => result?,
-                };
-                if !dir.metadata()?.is_dir() {
-                    return Err(io::Error::other("expected a directory"));
-                }
-            }
+            let workspace = open_workspace(root)?;
+            let workspace_id = directory_id(&workspace)?;
+            let dir = open_parent(workspace, parent, create_parents)?;
+            let parent_id = directory_id(&dir)?;
             Ok(Self {
                 dir,
                 name: name(file_name)?,
+                root: root.to_owned(),
+                parent: parent.to_owned(),
+                workspace_id,
+                parent_id,
             })
+        }
+
+        fn verify_parent(&self) -> io::Result<()> {
+            let workspace = open_workspace(&self.root)?;
+            if directory_id(&workspace)? != self.workspace_id
+                || directory_id(&open_parent(workspace, &self.parent, false)?)? != self.parent_id
+            {
+                return Err(io::Error::other("directory identity changed"));
+            }
+            Ok(())
+        }
+
+        fn checked_rename(
+            &self,
+            from: &CStr,
+            to: &CStr,
+            mode: Rename,
+            on_rename: &mut impl FnMut(RenamePhase),
+        ) -> Result<io::Result<()>, ParentChanged> {
+            on_rename(RenamePhase::Before);
+            self.verify_parent().map_err(|error| ParentChanged {
+                renamed: false,
+                error,
+            })?;
+            let moved = rename(self.dir.as_raw_fd(), from, to, mode);
+            if moved.is_ok() {
+                on_rename(RenamePhase::After);
+                self.verify_parent().map_err(|error| ParentChanged {
+                    renamed: true,
+                    error,
+                })?;
+            }
+            Ok(moved)
+        }
+
+        fn parent_conflict(
+            &self,
+            error: io::Error,
+            renamed: bool,
+            retained: Option<&CStr>,
+        ) -> Replacement {
+            let (dev, ino) = self.parent_id;
+            let effect = if renamed {
+                format!(
+                    "Rollback may have changed {} in the opened directory.",
+                    self.name.to_string_lossy(),
+                )
+            } else {
+                "Rollback did not rename the target.".to_owned()
+            };
+            let mut message = format!(
+                "Could not verify the parent directory during rollback ({error}). {effect} The opened directory has device {dev} and inode {ino}."
+            );
+            if let Some(retained) = retained {
+                message.push_str(&format!(
+                    " Recovery file {} is in the opened directory.",
+                    retained.to_string_lossy(),
+                ));
+            }
+            Replacement::Conflict(message)
         }
 
         fn file(&self) -> io::Result<Option<File>> {
@@ -253,7 +347,7 @@ mod safe {
             expected: Option<&FileRollbackImage>,
             preserve: impl FnMut(FileImage) -> io::Result<()>,
         ) -> io::Result<Replacement> {
-            self.replace_with(restore, expected, preserve, || {})
+            self.replace_with(restore, expected, preserve, |_| {})
         }
 
         fn replace_with(
@@ -261,7 +355,7 @@ mod safe {
             restore: Option<(&[u8], Option<u32>)>,
             expected: Option<&FileRollbackImage>,
             mut preserve: impl FnMut(FileImage) -> io::Result<()>,
-            mut before_rename: impl FnMut(),
+            mut on_rename: impl FnMut(RenamePhase),
         ) -> io::Result<Replacement> {
             let matches = match (self.image()?, expected) {
                 (Some(image), Some(expected)) => matches_image(&image, expected),
@@ -287,24 +381,40 @@ mod safe {
                 }
             }
 
-            before_rename();
-            let moved = match (staged, expected) {
-                (Some(_), None) => rename(fd, &tmp, &self.name, Rename::Exclusive),
-                (Some(_), Some(_)) => rename(fd, &tmp, &self.name, Rename::Exchange),
-                (None, _) => rename(fd, &self.name, &tmp, Rename::Exclusive),
+            let (from, to, mode) = match (staged, expected) {
+                (Some(_), None) => (&tmp, &self.name, Rename::Exclusive),
+                (Some(_), Some(_)) => (&tmp, &self.name, Rename::Exchange),
+                (None, _) => (&self.name, &tmp, Rename::Exclusive),
+            };
+            let moved = match self.checked_rename(from, to, mode, &mut on_rename) {
+                Ok(moved) => moved,
+                Err(change) => {
+                    let retained = if change.renamed {
+                        expected.is_some()
+                    } else {
+                        staged.is_some() && unlink(fd, &tmp).is_err()
+                    };
+                    return Ok(self.parent_conflict(
+                        change.error,
+                        change.renamed,
+                        retained.then_some(&tmp),
+                    ));
+                }
             };
             if let Err(err) = moved {
                 if staged.is_some() {
                     unlink(fd, &tmp)?;
                 }
                 return match err.kind() {
-                    io::ErrorKind::AlreadyExists => {
-                        Ok(Replacement::Conflict("file appeared during rollback".to_owned()))
-                    }
-                    io::ErrorKind::NotFound => Ok(Replacement::Stale),
-                    _ if atomic_rename_unsupported(&err) => {
-                        Ok(Replacement::Conflict("atomic rename is unavailable on this filesystem".to_owned()))
-                    }
+                    io::ErrorKind::AlreadyExists => Ok(Replacement::Conflict(
+                        "file appeared during rollback".to_owned(),
+                    )),
+                    io::ErrorKind::NotFound => Ok(Replacement::Conflict(
+                        "file disappeared during rollback".to_owned(),
+                    )),
+                    _ if atomic_rename_unsupported(&err) => Ok(Replacement::Conflict(
+                        "atomic rename is unavailable on this filesystem".to_owned(),
+                    )),
                     _ => Err(err),
                 };
             }
@@ -315,8 +425,14 @@ mod safe {
             let settled = (|| {
                 let displaced = read_retained(fd, &tmp)?;
                 if matches_image(&displaced, expected) {
-                    unlink(fd, &tmp)?;
-                    return Ok(Replacement::Applied);
+                    if let Err(error) = self.verify_parent() {
+                        return Ok(self.parent_conflict(error, true, Some(&tmp)));
+                    }
+                    unlink(fd, &tmp).map_err(|err| retained_error(&tmp, err))?;
+                    return Ok(match self.verify_parent() {
+                        Ok(()) => Replacement::Applied,
+                        Err(error) => self.parent_conflict(error, true, None),
+                    });
                 }
                 preserve(displaced).map_err(|err| retained_error(&tmp, err))?;
 
@@ -325,9 +441,17 @@ mod safe {
                         .image()
                         .is_ok_and(|image| matches_restore(image.as_ref(), bytes, mode))
                     {
-                        before_rename();
-                        rename(fd, &tmp, &self.name, Rename::Exchange)
-                            .map_err(|err| retained_error(&tmp, err))?;
+                        match self.checked_rename(
+                            &tmp,
+                            &self.name,
+                            Rename::Exchange,
+                            &mut on_rename,
+                        ) {
+                            Ok(moved) => moved.map_err(|err| retained_error(&tmp, err))?,
+                            Err(change) => {
+                                return Ok(self.parent_conflict(change.error, true, Some(&tmp)));
+                            }
+                        }
                         // Check what the second exchange actually displaced.
                         let swapped_back = read_retained(fd, &tmp)?;
                         let changed = !matches_restore(Some(&swapped_back), bytes, mode);
@@ -339,8 +463,22 @@ mod safe {
                         true
                     }
                 } else {
-                    before_rename();
-                    match rename(fd, &tmp, &self.name, Rename::Exclusive) {
+                    let moved = match self.checked_rename(
+                        &tmp,
+                        &self.name,
+                        Rename::Exclusive,
+                        &mut on_rename,
+                    ) {
+                        Ok(moved) => moved,
+                        Err(change) => {
+                            return Ok(self.parent_conflict(
+                                change.error,
+                                true,
+                                (!change.renamed).then_some(&tmp),
+                            ));
+                        }
+                    };
+                    match moved {
                         Ok(()) => {
                             return Ok(Replacement::Conflict("file changed during rollback".to_owned()));
                         }
@@ -348,7 +486,7 @@ mod safe {
                         Err(err) => return Err(retained_error(&tmp, err)),
                     }
                 };
-                unlink(fd, &tmp)?;
+                unlink(fd, &tmp).map_err(|err| retained_error(&tmp, err))?;
                 let message = if changed_again {
                     "file changed again during rollback"
                 } else {
@@ -450,27 +588,32 @@ mod safe {
                 let expected = target.image().unwrap().map(|image| image.describe());
                 let mut preserved = Vec::new();
                 let step = Cell::new(0);
-                let result = target.replace_with(
-                    restore.map(|bytes| (bytes, Some(0o600))),
-                    expected.as_ref(),
-                    |image| {
-                        preserved.push((image.bytes, image.mode));
-                        Ok(())
-                    },
-                    || {
-                        let edit = match step.get() {
-                            0 => Some((&b"editor version"[..], 0o755)),
-                            1 if second_edit => Some((&b"newer editor version"[..], 0o640)),
-                            _ => None,
-                        };
-                        step.set(step.get() + 1);
-                        if let Some((bytes, mode)) = edit {
-                            fs::write(&editor, bytes).unwrap();
-                            fs::set_permissions(&editor, Permissions::from_mode(mode)).unwrap();
-                            fs::rename(&editor, &path).unwrap();
-                        }
-                    },
-                ).unwrap();
+                let result = target
+                    .replace_with(
+                        restore.map(|bytes| (bytes, Some(0o600))),
+                        expected.as_ref(),
+                        |image| {
+                            preserved.push((image.bytes, image.mode));
+                            Ok(())
+                        },
+                        |phase| {
+                            if phase != RenamePhase::Before {
+                                return;
+                            }
+                            let edit = match step.get() {
+                                0 => Some((&b"editor version"[..], 0o755)),
+                                1 if second_edit => Some((&b"newer editor version"[..], 0o640)),
+                                _ => None,
+                            };
+                            step.set(step.get() + 1);
+                            if let Some((bytes, mode)) = edit {
+                                fs::write(&editor, bytes).unwrap();
+                                fs::set_permissions(&editor, Permissions::from_mode(mode)).unwrap();
+                                fs::rename(&editor, &path).unwrap();
+                            }
+                        },
+                    )
+                    .unwrap();
                 if initial.is_none() {
                     assert!(matches!(result, Replacement::Conflict(_)));
                     assert!(preserved.is_empty());
@@ -496,6 +639,78 @@ mod safe {
         }
 
         #[test]
+        fn rollback_reports_parent_replacement_before_and_after_rename() {
+            for phase in [RenamePhase::Before, RenamePhase::After] {
+                for (initial, restore) in [
+                    (None, Some(&b"rollback"[..])),
+                    (Some(&b"current"[..]), Some(&b"rollback"[..])),
+                    (Some(&b"current"[..]), None),
+                ] {
+                    let workspace = tempfile::tempdir().unwrap();
+                    let root = workspace.path().canonicalize().unwrap();
+                    let parent = root.join("parent");
+                    let moved = root.join("moved");
+                    fs::create_dir(&parent).unwrap();
+                    if let Some(bytes) = initial {
+                        fs::write(parent.join("file"), bytes).unwrap();
+                    }
+                    let target = Target::open(&root, Path::new("parent/file")).unwrap();
+                    let expected = target.image().unwrap().map(|image| image.describe());
+                    let result = target
+                        .replace_with(
+                            restore.map(|bytes| (bytes, None)),
+                            expected.as_ref(),
+                            |_| panic!("parent conflict must leave the displaced entry on disk"),
+                            |point| {
+                                if point == phase {
+                                    fs::rename(&parent, &moved).unwrap();
+                                    fs::create_dir(&parent).unwrap();
+                                    fs::write(parent.join("file"), b"replacement directory")
+                                        .unwrap();
+                                }
+                            },
+                        )
+                        .unwrap();
+                    let Replacement::Conflict(error) = result else {
+                        panic!("parent replacement must report a conflict");
+                    };
+                    assert!(error.contains("parent directory"));
+                    assert_eq!(
+                        fs::read(parent.join("file")).unwrap(),
+                        b"replacement directory"
+                    );
+                    let retained: Vec<_> = fs::read_dir(&moved)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .filter(|path| path.file_name().unwrap() != "file")
+                        .collect();
+                    match phase {
+                        RenamePhase::Before => {
+                            assert!(error.contains("did not rename"));
+                            assert!(retained.is_empty());
+                            assert_eq!(fs::read(moved.join("file")).ok().as_deref(), initial);
+                        }
+                        RenamePhase::After => {
+                            assert!(error.contains("may have changed"));
+                            assert_eq!(fs::read(moved.join("file")).ok().as_deref(), restore);
+                            if let Some(bytes) = initial {
+                                assert_eq!(retained.len(), 1);
+                                assert!(
+                                    error.contains(
+                                        retained[0].file_name().unwrap().to_str().unwrap()
+                                    )
+                                );
+                                assert_eq!(fs::read(&retained[0]).unwrap(), bytes);
+                            } else {
+                                assert!(retained.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn rollback_leaves_displaced_file_when_preservation_fails() {
             let workspace = tempfile::tempdir().unwrap();
             let root = workspace.path().canonicalize().unwrap();
@@ -503,15 +718,20 @@ mod safe {
             fs::write(&path, b"current").unwrap();
             let target = Target::open(&root, Path::new("file")).unwrap();
             let expected = target.image().unwrap().unwrap().describe();
-            let result = target.replace_with(
-                None,
-                Some(&expected),
-                |_| Err(io::Error::other("store failed")),
-                || {
-                    fs::write(root.join("editor.tmp"), b"editor version").unwrap();
-                    fs::rename(root.join("editor.tmp"), &path).unwrap();
-                },
-            ).unwrap();
+            let result = target
+                .replace_with(
+                    None,
+                    Some(&expected),
+                    |_| Err(io::Error::other("store failed")),
+                    |phase| {
+                        if phase != RenamePhase::Before {
+                            return;
+                        }
+                        fs::write(root.join("editor.tmp"), b"editor version").unwrap();
+                        fs::rename(root.join("editor.tmp"), &path).unwrap();
+                    },
+                )
+                .unwrap();
             let Replacement::Conflict(error) = result else {
                 panic!("expected a conflict with the retained file path");
             };

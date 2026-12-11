@@ -495,7 +495,30 @@ impl VfWebApp {
             &env.event,
             vf_harness_proto::events::ServerEvent::DocPatch { scope, .. } if scope == "plugin_trust"
         );
+        let pending_rollback = match &env.event {
+            vf_harness_proto::events::ServerEvent::FileRollbackSettled {
+                session_uid,
+                branch_id,
+                node_id,
+                ..
+            } if self
+                .state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.uid == *session_uid)
+                && self.state.active_branch_id() == Some(branch_id.as_str())
+                && self.undo_toast.as_ref().is_some_and(|toast| {
+                    toast.action == "rollback:focus_record" && toast.payload == node_id.to_string()
+                }) =>
+            {
+                Some(*node_id)
+            }
+            _ => None,
+        };
         self.state.apply_server_event(env);
+        if let Some(node_id) = pending_rollback {
+            self.show_rollback_receipt(node_id);
+        }
         if let Some((_, _, ref mut ts)) = self.state.reload_success
             && *ts == 0
         {
@@ -4527,19 +4550,6 @@ impl VfWebApp {
         }
         let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
         if ok && let Ok(result) = serde_json::from_value::<FileRollbackResult>(parsed.clone()) {
-            let n = result
-                .outcomes
-                .iter()
-                .filter(|o| {
-                    matches!(
-                        o.outcome,
-                        FileRollbackOutcome::Pending
-                            | FileRollbackOutcome::Restored
-                            | FileRollbackOutcome::Deleted
-                            | FileRollbackOutcome::Recreated
-                    )
-                })
-                .count();
             self.state
                 .apply_rollback_outcomes(result.record_node_id, &result.outcomes);
             if let Some(d) = self.rollback.as_mut() {
@@ -4547,25 +4557,7 @@ impl VfWebApp {
             }
             self.close_rollback();
             self.transcript_scroll.follow_tail = true;
-            if n == 0 {
-                self.undo_toast = None;
-                self.state.toast = Some(ToastMessage {
-                    text: "No file was rolled back. The files changed during review.".to_owned(),
-                    tone: Tone::Warning,
-                });
-                return;
-            }
-            self.undo_toast = Some(UndoToast {
-                text: format!(
-                    "{n} {} rolled back. Undo in the transcript.",
-                    if n == 1 { "file" } else { "files" }
-                ),
-                action_label: "Undo".to_owned(),
-                action: "rollback:undo".to_owned(),
-                payload: result.record_node_id.to_string(),
-                until_ms: self.now_ms.saturating_add(6000),
-                tone: Tone::Success,
-            });
+            self.show_rollback_receipt(result.record_node_id);
             return;
         }
         let code = parsed
@@ -4582,6 +4574,55 @@ impl VfWebApp {
             d.phase = RollbackPhase::Refused { code, message };
             d.focus = RollbackFocus::Approve;
         }
+    }
+
+    fn show_rollback_receipt(&mut self, node_id: i64) {
+        let Some(rows) = self.state.rollback_rows.get(&node_id) else {
+            return;
+        };
+        use FileRollbackOutcome::*;
+        let (text, label, action, tone) = if rows.iter().any(|row| row.outcome == Some(Pending)) {
+            (
+                "Rolling back files".to_owned(),
+                "View",
+                "rollback:focus_record",
+                Tone::Default,
+            )
+        } else if rows
+            .iter()
+            .any(|row| matches!(row.outcome, Some(Stale | Failed)))
+        {
+            (
+                "Review rollback results".to_owned(),
+                "View",
+                "rollback:focus_record",
+                Tone::Warning,
+            )
+        } else {
+            let restored = rows
+                .iter()
+                .filter(|row| matches!(row.outcome, Some(Restored | Deleted | Recreated)))
+                .count();
+            if restored == 0 {
+                self.undo_toast = None;
+                return;
+            }
+            let files = if restored == 1 { "file" } else { "files" };
+            (
+                format!("{restored} {files} rolled back"),
+                "Undo",
+                "rollback:undo",
+                Tone::Success,
+            )
+        };
+        self.undo_toast = Some(UndoToast {
+            text,
+            action_label: label.to_owned(),
+            action: action.to_owned(),
+            payload: node_id.to_string(),
+            until_ms: self.now_ms.saturating_add(6000),
+            tone,
+        });
     }
 
     /// Loads the read only snapshot of the compared branch and folds the shared prefix.
@@ -7735,6 +7776,10 @@ mod tests {
         );
         assert!(app.rollback.is_none());
         assert_eq!(app.focused_node_id, Some(4));
+        assert_eq!(
+            app.undo_toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("Rolling back files")
+        );
         app.ingest_server_event(ServerEventEnvelope {
             seq: 10,
             event: vf_harness_proto::events::ServerEvent::FileRollbackSettled {
@@ -7758,6 +7803,10 @@ mod tests {
             Some(vf_harness_proto::rollback::FileRollbackOutcome::Restored)
         );
         assert_eq!(row.and_then(|r| r.saved_blob_hash), Some("bb".to_owned()));
+        assert_eq!(
+            app.undo_toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("1 file rolled back")
+        );
     }
 
     #[test]

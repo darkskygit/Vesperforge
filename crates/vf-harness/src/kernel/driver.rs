@@ -351,7 +351,11 @@ async fn run_tool(
         .then(|| tool.file_write_target(&args, &ctx))
         .flatten();
     let write_gate = match &target {
-        Some(target) => Some(kernel.lock_file_write(&start.workspace, target).await?),
+        Some(target) => Some(tokio::select! {
+            biased;
+            () = cancelled(&mut cancel) => return Ok(false),
+            guard = kernel.lock_tool_write(&start.workspace, target, call_node) => guard?,
+        }),
         None => None,
     };
     if *cancel.borrow() {
@@ -458,7 +462,11 @@ async fn run_tool(
         return Ok(true);
     }
     let _write_gate = if class == ExecClass::FsWrite {
-        Some(kernel.lock_file_write(&start.workspace, &valid.target).await?)
+        Some(tokio::select! {
+            biased;
+            () = cancelled(&mut cancel) => return Ok(false),
+            guard = kernel.lock_tool_write(&start.workspace, &valid.target, call_node) => guard?,
+        })
     } else {
         None
     };

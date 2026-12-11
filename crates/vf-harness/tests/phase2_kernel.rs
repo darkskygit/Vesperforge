@@ -3,8 +3,8 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -76,6 +76,7 @@ impl Model for Script {
 
 struct ControlledWrite {
     spec: ToolSpec,
+    path: &'static str,
     bytes: &'static [u8],
     targeted: Notify,
     wrote: Notify,
@@ -84,7 +85,7 @@ struct ControlledWrite {
 }
 
 impl ControlledWrite {
-    fn new(bytes: &'static [u8], pause: bool) -> Self {
+    fn new(path: &'static str, bytes: &'static [u8], pause: bool) -> Self {
         Self {
             spec: ToolSpec {
                 name: "write".to_owned(),
@@ -92,6 +93,7 @@ impl ControlledWrite {
                 parameters: json!({"type": "object"}),
                 class: ExecClass::FsWrite,
             },
+            path,
             bytes,
             targeted: Notify::new(),
             wrote: Notify::new(),
@@ -108,13 +110,13 @@ impl Tool for ControlledWrite {
 
     fn file_write_target(&self, _: &serde_json::Value, ctx: &ToolCtx) -> Option<PathBuf> {
         self.targeted.notify_one();
-        Some(ctx.workspace.join("tracked.txt"))
+        Some(ctx.workspace.join(self.path))
     }
 
     fn call<'a>(&'a self, _: serde_json::Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             self.called.store(true, Ordering::Relaxed);
-            let path = ctx.workspace.join("tracked.txt");
+            let path = ctx.workspace.join(self.path);
             fs::write(&path, self.bytes).unwrap();
             self.wrote.notify_one();
             if let Some(release) = &self.release {
@@ -127,44 +129,88 @@ impl Tool for ControlledWrite {
 
 #[tokio::test]
 async fn independent_kernels_serialize_file_write_images() {
+    assert_file_write_images("", "tracked.txt", "", "tracked.txt", false).await;
+}
+
+#[tokio::test]
+async fn nested_workspaces_serialize_write_images_and_default_rollback() {
+    assert_file_write_images("", "sub/shared.txt", "sub", "shared.txt", false).await;
+}
+
+#[tokio::test]
+async fn hard_links_serialize_write_images_and_default_rollback() {
+    assert_file_write_images("", "a.txt", "", "b.txt", true).await;
+}
+
+fn start_controlled_writer(data: &Path, writer: Arc<ControlledWrite>) -> SessionKernel {
+    let mut contributions = builtin::core_contributions(PermissionMode::FullAccess);
+    contributions
+        .retain(|item| !matches!(&item.item, Item::Tool(tool) if tool.spec().name == "write"));
+    contributions.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: "fixture".to_owned(),
+        order: 0,
+        item: Item::Tool(writer),
+    });
+    SessionKernel::start(KernelConfig {
+        data_dir: data.to_owned(),
+        model: Arc::new(Script),
+        registry: Arc::new(Registry::new(contributions)),
+    })
+    .unwrap()
+}
+
+async fn assert_file_write_images(
+    first_root: &str,
+    first_path: &'static str,
+    second_root: &str,
+    second_path: &'static str,
+    hard_link: bool,
+) {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().canonicalize().unwrap().join("workspace");
-    fs::create_dir(&root).unwrap();
-    fs::write(root.join("tracked.txt"), b"original").unwrap();
-    let start = |writer: Arc<ControlledWrite>| {
-        let mut contributions = builtin::core_contributions(PermissionMode::FullAccess);
-        contributions.retain(|item| !matches!(&item.item, Item::Tool(tool) if tool.spec().name == "write"));
-        contributions.push(Contribution {
-            origin: Origin::Core,
-            plugin_id: "fixture".to_owned(),
-            order: 0,
-            item: Item::Tool(writer),
-        });
-        SessionKernel::start(KernelConfig {
-            data_dir: data.path().to_owned(),
-            model: Arc::new(Script),
-            registry: Arc::new(Registry::new(contributions)),
-        }).unwrap()
-    };
-    let first = Arc::new(ControlledWrite::new(b"first write", true));
-    let second = Arc::new(ControlledWrite::new(b"second write", false));
-    let a = start(first.clone());
-    let b = start(second.clone());
+    let first_root = root.join(first_root);
+    let second_root = root.join(second_root);
+    let first_file = first_root.join(first_path);
+    let second_file = second_root.join(second_path);
+    fs::create_dir_all(first_file.parent().unwrap()).unwrap();
+    fs::create_dir_all(second_file.parent().unwrap()).unwrap();
+    fs::write(&first_file, b"original").unwrap();
+    if hard_link {
+        fs::hard_link(&first_file, &second_file).unwrap();
+    }
+    let first = Arc::new(ControlledWrite::new(first_path, b"first write", true));
+    let second = Arc::new(ControlledWrite::new(second_path, b"second write", false));
+    let a = start_controlled_writer(data.path(), first.clone());
+    let b = start_controlled_writer(data.path(), second.clone());
     assert_ne!(a.owner(), b.owner());
-    let a_addr = a.open(root.clone(), HostInjection::default()).await.unwrap();
-    let b_addr = b.open(root.clone(), HostInjection::default()).await.unwrap();
+    let a_addr = a.open(first_root, HostInjection::default()).await.unwrap();
+    let b_addr = b.open(second_root, HostInjection::default()).await.unwrap();
     let mut a_events = a.subscribe(&a_addr, Cursor::Live).unwrap();
     let mut b_events = b.subscribe(&b_addr, Cursor::Live).unwrap();
-    a.dispatch(prompt(&a_addr, "a", "write tracked.txt")).await.unwrap();
+    a.dispatch(prompt(&a_addr, "a", &format!("write {first_path}")))
+        .await
+        .unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         first.wrote.notified().await;
         let lock_dir = data.path().join("file-locks");
-        let lock = fs::read_dir(lock_dir).unwrap().next().unwrap().unwrap();
-        let file = fs::OpenOptions::new().write(true).open(lock.path()).unwrap();
-        assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        let meta = fs::symlink_metadata(&second_file).unwrap();
+        let mut path_key = b"path:".to_vec();
+        path_key.extend_from_slice(first_file.as_os_str().as_encoded_bytes());
+        let inode_key = format!("inode:{}:{}", meta.dev(), meta.ino());
+        for key in [&path_key[..], inode_key.as_bytes()] {
+            let hash = assetpack::Hash32::sha3_256(key).to_hex();
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(lock_dir.join(format!("{hash}.lock")))
+                .unwrap();
+            assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        }
 
-        b.dispatch(prompt(&b_addr, "b", "write tracked.txt")).await.unwrap();
+        b.dispatch(prompt(&b_addr, "b", &format!("write {second_path}")))
+            .await
+            .unwrap();
         second.targeted.notified().await;
         let blocked = !second.called.load(Ordering::Relaxed);
         first.release.as_ref().unwrap().notify_one();
@@ -179,24 +225,154 @@ async fn independent_kernels_serialize_file_write_images() {
             }
         }
     }).await.unwrap();
-    assert_eq!(fs::read(root.join("tracked.txt")).unwrap(), b"second write");
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(fs::read(&first_file).unwrap(), b"second write");
+    assert_eq!(fs::read(&second_file).unwrap(), b"second write");
 
     let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
-    for (addr, expected_before, expected_after) in [
-        (&a_addr, &b"original"[..], &b"first write"[..]),
-        (&b_addr, &b"first write"[..], &b"second write"[..]),
+    for (addr, path, expected_before, expected_after) in [
+        (&a_addr, first_path, &b"original"[..], &b"first write"[..]),
+        (
+            &b_addr,
+            second_path,
+            &b"first write"[..],
+            &b"second write"[..],
+        ),
     ] {
         let (before, after): (String, String) = conn.query_row(
             "SELECT f.before_blob_hash, f.after_blob_hash FROM fs_write_file f
              JOIN node n ON n.id = f.call_node_id JOIN session s ON s.id = n.session_id
-             WHERE s.uid = ?1 AND f.file_path = 'tracked.txt'",
-            [&addr.session],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
+             WHERE s.uid = ?1 AND f.file_path = ?2",
+                params![addr.session, path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(a.blobs().get(&before).unwrap().unwrap().0, expected_before);
         assert_eq!(a.blobs().get(&after).unwrap().unwrap().0, expected_after);
     }
+
+    for (kernel, addr, path, status, choice, outcome) in [
+        (
+            &a,
+            &a_addr,
+            first_path,
+            FileRollbackStatus::Conflict,
+            FileRollbackChoice::KeepCurrent,
+            FileRollbackOutcome::Kept,
+        ),
+        (
+            &b,
+            &b_addr,
+            second_path,
+            FileRollbackStatus::Clean,
+            FileRollbackChoice::RestoreBefore,
+            FileRollbackOutcome::Restored,
+        ),
+    ] {
+        let tip = kernel.snapshot(addr).unwrap().head.unwrap();
+        let plan = kernel
+            .rollback_preflight(addr, FileRollbackPreflight { anchor: None, tip })
+            .unwrap();
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].path, path);
+        assert_eq!(plan.files[0].status, status);
+        assert_eq!(plan.files[0].default_choice, Some(choice));
+        let selected = [path];
+        let restore = if choice == FileRollbackChoice::RestoreBefore {
+            selected.as_slice()
+        } else {
+            &[]
+        };
+        let ack = kernel
+            .dispatch(apply(addr, &plan, "rollback", restore))
+            .await
+            .unwrap();
+        let mut events = kernel
+            .subscribe(addr, Cursor::After(ack.seq.unwrap()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events
+                    .next()
+                    .await
+                    .expect("rollback stream closed before settlement");
+                if let ServerEvent::FileRollbackSettled {
+                    node_id, outcomes, ..
+                } = event.ev
+                    && Some(node_id) == ack.node
+                {
+                    assert_eq!(outcomes.len(), 1);
+                    assert_eq!(outcomes[0].outcome, outcome);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(fs::read(&second_file).unwrap(), b"first write");
+    // Rollback replaces the selected name atomically. A different hard link keeps its bytes.
+    let first_bytes: &[u8] = if hard_link {
+        b"second write"
+    } else {
+        b"first write"
+    };
+    assert_eq!(fs::read(&first_file).unwrap(), first_bytes);
+}
+
+#[tokio::test]
+async fn rollback_preflight_blocks_an_active_hard_link_write_across_workspaces() {
+    let owner = Fixture::new().await;
+    let tracked = owner.root.join("file");
+    fs::write(&tracked, "agent").unwrap();
+    owner.seed_call(&[("file", Some("before"), Some("agent"))]);
+    let sibling = owner.data.path().canonicalize().unwrap().join("sibling");
+    fs::create_dir(&sibling).unwrap();
+    fs::hard_link(&tracked, sibling.join("alias")).unwrap();
+    let writer = Arc::new(ControlledWrite::new("alias", b"other", true));
+    let kernel = start_controlled_writer(owner.data.path(), writer.clone());
+    let addr = kernel
+        .open(sibling, HostInjection::default())
+        .await
+        .unwrap();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let plan = owner.preflight();
+    assert_eq!(plan.files[0].status, FileRollbackStatus::Clean);
+    kernel
+        .dispatch(prompt(&addr, "write", "write alias"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), writer.wrote.notified())
+        .await
+        .unwrap();
+
+    let blocked = owner.preflight().blocked;
+    let apply_result = owner
+        .kernel
+        .dispatch(apply(&owner.addr, &plan, "rollback", &["file"]))
+        .await;
+    writer.release.as_ref().unwrap().notify_one();
+    assert_eq!(blocked, Some(FileRollbackBlocked::RunActive));
+    assert_eq!(apply_result.unwrap_err().code(), "run_active");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.next().await {
+            if matches!(
+                event.ev,
+                ServerEvent::RunState {
+                    phase: RunPhase::Done,
+                    ..
+                }
+            ) {
+                return;
+            }
+        }
+        panic!("run ended without a receipt");
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        owner.preflight().files[0].status,
+        FileRollbackStatus::Conflict
+    );
 }
 
 struct Fixture {
@@ -921,8 +1097,10 @@ async fn workspace_run_and_rollback_intents_exclude_each_other_and_recover_dead_
     let f = Fixture::new().await;
     fs::write(f.root.join("file"), "agent").unwrap();
     let call = f.seed_call(&[("file", Some("old"), Some("agent"))]);
+    let child = f.root.join("child");
+    fs::create_dir(&child).unwrap();
     let alias = f.data.path().join("alias");
-    symlink(&f.root, &alias).unwrap();
+    symlink(&child, &alias).unwrap();
     let other = f
         .kernel
         .open(alias, HostInjection::default())

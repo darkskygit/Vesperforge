@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS exec (
     final_args_json TEXT,
     approval_fp     TEXT,
     file_path       TEXT,
+    write_target    TEXT,
+    write_inode     TEXT,
     before_recipe   BLOB,
     after_recipe    BLOB,
     receipt_recipe  BLOB
@@ -283,6 +285,12 @@ pub fn ensure_schema(conn: &mut Connection) -> Result<(), KernelError> {
                 )?;
             }
             tx.execute_batch(SCHEMA)?;
+            if !has_column(tx, "exec", "write_target")? {
+                tx.execute_batch(
+                    "ALTER TABLE exec ADD COLUMN write_target TEXT;
+                     ALTER TABLE exec ADD COLUMN write_inode TEXT;",
+                )?;
+            }
             if !has_column(tx, "file_rollback_file", "replaced_mode")? {
                 tx.execute_batch(
                     "ALTER TABLE file_rollback_file ADD COLUMN replaced_mode INTEGER;

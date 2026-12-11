@@ -1979,6 +1979,10 @@ impl ClientState {
                 FileRollbackFileState::Done
             };
             if let Some(row) = rows.iter_mut().find(|r| r.path == entry.path) {
+                // The settlement event can arrive before the command response.
+                if state == FileRollbackFileState::Intent && row.state != state {
+                    continue;
+                }
                 row.state = state;
                 row.outcome = Some(entry.outcome);
                 if entry.saved_blob_hash.is_some() {

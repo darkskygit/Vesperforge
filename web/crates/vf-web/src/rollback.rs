@@ -2392,7 +2392,10 @@ pub fn outcome_word(
                 FileRollbackOutcome::Recreated => ("recreated".to_owned(), "card-foreground"),
                 FileRollbackOutcome::Kept => ("kept".to_owned(), "muted-foreground"),
                 FileRollbackOutcome::Stale => (
-                    "changed during review, not touched".to_owned(),
+                    match r.error.as_deref().filter(|error| !error.trim().is_empty()) {
+                        Some(error) => format!("Write conflict. {error}"),
+                        None => "changed during review, not touched".to_owned(),
+                    },
                     "status-warning",
                 ),
                 FileRollbackOutcome::Failed => (
@@ -2419,9 +2422,16 @@ pub struct RecordRow {
     pub change: FileRollbackChange,
     pub word: String,
     pub color: &'static str,
-    pub saved_blob_hash: Option<String>,
     pub restored: bool,
     pub partial: bool,
+    versions: Vec<SavedVersion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SavedVersion {
+    hash: String,
+    label: String,
+    download_path: String,
 }
 
 /// Rows of a record card from its immutable meta and the projected file rows.
@@ -2432,14 +2442,33 @@ pub fn record_rows(meta: &FileRollbackMeta, rows: &[FileRollbackFileRow]) -> Vec
             let row = rows.iter().find(|r| r.path == f.path);
             let (word, color) = outcome_word(row, f.choice);
             let outcome = row.and_then(|r| r.outcome);
+            let mut versions = Vec::new();
+            if let Some(hash) = row
+                .and_then(|r| r.saved_blob_hash.as_ref())
+                .or(f.saved_blob_hash.as_ref())
+            {
+                versions.push(SavedVersion {
+                    hash: hash.clone(),
+                    label: "Before rollback".to_owned(),
+                    download_path: f.path.clone(),
+                });
+            }
+            if let Some(row) = row {
+                for (index, image) in row.preserved.iter().enumerate() {
+                    let version = index + 1;
+                    versions.push(SavedVersion {
+                        hash: image.hash.clone(),
+                        label: format!("Displaced version {version}"),
+                        download_path: format!("{}.displaced-{version}", f.path),
+                    });
+                }
+            }
             RecordRow {
                 path: f.path.clone(),
                 change: f.change,
                 word,
                 color,
-                saved_blob_hash: row
-                    .and_then(|r| r.saved_blob_hash.clone())
-                    .or_else(|| f.saved_blob_hash.clone()),
+                versions,
                 restored: matches!(
                     outcome,
                     Some(
@@ -2451,17 +2480,108 @@ pub fn record_rows(meta: &FileRollbackMeta, rows: &[FileRollbackFileRow]) -> Vec
                 partial: matches!(
                     outcome,
                     Some(FileRollbackOutcome::Stale | FileRollbackOutcome::Failed)
-                ),
+                ) || row.is_some_and(|row| row.state == FileRollbackFileState::Unknown),
             }
         })
         .collect()
 }
 
+const RECORD_SAVE: &str = "Save replaced version as";
+const RECORD_UNDO: &str = "Undo rollback";
+const RECORD_FILE_H: f32 = 20.0;
+const RECORD_ACTION_H: f32 = 28.0;
+const RECORD_VERSION_H: f32 = 40.0;
+
+struct RecordLayout {
+    body_width: f32,
+    file_details: Vec<Vec<String>>,
+    files_height: f32,
+    save_width: Option<f32>,
+    undo_width: Option<f32>,
+    wrap_actions: bool,
+}
+
+impl RecordLayout {
+    fn new(
+        rows: &[RecordRow],
+        width: f32,
+        u: f32,
+        sm: TypeMetrics,
+        measurer: &dyn TextMeasurer,
+    ) -> Self {
+        let body_width = (width - 6.0 * u).max(1.0);
+        let file_details: Vec<_> = if width < 550.0 || rows.iter().any(|row| row.partial) {
+            rows.iter()
+                .map(|row| {
+                    measurer.wrap_lines(&row.word, (body_width - 16.0).max(1.0), sm.size, false)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let files_height = if file_details.is_empty() {
+            rows.len().div_ceil(2) as f32 * RECORD_FILE_H
+        } else {
+            file_details
+                .iter()
+                .map(|lines| RECORD_FILE_H + lines.len() as f32 * sm.line_height + u)
+                .sum()
+        };
+        let save_width = rows
+            .iter()
+            .any(|r| !r.versions.is_empty())
+            .then(|| button_width(measurer, RECORD_SAVE, sm, u).min(body_width));
+        let undo_width = rows
+            .iter()
+            .any(|r| r.restored)
+            .then(|| button_width(measurer, RECORD_UNDO, sm, u).min(body_width));
+        let wrap_actions = save_width
+            .zip(undo_width)
+            .is_some_and(|(save, undo)| save + undo + 2.0 * u > body_width);
+        Self {
+            body_width,
+            file_details,
+            files_height,
+            save_width,
+            undo_width,
+            wrap_actions,
+        }
+    }
+
+    fn actions_height(&self) -> f32 {
+        if self.wrap_actions {
+            2.0 * RECORD_ACTION_H
+        } else if self.save_width.is_some() || self.undo_width.is_some() {
+            RECORD_ACTION_H
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Height of a record card.
-pub fn measure_record_card(rows: &[RecordRow], save_open: bool) -> f32 {
-    let row_lines = rows.len().div_ceil(2) as f32;
-    let saves = rows.iter().filter(|r| r.saved_blob_hash.is_some()).count() as f32;
-    32.0 + 22.0 + row_lines * 20.0 + 8.0 + 28.0 + if save_open { saves * 22.0 } else { 0.0 } + 8.0
+pub fn measure_record_card(
+    rows: &[RecordRow],
+    save_open: bool,
+    width: f32,
+    theme: &ThemeTokenStore,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    let geom = theme.geometry();
+    let sm = type_metrics(geom.text_base, TypeStep::Sm);
+    let layout = RecordLayout::new(rows, width, geom.space_unit, sm, measurer);
+    let saves = if save_open {
+        rows.iter().map(|r| r.versions.len()).sum::<usize>() as f32 * RECORD_VERSION_H
+    } else {
+        0.0
+    };
+    32.0 + geom.space_unit
+        + 22.0
+        + layout.files_height
+        + 8.0
+        + layout.actions_height()
+        + saves
+        + 8.0
 }
 
 /// Renders the `file_rollback` record card in the transcript.
@@ -2542,29 +2662,39 @@ pub fn render_record_card(
         1.0,
     );
 
+    let layout = RecordLayout::new(rows, bounds.w, u, sm, measurer);
+    let body_x = bounds.x + 3.0 * u;
     let mut y = bounds.y + 32.0 + u;
     let restored = rows.iter().filter(|r| r.restored).count();
     let kept = rows.iter().filter(|r| r.word == "kept").count();
-    let failed = rows.iter().filter(|r| r.partial).count();
+    let needs_review = rows.iter().filter(|r| r.partial).count();
     let mut counts = format!("Restored {restored}   Kept {kept}");
-    if failed > 0 {
-        counts.push_str(&format!("   Not touched {failed}"));
+    if needs_review > 0 {
+        counts.push_str(&format!("   Needs review {needs_review}"));
     }
     label(
         scene,
-        bounds.x + 3.0 * u,
+        body_x,
         y,
         counts,
         c("muted-foreground"),
         sm,
         FontWeight::Regular,
-        bounds.w,
+        layout.body_width,
     );
     y += 22.0;
-    let col_w = ((bounds.w - 6.0 * u) * 0.5).max(80.0);
+    let col_w = layout.body_width * 0.5;
     for (i, r) in rows.iter().enumerate() {
-        let x = bounds.x + 3.0 * u + (i % 2) as f32 * col_w;
-        let ry = y + (i / 2) as f32 * 20.0;
+        let detail = layout.file_details.get(i);
+        let (x, ry, path_width) = if detail.is_some() {
+            (body_x, y, (layout.body_width - 16.0).max(1.0))
+        } else {
+            (
+                body_x + (i % 2) as f32 * col_w,
+                y + (i / 2) as f32 * RECORD_FILE_H,
+                col_w * 0.5,
+            )
+        };
         mono_label(
             scene,
             x,
@@ -2575,65 +2705,79 @@ pub fn render_record_card(
             FontWeight::Semibold,
             12.0,
         );
-        let pw = (col_w * 0.5).max(60.0);
         mono_label(
             scene,
             x + 16.0,
             ry,
-            truncate_middle(&r.path, 28),
+            &r.path,
             c("card-foreground"),
             sm,
             FontWeight::Regular,
-            pw,
+            path_width,
         );
-        label(
-            scene,
-            x + 16.0 + pw + u,
-            ry,
-            r.word.clone(),
-            c(r.color),
-            sm,
-            FontWeight::Regular,
-            col_w - pw - 20.0 - u,
-        );
+        if let Some(lines) = detail {
+            y += RECORD_FILE_H;
+            for line in lines {
+                label(
+                    scene,
+                    x + 16.0,
+                    y,
+                    line,
+                    c(r.color),
+                    sm,
+                    FontWeight::Regular,
+                    path_width,
+                );
+                y += sm.line_height;
+            }
+            y += u;
+        } else {
+            label(
+                scene,
+                x + 16.0 + path_width + u,
+                ry,
+                &r.word,
+                c(r.color),
+                sm,
+                FontWeight::Regular,
+                (col_w - path_width - 20.0 - u).max(1.0),
+            );
+        }
     }
-    y += rows.len().div_ceil(2) as f32 * 20.0 + 8.0;
+    y = bounds.y + 32.0 + u + 22.0 + layout.files_height + 8.0;
 
-    let mut bx = bounds.x + bounds.w - 3.0 * u;
-    let saves: Vec<&RecordRow> = rows
-        .iter()
-        .filter(|r| r.saved_blob_hash.is_some())
-        .collect();
-    if !saves.is_empty() {
-        let t = "Save replaced version as";
-        let w = button_width(measurer, t, sm, u);
-        bx -= w;
-        let r = Rect::new(bx, y, w, 24.0);
+    let right = body_x + layout.body_width;
+    if let Some(w) = layout.save_width {
+        let r = Rect::new(right - w, y, w, 24.0);
         button(
             scene,
             theme,
             mode,
             r,
-            t,
+            RECORD_SAVE,
             sm,
             ButtonKind::Ghost,
             false,
             false,
         );
         hit(scene, r, "rollback:save_menu", node_id.to_string());
-        bx -= 2.0 * u;
     }
-    if restored > 0 {
-        let t = "Undo rollback";
-        let w = button_width(measurer, t, sm, u);
-        bx -= w;
-        let r = Rect::new(bx, y, w, 24.0);
+    if let Some(w) = layout.undo_width {
+        let (x, y) = if layout.wrap_actions {
+            (right - w, y + RECORD_ACTION_H)
+        } else {
+            (
+                right - w - layout.save_width.map_or(0.0, |width| width + 2.0 * u),
+                y,
+            )
+        };
+        let r = Rect::new(x, y, w, 24.0);
         button(
             scene,
             theme,
             mode,
             r,
-            t,
+            RECORD_UNDO,
             sm,
             ButtonKind::Secondary,
             false,
@@ -2641,39 +2785,51 @@ pub fn render_record_card(
         );
         hit(scene, r, "rollback:undo", node_id.to_string());
     }
-    y += 28.0;
+    y += layout.actions_height();
     if save_open {
-        for r in saves {
-            let row = Rect::new(bounds.x + 3.0 * u, y, bounds.w - 6.0 * u, 22.0);
-            mono_label(
-                scene,
-                row.x,
-                row.y + 2.0,
-                r.path.clone(),
-                c("card-foreground"),
-                sm,
-                FontWeight::Regular,
-                row.w - 64.0,
-            );
-            label(
-                scene,
-                row.x + row.w - 56.0,
-                row.y + 2.0,
-                "Download",
-                c("primary"),
-                sm,
-                FontWeight::Medium,
-                56.0,
-            );
-            if let Some(hash) = &r.saved_blob_hash {
+        let download = "Download";
+        let download_width = measurer.measure_width(download, sm.size, false) + 4.0;
+        for r in rows {
+            for version in &r.versions {
+                let row = Rect::new(body_x, y, layout.body_width, RECORD_VERSION_H);
+                mono_label(
+                    scene,
+                    row.x,
+                    row.y + 2.0,
+                    &r.path,
+                    c("card-foreground"),
+                    sm,
+                    FontWeight::Regular,
+                    row.w,
+                );
+                label(
+                    scene,
+                    row.x,
+                    row.y + 20.0,
+                    format!("{} ({})", version.label, short_hash(&version.hash, 8)),
+                    c("muted-foreground"),
+                    xs,
+                    FontWeight::Regular,
+                    (row.w - download_width - u).max(1.0),
+                );
+                label(
+                    scene,
+                    right - download_width,
+                    row.y + 18.0,
+                    download,
+                    c("primary"),
+                    sm,
+                    FontWeight::Medium,
+                    download_width,
+                );
                 hit(
                     scene,
                     row,
                     "rollback:save_blob",
-                    format!("{hash}|{}", r.path),
+                    format!("{}|{}", version.hash, version.download_path),
                 );
+                y += RECORD_VERSION_H;
             }
-            y += 22.0;
         }
     }
 }
@@ -2927,11 +3083,140 @@ mod tests {
             ]
         );
         assert_eq!(
-            out.first().and_then(|r| r.saved_blob_hash.clone()),
-            Some("ab12".to_owned())
+            out.first()
+                .and_then(|r| r.versions.first())
+                .map(|v| v.hash.as_str()),
+            Some("ab12")
         );
         assert!(out.iter().any(|r| r.partial));
-        assert!(measure_record_card(&out, true) > measure_record_card(&out, false));
+        let theme = ThemeTokenStore::from_embedded();
+        let measurer = vf_gpui::text::CachedTextMeasurer::new();
+        assert!(
+            measure_record_card(&out, true, 600.0, &theme, &measurer)
+                > measure_record_card(&out, false, 600.0, &theme, &measurer)
+        );
+    }
+
+    fn stale_record(
+        mut row: serde_json::Value,
+        width: f32,
+        save_open: bool,
+    ) -> vf_gpui::scene::SceneFrame {
+        let Some(fields) = row.as_object_mut() else {
+            panic!("rollback fixture must be an object");
+        };
+        fields.insert("node_id".to_owned(), json!(900));
+        fields.insert("path".to_owned(), json!("src/net.rs"));
+        fields.insert("state".to_owned(), json!("done"));
+        fields.insert("outcome".to_owned(), json!("stale"));
+        let row = must(serde_json::from_value(row));
+        let meta: FileRollbackMeta = must(serde_json::from_value(json!({
+            "range": {"anchor_node_id": 812, "tip_node_id": 845, "steps": 6, "first_step": 3},
+            "plan_fp": "c2d4",
+            "files": [
+                {"path": "src/net.rs", "change": "modified", "choice": "restore_before"}
+            ]
+        })));
+        let rows = record_rows(&meta, &[row]);
+        let theme = ThemeTokenStore::from_embedded();
+        let measurer = vf_gpui::text::CachedTextMeasurer::new();
+        let height = measure_record_card(&rows, save_open, width, &theme, &measurer);
+        let mut scene = SceneBuilder::new(width, height, 2.0);
+        render_record_card(
+            900,
+            &meta,
+            &rows,
+            "10:15",
+            false,
+            save_open,
+            Rect::new(0.0, 0.0, width, height),
+            &theme,
+            ThemeMode::Light,
+            &measurer,
+            &mut scene,
+        );
+        scene.finish()
+    }
+
+    fn scene_text(scene: &vf_gpui::scene::SceneFrame) -> String {
+        scene
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn record_card_reports_precheck_stale_as_untouched() {
+        let card = stale_record(json!({}), 320.0, true);
+        let text = scene_text(&card);
+        assert!(text.contains("changed during review, not touched"));
+        assert!(!text.contains("Write conflict"));
+        assert!(
+            card.hit_regions
+                .iter()
+                .all(|hit| hit.action != "rollback:save_blob")
+        );
+    }
+
+    #[test]
+    fn record_card_shows_write_conflict_and_links_every_preserved_version() {
+        let error = "File changed during rollback. File retained as .vf-rollback-0123456789abcdef.";
+        let settled = must(serde_json::from_value(json!({
+            "path": "src/net.rs",
+            "outcome": "stale",
+            "error": error,
+            "saved_blob_hash": "01234567aaaa",
+            "preserved": [
+                {"hash": "00000001bbbb", "bytes": 100, "lines": 2},
+                {"hash": "00000002cccc", "bytes": 200, "lines": 4}
+            ]
+        })));
+        let pending = must(serde_json::from_value(json!({
+            "path": "src/net.rs",
+            "outcome": "pending",
+            "saved_blob_hash": "01234567aaaa"
+        })));
+        let mut state = ClientState::new(false);
+        state.apply_rollback_outcomes(900, &[settled]);
+        state.apply_rollback_outcomes(900, &[pending]);
+        let Some(row) = state.rollback_rows.get(&900).and_then(|rows| rows.first()) else {
+            panic!("missing rollback row");
+        };
+        assert_eq!(row.outcome, Some(FileRollbackOutcome::Stale));
+        assert_eq!(row.error.as_deref(), Some(error));
+        let card = stale_record(json!(row), 320.0, true);
+        let text = scene_text(&card);
+        assert!(!text.to_lowercase().contains("not touched"));
+        assert!(text.contains(&format!("Write conflict. {error}")), "{text}");
+        for label in [
+            "Before rollback (01234567)",
+            "Displaced version 1 (00000001)",
+            "Displaced version 2 (00000002)",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+        let downloads: Vec<_> = card
+            .hit_regions
+            .iter()
+            .filter(|hit| hit.action == "rollback:save_blob")
+            .map(|hit| {
+                assert!(hit.rect.y + hit.rect.h <= card.height);
+                hit.payload.as_str()
+            })
+            .collect();
+        assert_eq!(
+            downloads,
+            [
+                "01234567aaaa|src/net.rs",
+                "00000001bbbb|src/net.rs.displaced-1",
+                "00000002cccc|src/net.rs.displaced-2",
+            ]
+        );
     }
 
     #[test]
