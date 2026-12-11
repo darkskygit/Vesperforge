@@ -55,7 +55,11 @@ without unbounded blocking.
 
 - Decode takes the ready lanes of one precision plan, at most four per tick from
   a rotating cursor, so every lane advances when more than four are ready.
-  Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass.
+  Greedy lanes on their MTP timeline verify `2W` rows in one exact trunk pass.
+  Four greedy Qwen3.8-27B lanes with contexts up to 32,768 tokens use ordinary
+  wide decode when they share the certified plan. Smaller groups, mixed exact
+  groups and longer contexts can verify MTP pairs under the exact plan while
+  their timelines are ready.
   Remaining greedy, sampled and constrained lanes can share a batched step that reads each
   weight once. The GPU samples each row with its own parameters and mask.
 - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged

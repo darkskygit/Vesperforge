@@ -33,7 +33,7 @@ use vesperforge::{
         ReferenceRole, UpscaleSpec,
     },
     load_policy::{self, Checkpoint, EnvKnobs, LoadPolicyInput},
-    precision::PrecisionMode,
+    precision::{self, Plan, PrecisionMode},
     moss::{
         DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossConditioning,
         MossModel, MossRunRequest, OwnedMossRun,
@@ -530,6 +530,38 @@ fn unavailable() -> Fault {
 
 fn unsupported(message: &str) -> Fault {
     Fault::new("unsupported_backend", message)
+}
+
+fn request_lane_plan(
+    kind: precision::ModelKind,
+    mode: PrecisionMode,
+    context: usize,
+    width: usize,
+    greedy: bool,
+) -> Result<Plan> {
+    let plan = text_engine::try_lane_plan(kind, mode, context, if greedy { width } else { 1 })
+        .map_err(crate::text_api::invalid)?;
+    Ok(if greedy { plan } else { plan.for_decode_width(1) })
+}
+
+#[test]
+fn request_lane_plan_applies_readout_width_and_candidate_errors() {
+    let candidate = precision::candidate_plan_override();
+    for (greedy, default_plan) in [(true, Plan::C_QWEN_WIDE_M4), (false, Plan::EXACT)] {
+        let result = request_lane_plan(precision::ModelKind::Qwen27, PrecisionMode::Auto, 8192, 4, greedy);
+        match &candidate {
+            Ok(plan) => {
+                let expected = plan.unwrap_or(default_plan);
+                let expected = if greedy { expected } else { expected.for_decode_width(1) };
+                assert_eq!(result.unwrap(), expected);
+            }
+            Err(message) => {
+                let fault = result.unwrap_err();
+                assert_eq!(fault.code, "invalid_request");
+                assert_eq!(&fault.message, message);
+            }
+        }
+    }
 }
 
 impl NativeText {
@@ -1697,18 +1729,12 @@ impl TextEngineBackend for NativeText {
                     .inkling2_plain_lane_memory
                     .filter(|_| !layout.mtp_loaded())
                     .unwrap_or((self.lane_base_bytes, self.lane_bytes_per_token));
-                let plan = text_engine::lane_plan(
-                    layout.kind(),
-                    layout.mtp_loaded(),
-                    self.precision,
-                    size as usize,
-                    width,
-                );
+                let plan = request_lane_plan(layout.kind(), self.precision, size as usize, width, greedy)?;
                 let mtp = !matches!(
                     layout.kind(),
                     vesperforge::precision::ModelKind::Inkling2
                         | vesperforge::precision::ModelKind::Ernie55
-                ) && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
+                ) && text_engine::session_mtp(layout.mtp_loaded(), plan, greedy);
                 // A changed checkpoint is an error here, never a snapshot miss.
                 streaming.verify().map_err(|error| weights_changed(&error))?;
                 let snapshots = layout
@@ -1818,18 +1844,14 @@ impl TextEngineBackend for NativeText {
         streaming.verify().map_err(|error| weights_changed(&error))?;
         let greedy = prepared.lane.readout.spec.is_greedy_unconstrained()
             && prepared.lane.readout.mask.is_none();
-        let plan = text_engine::lane_plan(
-            layout.kind(),
-            layout.mtp_loaded(),
-            self.precision,
-            prepared.budget.max_tokens as usize,
-            width,
-        );
+        let plan = request_lane_plan(
+            layout.kind(), self.precision, prepared.budget.max_tokens as usize, width, greedy,
+        )?;
         let mtp = !matches!(
             layout.kind(),
             vesperforge::precision::ModelKind::Inkling2
                 | vesperforge::precision::ModelKind::Ernie55
-        ) && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
+        ) && text_engine::session_mtp(layout.mtp_loaded(), plan, greedy);
         prepared.lane.open.plan = plan;
         prepared.lane.open.mtp = mtp;
         let ids = &prepared.lane.open.prompt;

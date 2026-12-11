@@ -18,7 +18,7 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    precision::{ModelKind, PrecisionMode},
+    precision::PrecisionMode,
     text::{TextError, TextModel},
 };
 
@@ -598,12 +598,6 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
         wired_candidates_gib,
         cache_limit_bytes,
     }
-}
-
-/// Auto lanes of a Qwen3.8-27B model with its MTP head run the exact plan so they verify
-/// MTP pairs losslessly. `--precision fast` and a candidate plan keep their plan.
-pub fn prefers_lossless_mtp(kind: ModelKind, mtp_loaded: bool, mode: PrecisionMode, candidate_plan: bool) -> bool {
-    kind == ModelKind::Qwen27 && mtp_loaded && mode == PrecisionMode::Auto && !candidate_plan
 }
 
 /// Whether Metal admits a wired budget of `requested` bytes, given
@@ -1738,15 +1732,6 @@ mod tests {
         assert_eq!(ModelLoad::GlmSparseNax { mtp: false }.degrade(), Some(ModelLoad::Plain));
         assert_eq!(ModelLoad::Mtp.degrade(), Some(ModelLoad::Plain));
         assert_eq!(ModelLoad::Plain.degrade(), None);
-    }
-
-    #[test]
-    fn qwen_auto_lanes_with_a_head_prefer_the_exact_plan() {
-        assert!(prefers_lossless_mtp(ModelKind::Qwen27, true, PrecisionMode::Auto, false));
-        assert!(!prefers_lossless_mtp(ModelKind::Qwen27, false, PrecisionMode::Auto, false));
-        assert!(!prefers_lossless_mtp(ModelKind::Qwen27, true, PrecisionMode::Fast, false));
-        assert!(!prefers_lossless_mtp(ModelKind::Qwen27, true, PrecisionMode::Auto, true));
-        assert!(!prefers_lossless_mtp(ModelKind::FlashNext, true, PrecisionMode::Auto, false));
     }
 
     #[test]

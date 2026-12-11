@@ -295,6 +295,18 @@ fn resolve_decode_batch_plan(plans: &[Plan]) -> Result<Plan, TextError> {
     }
 }
 
+fn resolve_sampled_decode_batch_plan(
+    plans: &mut [Plan],
+    sampling: &[(&SamplingSpec, Option<&[u32]>)],
+) -> Result<Plan, TextError> {
+    for (plan, &(spec, mask)) in plans.iter_mut().zip(sampling) {
+        if !(spec.temperature <= 0.0 && mask.is_none()) {
+            *plan = plan.for_decode_width(1);
+        }
+    }
+    resolve_decode_batch_plan(plans)
+}
+
 #[cfg(test)]
 fn flash_prefill_chunk(
     kind: ModelKind,
@@ -3591,8 +3603,12 @@ impl TextModel {
             ));
         }
         let glm_schedule = lanes[0].0.glm_decode_schedule;
-        let raw_plans: Vec<Plan> = lanes.iter().map(|(session, _)| session.plan).collect();
-        let plan = resolve_decode_batch_plan(&raw_plans)?;
+        let mut raw_plans: Vec<Plan> = lanes.iter().map(|(session, _)| session.plan).collect();
+        let plan = if let Some(sampling) = sampling {
+            resolve_sampled_decode_batch_plan(&mut raw_plans, sampling)?
+        } else {
+            resolve_decode_batch_plan(&raw_plans)?
+        };
         let mut inputs = Vec::with_capacity(lanes.len());
         let mut max_projected = 0usize;
         let mut growth = 0;
@@ -3692,14 +3708,16 @@ impl TextModel {
             }
             return session.mtp_verify(*token, *draft, *rows).map(|step| vec![step]);
         }
+        let raw_plans: Vec<Plan> = lanes.iter().map(|(session, _, _, _)| session.plan).collect();
+        let effective = crate::precision::effective_decode_plans(&raw_plans);
         let mut facts = Vec::with_capacity(lanes.len());
-        for (session, token, draft, _) in lanes.iter() {
+        for (i, (session, token, draft, _)) in lanes.iter().enumerate() {
             if !std::ptr::eq(session.model, self) {
                 return Err(TextError::other("MTP lanes must be sessions of one model".into()));
             }
             facts.push(MtpLaneFacts {
                 ready: session.ready,
-                exact: session.plan.is_exact(),
+                exact: effective[i].for_decode().is_exact(),
                 consumed: session.consumed,
                 context_len: session.context_len,
                 next_position: session.next_position,
@@ -8721,6 +8739,24 @@ mod tests {
     }
 
     #[test]
+    fn qwen27_wide_and_exact_mtp_sessions_share_a_cache_domain() {
+        let layout = TextLayout {
+            kind: ModelKind::Qwen27,
+            mtp: true,
+            schedule: PrefillChunks::Full(1024),
+            source_weights: None,
+            effective_weights: [0xAB; 32],
+        };
+        let weights = [7; 32];
+        for ragged in [false, true] {
+            assert_eq!(
+                layout.session_cache_domain(weights, Plan::C_QWEN_WIDE_M4, true, ragged),
+                layout.session_cache_domain(weights, Plan::EXACT, true, ragged),
+            );
+        }
+    }
+
+    #[test]
     fn layout_identity_marks_ragged_state_and_keeps_canonical_bytes() {
         let layout = TextLayout {
             kind: ModelKind::Qwen4Moe35B,
@@ -9089,6 +9125,45 @@ mod tests {
         assert!(mtp_batch_route(ModelKind::FlashNext, &[MtpLaneFacts { exact: false, ..lane(0, 0, None) }]).is_err());
         assert!(mtp_batch_route(ModelKind::FlashNext, &[lane(0, i32::MAX - 1, None)]).is_err());
         assert!(mtp_batch_route(ModelKind::Moss, &[lane(0, 0, None)]).is_err());
+    }
+
+    #[test]
+    fn qwen27_mtp_route_uses_effective_decode_plans() {
+        let wide = Plan::C_QWEN_WIDE_M4;
+        for (plans, allowed) in [
+            (vec![wide], true),
+            (vec![wide; 2], true),
+            (vec![wide; 3], true),
+            (vec![wide, wide, Plan::EXACT, Plan::EXACT], true),
+            (vec![wide; 4], false),
+            (vec![wide | Plan::K_QWEN_KV_Q8], false),
+        ] {
+            let effective = crate::precision::effective_decode_plans(&plans);
+            let lanes: Vec<_> = effective
+                .iter()
+                .enumerate()
+                .map(|(i, plan)| MtpLaneFacts {
+                    ready: true,
+                    exact: plan.for_decode().is_exact(),
+                    consumed: i,
+                    context_len: 64,
+                    next_position: i as i32,
+                    glm_schedule: None,
+                })
+                .collect();
+            let route = mtp_batch_route(ModelKind::Qwen27, &lanes);
+            if allowed {
+                assert_eq!(
+                    route.unwrap(),
+                    (MtpBatchRoute::Qwen27, (0..plans.len() as i32).collect::<Vec<_>>()),
+                );
+            } else {
+                assert_eq!(
+                    route.unwrap_err().to_string(),
+                    "MTP lanes must be ready exact sessions of one model",
+                );
+            }
+        }
     }
 
     /// Write one synthetic PLE table and return its tensor names and payload bytes.
@@ -9600,6 +9675,25 @@ mod tests {
                 .is_err()
         );
         assert!(resolve_decode_batch_plan(&[Plan::K_QWEN_KV_Q8, Plan::EXACT]).is_err());
+    }
+
+    #[test]
+    fn sampled_decode_batch_plan_strips_wide_m4_for_sampling_and_masks() {
+        let wide = Plan::C_QWEN_WIDE_M4;
+        let greedy = SamplingSpec { temperature: 0.0, ..SamplingSpec::default() };
+        let sampled = SamplingSpec { temperature: 0.7, ..SamplingSpec::default() };
+        let mask = [1];
+        for special in [(&sampled, None), (&greedy, Some(mask.as_slice()))] {
+            let sampling = [(&greedy, None), (&greedy, None), (&greedy, None), special];
+            assert_eq!(
+                resolve_sampled_decode_batch_plan(&mut [wide; 4], &sampling).unwrap(),
+                Plan::EXACT,
+            );
+        }
+        assert_eq!(
+            resolve_sampled_decode_batch_plan(&mut [wide; 4], &[(&greedy, None); 4]).unwrap(),
+            wide,
+        );
     }
 
     #[test]

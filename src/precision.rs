@@ -219,7 +219,7 @@ pub enum ModelKind {
 
 /// Context buckets of the certification table. A request belongs to the smallest bucket
 /// that holds its full context (prompt plus generation budget).
-pub const CONTEXT_BUCKETS: [usize; 5] = [8 * 1024, 16 * 1024, 64 * 1024, 256 * 1024, usize::MAX];
+pub const CONTEXT_BUCKETS: [usize; 6] = [8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 256 * 1024, usize::MAX];
 
 pub fn context_bucket(context_len: usize) -> usize {
     CONTEXT_BUCKETS.iter().position(|&limit| context_len <= limit).unwrap_or(CONTEXT_BUCKETS.len() - 1)
@@ -239,8 +239,8 @@ pub struct Certification {
     pub receipt_sha256: &'static str,
 }
 
-/// Version of the certification table. Bump it with every promotion.
-pub const CERTIFICATION_VERSION: u32 = 2;
+/// Version of the certification table. Bump it when certification changes.
+pub const CERTIFICATION_VERSION: u32 = 3;
 
 /// Certified `auto` promotions. Every entry passed both offline lossy-gate and un-truncated
 /// paired session-benchmark blind-holdout gates.
@@ -542,6 +542,22 @@ mod tests {
     }
 
     #[test]
+    fn qwen27_wide_m4_certification_ends_at_32k() {
+        for (context, expected) in [
+            (32_768, Plan::C_QWEN_WIDE_M4),
+            (32_769, Plan::EXACT),
+            (65_536, Plan::EXACT),
+            (131_072, Plan::EXACT),
+        ] {
+            assert_eq!(
+                resolve_with_candidate(PrecisionMode::Auto, ModelKind::Qwen27, context, 4, false, None),
+                expected,
+                "context {context}",
+            );
+        }
+    }
+
+    #[test]
     fn dflash2_qmm_is_decode_only_and_limited_to_qwen27() {
         let plan = Plan::C_QWEN_DFLASH_QMM;
         assert_eq!(plan.bits(), 0x80);
@@ -664,7 +680,7 @@ mod tests {
 
     #[test]
     fn certified_tables_match_gate_receipts() {
-        assert_eq!(CERTIFICATION_VERSION, 2);
+        assert_eq!(CERTIFICATION_VERSION, 3);
         assert_eq!(AUTO_CERTIFIED.len(), 1);
         assert!(FAST_CERTIFIED.is_empty());
         for entry in AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED.iter()) {
@@ -676,10 +692,10 @@ mod tests {
             assert!(entry.receipt_sha256.bytes().all(|b| b.is_ascii_hexdigit()));
         }
         for model in [ModelKind::Qwen27, ModelKind::FlashNext, ModelKind::Qwen4Moe35B, ModelKind::Glm53, ModelKind::Moss] {
-            for context in [1, 8192, 8193, 65_536, 65_537, 204_800, 1_000_000] {
+            for context in [1, 8192, 8193, 32_768, 32_769, 65_536, 65_537, 204_800, 1_000_000] {
                 for width in 1..=4 {
                     assert_eq!(resolve(PrecisionMode::Exact, model, context, width), Plan::EXACT);
-                    let expected = if model == ModelKind::Qwen27 && context <= 65_536 && width == 4 {
+                    let expected = if model == ModelKind::Qwen27 && context <= 32_768 && width == 4 {
                         Plan::C_QWEN_WIDE_M4
                     } else {
                         Plan::EXACT
@@ -704,23 +720,33 @@ mod tests {
         }];
         assert_eq!(lookup(&table, ModelKind::Qwen27, 8192, 4, false), Plan::EXACT);
         assert_eq!(lookup(&table, ModelKind::Qwen27, 8193, 4, false), Plan::K_QWEN_KV_Q8);
-        assert_eq!(lookup(&table, ModelKind::Qwen27, 65_536, 2, false), Plan::K_QWEN_KV_Q8);
-        assert_eq!(lookup(&table, ModelKind::Qwen27, 65_537, 2, false), Plan::EXACT);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 32_768, 2, false), Plan::K_QWEN_KV_Q8);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 32_769, 2, false), Plan::EXACT);
         assert_eq!(lookup(&table, ModelKind::Qwen27, 16_384, 1, false), Plan::EXACT);
         assert_eq!(lookup(&table, ModelKind::FlashNext, 16_384, 2, false), Plan::EXACT);
     }
 
     #[test]
     fn context_buckets_are_inclusive() {
-        assert_eq!(context_bucket(8192), 0);
-        assert_eq!(context_bucket(8193), 1);
-        assert_eq!(context_bucket(204_800), 3);
-        assert_eq!(context_bucket(204_801), 3);
-        assert_eq!(context_bucket(262_144), 3);
-        assert_eq!(context_bucket(262_145), 4);
-        assert_eq!(context_bucket(1_000_000), 4);
-        assert_eq!(context_bucket(1_048_576), 4);
-        assert_eq!(context_bucket(usize::MAX), 4);
+        for (context, bucket) in [
+            (8192, 0),
+            (8193, 1),
+            (16_384, 1),
+            (16_385, 2),
+            (32_768, 2),
+            (32_769, 3),
+            (65_536, 3),
+            (65_537, 4),
+            (204_800, 4),
+            (204_801, 4),
+            (262_144, 4),
+            (262_145, 5),
+            (1_000_000, 5),
+            (1_048_576, 5),
+            (usize::MAX, 5),
+        ] {
+            assert_eq!(context_bucket(context), bucket, "context {context}");
+        }
     }
 
     #[test]

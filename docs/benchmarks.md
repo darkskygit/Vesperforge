@@ -32,7 +32,7 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    default `--precision auto` and no `VESPERFORGE_*` environment overrides.
 3. **`AUTO_CERTIFIED` and approved `--precision auto` exceptions:** In
    `src/precision.rs`, `AUTO_CERTIFIED` contains a single certified plan:
-   `C_QWEN_WIDE_M4` for `Qwen3.8-27B` four-stream decode up to `64K` context.
+   `C_QWEN_WIDE_M4` for `Qwen3.8-27B` four-stream decode up to `32K` context.
    Under `--precision auto`, concurrent streams (`W > 1`) also share ragged
    cohort prefill tails while keeping batched decode row-exact, so exact
    width-invariance across `W=1` and `W > 1` is only guaranteed under

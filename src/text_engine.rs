@@ -8,7 +8,7 @@
 //! a mixed prefill queue gives short prompts priority for a bounded number of steps.
 //!
 //! - Decode takes the ready lanes of one precision plan, at most [`MAX_BATCH`] of them from a
-//!   rotating cursor. Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass,
+//!   rotating cursor. Greedy lanes on their MTP timeline verify `2W` rows in one exact trunk pass,
 //!   the other greedy lanes decode in one batched step, and sampled or constrained lanes read
 //!   one row each through the sampling readout.
 //! - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged cohort.
@@ -24,11 +24,10 @@
 //! failed lane fails alone: devices report each lane's outcome, and a device call that fails
 //! as a whole fails only the lanes it carried.
 
-use std::{env, sync::Arc, time::{Duration, Instant}};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 use crate::{
     grammar::TokenMask,
-    load_policy,
     precision::{self, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
     scheduler::Rotation,
@@ -45,20 +44,25 @@ pub const PREFILL_SHORT_TOKENS: usize = 2048;
 /// Consecutive mixed prefill steps without progress at the head of the long-lane rotation.
 pub const PREFILL_SHORT_BURST_LIMIT: u32 = 3;
 
-/// The plan a lane runs with. Qwen3.8-27B `auto` lanes with the MTP head use the exact plan
-/// instead of the certified wide plan, so all lanes share lossless `2W`-row verification.
-pub fn lane_plan(kind: ModelKind, mtp_loaded: bool, mode: PrecisionMode, context: usize, max_width: usize) -> Plan {
-    let candidate = env::var_os("VESPERFORGE_CANDIDATE_PLAN").is_some();
-    if load_policy::prefers_lossless_mtp(kind, mtp_loaded, mode, candidate) {
-        Plan::EXACT
-    } else {
-        precision::resolve(mode, kind, context, max_width)
-    }
+/// Resolve a lane's precision plan and report an invalid candidate override.
+pub fn try_lane_plan(
+    kind: ModelKind,
+    mode: PrecisionMode,
+    context: usize,
+    max_width: usize,
+) -> Result<Plan, String> {
+    precision::try_resolve(mode, kind, context, max_width)
 }
 
-/// Whether a lane drafts with the MTP head: greedy unconstrained lanes on the exact plan.
-pub fn lane_mtp(mtp_loaded: bool, plan: Plan, greedy: bool) -> bool {
-    mtp_loaded && plan.for_decode().is_exact() && greedy
+/// Whether a session folds its MTP head during prefill for lossless verification
+/// in narrow or mixed exact decode groups.
+pub fn session_mtp(mtp_loaded: bool, plan: Plan, greedy: bool) -> bool {
+    mtp_loaded && plan.for_decode_width(1).for_decode().is_exact() && greedy
+}
+
+/// Whether a decode tick can verify MTP pairs under its effective cohort plan.
+pub fn lane_mtp(mtp_loaded: bool, effective_plan: Plan, greedy: bool) -> bool {
+    mtp_loaded && effective_plan.for_decode().is_exact() && greedy
 }
 
 /// Widths of the batched decode calls for `width` ready lanes.
@@ -810,7 +814,13 @@ impl TextEngine {
     }
 
     fn decode_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
-        let plans: Vec<Plan> = ready.iter().map(|&slot| self.device.facts(slot).plan).collect();
+        let plans: Vec<Plan> = ready
+            .iter()
+            .map(|&slot| {
+                let plan = self.device.facts(slot).plan;
+                if self.slot(slot).readout.greedy() { plan } else { plan.for_decode_width(1) }
+            })
+            .collect();
         let effective = precision::effective_decode_plans(&plans);
         let plan = self.rotation.choose(&effective).expect("a ready lane");
         let group: Vec<usize> = rotated(ready, self.decode_cursor)
@@ -821,7 +831,7 @@ impl TextEngine {
             .take(MAX_BATCH)
             .collect();
         self.decode_cursor = group.last().expect("a ready lane") + 1;
-        let allow_mtp = group.len() == 1 || self.device.batch_mtp();
+        let allow_mtp = plan.for_decode().is_exact() && (group.len() == 1 || self.device.batch_mtp());
         let (mut sampled, mut verify, mut plain) = (Vec::new(), Vec::new(), Vec::new());
         for slot in group {
             let facts = self.device.facts(slot);
@@ -1319,6 +1329,7 @@ mod tests {
 
     struct FakeLane {
         mode: PrecisionMode,
+        plan: Plan,
         prompt: usize,
         cursor: usize,
         mtp: bool,
@@ -1464,6 +1475,7 @@ mod tests {
             }
             self.lanes[slot] = Some(FakeLane {
                 mode: open.mode,
+                plan: open.plan,
                 prompt: open.prompt.len(),
                 cursor: 0,
                 mtp: open.mtp,
@@ -1507,7 +1519,7 @@ mod tests {
                 PrecisionMode::Fast if self.wide_m4_fast_kv => {
                     Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8
                 }
-                _ => Plan::EXACT,
+                _ => lane.plan,
             };
             Facts {
                 plan,
@@ -1553,7 +1565,12 @@ mod tests {
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
             self.calls.borrow_mut().push(Call::Decode(lanes.iter().map(|l| l.0).collect()));
             self.clock += Duration::from_millis(10);
+            let leaves_mtp = lanes.len() == 4
+                && lanes.iter().all(|&(slot, _)| self.facts(slot).plan == Plan::C_QWEN_WIDE_M4);
             lanes.iter().map(|&(slot, _)| {
+                if leaves_mtp {
+                    self.lane(slot).mtp = false;
+                }
                 if self.fail_decode == Some(slot) {
                     Err(TextError::other("non-finite".into()))
                 } else {
@@ -2185,6 +2202,123 @@ mod tests {
         engine.decode_step(&[0, 1], &mut events);
         engine.decode_step(&[0, 1], &mut events);
         assert_eq!(*calls.borrow(), [Call::Decode(vec![1]), Call::Decode(vec![0])]);
+    }
+
+    fn start_mtp_lane(engine: &mut TextEngine, mode: PrecisionMode, plan: Plan) -> LaneId {
+        let mut lane = spec(100, 12, mode, true, session_mtp(true, plan, true));
+        assert!(lane.open.mtp);
+        lane.open.plan = plan;
+        let readout = lane.readout.clone();
+        let id = engine.admit(lane).unwrap().0;
+        let slot = id.slot as usize;
+        let seed = engine.device.prefill(slot, &readout).unwrap().unwrap();
+        engine.start(slot, seed, &mut Vec::new());
+        assert!(engine.device.facts(slot).mtp_ready);
+        id
+    }
+
+    #[test]
+    fn qwen27_mtp_verifies_narrow_and_mixed_groups_and_decodes_a_full_wide_group() {
+        let wide = Plan::C_QWEN_WIDE_M4;
+        // Mixed auto lanes straddle the upper context boundary of the certified plan.
+        assert_eq!(precision::auto_plan_for(ModelKind::Qwen27, 32 * 1024, 4), wide);
+        assert_eq!(precision::auto_plan_for(ModelKind::Qwen27, 32 * 1024 + 1, 4), Plan::EXACT);
+        for plans in [
+            vec![wide],
+            vec![wide; 2],
+            vec![wide; 3],
+            vec![wide; 4],
+            vec![wide, wide, Plan::EXACT, Plan::EXACT],
+        ] {
+            let (mut engine, calls) = engine();
+            for &plan in &plans {
+                start_mtp_lane(&mut engine, PrecisionMode::Auto, plan);
+            }
+            calls.borrow_mut().clear();
+            let slots: Vec<_> = (0..plans.len()).collect();
+            engine.decode_step(&slots, &mut Vec::new());
+            let expected = if plans == [wide; 4] {
+                vec![Call::Decode(slots)]
+            } else {
+                let mut expected: Vec<_> = slots.iter().copied().map(Call::Draft).collect();
+                expected.push(Call::Verify(slots.into_iter().map(|slot| (slot, 11)).collect()));
+                expected
+            };
+            assert_eq!(*calls.borrow(), expected, "plans {plans:?}");
+        }
+    }
+
+    #[test]
+    fn qwen27_sampled_lane_stays_out_of_the_wide_m4_group() {
+        let wide = Plan::C_QWEN_WIDE_M4;
+        let (mut engine, calls) = engine();
+        for _ in 0..3 {
+            start_mtp_lane(&mut engine, PrecisionMode::Auto, wide);
+        }
+        let mut sampled = spec(100, 12, PrecisionMode::Auto, false, false);
+        sampled.open.plan = wide;
+        let readout = sampled.readout.clone();
+        let id = engine.admit(sampled).unwrap().0;
+        let slot = id.slot as usize;
+        let seed = engine.device.prefill(slot, &readout).unwrap().unwrap();
+        let mut events = Vec::new();
+        engine.start(slot, seed, &mut events);
+        calls.borrow_mut().clear();
+
+        engine.decode_step(&[0, 1, 2, 3], &mut events);
+        assert_eq!(*calls.borrow(), [
+            Call::SampledBatch(vec![3]),
+            Call::Sampled(3),
+            Call::Draft(0),
+            Call::Draft(1),
+            Call::Draft(2),
+            Call::Verify(vec![(0, 11), (1, 11), (2, 11)]),
+        ]);
+    }
+
+    #[test]
+    fn qwen27_alternates_exact_verification_with_wide_decode() {
+        let (mut engine, calls) = engine();
+        for _ in 0..4 {
+            start_mtp_lane(&mut engine, PrecisionMode::Auto, Plan::C_QWEN_WIDE_M4);
+        }
+        start_mtp_lane(&mut engine, PrecisionMode::Exact, Plan::EXACT);
+        calls.borrow_mut().clear();
+        for _ in 0..4 {
+            engine.decode_step(&[0, 1, 2, 3, 4], &mut Vec::new());
+        }
+        assert_eq!(*calls.borrow(), [
+            Call::Draft(4),
+            Call::Verify(vec![(4, 11)]),
+            Call::Decode(vec![0, 1, 2, 3]),
+            Call::Verify(vec![(4, 9)]),
+            Call::Decode(vec![0, 1, 2, 3]),
+        ]);
+    }
+
+    #[test]
+    fn qwen27_lanes_that_leave_mtp_decode_after_the_wide_group_shrinks() {
+        let (mut engine, calls) = engine();
+        let wide = Plan::C_QWEN_WIDE_M4;
+        for _ in 0..3 {
+            start_mtp_lane(&mut engine, PrecisionMode::Auto, wide);
+        }
+        let mut events = Vec::new();
+        engine.decode_step(&[0, 1, 2], &mut events);
+        assert!((0..3).all(|slot| engine.slot(slot).draft.is_some()));
+        let fourth = start_mtp_lane(&mut engine, PrecisionMode::Auto, wide);
+        calls.borrow_mut().clear();
+        engine.decode_step(&[0, 1, 2, 3], &mut events);
+        assert_eq!(*calls.borrow(), [Call::Decode(vec![3, 0, 1, 2])]);
+        for slot in 0..4 {
+            assert_eq!(engine.slot(slot).draft, None);
+            assert!(!engine.device.facts(slot).mtp_ready);
+        }
+
+        assert_eq!(engine.release(fourth), None);
+        calls.borrow_mut().clear();
+        engine.decode_step(&[0, 1, 2], &mut events);
+        assert_eq!(*calls.borrow(), [Call::Decode(vec![0, 1, 2])]);
     }
 
     #[test]
