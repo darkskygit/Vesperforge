@@ -4,6 +4,7 @@
 #include "dflash2.hpp"
 #include "flash_dflash2.hpp"
 #include "qwen35_decode_eval.hpp"
+#include "sampling_readout.hpp"
 #include "session_transaction.hpp"
 #include "text_readout.hpp"
 
@@ -12,7 +13,6 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -218,8 +218,6 @@ struct Qwen27DFlash2Session {
 
     void clear_pending() noexcept {
         pending_draft.draft_tokens.clear();
-        pending_draft.candidate_ids.clear();
-        pending_draft.candidate_probs.clear();
         pending_position = -1;
     }
 
@@ -298,8 +296,10 @@ public:
         int position;
         std::function<bool(uint32_t)> stop_fn;
         dflash2::DFlash2State& dflash_state;
-        float temperature = 0.0f;
-        std::mt19937_64* rng = nullptr;
+        // Temperature 0 verifies greedily. Otherwise row r draws its token with the sampling
+        // readout at `sample.abs_pos + r`, so the block emits exactly the tokens a plain
+        // sampled decode draws. A grammar mask is not supported.
+        sampling::Params sample{};
         std::function<bool(int committed)> propose_next_fn = {};
     };
 
@@ -408,14 +408,12 @@ private:
                 lane.position != lane.dflash_state.committed_length() ||
                 lane.caches.size() != layers_.size() || lane.tok0 >= vocab ||
                 lane.draft.draft_tokens.size() < static_cast<size_t>(rows - 1) ||
-                !std::isfinite(lane.temperature) || lane.temperature < 0.0f) {
+                !std::isfinite(lane.sample.temperature) || lane.sample.temperature < 0.0f ||
+                (lane.sample.flags & sampling::flag_mask) != 0) {
                 throw std::invalid_argument("invalid Qwen27 DFlash2 lane");
             }
             for (int r = 0; r + 1 < rows; ++r) {
-                if (lane.draft.draft_tokens[r] >= vocab ||
-                    (lane.temperature > 0.0f &&
-                     (!lane.rng || lane.draft.candidate_ids.size() <= static_cast<size_t>(r) ||
-                      lane.draft.candidate_probs.size() <= static_cast<size_t>(r)))) {
+                if (lane.draft.draft_tokens[r] >= vocab) {
                     throw std::invalid_argument("invalid Qwen27 DFlash2 proposal");
                 }
             }
@@ -427,8 +425,7 @@ private:
             for (const auto& earlier : lanes.first(n)) {
                 if (&lane.dflash_state == &earlier.dflash_state ||
                     (std::less<const qwen35::Cache*>{}(lane.caches.data(), earlier.caches.data() + layers_.size()) &&
-                     std::less<const qwen35::Cache*>{}(earlier.caches.data(), lane.caches.data() + layers_.size())) ||
-                    (lane.temperature > 0.0f && earlier.temperature > 0.0f && lane.rng == earlier.rng)) {
+                     std::less<const qwen35::Cache*>{}(earlier.caches.data(), lane.caches.data() + layers_.size()))) {
                     throw std::invalid_argument("Qwen27 DFlash2 lanes must own independent state");
                 }
             }
@@ -473,34 +470,11 @@ private:
         return mx::concatenate(std::move(out), 0);
     }
 
-    static std::vector<float> probabilities(std::span<const float> logits, float temperature) {
-        const float peak = *std::max_element(logits.begin(), logits.end());
-        std::vector<double> weights;
-        weights.reserve(logits.size());
-        double sum = 0.0;
-        for (float logit : logits) {
-            const double weight = std::exp((static_cast<double>(logit) - peak) / temperature);
-            weights.push_back(weight);
-            sum += weight;
-        }
-        std::vector<float> probs;
-        probs.reserve(logits.size());
-        for (double weight : weights) {
-            probs.push_back(static_cast<float>(weight / sum));
-        }
-        return probs;
-    }
-
-    static Result decide(const Lane& lane, const float* logits, const uint32_t* readout,
-                         int vocab, int rows, std::mt19937_64& rng, Stats& stats) {
+    // `readout` holds {ok, token} per row: the greedy verify readout or the sampling readout.
+    static Result decide(const Lane& lane, const uint32_t* readout, int rows, Stats& stats) {
         Result result;
         bool finite = true;
-        if (readout) {
-            for (int r = 0; r < rows; ++r) finite &= readout[2 * r] != 0;
-        } else {
-            finite = std::all_of(logits, logits + static_cast<size_t>(vocab) * rows,
-                                 [](float value) { return std::isfinite(value); });
-        }
+        for (int r = 0; r < rows; ++r) finite &= readout[2 * r] != 0;
         if (!finite) {
             result.nonfinite = true;
             return result;
@@ -508,30 +482,8 @@ private:
         ++stats.verify_steps;
         stats.draft_tokens += rows - 1;
         for (int r = 0; r < rows; ++r) {
-            std::span<const float> scores;
-            if (logits) {
-                scores = {logits + static_cast<size_t>(r) * vocab, static_cast<size_t>(vocab)};
-            }
-            const bool has_draft = r + 1 < rows;
-            const uint32_t candidate = has_draft ? lane.draft.draft_tokens[r] : 0;
-            uint32_t token;
-            bool accepted;
-            if (lane.temperature == 0.0f) {
-                token = readout ? readout[2 * r + 1]
-                    : static_cast<uint32_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
-                accepted = has_draft && token == candidate;
-            } else {
-                const auto target = probabilities(scores, lane.temperature);
-                if (has_draft) {
-                    const auto verified = dflash2::verify_stochastic_step(
-                        candidate, lane.draft.candidate_ids[r], lane.draft.candidate_probs[r], target, rng);
-                    token = verified.token;
-                    accepted = verified.accepted;
-                } else {
-                    token = static_cast<uint32_t>(std::discrete_distribution<int>(target.begin(), target.end())(rng));
-                    accepted = false;
-                }
-            }
+            const uint32_t token = readout[2 * r + 1];
+            const bool accepted = r + 1 < rows && token == lane.draft.draft_tokens[r];
             result.tokens.push_back(token);
             if (lane.stop_fn && lane.stop_fn(token)) {
                 result.stopped = true;
@@ -542,6 +494,20 @@ private:
         }
         stats.committed += result.tokens.size();
         return result;
+    }
+
+    // One sampling readout row per verified row: lane n row r draws at abs_pos + r.
+    static Array sampled_readout(const Array& scores, std::span<const Lane> lanes, int rows) {
+        std::vector<sampling::Params> params;
+        params.reserve(lanes.size() * static_cast<size_t>(rows));
+        for (const auto& lane : lanes) {
+            for (int r = 0; r < rows; ++r) {
+                auto p = lane.sample;
+                p.abs_pos += static_cast<uint64_t>(r);
+                params.push_back(p);
+            }
+        }
+        return sampling::sample_readout(scores, params, {});
     }
 
     template<class Finish>
@@ -660,12 +626,11 @@ private:
         const size_t marks_per_layer = lanes.size() * (rows - 1);
         std::vector<DeltaMark> saved(layers_.size() * marks_per_layer);
         std::vector<std::optional<Array>> taps(draft_.config.target_layer_ids.size());
-        const int vocab = draft_.config.vocab_size;
         const bool greedy = std::all_of(lanes.begin(), lanes.end(),
-                                        [](const Lane& lane) { return lane.temperature == 0.0f; });
+                                        [](const Lane& lane) { return !(lane.sample.temperature > 0.0f); });
         const std::pair<Array, Array> trunk = forward_trunk_scores(lanes, rows, ids, positions, saved, taps,
             [&](auto& pending, const Array& scores) {
-                auto readout = greedy ? verify_readout(scores) : mx::contiguous(mx::astype(scores, mx::float32));
+                auto readout = greedy ? verify_readout(scores) : sampled_readout(scores, lanes, rows);
                 std::vector<Array> features;
                 for (const auto& tap : taps) features.push_back(*tap);
                 auto tap_concat = mx::concatenate(std::move(features), 1);
@@ -677,15 +642,9 @@ private:
         std::vector<Result> results;
         results.reserve(lanes.size());
         std::vector<std::optional<dflash2::DFlash2State>> drafts(lanes.size());
-        std::vector<std::mt19937_64> rngs(lanes.size());
         Stats stats = stats_;
         for (size_t n = 0; n < lanes.size(); ++n) {
-            const auto& lane = lanes[n];
-            if (lane.temperature > 0.0f) rngs[n] = *lane.rng;
-            const size_t first = n * rows;
-            const auto* logits = greedy ? nullptr : readout.data<float>() + first * vocab;
-            const auto* words = greedy ? readout.data<uint32_t>() + 2 * first : nullptr;
-            results.push_back(decide(lane, logits, words, vocab, rows, rngs[n], stats));
+            results.push_back(decide(lanes[n], readout.data<uint32_t>() + 2 * n * rows, rows, stats));
         }
 
         // Keep only the selected recurrent states as evaluation roots.
@@ -704,39 +663,67 @@ private:
         }
         saved.clear();
 
-        for (size_t n = 0; n < lanes.size(); ++n) {
-            auto& result = results[n];
-            if (result.nonfinite) continue;
-            const auto& lane = lanes[n];
-            const int count = static_cast<int>(result.tokens.size());
-            auto& draft_state = drafts[n].emplace(lane.dflash_state);
-            draft_.commit_context(draft_state, take_rows(tap_concat, static_cast<int>(n) * rows, count),
-                                  lane.position, &deferred_eval);
-        }
-        for (size_t n = 0; n < lanes.size(); ++n) {
-            auto& result = results[n];
-            if (result.nonfinite) continue;
-            const auto& lane = lanes[n];
-            const auto& draft_state = *drafts[n];
-            const uint32_t anchor = result.tokens.back();
-            if (!result.stopped &&
-                draft_state.next_pos <= draft_.config.max_position_embeddings - draft_.config.block_size &&
-                anchor < static_cast<uint32_t>(draft_.config.vocab_size) &&
-                (!lane.propose_next_fn || lane.propose_next_fn(static_cast<int>(result.tokens.size())))) {
-                const int B = draft_.config.block_size;
-                std::vector<uint32_t> blk_ids(static_cast<size_t>(B),
-                                              static_cast<uint32_t>(draft_.config.mask_token_id));
-                blk_ids[0] = anchor;
-                Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
-                result.next_draft = draft_.propose_block_with_embeddings(
-                    draft_state, anchor, blk_embeds,
-                    [&](const Array& hidden) { return weights_.linear(hidden, head_name_, false); },
-                    lane.temperature, lane.temperature > 0.0f ? rngs[n]() : 0, -1, deferred_eval);
-                deferred_eval.clear();
+        // The draft state moves into `drafts`, so its ring keeps one reference and the commit
+        // writes the new rows in place instead of copying the whole ring. On an error the
+        // state moves back with its cursors restored. The rows written land in the ring slots
+        // past the sliding window (the ring holds at least block_size of them), which no
+        // attention reads.
+        struct DraftCursor {
+            int write_cursor, valid_count, next_pos;
+            std::vector<int> ring_positions;
+        };
+        std::vector<std::optional<DraftCursor>> cursors(lanes.size());
+        try {
+            for (size_t n = 0; n < lanes.size(); ++n) {
+                auto& result = results[n];
+                if (result.nonfinite) continue;
+                const auto& lane = lanes[n];
+                const int count = static_cast<int>(result.tokens.size());
+                const auto& before = lane.dflash_state;
+                DraftCursor cursor{before.write_cursor, before.valid_count, before.next_pos, before.ring_positions};
+                auto& draft_state = drafts[n].emplace(std::move(lane.dflash_state));
+                cursors[n] = std::move(cursor);
+                draft_.commit_context(draft_state, take_rows(tap_concat, static_cast<int>(n) * rows, count),
+                                      lane.position, &deferred_eval);
             }
-        }
+            for (size_t n = 0; n < lanes.size(); ++n) {
+                auto& result = results[n];
+                if (result.nonfinite) continue;
+                const auto& lane = lanes[n];
+                const auto& draft_state = *drafts[n];
+                const uint32_t anchor = result.tokens.back();
+                if (!result.stopped &&
+                    draft_state.next_pos <= draft_.config.max_position_embeddings - draft_.config.block_size &&
+                    anchor < static_cast<uint32_t>(draft_.config.vocab_size) &&
+                    (!lane.propose_next_fn || lane.propose_next_fn(static_cast<int>(result.tokens.size())))) {
+                    const int B = draft_.config.block_size;
+                    std::vector<uint32_t> blk_ids(static_cast<size_t>(B),
+                                                  static_cast<uint32_t>(draft_.config.mask_token_id));
+                    blk_ids[0] = anchor;
+                    Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
+                    auto sample = lane.sample;
+                    sample.abs_pos += result.tokens.size();
+                    result.next_draft = draft_.propose_block_with_embeddings(
+                        draft_state, anchor, blk_embeds,
+                        [&](const Array& hidden) { return weights_.linear(hidden, head_name_, false); },
+                        sample, -1, deferred_eval);
+                    deferred_eval.clear();
+                }
+            }
 
-        if (!deferred_eval.empty()) mx::eval(std::move(deferred_eval));
+            if (!deferred_eval.empty()) mx::eval(std::move(deferred_eval));
+        } catch (...) {
+            for (size_t n = 0; n < lanes.size(); ++n) {
+                if (!cursors[n]) continue;
+                auto& state = lanes[n].dflash_state;
+                state = std::move(*drafts[n]);
+                state.write_cursor = cursors[n]->write_cursor;
+                state.valid_count = cursors[n]->valid_count;
+                state.next_pos = cursors[n]->next_pos;
+                state.ring_positions = std::move(cursors[n]->ring_positions);
+            }
+            throw;
+        }
 
         for (size_t n = 0; n < lanes.size(); ++n) {
             const auto& lane = lanes[n];
@@ -756,7 +743,6 @@ private:
                 }
             }
             lane.dflash_state = std::move(*drafts[n]);
-            if (lane.temperature > 0.0f) *lane.rng = rngs[n];
         }
         stats_ = stats;
         return results;

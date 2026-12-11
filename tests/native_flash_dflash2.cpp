@@ -343,12 +343,10 @@ void check_dflash_state_equal(const DFlash2State& a, const DFlash2State& b) {
     CHECK(a.recent_positions(a.valid_count) == b.recent_positions(b.valid_count),
           "DFlash2State recent_positions differ");
     for (int l = 0; l < a.num_layers; ++l) {
-        CHECK(mismatches(a.slice_ring(a.ring_k[static_cast<size_t>(l)], a.valid_count),
-                         b.slice_ring(b.ring_k[static_cast<size_t>(l)], b.valid_count)) == 0,
-              "DFlash2State ring_k differs at layer %d", l);
-        CHECK(mismatches(a.slice_ring(a.ring_v[static_cast<size_t>(l)], a.valid_count),
-                         b.slice_ring(b.ring_v[static_cast<size_t>(l)], b.valid_count)) == 0,
-              "DFlash2State ring_v differs at layer %d", l);
+        CHECK(mismatches(a.history(l, 0, a.valid_count), b.history(l, 0, b.valid_count)) == 0,
+              "DFlash2State ring keys differ at layer %d", l);
+        CHECK(mismatches(a.history(l, 1, a.valid_count), b.history(l, 1, b.valid_count)) == 0,
+              "DFlash2State ring values differ at layer %d", l);
     }
 }
 

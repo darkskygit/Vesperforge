@@ -3702,7 +3702,7 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
     auto proposal = dmodel.propose_block_with_embeddings(
         df.state, anchor_token, blk_embeds,
         [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, false); },
-        0.0f, 0, position, extra_eval);
+        {}, position, extra_eval);
     df.pending_draft = std::move(proposal.draft_tokens);
     df.pending_position = position;
     return !df.pending_draft.empty();
@@ -3844,7 +3844,7 @@ bool propose_qwen27_dflash2(Session& session, uint32_t anchor_token, int32_t pos
     df.pending_draft = dmodel.propose_block_with_embeddings(
         df.state, anchor_token, blk_embeds,
         [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, false); },
-        0.0f, 0, position);
+        {}, position);
     df.pending_position = position;
     return !df.pending_draft.draft_tokens.empty();
 }
@@ -3946,8 +3946,7 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
             lanes[n].position,
             [&sess](uint32_t token) { return sess.stops(token); },
             df.state,
-            0.0f,
-            nullptr,
+            {},
             [&sentinel = df.sentinel, budget = lanes[n].remaining_budget](int committed) {
                 if (budget - static_cast<uint32_t>(committed) <= 1) return false;
                 auto predicted = sentinel;

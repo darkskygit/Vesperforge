@@ -54,6 +54,10 @@ void expect_throws(Fn&& fn, const char* msg) {
     }
 }
 
+vf::sampling::Params sampled(float temperature, uint64_t seed = 0, uint64_t abs_pos = 0) {
+    return {seed, abs_pos, temperature, vf::sampling::top_p_one, 0, 0};
+}
+
 Array make_f32(const mx::Shape& shape, uint32_t seed, float amp = 0.25f) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-amp, amp);
@@ -688,7 +692,7 @@ void test_causal_vs_bidirectional_and_qdim_mismatch() {
     std::cout << "[PASS] test_causal_vs_bidirectional_and_qdim_mismatch\n";
 }
 
-void test_candidate_selector_greedy_and_chi2() {
+void test_candidate_selector_greedy_and_keyed_gumbel() {
     const int V = 32;
     const int valid_V = 28;
     const float cap = 30.0f;
@@ -720,7 +724,7 @@ void test_candidate_selector_greedy_and_chi2() {
     Array cand_logits(clogits.data(), {steps, K}, mx::float32);
 
     const uint32_t anchor = 4u;
-    auto prop = select_candidates(h_prop, cand_ids, cand_logits, anchor, cfg, model.weights, 0.0f);
+    auto prop = select_candidates(h_prop, cand_ids, cand_logits, anchor, cfg, model.weights);
 
     // Exact FP64 reference check.
     auto h_f64 = to_f64_vec(h_prop);
@@ -761,53 +765,65 @@ void test_candidate_selector_greedy_and_chi2() {
         prev = best_id;
     }
 
-    // Stochastic mode: 50,000-trial Monte Carlo chi-squared goodness-of-fit test.
-    // Target p has mass both inside and outside the K=6 proposal support.
-    const int mc_V = 12;
-    const int mc_K = 6;
-    std::array<int32_t, mc_K> mc_cids = {0, 2, 4, 6, 8, 10};
-    std::array<float, mc_K> mc_q = {0.30f, 0.25f, 0.20f, 0.12f, 0.08f, 0.05f};
-    std::array<float, mc_V> mc_p = {
-        0.18f, 0.07f, 0.12f, 0.05f, 0.15f, 0.06f,
-        0.09f, 0.04f, 0.06f, 0.08f, 0.04f, 0.06f
-    };
-
-    std::mt19937_64 draft_rng(9001ULL);
-    std::mt19937_64 ver_rng(9002ULL);
-    std::array<int, mc_V> counts{};
-    constexpr int kTrials = 50000;
-    for (int t = 0; t < kTrials; ++t) {
-        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(draft_rng);
-        double cdf = 0.0;
-        uint32_t d_tok = static_cast<uint32_t>(mc_cids.back());
-        for (int j = 0; j < mc_K; ++j) {
-            cdf += mc_q[static_cast<size_t>(j)];
-            if (u < cdf) {
-                d_tok = static_cast<uint32_t>(mc_cids[static_cast<size_t>(j)]);
-                break;
-            }
-        }
-        auto res = verify_stochastic_step(d_tok, mc_cids, mc_q, mc_p, ver_rng);
-        counts[res.token]++;
-    }
-
-    double chi2 = 0.0;
-    for (int v = 0; v < mc_V; ++v) {
-        const double expected = static_cast<double>(kTrials) * mc_p[static_cast<size_t>(v)];
-        const double diff = static_cast<double>(counts[static_cast<size_t>(v)]) - expected;
-        chi2 += (diff * diff) / expected;
-    }
-    // df = 11, critical value at p = 0.001 is 31.264.
-    check(chi2 < 31.264, "Monte Carlo chi2 failed unbiasedness check against target distribution");
-
-    // Also verify select_candidates stochastic mode produces valid normalized probs summing to 1.
-    auto stoch_prop = select_candidates(h_prop, cand_ids, cand_logits, anchor, cfg, model.weights, 0.8f, 777ULL);
-    check(stoch_prop.candidate_probs.size() == static_cast<size_t>(steps), "missing candidate_probs");
+    // Sampled mode: keyed Gumbel-max over the candidates. With a zero selector projection the
+    // score of a candidate is its logit, so each draw must equal the host reference draw of
+    // `vf::sampling` bit for bit, and the draws over many seeds must follow softmax(logit / T).
+    const float temp = 0.7f;
+    auto zero_sel = make_81_tensors(cfg, 505);
+    zero_sel.at("candidate_selector.hidden_projection.weight") =
+        mx::zeros({cfg.selector_rank, cfg.hidden_size}, mx::bfloat16);
+    auto plain = make_synthetic_config(false, 64, 4, 2, 32, 2048, V, valid_V, 0.0f);
+    auto mzero = DFlash2Model::load(plain, zero_sel, DraftQuant::Bf16);
+    std::vector<int32_t> mc_ids(static_cast<size_t>(steps) * K);
+    std::vector<float> mc_logits(static_cast<size_t>(steps) * K);
     for (int e = 0; e < steps; ++e) {
-        double psum = 0.0;
-        for (float pv : stoch_prop.candidate_probs[static_cast<size_t>(e)]) psum += pv;
-        check(std::abs(psum - 1.0) < 1e-4, "stochastic proposal probs must sum to 1");
+        for (int j = 0; j < K; ++j) {
+            mc_ids[static_cast<size_t>(e) * K + j] = (e * 5 + j) % valid_V;
+            mc_logits[static_cast<size_t>(e) * K + j] = 0.35f * static_cast<float>((j * 7 + e) % 9) - 1.0f;
+        }
     }
+    Array mc_id_arr(mc_ids.data(), {steps, K}, mx::int32);
+    Array mc_logit_arr(mc_logits.data(), {steps, K}, mx::float32);
+    constexpr int kTrials = 4000;
+    std::vector<int> counts(static_cast<size_t>(K), 0);
+    for (int t = 0; t < kTrials; ++t) {
+        const uint64_t seed = 1000ULL + static_cast<uint64_t>(t);
+        const uint64_t abs_pos = 77ULL + static_cast<uint64_t>(t % 5);
+        auto drawn = select_candidates(h_prop, mc_id_arr, mc_logit_arr, anchor, plain, mzero.weights,
+                                       sampled(temp, seed, abs_pos));
+        for (int e = 0; e < steps; ++e) {
+            const float* row = mc_logits.data() + static_cast<size_t>(e) * K;
+            const int32_t* row_ids = mc_ids.data() + static_cast<size_t>(e) * K;
+            const float z_max = *std::max_element(row, row + K);
+            int pick = -1;
+            float best = 0.0f;
+            for (int j = 0; j < K; ++j) {
+                const float g = vf::sampling::gumbel_score(
+                    row[j], z_max, temp, vf::sampling::uniform(seed, abs_pos + static_cast<uint64_t>(e),
+                                                               static_cast<uint32_t>(row_ids[j])));
+                if (pick < 0 || g > best || (g == best && row_ids[j] < row_ids[pick])) {
+                    pick = j;
+                    best = g;
+                }
+            }
+            check(drawn.draft_tokens[static_cast<size_t>(e)] == static_cast<uint32_t>(row_ids[pick]),
+                  "sampled CandidateSelector differs from the keyed Gumbel reference draw");
+            if (e == 0) counts[static_cast<size_t>(pick)]++;
+        }
+    }
+    double chi2 = 0.0, z_sum = 0.0;
+    const float z0_max = *std::max_element(mc_logits.begin(), mc_logits.begin() + K);
+    for (int j = 0; j < K; ++j) z_sum += std::exp((mc_logits[static_cast<size_t>(j)] - z0_max) / temp);
+    for (int j = 0; j < K; ++j) {
+        const double expected = kTrials * std::exp((mc_logits[static_cast<size_t>(j)] - z0_max) / temp) / z_sum;
+        const double diff = counts[static_cast<size_t>(j)] - expected;
+        chi2 += diff * diff / expected;
+    }
+    // df = 15, critical value at p = 0.001 is 37.697.
+    check(chi2 < 37.697, "keyed Gumbel draws do not follow softmax(logit / T)");
+    auto again = select_candidates(h_prop, mc_id_arr, mc_logit_arr, anchor, plain, mzero.weights, sampled(temp, 1000, 77));
+    auto first = select_candidates(h_prop, mc_id_arr, mc_logit_arr, anchor, plain, mzero.weights, sampled(temp, 1000, 77));
+    check(again.draft_tokens == first.draft_tokens, "sampled draft must be a pure function of (seed, abs_pos)");
 
     // Verify tie-breaking chooses the smallest token_id regardless of input order.
     {
@@ -827,10 +843,10 @@ void test_candidate_selector_greedy_and_chi2() {
         }
         auto tie_prop = select_candidates(h_prop, Array(tie_ids.data(), {steps, K}, mx::int32),
                                           Array(tie_logits.data(), {steps, K}, mx::float32),
-                                          anchor, cfg, mz.weights, 0.0f);
+                                          anchor, cfg, mz.weights);
         auto tie_prop_rev = select_candidates(h_prop, Array(tie_ids_rev.data(), {steps, K}, mx::int32),
                                               Array(tie_logits.data(), {steps, K}, mx::float32),
-                                              anchor, cfg, mz.weights, 0.0f);
+                                              anchor, cfg, mz.weights);
         for (uint32_t tok : tie_prop.draft_tokens) {
             check(tok == 17u, "tie-breaking must select smallest token_id");
         }
@@ -838,7 +854,7 @@ void test_candidate_selector_greedy_and_chi2() {
               "tie-breaking must be independent of candidate order");
     }
 
-    std::cout << "[PASS] test_candidate_selector_greedy_and_chi2 (chi2=" << chi2 << ")\n";
+    std::cout << "[PASS] test_candidate_selector_greedy_and_keyed_gumbel (chi2=" << chi2 << ")\n";
 }
 
 void test_quant_modes_bf16_q8_q4() {
@@ -889,10 +905,10 @@ void test_runtime_guards() {
     Array id_arr(ids.data(), {steps, K}, mx::int32);
     Array logit_arr(logits.data(), {steps, K}, mx::float32);
     expect_throws([&] {
-        select_candidates(h_prop, id_arr, logit_arr, 1u, cfg, m.weights, -0.1f);
+        select_candidates(h_prop, id_arr, logit_arr, 1u, cfg, m.weights, sampled(-0.1f));
     }, "negative temperature must throw");
     expect_throws([&] {
-        select_candidates(h_prop, id_arr, logit_arr, 1u, cfg, m.weights, std::numeric_limits<float>::quiet_NaN());
+        select_candidates(h_prop, id_arr, logit_arr, 1u, cfg, m.weights, sampled(std::numeric_limits<float>::quiet_NaN()));
     }, "NaN temperature must throw");
 
     // 2) NaN candidate logits skipped, all-NaN throws.
@@ -900,13 +916,13 @@ void test_runtime_guards() {
         auto nan_logits = logits;
         nan_logits[0] = std::numeric_limits<float>::quiet_NaN();
         auto prop = select_candidates(h_prop, id_arr, Array(nan_logits.data(), {steps, K}, mx::float32),
-                                      1u, cfg, m.weights, 0.0f);
+                                      1u, cfg, m.weights);
         check(prop.draft_tokens[0] != 2u, "NaN candidate logit must be skipped");
 
         std::vector<float> all_nan(static_cast<size_t>(steps) * K, std::numeric_limits<float>::quiet_NaN());
         expect_throws([&] {
             select_candidates(h_prop, id_arr, Array(all_nan.data(), {steps, K}, mx::float32),
-                              1u, cfg, m.weights, 0.0f);
+                              1u, cfg, m.weights);
         }, "all-NaN candidates must throw");
     }
 
@@ -920,14 +936,14 @@ void test_runtime_guards() {
         bad_logits[1] = 999.0f;
         auto prop = select_candidates(h_prop, Array(bad_ids.data(), {steps, K}, mx::int32),
                                       Array(bad_logits.data(), {steps, K}, mx::float32),
-                                      1u, cfg, m.weights, 0.0f);
+                                      1u, cfg, m.weights);
         check(prop.draft_tokens[0] >= 4u && prop.draft_tokens[0] < static_cast<uint32_t>(cfg.vocab_size),
               "out-of-range cand_ids must be safely ignored");
 
         std::vector<int32_t> all_bad(static_cast<size_t>(steps) * K, -3);
         expect_throws([&] {
             select_candidates(h_prop, Array(all_bad.data(), {steps, K}, mx::int32),
-                              logit_arr, 1u, cfg, m.weights, 0.0f);
+                              logit_arr, 1u, cfg, m.weights);
         }, "all out-of-range cand_ids must throw");
     }
 
@@ -961,8 +977,8 @@ void test_runtime_guards() {
         auto lm_fn = [&](const Array& h) {
             return mx::matmul(mx::astype(h, mx::float32), mx::transpose(mx::astype(lm_w, mx::float32)));
         };
-        auto p_pref = m.propose_block(st_prefix, 4u, embed, lm_fn, 0.0f, 0ULL, 2);
-        auto p_over = m.propose_block(st_full, 4u, embed, lm_fn, 0.0f, 0ULL, 2);
+        auto p_pref = m.propose_block(st_prefix, 4u, embed, lm_fn, {}, 2);
+        auto p_over = m.propose_block(st_full, 4u, embed, lm_fn, {}, 2);
         check(p_pref.draft_tokens == p_over.draft_tokens,
               "query_pos_override must isolate future history keys");
 
@@ -977,25 +993,6 @@ void test_runtime_guards() {
         }, "bad lm_head_fn rows must throw");
     }
 
-    // 6) verify_stochastic_step rejects NaN or negative probabilities.
-    {
-        std::mt19937_64 rng(99);
-        std::vector<int32_t> cids = {0, 1};
-        std::vector<float> q_bad = {std::numeric_limits<float>::quiet_NaN(), 0.5f};
-        std::vector<float> q_neg = {-0.1f, 1.1f};
-        std::vector<float> p_ok = {0.5f, 0.5f};
-        std::vector<float> p_bad = {0.5f, std::numeric_limits<float>::quiet_NaN()};
-        expect_throws([&] {
-            verify_stochastic_step(0, cids, q_bad, p_ok, rng);
-        }, "verify_stochastic_step must reject NaN draft_cand_probs");
-        expect_throws([&] {
-            verify_stochastic_step(0, cids, p_ok, p_bad, rng);
-        }, "verify_stochastic_step must reject NaN target_probs");
-        expect_throws([&] {
-            verify_stochastic_step(0, cids, q_neg, p_ok, rng);
-        }, "verify_stochastic_step must reject negative draft_cand_probs");
-    }
-
     std::cout << "[PASS] test_runtime_guards\n";
 }
 
@@ -1008,7 +1005,7 @@ int main() {
         test_rope_1m_precision();
         test_swa_2048_eviction_and_zero_rollback();
         test_causal_vs_bidirectional_and_qdim_mismatch();
-        test_candidate_selector_greedy_and_chi2();
+        test_candidate_selector_greedy_and_keyed_gumbel();
         test_quant_modes_bf16_q8_q4();
         test_runtime_guards();
         std::cout << "ALL DFLASH2 TESTS PASSED\n";

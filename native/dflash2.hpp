@@ -1,8 +1,20 @@
 #pragma once
 
 // Clean-room generic 5-layer DFlash2 block-diffusion speculative draft runtime.
+//
+// On the GPU the draft step reads its context in place: all layers share one KV ring
+// [layers, 2, kv_heads, ring_capacity, head_dim], a commit writes new rows with one fused
+// k_norm + RoPE + layout kernel and one slice_update per contiguous ring span, attention
+// reads the ring slots and the block keys directly with the sliding-window and causal
+// predicates on integer positions, and the top-k candidates come straight from the
+// lm_head logits in two passes. The stock MLX graph stays as the CPU path and as the test
+// reference. A sampled draft (temperature > 0) draws each candidate with the same
+// position-keyed Gumbel noise as the target readout (`sampling_readout.hpp`), so a
+// verifier that samples each row with that readout emits exactly the tokens of a plain
+// sampled decode.
 
 #include "metal_kernel.hpp"
+#include "sampling_readout.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
 #include <cmath>
@@ -10,7 +22,6 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -274,38 +285,18 @@ inline Array apply_neox_rope_precise(const Array& x, const Array& positions_i32,
                                        mx::add(mx::multiply(x0, s), mx::multiply(x1, c))}, -1), x.dtype());
 }
 
-struct DFlash2Proposal { std::vector<uint32_t> draft_tokens; std::vector<std::vector<int32_t>> candidate_ids; std::vector<std::vector<float>> candidate_probs; };
-struct StochasticVerifyResult { bool accepted = false; uint32_t token = 0; };
+struct DFlash2Proposal { std::vector<uint32_t> draft_tokens; };
 
-inline StochasticVerifyResult verify_stochastic_step(
-    uint32_t draft_token, std::span<const int32_t> draft_cand_ids,
-    std::span<const float> draft_cand_probs, std::span<const float> target_probs, std::mt19937_64& rng) {
-    if (draft_cand_ids.size() != draft_cand_probs.size() || target_probs.empty() || draft_token >= target_probs.size())
-        throw std::invalid_argument("verify_stochastic_step: invalid input dimensions");
-    for (float p : draft_cand_probs) if (!std::isfinite(p) || p < 0.0f) throw std::invalid_argument("verify_stochastic_step: invalid draft prob");
-    for (float p : target_probs) if (!std::isfinite(p) || p < 0.0f) throw std::invalid_argument("verify_stochastic_step: invalid target prob");
-    double q_d = 0.0;
-    for (size_t i = 0; i < draft_cand_ids.size(); ++i) if (draft_cand_ids[i] == static_cast<int32_t>(draft_token)) q_d += draft_cand_probs[i];
-    std::uniform_real_distribution<double> uni(0.0, 1.0);
-    if (uni(rng) < (q_d > 0.0 ? std::min(1.0, double(target_probs[draft_token]) / q_d) : 0.0)) return {true, draft_token};
-    std::vector<double> res(target_probs.size());
-    for (size_t v = 0; v < target_probs.size(); ++v) res[v] = double(target_probs[v]);
-    for (size_t i = 0; i < draft_cand_ids.size(); ++i)
-        if (draft_cand_ids[i] >= 0 && static_cast<size_t>(draft_cand_ids[i]) < res.size()) res[static_cast<size_t>(draft_cand_ids[i])] -= draft_cand_probs[i];
-    double sum = 0.0;
-    uint32_t last = 0;
-    for (size_t v = 0; v < res.size(); ++v) { res[v] = std::max(0.0, res[v]); if (res[v] > 0.0) { sum += res[v]; last = static_cast<uint32_t>(v); } }
-    if (sum <= 0.0) for (size_t v = 0; v < target_probs.size(); ++v) { res[v] = double(target_probs[v]); if (res[v] > 0.0) { sum += res[v]; last = static_cast<uint32_t>(v); } }
-    const double target = uni(rng) * sum;
-    double cdf = 0.0;
-    for (size_t v = 0; v < res.size(); ++v) { cdf += res[v]; if (target < cdf && res[v] > 0.0) return {false, static_cast<uint32_t>(v)}; }
-    return {false, last};
-}
-
+// Chooses one token per draft step among the top-k candidates. Greedy (temperature 0) takes
+// the highest finite score with ties to the lower token ID. A sampled draft takes the
+// argmax of (score - max) / T - log(-log u(seed, abs_pos + step, token)), the Gumbel key of
+// `vf::sampling::reference_sample`, so it lands on the target draw whenever the draft and
+// target orders agree.
 inline DFlash2Proposal select_candidates(
     const Array& h_prop, const Array& cand_ids, const Array& cand_logits,
     uint32_t anchor_id, const DFlash2Config& cfg, const DFlash2Weights& weights,
-    float temperature = 0.0f, uint64_t sample_seed = 0, std::span<const Array> extra_eval = {}) {
+    const sampling::Params& sample = {}, std::span<const Array> extra_eval = {}) {
+    const float temperature = sample.temperature;
     if (!std::isfinite(temperature) || temperature < 0.0f) throw std::invalid_argument("select_candidates: invalid temperature");
     const int steps = h_prop.shape(0), top_k = cand_ids.shape(1), rank = cfg.selector_rank,
               valid_vocab = cfg.effective_valid_vocab_size();
@@ -328,25 +319,19 @@ inline DFlash2Proposal select_candidates(
     const bool stochastic = temperature > 0.0f;
     DFlash2Proposal prop;
     prop.draft_tokens.reserve(static_cast<size_t>(steps));
-    prop.candidate_ids.resize(static_cast<size_t>(steps));
-    if (stochastic) prop.candidate_probs.resize(static_cast<size_t>(steps));
-    std::mt19937_64 rng(sample_seed);
     std::vector<float> ag(static_cast<size_t>(rank)), scores(static_cast<size_t>(top_k));
-    std::vector<int> order(static_cast<size_t>(top_k));
     uint32_t prev_id = anchor_id;
     for (int e = 0; e < steps; ++e) {
         if (prev_id >= static_cast<uint32_t>(cfg.vocab_size)) throw std::out_of_range("select_candidates: id out of range");
         const mx::bfloat16_t* a_row = a_ptr + static_cast<size_t>(prev_id) * static_cast<size_t>(rank);
         const float* g_e = g_ptr + static_cast<size_t>(e) * static_cast<size_t>(rank);
         for (int r = 0; r < rank; ++r) ag[static_cast<size_t>(r)] = static_cast<float>(a_row[r]) * g_e[r];
-        auto& step_ids = prop.candidate_ids[static_cast<size_t>(e)];
-        step_ids.resize(static_cast<size_t>(top_k));
+        const int32_t* step_ids = id_ptr + static_cast<size_t>(e) * static_cast<size_t>(top_k);
         float max_s = -std::numeric_limits<float>::infinity();
         int best_j = -1;
         for (int j = 0; j < top_k; ++j) {
             const int flat = e * top_k + j;
-            const int32_t cid = id_ptr[flat];
-            step_ids[static_cast<size_t>(j)] = cid;
+            const int32_t cid = step_ids[j];
             if (cid < 0 || cid >= valid_vocab) { scores[static_cast<size_t>(j)] = -std::numeric_limits<float>::infinity(); continue; }
             const mx::bfloat16_t* b_row = b_ptr + static_cast<size_t>(flat) * static_cast<size_t>(rank);
             float dot = 0.0f;
@@ -354,33 +339,477 @@ inline DFlash2Proposal select_candidates(
             float s = u_ptr[flat] + dot;
             if (cap > 0.0f) s = cap * std::tanh(s / cap);
             scores[static_cast<size_t>(j)] = s;
-            if (std::isfinite(s) && (best_j < 0 || s > max_s || (s == max_s && cid < step_ids[static_cast<size_t>(best_j)]))) {
+            if (std::isfinite(s) && (best_j < 0 || s > max_s || (s == max_s && cid < step_ids[best_j]))) {
                 max_s = s; best_j = j;
             }
         }
         if (best_j < 0) throw std::runtime_error("select_candidates: no finite valid candidate token in top_k");
         int chosen_j = best_j;
         if (stochastic) {
-            for (int j = 0; j < top_k; ++j) order[static_cast<size_t>(j)] = j;
-            std::sort(order.begin(), order.end(), [&](int a, int b) { return step_ids[static_cast<size_t>(a)] < step_ids[static_cast<size_t>(b)]; });
-            auto& probs = prop.candidate_probs[static_cast<size_t>(e)];
-            probs.resize(static_cast<size_t>(top_k), 0.0f);
-            double sum = 0.0, inv_t = 1.0 / static_cast<double>(temperature);
-            std::vector<double> p64(static_cast<size_t>(top_k), 0.0);
-            for (int j : order) if (std::isfinite(scores[static_cast<size_t>(j)])) {
-                p64[static_cast<size_t>(j)] = std::exp((double(scores[static_cast<size_t>(j)]) - double(max_s)) * inv_t);
-                sum += p64[static_cast<size_t>(j)];
+            const uint64_t abs_pos = sample.abs_pos + static_cast<uint64_t>(e);
+            float best_g = 0.0f;
+            chosen_j = -1;
+            for (int j = 0; j < top_k; ++j) {
+                const float s = scores[static_cast<size_t>(j)];
+                if (!std::isfinite(s)) continue;
+                const float g = sampling::gumbel_score(
+                    s, max_s, temperature, sampling::uniform(sample.seed, abs_pos, static_cast<uint32_t>(step_ids[j])));
+                if (chosen_j < 0 || g > best_g || (g == best_g && step_ids[j] < step_ids[chosen_j])) {
+                    best_g = g; chosen_j = j;
+                }
             }
-            if (!(sum > 0.0 && std::isfinite(sum))) throw std::runtime_error("select_candidates: non-finite proposal sum");
-            for (int j = 0; j < top_k; ++j) probs[static_cast<size_t>(j)] = static_cast<float>(p64[static_cast<size_t>(j)] / sum);
-            const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng) * sum;
-            double cdf = 0.0;
-            for (int j : order) { cdf += p64[static_cast<size_t>(j)]; if (u < cdf && p64[static_cast<size_t>(j)] > 0.0) { chosen_j = j; break; } }
         }
-        prev_id = static_cast<uint32_t>(step_ids[static_cast<size_t>(chosen_j)]);
+        prev_id = static_cast<uint32_t>(step_ids[chosen_j]);
         prop.draft_tokens.push_back(prev_id);
     }
     return prop;
+}
+
+// Top-k candidates of each logits row over the first `valid_vocab` columns: [rows, k] token
+// IDs and their FP32 logits. Stock MLX graph (argpartition over the FP32 row).
+inline std::pair<Array, Array> top_candidates_reference(const Array& logits, int valid_vocab, int k) {
+    const int rows = logits.shape(0);
+    Array lf = logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
+    if (valid_vocab < lf.shape(1)) lf = mx::slice(lf, {0, 0}, {rows, valid_vocab});
+    Array ids = (k == valid_vocab)
+        ? mx::broadcast_to(mx::reshape(mx::arange(valid_vocab, mx::int32), {1, k}), {rows, k})
+        : mx::slice(mx::argpartition(mx::negative(lf), k - 1, -1), {0, 0}, {rows, k});
+    return {ids, mx::take_along_axis(lf, ids, -1)};
+}
+
+namespace detail {
+constexpr int topk_spans = 64;
+constexpr int topk_threads = 256;
+constexpr int topk_max_k = 64;
+
+// Order: larger FP32 value first, ties to the lower token ID, NaN last. Each pass keeps a
+// sorted list of K per thread and emits the K best of the threadgroup in K argmax rounds.
+inline const char* topk_header() {
+    return R"metal(
+constant constexpr uint VF_DF2_TPG = 256;
+constant constexpr uint VF_DF2_SPANS = 64;
+
+inline bool vf_df2_better(uint ak, uint ai, uint bk, uint bi) {
+    return ak > bk || (ak == bk && ai < bi);
+}
+
+inline uint vf_df2_key(float v) {
+    const uint b = as_type<uint>(v);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return 0u;
+    }
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+inline float vf_df2_value(uint k) {
+    if (k == 0u) {
+        return as_type<float>(0x7fc00000u);
+    }
+    return as_type<float>((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
+}
+
+template <int K>
+struct VfDf2List {
+    uint key[K];
+    uint idx[K];
+};
+
+template <int K>
+inline void vf_df2_clear(thread VfDf2List<K>& l) {
+    for (int j = 0; j < K; ++j) {
+        l.key[j] = 0u;
+        l.idx[j] = 0xffffffffu;
+    }
+}
+
+template <int K>
+inline void vf_df2_insert(thread VfDf2List<K>& l, uint k, uint i) {
+    if (!vf_df2_better(k, i, l.key[K - 1], l.idx[K - 1])) {
+        return;
+    }
+    for (int j = 0; j < K; ++j) {
+        if (vf_df2_better(k, i, l.key[j], l.idx[j])) {
+            const uint tk = l.key[j];
+            const uint ti = l.idx[j];
+            l.key[j] = k;
+            l.idx[j] = i;
+            k = tk;
+            i = ti;
+        }
+    }
+}
+
+template <int K>
+inline void vf_df2_merge(thread VfDf2List<K>& l, threadgroup uint* sk, threadgroup uint* si,
+                         threadgroup uint* rk, threadgroup uint* ri, uint tid) {
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    for (int r = 0; r < K; ++r) {
+        uint bk = l.key[0];
+        uint bi = l.idx[0];
+        for (ushort o = 16; o > 0; o >>= 1) {
+            const uint ok = simd_shuffle_xor(bk, o);
+            const uint oi = simd_shuffle_xor(bi, o);
+            if (vf_df2_better(ok, oi, bk, bi)) {
+                bk = ok;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            sk[sg] = bk;
+            si[sg] = bi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            uint ck = lane < VF_DF2_TPG / 32u ? sk[lane] : 0u;
+            uint ci = lane < VF_DF2_TPG / 32u ? si[lane] : 0xffffffffu;
+            for (ushort o = 16; o > 0; o >>= 1) {
+                const uint ok = simd_shuffle_xor(ck, o);
+                const uint oi = simd_shuffle_xor(ci, o);
+                if (vf_df2_better(ok, oi, ck, ci)) {
+                    ck = ok;
+                    ci = oi;
+                }
+            }
+            if (lane == 0u) {
+                rk[r] = ck;
+                ri[r] = ci;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (l.key[0] == rk[r] && l.idx[0] == ri[r]) {
+            for (int j = 0; j + 1 < K; ++j) {
+                l.key[j] = l.key[j + 1];
+                l.idx[j] = l.idx[j + 1];
+            }
+            l.key[K - 1] = 0u;
+            l.idx[K - 1] = 0xffffffffu;
+        }
+    }
+}
+)metal";
+}
+
+inline const char* topk_span_source() {
+    return R"metal(
+    const uint span_id = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint V = uint(dims[0]);
+    const size_t base = size_t(row) * size_t(dims[1]);
+    const uint span = (V + VF_DF2_SPANS - 1u) / VF_DF2_SPANS;
+    const uint begin = metal::min(V, span_id * span);
+    const uint end = metal::min(V, begin + span);
+    VfDf2List<K> list;
+    vf_df2_clear(list);
+    for (uint col = begin + tid; col < end; col += VF_DF2_TPG) {
+        vf_df2_insert(list, vf_df2_key(float(inp[base + col])), col);
+    }
+    threadgroup uint sk[VF_DF2_TPG / 32u];
+    threadgroup uint si[VF_DF2_TPG / 32u];
+    threadgroup uint rk[K];
+    threadgroup uint ri[K];
+    vf_df2_merge(list, sk, si, rk, ri, tid);
+    const size_t out = (size_t(row) * VF_DF2_SPANS + span_id) * uint(K);
+    for (uint j = tid; j < uint(K); j += VF_DF2_TPG) {
+        part_key[out + j] = rk[j];
+        part_idx[out + j] = ri[j];
+    }
+    )metal";
+}
+
+inline const char* topk_merge_source() {
+    return R"metal(
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const size_t src = size_t(row) * VF_DF2_SPANS * uint(K);
+    VfDf2List<K> list;
+    vf_df2_clear(list);
+    for (uint c = tid; c < VF_DF2_SPANS * uint(K); c += VF_DF2_TPG) {
+        vf_df2_insert(list, part_key[src + c], part_idx[src + c]);
+    }
+    threadgroup uint sk[VF_DF2_TPG / 32u];
+    threadgroup uint si[VF_DF2_TPG / 32u];
+    threadgroup uint rk[K];
+    threadgroup uint ri[K];
+    vf_df2_merge(list, sk, si, rk, ri, tid);
+    for (uint j = tid; j < uint(K); j += VF_DF2_TPG) {
+        ids[size_t(row) * uint(K) + j] = as_type<int>(ri[j]);
+        vals[size_t(row) * uint(K) + j] = vf_df2_value(rk[j]);
+    }
+    )metal";
+}
+
+constexpr int attend_simdgroups = 8;
+constexpr int attend_sub = 64;
+constexpr int attend_span = attend_simdgroups * attend_sub;
+
+// Split-KV pass over the ring slots and the block keys of one layer. Key j counts back
+// from the newest key, so a key keeps its split, simdgroup and order whatever the history
+// length, and masked keys are skipped without touching the running sums.
+inline const char* attend_source() {
+    return R"metal(
+    const int B = dims[0], HQ = dims[1], HKV = dims[2], CAP = dims[3], layer = dims[4];
+    const int wc = dims[5], hist = dims[6], P = dims[7], window = dims[8], causal = dims[9], NS = dims[10];
+    const int s = int(threadgroup_position_in_grid.x);
+    const int h = int(threadgroup_position_in_grid.y);
+    const int r = int(threadgroup_position_in_grid.z);
+    const int tid = int(thread_position_in_threadgroup.x);
+    const int lane = tid & 31;
+    const int sg = tid >> 5;
+    constexpr int PER = (D + 31) / 32;
+    constexpr int SG = 8;
+    constexpr int SUB = 64;
+    const int total = hist + B;
+    const int qp = P + r;
+    const int kvh = h / (HQ / HKV);
+    const float scale = fs[0];
+    float qv[PER];
+    float acc[PER];
+    const size_t qb = (size_t(r) * size_t(HQ) + size_t(h)) * size_t(D);
+    for (int i = 0; i < PER; ++i) {
+        const int e = lane + 32 * i;
+        qv[i] = e < D ? float(q[qb + size_t(e)]) * scale : 0.0f;
+        acc[i] = 0.0f;
+    }
+    // The running max starts at the first unmasked key, so no infinity enters the fast-math
+    // exp. An empty partial keeps l = 0 and m = 0 and the merges skip it.
+    float m = 0.0f;
+    float l = 0.0f;
+    const size_t plane = size_t(CAP) * size_t(D);
+    const size_t kbase = (size_t(layer) * 2 * size_t(HKV) + size_t(kvh)) * plane;
+    const size_t vbase = kbase + size_t(HKV) * plane;
+    const int first = (s * SG + sg) * SUB;
+    const int last = metal::min(total, first + SUB);
+    for (int jp = first; jp < last; ++jp) {
+        const int j = total - 1 - jp;
+        const bool from_ring = j < hist;
+        int kp;
+        size_t koff;
+        size_t voff;
+        if (from_ring) {
+            int slot = wc - hist + j;
+            if (slot < 0) {
+                slot += CAP;
+            }
+            kp = rpos[slot];
+            koff = kbase + size_t(slot) * size_t(D);
+            voff = vbase + size_t(slot) * size_t(D);
+        } else {
+            const int b = j - hist;
+            kp = P + b;
+            koff = (size_t(b) * size_t(HKV) + size_t(kvh)) * size_t(D);
+            voff = koff;
+        }
+        const bool ok = kp >= 0 && (!from_ring || kp < P) && (qp - kp) < window &&
+                        (causal != 0 ? kp <= qp : kp <= P + B - 1);
+        if (!ok) {
+            continue;
+        }
+        float dot = 0.0f;
+        for (int i = 0; i < PER; ++i) {
+            const int e = lane + 32 * i;
+            if (e < D) {
+                dot += qv[i] * (from_ring ? float(ring[koff + size_t(e)]) : float(kb[koff + size_t(e)]));
+            }
+        }
+        dot = simd_sum(dot);
+        const bool first_key = l == 0.0f;
+        const float mn = first_key ? dot : metal::max(m, dot);
+        const float a = first_key ? 0.0f : metal::exp(m - mn);
+        const float w = first_key ? 1.0f : metal::exp(dot - mn);
+        l = l * a + w;
+        for (int i = 0; i < PER; ++i) {
+            const int e = lane + 32 * i;
+            if (e < D) {
+                const float v = from_ring ? float(ring[voff + size_t(e)]) : float(vb[voff + size_t(e)]);
+                acc[i] = acc[i] * a + w * v;
+            }
+        }
+        m = mn;
+    }
+    threadgroup float tm[SG];
+    threadgroup float tl[SG];
+    threadgroup float ta[SG * D];
+    if (lane == 0) {
+        tm[sg] = m;
+        tl[sg] = l;
+    }
+    for (int i = 0; i < PER; ++i) {
+        const int e = lane + 32 * i;
+        if (e < D) {
+            ta[sg * D + e] = acc[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) {
+        return;
+    }
+    float M = 0.0f;
+    bool any = false;
+    for (int u = 0; u < SG; ++u) {
+        if (tl[u] > 0.0f) {
+            M = any ? metal::max(M, tm[u]) : tm[u];
+            any = true;
+        }
+    }
+    float L = 0.0f;
+    float sum[PER];
+    for (int i = 0; i < PER; ++i) {
+        sum[i] = 0.0f;
+    }
+    for (int u = 0; u < SG; ++u) {
+        if (!(tl[u] > 0.0f)) {
+            continue;
+        }
+        const float w = metal::exp(tm[u] - M);
+        L += tl[u] * w;
+        for (int i = 0; i < PER; ++i) {
+            const int e = lane + 32 * i;
+            if (e < D) {
+                sum[i] += ta[u * D + e] * w;
+            }
+        }
+    }
+    const size_t pb = (size_t(r) * size_t(HQ) + size_t(h)) * size_t(NS) + size_t(s);
+    for (int i = 0; i < PER; ++i) {
+        const int e = lane + 32 * i;
+        if (e < D) {
+            part_o[pb * size_t(D) + size_t(e)] = sum[i];
+        }
+    }
+    if (lane == 0) {
+        part_ml[pb * 2] = M;
+        part_ml[pb * 2 + 1] = L;
+    }
+    )metal";
+}
+
+inline const char* attend_merge_source() {
+    return R"metal(
+    const int HQ = dims[0], NS = dims[1];
+    const int h = int(threadgroup_position_in_grid.y);
+    const int r = int(threadgroup_position_in_grid.z);
+    const int lane = int(thread_position_in_threadgroup.x);
+    constexpr int PER = (D + 31) / 32;
+    const size_t pb = (size_t(r) * size_t(HQ) + size_t(h)) * size_t(NS);
+    float M = 0.0f;
+    bool any = false;
+    for (int s = 0; s < NS; ++s) {
+        if (part_ml[(pb + size_t(s)) * 2 + 1] > 0.0f) {
+            const float ms = part_ml[(pb + size_t(s)) * 2];
+            M = any ? metal::max(M, ms) : ms;
+            any = true;
+        }
+    }
+    float L = 0.0f;
+    float sum[PER];
+    for (int i = 0; i < PER; ++i) {
+        sum[i] = 0.0f;
+    }
+    for (int s = 0; s < NS; ++s) {
+        const float ls = part_ml[(pb + size_t(s)) * 2 + 1];
+        if (!(ls > 0.0f)) {
+            continue;
+        }
+        const float w = metal::exp(part_ml[(pb + size_t(s)) * 2] - M);
+        L += ls * w;
+        for (int i = 0; i < PER; ++i) {
+            const int e = lane + 32 * i;
+            if (e < D) {
+                sum[i] += part_o[(pb + size_t(s)) * size_t(D) + size_t(e)] * w;
+            }
+        }
+    }
+    const size_t ob = (size_t(r) * size_t(HQ) + size_t(h)) * size_t(D);
+    for (int i = 0; i < PER; ++i) {
+        const int e = lane + 32 * i;
+        if (e < D) {
+            out[ob + size_t(e)] = T(sum[i] / L);
+        }
+    }
+    )metal";
+}
+
+// One simdgroup per (row, layer, K or V, kv head). K rows get the k_norm RMSNorm (BF16
+// rounding as `mx::fast::rms_norm`) and the precise NeoX RoPE of `apply_neox_rope_precise`.
+// The output is the ring layout [layers, 2, kv_heads, rows, head_dim].
+inline const char* absorb_source() {
+    return R"metal(
+    #pragma clang fp contract(off)
+    const int n = dims[0], LAYERS = dims[1], HKV = dims[2];
+    const int lane = int(thread_position_in_threadgroup.x);
+    const int slot = int(threadgroup_position_in_grid.y);
+    const int t = int(threadgroup_position_in_grid.z);
+    const int lk = slot / HKV;
+    const int kind = lk & 1;
+    const int layer = lk >> 1;
+    const size_t src = size_t(t) * size_t(2 * LAYERS * HKV) * size_t(D) + size_t(slot) * size_t(D);
+    const size_t dst = (size_t(slot) * size_t(n) + size_t(t)) * size_t(D);
+    if (kind == 1) {
+        for (int e = lane; e < D; e += 32) {
+            out[dst + size_t(e)] = kv[src + size_t(e)];
+        }
+        return;
+    }
+    float ss = 0.0f;
+    for (int e = lane; e < D; e += 32) {
+        const float x = float(kv[src + size_t(e)]);
+        ss += x * x;
+    }
+    ss = simd_sum(ss);
+    const float inv = metal::precise::rsqrt(ss / float(D) + fs[0]);
+    threadgroup float yb[D];
+    for (int e = lane; e < D; e += 32) {
+        const T xn = T(float(kv[src + size_t(e)]) * inv);
+        yb[e] = float(T(float(xn) * float(kn[size_t(layer) * size_t(D) + size_t(e)])));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int HALF = D / 2;
+    const float p = float(pos[t]);
+    for (int idx = lane; idx < HALF; idx += 32) {
+        const float ih = inv_hi[idx], il = inv_lo[idx];
+        const float p_hi = p * ih, p_lo = metal::fma(p, ih, -p_hi) + p * il;
+        const float turns = metal::rint(p_hi * 0.15915494309189535f);
+        const float angle = metal::fma(-turns, 6.2831854820251465f, p_hi) + (p_lo - turns * -1.7484555314695377e-7f);
+        const float c = metal::precise::cos(angle), sn = metal::precise::sin(angle);
+        const float x0 = yb[idx], x1 = yb[idx + HALF];
+        out[dst + size_t(idx)] = T(x0 * c - x1 * sn);
+        out[dst + size_t(idx + HALF)] = T(x0 * sn + x1 * c);
+    }
+    )metal";
+}
+} // namespace detail
+
+// GPU top-k over BF16, FP16 or FP32 logits without an FP32 copy of the vocabulary. The
+// result is the k best under (larger value, lower token ID), best first, with the FP32
+// value of each logit bit for bit.
+inline std::pair<Array, Array> top_candidates_device(const Array& logits, int valid_vocab, int k) {
+    static const auto span_kernel = vf::metal_kernel(
+        "vf_dflash2_topk_bf16_span64", {"inp", "dims"}, {"part_key", "part_idx"},
+        detail::topk_span_source(), detail::topk_header());
+    static const auto merge_kernel = vf::metal_kernel(
+        "vf_dflash2_topk_merge64", {"part_key", "part_idx"}, {"ids", "vals"},
+        detail::topk_merge_source(), detail::topk_header());
+    const int rows = logits.shape(0);
+    const int32_t dims[2] = {valid_vocab, logits.shape(1)};
+    auto parts = span_kernel({logits, Array(dims, {2}, mx::int32)},
+                             {{rows, detail::topk_spans, k}, {rows, detail::topk_spans, k}}, {mx::uint32, mx::uint32},
+                             {detail::topk_spans * detail::topk_threads, rows, 1}, {detail::topk_threads, 1, 1},
+                             {{"T", logits.dtype()}, {"K", k}}, std::nullopt, false, {});
+    auto out = merge_kernel({parts[0], parts[1]}, {{rows, k}, {rows, k}}, {mx::int32, mx::float32},
+                            {detail::topk_threads, rows, 1}, {detail::topk_threads, 1, 1},
+                            {{"K", k}}, std::nullopt, false, {});
+    return {out[0], out[1]};
+}
+
+inline std::pair<Array, Array> top_candidates(const Array& logits, int valid_vocab, int k) {
+    const auto dtype = logits.dtype();
+    if (mx::default_device() == mx::Device::gpu && k < valid_vocab && k <= detail::topk_max_k &&
+        (dtype == mx::bfloat16 || dtype == mx::float16 || dtype == mx::float32)) {
+        return top_candidates_device(logits, valid_vocab, k);
+    }
+    return top_candidates_reference(logits, valid_vocab, k);
 }
 
 class DFlash2Model;
@@ -388,7 +817,8 @@ class DFlash2Model;
 struct DFlash2State {
     int num_layers = 0, num_kv_heads = 0, head_dim = 0, sliding_window = 2048, ring_capacity = 2064;
     int write_cursor = 0, valid_count = 0, next_pos = 0;
-    std::vector<Array> ring_k, ring_v;
+    // [num_layers, 2 (K, V), num_kv_heads, ring_capacity, head_dim] BF16.
+    Array ring{0.0f};
     std::vector<int> ring_positions;
 
     DFlash2State() = default;
@@ -396,24 +826,24 @@ struct DFlash2State {
         : num_layers(cfg.num_hidden_layers), num_kv_heads(cfg.num_key_value_heads),
           head_dim(cfg.head_dim), sliding_window(cfg.sliding_window),
           ring_capacity(cfg.sliding_window + std::max(cfg.block_size, 16)),
-          ring_positions(static_cast<size_t>(ring_capacity), -1) {
-        for (int l = 0; l < num_layers; ++l) {
-            ring_k.push_back(mx::zeros({num_kv_heads, ring_capacity, head_dim}, mx::bfloat16));
-            ring_v.push_back(mx::zeros({num_kv_heads, ring_capacity, head_dim}, mx::bfloat16));
-        }
-    }
+          ring(mx::zeros({num_layers, 2, num_kv_heads, ring_capacity, head_dim}, mx::bfloat16)),
+          ring_positions(static_cast<size_t>(ring_capacity), -1) {}
 
     int committed_length() const { return next_pos; }
     void reset() { write_cursor = valid_count = next_pos = 0; std::fill(ring_positions.begin(), ring_positions.end(), -1); }
 
-    Array slice_ring(const Array& buf, int take) const {
+    // The `take` newest rows of one layer's K (kind 0) or V (kind 1), oldest first:
+    // [1, num_kv_heads, take, head_dim].
+    Array history(int layer, int kind, int take) const {
         if (take <= 0) return mx::zeros({1, num_kv_heads, 0, head_dim}, mx::bfloat16);
         const int s0 = (write_cursor - take + ring_capacity) % ring_capacity;
+        auto part = [&](int begin, int end) {
+            return mx::slice(ring, {layer, kind, 0, begin, 0}, {layer + 1, kind + 1, num_kv_heads, end, head_dim});
+        };
         Array sl = (s0 + take <= ring_capacity)
-            ? mx::slice(buf, {0, s0, 0}, {num_kv_heads, s0 + take, head_dim})
-            : mx::concatenate({mx::slice(buf, {0, s0, 0}, {num_kv_heads, ring_capacity, head_dim}),
-                               mx::slice(buf, {0, 0, 0}, {num_kv_heads, s0 + take - ring_capacity, head_dim})}, 1);
-        return mx::expand_dims(sl, 0);
+            ? part(s0, s0 + take)
+            : mx::concatenate({part(s0, ring_capacity), part(0, s0 + take - ring_capacity)}, 3);
+        return mx::reshape(sl, {1, num_kv_heads, take, head_dim});
     }
 
     std::vector<int> recent_positions(int take) const {
@@ -426,9 +856,60 @@ struct DFlash2State {
     inline void commit_context(const DFlash2Model& model, const Array& tap_concat, const std::vector<int>& positions);
     template <class LmHeadFn>
     DFlash2Proposal propose_block(const DFlash2Model& model, uint32_t anchor_token_id, const Array& embed_tokens,
-                                  LmHeadFn&& lm_head_fn, float temperature = 0.0f, uint64_t sample_seed = 0,
+                                  LmHeadFn&& lm_head_fn, const sampling::Params& sample = {},
                                   int query_pos_override = -1) const;
 };
+
+// Block attention of one draft layer over the newest `hist_len` ring rows and the block
+// keys: q [B, H_q, d], k_blk and v_blk [B, H_kv, d], result [B, H_q * d]. Stock MLX graph
+// (ring copy, concatenation, boolean mask and fused SDPA).
+inline Array attend_ring_reference(const Array& q, const Array& k_blk, const Array& v_blk, const DFlash2State& st,
+                                   int layer, int P, int hist_len, const DFlash2Config& cfg) {
+    const int B = q.shape(0), H_q = q.shape(1), d_h = q.shape(2), total_k = hist_len + B;
+    const auto hist_pos = st.recent_positions(hist_len);
+    std::vector<uint8_t> mask_vals(static_cast<size_t>(B) * static_cast<size_t>(total_k), 0);
+    for (int r = 0; r < B; ++r) {
+        const int qp = P + r;
+        for (int j = 0; j < total_k; ++j) {
+            const int kp = (j < hist_len) ? hist_pos[static_cast<size_t>(j)] : (P + j - hist_len);
+            const bool ok = kp >= 0 && (j >= hist_len || kp < P) && (qp - kp) < cfg.sliding_window &&
+                            (cfg.is_causal ? (kp <= qp) : (kp <= P + B - 1));
+            mask_vals[static_cast<size_t>(r) * static_cast<size_t>(total_k) + static_cast<size_t>(j)] = ok ? 1 : 0;
+        }
+    }
+    Array attn_mask(reinterpret_cast<const bool*>(mask_vals.data()), {1, 1, B, total_k}, mx::bool_);
+    Array k4 = mx::expand_dims(mx::transpose(k_blk, {1, 0, 2}), 0);
+    Array v4 = mx::expand_dims(mx::transpose(v_blk, {1, 0, 2}), 0);
+    Array k_all = hist_len > 0 ? mx::concatenate({st.history(layer, 0, hist_len), k4}, 2) : k4;
+    Array v_all = hist_len > 0 ? mx::concatenate({st.history(layer, 1, hist_len), v4}, 2) : v4;
+    Array attn_out = mx::fast::scaled_dot_product_attention(
+        mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), k_all, v_all,
+        1.0f / std::sqrt(static_cast<float>(d_h)), -1, "", attn_mask);
+    return mx::reshape(mx::transpose(mx::squeeze(attn_out, 0), {1, 0, 2}), {B, H_q * d_h});
+}
+
+// The same attention read in place on the GPU. `ring_pos` is `st.ring_positions` on the
+// device.
+inline Array attend_ring_swa(const Array& q, const Array& k_blk, const Array& v_blk, const DFlash2State& st,
+                             const Array& ring_pos, int layer, int P, int hist_len, const DFlash2Config& cfg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dflash2_attend_ring_swa", {"q", "kb", "vb", "ring", "rpos", "dims", "fs"}, {"part_o", "part_ml"},
+        detail::attend_source());
+    static const auto merge = vf::metal_kernel(
+        "vf_dflash2_attend_merge", {"part_o", "part_ml", "dims"}, {"out"}, detail::attend_merge_source());
+    const int B = q.shape(0), H_q = q.shape(1), d_h = q.shape(2), H_kv = k_blk.shape(1);
+    const int splits = (hist_len + B + detail::attend_span - 1) / detail::attend_span;
+    const int32_t dims[11] = {B, H_q, H_kv, st.ring_capacity, layer, st.write_cursor, hist_len, P,
+                              cfg.sliding_window, cfg.is_causal ? 1 : 0, splits};
+    const float scale = 1.0f / std::sqrt(static_cast<float>(d_h));
+    auto parts = kernel({q, k_blk, v_blk, st.ring, ring_pos, Array(dims, {11}, mx::int32), Array(&scale, {1}, mx::float32)},
+                        {{B * H_q * splits * d_h}, {B * H_q * splits * 2}}, {mx::float32, mx::float32},
+                        {32 * detail::attend_simdgroups * splits, H_q, B}, {32 * detail::attend_simdgroups, 1, 1},
+                        {{"D", d_h}}, std::nullopt, false, {});
+    const int32_t merge_dims[2] = {H_q, splits};
+    return merge({parts[0], parts[1], Array(merge_dims, {2}, mx::int32)}, {{B, H_q * d_h}}, {q.dtype()},
+                 {32, H_q, B}, {32, 1, 1}, {{"T", q.dtype()}, {"D", d_h}}, std::nullopt, false, {})[0];
+}
 
 class DFlash2Model {
     NeoXRoPE rope_;
@@ -437,17 +918,69 @@ public:
     DFlash2Config config;
     DFlash2Weights weights;
 
+private:
+    // Every layer's k_norm weight, [num_layers, head_dim], for the fused commit kernel.
+    Array k_norms_;
+
+    static Array stack_k_norms(const DFlash2Weights& w) {
+        std::vector<Array> norms;
+        norms.reserve(w.layers.size());
+        for (const auto& layer : w.layers) norms.push_back(layer.k_norm);
+        Array stacked = mx::stack(norms, 0);
+        mx::eval(stacked);
+        return stacked;
+    }
+
+public:
     DFlash2Model(const DFlash2Config& cfg, DFlash2Weights w)
-        : rope_(cfg.rope_theta, cfg.head_dim), config(cfg), weights(std::move(w)) {}
+        : rope_(cfg.rope_theta, cfg.head_dim), config(cfg), weights(std::move(w)), k_norms_(stack_k_norms(weights)) {}
 
     static DFlash2Model load(const DFlash2Config& cfg, std::unordered_map<std::string, Array> tensors,
                              DraftQuant quant = DraftQuant::Bf16) { return {cfg, DFlash2Weights::load(cfg, std::move(tensors), quant)}; }
     DFlash2State create_state() const { return DFlash2State(config); }
 
+    // Ring rows [num_layers, 2, num_kv_heads, rows, head_dim] of the normalized context
+    // h_ctx [rows, hidden_size] at `positions` [rows]. Stock MLX graph.
+    Array absorb_rows_reference(const Array& h_ctx, const Array& positions) const {
+        const int rows = h_ctx.shape(0), H_kv = config.num_key_value_heads, d_h = config.head_dim;
+        std::vector<Array> layers;
+        layers.reserve(static_cast<size_t>(config.num_hidden_layers));
+        for (const auto& lw : weights.layers) {
+            Array k = mx::fast::rms_norm(mx::reshape(lw.k_proj.project(h_ctx), {rows, H_kv, d_h}), lw.k_norm, config.rms_norm_eps);
+            Array k_hm = mx::transpose(apply_neox_rope_precise(k, positions, rope_), {1, 0, 2});
+            Array v_hm = mx::transpose(mx::reshape(lw.v_proj.project(h_ctx), {rows, H_kv, d_h}), {1, 0, 2});
+            layers.push_back(mx::stack({k_hm, v_hm}, 0));
+        }
+        return mx::stack(layers, 0);
+    }
+
+    // The same rows from one fused GPU kernel over the stacked K and V projections.
+    Array absorb_rows(const Array& h_ctx, const Array& positions) const {
+        static const auto kernel = vf::metal_kernel(
+            "vf_dflash2_absorb_scatter_all5", {"kv", "kn", "pos", "inv_hi", "inv_lo", "dims", "fs"}, {"out"},
+            detail::absorb_source());
+        const int rows = h_ctx.shape(0), L = config.num_hidden_layers, H_kv = config.num_key_value_heads,
+                  d_h = config.head_dim;
+        std::vector<Array> proj;
+        proj.reserve(static_cast<size_t>(L) * 2u);
+        for (const auto& lw : weights.layers) {
+            proj.push_back(lw.k_proj.project(h_ctx));
+            proj.push_back(lw.v_proj.project(h_ctx));
+        }
+        Array kv = mx::concatenate(std::move(proj), 1);
+        const int32_t dims[3] = {rows, L, H_kv};
+        const float eps = config.rms_norm_eps;
+        return kernel({kv, k_norms_, positions, rope_.inv_hi, rope_.inv_lo, Array(dims, {3}, mx::int32),
+                       Array(&eps, {1}, mx::float32)},
+                      {{L, 2, H_kv, rows, d_h}}, {kv.dtype()}, {32, 2 * L * H_kv, rows}, {32, 1, 1},
+                      {{"T", kv.dtype()}, {"D", d_h}}, std::nullopt, false, {})[0];
+    }
+
     void commit_context(DFlash2State& state, const Array& tap_concat, const std::vector<int>& positions,
                         std::vector<Array>* deferred_eval = nullptr) const {
         const int n_rows = tap_concat.shape(0);
-        if (static_cast<int>(state.ring_k.size()) != config.num_hidden_layers || tap_concat.ndim() != 2 ||
+        const int L = config.num_hidden_layers, H_kv = config.num_key_value_heads, d_h = config.head_dim;
+        if (state.num_layers != L || state.ring.ndim() != 5 || tap_concat.ndim() != 2 ||
             tap_concat.shape(1) != config.tap_in_dim() || n_rows != static_cast<int>(positions.size()))
             throw std::invalid_argument("DFlash2Model::commit_context: state or input shape mismatch");
         if (n_rows == 0) return;
@@ -467,29 +1000,19 @@ public:
         }
         Array pos_arr(pos_tail.data(), {keep}, mx::int32);
         Array h_ctx = mx::fast::rms_norm(weights.fc.project(tail), weights.hidden_norm, config.rms_norm_eps);
-        const int H_kv = config.num_key_value_heads, d_h = config.head_dim;
-        std::vector<Array> ring_eval;
-        ring_eval.reserve(static_cast<size_t>(config.num_hidden_layers) * 2u);
-        for (int l = 0; l < config.num_hidden_layers; ++l) {
-            const auto& lw = weights.layers[static_cast<size_t>(l)];
-            Array k = mx::fast::rms_norm(mx::reshape(lw.k_proj.project(h_ctx), {keep, H_kv, d_h}), lw.k_norm, config.rms_norm_eps);
-            Array k_hm = mx::transpose(apply_neox_rope_precise(k, pos_arr, rope_), {1, 0, 2});
-            Array v_hm = mx::transpose(mx::reshape(lw.v_proj.project(h_ctx), {keep, H_kv, d_h}), {1, 0, 2});
-            for (int written = 0; written < keep;) {
-                const int slot = (state.write_cursor + written) % state.ring_capacity;
-                const int chunk = std::min(keep - written, state.ring_capacity - slot);
-                auto put = [&](Array& ring, const Array& src) {
-                    ring = mx::slice_update(ring, mx::slice(src, {0, written, 0}, {H_kv, written + chunk, d_h}), {0, slot, 0}, {H_kv, slot + chunk, d_h});
-                };
-                put(state.ring_k[static_cast<size_t>(l)], k_hm); put(state.ring_v[static_cast<size_t>(l)], v_hm);
-                written += chunk;
-            }
-            ring_eval.push_back(state.ring_k[static_cast<size_t>(l)]); ring_eval.push_back(state.ring_v[static_cast<size_t>(l)]);
+        Array rows = mx::default_device() == mx::Device::gpu ? absorb_rows(h_ctx, pos_arr)
+                                                              : absorb_rows_reference(h_ctx, pos_arr);
+        for (int written = 0; written < keep;) {
+            const int slot = (state.write_cursor + written) % state.ring_capacity;
+            const int chunk = std::min(keep - written, state.ring_capacity - slot);
+            Array src = chunk == keep ? rows : mx::slice(rows, {0, 0, 0, written, 0}, {L, 2, H_kv, written + chunk, d_h});
+            state.ring = mx::slice_update(state.ring, src, {0, 0, 0, slot, 0}, {L, 2, H_kv, slot + chunk, d_h});
+            written += chunk;
         }
         if (deferred_eval && keep <= config.block_size) {
-            deferred_eval->insert(deferred_eval->end(), ring_eval.begin(), ring_eval.end());
+            deferred_eval->push_back(state.ring);
         } else {
-            mx::eval(std::move(ring_eval));
+            mx::eval(state.ring);
         }
         state.write_cursor = (state.write_cursor + keep) % state.ring_capacity;
         state.valid_count = std::min(state.valid_count + keep, state.ring_capacity);
@@ -503,9 +1026,11 @@ public:
         commit_context(state, tap_concat, pos, deferred_eval);
     }
 
+    // `sample` keys a sampled draft: token e of the block is drawn at `sample.abs_pos + e`,
+    // the position the target readout uses for the same token.
     template <class LmHeadFn>
     DFlash2Proposal propose_block_with_embeddings(const DFlash2State& state, uint32_t anchor_token_id, const Array& blk_embeds,
-                                                  LmHeadFn&& lm_head_fn, float temperature = 0.0f, uint64_t sample_seed = 0,
+                                                  LmHeadFn&& lm_head_fn, const sampling::Params& sample = {},
                                                   int query_pos_override = -1, std::span<const Array> extra_eval = {}) const {
         const int B = config.block_size, D = config.hidden_size, P = (query_pos_override >= 0) ? query_pos_override : state.next_pos;
         if (anchor_token_id >= static_cast<uint32_t>(config.vocab_size) || P < 0 || P + B > config.max_position_embeddings)
@@ -516,22 +1041,13 @@ public:
         std::vector<int32_t> q_pos_vec(static_cast<size_t>(B));
         for (int r = 0; r < B; ++r) q_pos_vec[static_cast<size_t>(r)] = P + r;
         Array blk_pos(q_pos_vec.data(), {B}, mx::int32);
-        const int hist_len = std::min(state.valid_count, config.sliding_window), total_k = hist_len + B;
-        const auto hist_pos = state.recent_positions(hist_len);
-        std::vector<uint8_t> mask_vals(static_cast<size_t>(B) * static_cast<size_t>(total_k), 0);
-        for (int r = 0; r < B; ++r) {
-            const int qp = P + r;
-            for (int j = 0; j < total_k; ++j) {
-                const int kp = (j < hist_len) ? hist_pos[static_cast<size_t>(j)] : (P + j - hist_len);
-                const bool ok = kp >= 0 && (j >= hist_len || kp < P) && (qp - kp) < config.sliding_window &&
-                                (config.is_causal ? (kp <= qp) : (kp <= P + B - 1));
-                mask_vals[static_cast<size_t>(r) * static_cast<size_t>(total_k) + static_cast<size_t>(j)] = ok ? 1 : 0;
-            }
-        }
-        Array attn_mask(reinterpret_cast<const bool*>(mask_vals.data()), {1, 1, B, total_k}, mx::bool_);
+        const int hist_len = std::min(state.valid_count, config.sliding_window);
+        const bool gpu = mx::default_device() == mx::Device::gpu;
+        const std::optional<Array> ring_pos = gpu
+            ? std::optional<Array>(Array(state.ring_positions.data(), {state.ring_capacity}, mx::int32))
+            : std::nullopt;
 
         const int H_q = config.num_attention_heads, H_kv = config.num_key_value_heads, d_h = config.head_dim;
-        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(d_h));
         auto prep_qk = [&](const Array& proj, const Array& norm_w, int heads) {
             return apply_neox_rope_precise(mx::fast::rms_norm(mx::reshape(proj, {B, heads, d_h}), norm_w, config.rms_norm_eps),
                                            blk_pos, rope_);
@@ -542,13 +1058,10 @@ public:
             Array d_attn = grouped_conv_delta(u_attn, lw.attn_conv_kproj, config);
             Array u_t = grouped_conv_apply(u_attn, lw.attn_conv_base, d_attn, 0, config);
             Array q = prep_qk(lw.q_proj.project(u_t), lw.q_norm, H_q);
-            Array k_blk = mx::expand_dims(mx::transpose(prep_qk(lw.k_proj.project(u_t), lw.k_norm, H_kv), {1, 0, 2}), 0);
-            Array v_blk = mx::expand_dims(mx::transpose(mx::reshape(lw.v_proj.project(u_t), {B, H_kv, d_h}), {1, 0, 2}), 0);
-            Array k_all = hist_len > 0 ? mx::concatenate({state.slice_ring(state.ring_k[static_cast<size_t>(l)], hist_len), k_blk}, 2) : k_blk;
-            Array v_all = hist_len > 0 ? mx::concatenate({state.slice_ring(state.ring_v[static_cast<size_t>(l)], hist_len), v_blk}, 2) : v_blk;
-            Array attn_out = mx::fast::scaled_dot_product_attention(
-                mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), k_all, v_all, attn_scale, -1, "", attn_mask);
-            Array attn_flat = mx::reshape(mx::transpose(mx::squeeze(attn_out, 0), {1, 0, 2}), {B, config.q_dim()});
+            Array k_blk = prep_qk(lw.k_proj.project(u_t), lw.k_norm, H_kv);
+            Array v_blk = mx::reshape(lw.v_proj.project(u_t), {B, H_kv, d_h});
+            Array attn_flat = gpu ? attend_ring_swa(q, k_blk, v_blk, state, *ring_pos, l, P, hist_len, config)
+                                  : attend_ring_reference(q, k_blk, v_blk, state, l, P, hist_len, config);
             x = grouped_conv_apply(lw.o_proj.project(attn_flat), lw.attn_conv_base, d_attn, 1, config, x);
 
             Array u_mlp = mx::fast::rms_norm(x, lw.post_attention_layernorm, config.rms_norm_eps);
@@ -565,19 +1078,14 @@ public:
         if (logits.ndim() != 2 || logits.shape(0) != B - 1 || logits.shape(1) <= 0) {
             throw std::invalid_argument("DFlash2Model::propose_block: invalid lm_head logits shape");
         }
-        if (logits.dtype() != mx::float32) logits = mx::astype(logits, mx::float32);
         const int valid_vocab = std::min(config.effective_valid_vocab_size(), logits.shape(1));
-        if (valid_vocab < logits.shape(1)) logits = mx::slice(logits, {0, 0}, {B - 1, valid_vocab});
         const int k = std::min(config.selector_top_k, valid_vocab);
-        Array cand_ids = (k == valid_vocab)
-            ? mx::broadcast_to(mx::reshape(mx::arange(valid_vocab, mx::int32), {1, k}), {B - 1, k})
-            : mx::slice(mx::argpartition(mx::negative(logits), k - 1, -1), {0, 0}, {B - 1, k});
-        return select_candidates(h_prop, cand_ids, mx::take_along_axis(logits, cand_ids, -1),
-                                 anchor_token_id, config, weights, temperature, sample_seed, extra_eval);
+        const auto [cand_ids, cand_logits] = top_candidates(logits, valid_vocab, k);
+        return select_candidates(h_prop, cand_ids, cand_logits, anchor_token_id, config, weights, sample, extra_eval);
     }
     template <class LmHeadFn>
     DFlash2Proposal propose_block(const DFlash2State& state, uint32_t anchor_token_id, const Array& embed_tokens,
-                                  LmHeadFn&& lm_head_fn, float temperature = 0.0f, uint64_t sample_seed = 0,
+                                  LmHeadFn&& lm_head_fn, const sampling::Params& sample = {},
                                   int query_pos_override = -1) const {
         const int B = config.block_size, D = config.hidden_size;
         if (anchor_token_id >= static_cast<uint32_t>(config.vocab_size))
@@ -589,22 +1097,22 @@ public:
         blk_ids[0] = static_cast<int32_t>(anchor_token_id);
         Array x = mx::take(embed_tokens, Array(blk_ids.data(), {B}, mx::int32), 0);
         return propose_block_with_embeddings(state, anchor_token_id, x, std::forward<LmHeadFn>(lm_head_fn),
-                                             temperature, sample_seed, query_pos_override);
+                                             sample, query_pos_override);
     }
     DFlash2Proposal propose_block_with_weight(const DFlash2State& state, uint32_t anchor_token_id, const Array& embed_tokens,
-                                              const Array& lm_head_weight, float temperature = 0.0f, uint64_t sample_seed = 0,
+                                              const Array& lm_head_weight, const sampling::Params& sample = {},
                                               int query_pos_override = -1) const {
         return propose_block(state, anchor_token_id, embed_tokens, [&](const Array& h_prop) {
             return mx::matmul(mx::astype(h_prop, mx::float32), mx::transpose(mx::astype(lm_head_weight, mx::float32)));
-        }, temperature, sample_seed, query_pos_override);
+        }, sample, query_pos_override);
     }
 };
 inline void DFlash2State::commit_context(const DFlash2Model& model, const Array& tap_concat,
                                          const std::vector<int>& positions) { model.commit_context(*this, tap_concat, positions); }
 template <class LmHeadFn>
 DFlash2Proposal DFlash2State::propose_block(const DFlash2Model& model, uint32_t anchor_token_id, const Array& embed_tokens,
-                                            LmHeadFn&& lm_head_fn, float temperature, uint64_t sample_seed, int query_pos_override) const {
+                                            LmHeadFn&& lm_head_fn, const sampling::Params& sample, int query_pos_override) const {
     return model.propose_block(*this, anchor_token_id, embed_tokens, std::forward<LmHeadFn>(lm_head_fn),
-                               temperature, sample_seed, query_pos_override);
+                               sample, query_pos_override);
 }
 }  // namespace vf::dflash2

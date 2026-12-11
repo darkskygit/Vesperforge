@@ -88,6 +88,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     "native_ernie55_dspark": [([], {})],
     "native_ernie55_prefill_attn": [([], {})],
     "native_dflash2": [([], {})],
+    "native_dflash2_fast": [([], {})],
     "native_flash_dflash2": [([], {})],
 }
 

@@ -301,19 +301,38 @@ struct Fixture {
 
     using Caches = std::array<qwen35::Cache, 2>;
 
-    std::pair<uint32_t, Array> serial(Caches& caches, uint32_t input, int position) const {
+    // One plain decode step: the [1, vocab] logits of `input` at `position` and its draft taps.
+    std::pair<Array, Array> serial_scores(Caches& caches, uint32_t input, int position) const {
         const int32_t pos[] = {position, position, position};
         const Array positions(pos, {1, 3}, mx::int32);
         auto x = weights.embedding(Array(&input, {1}, mx::uint32), embed_name);
         auto first = qwen35::block(weights, layers[0].prefix, true, x, positions, caches[0], rotary);
         auto last = qwen35::block(weights, layers[1].prefix, false, first, positions, caches[1], rotary);
         auto logits = weights.linear(qwen35::norm(weights, last, qwen35::norm_name), head_name);
-        auto id = mx::argmax(logits, -1);
-        mx::eval(id, first, last, *caches[0].delta.conv_tail, *caches[0].delta.recurrent,
+        mx::eval(logits, first, last, *caches[0].delta.conv_tail, *caches[0].delta.recurrent,
                  *caches[1].keys, *caches[1].values);
-        return {id.item<uint32_t>(), mx::concatenate({last, first}, 1)};
+        return {logits, mx::concatenate({last, first}, 1)};
+    }
+
+    std::pair<uint32_t, Array> serial(Caches& caches, uint32_t input, int position) const {
+        auto [logits, tap] = serial_scores(caches, input, position);
+        return {mx::argmax(logits, -1).item<uint32_t>(), tap};
     }
 };
+
+sampling::Params sample_params(float temperature, uint64_t seed, uint64_t abs_pos,
+                               uint32_t top_p_q20 = sampling::top_p_one, uint32_t top_k = 0) {
+    return {seed, abs_pos, temperature, top_p_q20, top_k, 0};
+}
+
+// The token a plain sampled decode draws from one [1, vocab] logits row.
+uint32_t draw(const Array& scores, const sampling::Params& params) {
+    auto readout = sampling::sample_readout(scores, {&params, 1}, {});
+    mx::eval(readout);
+    const auto* words = readout.data<uint32_t>();
+    require(words[0] != 0, "sampled reference row must be finite");
+    return words[1];
+}
 
 void compare_cache(const Fixture::Caches& actual, const Fixture::Caches& expected, const std::string& tag) {
     same_bits(*actual[0].delta.conv_tail, *expected[0].delta.conv_tail, tag + " conv");
@@ -330,10 +349,7 @@ void compare_draft(const dflash2::DFlash2State& actual, const dflash2::DFlash2St
     require(actual.next_pos == expected.next_pos && actual.valid_count == expected.valid_count &&
             actual.write_cursor == expected.write_cursor && actual.ring_positions == expected.ring_positions,
             tag + " draft ring metadata");
-    for (size_t l = 0; l < actual.ring_k.size(); ++l) {
-        same_bits(actual.ring_k[l], expected.ring_k[l], tag + " draft keys");
-        same_bits(actual.ring_v[l], expected.ring_v[l], tag + " draft values");
-    }
+    same_bits(actual.ring, expected.ring, tag + " draft ring");
 }
 
 void grouped_readout_case(const Fixture& fixture, dflash2::DFlash2Model draft) {
@@ -457,13 +473,13 @@ void quantized_embed_zero_copy_case() {
 
     int predicted_count = 0;
     const std::array<Driver::Lane, 1> guarded_lane{{{guarded_cache, anchor, prop, position, {}, guarded_state,
-        0.0f, nullptr, [&](int committed) { predicted_count = committed; return false; }}}};
+        {}, [&](int committed) { predicted_count = committed; return false; }}}};
     const auto guarded = driver.verify(guarded_lane, steps);
     require(predicted_count == static_cast<int>(expected_tokens.size()) &&
             guarded[0].tokens == expected_tokens && !guarded[0].next_draft,
             "draft guard must receive the verified count and suppress the next proposal");
     require(guarded_cache[0].delta.recurrent->is_available() &&
-            guarded_state.ring_k[0].is_available() && guarded_state.ring_v[0].is_available(),
+            guarded_state.ring.is_available(),
             "draft guard must still materialize selected replay and ring roots");
     compare_cache(guarded_cache, ref, "draft guard");
     compare_draft(guarded_state, expected_state, "draft guard");
@@ -719,6 +735,118 @@ void verify_projection_plan_case() {
     std::printf("Verify plans: R4 exact/stock 16 projections each, R8 exact/stock finite and rollback\n");
 }
 
+// Sampled verification against plain sampled decode. Each lane draws every row with the
+// sampling readout at its absolute position, so the emitted stream must equal the stream of
+// a no-draft sampled decode with the same seed token for token, whatever the draft proposes:
+// keyed Gumbel drafts from the draft model, and oracle drafts with one wrong token in every
+// other block. A width-2 block mixes a greedy lane with a sampled one. Sampling can draw any
+// token, so this fixture replaces the poisoned last embedding row with a finite one.
+void sampled_coupling_case() {
+    Fixture fixture;
+    auto& embedding = fixture.weights.tensors.at(std::string(embed_name) + ".weight");
+    embedding = random_bf16({vocab, hidden}, 990, 0.12f);
+    mx::eval(embedding);
+    const auto draft = fixture.draft_model();
+    const auto& embeds = fixture.weights.get(std::string(embed_name) + ".weight");
+    Driver driver(fixture.weights, fixture.layers, fixture.rotary, draft);
+    struct Case {
+        int width;
+        std::array<float, 2> temperature;
+        std::array<uint64_t, 2> seed;
+        uint32_t top_p_q20;
+        uint32_t top_k;
+        bool oracle;
+    };
+    const std::array cases{
+        Case{1, {0.8f, 0.0f}, {7, 0}, sampling::top_p_one, 0, false},
+        Case{1, {1.3f, 0.0f}, {11, 0}, 943718, 24, false},
+        Case{1, {0.8f, 0.0f}, {7, 0}, sampling::top_p_one, 0, true},
+        Case{2, {0.6f, 0.0f}, {5, 0}, sampling::top_p_one, 0, false},
+        Case{2, {0.6f, 1.1f}, {5, 9}, 838861, 0, true},
+    };
+    constexpr int position = 40, generated = 40;
+    uint64_t blocks = 0, accepted = 0, tokens = 0;
+    for (const auto& c : cases) {
+        const auto params = [&](int lane, int pos) {
+            return sample_params(c.temperature[lane], c.seed[lane], static_cast<uint64_t>(pos) + 1, c.top_p_q20, c.top_k);
+        };
+        std::vector<Fixture::Caches> caches(c.width);
+        std::vector<dflash2::DFlash2State> states(c.width);
+        std::vector<std::vector<uint32_t>> expected(c.width), emitted(c.width);
+        std::vector<dflash2::DFlash2Proposal> proposals(c.width);
+        std::vector<uint32_t> tok0(c.width);
+        std::vector<int> pos(c.width, position);
+        for (int n = 0; n < c.width; ++n) {
+            auto& kv = caches[n][1];
+            kv.length = position - 1;
+            const mx::Shape shape{sdpa::kv_heads, position + generated + 2 * steps, sdpa::head_dim};
+            kv.keys = random_bf16(shape, 160 + n, 0.2f);
+            kv.values = random_bf16(shape, 170 + n, 0.2f);
+            auto [scores, tap] = fixture.serial_scores(caches[n], 8 + n, position - 1);
+            tok0[n] = draw(scores, params(n, position - 1));
+            states[n] = draft.create_state();
+            draft.commit_context(states[n], tap, position - 1);
+            auto reference = caches[n];
+            uint32_t token = tok0[n];
+            for (int i = 0; i < generated + steps; ++i) {
+                const auto row = fixture.serial_scores(reference, token, position + i).first;
+                token = draw(row, params(n, position + i));
+                expected[n].push_back(token);
+            }
+        }
+        const auto oracle = [&](int n, uint64_t block) {
+            const size_t e = emitted[n].size();
+            dflash2::DFlash2Proposal proposal;
+            proposal.draft_tokens.assign(expected[n].begin() + e, expected[n].begin() + e + steps - 1);
+            if (block % 2 == 1) {
+                auto& wrong = proposal.draft_tokens[block % (steps - 1)];
+                wrong = (wrong + 1) % (vocab - 1);
+            }
+            return proposal;
+        };
+        for (int n = 0; n < c.width; ++n) {
+            proposals[n] = c.oracle ? oracle(n, 0)
+                : draft.propose_block(states[n], tok0[n], embeds,
+                      [&](const Array& h) { return fixture.weights.linear(h, head_name, true); }, params(n, position));
+        }
+        const auto tag = "Sampled W=" + std::to_string(c.width) + " T=" + std::to_string(c.temperature[0]) +
+            (c.oracle ? " oracle" : " draft");
+        for (uint64_t block = 0;; ++block) {
+            bool done = true;
+            for (int n = 0; n < c.width; ++n) done &= emitted[n].size() >= static_cast<size_t>(generated);
+            if (done) break;
+            std::vector<Driver::Lane> lanes;
+            for (int n = 0; n < c.width; ++n) {
+                lanes.push_back({caches[n], tok0[n], proposals[n], pos[n], {}, states[n], params(n, pos[n])});
+            }
+            const auto result = driver.verify(lanes, steps);
+            for (int n = 0; n < c.width; ++n) {
+                const auto& out = result[n];
+                require(!out.nonfinite && !out.stopped && !out.tokens.empty(), tag + " block outcome");
+                const size_t e = emitted[n].size();
+                require(std::equal(out.tokens.begin(), out.tokens.end(), expected[n].begin() + e),
+                        tag + " lane " + std::to_string(n) + " differs from plain sampled decode");
+                if (c.oracle) {
+                    const size_t want = block % 2 == 1 ? block % (steps - 1) + 1 : steps;
+                    require(out.tokens.size() == want, tag + " oracle acceptance length");
+                }
+                emitted[n].insert(emitted[n].end(), out.tokens.begin(), out.tokens.end());
+                pos[n] += static_cast<int>(out.tokens.size());
+                tok0[n] = out.tokens.back();
+                require(states[n].committed_length() == pos[n], tag + " draft commit position");
+                require(out.next_draft.has_value(), tag + " next proposal");
+                proposals[n] = c.oracle ? oracle(n, block + 1) : *out.next_draft;
+                ++blocks;
+                accepted += out.tokens.size() - 1;
+                tokens += out.tokens.size();
+            }
+        }
+    }
+    std::printf("Sampled coupling %llu blocks, %llu tokens, %llu accepted drafts, 0 token differences\n",
+                static_cast<unsigned long long>(blocks), static_cast<unsigned long long>(tokens),
+                static_cast<unsigned long long>(accepted));
+}
+
 void driver_cases() {
     Fixture fixture;
     const auto draft = fixture.draft_model();
@@ -735,7 +863,6 @@ void driver_cases() {
             std::vector<std::vector<uint32_t>> tokens(width);
             std::vector<dflash2::DFlash2State> states(width), expected_states(width);
             std::vector<dflash2::DFlash2Proposal> proposals(width);
-            std::vector<std::mt19937_64> rngs(width, std::mt19937_64(4242));
             std::vector<Driver::Lane> lanes;
             for (int n = 0; n < width; ++n) {
                 const int count = counts[n];
@@ -764,12 +891,6 @@ void driver_cases() {
                     // Poison the last candidate, past the first likely mismatch.
                     proposal.draft_tokens.back() = vocab - 1;
                 }
-                if (mode == 5) {
-                    for (auto token : proposal.draft_tokens) {
-                        proposal.candidate_ids.push_back({static_cast<int32_t>(token)});
-                        proposal.candidate_probs.push_back({1.0f});
-                    }
-                }
                 if (mode == 3) require(tokens[n][0] != tokens[n][1], "EOS fixture needs a distinct second token");
                 std::function<bool(uint32_t)> stop;
                 if (mode == 3) {
@@ -777,7 +898,8 @@ void driver_cases() {
                     stop = [eos = tokens[n][1]](uint32_t token) { return token == eos; };
                 }
                 lanes.push_back({caches[n], first, proposal, position, stop, states[n],
-                                 mode == 5 && n % 2 == 0 ? 1e-9f : 0.0f, &rngs[n]});
+                                 mode == 5 && n % 2 == 0 ? sample_params(1e-9f, 4242, position + 1)
+                                                         : sampling::Params{}});
             }
 
             const auto tag = "Driver W=" + std::to_string(width) + " mode=" + std::to_string(mode);
@@ -797,7 +919,7 @@ void driver_cases() {
                 require(result[n].next_draft.has_value() == propose, tag + " next proposal presence");
                 if (propose) {
                     require(result[n].next_draft->draft_tokens.size() == steps - 1, tag + " next proposal shape");
-                    if (lanes[n].temperature == 0.0f) {
+                    if (lanes[n].sample.temperature == 0.0f) {
                         auto proposal = draft.propose_block(expected_states[n], tokens[n].back(), embeds,
                             [&](const Array& hidden) { return fixture.weights.linear(hidden, head_name, true); });
                         require(result[n].next_draft->draft_tokens == proposal.draft_tokens,
@@ -841,6 +963,7 @@ int main() {
         qmv_cases();
         sdpa_cases();
         driver_cases();
+        sampled_coupling_case();
         verify_projection_plan_case();
         dual_block_and_savepoint_case();
         return 0;
