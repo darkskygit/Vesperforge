@@ -56,7 +56,12 @@ where
         drop(input_open);
         result
     };
+    let model = kernel
+        .configured_model()
+        .filter(|model| is_public_model_id(model))
+        .map(str::to_owned);
     let conn = Arc::new(Conn {
+        model,
         kernel: kernel.without_sandbox_grants(),
         peer: peer.clone(),
         client: Mutex::new(ClientCaps::default()),
@@ -73,6 +78,27 @@ where
         Err(err) => Err(std::io::Error::other(err)),
     };
     read.and(written)
+}
+
+fn is_public_model_id(model: &str) -> bool {
+    fn id_part(part: &str) -> bool {
+        let bytes = part.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && !matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@'))
+    }
+
+    // The CLI takes an endpoint ID, including namespace/name. Explicit or existing paths stay private.
+    let mut parts = model.split('/');
+    if !parts.next().is_some_and(id_part)
+        || !parts.next().is_none_or(id_part)
+        || parts.next().is_some()
+    {
+        return false;
+    }
+    matches!(std::fs::symlink_metadata(model), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Watches for disconnect during session setup while requests still take effect in input order.
@@ -117,6 +143,7 @@ struct Started {
 }
 
 struct Conn {
+    model: Option<String>,
     kernel: SessionKernel,
     peer: Peer,
     client: Mutex<ClientCaps>,
@@ -254,7 +281,7 @@ impl Conn {
                 let p: ConfigParams = params(raw)?;
                 self.set_config(&p.session_id, &p.config_id, p.value)
                     .await?;
-                Ok(json!({ "configOptions": [] }))
+                Ok(json!({ "configOptions": protocol::config_options(self.model.as_deref()) }))
             }
             _ => Err(rpc_error(
                 METHOD_NOT_FOUND,
@@ -351,7 +378,9 @@ impl Conn {
         self.insert(id.clone(), overlay.expect("a scoped host has an overlay"));
         // Nothing can call a client tool before this response, so the id is always set in time.
         let _ = session.set(id.clone());
-        Ok(json!({ "sessionId": id, "configOptions": [] }))
+        Ok(
+            json!({ "sessionId": id, "configOptions": protocol::config_options(self.model.as_deref()) }),
+        )
     }
 
     /// `session/load` replays the committed path before it answers. `session/resume` only
@@ -384,11 +413,22 @@ impl Conn {
             }
         }
         self.insert(p.session_id, overlay.expect("a scoped host has an overlay"));
-        Ok(json!({ "configOptions": [] }))
+        Ok(json!({ "configOptions": protocol::config_options(self.model.as_deref()) }))
     }
 
     async fn set_config(&self, id: &str, key: &str, value: Value) -> Result<(), RpcError> {
         let slot = self.slot(id)?;
+        if key == "model" {
+            let model = self
+                .model
+                .as_deref()
+                .ok_or_else(|| invalid("no selectable model is available"))?;
+            return if value.as_str() == Some(model) {
+                Ok(())
+            } else {
+                Err(invalid("the model is fixed by --model"))
+            };
+        }
         self.kernel
             .dispatch(KernelCommand::SetConfig {
                 addr: slot.overlay.addr().clone(),

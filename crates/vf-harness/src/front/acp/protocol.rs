@@ -11,6 +11,22 @@ use vf_harness_proto::tree::{ExecStatus, Node, NodeKind, SessionAddr};
 use super::transport::{INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, SERVER_ERROR, rpc_error};
 use crate::kernel::KernelError;
 
+pub(super) fn config_options(model: Option<&str>) -> Vec<Value> {
+    model
+        .into_iter()
+        .map(|model| {
+            json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": model,
+                "options": [{ "value": model, "name": model }],
+            })
+        })
+        .collect()
+}
+
 /// The protocol version this agent speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 /// Longest tool output that `session/load` replays, in characters.
@@ -212,7 +228,8 @@ fn tool_call_update(session: &str, call_node_id: i64, status: &str, output: Opti
         "status": status,
     });
     if let Some(text) = output {
-        body["content"] = json!([{ "type": "content", "content": { "type": "text", "text": text } }]);
+        body["content"] =
+            json!([{ "type": "content", "content": { "type": "text", "text": text } }]);
     }
     update(session, body)
 }
@@ -469,7 +486,11 @@ pub fn history(session: &str, nodes: &[Node]) -> Vec<Value> {
                 let Some(call) = node.call_node_id else {
                     continue;
                 };
-                let status = if is_error(node) { "failed" } else { "completed" };
+                let status = if is_error(node) {
+                    "failed"
+                } else {
+                    "completed"
+                };
                 out.push(tool_call_update(
                     session,
                     call,

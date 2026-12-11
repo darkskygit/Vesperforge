@@ -477,6 +477,10 @@ impl Model for AdapterModel {
         self.protocol_name()
     }
 
+    fn configured_model(&self) -> Option<&str> {
+        Some(&self.model)
+    }
+
     fn complete<'a>(
         &'a self,
         req: ModelRequest,

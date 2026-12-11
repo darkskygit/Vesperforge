@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use vf_harness_proto::tree::{BlobRef, Node, NodeKind};
 
+use super::SessionKernel;
 use crate::ext::{BoxFuture, ToolSpec};
 
 /// One projected conversation message.
@@ -105,11 +106,23 @@ pub struct ModelError {
 pub trait Model: Send + Sync {
     /// Provider family whose opaque continuation state this backend accepts.
     fn family(&self) -> &str;
+
+    /// Configured model identifier, when the backend has one before the first request.
+    fn configured_model(&self) -> Option<&str> {
+        None
+    }
+
     fn complete<'a>(
         &'a self,
         req: ModelRequest,
         sink: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>>;
+}
+
+impl SessionKernel {
+    pub(crate) fn configured_model(&self) -> Option<&str> {
+        self.inner.model.configured_model()
+    }
 }
 
 /// Tail text sent for a tool call that has no result on the path.
