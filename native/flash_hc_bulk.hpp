@@ -15,6 +15,7 @@ inline constexpr int streams = 4;
 inline constexpr int hidden = 2560;
 inline constexpr int width = streams * hidden;
 inline constexpr int probe_rows = 1024;
+inline constexpr int dense_up_mix_min_rows = 65;
 inline constexpr int threads = hidden / 4;
 inline constexpr float epsilon = 1e-6F;
 
@@ -26,6 +27,7 @@ inline constexpr int threads_for(int h) { return h / 4; }
 inline thread_local uint64_t norm_calls = 0;
 inline thread_local uint64_t write_norm_calls = 0;
 inline thread_local uint64_t mix_calls = 0;
+inline thread_local uint64_t dense_up_mix_calls = 0;
 inline thread_local uint64_t silu_calls = 0;
 inline thread_local uint64_t inject_calls = 0;
 
@@ -436,6 +438,44 @@ inline bool up_mix_qualified(int h, int mode) {
     return wide;
 }
 
+inline bool up_mix_dense_probe(int h, int rank, int mode) {
+    try {
+        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto sample = [&](const mx::Shape& shape, uint64_t seed, float scale) {
+            return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
+                                                mx::random::key(seed), stream),
+                              mx::bfloat16, stream);
+        };
+        const auto weight = sample({streams * h, rank}, 652u, 0.18f);
+        const auto wt = mx::transpose(weight, stream);
+        for (const int rows : {dense_up_mix_min_rows, 128}) {
+            const auto input = sample({rows, rank}, 650u, 0.25f);
+            const auto normed = sample({rows, streams * h}, 654u, 1.15f);
+            const auto up = mx::matmul(input, wt, stream);
+            if (!equal_bits(flash_hc_nax::up_mix_dense(input, normed, weight, mode, stream),
+                            reference_mix_up_mean(up, normed, stream), stream)) {
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: Flash HC dense up-mix probe failed: %s\n", error.what());
+        return false;
+    }
+}
+
+inline bool up_mix_dense_qualified(int h, int mode) {
+    if (mode == 0 || mode != mix_mode(h)) {
+        return false;
+    }
+    if (h == 2048) {
+        static const bool narrow = up_mix_dense_probe(2048, 256, mode);
+        return narrow;
+    }
+    static const bool wide = up_mix_dense_probe(2560, 320, mode);
+    return wide;
+}
+
 inline std::optional<Array> project_up_mix(const Weights& weights, const std::string& prefix,
                                           const Array& input, const Array& normed) {
     static const bool enabled = [] {
@@ -445,14 +485,38 @@ inline std::optional<Array> project_up_mix(const Weights& weights, const std::st
     if (!enabled || mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available() ||
         input.ndim() != 2 || input.shape(0) < 64 || input.dtype() != mx::bfloat16 ||
         normed.dtype() != input.dtype() || normed.ndim() != 2 ||
-        normed.shape(0) != input.shape(0) || !weights.has(prefix + ".scales")) {
+        normed.shape(0) != input.shape(0)) {
         return std::nullopt;
     }
     const int h = normed.shape(1) / streams;
     const int rank = input.shape(1);
+    if (!supported_hidden(h) || normed.shape(1) != streams * h || rank != h / 8) {
+        return std::nullopt;
+    }
+    if (!weights.has(prefix + ".scales")) {
+        // Small-row stock GEMM can use a different accumulation order.
+        if (input.shape(0) < dense_up_mix_min_rows) {
+            return std::nullopt;
+        }
+        const auto it = weights.tensors.find(prefix + ".weight");
+        if (it == weights.tensors.end()) {
+            return std::nullopt;
+        }
+        const auto& weight = it->second;
+        if (weight.dtype() != mx::bfloat16 || weight.shape() != mx::Shape{streams * h, rank} ||
+            !weight.flags().row_contiguous) {
+            return std::nullopt;
+        }
+        const int mode = mix_mode(h);
+        if (!up_mix_dense_qualified(h, mode)) {
+            return std::nullopt;
+        }
+        ++mix_calls;
+        ++dense_up_mix_calls;
+        return flash_hc_nax::up_mix_dense(input, normed, weight, mode);
+    }
     const auto q = weights.quant(prefix);
-    if (!supported_hidden(h) || normed.shape(1) != streams * h || rank != h / 8 ||
-        q.bits != 8 || (q.group_size != 32 && q.group_size != 64) || !weights.has(prefix + ".biases")) {
+    if (q.bits != 8 || (q.group_size != 32 && q.group_size != 64) || !weights.has(prefix + ".biases")) {
         return std::nullopt;
     }
     const auto& weight = weights.get(prefix + ".weight");

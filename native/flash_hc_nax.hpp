@@ -5,13 +5,8 @@
 
 namespace vf::flash_hc_nax {
 
-inline Array up_mix(const Array& input, const Array& normed, const Array& weight,
-                    const Array& scale, const Array& bias, int group_size, int mode,
-                    mx::StreamOrDevice stream = {}) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_flash_hc_up_mix_nax", {"input", "normed", "weight", "scale", "bias", "size"}, {"out"},
-        R"metal(
-        using namespace mlx::steel;
+inline std::string up_mix_source(const char* before, const char* load_right) {
+    return std::string("\n") + before + R"metal(        using namespace mlx::steel;
         constexpr int tile = 32;
         constexpr int groups = 4;
         const int rows = size[0];
@@ -30,24 +25,7 @@ inline Array up_mix(const Array& input, const Array& normed, const Array& weight
             } else {
                 left.load_safe(input + row * K + k, K, short2(tile, rows - row));
             }
-            NAXTile<T, 2, 2> right;
-            for (short n = 0; n < 2; ++n) {
-                for (short kk = 0; kk < 2; ++kk) {
-                    for (short h = 0; h < 2; ++h) {
-                        const int c = weight_col + n * 16 + h * 8 + coord.y;
-                        const int v = k + kk * 16 + coord.x;
-                        const int affine = c * (K / G) + k / G;
-                        const auto packed = reinterpret_cast<const device uchar4*>(weight);
-                        const uchar4 q = packed[(c * K + v) / 4];
-                        const float s = float(scale[affine]);
-                        const float b = float(bias[affine]);
-                        for (short j = 0; j < 4; ++j) {
-                            right.frag_at(n, kk)[h * 4 + j] = T(s * float(q[j]) + b);
-                        }
-                    }
-                }
-            }
-            tile_matmad_nax(sum, left, metal::bool_constant<false>{},
+)metal" + load_right + R"metal(            tile_matmad_nax(sum, left, metal::bool_constant<false>{},
                             right, metal::bool_constant<true>{});
         }
 
@@ -89,13 +67,55 @@ inline Array up_mix(const Array& input, const Array& normed, const Array& weight
                 out[r * H + col + e % tile] = result;
             }
         }
-        )metal", flash_prefill_moe::metal_header());
+        )metal";
+}
+
+inline Array up_mix(const Array& input, const Array& normed, const Array& weight,
+                    const Array& scale, const Array& bias, int group_size, int mode,
+                    mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_flash_hc_up_mix_nax", {"input", "normed", "weight", "scale", "bias", "size"}, {"out"},
+        up_mix_source("", R"metal(            NAXTile<T, 2, 2> right;
+            for (short n = 0; n < 2; ++n) {
+                for (short kk = 0; kk < 2; ++kk) {
+                    for (short h = 0; h < 2; ++h) {
+                        const int c = weight_col + n * 16 + h * 8 + coord.y;
+                        const int v = k + kk * 16 + coord.x;
+                        const int affine = c * (K / G) + k / G;
+                        const auto packed = reinterpret_cast<const device uchar4*>(weight);
+                        const uchar4 q = packed[(c * K + v) / 4];
+                        const float s = float(scale[affine]);
+                        const float b = float(bias[affine]);
+                        for (short j = 0; j < 4; ++j) {
+                            right.frag_at(n, kk)[h * 4 + j] = T(s * float(q[j]) + b);
+                        }
+                    }
+                }
+            }
+)metal"), flash_prefill_moe::metal_header());
     const int rows = input.shape(0);
     const int hidden = normed.shape(1) / 4;
     return kernel({input, normed, weight, scale, bias, Array({rows})},
                   {{rows, hidden}}, {normed.dtype()}, {128 * (hidden / 32), (rows + 31) / 32, 1},
                   {128, 1, 1}, {{"T", normed.dtype()}, {"K", input.shape(1)}, {"H", hidden},
                                    {"G", group_size}, {"MODE", mode}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline Array up_mix_dense(const Array& input, const Array& normed, const Array& weight, int mode,
+                          mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_flash_hc_up_mix_dense_nax", {"input", "normed", "weight", "size"}, {"out"},
+        up_mix_source("        #pragma clang fp reassociate(off) contract(off)\n", R"metal(            NAXTile<T, 2, 2> right;
+            right.load(weight + weight_col * K + k, K);
+)metal"), flash_prefill_moe::metal_header());
+    const int rows = input.shape(0);
+    const int hidden = normed.shape(1) / 4;
+    // Keep size in a device buffer so the shader can read size[0].
+    return kernel({input, normed, weight, Array({rows, 0}, mx::int32)},
+                  {{rows, hidden}}, {normed.dtype()}, {128 * (hidden / 32), (rows + 31) / 32, 1},
+                  {128, 1, 1}, {{"T", normed.dtype()}, {"K", input.shape(1)}, {"H", hidden},
+                                   {"MODE", mode}},
                   std::nullopt, false, stream)[0];
 }
 
