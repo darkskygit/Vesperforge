@@ -389,6 +389,12 @@ struct Session {
     std::optional<qwen27_mtp::State> mtp;
     std::optional<flash_mtp::State> flash_mtp;
     std::optional<flash_dflash2::FlashDFlash2Session> flash_dflash2;
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+    void* flash_hc_tap_context = nullptr;
+    void (*flash_hc_tap_trace)(void*, int, int, dflash2::TapAdapter,
+                               const Array&, const Array*, const Array*) = nullptr;
+    void (*flash_hc_feature_trace)(void*, int, int, const Array&) = nullptr;
+#endif
     std::optional<Qwen27DFlash2Session> qwen27_dflash2;
     std::optional<glm_mtp::State> glm_mtp_state;
     // Set while a verification check replays plain decodes that must not fold the head.
@@ -750,6 +756,23 @@ Array hc_write(const Array& x, const Array& branch, const Array& injection) {
     auto update = mx::expand_dims(branch, 1) * mx::expand_dims(injection, 2);
     return x + mx::reshape(update, x.shape());
 }
+
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+void trace_flash_hc_tap(const Session& session, int layer, int start, dflash2::TapAdapter source,
+                        const Array& input, const HcResidual& carry = {}) {
+    if (session.flash_hc_tap_trace) {
+        session.flash_hc_tap_trace(session.flash_hc_tap_context, layer, start, source, input,
+                                   carry ? &carry->first : nullptr, carry ? &carry->second : nullptr);
+    }
+}
+
+void trace_flash_hc_feature(const Session& session, int layer, int start,
+                            dflash2::TapAdapter source, const Array& feature) {
+    if (source == dflash2::TapAdapter::PostLayerHcMean4 && session.flash_hc_feature_trace) {
+        session.flash_hc_feature_trace(session.flash_hc_tap_context, layer, start, feature);
+    }
+}
+#endif
 
 void flush_hc_residual(Array& x, HcResidual& residual) {
     if (residual) {
@@ -1731,21 +1754,33 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             }
             const auto attention_prefix = prefix + ".attn_hyper_connection";
             const auto mlp_prefix = prefix + ".mlp_hyper_connection";
-            const auto attn_branch = [&](const Array& mixed) {
-                if (dflash_total_prompt && session.flash_dflash2 && session.flash_dflash2->valid) {
-                    const bool eager_tap = !decoding && !prefill_pipeline;
-                    if (const Array* tail = session.flash_dflash2->tap_buffer.observe_prefill_mixed(
-                            static_cast<int>(i), mixed, position_ids[0], *dflash_total_prompt, eager_tap)) {
-                        if (prefill_pipeline) {
-                            prefill_pipeline->keep(*tail);
-                        }
-#ifdef VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL
-                        if (pending) {
-                            pending->keep(*tail);
-                        }
+            auto* taps = dflash_total_prompt && session.flash_dflash2 && session.flash_dflash2->valid
+                ? &session.flash_dflash2->tap_buffer : nullptr;
+            const auto capture_tap = [&](dflash2::TapAdapter source, const Array& input) {
+                if (!taps) return;
+                const bool eager_tap = !decoding && !prefill_pipeline;
+                if (const Array* tail = taps->observe(static_cast<int>(i), source, input,
+                                                     position_ids[0], *dflash_total_prompt, eager_tap)) {
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+                    trace_flash_hc_feature(session, static_cast<int>(i),
+                        std::max(position_ids[0], *dflash_total_prompt - taps->sliding_window), source, *tail);
 #endif
+                    if (prefill_pipeline) {
+                        prefill_pipeline->keep(*tail);
                     }
+#ifdef VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL
+                    if (pending) {
+                        pending->keep(*tail);
+                    }
+#endif
                 }
+            };
+            const auto attn_branch = [&](const Array& mixed) {
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+                trace_flash_hc_tap(session, static_cast<int>(i), position_ids[0],
+                                   dflash2::TapAdapter::NextLayerHcAttnMixed, mixed);
+#endif
+                capture_tap(dflash2::TapAdapter::NextLayerHcAttnMixed, mixed);
                 return attention(weights, prefix, layer.linear, mixed, positions, state.attention, model.rotary, decoding && rows == 1);
             };
             const auto mlp_branch = [&](const Array& mixed) {
@@ -1794,6 +1829,15 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
                 flush_hc();
                 x = hc_block(weights, attention_prefix, x, attn_branch);
                 x = hc_block(weights, mlp_prefix, x, mlp_branch);
+            }
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+            trace_flash_hc_tap(session, static_cast<int>(i), position_ids[0],
+                               dflash2::TapAdapter::PostLayerHcMean4, x, hc_residual);
+#endif
+            if (taps && taps->slot_for(static_cast<int>(i), dflash2::TapAdapter::PostLayerHcMean4)) {
+                // Include the completed MLP residual without consuming the trunk's pending write.
+                auto completed = hc_residual ? hc_write(x, hc_residual->first, hc_residual->second) : x;
+                capture_tap(dflash2::TapAdapter::PostLayerHcMean4, completed);
             }
         }
 #ifdef VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL
@@ -2216,11 +2260,14 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
     flash_prefill_pipeline::Pipeline pending;
     HcResidual bulk_carry;
     std::vector<std::optional<int>> dflash_totals(views.size());
+    bool capture_completed = false;
     for (size_t v = 0; v < views.size(); ++v) {
         auto& s = views[v].session;
         if (s.flash_dflash2 && s.flash_dflash2->valid && !s.fold_suppressed) {
             dflash_totals[v] = prepare_dflash_capture_total(
                 *s.flash_dflash2, views[v].position_ids, views[v].rows, false);
+            capture_completed |= dflash_totals[v].has_value() &&
+                s.flash_dflash2->tap_buffer.adapter == dflash2::TapAdapter::PostLayerHcMean4;
         }
     }
     struct ClearCohortDFlashTaps {
@@ -2261,15 +2308,25 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
                 }
             }
         }
-        const auto attend = [&](const Array& mixed) {
+        const auto capture_taps = [&](dflash2::TapAdapter source, const Array& input,
+                                      const HcResidual* carry = nullptr) {
+            std::optional<Array> captured_input;
             for (size_t v = 0; v < views.size(); ++v) {
                 if (dflash_totals[v] && views[v].session.flash_dflash2 &&
                     views[v].session.flash_dflash2->valid) {
                     auto& df = *views[v].session.flash_dflash2;
-                    if (df.tap_buffer.attn_layer_to_slot.contains(static_cast<int>(i))) {
-                        if (const Array* tail = df.tap_buffer.observe_prefill_mixed(
-                                static_cast<int>(i), views[v].slice(mixed),
+                    if (df.tap_buffer.slot_for(static_cast<int>(i), source)) {
+                        if (!captured_input) {
+                            captured_input = carry && *carry ? hc_write(input, (*carry)->first, (*carry)->second) : input;
+                        }
+                        if (const Array* tail = df.tap_buffer.observe(
+                                static_cast<int>(i), source, views[v].slice(*captured_input),
                                 views[v].position_ids[0], *dflash_totals[v], false)) {
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+                            trace_flash_hc_feature(views[v].session, static_cast<int>(i),
+                                std::max(views[v].position_ids[0], *dflash_totals[v] - df.tap_buffer.sliding_window),
+                                source, *tail);
+#endif
                             if (pipeline) {
                                 pending.keep(*tail);
                             }
@@ -2277,6 +2334,23 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
                     }
                 }
             }
+        };
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+        const auto trace_views = [&](dflash2::TapAdapter source, const Array& x, const HcResidual& carry) {
+            for (const auto& view : views) {
+                if (!view.session.flash_hc_tap_trace) continue;
+                HcResidual lane_carry;
+                if (carry) lane_carry.emplace(view.slice(carry->first), view.slice(carry->second));
+                trace_flash_hc_tap(view.session, static_cast<int>(i), view.position_ids[0],
+                                   source, view.slice(x), lane_carry);
+            }
+        };
+#endif
+        const auto attend = [&](const Array& mixed) {
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+            trace_views(dflash2::TapAdapter::NextLayerHcAttnMixed, mixed, {});
+#endif
+            capture_taps(dflash2::TapAdapter::NextLayerHcAttnMixed, mixed);
             return flash_cohort_attention(model, layer, i, mixed, views);
         };
         const auto mlp = [&](const Array& mixed) {
@@ -2292,6 +2366,12 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
                                      attend, mlp, &bulk_carry, true, !group_end);
         } else {
             x = hc_layer(weights, layer.prefix, x, attend, mlp, false, false, false);
+        }
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+        trace_views(dflash2::TapAdapter::PostLayerHcMean4, x, bulk_carry);
+#endif
+        if (capture_completed) {
+            capture_taps(dflash2::TapAdapter::PostLayerHcMean4, x, &bulk_carry);
         }
         if (pipeline) {
             for (const auto& view : views) {
@@ -3340,7 +3420,7 @@ struct FlashVerifyOutput {
 
 FlashVerifyOutput verify_flash_trunk_rows(
     Session& session, std::span<const uint32_t> ids, int32_t position, std::span<float> logits,
-    const std::vector<int>* tap_attn_layers = nullptr, std::vector<Array>* captured_taps = nullptr,
+    const flash_dflash2::FlashDFlash2TapBuffer* taps = nullptr, std::vector<Array>* captured_taps = nullptr,
     flash_mtp::State* mtp_head = nullptr, const sampling::Params& sample = {},
     float* probabilities = nullptr) {
     constexpr int max_rows = flash_mtp::max_verify_rows;
@@ -3359,8 +3439,8 @@ FlashVerifyOutput verify_flash_trunk_rows(
     if (!logits.empty() && logits.size() != static_cast<size_t>(rows) * vocabulary) {
         throw std::invalid_argument("MTP verification logits need one vocabulary row per input");
     }
-    if (tap_attn_layers && captured_taps) {
-        captured_taps->assign(tap_attn_layers->size(), Array(0.0f));
+    if (taps && captured_taps) {
+        captured_taps->assign(static_cast<size_t>(taps->num_taps), Array(0.0f));
     }
     const bool check = flash_mtp_check() && session.savepoints.depth() < transaction::max_depth;
     auto before = session.capture_trunk();
@@ -3456,15 +3536,22 @@ FlashVerifyOutput verify_flash_trunk_rows(
             }
             x = x + mx::concatenate(outputs, 0);
         }
-        const auto attn = [&](const Array& mixed) {
-            if (tap_attn_layers && captured_taps) {
-                for (size_t s = 0; s < tap_attn_layers->size(); ++s) {
-                    if ((*tap_attn_layers)[s] == i) {
-                        (*captured_taps)[s] = mixed;
-                        pending.keep(std::optional<Array>{mixed});
-                    }
-                }
+        const auto capture_tap = [&](dflash2::TapAdapter source, const Array& input) {
+            if (!taps || !captured_taps) return;
+            if (const auto slot = taps->slot_for(i, source)) {
+                auto& tap = (*captured_taps)[static_cast<size_t>(*slot)];
+                tap = taps->feature(input);
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+                trace_flash_hc_feature(session, i, position, source, tap);
+#endif
+                pending.keep(std::optional<Array>{tap});
             }
+        };
+        const auto attn = [&](const Array& mixed) {
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+            trace_flash_hc_tap(session, i, position, dflash2::TapAdapter::NextLayerHcAttnMixed, mixed);
+#endif
+            capture_tap(dflash2::TapAdapter::NextLayerHcAttnMixed, mixed);
             if (layer.linear) {
                 const auto name = prefix + ".linear_attn";
                 const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
@@ -3500,6 +3587,13 @@ FlashVerifyOutput verify_flash_trunk_rows(
             return moe(model, prefix + ".mlp", mixed, fuse_moe ? &state.decode_moe : nullptr, true);
         };
         x = hc_layer(w, prefix, x, attn, mlp, hc_v2, true, true, hc_cross ? &hc_residual : nullptr);
+#ifdef VESPERFORGE_TEST_FLASH_HC_TAPS
+        trace_flash_hc_tap(session, i, position, dflash2::TapAdapter::PostLayerHcMean4, x, hc_residual);
+#endif
+        if (taps && captured_taps && taps->slot_for(i, dflash2::TapAdapter::PostLayerHcMean4)) {
+            auto completed = hc_residual ? hc_write(x, hc_residual->first, hc_residual->second) : x;
+            capture_tap(dflash2::TapAdapter::PostLayerHcMean4, completed);
+        }
         keep_cache_roots(pending, state);
         if (eager && flash_decode_eval::eager_boundary(i, layers, eager_stride)) {
             if (hc_residual) {
@@ -3921,7 +4015,7 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
     try {
         trunk = verify_flash_trunk_rows(
             session, {ids.data(), static_cast<size_t>(rows)}, position, {},
-            &df.tap_buffer.tap_attn_layers, &captured_taps, nullptr, sample);
+            &df.tap_buffer, &captured_taps, nullptr, sample);
     } catch (...) {
         df.pending_draft.clear();
         df.pending_position = -1;
@@ -8391,8 +8485,12 @@ extern "C" int vf_text_model_load_dflash2(
                 }
             }
         } else {
-            if (cfg.tap_adapter != vf::dflash2::TapAdapter::NextLayerHcAttnMixed) {
-                throw std::invalid_argument("Qwen4/Flash-Next DFlash2 requires NextLayerHcAttnMixed tap adapter");
+            const bool flash_next = model.flash_geom.is_80b();
+            const auto adapter = flash_next ? vf::dflash2::TapAdapter::PostLayerHcMean4
+                                            : vf::dflash2::TapAdapter::NextLayerHcAttnMixed;
+            if ((!flash_next && !model.flash_geom.is_a3b()) || model.flash_geom.hc_count != 4 ||
+                cfg.tap_adapter != adapter || cfg.is_causal == flash_next) {
+                throw std::invalid_argument("Flash DFlash2 tap adapter or draft causality does not match target geometry");
             }
             if (cfg.hidden_size != model.flash_geom.hidden_size) {
                 throw std::invalid_argument("DFlash2 hidden_size does not match Flash trunk");
@@ -8401,8 +8499,8 @@ extern "C" int vf_text_model_load_dflash2(
                 throw std::invalid_argument("DFlash2 vocab_size does not match Flash trunk");
             }
             for (int lid : cfg.target_layer_ids) {
-                if (lid < 0 || lid + 1 >= num_layers) {
-                    throw std::invalid_argument("DFlash2 target_layer_id + 1 exceeds Flash trunk layers");
+                if (lid < 0 || lid >= num_layers - static_cast<int>(!flash_next)) {
+                    throw std::invalid_argument("Flash DFlash2 tap capture layer exceeds model layers");
                 }
             }
         }

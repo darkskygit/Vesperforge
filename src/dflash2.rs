@@ -105,6 +105,7 @@ pub struct DFlash2Config {
     pub rms_norm_eps: f64,
     pub max_position_embeddings: usize,
     pub is_causal: bool,
+    pub target_hidden_reduction: Option<TapAdapter>,
     pub final_logit_softcapping: Option<f64>,
     pub target_layer_ids: Vec<usize>,
 }
@@ -202,6 +203,23 @@ impl DFlash2Config {
             })
             .transpose()?;
 
+        let reduction = |value: &Value| match value.as_str() {
+            Some("stream_mean") => Ok(TapAdapter::PostLayerHcMean4),
+            Some("next_layer_mix") => Ok(TapAdapter::NextLayerHcAttnMixed),
+            Some("none") => Ok(TapAdapter::SingleStreamPostLayer),
+            Some(_) => Err("DFlash2 config has unknown `target_hidden_reduction`"),
+            None => Err("DFlash2 config `target_hidden_reduction` must be a string"),
+        };
+        let top_reduction = raw.get("target_hidden_reduction").map(reduction).transpose()?;
+        let nested_reduction = nested.and_then(|n| n.get("target_hidden_reduction"))
+            .map(reduction).transpose()?;
+        if let (Some(top), Some(nested)) = (top_reduction, nested_reduction)
+            && top != nested
+        {
+            return Err("DFlash2 config has conflicting `target_hidden_reduction` declarations".into());
+        }
+        let target_hidden_reduction = top_reduction.or(nested_reduction);
+
         let is_causal = match get_field("is_causal") {
             None => false,
             Some(v) => v
@@ -264,6 +282,7 @@ impl DFlash2Config {
             rms_norm_eps: opt_f64("rms_norm_eps", 1e-6)?,
             max_position_embeddings: opt_usize("max_position_embeddings", 1_048_576)?,
             is_causal,
+            target_hidden_reduction,
             final_logit_softcapping,
             target_layer_ids,
         };
@@ -970,12 +989,18 @@ pub fn check_target_compatibility(
             ));
         }
     }
-    let is_inkling = target.model_type.starts_with("inkling2");
-    if is_inkling {
-        return Ok(TapAdapter::InklingUnrolled);
-    }
-    if target.hc_streams > 1 {
-        if draft.is_causal || matches!(target.model_type.as_str(), "qwen4_exp" | "qwen4_moe" | "glm5_next") {
+    let adapter = match target.model_type.as_str() {
+        kind if kind.starts_with("inkling2") => TapAdapter::InklingUnrolled,
+        "qwen4_exp" => {
+            if target.hc_streams != 4 || draft.is_causal {
+                return Err("Flash-Next DFlash2 requires four HC streams and a noncausal draft".into());
+            }
+            TapAdapter::PostLayerHcMean4
+        }
+        "qwen4_moe" if target.hc_streams != 4 || !draft.is_causal => {
+            return Err("Qwen4-35B DFlash2 requires four HC streams and a causal draft".into());
+        }
+        kind if target.hc_streams > 1 && (draft.is_causal || kind == "glm5_next") => {
             for &lid in &draft.target_layer_ids {
                 if lid + 1 >= tap_limit {
                     return Err(format!(
@@ -984,11 +1009,15 @@ pub fn check_target_compatibility(
                     ));
                 }
             }
-            return Ok(TapAdapter::NextLayerHcAttnMixed);
+            TapAdapter::NextLayerHcAttnMixed
         }
-        return Ok(TapAdapter::PostLayerHcMean4);
+        _ if target.hc_streams > 1 => TapAdapter::PostLayerHcMean4,
+        _ => TapAdapter::SingleStreamPostLayer,
+    };
+    if draft.target_hidden_reduction.is_some_and(|declared| declared != adapter) {
+        return Err("DFlash2 config `target_hidden_reduction` does not match target capture".into());
     }
-    Ok(TapAdapter::SingleStreamPostLayer)
+    Ok(adapter)
 }
 
 fn quantized_matrix_bytes(out_dim: usize, in_dim: usize, quant: DraftQuant) -> Result<u64, String> {
@@ -1291,7 +1320,7 @@ mod tests {
     fn compatibility_tap_adapter_and_memory_budget_match_expected_layouts() {
         let q4_cfg = DFlash2Config::from_json(&qwen4_sample_config_json()).unwrap();
         let q4_target = TargetArchSpec {
-            model_type: "qwen4_exp".into(),
+            model_type: "qwen4_moe".into(),
             hidden_size: 2048,
             vocab_size: 248320,
             num_hidden_layers: 40,
@@ -1386,6 +1415,75 @@ mod tests {
         );
         glm_cfg.target_layer_ids = vec![2, 10, 20, 30, 39];
         assert!(check_target_compatibility(&glm_cfg, &glm_target).is_err());
+    }
+
+    #[test]
+    fn flash_dflash2_taps_follow_target_geometry_and_draft_causality() {
+        let mut draft = DFlash2Config::from_json(&qwen4_sample_config_json()).unwrap();
+        let mut target = TargetArchSpec {
+            model_type: "qwen4_exp".into(),
+            hidden_size: 2560,
+            vocab_size: draft.vocab_size,
+            num_hidden_layers: 48,
+            max_position_embeddings: 262_144,
+            hc_streams: 4,
+            tap_layer_limit: None,
+        };
+        draft.hidden_size = target.hidden_size;
+        draft.target_layer_ids = vec![5, 15, 25, 35, 47];
+        assert!(check_target_compatibility(&draft, &target).is_err());
+        draft.is_causal = false;
+        assert_eq!(check_target_compatibility(&draft, &target), Ok(TapAdapter::PostLayerHcMean4));
+        target.hc_streams = 3;
+        assert!(check_target_compatibility(&draft, &target).is_err());
+
+        target.hc_streams = 4;
+        target.model_type = "qwen4_moe".into();
+        target.hidden_size = 2048;
+        target.num_hidden_layers = 40;
+        draft.hidden_size = target.hidden_size;
+        draft.target_layer_ids = vec![19, 23, 27, 31, 39];
+        assert!(check_target_compatibility(&draft, &target).is_err());
+        draft.is_causal = true;
+        assert!(check_target_compatibility(&draft, &target).is_err());
+        *draft.target_layer_ids.last_mut().unwrap() = 38;
+        assert_eq!(check_target_compatibility(&draft, &target), Ok(TapAdapter::NextLayerHcAttnMixed));
+    }
+
+    #[test]
+    fn flash_draft_reduction_declaration_matches_target() {
+        for (kind, hidden_size, is_causal, valid, conflict, adapter) in [
+            ("qwen4_exp", 2560, false, "stream_mean", "next_layer_mix", TapAdapter::PostLayerHcMean4),
+            ("qwen4_moe", 2048, true, "next_layer_mix", "stream_mean", TapAdapter::NextLayerHcAttnMixed),
+        ] {
+            let mut raw = qwen4_sample_config_json();
+            raw["hidden_size"] = json!(hidden_size);
+            raw["is_causal"] = json!(is_causal);
+            let target = TargetArchSpec {
+                model_type: kind.into(),
+                hidden_size,
+                vocab_size: DFlash2Config::from_json(&raw).unwrap().vocab_size,
+                num_hidden_layers: 48,
+                max_position_embeddings: 262_144,
+                hc_streams: 4,
+                tap_layer_limit: None,
+            };
+            raw["dflash_config"] = json!({"target_hidden_reduction": valid});
+            let draft = DFlash2Config::from_json(&raw).unwrap();
+            assert_eq!(draft.target_hidden_reduction, Some(adapter));
+            assert_eq!(check_target_compatibility(&draft, &target), Ok(adapter));
+
+            raw["target_hidden_reduction"] = json!(conflict);
+            assert!(DFlash2Config::from_json(&raw).unwrap_err().contains("conflicting"));
+            raw.as_object_mut().unwrap().remove("target_hidden_reduction");
+            raw["dflash_config"]["target_hidden_reduction"] = json!(conflict);
+            let draft = DFlash2Config::from_json(&raw).unwrap();
+            assert!(check_target_compatibility(&draft, &target).unwrap_err().contains("does not match"));
+            for invalid in [json!("unknown"), json!(4), Value::Null] {
+                raw["dflash_config"]["target_hidden_reduction"] = invalid;
+                assert!(DFlash2Config::from_json(&raw).unwrap_err().contains("target_hidden_reduction"));
+            }
+        }
     }
 
     #[test]

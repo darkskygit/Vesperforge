@@ -8,6 +8,7 @@
 //     -framework CoreFoundation -framework CoreGraphics -framework ImageIO \
 //     -o target/native_flash_dflash2
 
+#define VESPERFORGE_TEST_FLASH_HC_TAPS
 #include "text.cpp"
 
 #include <algorithm>
@@ -101,6 +102,7 @@ struct Geo {
 };
 
 constexpr Geo qwen4_geo{2048, 256, 16, 32, 256, 8, 512, 128};
+constexpr Geo flash80_geo{2560, 320, 24, 48, 512, 10, 640, 160};
 constexpr int trunk_layers = 4;
 constexpr uint32_t eos_token = 248046;
 
@@ -114,12 +116,28 @@ void hyper_connection(Weights& w, const std::string& prefix, const Geo& g, bool 
     }
 }
 
-void moe_layer(Weights& w, const std::string& prefix, const Geo& g, int shared_group, uint64_t seed) {
+void moe_layer(Weights& w, const std::string& prefix, const Geo& g, int shared_group, uint64_t seed,
+               bool repeat_packed_experts = false) {
     const auto mlp = prefix + ".mlp";
     dense(w, mlp + ".gate.weight", normal({g.experts, g.hidden}, seed, 0.03f));
-    affine(w, mlp + ".switch_mlp.gate_proj", {g.experts, g.inner, g.hidden}, 64, 4, seed + 1);
-    affine(w, mlp + ".switch_mlp.up_proj", {g.experts, g.inner, g.hidden}, 64, 4, seed + 2);
-    affine(w, mlp + ".switch_mlp.down_proj", {g.experts, g.hidden, g.inner}, 64, 4, seed + 3);
+    const auto expert_bank = [&](const std::string& name, int rows, int cols, uint64_t key) {
+        if (!repeat_packed_experts) {
+            affine(w, name, {g.experts, rows, cols}, 64, 4, key);
+            return;
+        }
+        // Quantize distinct fixture rows before replicating the packed bank.
+        auto packed = mx::quantize(normal({rows, cols}, key, 0.02f), 64, 4);
+        w.overrides.insert_or_assign(name, Quant{64, 4});
+        constexpr std::array<const char*, 3> suffix{".weight", ".scales", ".biases"};
+        for (size_t i = 0; i < packed.size(); ++i) {
+            auto bank = mx::contiguous(mx::broadcast_to(packed[i], {g.experts, rows, packed[i].shape(1)}));
+            mx::eval(bank);
+            dense(w, name + suffix[i], std::move(bank));
+        }
+    };
+    expert_bank(mlp + ".switch_mlp.gate_proj", g.inner, g.hidden, seed + 1);
+    expert_bank(mlp + ".switch_mlp.up_proj", g.inner, g.hidden, seed + 2);
+    expert_bank(mlp + ".switch_mlp.down_proj", g.hidden, g.inner, seed + 3);
     affine(w, mlp + ".shared_expert.gate_proj", {g.inner, g.hidden}, shared_group, 8, seed + 4);
     affine(w, mlp + ".shared_expert.up_proj", {g.inner, g.hidden}, shared_group, 8, seed + 5);
     affine(w, mlp + ".shared_expert.down_proj", {g.hidden, g.inner}, shared_group, 8, seed + 6);
@@ -185,25 +203,26 @@ void ple_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t see
     }
 }
 
-void build_qwen4_trunk_without_mtp(vf::Model& model, const Geo& g) {
+void build_qwen4_trunk_without_mtp(vf::Model& model, const Geo& g, bool repeat_packed_experts = false) {
     auto& w = model.weights;
     affine(w, vf::embedding_name, {vf::vocabulary, g.hidden}, 64, 8, 11, 0.5f);
     affine(w, vf::head_name, {vf::vocabulary, g.hidden}, 64, 4, 12, 0.03f);
     hyper_connection(w, vf::mixer_name, g, false, 20);
-    for (int i = 0; i < trunk_layers; ++i) {
-        const auto prefix = "language_model.model.layers." + std::to_string(i);
+    for (size_t i = 0; i < model.layers.size(); ++i) {
+        const auto& layer = model.layers[i];
+        const auto& prefix = layer.prefix;
         const uint64_t seed = 1000 + 100 * i;
         hyper_connection(w, prefix + ".attn_hyper_connection", g, true, seed);
         hyper_connection(w, prefix + ".mlp_hyper_connection", g, true, seed + 10);
-        if (i % 4 == 3) {
+        if (!layer.linear) {
             qsa_layer(w, prefix, g, seed + 20);
         } else {
             gdn_layer(w, prefix, g, seed + 20);
         }
-        if (i == 1) {
+        if (layer.has_ple) {
             ple_layer(w, prefix, g, seed + 40);
         }
-        moe_layer(w, prefix, g, 128, seed + 60);
+        moe_layer(w, prefix, g, 128, seed + 60, repeat_packed_experts);
         mx::synchronize();
         mx::clear_cache();
     }
@@ -337,16 +356,16 @@ void check_trunk_state(const vf::Session& a, const vf::Session& b) {
     }
 }
 
-void check_dflash_state_equal(const DFlash2State& a, const DFlash2State& b) {
+void check_dflash_state_equal(const DFlash2State& a, const DFlash2State& b, const char* phase = "draft state") {
     CHECK(a.committed_length() == b.committed_length() && a.valid_count == b.valid_count &&
-          a.write_cursor == b.write_cursor, "DFlash2State cursors differ");
+          a.write_cursor == b.write_cursor, "%s: DFlash2State cursors differ", phase);
     CHECK(a.recent_positions(a.valid_count) == b.recent_positions(b.valid_count),
-          "DFlash2State recent_positions differ");
+          "%s: DFlash2State recent_positions differ", phase);
     for (int l = 0; l < a.num_layers; ++l) {
         CHECK(mismatches(a.history(l, 0, a.valid_count), b.history(l, 0, b.valid_count)) == 0,
-              "DFlash2State ring keys differ at layer %d", l);
+              "%s: DFlash2State ring keys differ at layer %d", phase, l);
         CHECK(mismatches(a.history(l, 1, a.valid_count), b.history(l, 1, b.valid_count)) == 0,
-              "DFlash2State ring values differ at layer %d", l);
+              "%s: DFlash2State ring values differ at layer %d", phase, l);
     }
 }
 
@@ -470,8 +489,8 @@ void test_tap_buffer_1m_window_and_hc_paths(vf::Model& shared_model,
     const int total = 20000;
     auto dmodel = make_synthetic_dflash2_model(D, 1, 8, win, 64, {1, 3, 5}, DraftQuant::Bf16, 700);
     FlashDFlash2TapBuffer buf(dmodel->config, 8);
-    CHECK(buf.attn_layer_to_slot.at(2) == 0 && buf.attn_layer_to_slot.at(4) == 1 &&
-          buf.attn_layer_to_slot.at(6) == 2, "attn_layer_to_slot mapping mismatch");
+    CHECK(buf.layer_to_slot.at(2) == 0 && buf.layer_to_slot.at(4) == 1 &&
+          buf.layer_to_slot.at(6) == 2, "layer_to_slot mapping mismatch");
 
     // Out-of-bounds target_layer_id + 1 must be rejected.
     bool threw = false;
@@ -496,7 +515,7 @@ void test_tap_buffer_1m_window_and_hc_paths(vf::Model& shared_model,
     const Array skipped_dummy = mx::zeros({3000, D}, mx::bfloat16);
     for (size_t c = 0; c < 6; ++c) {
         for (int lid : {2, 4, 6}) {
-            buf.observe_prefill_mixed(lid, skipped_dummy, chunks[c].first, total);
+            buf.observe(lid, TapAdapter::NextLayerHcAttnMixed, skipped_dummy, chunks[c].first, total);
         }
         CHECK(buf.empty() && buf.buffered_rows(0) == 0,
               "early chunks before win_start must not allocate or buffer taps");
@@ -508,12 +527,12 @@ void test_tap_buffer_1m_window_and_hc_paths(vf::Model& shared_model,
         // Chunk 6: [19900, 19964), tail rows [36, 64) map to ref_slots[s][0..28).
         Array c6 = mx::concatenate({mx::zeros({36, D}, mx::bfloat16),
                                     mx::slice(ref_slots[static_cast<size_t>(s)], {0, 0}, {28, D})}, 0);
-        buf.observe_prefill_mixed(lid, c6, chunks[6].first, total);
+        buf.observe(lid, TapAdapter::NextLayerHcAttnMixed, c6, chunks[6].first, total);
         CHECK(buf.buffered_rows(s) == 28, "chunk 6 tail count mismatch");
 
         // Chunk 7: [19964, 20000), rows [0, 36) map to ref_slots[s][28..64).
         Array c7 = mx::slice(ref_slots[static_cast<size_t>(s)], {28, 0}, {64, D});
-        buf.observe_prefill_mixed(lid, c7, chunks[7].first, total);
+        buf.observe(lid, TapAdapter::NextLayerHcAttnMixed, c7, chunks[7].first, total);
         CHECK(buf.buffered_rows(s) == 64, "chunk 7 tail count mismatch");
     }
 
@@ -706,6 +725,332 @@ void test_tap_buffer_1m_window_and_hc_paths(vf::Model& shared_model,
     mx::synchronize();
     mx::clear_cache();
     std::cout << "[PASS] test_tap_buffer_1m_window_and_hc_paths\n";
+}
+
+Array reference_hc_mean(const Array& input, int hidden, const vf::HcResidual& carry = {},
+                        std::optional<Array>* first_stream = nullptr) {
+    auto residual = mx::contiguous(mx::astype(input, mx::float32));
+    mx::eval(residual);
+    std::optional<Array> branch;
+    std::optional<Array> injection;
+    if (carry) {
+        branch = mx::contiguous(mx::astype(carry->first, mx::float32));
+        injection = mx::contiguous(mx::astype(carry->second, mx::float32));
+        mx::eval(*branch, *injection);
+    }
+    const auto* x = residual.data<float>();
+    const auto* mlp = branch ? branch->data<float>() : nullptr;
+    const auto* gates = injection ? injection->data<float>() : nullptr;
+    const bool bf16 = input.dtype() == mx::bfloat16;
+    const auto round = [bf16](float value) {
+        return bf16 ? static_cast<float>(mx::bfloat16_t(value)) : value;
+    };
+    std::vector<mx::bfloat16_t> output(static_cast<size_t>(input.shape(0)) * hidden);
+    std::vector<mx::bfloat16_t> stream_zero(first_stream ? output.size() : 0);
+    for (int row = 0; row < input.shape(0); ++row) {
+        for (int d = 0; d < hidden; ++d) {
+            std::array<float, 4> streams{};
+            for (int stream = 0; stream < 4; ++stream) {
+                const float skip = x[(static_cast<size_t>(row) * 4 + stream) * hidden + d];
+                streams[stream] = carry
+                    ? round(skip + round(mlp[row * hidden + d] * gates[row * 4 + stream]))
+                    : skip;
+            }
+            const size_t offset = static_cast<size_t>(row) * hidden + d;
+            output[offset] = mx::bfloat16_t((streams[0] + streams[1] + streams[2] + streams[3]) * 0.25f);
+            if (first_stream) {
+                stream_zero[offset] = mx::bfloat16_t(streams[0]);
+            }
+        }
+    }
+    if (first_stream) {
+        first_stream->emplace(stream_zero.data(), mx::Shape{input.shape(0), hidden}, mx::bfloat16);
+    }
+    return Array(output.data(), {input.shape(0), hidden}, mx::bfloat16);
+}
+
+void test_post_layer_tap_mapping_and_rounding() {
+    constexpr int d = 64;
+    auto cfg = make_synthetic_dflash2_config(d, 1, 8, 64, 128, {1, 3});
+    cfg.tap_adapter = TapAdapter::PostLayerHcMean4;
+    cfg.is_causal = false;
+    FlashDFlash2TapBuffer buf(cfg, 4);
+    const auto finished = mx::astype(mx::concatenate({
+        mx::full({2, d}, 256.0f), mx::full({2, d}, 1.0f),
+        mx::full({2, d}, -256.0f), mx::zeros({2, d})}, 1), mx::bfloat16);
+    const auto mixed = mx::zeros({2, d}, mx::bfloat16);
+    CHECK(buf.observe(2, TapAdapter::PostLayerHcMean4, finished, 17, 19) == nullptr,
+          "capture must not shift completed layer IDs");
+    CHECK(buf.observe(1, TapAdapter::NextLayerHcAttnMixed, mixed, 17, 19) == nullptr,
+          "a learned mix cannot supply a completed layer tap");
+    CHECK(buf.slot_for(3, TapAdapter::PostLayerHcMean4) == 1, "last completed layer is valid");
+    const auto* tap = buf.observe(1, TapAdapter::PostLayerHcMean4, finished, 17, 19);
+    CHECK(tap && buf.slot_positions[0] == std::vector<int>({17, 18}), "tap positions differ");
+    CHECK(mismatches(*tap, reference_hc_mean(finished, d)) == 0 &&
+          mismatches(*tap, mx::astype(mx::full({2, d}, 0.25f), mx::bfloat16)) == 0,
+          "four HC streams must be reduced in FP32 and stored as BF16");
+    CHECK(mismatches(*tap, mixed) != 0, "learned mix decoy matches completed layer mean");
+
+    // This cancellation case distinguishes the fixed FP32 order from pairwise addition.
+    constexpr int production_hidden = flash80_geo.hidden;
+    constexpr int grouped_rows = 64;
+    auto wide_cfg = make_synthetic_dflash2_config(production_hidden, 1, 8, 64, 128, {0});
+    wide_cfg.tap_adapter = TapAdapter::PostLayerHcMean4;
+    wide_cfg.is_causal = false;
+    const FlashDFlash2TapBuffer wide(wide_cfg, 1);
+    const auto input = mx::astype(mx::concatenate({
+        mx::full({grouped_rows, production_hidden}, 16777216.0f),
+        mx::ones({grouped_rows, production_hidden}), mx::ones({grouped_rows, production_hidden}),
+        mx::full({grouped_rows, production_hidden}, -16777216.0f)}, 1), mx::bfloat16);
+    const auto one = mx::slice(input, {0, 0}, {1, production_hidden * 4});
+    const auto group_result = wide.feature(input);
+    CHECK(mismatches(group_result, mx::zeros({grouped_rows, production_hidden}, mx::bfloat16)) == 0 &&
+          mismatches(wide.feature(one), mx::slice(group_result, {0, 0}, {1, production_hidden})) == 0,
+          "singleton and grouped FP32 tap reduction must use the same rounding order");
+    std::cout << "[PASS] test_post_layer_tap_mapping_and_rounding\n";
+}
+
+struct DraftFixture {
+    std::string path;
+
+    explicit DraftFixture(const std::unordered_map<std::string, Array>& tensors) {
+        const auto pattern =
+            (std::filesystem::temp_directory_path() / "vf-flash-dflash2-XXXXXX.safetensors").string();
+        std::vector<char> name(pattern.begin(), pattern.end());
+        name.push_back('\0');
+        const int fd = mkstemps(name.data(), 12);
+        CHECK(fd >= 0, "mkstemps failed");
+        close(fd);
+        path = name.data();
+        try {
+            mx::save_safetensors(path, tensors);
+        } catch (...) {
+            std::remove(path.c_str());
+            throw;
+        }
+    }
+
+    ~DraftFixture() { std::remove(path.c_str()); }
+
+    int load(void* model, const DFlash2Config& cfg, std::span<char> error) const {
+        uint64_t resident_bytes = 0;
+        return vf_text_model_load_dflash2(
+            model, path.c_str(), cfg.num_hidden_layers, cfg.block_size, cfg.hidden_size, cfg.intermediate_size,
+            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.sliding_window,
+            cfg.conv_kernel_size, cfg.conv_group_size, cfg.selector_rank, cfg.selector_top_k, cfg.vocab_size,
+            cfg.valid_vocab_size, cfg.mask_token_id, cfg.max_position_embeddings, cfg.rope_theta,
+            cfg.rms_norm_eps, cfg.final_logit_softcapping, cfg.is_causal, cfg.target_layer_ids.data(),
+            cfg.target_layer_ids.size(), static_cast<uint8_t>(cfg.tap_adapter), static_cast<uint8_t>(DraftQuant::Q4),
+            &resident_bytes, error.data(), error.size());
+    }
+};
+
+struct HcTapTrace {
+    struct Input {
+        int start;
+        Array residual;
+        vf::HcResidual carry;
+    };
+
+    std::map<int, Input> completed;
+    std::map<int, Array> mixed;
+    std::map<int, std::pair<int, Array>> observed;
+
+    void connect(vf::Session& session) {
+        session.flash_hc_tap_context = this;
+        session.flash_hc_tap_trace = [](void* context, int layer, int start, TapAdapter source,
+                                       const Array& input, const Array* branch, const Array* gate) {
+            auto& trace = *static_cast<HcTapTrace*>(context);
+            if (source == TapAdapter::NextLayerHcAttnMixed) {
+                trace.mixed.insert_or_assign(layer, input);
+                return;
+            }
+            vf::HcResidual carry;
+            if (branch && gate) carry.emplace(*branch, *gate);
+            trace.completed.insert_or_assign(layer, Input{start, input, std::move(carry)});
+        };
+        session.flash_hc_feature_trace = [](void* context, int layer, int start, const Array& feature) {
+            auto& trace = *static_cast<HcTapTrace*>(context);
+            trace.observed.insert_or_assign(layer, std::pair{start, feature});
+        };
+    }
+
+    Array check(int start, int rows, const char* phase, bool check_deferred = false) const {
+        constexpr int hidden = flash80_geo.hidden;
+        CHECK(completed.size() == 3 && mixed.size() == 3 && observed.size() == 2,
+              "%s: wrong number of 80B trunk layers or captured slots", phase);
+        std::vector<Array> expected;
+        for (int layer : {0, 1}) {
+            const auto& input = completed.at(layer);
+            const auto [tap_start, tap] = observed.at(layer);
+            const int begin = start - input.start;
+            CHECK(begin >= 0 && tap_start == start && tap.shape(0) == rows,
+                  "%s: incorrect positions for layer %d", phase, layer);
+            const bool check_first_slot = check_deferred && layer == 0;
+            std::optional<Array> completed_first_stream;
+            const auto mean = reference_hc_mean(input.residual, hidden, input.carry,
+                                                check_first_slot ? &completed_first_stream : nullptr);
+            auto selected = mx::slice(mean, {begin, 0}, {begin + rows, hidden});
+            CHECK(mismatches(tap, selected) == 0, "%s: wrong completed-layer tap at layer %d", phase, layer);
+            if (check_first_slot) {
+                CHECK(input.carry && mismatches(mean, reference_hc_mean(input.residual, hidden)) != 0,
+                      "%s: first slot must include the deferred MLP write", phase);
+                CHECK(completed_first_stream && mismatches(mean, *completed_first_stream) != 0,
+                      "%s: first stream after the MLP write is an ineffective negative control", phase);
+            }
+            const auto& next = completed.at(layer + 1);
+            CHECK(mismatches(mean, reference_hc_mean(next.residual, hidden, next.carry)) != 0,
+                  "%s: the next completed layer must differ at layer %d", phase, layer);
+            CHECK(mismatches(mean, mixed.at(layer + 1)) != 0,
+                  "%s: the next learned mix must differ at layer %d", phase, layer);
+            expected.push_back(std::move(selected));
+        }
+        return mx::concatenate(std::move(expected), -1);
+    }
+};
+
+void test_post_layer_taps_across_flash_entry_points() {
+    constexpr int prefix_rows = 64;
+    constexpr int short_tail = 3;
+    const std::array<uint8_t, 3> layers{1, 1, 1};
+    char err[512]{};
+    void* handle = nullptr;
+    CHECK(vf_text_model_new(layers.data(), layers.size(), eos_token, flash80_geo.top_k, true,
+                            64, 8, 0, false, false, &handle, err, sizeof(err)) == 0,
+          "Flash-Next model creation failed: %s", err);
+    const std::unique_ptr<void, decltype(&vf_text_model_free)> owner(handle, &vf_text_model_free);
+    auto& model = *static_cast<vf::Model*>(handle);
+    build_qwen4_trunk_without_mtp(model, flash80_geo, true);
+    CHECK(vf_text_model_check(handle, err, sizeof(err)) == 0 && model.flash_geom.is_80b(),
+          "invalid synthetic Flash-Next geometry: %s", err);
+    model.scoped_batch_defaults = true;
+    CHECK(vf::flash_hc_bulk::available(true, flash80_geo.hidden) && vf::flash_prefill_pipeline::enabled() &&
+          vf::flash_prefill_pipeline::layers_per_group() > 1, "test requires the default deferred bulk path");
+
+    auto cfg = make_synthetic_dflash2_config(flash80_geo.hidden, 1, 8, prefix_rows, vf::vocabulary, {0, 1});
+    cfg.is_causal = false;
+    cfg.tap_adapter = TapAdapter::PostLayerHcMean4;
+    const DraftFixture fixture(make_synthetic_dflash2_tensors(cfg, 9201));
+    auto wrong = cfg;
+    wrong.is_causal = true;
+    wrong.tap_adapter = TapAdapter::NextLayerHcAttnMixed;
+    CHECK(fixture.load(handle, wrong, err) != 0, "80B must reject the 35B adapter through the FFI");
+    CHECK(fixture.load(handle, cfg, err) == 0, "80B draft FFI load failed: %s", err);
+    const auto& draft = *model.dflash2_model;
+    const auto enable = [&](vf::Session& session, int expected) {
+        CHECK(vf_text_session_dflash2_enable(&session, err, sizeof(err)) == 0 &&
+              vf_text_session_dflash2_set_expected_prompt_tokens(&session, expected, err, sizeof(err)) == 0,
+              "80B draft session setup failed: %s", err);
+    };
+
+    vf::Session active(model, 256), peer(model, 256), ordinary(model, 256), plain(model, 256);
+    vf::Session peer_plain(model, 256), control_prefill(model, 256);
+    enable(active, prefix_rows + 1);
+    enable(peer, prefix_rows + short_tail);
+    enable(ordinary, prefix_rows + 1);
+    enable(control_prefill, prefix_rows + 1);
+    HcTapTrace active_trace, peer_trace, decode_trace, control_trace;
+    active_trace.connect(active);
+    peer_trace.connect(peer);
+    auto expected = draft.create_state();
+    auto peer_expected = draft.create_state();
+    const auto prefix = make_prompt(prefix_rows, 5101);
+    const auto peer_prefix = make_prompt(prefix_rows, 5102);
+    const auto pos = positions(0, prefix_rows);
+    uint32_t seed = 0, ordinary_seed = 0, plain_seed = 0;
+    const vf::precision::Scope exact(vf::call_context(&model, vf::precision::exact,
+                                                       vf::precision::Phase::prefill, nullptr, 0));
+    vf::forward(active, prefix, pos.data(), {}, {}, vf::vocabulary, &seed, false, true);
+    vf::forward(ordinary, prefix, pos.data(), {}, {}, vf::vocabulary, &ordinary_seed, false, true);
+    vf::forward(plain, prefix, pos.data(), {}, {}, vf::vocabulary, &plain_seed, false, true);
+    vf::forward(control_prefill, prefix, pos.data(), {}, {}, vf::vocabulary, nullptr, false, true);
+    vf::forward(peer, peer_prefix, pos.data(), {}, {}, vf::vocabulary, nullptr, false, true);
+    vf::forward(peer_plain, peer_prefix, pos.data(), {}, {}, vf::vocabulary, nullptr, false, true);
+    CHECK(seed == ordinary_seed && seed == plain_seed && !plain.stops(seed), "exact prefill seeds differ");
+    draft.commit_context(expected, active_trace.check(1, prefix_rows - 1, "single prefill", true), 1);
+    draft.commit_context(peer_expected,
+                         peer_trace.check(short_tail, prefix_rows - short_tail, "peer single prefill", true),
+                         short_tail);
+    check_dflash_state_equal(active.flash_dflash2->state, expected, "single prefill");
+    check_dflash_state_equal(peer.flash_dflash2->state, peer_expected, "peer single prefill");
+
+    const auto tail = make_prompt(short_tail, 5103);
+    const auto tail_pos = positions(prefix_rows, short_tail);
+    const std::array<VfCohortSegment, 2> segments{{
+        {&active, &seed, tail_pos.data(), 1, vf_cohort_emit_seed},
+        {&peer, tail.data(), tail_pos.data(), short_tail, vf_cohort_emit_seed},
+    }};
+    auto plain_segments = segments;
+    plain_segments[0].session = &plain;
+    plain_segments[1].session = &peer_plain;
+    std::array<uint32_t, 2> seeds{}, plain_seeds{};
+    vf::prefill_cohort(model, segments, seeds);
+    vf::prefill_cohort(model, plain_segments, plain_seeds);
+    CHECK(seeds == plain_seeds && !plain.stops(seeds[0]), "tap capture changed exact cohort seeds");
+    draft.commit_context(expected, active_trace.check(prefix_rows, 1, "cohort short tail"), prefix_rows);
+    draft.commit_context(peer_expected, peer_trace.check(prefix_rows, short_tail, "cohort offset tail"), prefix_rows);
+    check_dflash_state_equal(active.flash_dflash2->state, expected, "cohort short tail");
+    check_dflash_state_equal(peer.flash_dflash2->state, peer_expected, "cohort offset tail");
+
+    const vf::precision::Scope decode(vf::call_context(&model, vf::precision::exact,
+                                                        vf::precision::Phase::decode, nullptr, 0));
+    const uint32_t anchor = seeds[0];
+    // One-row stock HC and MoE give both entries the same trunk arithmetic.
+    model.scoped_batch_defaults = false;
+    model.top_k = 17;
+    control_trace.connect(control_prefill);
+    decode_trace.connect(ordinary);
+    uint32_t control_seed = 0, decoded_seed = 0;
+    vf::forward(control_prefill, {&seed, 1}, tail_pos.data(), {}, {}, vf::vocabulary, &control_seed, false);
+    vf::forward(ordinary, {&seed, 1}, tail_pos.data(), {}, {}, vf::vocabulary, &decoded_seed, true);
+    CHECK(control_seed == decoded_seed &&
+          mismatches(control_trace.check(prefix_rows, 1, "same-position prefill"),
+                     decode_trace.check(prefix_rows, 1, "same-position decode")) == 0,
+          "prefill and decode captured different taps at the same position");
+    check_dflash_state_equal(ordinary.flash_dflash2->state, control_prefill.flash_dflash2->state,
+                             "same-position prefill and decode");
+    model.top_k = flash80_geo.top_k;
+    model.scoped_batch_defaults = true;
+
+    // Make the first draft correct and the second wrong so only two of four rows commit.
+    const int verify_pos = prefix_rows + 1;
+    std::array<uint32_t, 4> tokens{anchor};
+    for (size_t row = 0; row + 1 < tokens.size(); ++row) {
+        const int at = verify_pos + static_cast<int>(row);
+        const auto row_pos = positions(at, 1);
+        vf::forward(plain, {&tokens[row], 1}, row_pos.data(), {}, {}, vf::vocabulary, &tokens[row + 1], true);
+        CHECK(!plain.stops(tokens[row + 1]), "synthetic continuation hit EOS");
+    }
+    auto& df = *active.flash_dflash2;
+    const uint32_t rejected = (tokens[2] + 1u) % vf::vocabulary;
+    const std::array<uint32_t, 4> verify_input{anchor, tokens[1], rejected, tokens[3]};
+    df.pending_draft.assign(verify_input.begin() + 1, verify_input.end());
+    df.pending_position = verify_pos;
+    std::array<uint32_t, 8> committed{};
+    size_t count = 0;
+    const vf::sampling::Params greedy{17, verify_pos, 0.0f, vf::sampling::top_p_one, 0, 0};
+    CHECK(vf_text_session_dflash2_verify_step(&active, anchor, verify_pos, 4, vf::precision::exact,
+                                             &greedy, committed.data(), committed.size(), &count, nullptr,
+                                             nullptr, err, sizeof(err)) == 0,
+          "80B partial verify failed: %s", err);
+    CHECK(count == 2 && committed[0] == tokens[1] && committed[1] == tokens[2] &&
+          df.stats.verify_steps == 1 && df.stats.draft_tokens == 3 && df.stats.accepted == 1 &&
+          df.state.committed_length() == verify_pos + 2,
+          "80B partial verify changed exact tokens or retained rejected rows");
+    const auto all_features = active_trace.check(verify_pos, static_cast<int>(verify_input.size()), "verify");
+    draft.commit_context(expected, mx::slice(all_features, {0, 0}, {static_cast<int>(count), cfg.tap_in_dim()}),
+                         verify_pos);
+    check_dflash_state_equal(df.state, expected, "partial verify");
+
+    const int continuation = verify_pos + 2;
+    const auto continuation_pos = positions(continuation, 1);
+    uint32_t next = 0;
+    vf::forward(active, {&tokens[2], 1}, continuation_pos.data(), {}, {}, vf::vocabulary, &next, true);
+    CHECK(next == tokens[3], "80B decode after partial rejection changed exact output");
+    draft.commit_context(expected, active_trace.check(continuation, 1, "decode after rejection"), continuation);
+    check_dflash_state_equal(df.state, expected, "decode after rejection");
+    check_trunk_state(active, plain);
+    std::cout << "[PASS] test_post_layer_taps_across_flash_entry_points\n";
 }
 
 void test_qwen4_e2e_verify_and_bit_exact_parity(vf::Model& model,
@@ -1357,6 +1702,14 @@ int main() {
     try {
         test_clamp_even_verify_rows();
         test_sentinel_ema_circuit_breaker_and_recovery();
+        test_post_layer_tap_mapping_and_rounding();
+        const auto active_before_flash80 = mx::get_active_memory();
+        test_post_layer_taps_across_flash_entry_points();
+        mx::synchronize();
+        mx::clear_cache();
+        std::cout << "flash80 fixture memory bytes active_before=" << active_before_flash80
+                  << " active_after=" << mx::get_active_memory()
+                  << " peak=" << mx::get_peak_memory() << '\n';
 
         std::vector<uint8_t> plan;
         for (int i = 0; i < trunk_layers; ++i) {

@@ -83,8 +83,8 @@ struct FlashDFlash2TapBuffer {
     int hidden_size = 0;
     int sliding_window = 2048;
     int num_taps = 0;
-    std::unordered_map<int, int> attn_layer_to_slot;
-    std::vector<int> tap_attn_layers;
+    dflash2::TapAdapter adapter = dflash2::TapAdapter::NextLayerHcAttnMixed;
+    std::unordered_map<int, int> layer_to_slot;
     std::vector<std::vector<dflash2::Array>> slot_chunks;
     std::vector<std::vector<int>> slot_positions;
 
@@ -94,24 +94,55 @@ struct FlashDFlash2TapBuffer {
         : hidden_size(cfg.hidden_size),
           sliding_window(cfg.sliding_window),
           num_taps(static_cast<int>(cfg.target_layer_ids.size())),
+          adapter(cfg.tap_adapter),
           slot_chunks(static_cast<size_t>(num_taps)),
           slot_positions(static_cast<size_t>(num_taps)) {
         cfg.validate();
         if (num_model_layers <= 0) {
             throw std::invalid_argument("FlashDFlash2TapBuffer: invalid model layer count");
         }
-        tap_attn_layers.reserve(static_cast<size_t>(num_taps));
+        const bool next_layer = adapter == dflash2::TapAdapter::NextLayerHcAttnMixed;
+        if ((!next_layer && adapter != dflash2::TapAdapter::PostLayerHcMean4) ||
+            cfg.is_causal != next_layer) {
+            throw std::invalid_argument("Flash DFlash2 tap adapter and draft causality do not match");
+        }
         for (int slot = 0; slot < num_taps; ++slot) {
             const int lid = cfg.target_layer_ids[static_cast<size_t>(slot)];
-            if (lid < 0 || lid + 1 >= num_model_layers) {
-                throw std::invalid_argument("FlashDFlash2TapBuffer: tap target layer + 1 exceeds model layers");
+            if (lid < 0 || lid >= num_model_layers - static_cast<int>(next_layer)) {
+                throw std::invalid_argument("Flash DFlash2 tap capture layer exceeds model layers");
             }
-            const int attn_layer = lid + 1;
-            if (!attn_layer_to_slot.emplace(attn_layer, slot).second) {
+            if (!layer_to_slot.emplace(lid + static_cast<int>(next_layer), slot).second) {
                 throw std::invalid_argument("FlashDFlash2TapBuffer: duplicate target layer id");
             }
-            tap_attn_layers.push_back(attn_layer);
         }
+    }
+
+    std::optional<int> slot_for(int layer, dflash2::TapAdapter source) const {
+        if (source != adapter) return std::nullopt;
+        const auto it = layer_to_slot.find(layer);
+        return it == layer_to_slot.end() ? std::nullopt : std::optional<int>(it->second);
+    }
+
+    int input_width() const {
+        return adapter == dflash2::TapAdapter::PostLayerHcMean4 ? 4 * hidden_size : hidden_size;
+    }
+
+    dflash2::Array feature(const dflash2::Array& input) const {
+        using namespace dflash2;
+        if (input.ndim() != 2 || input.shape(1) != input_width()) {
+            throw std::invalid_argument("Flash DFlash2 tap input shape mismatch");
+        }
+        if (adapter == TapAdapter::PostLayerHcMean4) {
+            const auto fp32 = mx::astype(input, mx::float32);
+            const int rows = input.shape(0);
+            const auto stream = [&](int i) {
+                return mx::slice(fp32, {0, i * hidden_size}, {rows, (i + 1) * hidden_size});
+            };
+            // Use the same FP32 addition order for one row and grouped rows.
+            auto sum = ((stream(0) + stream(1)) + stream(2)) + stream(3);
+            return mx::astype(sum * Array(0.25f), mx::bfloat16);
+        }
+        return input;
     }
 
     void clear() noexcept {
@@ -139,20 +170,19 @@ struct FlashDFlash2TapBuffer {
         return slot_positions[static_cast<size_t>(slot)].size();
     }
 
-    const dflash2::Array* observe_prefill_mixed(int layer_idx, const dflash2::Array& mixed,
-                                                int chunk_start_pos, int total_prompt_tokens,
-                                                bool eager_eval = false) {
-        const auto it = attn_layer_to_slot.find(layer_idx);
-        if (it == attn_layer_to_slot.end()) {
+    const dflash2::Array* observe(int layer_idx, dflash2::TapAdapter source, const dflash2::Array& input,
+                                int chunk_start_pos, int total_prompt_tokens, bool eager_eval = false) {
+        const auto selected = slot_for(layer_idx, source);
+        if (!selected) {
             return nullptr;
         }
         if (chunk_start_pos < 0 || total_prompt_tokens <= 0) {
             throw std::invalid_argument("FlashDFlash2TapBuffer: invalid prompt position bounds");
         }
-        if (mixed.ndim() != 2 || mixed.shape(1) != hidden_size) {
-            throw std::invalid_argument("FlashDFlash2TapBuffer: mixed tensor shape mismatch");
+        if (input.ndim() != 2 || input.shape(1) != input_width()) {
+            throw std::invalid_argument("Flash DFlash2 tap input shape mismatch");
         }
-        const int rows = mixed.shape(0);
+        const int rows = input.shape(0);
         if (rows <= 0) {
             return nullptr;
         }
@@ -167,12 +197,12 @@ struct FlashDFlash2TapBuffer {
             return nullptr;
         }
         const bool sliced = (take_begin > 0 || take_end < rows);
-        dflash2::Array tail = sliced
-            ? dflash2::mx::slice(mixed, {take_begin, 0}, {take_end, hidden_size})
-            : mixed;
+        dflash2::Array tail = feature(sliced
+            ? dflash2::mx::slice(input, {take_begin, 0}, {take_end, input_width()})
+            : input);
         if (tail.dtype() != dflash2::mx::bfloat16) {
             tail = dflash2::mx::astype(std::move(tail), dflash2::mx::bfloat16);
-        } else if (sliced) {
+        } else if (sliced && source == dflash2::TapAdapter::NextLayerHcAttnMixed) {
             tail = dflash2::mx::copy(std::move(tail));
         }
         if (!tail.flags().row_contiguous) {
@@ -183,7 +213,7 @@ struct FlashDFlash2TapBuffer {
             dflash2::mx::eval(tail);
         }
 
-        const size_t slot = static_cast<size_t>(it->second);
+        const size_t slot = static_cast<size_t>(*selected);
         auto& pos_vec = slot_positions[slot];
         pos_vec.reserve(pos_vec.size() + static_cast<size_t>(take_end - take_begin));
         for (int r = take_begin; r < take_end; ++r) {
@@ -278,9 +308,6 @@ struct FlashDFlash2Session {
                   throw std::invalid_argument("FlashDFlash2Session: null DFlash2Model");
               }
               model->config.validate();
-              if (model->config.tap_adapter != dflash2::TapAdapter::NextLayerHcAttnMixed) {
-                  throw std::invalid_argument("FlashDFlash2Session: requires TapAdapter::NextLayerHcAttnMixed");
-              }
               return model->create_state();
           }()),
           tap_buffer(model->config, num_model_layers) {}

@@ -4043,6 +4043,9 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
             stats.dflash2_sampling_active,
             stats.dflash2_verify_plan,
         ));
+        if model.is_flash_next() {
+            summary["external_draft"]["tap_adapter"] = json!(loaded.tap_adapter);
+        }
     }
     if let Some(ple_stream) = model.ple_stream_summary() {
         summary["ple_stream"] = json!(ple_stream);

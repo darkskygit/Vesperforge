@@ -2356,6 +2356,7 @@ mod batch_cli_tests {
                 rms_norm_eps: 1e-6,
                 max_position_embeddings: 1048576,
                 is_causal: false,
+                target_hidden_reduction: None,
                 final_logit_softcapping: None,
                 target_layer_ids: vec![1, 13, 25, 37, 49],
             },

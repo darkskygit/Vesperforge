@@ -61,6 +61,10 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
   it with the exact plan. Single-prompt JSON with `--draft-model` reports the same launch counts.
   Explicit `0x100000` selects projections and `0x300000` selects both projections and SDPA under
   the same single-lane eligibility rules.
+- **Flash external DFlash2**: A noncausal Flash-Next draft reads the FP32 mean of the four HC
+  streams after each configured layer and stores the feature in BF16. A causal Qwen4-35B-A3B
+  draft reads the learned attention mix at the next layer. If a draft declares
+  `dflash_config.target_hidden_reduction`, it must match the target capture.
 - **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` rows in a single trunk pass:
   - The CLI can attach one standalone Flash-Next or Qwen4 MoE GGUF head with `--mtp-file PATH`. The main GGUF supplies the trunk depth, tokenizer and model configuration. The loader checks the head's layer number, required weights and geometry before planning placement and repacking the combined weights. It checks the shape of any shared embedding, output or output norm copies and loads the shared weights from the main GGUF. The converted weight cache and disk snapshots bind the external head's path and file digest.
   - `flash_batch_qsa` batches both 1-row (`W` rows) and 2-row verify-pair (`2W` rows) sparse block selection (`pair_tokens`) and strided indexed attention (`grid.z = heads * rows`, reading packed selector rows in place without padding or slicing).
