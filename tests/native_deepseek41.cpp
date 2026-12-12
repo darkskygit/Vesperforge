@@ -26,6 +26,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -3732,6 +3733,263 @@ void test_shared_indexer_scores() {
     std::puts("[shared indexer] scores, keys and top-512 exact for 1 to 6 rows");
 }
 
+void test_sharded_indexer_topk() {
+    constexpr int topk = 512;
+    constexpr int stride = 1024;
+    constexpr float negative_nan = std::bit_cast<float>(0xffc00000u);
+    const auto make_parts = [&](int rows, int width, int shard_width, int pattern) {
+        IndexerScoreShards parts;
+        for (int start = 0; start < width; start += shard_width) {
+            const int n = std::min(shard_width, width - start);
+            std::vector<float> scores;
+            std::vector<uint64_t> keys;
+            for (int row = 0; row < rows; ++row) {
+                for (int pos = 0; pos < n; ++pos) {
+                    const int id = start + pos;
+                    float score = 0.0f;
+                    if (pattern == 1) {
+                        score = id % 257 == 0 ? 1.0f : -std::numeric_limits<float>::infinity();
+                    } else if (pattern == 2) {
+                        score = static_cast<float>((37 * id + 7 * row) % 127 - 63) / 16.0f;
+                        if (id % 7 == 0) score = -0.0f;
+                        if (id % 13 == 0) score = -std::numeric_limits<float>::infinity();
+                        if (id % 379 == 0) score = std::numeric_limits<float>::infinity();
+                        if (id % 907 == 0) score = std::numeric_limits<float>::quiet_NaN();
+                        if (id % 911 == 0) score = negative_nan;
+                    } else if (pattern == 3) {
+                        const int valid = row == 0 ? topk - 7 : topk + 7;
+                        score = row == 0 || id % 2 == 0 ? negative_nan
+                                                       : -std::numeric_limits<float>::infinity();
+                        if (id < valid) score = 1.0f;
+                    }
+                    const auto bits = std::bit_cast<uint32_t>(score == 0.0f ? 0.0f : score);
+                    const auto ordered = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+                    scores.push_back(score);
+                    keys.push_back((uint64_t(~ordered) << 32) | uint32_t(id));
+                }
+            }
+            parts.scores.emplace_back(scores.data(), mx::Shape{rows, n}, mx::float32);
+            parts.keys.emplace_back(keys.data(), mx::Shape{rows, n}, mx::uint64);
+        }
+        return parts;
+    };
+    const auto stock = [&](const IndexerScoreShards& parts) {
+        return select_topk_gpu(mx::concatenate(parts.scores, 1), mx::concatenate(parts.keys, 1), topk);
+    };
+    const auto same = [](const Array& a, const Array& b) { return mx::array_equal(a, b).item<bool>(); };
+    for (int rows : {1, 16, 63, 64, 65}) {
+        const int chunk = indexer_shard_width(rows);
+        for (int width : {255, 256, 8191, 8192, 8193, 16383, 16384, 16385, 65535, 65536, 65537}) {
+            for (int pattern : {0, 1, 2}) {
+                const auto parts = make_parts(rows, width, chunk, pattern);
+                if (parts.keys.size() > 1) {
+                    require_true(same(stock(parts), select_indexer_shards(parts.keys, topk)),
+                                 "sharded Indexer changed selected positions");
+                }
+            }
+        }
+        require_true(!use_sharded_indexer(rows, 65536, topk) &&
+                     use_sharded_indexer(rows, 65537, topk) == (rows <= 16),
+                     "sharded Indexer must use the long visibility and query tile");
+    }
+
+    // Every full shard runs radix, including buffers 9 through 15.
+    // The next group still contributes to the global result.
+    for (int width : {17 * stride, 17 * stride + 1}) {
+        const auto many = make_parts(4, width, stride, 2);
+        require_true(same(stock(many), select_indexer_shards(many.keys, topk)), "group merge lost a key");
+    }
+    auto tied = make_parts(1, 2 * stride + 1, stride, 0);
+    const auto tie_ref = stock(tied);
+    const auto& first = tied.keys.front();
+    tied.keys.front() = mx::concatenate({mx::slice(first, {0, 0}, {1, topk - 1}),
+                                        mx::slice(first, {0, topk}, {1, topk + 1}),
+                                        mx::slice(first, {0, topk - 1}, {1, topk}),
+                                        mx::slice(first, {0, topk + 1}, {1, stride})}, 1);
+    require_true(!same(tie_ref, select_indexer_shards(tied.keys, topk)),
+                 "radix tie cutoff accepted a higher ID before the lower ID");
+    const auto masked = make_parts(1, 2 * stride + 1, stride, 1);
+    const auto picks = select_indexer_shards(masked.keys, topk);
+    require_true(same(stock(masked), picks) && !same(picks, mx::sort(picks, -1)),
+                 "moving invalid positions before sorting escaped parity");
+    const auto ragged = make_parts(2, 2 * stride + 1, stride, 3);
+    const auto ragged_picks = select_indexer_shards(ragged.keys, topk);
+    const auto valid_counts = mx::sum(mx::astype(mx::greater_equal(ragged_picks, Array(0, mx::int32)),
+                                                mx::int32), -1);
+    require_true(same(stock(ragged), ragged_picks) &&
+                 same(valid_counts, Array({topk - 7, topk}, {2}, mx::int32)),
+                 "sharded Indexer changed negative NaN or mixed row validity");
+    std::puts("[sharded indexer] boundaries, ties, invalid positions and grouped merge exact");
+}
+
+void test_sharded_indexer_prefill() {
+    constexpr int index_heads = 2, attn_heads = 16, index_dim = 128, head_dim = 512;
+    constexpr int stride = 4096, ratio = 2, window = 16, sgs = 32, ggs = 16;
+    const auto cfg = Config::checkpoint(40);
+    const auto same = [](const Array& a, const Array& b) { return mx::array_equal(a, b).item<bool>(); };
+    for (const int rows : {16, 64}) {
+        const int chunk = indexer_shard_width(rows);
+        const std::array widths = rows == 16 ? std::array{65535, 65536, 65537}
+                                            : std::array{24575, 24576, 24577};
+        for (const int width : widths) {
+            const int start = width * ratio - rows;
+            auto iq = synth_array({rows, index_heads, index_dim}, mx::bfloat16, 9919u, 0.7f);
+            auto iw = synth_array({rows, index_heads}, mx::bfloat16, 9920u, 0.7f);
+            auto packed = quant::pack_fp4_ue8m0_gpu(
+                synth_array({width, index_dim}, mx::bfloat16, 9921u, 0.7f), cfg.index_k_group_size);
+            auto global = quant::pack_fp4_e4m3_gpu(
+                synth_array({width, head_dim}, mx::bfloat16, 9922u, 0.7f), ggs);
+            PagedGlobalPool pool(ratio, stride, global.shape(1), packed.shape(1), width);
+            pool.append_gpu(global, packed);
+            const auto state = pool.page_ptr(0);
+            auto pk = pool.index_view(width);
+            auto pre = dequant_index_k_bf16_gpu(pk, index_dim, cfg.index_k_group_size);
+            const int block = cfg.candidate_block_size;
+            const int blocks = (width + block - 1) / block;
+            auto no_mask = mx::zeros({1, 1}, mx::uint32);
+            auto [score, key] = indexer_score_and_keys_gpu(
+                iq, iw, pk, no_mask, start, ratio, block, 1, false, cfg.index_k_group_size, &pre);
+            auto parts = indexer_score_bf16_shards(
+                mx::reshape(mx::contiguous(iq), {rows * index_heads, index_dim}), iw, pk, no_mask,
+                rows, index_heads, index_dim, chunk, start, ratio, block, 1, false, cfg.index_k_group_size, &pre);
+            auto joined_score = mx::concatenate(parts.scores, 1);
+            require_true(same(mx::view(score, mx::uint32), mx::view(joined_score, mx::uint32)) &&
+                         same(key, mx::concatenate(parts.keys, 1)), "sharding changed Indexer scores or keys");
+
+            const auto mask_from = [&](const Array& scores) {
+                auto [bs, bk] = block_scores_and_keys_gpu(scores, start, ratio, block);
+                constexpr int keep = 67;
+                auto ids = mx::astype(mx::slice(mx::argpartition(bk, keep, -1), {0, 0}, {rows, keep}), mx::int32);
+                return pack_candidate_bitmask_gpu(ids, bs, blocks);
+            };
+            const auto mask = mask_from(score);
+            require_true(same(mask, mask_from(joined_score)), "sharding changed the candidate block mask");
+
+            auto q = synth_array({rows, attn_heads, head_dim}, mx::bfloat16, 9923u, 0.7f);
+            auto swa = quant::pack_fp8_ue8m0_gpu(
+                synth_array({rows + window - 1, head_dim}, mx::bfloat16, 9924u, 0.7f), sgs);
+            auto sink = synth_array({attn_heads}, mx::float32, 9925u, 0.7f);
+            const auto attend = [&](const Array& ids) {
+                return sparse_attn_gpu(q, swa, pool.main_view(width), ids, sink, start, window, 0,
+                                       start - window + 1, start - window + 1, false, true, sgs, ggs);
+            };
+            for (bool masked : {false, true}) {
+                const auto& cm = masked ? mask : no_mask;
+                const auto& stats = indexer_shard_stats(masked);
+                const auto prior_calls = stats.calls.load(std::memory_order_relaxed);
+                const auto prior_rows = stats.rows.load(std::memory_order_relaxed);
+                auto old_ids = select_indexer_tile(iq, iw, pk, cm, start, ratio, cfg, masked, &pre, false);
+                auto new_ids = select_indexer_tile(iq, iw, pk, cm, start, ratio, cfg, masked, &pre, true);
+                const bool routed = rows == 16 && width > 65536;
+                require_true(stats.calls.load(std::memory_order_relaxed) == prior_calls + (routed ? 1 : 0) &&
+                             stats.rows.load(std::memory_order_relaxed) == prior_rows + (routed ? rows : 0),
+                             "Indexer threshold selected the wrong route");
+                require_true(same(old_ids, new_ids), "sharded Indexer changed final IDs");
+
+                auto flat = mx::reshape(mx::contiguous(iq), {rows * index_heads, index_dim});
+                auto only_keys = indexer_score_bf16_shards<false>(
+                    flat, iw, pk, cm, rows, index_heads, index_dim, chunk, start, ratio, block,
+                    cm.shape(1), masked, cfg.index_k_group_size, &pre);
+                auto actual = mx::contiguous(mx::concatenate(only_keys.keys, 1));
+                auto [ref_score, ref_key] = indexer_score_and_keys_gpu(
+                    iq, iw, pk, cm, start, ratio, block, cm.shape(1), masked, cfg.index_k_group_size, &pre);
+                require_true(only_keys.scores.empty() && same(ref_key, actual) &&
+                             same(old_ids, select_topk_gpu(ref_score, ref_key, cfg.index_topk)),
+                             "key only scorer changed the keys or stock selection");
+                mx::eval(actual);
+                const auto* key_data = actual.data<uint64_t>();
+                require_true(std::all_of(key_data, key_data + actual.size(), [](uint64_t key) {
+                    const auto trailing_rank = (key >> 32) & 0xffffu;
+                    return trailing_rank == 0 || trailing_rank == 0xffffu;
+                }), "Indexer score key does not embed BF16");
+                require_true(compare_exact_bf16(attend(old_ids), attend(new_ids), "sharded Indexer sparse output").equal,
+                             "sharded Indexer changed sparse attention output");
+            }
+            require_true(pool.length() == width && pool.page_ptr(0) == state &&
+                         same(pool.main_view(width), global) && same(pool.index_view(width), packed),
+                         "sharded Indexer changed the packed KV state");
+        }
+    }
+    std::puts("[sharded indexer] threshold, score bits, masks, sparse output and KV state exact");
+}
+
+void test_sharded_indexer_cone_replay() {
+    constexpr int start = 131072, rows = 16;
+    constexpr const char* control = "VESPERFORGE_DSV41_STOCK_INDEXER";
+    struct RestoreStockControl {
+        const char* name;
+        std::optional<std::string> original;
+        ~RestoreStockControl() {
+            if (original) setenv(name, original->c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+    const char* original = std::getenv(control);
+    const RestoreStockControl restore{control, original ? std::optional<std::string>{original} : std::nullopt};
+    auto cfg = Config::mini_4();
+    cfg.max_position_embeddings = start + cfg.prefill_chunk_rows;
+    cfg.global_page_rows = 4096;
+    const auto model = build_mini_model(cfg, 9926u);
+
+    // Seed a valid prefix without running the first 128 Ki tokens through the trunk.
+    Session stock(cfg), cone(cfg);
+    for (size_t i = 0; i < cfg.kv_sources.size(); ++i) {
+        const int count = start / stock.global_pools[i].ratio();
+        auto main = quant::pack_fp4_e4m3_gpu(synth_array({count, cfg.head_dim}, mx::bfloat16, 9927u, 0.5f),
+                                           cfg.global_kv_group_size);
+        auto index = quant::pack_fp4_ue8m0_gpu(synth_array({count, cfg.index_head_dim}, mx::bfloat16, 9928u, 0.5f),
+                                             cfg.index_k_group_size);
+        mx::eval({main, index});
+        stock.global_pools[i].append_gpu(main, index);
+        cone.global_pools[i].append_gpu(main, index);
+    }
+    auto swa = quant::pack_fp8_ue8m0_gpu(
+        synth_array({cfg.window_size, cfg.head_dim}, mx::bfloat16, 9929u, 0.5f), cfg.swa_main_group_size);
+    for (auto* session : {&stock, &cone}) {
+        session->cursor = start;
+        for (auto& ring : session->swa_rings) ring.write_rows_gpu(start - cfg.window_size, swa);
+    }
+
+    const std::vector<PrefillSegment> segments{{.tokens = std::vector<int32_t>(rows, 7),
+                                                .is_image = {}, .flush_cone = false, .emit_logits = false}};
+    const auto prefill = [&](Session& session, bool deferred) {
+        const vf::precision::Scope scope({.phase = vf::precision::Phase::prefill});
+        std::vector<Session*> lanes{&session};
+        std::vector<Array> logits;
+        forward_prefill_cohort(model, lanes, segments, nullptr, vf::precision::exact, deferred, logits);
+    };
+    const auto counters = [] {
+        const auto& lower = indexer_shard_stats(false);
+        const auto& upper = indexer_shard_stats(true);
+        return std::array{lower.calls.load(std::memory_order_relaxed), lower.rows.load(std::memory_order_relaxed),
+                          upper.calls.load(std::memory_order_relaxed), upper.rows.load(std::memory_order_relaxed)};
+    };
+    require_true(setenv(control, "1", 1) == 0, "could not select stock Indexer");
+    const auto before = counters();
+    prefill(stock, false);
+    require_true(counters() == before, "stock prefill used a sharded Indexer");
+    require_true(unsetenv(control) == 0, "could not select sharded Indexer");
+    prefill(cone, true);
+    const auto deferred = counters();
+    require_true(cone_cohort_id(cone) != 0 &&
+                 deferred == std::array{before[0] + 1, before[1] + rows, before[2], before[3]},
+                 "prefill did not shard only the lower Indexer before replay");
+    require_true(setenv(control, "1", 1) == 0, "could not select stock Indexer for the caller");
+    {
+        const vf::precision::Scope scope({.phase = vf::precision::Phase::decode});
+        flush_cone_tail(model, cone, vf::precision::exact);
+    }
+    require_true(cone_cohort_id(cone) == 0 &&
+                 counters() == std::array{deferred[0], deferred[1], deferred[2] + 1, deferred[3] + rows},
+                 "deferred Cone changed the Indexer route on flush");
+    require_true(stock.cursor == cone.cursor && cone.cursor == start + rows, "Cone changed the prefill cursor");
+    for (int layer = 0; layer < cfg.num_layers; ++layer) {
+        require_true(mx::array_equal(stock.swa_rings[layer].ring_array(), cone.swa_rings[layer].ring_array()).item<bool>(),
+                     "deferred sharded Indexer changed a SWA ring");
+    }
+    std::puts("[sharded indexer] prefill and deferred Cone replay use the latched route");
+}
+
 void test_verify_readout() {
     const float inf = std::numeric_limits<float>::infinity();
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -3761,6 +4019,12 @@ int main(int argc, char** argv) {
             test_single_row_mqa8(true);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--sharded-indexer") {
+            test_sharded_indexer_topk();
+            test_sharded_indexer_prefill();
+            test_sharded_indexer_cone_replay();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-indexer") {
             test_shared_indexer_scores();
             return 0;
@@ -3771,6 +4035,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
+        test_sharded_indexer_topk();
+        test_sharded_indexer_prefill();
+        test_sharded_indexer_cone_replay();
         test_shared_indexer_scores();
         test_compact_candidate_cone();
         test_verify_readout();

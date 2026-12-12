@@ -13,6 +13,7 @@
 // retained for standalone unit tests and snapshot verification.
 
 #include "metal_kernel.hpp"
+#include "precision.hpp"
 #include "deepseek41_state.hpp"
 #include "deepseek41_profile.hpp"
 #include "deepseek41_quant.hpp"
@@ -21,14 +22,18 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -877,7 +882,8 @@ inline Array dequant_index_k_bf16_gpu(const Array& index_k_packed, int hdim, int
 
 // GPU Metal kernel: reduce precomputed BF16 indexer dots [q_len * n_heads, kn] with ReLU * iw,
 // apply causal and candidate masks, and emit scores + uint64 sortable keys.
-inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
+template <bool StoreScores>
+inline std::vector<Array> indexer_reduce_dots_gpu(
     const Array& dots,
     const Array& iw,
     const Array& cand_mask,
@@ -892,9 +898,9 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
     bool uses_cands,
     const Array* row_ids = nullptr) {
     static const auto kernel = vf::metal_kernel(
-        "vf_dsv41_indexer_reduce_dots",
+        StoreScores ? "vf_dsv41_indexer_reduce_dots" : "vf_dsv41_indexer_reduce_keys",
         {"dots", "iw", "cand_mask", "params", "row_ids"},
-        {"scores", "keys"},
+        StoreScores ? std::vector<std::string>{"scores", "keys"} : std::vector<std::string>{"keys"},
         R"metal(
         const uint g_loc = thread_position_in_grid.x;
         const uint t = thread_position_in_grid.y;
@@ -905,7 +911,7 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
         const uint g = GATHERED ? uint(row_ids[out_idx]) : uint(params[7]) + g_loc;
         const int comp_len = (params[2] + int(t) + 1) / params[3];
         if (int(g) >= comp_len) {
-            scores[out_idx] = -INFINITY;
+            DSV41_STORE_SCORE(out_idx, -INFINITY);
             keys[out_idx] = dsv41_score_to_sort_key(-INFINITY, g);
             return;
         }
@@ -913,7 +919,7 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
             const uint b = g / uint(params[5]);
             const size_t w_idx = size_t(t) * uint(params[6]) + (b >> 5);
             if (((cand_mask[w_idx] >> (b & 31u)) & 1u) == 0u) {
-                scores[out_idx] = -INFINITY;
+                DSV41_STORE_SCORE(out_idx, -INFINITY);
                 keys[out_idx] = dsv41_score_to_sort_key(-INFINITY, g);
                 return;
             }
@@ -928,10 +934,12 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
             sum += float(bfloat(relu_s * wh));
         }
         const float final_s = float(bfloat(sum));
-        scores[out_idx] = final_s;
+        DSV41_STORE_SCORE(out_idx, final_s);
         keys[out_idx] = dsv41_score_to_sort_key(final_s, g);
         )metal",
-        quant::kQuantMetalHeader);
+        std::string(quant::kQuantMetalHeader) + (StoreScores
+            ? "\n#define DSV41_STORE_SCORE(i, x) scores[i] = (x)\n"
+            : "\n#define DSV41_STORE_SCORE(i, x) ((void)0)\n"));
 
     std::array<int32_t, 8> pvals{kn, q_len, q_start_pos, ratio,
                                  uses_cands ? 1 : 0, block_size, mask_words, k_offset};
@@ -941,16 +949,61 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
 
     const uint32_t gx = static_cast<uint32_t>(((kn + 63) / 64) * 64);
     const uint32_t gy = static_cast<uint32_t>(q_len);
-    auto res = kernel({mx::contiguous(dots), mx::contiguous(iw), mx::contiguous(cand_mask), params,
-                       row_ids ? mx::contiguous(*row_ids) : params},
-                      {{q_len, kn}, {q_len, kn}}, {mx::float32, mx::uint64},
-                      {gx, gy, 1u}, {64u, 1u, 1u},
-                      {{"N_HEADS", n_heads}, {"GATHERED", row_ids != nullptr}},
-                      std::nullopt, false, {});
-    return {res[0], res[1]};
+    const mx::Shape shape{q_len, kn};
+    auto shapes = StoreScores ? std::vector<mx::Shape>{shape, shape} : std::vector<mx::Shape>{shape};
+    auto dtypes = StoreScores ? std::vector<mx::Dtype>{mx::float32, mx::uint64}
+                              : std::vector<mx::Dtype>{mx::uint64};
+    return kernel({mx::contiguous(dots), mx::contiguous(iw), mx::contiguous(cand_mask), params,
+                   row_ids ? mx::contiguous(*row_ids) : params},
+                  shapes, dtypes, {gx, gy, 1u}, {64u, 1u, 1u},
+                  {{"N_HEADS", n_heads}, {"GATHERED", row_ids != nullptr}},
+                  std::nullopt, false, {});
+}
+
+inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
+    const Array& dots, const Array& iw, const Array& cand_mask, int q_len, int n_heads, int kn,
+    int k_offset, int q_start_pos, int ratio, int block_size, int mask_words, bool uses_cands,
+    const Array* row_ids = nullptr) {
+    auto res = indexer_reduce_dots_gpu<true>(dots, iw, cand_mask, q_len, n_heads, kn, k_offset,
+                                           q_start_pos, ratio, block_size, mask_words, uses_cands, row_ids);
+    return {std::move(res[0]), std::move(res[1])};
 }
 
 inline constexpr int indexer_k_chunk = 16384;
+
+inline constexpr int indexer_shard_width(int queries) {
+    return queries > 32 ? indexer_k_chunk / 2 : indexer_k_chunk;
+}
+
+struct IndexerScoreShards {
+    std::vector<Array> scores;
+    std::vector<Array> keys;
+};
+
+template <bool StoreScores = true>
+inline IndexerScoreShards indexer_score_bf16_shards(
+    const Array& iq_flat, const Array& iw, const Array& index_k_packed, const Array& cand_mask,
+    int q_len, int n_heads, int hdim, int k_chunk, int q_start_pos, int ratio, int block_size,
+    int mask_words, bool uses_cands, int gs, const Array* pre_dequant_k) {
+    const int max_vis = index_k_packed.shape(0);
+    const int idx_stride = index_k_packed.shape(1);
+    IndexerScoreShards parts;
+    for (int k0 = 0; k0 < max_vis; k0 += k_chunk) {
+        const int kn = std::min(k_chunk, max_vis - k0);
+        Array k_slice = pre_dequant_k
+                            ? mx::slice(*pre_dequant_k, {k0, 0}, {k0 + kn, hdim})
+                            : dequant_index_k_bf16_gpu(
+                                  mx::slice(index_k_packed, {k0, 0}, {k0 + kn, idx_stride}),
+                                  hdim, gs);
+        auto dots = mx::matmul(iq_flat, mx::transpose(k_slice));
+        auto partials = indexer_reduce_dots_gpu<StoreScores>(
+            dots, iw, cand_mask, q_len, n_heads, kn, k0,
+            q_start_pos, ratio, block_size, mask_words, uses_cands);
+        if constexpr (StoreScores) parts.scores.push_back(std::move(partials[0]));
+        parts.keys.push_back(std::move(partials.back()));
+    }
+    return parts;
+}
 
 // GPU Metal kernel: CSA2 Indexer scorer + sortable uint64 key generator.
 // Uses tensor-core BF16 matmul + fused reduction for production lengths (max_vis >= 256)
@@ -975,7 +1028,7 @@ inline std::pair<Array, Array> indexer_score_and_keys_gpu(
 
     if (max_vis >= 256 && iq.dtype() == mx::bfloat16) {
         auto iq_flat = mx::reshape(mx::contiguous(iq), {q_len * n_heads, hdim});
-        const int k_chunk = (q_len > 32) ? indexer_k_chunk / 2 : indexer_k_chunk;
+        const int k_chunk = indexer_shard_width(q_len);
         if (max_vis <= k_chunk) {
             Array k_bf16 = pre_dequant_k ? *pre_dequant_k
                                          : dequant_index_k_bf16_gpu(index_k_packed, hdim, gs);
@@ -984,23 +1037,10 @@ inline std::pair<Array, Array> indexer_score_and_keys_gpu(
                 dots, iw, cand_mask, q_len, n_heads, max_vis, 0,
                 q_start_pos, ratio, block_size, mask_words, uses_cands);
         }
-        std::vector<Array> sc_parts;
-        std::vector<Array> key_parts;
-        for (int k0 = 0; k0 < max_vis; k0 += k_chunk) {
-            const int kn = std::min(k_chunk, max_vis - k0);
-            Array k_slice = pre_dequant_k
-                                ? mx::slice(*pre_dequant_k, {k0, 0}, {k0 + kn, hdim})
-                                : dequant_index_k_bf16_gpu(
-                                      mx::slice(index_k_packed, {k0, 0}, {k0 + kn, idx_stride}),
-                                      hdim, gs);
-            auto dots = mx::matmul(iq_flat, mx::transpose(k_slice));
-            auto [sc_c, key_c] = indexer_reduce_dots_and_keys_gpu(
-                dots, iw, cand_mask, q_len, n_heads, kn, k0,
-                q_start_pos, ratio, block_size, mask_words, uses_cands);
-            sc_parts.push_back(std::move(sc_c));
-            key_parts.push_back(std::move(key_c));
-        }
-        return {mx::concatenate(sc_parts, 1), mx::concatenate(key_parts, 1)};
+        auto parts = indexer_score_bf16_shards(iq_flat, iw, index_k_packed, cand_mask, q_len, n_heads,
+                                              hdim, k_chunk, q_start_pos, ratio, block_size,
+                                              mask_words, uses_cands, gs, pre_dequant_k);
+        return {mx::concatenate(parts.scores, 1), mx::concatenate(parts.keys, 1)};
     }
 
     static const auto kernel = vf::metal_kernel(
@@ -1399,6 +1439,252 @@ inline Array select_topk_gpu(const Array& scores, const Array& keys, int k_limit
     auto gathered = mx::take_along_axis(scores, top_idx, -1);
     auto valid = mx::greater(gathered, Array(-std::numeric_limits<float>::infinity(), mx::float32));
     return mx::where(valid, top_idx, Array(-1, mx::int32));
+}
+
+// Sharding pays in the long visible range with 16-row query tiles.
+inline constexpr int indexer_long_visible = 65536;
+inline constexpr int indexer_long_query_tile = 16;
+inline constexpr int indexer_shards_per_dispatch = 16;
+inline constexpr int indexer_select_threads = 256;
+
+inline bool use_sharded_indexer(int queries, int visible, int topk) {
+    return visible > indexer_long_visible && queries <= indexer_long_query_tile &&
+           topk > 0 && topk <= indexer_shard_width(queries);
+}
+
+// VESPERFORGE_DSV41_STOCK_INDEXER=1 selects the stock selector for an A/B run.
+inline bool stock_indexer_control() {
+    const auto* value = std::getenv("VESPERFORGE_DSV41_STOCK_INDEXER");
+    return value && std::string_view(value) == "1";
+}
+
+struct IndexerShardStats {
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> rows{0};
+};
+
+inline IndexerShardStats& indexer_shard_stats(bool masked) {
+    static std::array<IndexerShardStats, 2> stats;
+    return stats[masked ? 1 : 0];
+}
+
+inline Array indexer_local_shortlist(std::span<const Array> keys, int topk) {
+    assert(!keys.empty() && keys.size() <= indexer_shards_per_dispatch);
+    const int rows = keys.front().shape(0);
+    const int shards = static_cast<int>(keys.size());
+    std::array<int32_t, indexer_shards_per_dispatch + 1> params{};
+    params.back() = shards;
+    for (int shard = 0; shard < shards; ++shard) {
+        params[shard] = keys[shard].shape(1);
+    }
+
+    static const auto kernel = [] {
+        std::vector<std::string> inputs{"params"};
+        std::string body = R"metal(
+            constexpr uint bins = 256, simd_width = 32;
+            static_assert(TG == bins && TG / simd_width == 8 && bins / simd_width == 8);
+            const uint shard = threadgroup_position_in_grid.x;
+            const uint row = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = sg * simd_width + lane;
+            const uint size = uint(params[shard]);
+            const size_t start_row = size_t(row) * size;
+            const auto read = [&](uint column) -> ulong {
+                switch (shard) {
+        )metal";
+        for (int i = 0; i < indexer_shards_per_dispatch; ++i) {
+            const auto id = std::to_string(i);
+            inputs.push_back("keys" + id);
+            body += "case " + id + "u: return keys" + id + "[start_row + column];\n";
+        }
+        body += R"metal(
+                }
+                return ~0ul;
+            };
+            device ulong* dst = out + (size_t(row) * uint(params[MAX_SHARDS]) + shard) * TOPK;
+            if (size <= TOPK) {
+                for (uint i = tid; i < TOPK; i += TG) {
+                    dst[i] = i < size ? read(i) : ~0ul;
+                }
+                return;
+            }
+
+            // The stock scorer promotes BF16 to FP32 before encoding the key.
+            // Its first 16 bits preserve score order and ties. Source IDs are
+            // ascending within each shard, so ties retain the first IDs.
+            constexpr uint copies = 4;
+            threadgroup atomic_uint histogram[copies][bins];
+            threadgroup uint cutoff_byte, remaining;
+            uint cutoff = 0, need = TOPK;
+            for (int shift = 8; shift >= 0; shift -= 8) {
+                for (uint bank = 0; bank < copies; ++bank) {
+                    atomic_store_explicit(&histogram[bank][tid], 0u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint mask = shift == 8 ? 0u : (~0u << uint(shift + 8));
+                for (uint base = 0; base < size; base += TG) {
+                    const uint pos = base + tid;
+                    uint bin = bins;
+                    if (pos < size) {
+                        const uint key = uint(read(pos) >> 48);
+                        if ((key & mask) == cutoff) {
+                            bin = (key >> uint(shift)) & 255u;
+                        }
+                    }
+                    const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
+                    if (bin < bins && (!uniform || lane == 0u)) {
+                        atomic_fetch_add_explicit(&histogram[sg % copies][bin], uniform ? simd_width : 1u,
+                                                  memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    uint counts[8];
+                    uint total = 0;
+                    for (uint j = 0; j < 8; ++j) {
+                        uint bin_count = 0;
+                        for (uint bank = 0; bank < copies; ++bank) {
+                            bin_count += atomic_load_explicit(&histogram[bank][lane * 8u + j],
+                                                              memory_order_relaxed);
+                        }
+                        counts[j] = bin_count;
+                        total += bin_count;
+                    }
+                    uint before = simd_prefix_exclusive_sum(total);
+                    if (before < need && need <= before + total) {
+                        for (uint j = 0; j < 8; ++j) {
+                            if (need <= before + counts[j]) {
+                                cutoff_byte = lane * 8u + j;
+                                remaining = need - before;
+                                break;
+                            }
+                            before += counts[j];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                cutoff |= cutoff_byte << uint(shift);
+                need = remaining;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            threadgroup uint by_group[TG / simd_width];
+            const auto exclusive = [&](uint value) -> uint {
+                const uint local = simd_prefix_exclusive_sum(value);
+                if (lane == simd_width - 1u) by_group[sg] = local + value;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const uint count = lane < TG / simd_width ? by_group[lane] : 0u;
+                    const uint before = simd_prefix_exclusive_sum(count);
+                    if (lane < TG / simd_width) by_group[lane] = before;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint result = by_group[sg] + local;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                return result;
+            };
+
+            const uint span = (size + TG - 1u) / TG;
+            const uint begin = tid * span, end = min(begin + span, size);
+            uint first_count = 0, equal_count = 0;
+            for (uint i = begin; i < end; ++i) {
+                const uint key = uint(read(i) >> 48);
+                first_count += uint(key < cutoff);
+                equal_count += uint(key == cutoff);
+            }
+            const uint equal_before = exclusive(equal_count);
+            uint take = equal_before < need ? min(need - equal_before, equal_count) : 0u;
+            uint slot = exclusive(first_count + take);
+            for (uint i = begin; i < end; ++i) {
+                const ulong key = read(i);
+                const uint score = uint(key >> 48);
+                if (score < cutoff || (score == cutoff && take != 0u)) {
+                    if (score == cutoff) --take;
+                    dst[slot++] = key;
+                }
+            }
+        )metal";
+        return vf::metal_kernel("vf_dsv41_indexer_local_shortlist", inputs, {"out"}, body);
+    }();
+    std::vector<Array> inputs{Array(params.data(), {indexer_shards_per_dispatch + 1}, mx::int32)};
+    inputs.insert(inputs.end(), keys.begin(), keys.end());
+    inputs.resize(indexer_shards_per_dispatch + 1, keys.front());
+    static_assert(indexer_shards_per_dispatch + 2 <= 30);
+    return kernel(inputs, {{rows, shards * topk}}, {mx::uint64},
+                  {shards * indexer_select_threads, rows, 1}, {indexer_select_threads, 1, 1},
+                  {{"TG", indexer_select_threads}, {"TOPK", topk}, {"MAX_SHARDS", indexer_shards_per_dispatch}},
+                  std::nullopt, false, {})[0];
+}
+
+inline Array indexer_take_smallest(const Array& keys, int topk) {
+    auto partition = mx::argpartition(keys, topk, -1);
+    return mx::take_along_axis(keys, mx::slice(partition, {0, 0}, {keys.shape(0), topk}), -1);
+}
+
+inline Array select_indexer_shards(const std::vector<Array>& keys, int topk) {
+    const int rows = keys.front().shape(0);
+    const auto shards = std::span(keys);
+    Array selected(0);
+    if (shards.size() <= indexer_shards_per_dispatch) {
+        selected = indexer_take_smallest(indexer_local_shortlist(shards, topk), topk);
+    } else {
+        // Limit kernel buffers without limiting context. Every group can discard
+        // any key with at least topk smaller keys inside that group.
+        std::vector<Array> winners;
+        for (size_t first = 0; first < shards.size(); first += indexer_shards_per_dispatch) {
+            const auto count = std::min<size_t>(indexer_shards_per_dispatch, shards.size() - first);
+            auto shortlist = indexer_local_shortlist(shards.subspan(first, count), topk);
+            winners.push_back(count == 1 ? std::move(shortlist) : indexer_take_smallest(shortlist, topk));
+        }
+        selected = indexer_take_smallest(mx::concatenate(winners, 1), topk);
+    }
+
+    const int flat = rows * topk;
+    const int grid = ((flat + indexer_select_threads - 1) / indexer_select_threads) * indexer_select_threads;
+    static const auto pack = vf::metal_kernel("vf_dsv41_indexer_pack_slots", {"keys", "flat"}, {"out"}, R"metal(
+        const uint i = thread_position_in_grid.x;
+        if (i >= uint(flat)) return;
+        const ulong key = keys[i];
+        const uint ordered = ~uint(key >> 32);
+        const uint bits = (ordered & 0x80000000u) != 0u ? ordered ^ 0x80000000u : ~ordered;
+        // The stock FP32 test is score > -inf, so NaNs and -inf both fail.
+        const uint valid = uint((bits & 0x7fffffffu) < 0x7f800000u || bits == 0x7f800000u);
+        out[i] = (uint(key) << 1) | valid;
+    )metal");
+    auto sortable = pack({selected, Array(flat, mx::int32)}, {{rows, topk}}, {mx::uint32},
+                         {grid, 1, 1}, {indexer_select_threads, 1, 1}, {}, std::nullopt, false, {})[0];
+    auto ids_in_order = mx::sort(sortable, -1);
+    static const auto finish = vf::metal_kernel("vf_dsv41_indexer_finish_slots", {"packed", "flat"}, {"out"}, R"metal(
+        const uint i = thread_position_in_grid.x;
+        if (i >= uint(flat)) return;
+        const uint combined = packed[i];
+        out[i] = (combined & 1u) != 0u ? int(combined >> 1) : -1;
+    )metal");
+    return finish({ids_in_order, Array(flat, mx::int32)}, {{rows, topk}}, {mx::int32},
+                  {grid, 1, 1}, {indexer_select_threads, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+inline Array select_indexer_tile(const Array& iq, const Array& iw, const Array& packed, const Array& mask,
+                                 int start, int ratio, const Config& cfg, bool uses_cands,
+                                 const Array* pre_dequant_k, bool shard_prefill) {
+    const int rows = iq.shape(0);
+    if (shard_prefill && iq.dtype() == mx::bfloat16 &&
+        use_sharded_indexer(rows, packed.shape(0), cfg.index_topk)) {
+        auto iq_flat = mx::reshape(mx::contiguous(iq), {rows * iq.shape(1), iq.shape(2)});
+        auto parts = indexer_score_bf16_shards<false>(
+            iq_flat, iw, packed, mask, rows, iq.shape(1), iq.shape(2), indexer_shard_width(rows),
+            start, ratio, cfg.candidate_block_size, mask.shape(1), uses_cands, cfg.index_k_group_size, pre_dequant_k);
+        auto result = select_indexer_shards(parts.keys, cfg.index_topk);
+        auto& stats = indexer_shard_stats(uses_cands);
+        stats.calls.fetch_add(1, std::memory_order_relaxed);
+        stats.rows.fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed);
+        return result;
+    }
+    auto [scores, keys] = indexer_score_and_keys_gpu(
+        iq, iw, packed, mask, start, ratio, cfg.candidate_block_size, mask.shape(1), uses_cands,
+        cfg.index_k_group_size, pre_dequant_k);
+    return select_topk_gpu(scores, keys, cfg.index_topk);
 }
 
 // The blocks are unique and sorted before expanding them, so the compact
@@ -2837,7 +3123,8 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
                                              const std::string& layer_prefix,
                                              bool exact_lanes,
                                              bool skip_owner_compress = false,
-                                             int swa_valid_start = 0) {
+                                             int swa_valid_start = 0,
+                                             bool shard_prefill = false) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
     swa_valid_start = std::max(swa_valid_start, shared.swa_valid_start);
@@ -2924,7 +3211,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
 
                 // Tile along queries so intermediate [tile, max_vis_len] score buffers stay bounded
                 // even at 1M context (never materializing B x T x T).
-                const int q_tile = std::max(1, std::min(seqlen, (max_vis_len > 65536) ? 16 : 64));
+                const int q_tile = std::min(seqlen, max_vis_len > indexer_long_visible ? indexer_long_query_tile : 64);
                 std::vector<Array> topk_tiles;
                 std::vector<Array> cand_tiles;
                 const int num_blocks = (max_vis_len + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
@@ -2941,21 +3228,26 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
                                             : mx::slice(*shared.cand_mask, {q0, 0}, {q0 + qn, cand_words}))
                                      : mx::zeros({1, 1}, mx::uint32);
 
+                    if (!is_cand_src) {
+                        topk_tiles.push_back(select_indexer_tile(
+                            iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, uses_cands,
+                            pre_dequant_k ? &*pre_dequant_k : nullptr, shard_prefill));
+                        continue;
+                    }
+
                     auto [sc_t, keys_t] = indexer_score_and_keys_gpu(
                         iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio,
                         cfg.candidate_block_size, cand_words, uses_cands, cfg.index_k_group_size,
                         pre_dequant_k ? &(*pre_dequant_k) : nullptr);
 
-                    if (is_cand_src) {
-                        auto [b_sc, b_keys] = block_scores_and_keys_gpu(sc_t, start_pos + q0, ratio, cfg.candidate_block_size);
-                        const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks);
-                        Array top_b = (k_blk < num_blocks)
-                                          ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {qn, k_blk}), mx::int32)
-                                          : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks, mx::int32), 0), {qn, num_blocks});
-                        cand_tiles.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks));
-                        if (seqlen == 1 && use_compact_cone(cfg, max_vis_len)) {
-                            shared.cand_blocks = mx::sort(top_b, -1);
-                        }
+                    auto [b_sc, b_keys] = block_scores_and_keys_gpu(sc_t, start_pos + q0, ratio, cfg.candidate_block_size);
+                    const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks);
+                    Array top_b = (k_blk < num_blocks)
+                                      ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {qn, k_blk}), mx::int32)
+                                      : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks, mx::int32), 0), {qn, num_blocks});
+                    cand_tiles.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks));
+                    if (seqlen == 1 && use_compact_cone(cfg, max_vis_len)) {
+                        shared.cand_blocks = mx::sort(top_b, -1);
                     }
                     topk_tiles.push_back(select_topk_gpu(sc_t, keys_t, cfg.index_topk));
                 }
@@ -3009,11 +3301,12 @@ inline Array attention_forward_lane(const Array& x_norm,
                                     bool skip_owner_compress = false,
                                     int swa_valid_start = 0,
                                     bool single_row_mqa8 = false,
-                                    bool nax_prefill = false) {
+                                    bool nax_prefill = false,
+                                    bool shard_prefill = false) {
     const Config& cfg = session.config;
     const auto lane = attention_prepare_lane(x_norm, q_in, wkv_in, iq_in, iw_in, start_pos, layer, session,
                                              shared, weights, layer_prefix, exact_lanes, skip_owner_compress,
-                                             swa_valid_start);
+                                             swa_valid_start, shard_prefill);
     Array o = sparse_attn_gpu(lane.q, lane.swa_src, lane.global_main, lane.topk_idxs,
                               weights.get(layer_prefix + ".attn.attn_sink"), lane.start_pos, lane.window_size,
                               lane.ring_size, lane.swa_valid_start, lane.swa_base, lane.use_ring,

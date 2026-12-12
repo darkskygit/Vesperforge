@@ -7557,6 +7557,13 @@ pub fn dsv41_nax_sparse_prefill_calls() -> u64 {
     unsafe { vf_dsv41_nax_sparse_prefill_calls() }
 }
 
+/// Calls and rows for unmasked then masked sharded DeepSeek Indexer selection.
+pub fn dsv41_indexer_shard_stats() -> [u64; 4] {
+    let mut counts = [0; 4];
+    unsafe { vf_dsv41_indexer_shard_stats(counts.as_mut_ptr()) };
+    counts
+}
+
 /// Read thread-local NAX verify projection launch counts indexed by total rows (1..=8).
 pub fn nax_verify_qmv_calls_by_width() -> [u64; 9] {
     let mut calls = [0; 9];
@@ -8008,6 +8015,7 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_dsv41_copy_ready(session: *const c_void) -> bool;
     fn vf_dsv41_nax_sparse_prefill_calls() -> u64;
+    fn vf_dsv41_indexer_shard_stats(out: *mut u64);
     fn vf_dsv41_copy_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_dspark_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_copy_batch_step(

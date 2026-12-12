@@ -3851,6 +3851,12 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
         if calls > 0 {
             summary["dsv41_nax_sparse_prefill_calls"] = json!(calls);
         }
+        let [unmasked_calls, unmasked_rows, masked_calls, masked_rows] =
+            vesperforge::text::dsv41_indexer_shard_stats();
+        summary["dsv41_indexer_shards"] = json!({
+            "unmasked": {"calls": unmasked_calls, "rows": unmasked_rows},
+            "masked": {"calls": masked_calls, "rows": masked_rows},
+        });
     }
     if stats.deepseek_copy_steps > 0 {
         summary["deepseek_copy"] = json!({

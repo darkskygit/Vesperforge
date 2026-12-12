@@ -7320,6 +7320,15 @@ extern "C" uint64_t vf_dsv41_nax_sparse_prefill_calls() noexcept {
     return vf::dsv41::nax_sparse_prefill_calls().load(std::memory_order_relaxed);
 }
 
+extern "C" void vf_dsv41_indexer_shard_stats(uint64_t* out) noexcept {
+    if (!out) return;
+    for (int i = 0; i < 2; ++i) {
+        const auto& stats = vf::dsv41::indexer_shard_stats(i != 0);
+        out[2 * i] = stats.calls.load(std::memory_order_relaxed);
+        out[2 * i + 1] = stats.rows.load(std::memory_order_relaxed);
+    }
+}
+
 extern "C" void vf_dsv41_copy_stats(const void* session_handle, uint64_t* out) noexcept {
     if (!out) {
         return;

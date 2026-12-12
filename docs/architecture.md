@@ -141,6 +141,12 @@ Engram history and RNG state. Global attention blocks and anchors both carry a
 version and checkpoint identity. The identity covers the Engram token
 compression map and row hash.
 
+DeepSeek prefill with more than 65,536 visible Indexer keys keeps each shard's
+best keys and merges them before sorting the selected positions. The selector
+keeps the original score and key order. Layers that produce candidate block
+masks still use the full score array. Set `VESPERFORGE_DSV41_STOCK_INDEXER=1`
+to measure the full selector in an A/B run.
+
 The checkpoint manifest selects one copy of each Engram projection.
 The external tables stream directly from the two SafeTensors extents with
 deferred async lookahead across both tables (`0` and `1`) on both cohort and
