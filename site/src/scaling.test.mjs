@@ -3,9 +3,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
+import { preparePublicCell } from "../../benchmarks/public-cell.mjs";
 import { engineFor, projectBenchmarkView, recordedRuntimeNames } from "../../benchmarks/view.mjs";
 import { models, machines, abortGiB, machine, headlineRuns, engines } from "./data/index.js";
-import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, r1, xAt, stopAt, stopMarkerPath, stopMarkerY, rivalStops, series, seriesIds, seriesCheckpoint, seriesLabel, shortStop, isFinished, isSelf, firstStop, defaultAt, compareSemver, formatVersionSpan, checkpointDisplay, pointCheckpoint, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
+import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, r1, xAt, stopAt, stopMarkerPath, stopMarkerY, rivalStops, series, seriesIds, seriesLabel, shortStop, isFinished, isSelf, firstStop, defaultAt, compareSemver, formatVersionSpan, checkpointDisplay, pointCheckpoint, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { gain, num } from "./format.js";
@@ -816,7 +817,7 @@ test("panel headers and table rows retain the legacy checkpoint labels", () => {
       const head = heads[i++];
       const runs = Object.values(model.runs);
       const curves = ["1", "4"].flatMap((width) => Object.values(model.scaling?.[width] ?? {}).flat());
-      if ([...runs.flatMap(Object.values), ...curves].some((point) => point?.checkpoint)) continue;
+      if ([...runs.flatMap(Object.values), ...curves].some((point) => point?.checkpoint !== undefined)) continue;
       const ids = new Set(runs.flatMap(Object.keys));
       for (const id of ids) {
         if (!isSelf(id)) continue;
@@ -835,11 +836,99 @@ test("panel headers and table rows retain the legacy checkpoint labels", () => {
     const version = run.vfVersion ?? model.seriesVersion.vf_gguf;
     const stop = run.ctx === model.contextByStream?.[1] ? undefined : run.ctx;
     const label = seriesLabel(model, "vf_gguf", stop);
-    const checkpoint = render("span", { className: "t-ckpt", children: seriesCheckpoint(model, "vf_gguf") });
+    const checkpoint = render("span", { className: "t-ckpt", children: pointCheckpoint(model, "vf_gguf", run) });
     assert.ok(table.includes(`${label} <span class="t-ver">v${version}</span>${checkpoint}`), `${pro.id}/${id}`);
   }
   assert.doesNotMatch(table, /table-note/);
 });
+
+for (const [machineId, modelId, id] of [
+  ["m5-ultra", "inkling2", "vf"],
+  ["m5-ultra", "krea2", "vf"],
+  ["m5-max", "qwen4", "vf_gguf"],
+]) {
+  test(`${modelId} marks an unrecorded measured checkpoint across charts and the full table`, () => {
+    const readJson = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
+    const catalog = readJson("../../benchmarks/catalog.json");
+    const hw = catalog.machines.find(({ id }) => id === machineId);
+    const panel = hw.panels.find(({ id }) => id === modelId);
+    const snapshot = readJson(`../../benchmarks/results/${machineId}/${modelId}.json`);
+    const fallback = panel.seriesCheckpoint[id] ?? panel.checkpoint;
+    const points = snapshot.series[id].streams[1];
+    const eligible = panel.stops.filter((stop) => points[stop]?.status === "ok");
+    const selected = panel.defaultStop ?? eligible[1];
+    const historical = eligible.find((stop) => stop !== selected);
+    const mark = (cell, source) => {
+      delete cell.checkpoint;
+      cell.provenance = { source };
+    };
+    panel.defaultStop = selected;
+    for (const width of Object.values(snapshot.series[id].streams)) {
+      for (const cell of Object.values(width)) mark(cell, "legacy_imported_0065b411");
+    }
+    mark(points[selected], "measured");
+    const newSource = "ExampleOrg/Recorded";
+    if (modelId === "inkling2") {
+      const explicit = eligible.find((stop) => stop !== selected && stop !== historical);
+      mark(points[explicit], "measured");
+      points[explicit].checkpoint = newSource;
+      const stopped = snapshot.series[id].streams[4][historical];
+      stopped.status = "aborted";
+      stopped.provenance = { source: "measured" };
+    }
+    if (modelId === "krea2") {
+      for (const width of Object.values(snapshot.series.vf_bf16.streams)) {
+        for (const cell of Object.values(width)) mark(cell, "legacy_imported_0065b411");
+      }
+    }
+    const rivalSource = "ExampleOrg/Rival";
+    if (id === "vf_gguf") {
+      panel.seriesCheckpoint.vf = panel.seriesFormat.vf = "NVFP4/MXFP8";
+      mark(snapshot.series.vf.streams[1][selected], "measured");
+      mark(snapshot.series.omlx.streams[1][selected], "external");
+      snapshot.series.omlx.streams[1][selected].checkpoint = rivalSource;
+    }
+
+    const project = (data) => projectBenchmarkView({
+      catalog: { ...catalog, machines: [{ ...hw, panels: [panel] }] },
+      results: new Map([[`${machineId}/${modelId}`, data]]),
+    }).models[0];
+    const prepared = JSON.parse(JSON.stringify(snapshot), (_, value) =>
+      value && typeof value === "object" && Object.hasOwn(value, "provenance") ? preparePublicCell(value) : value);
+    assert.doesNotMatch(JSON.stringify(prepared), /provenance/);
+    const model = project(snapshot);
+    assert.deepEqual(project(prepared), model);
+    const selectedIndex = panel.stops.indexOf(selected);
+    const series = model.scaling[1][id];
+    assert.equal(model.runs[1][id].checkpoint, null);
+    assert.equal(series[selectedIndex].checkpoint, null);
+    assert.equal(pointCheckpoint(model, id, series[panel.stops.indexOf(historical)]), fallback);
+    const rows = render(components.ResultRows, { model, streams: "1", run: model.runs[1], guard: hw.abortGiB });
+    assert.match(rows, /class="t-ckpt">Source not recorded<\/span>/);
+    const { mixed } = checkpointDisplay(model);
+    const chart = render(components.ScalingChart, { model, streams: "1", hw, shown: selectedIndex, checkpointSeries: mixed });
+    assert.match(chart, /class="scale-also-num">Source not recorded<\/span>/);
+
+    if (modelId === "inkling2") {
+      assert.ok(series.some((point) => point?.checkpoint === newSource));
+      const stopped = model.scaling[4][id][panel.stops.indexOf(historical)];
+      assert.equal(stopped.checkpoint, undefined);
+      assert.equal(pointCheckpoint(model, id, stopped), undefined);
+    }
+    if (modelId === "krea2") {
+      const html = render(components.ModelPanel, { model, hw, primary: true });
+      const name = seriesLabel(model, "vf_bf16");
+      const checkpoint = panel.seriesCheckpoint.vf_bf16;
+      assert.ok(html.includes(`<span class="panel-ckpt"><span>${name}</span> <span>${checkpoint}</span></span>`));
+    }
+    if (id === "vf_gguf") {
+      assert.equal(model.runs[1].vf.checkpoint, undefined);
+      assert.equal(pointCheckpoint(model, "vf", model.runs[1].vf), "NVFP4/MXFP8");
+      assert.equal(model.runs[1].omlx.checkpoint, rivalSource);
+      assert.ok(rows.includes(rivalSource));
+    }
+  });
+}
 
 test("a partial checkpoint refresh keeps stable badges and lists mixed sources at their own stops", () => {
   const legacy = synthetic(6);

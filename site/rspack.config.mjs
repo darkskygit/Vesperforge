@@ -2,8 +2,10 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { rspack } from "@rspack/core";
+import { preparePublicCell } from "../benchmarks/public-cell.mjs";
 
 const context = import.meta.dirname;
+const benchmarkDir = join(context, "../benchmarks");
 const prerenderDir = join(context, "node_modules/.cache/vesperforge-site");
 const prerenderFile = join(prerenderDir, "prerender.cjs");
 const require = createRequire(import.meta.url);
@@ -83,11 +85,12 @@ export default [
           },
         },
         {
-          include: join(context, "../benchmarks/results"),
+          include: join(benchmarkDir, "results"),
           test: /\.json$/,
           type: "json",
           parser: {
-            parse: (source) => JSON.parse(source, (key, value) => key === "provenance" ? undefined : value),
+            parse: (source) => JSON.parse(source, (_, value) =>
+              value && typeof value === "object" && Object.hasOwn(value, "provenance") ? preparePublicCell(value) : value),
           },
         },
         { test: /\.css$/i, type: "css" },
@@ -95,6 +98,7 @@ export default [
       ],
     },
     plugins: [
+      new rspack.NormalModuleReplacementPlugin(/^\.\/public-cell\.mjs$/, join(context, "src/data/public-cell.js")),
       new rspack.CopyRspackPlugin({
         patterns: [
           { from: "public", to: ".", info: { minimized: true } },

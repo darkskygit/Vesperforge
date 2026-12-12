@@ -132,10 +132,15 @@ if (isMain(import.meta.url)) {
     if (positionals.length !== 1) {
       throw new Error("Usage: node benchmarks/ingest.mjs <receipt.json> [--expected-prev <cellDigest>] [--force] [--sync-docs]");
     }
-    const updated = await ingestReceipt(readJson(positionals[0]), {
+    const receipt = readJson(positionals[0]);
+    const updated = await ingestReceipt(receipt, {
       expectedPrev: values["expected-prev"], force: values.force, syncDocs: values["sync-docs"],
     });
     console.log("Updated " + updated + " benchmark cells");
+    if (updated && receipt.kind !== "externalText" && receipt.checkpoint === undefined) {
+      const route = [receipt.machine, receipt.model, receipt.series].join("/");
+      console.error(`${route} wrote successful points with no recorded public checkpoint repository. Pass --checkpoint to tools/bench run after verifying the source.`);
+    }
   } catch (error) {
     process.exitCode = 1;
     console.error(error.message);

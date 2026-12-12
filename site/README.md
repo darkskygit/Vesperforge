@@ -41,6 +41,8 @@ Models with multiple formats or precisions (such as SafeTensors and GGUF) share 
 public repository or the measured weight format and use `seriesCheckpoint` for runtime overrides.
 For a successful cell with a recorded public checkpoint, the view supplies `point.checkpoint`.
 The site uses that label for the cell, then falls back to the series label and the model label.
+A newly measured Vesperforge result without a checkpoint shows `Source not recorded` in place of a
+repository fallback. Format labels and the labels on older results keep their existing meaning.
 When another text runtime recorded the model label as its checkpoint, the site uses the comparison
 series' format if there is no recorded checkpoint or series label for that result.
 The table shares a label when all successful rows in the group use it. Failed rows carry no checkpoint.

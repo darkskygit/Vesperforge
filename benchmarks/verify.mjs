@@ -407,7 +407,7 @@ export function checkOg(root = defaultRepoRoot, store = loadBenchmarkStore(root)
   }
 }
 
-export function releaseGaps(store, releaseTag, scope = {}) {
+export function releaseGaps(store, releaseTag, scope = {}, reportMissingCheckpoints) {
   validateShape(releaseTag, "releaseTag", "release");
   const gaps = [];
   let matched = false;
@@ -421,13 +421,20 @@ export function releaseGaps(store, releaseTag, scope = {}) {
         if (scope.series !== undefined && id !== scope.series) continue;
         matched = true;
         const series = result?.series[id];
+        const unlabeledStops = reportMissingCheckpoints && panel.publicCheckpoints?.[id]?.length ? {} : null;
         for (const width of Object.keys(widths)) {
           for (const stop of seriesStops(panel, id, width)) {
             const cell = series?.streams[width]?.[stop];
-            if (cell?.status === "ok" && "v" + cell.engineVersion === releaseTag) continue;
+            if (cell?.status === "ok" && "v" + cell.engineVersion === releaseTag) {
+              if (unlabeledStops && cell.checkpoint === undefined) (unlabeledStops[width] ??= []).push(stop);
+              continue;
+            }
             gaps.push({ machine: machine.id, model: panel.id, series: id, width, stop,
               reason: cell ? "v" + cell.engineVersion + " " + cell.status : "missing" });
           }
+        }
+        if (unlabeledStops && Object.keys(unlabeledStops).length) {
+          reportMissingCheckpoints(machine.id, panel.id, id, unlabeledStops);
         }
       }
     }
@@ -505,11 +512,18 @@ if (isMain(import.meta.url)) {
     if (online) await checkReleaseTags(store);
     console.log("Verified " + store.results.size + " benchmark snapshots, Markdown and OG PNG");
     if (release) {
-      const gaps = releaseGaps(store, release, scope);
+      const checkpointWarnings = [];
+      const collectMissingCheckpoints = (machine, model, series, stopsByWidth) => {
+        const route = [machine, model, series].join("/");
+        const points = Object.entries(stopsByWidth).map(([width, stops]) => `W=${width} [${stops.join(", ")}]`);
+        checkpointWarnings.push(`${route} points without a recorded public checkpoint repository (${points.join(", ")})`);
+      };
+      const gaps = releaseGaps(store, release, scope, status ? collectMissingCheckpoints : undefined);
       for (const { machine, model, series, width, stop, reason } of gaps) {
         console.log([machine, model, series, "W=" + width, stop].join("/") + " " + reason);
       }
       console.log(release + " has " + gaps.length + " benchmark gaps");
+      for (const warning of checkpointWarnings) console.error(warning);
       if (status && gaps.length) process.exitCode = 1;
     }
   } catch (error) {

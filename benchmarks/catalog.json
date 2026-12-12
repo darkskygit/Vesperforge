@@ -164,6 +164,9 @@
           "publicCheckpoints": {
             "vf": [
               "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+            ],
+            "vf_gguf": [
+              "ggml-org/Qwen4-35B-A3B-GGUF"
             ]
           },
           "seriesCheckpoint": {
@@ -393,6 +396,11 @@
           "context": "1M",
           "contextNote": "8K to 1M engineering sessions",
           "checkpoint": "inclusionAI/Ling-3.2-air (FP8)",
+          "publicCheckpoints": {
+            "vf": [
+              "inclusionAI/Ling-3.2-air"
+            ]
+          },
           "seriesCheckpoint": {},
           "seriesFormat": {},
           "stops": [
@@ -731,6 +739,9 @@
             "vf": [
               "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
             ],
+            "vf_gguf": [
+              "ggml-org/Qwen4-35B-A3B-GGUF"
+            ],
             "omlx": [
               "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
             ],
@@ -1056,6 +1067,9 @@
           "publicCheckpoints": {
             "vf": [
               "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+            ],
+            "vf_gguf": [
+              "ggml-org/Qwen4-35B-A3B-GGUF"
             ]
           },
           "seriesCheckpoint": {
@@ -1134,6 +1148,9 @@
             "vf": [
               "Jundot/Qwen3.8-27B-oQ4e-mtp",
               "mlx-community/Qwen3.8-27B-4bit"
+            ],
+            "vf_gguf": [
+              "unsloth/Qwen3.8-27B-GGUF"
             ]
           },
           "seriesCheckpoint": {

@@ -600,8 +600,9 @@ caches, and generated sample images out of Git. Use public checkpoint labels and
 hostnames, credentials and prompts out of receipts and published data.
 
 From the repository root on a supported, idle Mac, set `release` to the official tag to measure.
-The examples assume a public checkpoint and prepared fixtures alongside the checkout. Omit
-`--cells` to run the whole curve. Use `run --dry-run` with the same arguments to list the selected cells.
+The examples assume you verified the local weights came from `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`
+and prepared fixtures alongside the checkout. Omit `--cells` to run the whole curve. Use
+`run --dry-run` with the same arguments to list the selected cells.
 
 After you verify the Hugging Face source of the local weights, pass `--checkpoint` with
 the exact `owner/repo` entry approved for the selected panel and series in `publicCheckpoints`.
@@ -609,11 +610,14 @@ The benchmark site shows the recorded repository for successful points that have
 Quote combined entries with names separated by ` + `. The runner checks the catalog and records
 the declared source in the receipt. Omit the flag if the source is unconfirmed. Repeat the value
 when resuming a receipt that records it.
+When the CLI writes successful Vesperforge results without a repository label, it reminds you to
+pass `--checkpoint` to `tools/bench run` after verifying the source.
 
 ```sh
 release=v0.0.35
 tools/bench preflight
 tools/bench run --release "$release" --model qwen4 \
+  --checkpoint mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
   --model-path ../weights/qwen4 --fixtures-dir ../fixtures/qwen4 \
   --out ../qwen4-receipt.json --ingest-repo . --sync-docs
 ```
@@ -626,6 +630,7 @@ Run the same command through `--out`.
 release=v0.0.35
 tools/bench preflight
 tools/bench run --release "$release" --model qwen4 \
+  --checkpoint mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
   --model-path ../weights/qwen4 --fixtures-dir ../fixtures/qwen4 \
   --out ../qwen4-receipt.json
 ```
@@ -728,6 +733,8 @@ tools/bench status --release "$release" --machine m5-ultra --model qwen4 --serie
 Use the IDs for the run you are checking. Both commands validate all result files, generated Markdown and
 the OG PNG stamp before reporting release gaps for the selected scope. `status` exits nonzero if an eligible
 cell is missing or uses a different release. `verify` reports gaps and exits nonzero if validation fails.
+After the gap count, `status` also lists successful points from the requested release on stderr when
+their series has approved public checkpoint candidates and their cells have no recorded repository.
 Omit the scope flags to report the whole matrix. Add `--online` to check recorded versions against published tags.
 After deployment, verify the refreshed values and version in the matching machine and model panel on
 [vesperforge.dev](https://vesperforge.dev/) and check the live link preview if its figures changed.

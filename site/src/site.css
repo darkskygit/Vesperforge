@@ -1459,6 +1459,10 @@ pre,
   line-height: 18px;
 }
 
+.panel-ckpt:has(> span) {
+  text-wrap: balance;
+}
+
 .panel-title {
   font-family: var(--serif);
   font-size: 30px;

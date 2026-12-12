@@ -76,8 +76,10 @@ export function seriesCheckpoint(model, id) {
 }
 
 /** A cell can name its checkpoint only when it finished. */
-export const pointCheckpoint = (model, id, point) =>
-  isFinished(point) ? point.checkpoint ?? seriesCheckpoint(model, id) : undefined;
+export function pointCheckpoint(model, id, point) {
+  if (!isFinished(point)) return undefined;
+  return point.checkpoint === null ? "Source not recorded" : point.checkpoint ?? seriesCheckpoint(model, id);
+}
 
 /** Find stable labels and mixed sources for the panel's own visible series. */
 export function checkpointDisplay(model) {
@@ -91,7 +93,7 @@ export function checkpointDisplay(model) {
     if (!isSelf(id)) continue;
     for (const point of points) {
       if (!isFinished(point)) continue;
-      recorded ||= Boolean(point.checkpoint);
+      recorded ||= point.checkpoint !== undefined;
       if (!series.has(id)) series.set(id, new Set());
       series.get(id).add(pointCheckpoint(model, id, point));
     }

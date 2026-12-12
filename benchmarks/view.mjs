@@ -1,3 +1,5 @@
+import { preparePublicCell } from "./public-cell.mjs";
+
 export const streamWidths = Object.freeze(["1", "4"]);
 export const formatNumber = (value) => value.toLocaleString("en-US", {
   minimumFractionDigits: 1,
@@ -232,7 +234,12 @@ function projectPanel(panel, machine, snapshot, engines) {
     .filter(([, version]) => version !== undefined));
   const recordedNames = recordedRuntimeNames(panel, snapshot, engines);
   const projectCell = (id, cell, table = false) => {
-    const point = publicCell(cell, versions[id]);
+    const point = publicCell(preparePublicCell(cell), versions[id]);
+    if (point.checkpoint === null) {
+      const fallback = panel.seriesCheckpoint?.[id] ?? panel.checkpoint;
+      if (!engineFor(panel, engines, id)?.self || !fallback?.includes("/") ||
+          fallback === panel.seriesFormat?.[id] || fallback === panel.weights) delete point.checkpoint;
+    }
     if (recordedNames.has(id) && cell.engineVersion != null && (table || cell.status === "ok")) {
       point.runtimeVersion = cell.engineVersion;
     }

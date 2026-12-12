@@ -103,9 +103,10 @@ test("benchmark corrections keep measured data and methods in their declared rec
     return scaling[1][id][scaling.stops.indexOf(stop)];
   };
   const q27 = series("m5-ultra", "q27", "vf").streams[1]["200K"];
-  const { ctx, vfVersion, ...metrics } = point("m5-ultra", "q27", "vf", "200K");
+  const { ctx, vfVersion, checkpoint, ...metrics } = point("m5-ultra", "q27", "vf", "200K");
   assert.equal(ctx, "200K");
   assert.equal(vfVersion ?? projected("m5-ultra", "q27").seriesVersion.vf, q27.engineVersion);
+  assert.equal(checkpoint, q27.checkpoint);
   assert.deepStrictEqual(metrics, q27.metrics);
   assert.equal(q27.provenance.source, "measured");
   const q27Four = series("m5-ultra", "q27", "vf").streams[4]["200K"];
@@ -299,6 +300,32 @@ test("ingest prevents downgrades, conflicts, cross-series writes and partial rec
 
 const mossCheckpoint = "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT";
 const q27Checkpoints = ["Jundot/Qwen3.8-27B-oQ4e-mtp", "mlx-community/Qwen3.8-27B-4bit"];
+
+test("every release series has approved public checkpoint candidates", () => {
+  const { catalog } = loadBenchmarkStore();
+  for (const machine of catalog.machines) {
+    for (const panel of machine.panels) {
+      for (const series of ["vf", ...Object.keys(panel.seriesTargets ?? {})]) {
+        assert.ok(panel.publicCheckpoints?.[series]?.length, `${machine.id}/${panel.id}/${series}`);
+      }
+    }
+  }
+
+  const getPanel = (machine, model) => catalog.machines.find(({ id }) => id === machine)
+    .panels.find(({ id }) => id === model);
+  for (const [machine, model, checkpoint] of [
+    ...["m5-ultra", "m5-max", "m5-pro"].map((id) => [id, "qwen4", "ggml-org/Qwen4-35B-A3B-GGUF"]),
+    ["m5-pro", "q27", "unsloth/Qwen3.8-27B-GGUF"],
+  ]) {
+    const panel = getPanel(machine, model);
+    assert.deepStrictEqual(panel.publicCheckpoints.vf_gguf, [checkpoint]);
+    validatePublicCheckpoint(checkpoint, panel, "vf_gguf", model);
+    assert.throws(() => validatePublicCheckpoint(checkpoint, panel, "vf", model), /not an approved public checkpoint/);
+    assert.throws(() => validatePublicCheckpoint(panel.publicCheckpoints.vf[0], panel, "vf_gguf", model),
+      /not an approved public checkpoint/);
+  }
+  assert.deepStrictEqual(getPanel("m5-ultra", "ling32").publicCheckpoints.vf, ["inclusionAI/Ling-3.2-air"]);
+});
 
 test("the catalog approves public checkpoints for specific release series", () => {
   const catalog = readJson(join(defaultRepoRoot, "benchmarks", "catalog.json"));
@@ -494,6 +521,40 @@ test("checkpoint annotations survive exact old receipt replay and diverging evid
   assert.equal(Object.hasOwn(readJson(file).series.vf.streams[1]["8K"], "checkpoint"), false);
 });
 
+test("ingest CLI reminds only when it writes successful points without a repository", async (t) => {
+  const root = fixture(t);
+  const input = join(root, "receipt.json");
+  const cli = () => exec(process.execPath, [join(root, "benchmarks", "ingest.mjs"), input]);
+  const original = receipt();
+  original.cells.push(receipt("64K").cells[0]);
+  writeJson(input, original);
+  const updated = await cli();
+  assert.equal(updated.stdout, "Updated 2 benchmark cells\n");
+  assert.equal(updated.stderr, "m5-pro/q27/vf wrote successful points with no recorded public checkpoint repository. " +
+    "Pass --checkpoint to tools/bench run after verifying the source.\n");
+
+  assert.deepStrictEqual(await cli(), { stdout: "Updated 0 benchmark cells\n", stderr: "" });
+  const result = resultFile(root, "m5-pro", "q27");
+  const snapshot = readJson(result);
+  snapshot.series.vf.streams[1]["8K"].checkpoint = q27Checkpoints[0];
+  writeJson(result, snapshot);
+  assert.deepStrictEqual(await cli(), { stdout: "Updated 0 benchmark cells\n", stderr: "" });
+  assert.deepStrictEqual(readJson(result), snapshot);
+
+  writeJson(input, receipt("200K", { checkpoint: q27Checkpoints[0] }));
+  assert.deepStrictEqual(await cli(), { stdout: "Updated 1 benchmark cells\n", stderr: "" });
+  const before = readFileSync(result);
+  const invalid = receipt("8K", { releaseTag: "v1.2.4" });
+  invalid.cells.push(receipt("200K", { streams: 4, releaseTag: "v1.2.4" }).cells[0]);
+  writeJson(input, invalid);
+  await assert.rejects(cli(), (error) => {
+    assert.match(error.stderr, /falls outside the series targets/);
+    assert.doesNotMatch(error.stderr, /Pass --checkpoint/);
+    return true;
+  });
+  assert.deepStrictEqual(readFileSync(result), before);
+});
+
 test("receipts and result cells reject checkpoint labels outside the series allowlist", async (t) => {
   const root = fixture(t);
   const file = resultFile(root, "m5-pro", "q27");
@@ -585,8 +646,9 @@ test("external text receipts refresh ten existing W=4 cells and sync exact metri
   const input = externalReceipt();
   const file = join(root, "external.json");
   writeJson(file, input);
-  const { stdout } = await exec(process.execPath, [join(root, "benchmarks", "ingest.mjs"), file, "--sync-docs"]);
+  const { stdout, stderr } = await exec(process.execPath, [join(root, "benchmarks", "ingest.mjs"), file, "--sync-docs"]);
   assert.match(stdout, /Updated 1 benchmark cells/);
+  assert.equal(stderr, "");
   const unordered = JSON.parse(JSON.stringify(input, (_, value) => value && typeof value === "object" && !Array.isArray(value)
     ? Object.fromEntries(Object.entries(value).reverse()) : value));
   assert.equal(await ingestReceipt(unordered, { root }), 0);
@@ -998,6 +1060,7 @@ test("ingest advances a complete release curve, syncs both documents and clears 
   const before = note();
   const oldStatus = await cli("verify", "status", "--release", oldTag, ...scope);
   assert.ok(oldStatus.stdout.includes(oldTag + " has 0 benchmark gaps"));
+  assert.equal(oldStatus.stderr, "m5-pro/q27/vf points without a recorded public checkpoint repository (W=1 [8K, 64K, 200K], W=4 [8K, 64K])\n");
   const report = await cli("verify", "--release", newTag, ...scope);
   const gapLines = report.stdout.split("\n").slice(1, -2);
   assert.deepStrictEqual(gapLines, routes.map(([width, stop]) => `m5-pro/q27/vf/W=${width}/${stop} ${oldTag} ok`));
@@ -1027,6 +1090,44 @@ test("ingest advances a complete release curve, syncs both documents and clears 
     /\| 64K \| 4 \| Vesperforge \(SafeTensors\) \| 8\.3 \| 8\.3 \| 12\.1 \| 26\.8 \| 21\.7 \| 31\.5 \|/);
   const verified = await cli("verify", "status", "--release", newTag, ...scope);
   assert.ok(verified.stdout.includes(newTag + " has 0 benchmark gaps"));
+  assert.equal(verified.stderr, oldStatus.stderr);
+});
+
+test("release status groups successful points that lack a recorded checkpoint for an approved series", async (t) => {
+  const root = fixture(t);
+  const result = seedLegacyTextCurve(root);
+  const cli = (...args) => exec(process.execPath, [join(root, "benchmarks", "verify.mjs"), ...args]);
+  const scope = ["--machine", "m5-pro", "--model", "q27"];
+  const releaseTag = "v1.2.3";
+  const [checkpoint] = q27Checkpoints;
+  const syncDocs = { root, syncDocs: true };
+  const ingest = (routes, options) => ingestReceipt({
+    ...receipt("8K", options),
+    cells: routes.flatMap(([streams, stop]) => receipt(stop, { ...options, streams }).cells),
+  }, syncDocs);
+
+  await ingest([[1, "8K"], [1, "200K"], [4, "8K"]], { releaseTag });
+  await ingest([[1, "64K"]], { releaseTag, checkpoint });
+  await ingest([[4, "64K"]], { releaseTag, series: "vf_gguf" });
+  const report = await cli("--release", releaseTag, ...scope);
+  assert.equal(report.stderr, "");
+  await assert.rejects(cli("status", "--release", releaseTag, ...scope), (error) => {
+    assert.equal(error.code, 1);
+    assert.equal(error.stdout, report.stdout);
+    assert.match(error.stdout, /m5-pro\/q27\/vf\/W=4\/64K v1\.2\.2 ok/);
+    assert.equal(error.stderr,
+      "m5-pro/q27/vf points without a recorded public checkpoint repository (W=1 [8K, 200K], W=4 [8K])\n" +
+      "m5-pro/q27/vf_gguf points without a recorded public checkpoint repository (W=4 [64K])\n");
+    return true;
+  });
+
+  const routes = Object.entries(readJson(result).series.vf.streams).flatMap(([width, points]) =>
+    Object.keys(points).map((stop) => [Number(width), stop]));
+  const completeTag = "v1.2.4";
+  await ingest(routes, { releaseTag: completeTag, checkpoint });
+  const complete = await cli("status", "--release", completeTag, ...scope, "--series", "vf");
+  assert.match(complete.stdout, /v1\.2\.4 has 0 benchmark gaps/);
+  assert.equal(complete.stderr, "");
 });
 
 test("sync checks both document anchors before writing results", async (t) => {
