@@ -25,6 +25,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1141,7 +1142,7 @@ void test_cone_chunk_grid() {
         std::vector<Session*> group;
         for (auto& lane : lanes) group.push_back(&lane);
         std::vector<Array> logits;
-        const auto step = [&](int base) {
+        const auto step = [&](int base, vf::precision::Plan plan = vf::precision::exact) {
             std::vector<PrefillSegment> segments;
             for (int lane = 0; lane < 4; ++lane) {
                 std::vector<int32_t> tokens(8);
@@ -1149,7 +1150,7 @@ void test_cone_chunk_grid() {
                 segments.push_back({.tokens = std::move(tokens), .is_image = {}, .flush_cone = false,
                                     .emit_logits = false});
             }
-            forward_prefill_cohort(id_model, group, segments, nullptr, vf::precision::exact, true, logits);
+            forward_prefill_cohort(id_model, group, segments, nullptr, plan, true, logits);
         };
         require_true(cone_cohort_id(lanes[0]) == 0, "fresh session reported a cohort");
         step(3);
@@ -1168,6 +1169,16 @@ void test_cone_chunk_grid() {
         for (const auto& lane : lanes) {
             require_true(second != 0 && second != first && cone_cohort_id(lane) == second,
                          "a new shared chunk did not start a new cohort id");
+        }
+        step(81, vf::precision::c_ds41_prefill);
+        for (const auto& lane : lanes) {
+            require_true(cone_cohort_id(lane) == 0, "plan change did not flush the exact cone");
+        }
+        step(99, vf::precision::c_ds41_prefill);
+        require_true(cone_cohort_id(lanes[0]) != 0, "candidate cone did not open");
+        step(113);
+        for (const auto& lane : lanes) {
+            require_true(cone_cohort_id(lane) == 0, "plan change did not flush the candidate cone");
         }
         std::printf("[Cone] cohort ids first=%llu second=%llu\n", static_cast<unsigned long long>(first),
                     static_cast<unsigned long long>(second));
@@ -2000,6 +2011,282 @@ void test_gate_e_dspark_contract_oracle() {
 //           and PagedSwaRing) + quantized MXFP8 compressor / wo_a + mixed-bit 2/3-bit
 //           affine gs=64 experts.{w1,w3,w2} + BF16 head readout & active-cone guards
 // ============================================================================
+void test_sparse_nax_prefill() {
+    if (!mx::metal::is_nax_available()) return;
+    constexpr int heads = 16, dim = 512, ring = 256, start = 4096, bank = 4096;
+    constexpr int swa_gs = 32, global_gs = 16;
+    struct Geometry {
+        const char* name;
+        int start_pos, window, top, base, valid_start, swa_rows;
+        bool use_ring, masked;
+    };
+    const auto calls = [] { return nax_sparse_prefill_calls().load(std::memory_order_relaxed); };
+    for (int seq : {16, 33}) {
+        const std::array cases{
+            Geometry{"swa-causal", 0, 16, 0, 0, 0, seq, false, false},
+            Geometry{"swa-ring", start, 128, 0, 0, start - 127, ring, true, false},
+            Geometry{"swa-empty", start, 128, 0, 0, start + seq, ring, true, false},
+            Geometry{"fp4-only", start, 0, 37, start, start, 1, false, true},
+            Geometry{"mixed-full", start, 128, 2048, start - 127, start - 127, seq + 127, false, false},
+            Geometry{"mixed-tail37", start, 128, 37, start - 127, start - 127, seq + 127, false, true},
+            Geometry{"mixed-tail19", start, 16, 19, start - 15, start - 15, seq + 15, false, true},
+        };
+        for (const auto& g : cases) {
+            const int cols = std::max(1, g.top);
+            const int bank_rows = g.top > 0 ? bank : 1;
+            auto q = synth_array({seq, heads, dim}, mx::bfloat16, 8101u + seq, 0.8f);
+            auto swa = quant::pack_fp8_ue8m0_gpu(synth_array({g.swa_rows, dim}, mx::bfloat16, 8102u, 0.6f), swa_gs);
+            auto global = quant::pack_fp4_e4m3_gpu(synth_array({bank_rows, dim}, mx::bfloat16, 8103u, 0.5f), global_gs);
+            auto sink = synth_array({heads}, mx::float32, 8104u, 2.5f);
+            std::vector<int32_t> ids(static_cast<size_t>(seq) * cols, -1);
+            for (int t = 0; t < seq; ++t) {
+                for (int i = 0; i < g.top; ++i) {
+                    if (!g.masked || (t % 8 != 0 && (i + t) % 11 != 0)) {
+                        ids[static_cast<size_t>(t) * cols + i] = (7919 * i + 127 * t) % bank;
+                    }
+                }
+            }
+            const Array indices(ids.data(), {seq, cols}, mx::int32);
+            const auto attend = [&](const Array& queries, const Array& selected, const Array& sinks,
+                                    int pos, bool nax) {
+                return sparse_attn_gpu(queries, swa, global, selected, sinks, pos, g.window, ring,
+                                       g.valid_start, g.base, g.use_ring, g.top > 0, swa_gs, global_gs, false, nax);
+            };
+            const auto before = calls();
+            auto stock = sparse_attn_gpu(q, swa, global, indices, sink, g.start_pos, g.window, ring,
+                                        g.valid_start, g.base, g.use_ring, g.top > 0, swa_gs, global_gs);
+            auto exact = attend(q, indices, sink, g.start_pos, false);
+            const std::string label = std::string(g.name) + " rows=" + std::to_string(seq);
+            require_true(compare_exact_bf16(stock, exact, label + " stock mqa16").equal, "exact mqa16 changed");
+            require_true(calls() == before, label + " exact sparse attention used NAX");
+            auto candidate = attend(q, indices, sink, g.start_pos, true);
+            mx::eval(q, swa, global, sink, candidate, stock);
+            require_true(calls() - before == 1, label + " did not launch NAX");
+
+            // Independent FP32 dot products, softmax and value accumulation over the visible rows.
+            std::vector<float> swa_values(static_cast<size_t>(g.swa_rows) * dim);
+            std::vector<float> global_values(static_cast<size_t>(bank_rows) * dim);
+            for (int row = 0; row < g.swa_rows; ++row) {
+                const auto* packed = swa.data<uint8_t>() + static_cast<size_t>(row) * swa.shape(1);
+                for (int d = 0; d < dim; ++d) {
+                    swa_values[static_cast<size_t>(row) * dim + d] =
+                        std::ldexp(quant::e4m3fn_to_f32(packed[d]), int(packed[dim + d / swa_gs]) - 127);
+                }
+            }
+            for (int row = 0; row < bank_rows; ++row) {
+                const auto* packed = global.data<uint8_t>() + static_cast<size_t>(row) * global.shape(1);
+                for (int d = 0; d < dim; ++d) {
+                    const unsigned nibble = (packed[d / 2] >> ((d % 2) * 4)) & 15u;
+                    global_values[static_cast<size_t>(row) * dim + d] =
+                        quant::e2m1fn_to_f32(nibble) * quant::e4m3fn_to_f32(packed[dim / 2 + d / global_gs]);
+                }
+            }
+
+            double stock_sq = 0, nax_sq = 0, stock_max = 0, nax_max = 0;
+            bool all_finite = true, sink_only_zero = true;
+            const auto* gpu = candidate.data<mx::bfloat16_t>();
+            const auto* simt = stock.data<mx::bfloat16_t>();
+            for (int t = 0; t < seq; ++t) {
+                const int pos = g.start_pos + t;
+                std::vector<const float*> keys;
+                for (int kp = std::max(g.valid_start, pos - g.window + 1); kp <= pos; ++kp) {
+                    const auto row = g.use_ring ? kp % ring : kp - g.base;
+                    keys.push_back(swa_values.data() + static_cast<size_t>(row) * dim);
+                }
+                for (int i = 0; i < g.top; ++i) {
+                    const auto id = ids[static_cast<size_t>(t) * cols + i];
+                    if (id >= 0) keys.push_back(global_values.data() + static_cast<size_t>(id) * dim);
+                }
+                std::vector<float> scores(keys.size());
+                for (int h = 0; h < heads; ++h) {
+                    const size_t off = (static_cast<size_t>(t) * heads + h) * dim;
+                    const auto* query = q.data<mx::bfloat16_t>() + off;
+                    std::array<float, dim> query_fp32{};
+                    std::copy_n(query, dim, query_fp32.begin());
+                    const float sink_score = sink.data<float>()[h];
+                    float pivot = sink_score;
+                    for (size_t k = 0; k < keys.size(); ++k) {
+                        scores[k] = std::inner_product(query_fp32.begin(), query_fp32.end(), keys[k], 0.0f)
+                            / std::sqrt(float(dim));
+                        pivot = std::max(pivot, scores[k]);
+                    }
+                    float mass = std::exp(sink_score - pivot);
+                    std::array<float, dim> oracle{};
+                    for (size_t k = 0; k < keys.size(); ++k) {
+                        const float weight = std::exp(scores[k] - pivot);
+                        mass += weight;
+                        for (int d = 0; d < dim; ++d) oracle[d] += weight * keys[k][d];
+                    }
+                    for (int d = 0; d < dim; ++d) {
+                        const float actual = gpu[off + d], baseline = simt[off + d];
+                        all_finite &= std::isfinite(actual) && std::isfinite(baseline);
+                        sink_only_zero &= !keys.empty() || (actual == 0.0f && baseline == 0.0f);
+                        const double expected = oracle[d] / mass;
+                        const double a = std::abs(baseline - expected), b = std::abs(actual - expected);
+                        stock_sq += a * a;
+                        nax_sq += b * b;
+                        stock_max = std::max(stock_max, a);
+                        nax_max = std::max(nax_max, b);
+                    }
+                }
+            }
+            require_true(all_finite && sink_only_zero, label + " finite and sink-only exact zeros");
+            require_true(nax_max <= std::max(0.005, 1.5 * stock_max)
+                         && std::sqrt(nax_sq / q.size()) <= std::sqrt(stock_sq / q.size()) + 0.00002,
+                         label + " FP32 tolerance");
+
+            auto other_q = synth_array({seq, heads, dim}, mx::bfloat16, 8105u + seq, 0.9f);
+            auto other_sink = synth_array({heads}, mx::float32, 8106u, 1.5f);
+            auto other = attend(other_q, indices, other_sink, g.start_pos, true);
+            auto wide = attend(mx::concatenate({q, other_q}, 1), indices,
+                               mx::concatenate({sink, other_sink}, 0), g.start_pos, true);
+            require_true(compare_exact_bf16(mx::slice(wide, {0, 0, 0}, {seq, heads, dim}), candidate,
+                                            label + " first head group").equal, label + " first group parity");
+            require_true(compare_exact_bf16(mx::slice(wide, {0, heads, 0}, {seq, 2 * heads, dim}), other,
+                                            label + " second head group").equal, label + " second group parity");
+            require_true(calls() - before == 3, label + " head groups did not launch NAX");
+            if (seq == 33) {
+                auto front = attend(mx::slice(q, {0, 0, 0}, {16, heads, dim}),
+                                    mx::slice(indices, {0, 0}, {16, cols}), sink, g.start_pos, true);
+                auto tail = attend(mx::slice(q, {16, 0, 0}, {seq, heads, dim}),
+                                   mx::slice(indices, {16, 0}, {seq, cols}), sink, g.start_pos + 16, true);
+                require_true(compare_exact_bf16(candidate, mx::concatenate({front, tail}, 0),
+                                                label + " chunk parity").equal, label + " chunking");
+                require_true(calls() - before == 5, label + " both chunks must launch NAX");
+            }
+        }
+    }
+
+    const auto first_query_dim = [&](int rows, float first) {
+        std::vector<float> values(static_cast<size_t>(rows) * heads * dim, 0.0f);
+        for (size_t i = 0; i < values.size(); i += dim) values[i] = first;
+        return mx::astype(Array(values.data(), {rows, heads, dim}, mx::float32), mx::bfloat16);
+    };
+    constexpr int swa_stride = dim + dim / swa_gs;
+    constexpr int global_stride = dim / 2 + dim / global_gs;
+    const auto sink = mx::zeros({heads}, mx::float32);
+    {
+        constexpr int max_rows = 33, split = 16, window = 128;
+        // At position 16 the first two live keys straddle a 16-key tile boundary.
+        auto q = first_query_dim(max_rows, 4.0f);
+        std::vector<uint8_t> packed_swa(max_rows * swa_stride, 0);
+        for (int t = 0; t < max_rows; ++t) {
+            std::fill_n(packed_swa.data() + t * swa_stride + dim, dim / swa_gs, uint8_t{127});
+        }
+        packed_swa[1] = 0x38;
+        packed_swa[swa_stride] = 0x38;
+        const Array swa(packed_swa.data(), {max_rows, swa_stride}, mx::uint8);
+        const auto global = quant::pack_fp4_e4m3_gpu(
+            synth_array({1, dim}, mx::bfloat16, 8107u, 0.5f), global_gs);
+        const auto indices = mx::zeros({max_rows, 1}, mx::int32);
+        for (bool has_global : {false, true}) {
+            const auto attend = [&](const Array& queries, const Array& selected, int pos) {
+                return sparse_attn_gpu(queries, swa, global, selected, sink, pos, window, ring,
+                                       0, 0, false, has_global, swa_gs, global_gs, false, true);
+            };
+            for (int seq : {17, 31, 33}) {
+                const auto before = calls();
+                auto whole = attend(mx::slice(q, {0, 0, 0}, {seq, heads, dim}),
+                                    mx::slice(indices, {0, 0}, {seq, 1}), 0);
+                auto front = attend(mx::slice(q, {0, 0, 0}, {split, heads, dim}),
+                                    mx::slice(indices, {0, 0}, {split, 1}), 0);
+                auto tail = attend(mx::slice(q, {split, 0, 0}, {seq, heads, dim}),
+                                   mx::slice(indices, {split, 0}, {seq, 1}), split);
+                const auto label = std::string(has_global ? "initial SWA and global" : "initial SWA only")
+                    + " rows=" + std::to_string(seq);
+                require_true(compare_exact_bf16(whole, mx::concatenate({front, tail}, 0), label).equal,
+                             label + " chunk parity");
+                require_true(calls() - before == 3, label + " all blocks must launch NAX");
+            }
+        }
+    }
+    {
+        constexpr int seq = 16, live_keys = 17, top = 37;
+        const auto swa = mx::zeros({1, swa_stride}, mx::uint8);
+        std::vector<uint8_t> packed_global(live_keys * global_stride, 0);
+        for (int k = 0; k < live_keys; ++k) {
+            auto* row = packed_global.data() + k * global_stride;
+            row[0] = k < 15 ? 0x50 : 0x02;
+            std::fill_n(row + dim / 2, dim / global_gs, uint8_t{0x38});
+        }
+        std::vector<int32_t> ids(seq * top, -1);
+        for (int t = 0; t < seq; ++t) std::iota(ids.data() + t * top, ids.data() + t * top + live_keys, 0);
+        const Array indices(ids.data(), {seq, top}, mx::int32);
+        const auto attend = [&](const Array& q, const Array& values, const Array& selected) {
+            return sparse_attn_gpu(q, swa, values, selected, sink, 0, 0, ring,
+                                   0, 0, false, true, swa_gs, global_gs, false, true);
+        };
+        const auto q = first_query_dim(seq, 10.0f);
+        const float p = std::exp(-10.0f / std::sqrt(float(dim)));
+        const float mass = 1.0f + p + 16.0f * p * p;
+        const auto ordered_bf16_ulp_diff = [](mx::bfloat16_t actual, mx::bfloat16_t expected) {
+            const auto ordered = [](mx::bfloat16_t value) {
+                const uint16_t bits = std::bit_cast<uint16_t>(value);
+                const int magnitude = bits & 0x7fff;
+                return (bits & 0x8000) ? -magnitude : magnitude;
+            };
+            return std::abs(ordered(actual) - ordered(expected));
+        };
+        struct LastKey { uint8_t packed; float v1; };
+        for (const auto& [packed, v1] : {LastKey{0x04, 0.0f}, LastKey{0xd4, -3.0f}}) {
+            packed_global[(live_keys - 1) * global_stride] = packed;
+            const Array global(packed_global.data(), {live_keys, global_stride}, mx::uint8);
+            const auto before = calls();
+            auto output = attend(q, global, indices);
+            mx::eval(output);
+            require_true(calls() - before == 1, "FP4 tile maximum must launch NAX");
+            // The last key raises the maximum after the first 16-key tile rounds its probabilities.
+            // Stock MQA16 uses the same rounding with 64-key tiles.
+            const std::array<mx::bfloat16_t, 2> expected{
+                mx::bfloat16_t((2.0f + p) / mass), mx::bfloat16_t((45.0f * p * p + v1) / mass),
+            };
+            bool within_ulp = true;
+            const auto* data = output.data<mx::bfloat16_t>();
+            for (size_t i = 0; i < output.size(); ++i) {
+                const int d = i % dim;
+                const auto actual = data[i];
+                within_ulp &= std::isfinite(float(actual))
+                    && (d < 2 ? ordered_bf16_ulp_diff(actual, expected[d]) <= 1 : float(actual) == 0.0f);
+            }
+            const auto label = v1 == 0.0f ? "FP4 tail 0x04" : "FP4 tail 0xD4";
+            require_true(within_ulp, std::string(label) + " must stay within one step of the rounded BF16 oracle");
+        }
+
+        // One live key with K[0] = 32 overflows a finite BF16 query's FP32 dot product.
+        std::vector<uint8_t> overflow_key(global_stride, 0);
+        overflow_key[0] = 0x24;
+        overflow_key[dim / 2] = 0x58;
+        const Array overflow_global(overflow_key.data(), {1, global_stride}, mx::uint8);
+        const auto one_key = mx::zeros({seq, 1}, mx::int32);
+        for (float first : {std::ldexp(1.0f, 124), std::numeric_limits<float>::quiet_NaN()}) {
+            const auto before_nonfinite = calls();
+            auto nonfinite = attend(first_query_dim(seq, first), overflow_global, one_key);
+            mx::eval(nonfinite);
+            require_true(calls() - before_nonfinite == 1, "nonfinite live score must launch NAX");
+            require_true(!std::isfinite(float(nonfinite.data<mx::bfloat16_t>()[1])),
+                         "nonfinite live score must propagate");
+        }
+    }
+
+    {
+        constexpr int seq = 16, width = 64;
+        auto q = synth_array({seq, heads, width}, mx::bfloat16, 8108u, 0.8f);
+        auto swa = quant::pack_fp8_ue8m0_gpu(
+            synth_array({seq, width}, mx::bfloat16, 8109u, 0.6f), swa_gs);
+        const auto global = mx::zeros({1, width / 2 + width / global_gs}, mx::uint8);
+        const auto indices = mx::full({seq, 1}, -1, mx::int32);
+        const auto attend = [&](bool nax) {
+            return sparse_attn_gpu(q, swa, global, indices, sink, 0, 128, ring,
+                                   0, 0, false, false, swa_gs, global_gs, false, nax);
+        };
+        const auto before = calls();
+        require_true(compare_exact_bf16(attend(false), attend(true), "narrow head fallback").equal,
+                     "narrow head fallback exact parity");
+        require_true(calls() == before, "narrow head fallback must not launch NAX");
+    }
+    std::puts("PASS DeepSeek sparse NAX prefill FP32, BF16 ULP, exact fallback and chunk parity");
+}
+
 void test_gate_f_production_gpu_and_quant() {
     std::printf("[Gate F] Production-geometry GPU operators (5120d, 64h, 16384 pool) + MXFP8/affine2/3...\n");
 
@@ -3499,6 +3786,7 @@ int main(int argc, char** argv) {
         test_gate_d_40layer_selector_topology();
         test_gate_e_dspark_contract_oracle();
         test_gate_f_production_gpu_and_quant();
+        test_sparse_nax_prefill();
         const auto t1 = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(t1 - t0).count();
         std::printf("ALL DEEPSEEK41 GATES PASSED (%.2fs)\n", secs);

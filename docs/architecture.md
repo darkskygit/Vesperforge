@@ -121,7 +121,10 @@ uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that path
 on every tick or set `VESPERFORGE_DSV41_COPY_BATCH_NGRAM` to check a prefix of
 3 to 16 tokens.
 The `auto` plan can combine those chunks in a shared-weight prefill cohort.
-`exact` runs the chunks of each lane individually. By default, prefill skips
+`exact` runs the chunks of each lane individually. The explicit
+`Plan::C_DS41_PREFILL` candidate uses Metal 4 NAX for compatible sparse
+attention at any nonempty prefill length. Deferred Cone chunks replay with the prefill route
+that created them. Decode and DSpark keep their exact attention paths. By default, prefill skips
 expired upper decoder layers outside the trailing replay window and replays the
 midpoint ring before a canonical anchor, decode or a savepoint. Set
 `VESPERFORGE_DSV41_CONE=0` to evaluate the full trunk on every chunk for A/B

@@ -171,6 +171,7 @@ struct ConeCohort {
 
     // Nonzero and unique in the process, so a caller can tell a new cohort from a flushed one.
     uint64_t id;
+    bool nax_sparse_prefill = false;
     std::vector<Lane> lanes;
     std::deque<std::vector<LaneChunk>> chunks;
 };
@@ -208,7 +209,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          bool single_row_mqa8 = false,
                                          std::span<const size_t> caller_by_lane = {},
                                          bool split_attn = false,
-                                         Array* tap_out = nullptr) {
+                                         Array* tap_out = nullptr,
+                                         bool nax_sparse_prefill = false) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -327,7 +329,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                       start_positions[i], layer, *sessions[i],
                                                       shared_attns[i], model.weights, lp,
                                                       exact_lanes, skip_owner_compress, swa_valid_start,
-                                                      single_row_mqa8));
+                                                      single_row_mqa8, nax_sparse_prefill));
         }
         offset += len;
     }
@@ -386,10 +388,12 @@ void append_verify_state_roots(const Session& session, std::vector<Array>& roots
     }
 }
 
-std::shared_ptr<ConeCohort> start_cone(const Config& cfg, const std::vector<Session*>& sessions) {
+std::shared_ptr<ConeCohort> start_cone(const Config& cfg, const std::vector<Session*>& sessions,
+                                       bool nax_sparse_prefill) {
     static std::atomic<uint64_t> next_id{1};
     auto cohort = std::make_shared<ConeCohort>(next_id.fetch_add(1, std::memory_order_relaxed),
                                                 sessions.size());
+    cohort->nax_sparse_prefill = nax_sparse_prefill;
     const int mid = cfg.candidate_source_layer;
     for (size_t i = 0; i < sessions.size(); ++i) {
         auto& lane = cohort->lanes[i];
@@ -510,7 +514,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             }
             auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions, starts, lengths,
                                                        masks, shared, nullptr, false, l == mid,
-                                                       0, false, {}, false, tap_ptr);
+                                                       0, false, {}, false, tap_ptr,
+                                                       cohort.nax_sparse_prefill);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1 - mid) % 8) == 0 && l + 1 < cfg.num_layers) {
@@ -598,6 +603,7 @@ void forward_prefill_cohort(const Model& model,
 
     const Config& cfg = model.config;
     constexpr bool exact_lanes = false;
+    const bool nax_sparse_prefill = (plan & vf::precision::c_ds41_prefill) != 0;
 
     int total_n = 0;
     bool any_full_logits = false;
@@ -629,7 +635,8 @@ void forward_prefill_cohort(const Model& model,
     std::vector<size_t> caller_by_lane;
     if (cone_enabled) {
         const size_t width = caller_sessions.size();
-        cone_enabled = !cohort || cohort->lanes.size() == width;
+        cone_enabled = !cohort || (cohort->lanes.size() == width &&
+                                   cohort->nax_sparse_prefill == nax_sparse_prefill);
         if (cohort) caller_by_lane.resize(width, width);
         std::vector<int> heads(width);
         for (size_t caller = 0; cone_enabled && caller < width; ++caller) {
@@ -698,7 +705,7 @@ void forward_prefill_cohort(const Model& model,
                                                        start_positions, lane_lengths,
                                                        lane_image_masks, shared_attns,
                                                        engram_inputs, exact_lanes, false, 0, false,
-                                                       caller_by_lane, false, tap_ptr);
+                                                       caller_by_lane, false, tap_ptr, nax_sparse_prefill);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < layers) {
@@ -760,7 +767,7 @@ void forward_prefill_cohort(const Model& model,
 
     {
         auto [h, pre_mix] = run_trunk(mid, nullptr);
-        if (!cohort) cohort = start_cone(cfg, sessions);
+        if (!cohort) cohort = start_cone(cfg, sessions, nax_sparse_prefill);
         for (size_t dropped = 0; dropped < *expired; ++dropped) {
             const auto& chunk = cohort->chunks.front();
             for (size_t i = 0; i < sessions.size(); ++i) {

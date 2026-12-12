@@ -7537,6 +7537,11 @@ fn cohort_ple_lookahead<'a>(
         .collect()
 }
 
+/// Read the total DeepSeek-V4.1 sparse NAX prefill launches in this process.
+pub fn dsv41_nax_sparse_prefill_calls() -> u64 {
+    unsafe { vf_dsv41_nax_sparse_prefill_calls() }
+}
+
 /// Read thread-local NAX decode SDPA launch counts indexed by total rows (1..=32).
 pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
     let mut calls = [0u64; 33];
@@ -7978,6 +7983,7 @@ unsafe extern "C" {
         session: *mut c_void, op: u32, slot: u32, out: *mut f32, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_dsv41_copy_ready(session: *const c_void) -> bool;
+    fn vf_dsv41_nax_sparse_prefill_calls() -> u64;
     fn vf_dsv41_copy_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_dspark_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_copy_batch_step(

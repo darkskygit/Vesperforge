@@ -79,6 +79,7 @@ impl Plan {
     pub const C_QWEN_DFLASH_QMM: Self = Self(1 << 7);
     pub const C_VERIFY_NAX_QMV: Self = Self(1 << 20);
     pub const C_VERIFY_NAX_SDPA: Self = Self(1 << 21);
+    pub const C_DS41_PREFILL: Self = Self(1 << 22);
     // K class.
     pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
     // W class.
@@ -109,7 +110,7 @@ impl Plan {
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 15] = [
+    pub const KNOWN: [(Self, &'static str); 16] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
@@ -120,6 +121,7 @@ impl Plan {
         (Self::C_QWEN_DFLASH_QMM, "C_QWEN_DFLASH_QMM"),
         (Self::C_VERIFY_NAX_QMV, "C_VERIFY_NAX_QMV"),
         (Self::C_VERIFY_NAX_SDPA, "C_VERIFY_NAX_SDPA"),
+        (Self::C_DS41_PREFILL, "C_DS41_PREFILL"),
         (Self::K_QWEN_KV_Q8, "K_QWEN_KV_Q8"),
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
@@ -222,7 +224,7 @@ impl Plan {
     }
 
     pub const fn for_decode(self) -> Self {
-        self.without(Self::C_BAILING_PREFILL.union(Self::C_ERNIE55_PREFILL))
+        self.without(Self::C_BAILING_PREFILL.union(Self::C_ERNIE55_PREFILL).union(Self::C_DS41_PREFILL))
     }
 
     /// Return the stable names of the set bits.
@@ -692,7 +694,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 15);
+        assert_eq!(Plan::KNOWN.len(), 16);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -835,6 +837,23 @@ mod tests {
         assert_eq!(combined.for_active_decode_width(2, true), combined);
         assert_eq!(effective_decode_plans_with_nax_guard(&[sdpa], |_| true), [sdpa]);
         assert_eq!(effective_decode_plans_with_nax_guard(&[combined], |_| true), [sdpa]);
+    }
+
+    #[test]
+    fn deepseek41_sparse_nax_plan_is_explicit_and_prefill_only() {
+        let plan = Plan::C_DS41_PREFILL;
+        assert_eq!(plan.bits(), 1 << 22);
+        assert!(Plan::C_MASK.contains(plan));
+        assert_eq!(plan.names(), ["C_DS41_PREFILL"]);
+        assert_eq!(plan.validate(), Ok(plan));
+        assert_eq!(plan.for_prefill(), plan);
+        assert_eq!(plan.for_decode(), Plan::EXACT);
+        assert_eq!(parse_candidate_plan_override(Some("C_DS41_PREFILL")), Ok(Some(plan)));
+        for width in 1..=4 {
+            for context in CONTEXT_BUCKETS {
+                assert_eq!(auto_plan_for(ModelKind::DeepSeek41, context, width), Plan::EXACT);
+            }
+        }
     }
 
     #[test]

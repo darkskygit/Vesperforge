@@ -6,6 +6,7 @@
 //   - Quantized-aware FP32 ratio-2 Compressor & pure GPU softmax pair pooling
 //   - GPU Metal Indexer scorer + GPU uint64-key deterministic candidate block & Top-K selector
 //   - GPU Metal Sparse Attention (SWA + Global + attn_sink FP32 online softmax)
+//   - Opt-in Metal 4 NAX sparse prefill with FP32 reference tolerances
 //   - Batched quantized grouped wo_a (no 64 MiB BF16 dequant expansion) + wo_b
 //
 // Zero mx::eval() calls in the forward path. CPU quant::* and select_* helpers are
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -1427,10 +1429,232 @@ inline bool use_compact_cone(const Config& cfg, int max_vis) {
            cfg.index_head_dim == 128 && cfg.index_topk <= 16384 && max_vis > 16384;
 }
 
+// Eight SIMD groups share a dequantized KV tile through both matrix products.
+// The shared tile, scores, probabilities and online softmax state take 24,144 bytes.
+inline constexpr auto kSparseAttnNaxSource = R"metal(
+#if __METAL_VERSION__ >= 400
+    using namespace mpp::tensor_ops;
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using DevBf = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+    using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+
+    constexpr int H = 16, BK = 16, BD = 64, QK_K = 64;
+    constexpr int HEAD_DIM = 512;
+    constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
+    constexpr auto qk_desc = matmul2d_descriptor(H, BK, QK_K, false, true, false, mode);
+    constexpr auto pv_desc = matmul2d_descriptor(H, BD, BK, false, false, false, mode);
+    matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+
+    const int t = int(threadgroup_position_in_grid.x);
+    const int h0 = int(threadgroup_position_in_grid.y) * H;
+    const uint tid = thread_index_in_threadgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int lane = int(thread_index_in_simdgroup);
+    const int d_base = sg * BD;
+    const int start_pos = params[0], window_size = params[1], ring_size = params[2];
+    const int swa_valid_start = params[3], swa_base = params[4];
+    const bool use_ring = params[5] != 0, has_global = params[6] != 0;
+    const int topk_k = params[7];
+    const int abs_pos = start_pos + t;
+    const int swa_slots = window_size;
+    const int swa_origin = abs_pos - window_size + 1;
+    const int total_slots = swa_slots + (has_global ? topk_k : 0);
+    const auto row_idxs = topk_idxs + size_t(t) * size_t(topk_k);
+    const float sm_scale = rsqrt(float(HEAD_DIM));
+
+    threadgroup bfloat kv_tile[BK][HEAD_DIM];
+    threadgroup float partial_scores[7][H][BK];
+    threadgroup bfloat prob[H][BK];
+    threadgroup float alpha_sh[H];
+    threadgroup uchar row_valid[BK];
+
+    auto q_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto o_acc = pv_op.template get_destination_cooperative_tensor<ShBf, ShBf, float>();
+    auto score = qk_op.template get_destination_cooperative_tensor<DevBf, ShBf, float>();
+    float scores_max = -INFINITY;
+    float sum_exp = 0.0f;
+    const auto init = [&](auto& qt, auto& acc, int first_head) {
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < qt.get_capacity(); ++e) {
+            if (qt.is_valid_element(e)) {
+                const auto xy = qt.get_multidimensional_index(e);
+                const int head = first_head + int(xy[1]);
+                qt[e] = q[(size_t(t) * NUM_HEADS + size_t(head)) * HEAD_DIM + size_t(d_base + int(xy[0]))];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            acc[e] = 0.0f;
+        }
+    };
+    init(q_ct, o_acc, h0);
+    ShBf keys(&kv_tile[0][d_base], Extents(QK_K, BK), Strides{1, HEAD_DIM});
+    ShBf values(&kv_tile[0][d_base], Extents(BD, BK), Strides{1, HEAD_DIM});
+    ShBf probabilities(&prob[0][0], Extents(BK, H), Strides{1, BK});
+    const auto advance = [&](auto& qt, auto& acc, thread float& scores_max, thread float& sum_exp) {
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < score.get_capacity(); ++e) {
+            score[e] = 0.0f;
+        }
+        qk_op.run(qt, keys, score);
+        if (sg != 0) {
+            #pragma clang loop unroll(full)
+            for (uint16_t e = 0; e < score.get_capacity(); ++e) {
+                if (score.is_valid_element(e)) {
+                    const auto xy = score.get_multidimensional_index(e);
+                    partial_scores[sg - 1][xy[1]][xy[0]] = score[e];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0) {
+            #pragma clang loop unroll(full)
+            for (uint16_t e = 0; e < score.get_capacity(); ++e) {
+                if (score.is_valid_element(e)) {
+                    const auto xy = score.get_multidimensional_index(e);
+                    const int h = int(xy[1]), k = int(xy[0]);
+                    const float lower = (score[e] + partial_scores[0][h][k]) +
+                                        (partial_scores[1][h][k] + partial_scores[2][h][k]);
+                    const float upper = (partial_scores[3][h][k] + partial_scores[4][h][k]) +
+                                        (partial_scores[5][h][k] + partial_scores[6][h][k]);
+                    partial_scores[0][h][k] = row_valid[k] != 0 ? (lower + upper) * sm_scale : -INFINITY;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const int h = lane >> 1;
+            float next = scores_max;
+            #pragma unroll
+            for (int k = lane & 1; k < BK; k += 2) {
+                next = max(next, partial_scores[0][h][k]);
+            }
+            next = max(next, simd_shuffle_xor(next, ushort(1)));
+            const bool empty = (next == -INFINITY);
+            const float keep = empty ? 1.0f : exp(scores_max - next);
+            float mass = 0.0f;
+            #pragma unroll
+            for (int k = lane & 1; k < BK; k += 2) {
+                const float logit = partial_scores[0][h][k];
+                // A live NaN can leave the max reduction at negative infinity.
+                const float p = row_valid[k] == 0 || (empty && logit == -INFINITY)
+                    ? 0.0f : exp(logit - next);
+                prob[h][k] = bfloat(p);
+                mass += p;
+            }
+            mass += simd_shuffle_xor(mass, ushort(1));
+            scores_max = next;
+            sum_exp = sum_exp * keep + mass;
+            if ((lane & 1) == 0) {
+                alpha_sh[h] = keep;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (acc.is_valid_element(e)) {
+                acc[e] *= alpha_sh[acc.get_multidimensional_index(e)[1]];
+            }
+        }
+        pv_op.run(probabilities, values, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+
+    constexpr int D_COOP = 32;
+    const int r = int(tid >> 4);
+    const int c = int(tid & 15u);
+    const int first_d = c * D_COOP;
+    for (int blk = 0; blk < total_slots; blk += BK) {
+        const int sub_n = min(BK, total_slots - blk);
+        if (blk + sub_n <= swa_slots &&
+            (swa_origin + blk + sub_n - 1 < swa_valid_start || swa_origin + blk > abs_pos)) {
+            continue;
+        }
+        bool valid = false;
+        if (r < sub_n) {
+            const int slot = blk + r;
+            if (slot < swa_slots) {
+                const int kp = swa_origin + slot;
+                if (kp >= swa_valid_start && kp <= abs_pos) {
+                    valid = true;
+                    const int row_idx = use_ring ? kp % ring_size : kp - swa_base;
+                    const auto row = swa_src + size_t(row_idx) * SWA_STRIDE;
+                    const float scale = dsv41_ue8m0_to_f32(row[HEAD_DIM + first_d / 32]);
+                    #pragma unroll
+                    for (int d = first_d; d < first_d + D_COOP; ++d) {
+                        kv_tile[r][d] = bfloat(dsv41_e4m3fn_to_f32(row[d]) * scale);
+                    }
+                }
+            } else {
+                const int g = row_idxs[slot - swa_slots];
+                if (g >= 0) {
+                    valid = true;
+                    const auto row = global_main + size_t(g) * MAIN_STRIDE;
+                    #pragma unroll
+                    for (int group_off = 0; group_off < D_COOP; group_off += 16) {
+                        const int d0 = first_d + group_off;
+                        const float scale = dsv41_e4m3fn_to_f32(row[HEAD_DIM / 2 + d0 / 16]);
+                        #pragma unroll
+                        for (int d = d0; d < d0 + 16; d += 2) {
+                            const uchar packed = row[d >> 1];
+                            kv_tile[r][d] = bfloat(dsv41_e2m1fn_to_f32(packed & 0xFu) * scale);
+                            kv_tile[r][d + 1] = bfloat(dsv41_e2m1fn_to_f32(packed >> 4) * scale);
+                        }
+                    }
+                }
+            }
+        }
+        if (!valid) {
+            #pragma unroll
+            for (int d = first_d; d < first_d + D_COOP; ++d) {
+                kv_tile[r][d] = bfloat(0.0f);
+            }
+        }
+        if (c == 0) {
+            row_valid[r] = valid ? 1 : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        advance(q_ct, o_acc, scores_max, sum_exp);
+    }
+
+    const auto finish = [&](auto& acc, float scores_max, float sum_exp, int first_head) {
+        if (sg == 0 && (lane & 1) == 0) {
+            const int h = lane >> 1;
+            const float sink = attn_sink[first_head + h];
+            // The sink adds softmax mass with a zero value vector.
+            float inv_sum = 1.0f;
+            if (sum_exp > 0.0f) {
+                const float pivot = max(scores_max, sink);
+                const float scale = exp(scores_max - pivot);
+                inv_sum = scale / (sum_exp * scale + exp(sink - pivot));
+            }
+            alpha_sh[h] = inv_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (acc.is_valid_element(e)) {
+                const auto xy = acc.get_multidimensional_index(e);
+                const int h = int(xy[1]);
+                const size_t off = (size_t(t) * NUM_HEADS + size_t(first_head + h)) * HEAD_DIM;
+                out[off + size_t(d_base + int(xy[0]))] = bfloat(acc[e] * alpha_sh[h]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+    finish(o_acc, scores_max, sum_exp, h0);
+#endif
+)metal";
+
+inline std::atomic<uint64_t>& nax_sparse_prefill_calls() noexcept {
+    static std::atomic<uint64_t> calls{0};
+    return calls;
+}
+
 // GPU Metal kernel: CSA2 Sparse Attention (SWA FP8 + Global FP4 + attn_sink FP32 online softmax).
-// Uses an MQA shared-KV multi-head kernel (8 heads per 512-thread threadgroup, 16-row cooperative
-// BF16 KV tile in threadgroup SRAM) for seqlen >= 4, and a 64-thread per-head kernel for seqlen < 4
-// so decode lights up all 64 query heads across GPU cores. Both paths are 0-ULP identical.
+// The default MQA and per-head kernels are 0-ULP identical. The opt-in NAX
+// prefill kernel uses a separate reduction order and matches the FP32 oracle within tolerance.
 inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
                              const Array& swa_src,      // [swa_rows, swa_stride] uint8
                              const Array& global_main,  // [g_rows, main_stride] uint8
@@ -1445,7 +1669,8 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
                              bool has_global,
                              int swa_gs,
                              int global_gs,
-                             bool single_row_mqa8 = false) {
+                             bool single_row_mqa8 = false,
+                             bool nax_prefill = false) {
     const int seqlen = q.shape(0);
     const int num_heads = q.shape(1);
     const int head_dim = q.shape(2);
@@ -1462,6 +1687,29 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
     auto pbuf = mx::allocator::malloc(sizeof(pvals));
     std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
     Array params(std::move(pbuf), {9}, mx::int32);
+
+    if (nax_prefill && seqlen >= 1 && num_heads % 16 == 0 && head_dim == 512 &&
+        swa_gs == 32 && global_gs == 16 && mx::default_device() == mx::Device::gpu &&
+        mx::metal::is_nax_available()) {
+        static const auto nax_kernel = vf::metal_kernel(
+            "vf_dsv41_sparse_attn_nax",
+            {"q", "swa_src", "global_main", "topk_idxs", "attn_sink", "params"}, {"out"},
+            kSparseAttnNaxSource, std::string(quant::kQuantMetalHeader) + R"metal(
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
+)metal", false);
+        auto out = nax_kernel(
+            {mx::contiguous(q), mx::contiguous(swa_src), mx::contiguous(global_main),
+             mx::contiguous(topk_idxs), mx::contiguous(mx::astype(attn_sink, mx::float32)), params},
+            {{seqlen, num_heads, head_dim}}, {mx::bfloat16},
+            {static_cast<uint32_t>(seqlen) * 256u, static_cast<uint32_t>(num_heads / 16), 1u},
+            {256u, 1u, 1u}, {{"NUM_HEADS", num_heads}, {"SWA_STRIDE", swa_stride}, {"MAIN_STRIDE", main_stride}},
+            std::nullopt, false, {})[0];
+        nax_sparse_prefill_calls().fetch_add(1, std::memory_order_relaxed);
+        return out;
+    }
 
     const int d_coop = head_dim / 32;
     if (seqlen >= 16 && (num_heads % 16) == 0 && head_dim <= 512 &&
@@ -2760,7 +3008,8 @@ inline Array attention_forward_lane(const Array& x_norm,
                                     bool exact_lanes,
                                     bool skip_owner_compress = false,
                                     int swa_valid_start = 0,
-                                    bool single_row_mqa8 = false) {
+                                    bool single_row_mqa8 = false,
+                                    bool nax_prefill = false) {
     const Config& cfg = session.config;
     const auto lane = attention_prepare_lane(x_norm, q_in, wkv_in, iq_in, iw_in, start_pos, layer, session,
                                              shared, weights, layer_prefix, exact_lanes, skip_owner_compress,
@@ -2769,7 +3018,7 @@ inline Array attention_forward_lane(const Array& x_norm,
                               weights.get(layer_prefix + ".attn.attn_sink"), lane.start_pos, lane.window_size,
                               lane.ring_size, lane.swa_valid_start, lane.swa_base, lane.use_ring,
                               lane.has_global, cfg.swa_main_group_size, cfg.global_kv_group_size,
-                              single_row_mqa8);
+                              single_row_mqa8, nax_prefill);
     return attention_finish_lane(o, lane, cfg);
 }
 

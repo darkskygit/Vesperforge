@@ -75,6 +75,9 @@ struct Request {
     max_tokens: Option<usize>,
     #[serde(default)]
     ignore_eos: bool,
+    /// Include the generated token IDs in the completed request row.
+    #[serde(default)]
+    return_token_ids: bool,
     /// Optional per-request precision. The CLI `--precision` applies when absent.
     #[serde(default)]
     precision: Option<PrecisionMode>,
@@ -573,6 +576,7 @@ struct Lane<'model> {
     line_no: usize,
     admit_seq: u64,
     warmup: bool,
+    return_token_ids: bool,
     /// Mode the request asked for (or the CLI default).
     requested: PrecisionMode,
     /// Mode it runs with after the admission merge.
@@ -1043,6 +1047,7 @@ fn admit<'model>(
         line_no,
         admit_seq,
         warmup: request.warmup,
+        return_token_ids: request.return_token_ids,
         requested,
         mode,
         plan,
@@ -1367,6 +1372,7 @@ impl<'a, 'model> Run<'a, 'model> {
             line_no: _,
             admit_seq,
             warmup,
+            return_token_ids,
             requested,
             mode,
             plan,
@@ -1428,6 +1434,9 @@ impl<'a, 'model> Run<'a, 'model> {
             "admitted_s":admitted_at.as_secs_f64(),
         });
         prefill_trace.report(&mut row);
+        if return_token_ids {
+            row["token_ids"] = json!(&generation.ids);
+        }
         if warmup {
             row["warmup"] = json!(true);
         }
@@ -3756,6 +3765,12 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 .then(|| stats.mtp_accepted as f64 / stats.mtp_verify_steps as f64),
         });
     }
+    if model.kind() == precision::ModelKind::DeepSeek41 {
+        let calls = vesperforge::text::dsv41_nax_sparse_prefill_calls();
+        if calls > 0 {
+            summary["dsv41_nax_sparse_prefill_calls"] = json!(calls);
+        }
+    }
     if stats.deepseek_copy_steps > 0 {
         summary["deepseek_copy"] = json!({
             "steps": stats.deepseek_copy_steps,
@@ -4656,12 +4671,13 @@ mod tests {
     #[test]
     fn requests_accept_precision_and_contract_but_no_unknown_fields() {
         let request: Request = serde_json::from_str(
-            r#"{"id":"a","prompt":"hi","precision":"exact","contract":{"json_schema":{"type":"object"}}}"#,
+            r#"{"id":"a","prompt":"hi","precision":"exact","return_token_ids":true,"contract":{"json_schema":{"type":"object"}}}"#,
         ).unwrap();
         assert_eq!(request.precision, Some(PrecisionMode::Exact));
+        assert!(request.return_token_ids);
         assert!(matches!(request.contract, Some(ContractSpec::Schema { .. })));
         let plain: Request = serde_json::from_str(r#"{"id":"b","prompt":"hi"}"#).unwrap();
-        assert!(plain.precision.is_none() && plain.contract.is_none());
+        assert!(plain.precision.is_none() && plain.contract.is_none() && !plain.return_token_ids);
         assert!(serde_json::from_str::<Request>(r#"{"id":"c","prompt":"hi","precision":"lossy"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"id":"d","prompt":"hi","plan":3}"#).is_err());
     }

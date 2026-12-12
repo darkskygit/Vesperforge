@@ -1277,8 +1277,8 @@ std::vector<uint8_t> deepseek_image_mask(const Model& model, std::span<const int
     return mask;
 }
 
-inline bool deepseek_plan_supported(precision::Plan plan) {
-    return plan == precision::exact;
+inline bool deepseek_plan_supported(precision::Plan plan, bool prefill = false) {
+    return (prefill ? plan & ~precision::c_ds41_prefill : plan) == precision::exact;
 }
 
 void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
@@ -1486,7 +1486,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         return;
     }
     if (model.deepseek) {
-        if (!deepseek_plan_supported(precision::current().effective())) {
+        if (!deepseek_plan_supported(precision::current().effective(), !decoding)) {
             throw std::invalid_argument("unsupported DeepSeek precision plan");
         }
         if (!vision.empty()) {
@@ -2421,7 +2421,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     }
     if (model.deepseek) {
         const auto plan = precision::current().effective();
-        if (!deepseek_plan_supported(plan) || segments.size() > 4) {
+        if (!deepseek_plan_supported(plan, true) || segments.size() > 4) {
             throw std::invalid_argument("DeepSeek cohorts support up to four sessions");
         }
         std::vector<dsv41::Session*> sessions;
@@ -7186,6 +7186,10 @@ extern "C" void vf_dsv41_dspark_stats(const void* session_handle, uint64_t* out)
     out[3] = s.committed;
     out[4] = s.copy_short_circuits;
     out[5] = (state.model.deepseek && state.model.deepseek->config.has_dspark()) ? 1u : 0u;
+}
+
+extern "C" uint64_t vf_dsv41_nax_sparse_prefill_calls() noexcept {
+    return vf::dsv41::nax_sparse_prefill_calls().load(std::memory_order_relaxed);
 }
 
 extern "C" void vf_dsv41_copy_stats(const void* session_handle, uint64_t* out) noexcept {

@@ -128,6 +128,7 @@ fn main() {
             "_vf_dsv41_model_new",
             "_vf_dsv41_set_dspark",
             "_vf_dsv41_cohort_prefill_p",
+            "_vf_dsv41_nax_sparse_prefill_calls",
             "_vf_dsv41_copy_step",
             "_vf_dsv41_copy_batch_step",
             "_vf_dsv41_copy_ready",

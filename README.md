@@ -454,7 +454,8 @@ and either `prompt` or `prompt_ids`. Optional fields are `system`, `thinking`,
 (or pass `--stream` / `VESPERFORGE_BATCH_STREAM=1` for all requests),
 `sampling` (`temperature`, `top_p`, `top_k`, `seed`, `stop_token_ids`),
 `output` (`json_object` or `json_schema`), `tools`, `parallel_tool_calls`,
-`strict_tools` and `warmup`. `prompt_ids` cannot be combined with `system`,
+`strict_tools`, `warmup` and `return_token_ids`. Set `return_token_ids` to include the generated IDs as
+`token_ids` in the completed request row. `prompt_ids` cannot be combined with `system`,
 `thinking` or `tools`, and `strict_tools` requires `tools`. A request with
 `"warmup": true` stays out of the `timed_*` fields of the summary.
 
