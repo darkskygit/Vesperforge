@@ -10,7 +10,7 @@ export function BenchmarksSection() {
             <p className="eyebrow"><span className="eyebrow-num">01</span>Benchmarks</p>
             <h2 className="headline">Measured on the same Mac.</h2>
           </div>
-          <p className="lead section-lead">Real multi-turn engineering sessions on 256 GB M5 Ultra, 64 GB M5 Max and 64 GB M5 Pro, with public long-context source prompts for Qwen3.8-27B on 64 GB hosts. Prompt cuts and scheduling vary by run. See the model notes for the measurement setup.</p>
+          <p className="lead section-lead">Text runs use several prompt sets. See the model notes for prompt methods and sources.</p>
         </div>
 
         <Benchmarks />

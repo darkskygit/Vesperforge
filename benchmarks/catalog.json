@@ -695,7 +695,7 @@
             }
           },
           "methodologyNotes": [
-            "SafeTensors prompts use fixed input lengths. GGUF prompts end at natural conversation boundaries.",
+            "Vesperforge SafeTensors prompts use fixed input lengths. The published Vesperforge GGUF sweep cuts prompts at natural conversation boundaries.",
             "The SafeTensors checkpoint includes a speculative head. The standard GGUF checkpoint has no speculative head.",
             "Vesperforge streams embedding tables from disk. Dotted lines bridge unmeasured stops."
           ],
@@ -754,6 +754,7 @@
             "4": "64K"
           },
           "methodologyNotes": [
+            "Vesperforge timings fit fixed input lengths. The prompt source is unknown.",
             "The benchmark uses the dense SafeTensors checkpoint."
           ],
           "readme": {
@@ -974,6 +975,7 @@
             }
           },
           "methodologyNotes": [
+            "Input lengths inferred from Vesperforge timings for SafeTensors and newer GGUF points fit public code-review prompts. The original prompts are unconfirmed. Older short GGUF prompt sources are unknown.",
             "The SafeTensors checkpoint includes a speculative head. The standard GGUF checkpoint has no speculative head.",
             "llama.cpp uses unified KV. The full table shows the depths measured for each width."
           ],
@@ -1043,6 +1045,7 @@
             }
           },
           "methodologyNotes": [
+            "Input lengths inferred from Vesperforge SafeTensors timings fit public code-review prompts. The original prompts are unconfirmed. Vesperforge GGUF prompt sources are unknown.",
             "Vesperforge and oMLX use the same SafeTensors checkpoint.",
             "Vesperforge automatically uses the embedded speculative head in the Unsloth GGUF checkpoint. llama.cpp uses unified KV."
           ],

@@ -1,0 +1,27 @@
+#!/bin/sh
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"
+
+entry="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/vf_bench/cli.py"
+minimum='import sys; sys.exit(sys.version_info < (3, 11))'
+
+if command -v uv >/dev/null 2>&1 &&
+    uv run --no-project --python 3.12 python3 -B -c "$minimum" >/dev/null 2>&1
+then
+    exec uv run --no-project --python 3.12 python3 -B "$entry" "$@"
+fi
+
+for python in /opt/homebrew/bin/python3 "$HOME/.local/bin/python3"; do
+    if [ -x "$python" ] && "$python" -B -c "$minimum" >/dev/null 2>&1
+    then
+        exec "$python" -B "$entry" "$@"
+    fi
+done
+
+if /usr/bin/xcode-select -p >/dev/null 2>&1 &&
+    /usr/bin/python3 -B -c "$minimum" >/dev/null 2>&1
+then
+    exec /usr/bin/python3 -B "$entry" "$@"
+fi
+
+printf '%s\n' 'bench requires Python 3.11 or newer. Install uv or Python in the Homebrew or user binary directory.' >&2
+exit 1

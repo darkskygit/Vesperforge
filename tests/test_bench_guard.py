@@ -22,6 +22,17 @@ class BenchGuardTest(unittest.TestCase):
         self.assertEqual(bench_guard.M5_ULTRA_MAX_PHYS_FOOTPRINT_GIB, 218.0)
         self.assertEqual(bench_guard.MAX_SWAP_DELTA_MIB, 0.0)
 
+    def test_swap_usage_parses_supported_units_and_rejects_malformed_fields(self) -> None:
+        for field, expected in (
+            ("512K", 0.5), ("0.125M", 0.125), ("1.50 G", 1536.0), ("1T", 1048576.0),
+        ):
+            with self.subTest(field=field):
+                output = f"total = 2.0T  used = {field}  free = 1.0T  (encrypted)"
+                self.assertEqual(bench_guard.parse_swap_used_mib(output), expected)
+        for field in ("", "1.X", "1B", "3.4.5M", "-1M", "1MB", "infG"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                bench_guard.parse_swap_used_mib(f"total = 2G  used = {field}  free = 1G")
+
     def test_decode_union_seconds_handles_empty_and_zero_length(self) -> None:
         self.assertEqual(bench_guard.decode_union_seconds([]), 0.0)
         self.assertEqual(bench_guard.decode_union_seconds([(2.0, 2.0), (5.0, 5.0)]), 0.0)
@@ -95,6 +106,56 @@ class BenchGuardTest(unittest.TestCase):
         failed = self.run_cell("raise SystemExit(3)")
         self.assertFalse(failed.ok)
         self.assertEqual((failed.returncode, failed.violations), (3, []))
+
+    def test_timeout_uses_monotonic_deadline_and_stops_the_cell(self) -> None:
+        with (
+            mock.patch.object(bench_guard.subprocess, "Popen") as popen,
+            mock.patch.object(bench_guard, "_stop_group") as stop,
+            mock.patch.object(bench_guard.time, "monotonic", side_effect=[0.0, 2.0]),
+        ):
+            process = popen.return_value
+            process.pid = 42
+            process.poll.return_value = None
+            process.returncode = -signal.SIGTERM
+            report = self.run_cell("pass", timeout_s=2)
+        self.assertEqual(report.violations, ["Cell exceeded its 2 s timeout"])
+        stop.assert_called_once_with(process, 5.0)
+        for timeout in (0, -1, math.inf, math.nan):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                self.run_cell("pass", timeout_s=timeout)
+
+    def test_process_guards_refuse_nonpositive_ids_without_signalling(self) -> None:
+        with mock.patch.object(os, "kill") as kill, mock.patch.object(os, "killpg") as killpg:
+            for pid in (0, -1):
+                with self.subTest(pid=pid):
+                    self.assertFalse(bench_guard.pid_alive(pid))
+                    with self.assertRaisesRegex(ValueError, "Invalid benchmark process group"):
+                        bench_guard._stop_group(mock.Mock(pid=pid), 0)
+            kill.assert_not_called()
+            killpg.assert_not_called()
+
+    def test_verify_plan_matches_nax_qmv_route_conflicts(self) -> None:
+        for incompatible in ("C_QWEN_WIDE_M4", "C_FLASH_WIDE_QMV", "W_HOT_HI6", "W_HOT_HI5", "W_HOT_HI4"):
+            with self.subTest(incompatible=incompatible):
+                ok, bits, reason = bench_guard._parse_verify_plan(
+                    f"C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA|{incompatible}",
+                )
+                self.assertFalse(ok)
+                self.assertIsNone(bits)
+                self.assertIn("combines NAX QMV", reason)
+        for plan, bits in (
+            ("C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA", 0x30_0000),
+            ("Plan(0x30_0000: C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA)", 0x30_0000),
+            ("0x10_0004", None),
+            ("C_VERIFY_NAX_SDPA|W_HOT_HI6", 0x20_1000),
+        ):
+            with self.subTest(plan=plan):
+                self.assertEqual(bench_guard._parse_verify_plan(plan)[:2], (bits is not None, bits))
+
+    def test_swap_uses_the_system_sysctl(self) -> None:
+        with mock.patch.object(bench_guard.subprocess, "run", return_value=mock.Mock(stdout="used = 2G")) as run:
+            self.assertEqual(bench_guard.swap_used_mib(), 2048.0)
+        self.assertEqual(run.call_args.args[0], ["/usr/sbin/sysctl", "-n", "vm.swapusage"])
 
     def test_watchdog_stops_a_running_cell_at_the_first_violation(self) -> None:
         def sequence(values):

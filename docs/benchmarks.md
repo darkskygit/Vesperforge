@@ -66,10 +66,17 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    GPUs, and `C_VERIFY_NAX_SDPA` Metal 4 NAX 4-SG Split-D `BF16` decode SDPA
    on `Qwen3.8-27B` verifies against the `FP32` reference within tolerance for
    one to four greedy streams on NAX GPUs.
-4. **Real multi-turn sessions:** Text prompts come from long multi-turn
-   engineering sessions. The `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`,
-   `Qwen3.8-27B`, M5 Pro `Qwen4-35B-A3B` and M5 Max `Qwen4-35B-A3B` GGUF
-   sweeps cut prompts at natural conversation boundaries.
+4. **Prompt sources:** On M5 Pro, input lengths inferred from Vesperforge
+   timings fit public code-review prompts for the v0.0.24 `Qwen4-35B-A3B`
+   SafeTensors and GGUF points and the `Qwen3.8-27B` SafeTensors sweep.
+   The original prompts are unconfirmed. Prompt sources for the older short
+   `Qwen4-35B-A3B` points and `Qwen3.8-27B` GGUF points are unknown.
+   On M5 Max, Vesperforge's `Qwen3.8-27B` timings fit fixed lengths.
+   The prompt source is unknown.
+
+   On M5 Ultra, the `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash` and
+   `Qwen3.8-27B` sweeps cut prompts at natural conversation boundaries,
+   as did the v0.0.8 Vesperforge `Qwen4-35B-A3B` GGUF sweep on M5 Max.
 
    On M5 Ultra, the Vesperforge v0.0.35 SafeTensors `Qwen4-35B-A3B` sweep uses
    natural conversation boundaries from `8K` to `512K` and retains
@@ -549,9 +556,121 @@ Diffusers compact VAE (249 MB). Against
 and 0.9830 to 0.9971 SSIM at 1024×1024. The seed 42 prompt below measured
 42.95 dB and 40.05 dB at those sizes.
 
+## Refresh published benchmarks
+
+The site build reads `benchmarks/catalog.json` and `benchmarks/results/<machine>/<model>.json`.
+The catalog defines the hardware, public checkpoint labels, model IDs, series and eligible cells.
+Ingest updates the result JSON. With `--sync-docs` it also updates the generated blocks in
+`README.md` and this guide. Commit the result JSON, generated Markdown and any refreshed link preview.
+Receipts contain public IDs, metrics and evidence such as release and binary hashes, measurement time and
+guard results. Transfer the receipt JSON for ingest. Keep weights, fixtures, raw logs, release and quantization
+caches, and generated sample images out of Git. Use public checkpoint labels and keep private paths,
+hostnames, credentials and prompts out of receipts and published data.
+
+From the repository root on a supported, idle Mac, set `release` to the official tag to measure.
+The examples assume a public checkpoint and prepared fixtures alongside the checkout. Omit
+`--cells` to run the whole curve. Use `run --dry-run` with the same arguments to list the selected cells.
+
+```sh
+release=v0.0.35
+tools/bench preflight
+tools/bench run --release "$release" --model qwen4 \
+  --model-path ../weights/qwen4 --fixtures-dir ../fixtures/qwen4 \
+  --out ../qwen4-receipt.json --ingest-repo . --sync-docs
+```
+
+On a measurement Mac without Xcode Command Line Tools or Node, use `uv` with Python 3.12
+or an installed Python 3.11 or newer. The official archive supplies the runtime and Metal library.
+Run the same command through `--out`.
+
+```sh
+release=v0.0.35
+tools/bench preflight
+tools/bench run --release "$release" --model qwen4 \
+  --model-path ../weights/qwen4 --fixtures-dir ../fixtures/qwen4 \
+  --out ../qwen4-receipt.json
+```
+
+Copy `qwen4-receipt.json` alongside the checkout with Node and ingest it there.
+
+```sh
+tools/bench ingest ../qwen4-receipt.json --sync-docs
+```
+
+Use `tools/bench fetch-release --release "$release"` to download and verify the archive once.
+Pass its printed `cache_dir` as `run --release-cache <dir>`. To run offline, copy that directory to
+the measurement Mac first. The runner rechecks the archive and checksum and unpacks into its own
+working directory. Pass `--expected-tar-sha256` to pin a known archive digest.
+
+### Fixtures and measurement
+
+- For text, put exactly `W` measured JSONL rows in `<stop>/w<W>.jsonl` inside the fixture directory
+  (for example, `8K/w4.jsonl`). If that file is absent, the runner reads the first `W` measured rows
+  from `<stop>.jsonl`. Each row supplies one distinct `prompt` or `prompt_ids`. The runner skips
+  rows marked `warmup: true` and adds its own warm-ups. For multi-turn inputs, cut prompts at natural
+  turn boundaries near the target. Use actual input token counts for throughput.
+- Official text runs use `--precision auto`, ignore EOS and require exactly 128 output tokens per measured
+  request. Timings exclude warm-up and use the [metric definitions](#metric-definitions) above.
+  For `--series vf_gguf`, pass a GGUF file or a directory containing one. The runner warms up conversion
+  before measuring.
+- For each successful text cell, the receipt puts `inputTokens` and `outputTokens` beside `metrics`.
+  Each array holds one positive integer per stream in submission order, taken from the CLI's actual counts.
+  Use fixture targets to prepare requests and CLI counts to record them. Ingest stores the arrays in
+  `measured` provenance, which the site projection omits. History marked `legacy_imported` keeps its
+  original evidence. Image and stopped cells omit token counts.
+- The catalog's top-level `promptTokenRanges` gives an inclusive `[min, max]` per text stop.
+  A panel can set `fixedInputTokens` to require an exact count at selected stops for `vf`.
+  GGUF retokenizes the input and uses the shared ranges. These rules catch requests in the wrong stop.
+  The checkpoint defines the engine's context limit, and distinct prompts can meet the same count rule.
+- For images, put the prompt in `prompt.txt`, pass the model ID and weights, and select resolutions with
+  `--cells` (for example, `--model moss --cells 1:1024x1024`). The image adapter sets seed 42 and the
+  model's schedule. It records seconds per image and peak physical memory, then removes each sample image.
+- Runs use the official release with a clean engine environment. The guard requires zero host swap growth
+  and peak physical memory within the catalog limit. Preflight checks host load and competing processes.
+  During measurement, the runner pauses and restores an idle oMLX launch agent it can identify. A
+  single standalone listener may stay online if it has no active or queued requests, models loaded
+  or loading, or model memory in use. The runner checks it before and after each cell using read-only
+  health and status requests. A listener change, restart or request activity stops the run before the
+  cell is saved. Use `--omlx-url` with a loopback health URL to select the endpoint if needed.
+
+### Resume and publish
+
+The runner saves each successful cell to the receipt. After an interruption or guard failure, pass the same
+inputs and `--out` to skip saved cells. Use a fresh output for changed inputs. `--overwrite` reruns the
+selected cells and replaces the receipt when the first cell succeeds. Ingest can take a receipt with a subset of cells.
+For a failed same-machine run, `--allow-partial-ingest` opts in to importing cells already saved.
+
+Ingest skips identical evidence and rejects older releases or conflicting measurements for the same release.
+Review the stored cell before replacing it. For an intentional single-cell replacement use
+`ingest --expected-prev <cellDigest>`. Use `--force` only for an intentional downgrade or conflict override.
+An invalid batch fails before any result is written. If ingest fails after measurement, keep the receipt and
+retry ingest. If generated Markdown falls out of sync, run `tools/bench sync-docs`.
+
+After ingest, regenerate the link preview with Chrome available and check the site from the same checkout.
+
+```sh
+(cd site && npm ci && npm run og && npm run build && npm test && npm run check)
+tools/bench verify --release "$release" --machine m5-ultra --model qwen4 --series vf
+tools/bench status --release "$release" --machine m5-ultra --model qwen4 --series vf
+```
+
+Use the IDs for the run you are checking. Both commands validate all result files, generated Markdown and
+the OG PNG stamp before reporting release gaps for the selected scope. `status` exits nonzero if an eligible
+cell is missing or uses a different release. `verify` reports gaps and exits nonzero if validation fails.
+Omit the scope flags to report the whole matrix. Add `--online` to check recorded versions against published tags.
+After deployment, verify the refreshed values and version in the matching machine and model panel on
+[vesperforge.dev](https://vesperforge.dev/) and check the live link preview if its figures changed.
+
 ## Reproduction commands
 
-Build release binaries from source (or install via Homebrew):
+To ingest and verify an existing receipt directly with Node, use these commands from the repository root.
+
+```sh
+node benchmarks/ingest.mjs ../qwen4-receipt.json --sync-docs
+node benchmarks/verify.mjs
+```
+
+The examples below run individual binaries. Build them from source or install via Homebrew.
 
 ```sh
 export MLX_ROOT=/path/to/mlx
@@ -638,11 +757,10 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 Fast-prefill models (`Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`) are measured
 across all common context sizes (`8K`, `32K`, `64K`, `128K`, `256K`, `512K`,
-`1M`) at both `W=1` and `W=4` on real multi-turn engineering sessions. Slower
+`1M`) at both `W=1` and `W=4`. Slower
 prefill models (`GLM-5.3-Flash`, `DeepSeek-V4.1-Flash` and `Qwen3.8-27B`) are
 measured across `8K`, `32K`, `64K`, `128K` and `200K` at both `W=1` and `W=4`.
-The prompt rules above specify which sweeps use natural conversation
-boundaries nearest each target depth and which use fixed token lengths.
+The prompt rules above describe each sweep's prompt source and cuts.
 Receipts record exact input token counts. Every curve is available at
 [`vesperforge.dev`](https://vesperforge.dev/).
 

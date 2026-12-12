@@ -160,17 +160,12 @@ Run the narrowest check that proves or falsifies a change before escalating to f
 
 ## Numbers and the site
 
-- `benchmarks/` holds the benchmark data. Ingest release receipts with
-  `node benchmarks/ingest.mjs <receipt.json> --sync-docs` so README and the benchmark guide update with the site.
-- Publish only numbers from release binaries with default flags (`--precision auto`) and no environment overrides.
-  Give absolute values. Keep rows that did not improve.
-- After a change to benchmark data or `site/src/brand.js`, run `node benchmarks/verify.mjs` after these site checks:
-
-  ```sh
-  cd site && npm ci && npm run og && npm run build && npm test && npm run check
-  ```
-
-  `site/public/og.png` carries the figures it was drawn from. `npm run check` fails when they differ from the data.
+- `benchmarks/catalog.json` and `benchmarks/results/` hold the benchmark data. Use `tools/bench` to measure
+  release binaries and ingest receipts with `--sync-docs`. Follow the [release benchmark workflow](docs/benchmarks.md#refresh-published-benchmarks).
+- Publish absolute values from official release binaries with default precision and no engine environment overrides.
+  Keep rows that did not improve. Keep fixtures, weights and logs outside Git.
+- After a benchmark data or brand change, regenerate the link preview, build and check the site, and verify
+  the benchmark data before deployment. Check the deployed page and preview against the refreshed data.
 - For visual changes in `site/`, attach before-and-after screenshots to the pull request, plus a short video for motion
   or timing changes. Never commit pull-request-only assets.
 

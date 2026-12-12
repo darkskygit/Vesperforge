@@ -162,15 +162,21 @@ class GuardReport:
         return self.returncode == 0 and not self.violations
 
 
+def parse_swap_used_mib(text: str) -> float:
+    """Convert the used field of macOS vm.swapusage to MiB."""
+    match = re.search(r"\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT])(?=\s|$)", text)
+    if match is None:
+        raise ValueError("Invalid vm.swapusage used field")
+    value, unit = match.groups()
+    return _require_finite("swap usage in MiB", float(value) * 1024 ** ("KMGT".index(unit) - 1))
+
+
 def swap_used_mib() -> float:
     """Return the host swap in use from `vm.swapusage`."""
     text = subprocess.run(
-        ["/usr/sbin/sysctl", "-n", "vm.swapusage"], check=True, capture_output=True, text=True
+        ["/usr/sbin/sysctl", "-n", "vm.swapusage"], check=True, capture_output=True, text=True, timeout=5
     ).stdout
-    match = re.search(r"used = ([0-9.]+)M", text)
-    if match is None:
-        raise ValueError(f"unexpected vm.swapusage output {text!r}")
-    return float(match.group(1))
+    return parse_swap_used_mib(text)
 
 
 def _libproc() -> ctypes.CDLL:
@@ -204,6 +210,8 @@ def pid_rusage(pid: int) -> tuple[int, int] | None:
 
 def pid_alive(pid: int) -> bool:
     """Return whether a process with this pid still exists."""
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -236,6 +244,8 @@ def group_phys_footprint_gib(pgid: int) -> float | None:
 
 
 def _stop_group(process: subprocess.Popen[Any], grace_s: float) -> None:
+    if process.pid <= 0:
+        raise ValueError("Invalid benchmark process group")
     for stop in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(process.pid, stop)
@@ -255,6 +265,7 @@ def run_guarded(
     *,
     max_phys_footprint_gib: float = M5_ULTRA_MAX_PHYS_FOOTPRINT_GIB,
     max_swap_delta_mib: float = MAX_SWAP_DELTA_MIB,
+    timeout_s: float | None = None,
     interval_s: float = WATCH_INTERVAL_S,
     term_grace_s: float = WATCH_TERM_GRACE_S,
     orphan_grace_s: float = WATCH_ORPHAN_GRACE_S,
@@ -270,6 +281,9 @@ def run_guarded(
     Pass files for `stdout` and `stderr`, because nothing drains a pipe while the cell runs.
     A live process whose footprint cannot be read also counts as a violation.
     """
+    if timeout_s is not None and _require_finite("timeout_s", timeout_s) <= 0:
+        raise ValueError("timeout_s must be positive")
+    deadline = time.monotonic() + timeout_s if timeout_s is not None else math.inf
     swap_before = sample_swap()
     process = subprocess.Popen(list(command), start_new_session=True, **popen_kwargs)
     peak = 0.0
@@ -297,9 +311,11 @@ def run_guarded(
                 violations.append(
                     f"process group members outlived the leader by more than {orphan_grace_s:.2f} s"
                 )
+            if live and time.monotonic() >= deadline:
+                violations.append(f"Cell exceeded its {timeout_s} s timeout")
             if violations or not live:
                 break
-            time.sleep(interval_s)
+            time.sleep(min(interval_s, max(0.0, deadline - time.monotonic())))
     finally:
         if process.poll() is None or group_alive(process.pid):
             _stop_group(process, term_grace_s)
@@ -336,6 +352,8 @@ KNOWN_PLAN_BITS: dict[str, int] = {
     "W_HOT_HI6": 1 << 12,
     "W_HOT_HI4": 1 << 13,
     "W_HOT_HI5": 1 << 14,
+    "C_VERIFY_NAX_QMV": 1 << 20,
+    "C_VERIFY_NAX_SDPA": 1 << 21,
     "FAST_MOSS_NEWTON_SKIP": 1 << 24,
 }
 KNOWN_PLAN_MASK: int = sum(KNOWN_PLAN_BITS.values())
@@ -1328,6 +1346,10 @@ def _parse_verify_plan(value: Any) -> tuple[bool, int | None, str | None]:
         return (False, None, f"verify_plan {value!r} has unknown bits {unknown:#x}")
     if bin(bits & W_HOT_PLAN_MASK).count("1") > 1:
         return (False, None, f"verify_plan {value!r} selects multiple W_HOT_HI* overlays")
+    nax_qmv = KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV"]
+    incompatible = KNOWN_PLAN_BITS["C_QWEN_WIDE_M4"] | KNOWN_PLAN_BITS["C_FLASH_WIDE_QMV"] | W_HOT_PLAN_MASK
+    if bits & nax_qmv and bits & incompatible:
+        return (False, None, f"verify_plan {value!r} combines NAX QMV with wide QMV or hot weight overlays")
     return (True, bits, None)
 
 

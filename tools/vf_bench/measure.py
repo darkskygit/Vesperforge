@@ -1,0 +1,392 @@
+"""Build release commands and read their measured metrics."""
+
+from dataclasses import dataclass
+import json
+import math
+import os
+import re
+import tempfile
+import time
+
+from tools import bench_guard
+from tools.vf_bench.release import clean_env
+
+
+@dataclass(frozen=True)
+class ImageProfile:
+    model: str
+    steps: int
+    flags: tuple[str, ...] = ()
+    use_cli_schedule: bool = False
+
+
+IMAGES = {
+    "moss": ImageProfile("moss-image", 50, ("--cfg", "3.0", "--shift", "5.0", "--precision", "auto")),
+    "anima-turbo": ImageProfile("anima", 10, ("--cfg", "1.0", "--shift", "3.0")),
+    "anima-base": ImageProfile("anima", 30, ("--cfg", "4.0", "--shift", "3.0")),
+    "minimax-h3-image": ImageProfile("minimax-h3-image", 6, use_cli_schedule=True),
+    "krea2": ImageProfile("krea2", 8, ("--cfg", "1.0", "--variant", "turbo")),
+}
+TEXT_FLAGS = ("--precision", "auto")
+IMAGE_FLAGS = ("--seed", "42")
+IMAGE_SCHEDULE_FLAGS = ("--sampler", "euler")
+OFFICIAL_OUTPUT_TOKENS = 128
+WARMUP_TOKENS = {1: 16, 4: 4}
+WARMUP_PROMPT = "Reply with a short greeting."
+TEXT_TIMEOUT = 7200
+IMAGE_TIMEOUT = 1200
+
+
+@dataclass(frozen=True)
+class Cell:
+    streams: int
+    stop: str
+
+    @property
+    def name(self):
+        return f"{self.streams}:{self.stop}"
+
+
+def cell_plan(panel, series):
+    stops = panel["stops"]
+    targets = panel["streamTargets"] if series == "vf" else (panel.get("seriesTargets") or {}).get(series)
+    explicit = ((panel.get("seriesStops") or {}).get(series) or {})
+    cells = []
+    # Match benchmarks/view.mjs seriesStops, including empty overrides and missing targets.
+    for width in (1, 4):
+        key = str(width)
+        selected = explicit.get(key)
+        if selected is None:
+            upper = targets.get(key) if targets is not None else None
+            selected = stops[:stops.index(upper) + 1] if upper in stops else []
+        cells.extend(Cell(width, stop) for stop in selected)
+    return cells
+
+
+def select_cells(plan, selection):
+    if selection is not None:
+        names = [item.strip().replace("x", "×") for item in selection.split(",")]
+        by_name = {cell.name: cell for cell in plan}
+        if len(set(names)) != len(names) or any(name not in by_name for name in names):
+            raise ValueError("Choose unique catalog cells in WIDTH:STOP format, separated by commas")
+        plan = [by_name[name] for name in names]
+    if not plan:
+        raise ValueError("The benchmark plan is empty for this model and series")
+    return plan
+
+
+def text_token_ranges(catalog, panel, series, plan):
+    ranges = catalog.get("promptTokenRanges")
+    fixed = panel.get("fixedInputTokens", {}) if series == "vf" else {}
+    if not isinstance(ranges, dict) or not isinstance(fixed, dict):
+        raise ValueError("Catalog text benchmarks need valid prompt token ranges")
+    effective = {}
+    for stop in dict.fromkeys(cell.stop for cell in plan):
+        bounds = ranges.get(stop)
+        if (not isinstance(bounds, list) or len(bounds) != 2
+                or any(type(count) is not int or count < 1 for count in bounds)
+                or bounds[0] > bounds[1]):
+            raise ValueError(f"Catalog needs a valid prompt token range for {stop}")
+        if stop in fixed:
+            count = fixed[stop]
+            if type(count) is not int or count < 1:
+                raise ValueError(f"Catalog has an invalid fixed input token count for {stop}")
+            bounds = [count, count]
+        effective[stop] = tuple(bounds)
+    return effective
+
+
+def check_input_tokens(count, bounds, request):
+    lower, upper = bounds
+    if type(count) is not int or not lower <= count <= upper:
+        actual = count if type(count) is int else "invalid"
+        expected = str(lower) if lower == upper else f"{lower} to {upper}"
+        raise ValueError(f"Request {request} has {actual} input tokens. Expected {expected}")
+
+
+def request_rows(fixtures, cell, max_tokens, input_range):
+    path = fixtures / cell.stop / f"w{cell.streams}.jsonl"
+    try:
+        source = path.open(encoding="utf-8")
+        exact = True
+    except FileNotFoundError:
+        path = fixtures / f"{cell.stop}.jsonl"
+        source = path.open(encoding="utf-8")
+        exact = False
+    with source:
+        rows = []
+        for line in source:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if isinstance(row, dict) and row.get("warmup") is True:
+                continue
+            rows.append(row)
+    if len(rows) < cell.streams or exact and len(rows) != cell.streams:
+        raise ValueError(f"Cell {cell.name} needs {cell.streams} measured fixture rows in {path}")
+    rows = rows[:cell.streams]
+    # Matching greedy lanes finish the warm-up batch together before measured admission.
+    warmups = [
+        {"id": f"warmup-{index}", "warmup": True, "max_tokens": WARMUP_TOKENS[cell.streams],
+         "prompt": WARMUP_PROMPT, "ignore_eos": True}
+        for index in range(cell.streams)
+    ]
+    requests = []
+    prompts = set()
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or ("prompt" in row) == ("prompt_ids" in row):
+            raise ValueError("Each fixture row must provide one prompt or prompt_ids")
+        if "prompt" in row:
+            prompt = row["prompt"]
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("Fixture prompt must contain text")
+            identity = prompt.strip()
+            field = "prompt"
+        else:
+            prompt = row["prompt_ids"]
+            if not isinstance(prompt, list) or not prompt or not all(
+                type(token) is int and 0 <= token < 2**32 for token in prompt
+            ):
+                raise ValueError("Fixture prompt_ids must contain unsigned token IDs")
+            check_input_tokens(len(prompt), input_range, f"{cell.name} measured-{index}")
+            identity = tuple(prompt)
+            field = "prompt_ids"
+        if identity in prompts:
+            raise ValueError("Measured prompts must be distinct")
+        prompts.add(identity)
+        requests.append({
+            "id": f"measured-{index}", field: prompt,
+            "max_tokens": max_tokens, "ignore_eos": True,
+        })
+    return warmups + requests
+
+
+def positive(value):
+    return type(value) in (float, int) and math.isfinite(value) and value > 0
+
+
+def nonnegative(value):
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def text_output(output, requests):
+    expected = {row["id"]: row.get("warmup", False) for row in requests}
+    rows = {}
+    summary = None
+    for line in output:
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict) or summary is not None:
+            raise ValueError("Text CLI returned malformed JSONL or data after its summary")
+        if record.get("type") == "summary":
+            summary = record
+        elif record.get("type") == "request":
+            identifier = record.get("id")
+            if (not isinstance(identifier, str) or identifier not in expected or identifier in rows
+                    or record.get("warmup", False) is not expected[identifier]
+                    or record.get("status") != "completed"):
+                raise ValueError("Text CLI returned a failed or unexpected request")
+            rows[identifier] = record
+        else:
+            raise ValueError("Text CLI returned an unexpected JSONL record")
+    if (summary is None or type(summary.get("failed")) is not int or summary["failed"] != 0
+            or type(summary.get("completed")) is not int or summary["completed"] != len(expected)
+            or set(rows) != set(expected)):
+        raise ValueError("Text CLI did not report a complete successful batch")
+    return summary, [rows[identifier] for identifier, warmup in expected.items() if not warmup]
+
+
+def text_result(summary, rows, memory, max_tokens):
+    admission, first, last, inputs, outputs = [], [], [], [], []
+    for row in rows:
+        times = [row.get(name) for name in ("admitted_s", "first_token_s", "last_token_s")]
+        n_in, n_out = row.get("input_tokens"), row.get("output_tokens")
+        if (not all(map(nonnegative, times)) or not times[0] <= times[1] < times[2]
+                or type(n_in) is not int or n_in < 1):
+            raise ValueError("Text CLI returned invalid timed request metrics")
+        if type(n_out) is not int or n_out != max_tokens:
+            actual = n_out if type(n_out) is int else "invalid"
+            raise ValueError(f"Timed request {row['id']} generated {actual} of {max_tokens} required tokens")
+        entered, started, ended = times
+        admission.append(entered)
+        first.append(started)
+        last.append(ended)
+        inputs.append(n_in)
+        outputs.append(n_out)
+    t0 = min(admission)
+    return {
+        "metrics": {
+            "prefill": bench_guard.prefill_tok_s(sum(inputs), t0, max(first)),
+            "decode": bench_guard.decode_union_tok_s(sum(count - 1 for count in outputs), zip(first, last)),
+            "memory": memory,
+            "tg_active": summary.get("timed_native_tg_active"),
+            "e2e": max(last) - t0,
+            "ttft_min": min(first) - t0,
+            "ttft_max": max(first) - t0,
+        },
+        "inputTokens": inputs,
+        "outputTokens": outputs,
+    }
+
+
+def image_metrics(record, cell, profile, output, memory, series):
+    width, height = map(int, cell.stop.split("×"))
+    if (not isinstance(record, dict)
+            or (record.get("model"), record.get("width"), record.get("height"), record.get("steps"))
+            != (profile.model, width, height, profile.steps)):
+        raise ValueError("Image CLI receipt does not match the planned model, size and steps")
+    if profile.model == "krea2":
+        quantized = record.get("quantized_dit_layers")
+        if (type(quantized) is not int or quantized < 0
+                or (quantized > 0) != (series == "vf")):
+            raise ValueError("Krea 2 weights do not match the planned benchmark series")
+    with output.open("rb") as png:
+        if png.read(8) != b"\x89PNG\r\n\x1a\n" or not png.read(1):
+            raise ValueError("Image CLI did not produce a nonempty PNG")
+    return {"seconds": record.get("seconds"), "memory": memory}
+
+
+def guard_measurement(report, internal, cap, *, require_swap=False):
+    default_swap = None if require_swap else 0
+    internal_swap = internal.get("swap_increase_bytes", default_swap)
+    internal_peak = internal.get("physical_peak_bytes", 0)
+    if (type(internal_swap) is not int or internal_swap < 0 or
+            type(internal_peak) is not int or internal_peak < 0):
+        raise ValueError("CLI returned invalid internal memory counters")
+    if not nonnegative(report.peak_phys_footprint_gib) or not math.isfinite(report.swap_delta_mib):
+        raise ValueError("Host returned invalid memory counters")
+    memory = max(report.peak_phys_footprint_gib, internal_peak / 2**30)
+    swap = max(report.swap_delta_mib, internal_swap / 2**20)
+    if not bench_guard.check_memory_guard(memory, swap, max_phys_footprint_gib=cap)[0]:
+        raise RuntimeError("Cell violated its memory or swap guard")
+    if memory <= 0:
+        raise RuntimeError("Cell has no recorded physical footprint")
+    return memory
+
+
+TEXT_ERROR_REASONS = frozenset({
+    "context_limit", "decode", "detokenize", "grammar", "invalid_or_duplicate_request",
+    "invalid_request", "mtp", "non_finite", "output_grammar", "output_schema", "precision_plan",
+    "prefill", "prompt_render", "prompt_tokens", "request_json", "rewind", "sampling", "tools",
+})
+CONTEXT_LIMIT = re.compile(r"(?:exceeds --context-length \(|context length must be within 1\.\.=)([0-9]{1,12})(?![0-9])")
+
+
+def text_failure_details(stdout, requests):
+    known = {request["id"] for request in requests}
+    details = []
+    for line in stdout:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "request" or row.get("status") != "error":
+            continue
+        identifier = row.get("id")
+        if not isinstance(identifier, str) or identifier not in known:
+            identifier = "unknown"
+        reason = row.get("stop_reason")
+        if not isinstance(reason, str) or reason not in TEXT_ERROR_REASONS:
+            reason = "unknown"
+        diagnostic = f"Request {identifier} failed with {reason}"
+        detail = row.get("error_detail")
+        if reason == "context_limit" and isinstance(detail, str):
+            limit = CONTEXT_LIMIT.search(detail)
+            if limit:
+                diagnostic += f". Context limit {limit[1]} tokens"
+        details.append(diagnostic)
+    return details
+
+
+def run_guarded_output(command, scratch, lock_fd, cap, timeout, parse, *, diagnose=None):
+    log = scratch / "stderr.log"
+    with (
+        tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace", dir=scratch) as stdout,
+        log.open("w+b") as stderr,
+    ):
+        try:
+            started = time.monotonic()
+            report = bench_guard.run_guarded(
+                command, max_phys_footprint_gib=cap, timeout_s=timeout, stdout=stdout,
+                stderr=stderr, env=clean_env(), pass_fds=(lock_fd,),
+            )
+            wall = time.monotonic() - started
+            if report.violations:
+                raise RuntimeError("Benchmark guard stopped the cell. " + ". ".join(report.violations))
+            if report.returncode:
+                raise RuntimeError(f"Benchmark CLI exited with code {report.returncode}")
+            stdout.seek(0)
+            return wall, parse(stdout, report)
+        except (OSError, RuntimeError, ValueError) as error:
+            offset = max(0, stderr.seek(0, os.SEEK_END) - 4096)
+            stderr.seek(offset)
+            lines = [line for line in stderr.read().decode("utf-8", errors="replace").splitlines() if line.strip()]
+            tail = lines[-5:]
+            if diagnose is not None:
+                stdout.seek(0)
+                details = diagnose(stdout)
+                if details:
+                    stderr.seek(0, os.SEEK_END)
+                    stderr.write(("\n" + "\n".join(details) + "\n").encode("utf-8"))
+                    tail += details
+            message = "\n".join([str(error), f"Benchmark stderr is in {log}", *tail])
+            raise RuntimeError(message) from error
+
+
+def measure_text(binary, model, requests, scratch, lock_fd, cap, max_tokens, quant_cache, *, warm_only=False):
+    request_file = scratch / "requests.jsonl"
+    request_file.write_text("".join(json.dumps(row) + "\n" for row in requests), encoding="utf-8")
+    width = 1 if warm_only else len(requests) // 2
+    command = [
+        str(binary), "--model", str(model), "--requests", str(request_file),
+        "--streams", str(width), *TEXT_FLAGS,
+    ]
+    if quant_cache is not None:
+        command.extend(("--quant-cache", str(quant_cache)))
+
+    def parse(output, report):
+        summary, rows = text_output(output, requests)
+        memory = guard_measurement(report, summary, cap, require_swap=True)
+        if warm_only:
+            if type(rows[0].get("output_tokens")) is not int or rows[0]["output_tokens"] != 1:
+                raise ValueError("GGUF warm-up did not generate one token")
+            return None
+        return text_result(summary, rows, memory, max_tokens)
+
+    try:
+        wall, result = run_guarded_output(
+            command, scratch, lock_fd, cap, TEXT_TIMEOUT, parse,
+            diagnose=lambda stdout: text_failure_details(stdout, requests),
+        )
+        return result, wall
+    finally:
+        request_file.unlink(missing_ok=True)
+
+
+def measure_image(binary, model, profile, cell, prompt, scratch, lock_fd, cap, *, series):
+    image_path = scratch / "image.png"
+    prompt_file = scratch / "prompt.txt"
+    prompt_file.write_text(prompt, encoding="utf-8")
+    width, height = cell.stop.split("×")
+    command = [
+        str(binary), "--model", str(model), "--prompt-file", str(prompt_file),
+        "--output", str(image_path), "--width", width, "--height", height,
+        *profile.flags, *IMAGE_FLAGS,
+    ]
+    if not profile.use_cli_schedule:
+        command.extend(("--steps", str(profile.steps), *IMAGE_SCHEDULE_FLAGS))
+
+    def parse(output, report):
+        record = json.load(output)
+        if not isinstance(record, dict):
+            raise ValueError("Image CLI returned an invalid receipt")
+        memory = guard_measurement(report, record, cap)
+        return image_metrics(record, cell, profile, image_path, memory, series)
+
+    try:
+        wall, metrics = run_guarded_output(command, scratch, lock_fd, cap, IMAGE_TIMEOUT, parse)
+        return metrics, wall
+    finally:
+        image_path.unlink(missing_ok=True)
+        prompt_file.unlink(missing_ok=True)
