@@ -198,6 +198,8 @@ Array packed_situ_width(const Array& packed, int ffn) {
     return situ(interval(packed, 0, ffn), interval(packed, ffn, 2 * ffn));
 }
 
+} // namespace
+
 Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, DenoiseStats* stats) {
     const auto dtype = packed.dtype();
     if (stats) {
@@ -214,12 +216,18 @@ Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& 
                 std::fprintf(stderr, "moss_route compiled_situ=float32_math\n");
             }
             return mx::compile(+[](const std::vector<Array>& inputs) {
-                const auto dtype = inputs[0].dtype();
-                return std::vector<Array>{mx::astype(
-                    packed_situ_width(mx::astype(inputs[0], mx::float32), stock_ffn), dtype)};
+                const auto& first = inputs[0];
+                const auto x = mx::astype(first, mx::float32);
+                const auto activated = inputs.size() == 2
+                    ? situ(x, mx::astype(inputs[1], mx::float32))
+                    : packed_situ_width(x, stock_ffn);
+                return std::vector<Array>{mx::astype(activated, first.dtype())};
             });
         }();
-        auto output = compiled({packed})[0];
+        // Slice BF16 first so the compiled activation casts the two views as it reads them.
+        auto output = dtype == mx::bfloat16
+            ? compiled({interval(packed, 0, stock_ffn), interval(packed, stock_ffn, 2 * stock_ffn)})[0]
+            : compiled({packed})[0];
         if (stats && output.has_primitive()
             && dynamic_cast<const mx::Compiled*>(&output.primitive())
             && output.primitive().stream().device == mx::Device::gpu) {
@@ -233,6 +241,8 @@ Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& 
     const Array activated = packed_situ_width(x32, cfg.ffn);
     return options.bf16_trunk ? mx::astype(activated, mx::bfloat16) : mx::astype(activated, dtype);
 }
+
+namespace {
 
 Array detach_gain(const Weights& w, const Array& x, const std::string& name,
                   const Array& shift, const Array& scale, const DenoiseOptions& options) {

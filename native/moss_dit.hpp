@@ -126,6 +126,8 @@ bool advance_dit_blocks(
     std::vector<Array>* proj_status_flags = nullptr,
     std::vector<Array>* sdpa_ok_flags = nullptr);
 
+Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, DenoiseStats* stats);
+
 std::pair<Array, Array> qk_norm_rope_fused(
     const Array& qkv,
     const Array& q_norm_weight,

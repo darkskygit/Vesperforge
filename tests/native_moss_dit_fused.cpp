@@ -8,8 +8,11 @@
 
 #include "moss_dit.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -25,18 +28,19 @@ bool assert_bitwise_equal(const char* label, const Array& actual, const Array& e
         std::fprintf(stderr, "FAIL %s: shape/dtype mismatch\n", label);
         return false;
     }
-    const auto a = mx::contiguous(mx::astype(actual, mx::float32));
-    const auto e = mx::contiguous(mx::astype(expected, mx::float32));
+    const auto a = mx::contiguous(actual);
+    const auto e = mx::contiguous(expected);
     mx::eval(a, e);
-    const uint32_t* ap = reinterpret_cast<const uint32_t*>(a.data<float>());
-    const uint32_t* ep = reinterpret_cast<const uint32_t*>(e.data<float>());
+    mx::synchronize();
+    const auto* ap = a.data<unsigned char>();
+    const auto* ep = e.data<unsigned char>();
     const size_t n = a.size();
+    const size_t bytes = a.itemsize();
     size_t diffs = 0;
     for (size_t i = 0; i < n; ++i) {
-        if (ap[i] != ep[i]) {
+        if (std::memcmp(ap + i * bytes, ep + i * bytes, bytes) != 0) {
             if (diffs == 0) {
-                std::fprintf(stderr, "FAIL %s: first bit diff at %zu got=0x%08x want=0x%08x\n",
-                             label, i, ap[i], ep[i]);
+                std::fprintf(stderr, "FAIL %s: first bit diff at %zu\n", label, i);
             }
             ++diffs;
         }
@@ -46,6 +50,95 @@ bool assert_bitwise_equal(const char* label, const Array& actual, const Array& e
         return false;
     }
     std::printf("%s: 0-ULP bitwise exact (%zu elements)\n", label, n);
+    return true;
+}
+
+Array packed_situ_reference(const Array& packed, int ffn) {
+    const auto f32 = mx::astype(packed, mx::float32);
+    const int n = packed.shape(0);
+    const auto x = mx::slice(f32, {0, 0}, {n, ffn});
+    const auto gate = mx::slice(f32, {0, ffn}, {n, 2 * ffn});
+    return mx::astype(
+        (4.0f * mx::tanh(gate / 4.0f) * mx::sigmoid(gate)) * (25.0f * mx::tanh(x / 25.0f)),
+        packed.dtype());
+}
+
+Array situ_edge_input(int ffn) {
+    constexpr std::array<uint16_t, 22> bits{
+        0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x807f, 0x0080, 0x8080,
+        0x3f7f, 0xbf7f, 0x4080, 0xc080, 0x41c8, 0xc1c8, 0x42b0, 0xc2b0,
+        0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x7fc1, 0xffc1,
+    };
+    std::vector<uint16_t> packed(4 * ffn);
+    for (size_t i = 0; i < bits.size(); ++i) {
+        for (size_t j = 0; j < bits.size(); ++j) {
+            const size_t col = i * bits.size() + j;
+            packed[col] = bits[i];
+            packed[ffn + col] = bits[j];
+            packed[2 * ffn + col] = bits[j];
+            packed[3 * ffn + col] = bits[i];
+        }
+    }
+    return mx::view(Array(packed.begin(), {2, 2 * ffn}, mx::uint16), mx::bfloat16);
+}
+
+bool test_compiled_situ_parity() {
+    constexpr int stock_ffn = 8192;
+    constexpr int rows = 7;
+    const auto source = mx::random::normal(
+        {rows, 2 * stock_ffn + 2}, mx::bfloat16, mx::random::key(5400));
+    const auto strided = mx::slice(source, {0, 1}, {rows, 2 * stock_ffn + 1});
+    const auto packed = mx::contiguous(strided);
+    const auto fp32 = mx::astype(packed, mx::float32);
+    const auto edges = situ_edge_input(stock_ffn);
+    mx::eval(source, strided, packed, fp32, edges);
+
+    static const auto compiled_reference = mx::compile(+[](const std::vector<Array>& inputs) {
+        return std::vector<Array>{packed_situ_reference(inputs[0], stock_ffn)};
+    });
+    struct Case {
+        const char* label;
+        Array input;
+        int ffn;
+        bool compile;
+        bool expect_compiled;
+    };
+    const std::array cases{
+        Case{"situ_bf16_packed", packed, stock_ffn, true, true},
+        Case{"situ_fp32_packed", fp32, stock_ffn, true, true},
+        Case{"situ_bf16_strided_pack", strided, stock_ffn, true, true},
+        Case{"situ_bf16_edges", edges, stock_ffn, true, true},
+        Case{"situ_bf16_nonstock_width",
+             mx::slice(source, {0, 1}, {rows, 2 * (stock_ffn - 1) + 1}), stock_ffn - 1, true, false},
+        Case{"situ_bf16_uncompiled", packed, stock_ffn, false, false},
+    };
+    for (const auto& c : cases) {
+        DitConfig cfg{};
+        cfg.ffn = c.ffn;
+        DenoiseOptions options{};
+        options.compiled_situ = c.compile;
+        DenoiseStats stats{};
+        const auto got = dit_situ(c.input, cfg, options, &stats);
+        if (stats.compiled_gpu_outputs != static_cast<size_t>(c.expect_compiled)) {
+            std::fprintf(stderr, "FAIL %s: unexpected compiled SiTU route\n", c.label);
+            return false;
+        }
+        if (c.expect_compiled && c.input.dtype() == mx::bfloat16) {
+            const auto views = std::count_if(got.inputs().begin(), got.inputs().end(), [&](const Array& input) {
+                return input.dtype() == mx::bfloat16 && input.shape() == got.shape();
+            });
+            if (views != 2) {
+                std::fprintf(stderr, "FAIL %s: compiled SiTU requires two BF16 views\n", c.label);
+                return false;
+            }
+        }
+        const auto ref = c.expect_compiled
+            ? compiled_reference({c.input})[0]
+            : packed_situ_reference(c.input, c.ffn);
+        if (!assert_bitwise_equal(c.label, got, ref)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -166,6 +259,7 @@ bool test_rejects_unsupported_layouts() {
 int main() {
     mx::set_default_device(mx::Device::gpu);
     bool ok = true;
+    ok = ok && test_compiled_situ_parity();
     ok = ok && test_qk_norm_rope_parity();
     ok = ok && test_rejects_unsupported_layouts();
     if (!ok) {
