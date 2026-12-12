@@ -9,16 +9,16 @@ unsafe extern "C" {
     fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
 }
 
-pub struct Budget {
-    requested: u64,
-    checkpoint: u64,
+pub enum Budget<'a> {
+    Explicit { requested: u64, checkpoint: u64 },
+    Automatic(load_policy::AutomaticWiredPlan<'a>),
 }
 
-impl Budget {
+impl<'a> Budget<'a> {
     pub fn for_checkpoint(
-        gib: u64, path: &Path, load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
+        budget_gib: u64, path: &Path, load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
     ) -> CliResult<Self> {
-        let requested = gib
+        let requested = budget_gib
             .checked_mul(GIB)
             .ok_or("The wired budget is too large")?;
         let limits = vesperforge::bench_memory::wired_limits();
@@ -27,21 +27,18 @@ impl Budget {
         if requested < checkpoint {
             return Err(format!(
                 "The wired budget must cover {:.2} GiB of resident checkpoint weights",
-                checkpoint as f64 / GIB as f64,
+                gib(checkpoint),
             )
             .into());
         }
-        Ok(Self {
-            requested,
-            checkpoint,
-        })
+        Ok(Self::Explicit { requested, checkpoint })
     }
 
     pub fn default_for_checkpoint(
-        path: &Path, candidates_gib: &[u64], load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
+        path: &Path, candidates_gib: &'a [u64], load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
     ) -> CliResult<Option<Self>> {
         Ok(load_policy::default_wired_for_load(path, candidates_gib, load, target, streams)?
-            .map(|(requested, checkpoint)| Self { requested, checkpoint }))
+            .map(Self::Automatic))
     }
 
     pub fn enter(self) -> CliResult<Scope> {
@@ -51,25 +48,25 @@ impl Budget {
     pub fn enter_observed(self, observe: impl FnOnce(Admission)) -> CliResult<Scope> {
         let mut limits = vesperforge::bench_memory::wired_limits()
             .ok_or("Could not read Metal or host memory limits for the wired budget")?;
-        let [recommended, _, _, wired_override] = limits;
-        let needed = self.requested.saturating_add(load_policy::scaled_host_reserve(recommended));
-        if self.requested >= recommended || (wired_override > 0 && self.requested >= wired_override) {
-            admit(self.requested, limits)?;
-        }
-        if vesperforge::text::host_memory_bytes().is_some_and(|total| needed > total) {
-            return Err(format!(
-                "The wired budget needs {} GiB including the host reserve, exceeding total host memory",
-                needed / GIB,
-            )
-            .into());
+        let (requested, _) = self.selected();
+        if let Self::Explicit { .. } = self {
+            let [recommended, _, _, wired_override] = limits;
+            if requested >= recommended || (wired_override > 0 && requested >= wired_override) {
+                admit(requested, limits)?;
+            }
+            let needed = requested.saturating_add(load_policy::scaled_host_reserve(recommended));
+            if let Some(total) = vesperforge::text::host_memory_bytes().filter(|&total| needed > total) {
+                return Err(shortfall("total host memory", needed, total).into());
+            }
         }
         // XNU IOGPU unpins large wired pools asynchronously for ~1-3s after a prior GPU process exits.
         for step in 0..20 {
-            if limits[1] >= needed && limits[2] == 1 {
+            if load_policy::wired_admits(requested, limits) {
                 break;
             }
             vesperforge::signal::check()?;
             if step == 4 {
+                let needed = requested.saturating_add(load_policy::scaled_host_reserve(limits[0]));
                 eprintln!(
                     "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
                     gib(needed),
@@ -81,36 +78,66 @@ impl Budget {
                 limits = updated;
             }
         }
-        let [recommended, reclaimable, pressure, wired_override] = limits;
-        observe(Admission {
-            requested_bytes: self.requested,
-            checkpoint_bytes: self.checkpoint,
-            recommended_bytes: recommended,
-            reclaimable_bytes: reclaimable,
-            pressure,
-            system_wired_override_bytes: wired_override,
-        });
-        admit(self.requested, limits)?;
+        let admission = self.admission(limits, observe)?;
+        let requested = admission.requested_bytes;
         let mut previous = 0;
-        if !unsafe { vf_glm_wired_exchange(self.requested, &mut previous) } {
+        if !unsafe { vf_glm_wired_exchange(requested, &mut previous) } {
             return Err("Could not apply the wired budget".into());
         }
         Ok(Scope {
             previous: Some(previous),
             receipt: Receipt {
-                requested_bytes: self.requested,
-                checkpoint_bytes: self.checkpoint,
+                requested_bytes: requested,
+                checkpoint_bytes: admission.checkpoint_bytes,
                 previous_bytes: previous,
                 restored_bytes: previous,
-                metal_recommended_bytes: recommended,
-                host_reclaimable_estimate_bytes: reclaimable,
+                metal_recommended_bytes: admission.recommended_bytes,
+                host_reclaimable_estimate_bytes: admission.reclaimable_bytes,
             },
         })
+    }
+
+    fn selected(&self) -> (u64, u64) {
+        match self {
+            Self::Explicit { requested, checkpoint } => (*requested, *checkpoint),
+            Self::Automatic(plan) => plan.selected(),
+        }
+    }
+
+    fn admission(&self, limits: [u64; 4], observe: impl FnOnce(Admission)) -> CliResult<Admission> {
+        let initial = self.selected();
+        let selected = match self {
+            Self::Explicit { .. } => Ok(initial),
+            Self::Automatic(plan) => plan.reselect(limits),
+        };
+        let (requested, checkpoint) = selected.as_ref().copied().unwrap_or(initial);
+        let [recommended, reclaimable, pressure, wired_override] = limits;
+        let admission = Admission {
+            requested_bytes: requested,
+            checkpoint_bytes: checkpoint,
+            recommended_bytes: recommended,
+            reclaimable_bytes: reclaimable,
+            pressure,
+            system_wired_override_bytes: wired_override,
+        };
+        observe(admission);
+        selected?;
+        admit(requested, limits)?;
+        Ok(admission)
     }
 }
 
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB as f64
+}
+
+fn shortfall(memory: &str, needed: u64, available: u64) -> String {
+    format!(
+        "The wired budget needs {:.2} GiB including the host reserve. The system reports {:.2} GiB of {memory} (short by {:.2} GiB)",
+        gib(needed),
+        gib(available),
+        gib(needed.saturating_sub(available)),
+    )
 }
 
 /// Admission rule for a wired budget, given `[recommended, reclaimable, pressure, override]`.
@@ -130,12 +157,9 @@ fn admit(requested: u64, limits: [u64; 4]) -> Result<(), String> {
     if pressure != 1 {
         return Err("The wired option requires normal system memory pressure".into());
     }
-    if requested.saturating_add(load_policy::scaled_host_reserve(recommended)) > reclaimable {
-        return Err(format!(
-            "The wired budget needs {} GiB of estimated reclaimable memory including the host reserve. The system reports {:.2} GiB",
-            requested.saturating_add(load_policy::scaled_host_reserve(recommended)) / GIB,
-            gib(reclaimable),
-        ));
+    let needed = requested.saturating_add(load_policy::scaled_host_reserve(recommended));
+    if needed > reclaimable {
+        return Err(shortfall("estimated reclaimable memory", needed, reclaimable));
     }
     Ok(())
 }
@@ -175,7 +199,53 @@ mod tests {
 
         let err = too_small.err().expect("one GiB is below the converted weight floor").to_string();
         assert!(err.contains("wired budget must cover"), "{err}");
-        assert_eq!(fits.unwrap().checkpoint, bytes);
+        assert_eq!(fits.unwrap().selected(), (2 * GIB, bytes));
+    }
+
+    #[test]
+    fn automatic_wired_admission_shrinks_on_a_fresh_sample() {
+        let initial = [120 * GIB, 108 * GIB + 95 * GIB / 100, 1, 98 * GIB + 80 * GIB / 100];
+        let final_sample = [initial[0], 108 * GIB + 62 * GIB / 100, 1, initial[3]];
+        let floor = 98 * GIB + GIB / 2;
+        let plan = load_policy::plan_text_wired(&[104], initial, 128 * GIB, floor, 0, 1).unwrap();
+        let (requested, _) = plan.selected();
+        assert_eq!(requested, initial[3] - 1);
+        assert!(admit(requested, initial).is_ok());
+        assert!(admit(requested, final_sample).is_err());
+
+        let budget = Budget::Automatic(plan);
+        let admission = budget.admission(final_sample, |observed| {
+            assert_eq!(observed.requested_bytes, floor);
+            assert_eq!(observed.checkpoint_bytes, floor);
+            assert_eq!(observed.reclaimable_bytes, final_sample[1]);
+        }).unwrap();
+        assert_eq!(admission.requested_bytes, floor);
+        assert!(admission.requested_bytes < requested);
+
+        let too_small = [initial[0], 108 * GIB + 40 * GIB / 100, 1, initial[3]];
+        let err = budget.admission(too_small, |_| {}).err().unwrap().to_string();
+        assert!(err.contains("needs 98.50 GiB of resident weights"), "{err}");
+        assert!(err.contains("Only 98.40 GiB is admissible"), "{err}");
+        assert!(err.contains("short by 0.10 GiB"), "{err}");
+    }
+
+    #[test]
+    fn manual_wired_admission_rejects_the_same_request_after_reclaimable_memory_drops() {
+        let recommended = 119 * GIB + 4 * GIB / 10;
+        let initial = [recommended, 108 * GIB + 95 * GIB / 100, 1, 0];
+        let final_sample = [recommended, 108 * GIB + 62 * GIB / 100, 1, 0];
+        let requested = 99 * GIB;
+        let budget = Budget::Explicit { requested, checkpoint: 98 * GIB };
+        assert!(budget.admission(initial, |_| {}).is_ok());
+
+        let err = budget.admission(final_sample, |observed| {
+            assert_eq!(observed.requested_bytes, requested);
+            assert_eq!(observed.reclaimable_bytes, final_sample[1]);
+        }).err().unwrap().to_string();
+        assert_eq!(
+            err,
+            "The wired budget needs 108.95 GiB including the host reserve. The system reports 108.62 GiB of estimated reclaimable memory (short by 0.33 GiB)",
+        );
     }
 
     #[test]
@@ -207,7 +277,7 @@ pub struct Receipt {
     host_reclaimable_estimate_bytes: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 pub struct Admission {
     requested_bytes: u64,
     checkpoint_bytes: u64,
