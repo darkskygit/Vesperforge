@@ -121,6 +121,11 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    prompts of 262,144 tokens or more.
 5. **Historical oMLX baselines:** The default server runs disabled Lightning
    MTP. The separate oMLX Lightning runs enabled it.
+6. **Historical weight sources:** On M5 Ultra, Vesperforge used modified weights
+   for the 4-bit MLX SafeTensors runs without a repository label in the v0.0.35
+   `Qwen3.8-27B` and `Qwen4-35B-A3B` sweeps and the v0.0.32 `Qwen3.8-Flash-Next`
+   sweep at natural conversation boundaries. For v0.0.35 `DeepSeek-V4.1-Flash`,
+   only the iQ-MLX 3.0 bpw SafeTensors format is confirmed.
 
 ## Metric definitions
 
@@ -533,8 +538,8 @@ The competitor versions and flags below describe the historical imported baselin
 | inferd exact | `0.7.3` (M5 Ultra), `0.7.0` (M5 Max) | `INFERD_PRESET=exact` (`BF16` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off`, fresh server per cell (256 GB host) |
 | inferd fast | `0.7.3` (M5 Ultra), `0.7.0` (M5 Max) | `INFERD_PRESET=fast` (`8-bit` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off`, fresh server per cell (256 GB host) |
 | llama.cpp | `b13132` (M5 Ultra, M5 Pro), `b13019` (`1M W=4` stall) | `llama-server -ngl 99 -fa on -kvu -np W --cache-ram 0 --no-context-shift` (unified KV buffer `-kvu` on `b13132`) |
-| vllm-metal | `0.34.0` | Default Apple silicon Metal HTTP server on the same 4-bit SafeTensors checkpoint |
-| SGLang-MLX | Upstream MLX build | Default MLX HTTP server on the same 4-bit SafeTensors checkpoint |
+| vllm-metal | `0.34.0` | Default Apple silicon Metal HTTP server with 4-bit SafeTensors weights |
+| SGLang-MLX | Upstream MLX build | Default MLX HTTP server with 4-bit SafeTensors weights |
 | mflux | `0.24.0` | Unscaled `BF16` with `--uncond-skip-layers` empty on MOSS-Image (all 84 layers), `8-bit` and `BF16` on Krea 2 and Anima |
 | stable-diffusion.cpp | `baf0da07+` (`-DSD_METAL=ON`) | `--attn-type flash --vae-on-cpu` on Anima and Krea 2 (`--attn-type flash` on M5 Pro Krea 2) |
 | ComfyUI / Diffusers MPS | ComfyUI / Diffusers `0.43.0` | Default `BF16` image pipelines |
@@ -600,6 +605,7 @@ The examples assume a public checkpoint and prepared fixtures alongside the chec
 
 After you verify the Hugging Face source of the local weights, pass `--checkpoint` with
 the exact `owner/repo` entry approved for the selected panel and series in `publicCheckpoints`.
+The benchmark site shows the recorded repository for successful points that have one.
 Quote combined entries with names separated by ` + `. The runner checks the catalog and records
 the declared source in the receipt. Omit the flag if the source is unconfirmed. Repeat the value
 when resuming a receipt that records it.

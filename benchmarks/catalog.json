@@ -161,6 +161,11 @@
           "context": "1M",
           "contextNote": "Engineering sessions, 1,040,000 tokens at full context",
           "checkpoint": "4-bit MLX SafeTensors",
+          "publicCheckpoints": {
+            "vf": [
+              "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+            ]
+          },
           "seriesCheckpoint": {
             "vf_gguf": "ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M)",
             "llama": "ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M)"
@@ -197,6 +202,7 @@
             }
           },
           "methodologyNotes": [
+            "The benchmark guide lists the historical Vesperforge SafeTensors runs that used modified weights.",
             "The latest SafeTensors sweep cuts shorter prompts at conversation turns and uses a fixed length at full context.",
             "Earlier rival sweeps used fixed-length prompts at the shorter stops.",
             "The SafeTensors checkpoint includes a speculative head. The chart uses the standard GGUF checkpoint without a speculative head.",
@@ -295,7 +301,7 @@
             "4": "1M"
           },
           "methodologyNotes": [
-            "The latest sweep cuts prompts at conversation turns within the native context.",
+            "The benchmark guide lists the historical Vesperforge SafeTensors sweep that used modified weights and cut prompts at conversation turns within the native context.",
             "Retained measurements use fixed-length prompts. The extended-context points use YaRN scaling.",
             "The SafeTensors checkpoint includes a speculative head. Vesperforge can stream embedding tables from disk under memory pressure.",
             "Dotted lines bridge unmeasured stops."
@@ -313,6 +319,11 @@
           "context": "200K",
           "contextNote": "8K to 200K engineering sessions",
           "checkpoint": "4-bit MLX SafeTensors",
+          "publicCheckpoints": {
+            "vf": [
+              "TensorFold/GLM-5.3-Flash-MLX-4bit-MTP"
+            ]
+          },
           "seriesCheckpoint": {},
           "seriesFormat": {},
           "stops": [
@@ -327,7 +338,7 @@
             "4": "200K"
           },
           "methodologyNotes": [
-            "Vesperforge and oMLX use the same SafeTensors checkpoint and natural conversation boundaries."
+            "Prompts end at natural conversation boundaries."
           ],
           "readme": {}
         },
@@ -342,6 +353,11 @@
           "context": "200K",
           "contextNote": "8K to 200K engineering sessions",
           "checkpoint": "iQ-MLX 3.0 bpw SafeTensors",
+          "publicCheckpoints": {
+            "vf": [
+              "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw"
+            ]
+          },
           "seriesCheckpoint": {},
           "seriesFormat": {},
           "stops": [
@@ -469,6 +485,11 @@
           "context": "200K",
           "contextNote": "8K to 200K engineering sessions",
           "checkpoint": "4-bit MLX SafeTensors",
+          "publicCheckpoints": {
+            "vf": [
+              "Jundot/Qwen3.8-27B-oQ4e-mtp"
+            ]
+          },
           "seriesCheckpoint": {},
           "seriesFormat": {},
           "stops": [
@@ -483,7 +504,8 @@
             "4": "200K"
           },
           "methodologyNotes": [
-            "Vesperforge and oMLX use the same SafeTensors checkpoint. The prompts end at natural conversation boundaries.",
+            "The benchmark guide lists the historical Vesperforge SafeTensors runs that used modified weights.",
+            "Prompts end at natural conversation boundaries.",
             "The full table includes vllm-metal and SGLang-MLX."
           ],
           "readme": {
@@ -816,8 +838,7 @@
             "4": "64K"
           },
           "methodologyNotes": [
-            "Vesperforge timings fit fixed input lengths. The prompt source is unknown.",
-            "The benchmark uses the dense SafeTensors checkpoint."
+            "Vesperforge timings fit fixed input lengths. The prompt source is unknown."
           ],
           "readme": {
             "readmeRuntime": {
@@ -1142,7 +1163,6 @@
           },
           "methodologyNotes": [
             "Input lengths inferred from Vesperforge SafeTensors timings fit public code-review prompts. The original prompts are unconfirmed. Vesperforge GGUF prompt sources are unknown.",
-            "Vesperforge and oMLX use the same SafeTensors checkpoint.",
             "Vesperforge automatically uses the embedded speculative head in the Unsloth GGUF checkpoint. llama.cpp uses unified KV."
           ],
           "readme": {

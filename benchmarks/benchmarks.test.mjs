@@ -14,9 +14,9 @@ import { ogReadouts } from "../site/src/data/preview.js";
 import { ingestReceipt } from "./ingest.mjs";
 import { defaultRepoRoot, formatNumber, loadBenchmarkStore, loadBenchmarkView, readJson, resultFile, seriesStops } from "./project.mjs";
 import { withRepositoryLock } from "./storage.mjs";
-import { headlineRuns, summarize } from "./view.mjs";
+import { headlineRuns, selectHeadline, summarize } from "./view.mjs";
 import { checkDocs, planDocs } from "./sync-docs.mjs";
-import { checkOg, checkPublicData, checkReleaseTags, readOgStamp, releaseGaps, validateCatalog, validateCell, validateShape, validateSnapshot, verifyBenchmarks } from "./verify.mjs";
+import { checkOg, checkPublicData, checkReleaseTags, readOgStamp, releaseGaps, validateCatalog, validateCell, validatePublicCheckpoint, validateShape, validateSnapshot, verifyBenchmarks } from "./verify.mjs";
 
 const exec = promisify(execFile);
 const hash = (value) => createHash("sha256").update(value).digest("hex");
@@ -331,6 +331,61 @@ test("the catalog approves public checkpoints for specific release series", () =
     panel.publicCheckpoints = allowed;
     assert.throws(() => validateCatalog(sample), error);
   }
+});
+
+test("M5 Ultra checkpoint candidates are scoped to their series and preserve recorded labels", () => {
+  const { catalog, results } = loadBenchmarkStore();
+  const machine = catalog.machines.find(({ id }) => id === "m5-ultra");
+  const { models } = loadBenchmarkView().machines.find(({ id }) => id === machine.id);
+  const flash = machine.panels.find(({ id }) => id === "flash");
+  const candidates = {
+    q27: "Jundot/Qwen3.8-27B-oQ4e-mtp",
+    qwen4: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    glm: "TensorFold/GLM-5.3-Flash-MLX-4bit-MTP",
+    deepseek41: "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw",
+  };
+  for (const [id, checkpoint] of Object.entries(candidates)) {
+    const panel = machine.panels.find((panel) => panel.id === id);
+    validatePublicCheckpoint(checkpoint, panel, "vf", id);
+    assert.throws(() => validatePublicCheckpoint(checkpoint, panel, "vf_gguf", id), /not an approved public checkpoint/);
+    assert.throws(() => validatePublicCheckpoint(checkpoint, flash, "vf", flash.id), /not an approved public checkpoint/);
+
+    const model = models.find((model) => model.id === id);
+    assert.equal(model.checkpoint, panel.checkpoint);
+    assert.notEqual(model.seriesCheckpoint?.vf, checkpoint);
+    assert.equal(Object.hasOwn(model, "publicCheckpoints"), false);
+    const snapshot = results.get(`${machine.id}/${id}`);
+    const selected = selectHeadline(panel, snapshot, catalog.engines);
+    for (const [width, cells] of Object.entries(snapshot.series.vf.streams)) {
+      for (const point of model.scaling[width].vf.filter(Boolean)) {
+        assert.equal(point.checkpoint, cells[point.ctx].checkpoint, `${id} ${width}:${point.ctx}`);
+      }
+      assert.equal(model.runs[width].vf.checkpoint, selected[width].vf.cell.checkpoint);
+    }
+  }
+});
+
+test("the preferred Qwen headline keeps its checkpoint when the longer point has no label", async (t) => {
+  const root = fixture(t);
+  const catalogFile = join(root, "benchmarks", "catalog.json");
+  const catalog = readJson(catalogFile);
+  const machine = catalog.machines.find(({ id }) => id === "m5-ultra");
+  const panel = machine.panels.find(({ id }) => id === "q27");
+  panel.defaultStop = "128K";
+  writeJson(catalogFile, catalog);
+
+  const options = { machine: machine.id, model: panel.id };
+  const [checkpoint] = q27Checkpoints;
+  await ingestReceipt(receipt("128K", { ...options, checkpoint }), { root });
+  await ingestReceipt(receipt("200K", options), { root });
+
+  const { models } = loadBenchmarkView(root).machines.find(({ id }) => id === machine.id);
+  const model = models.find(({ id }) => id === panel.id);
+  assert.equal(model.scaling.defaultStop, "128K");
+  assert.equal(model.runs[1].vf.checkpoint, checkpoint);
+  const points = model.scaling[1].vf;
+  assert.equal(points.find((point) => point?.ctx === "128K").checkpoint, checkpoint);
+  assert.equal(Object.hasOwn(points.find((point) => point?.ctx === "200K"), "checkpoint"), false);
 });
 
 test("a checkpoint receipt labels only its MOSS queue point", async (t) => {
