@@ -762,12 +762,6 @@ fn external_draft_plan(
     has_nax_sdpa: impl FnOnce() -> bool,
     plan: Plan,
 ) -> Result<(Plan, bool), (&'static str, String)> {
-    if plan.contains(Plan::C_VERIFY_NAX_QMV) {
-        if width != 1 || !plan.allows_single_dflash2(kind) {
-            return Err(("precision_plan", "DFlash2 NAX projection requires one Qwen27 lane".into()));
-        }
-        return Ok((plan, true));
-    }
     let draft_sdpa = kind == precision::ModelKind::Qwen27 && plan == Plan::C_VERIFY_NAX_SDPA;
     let mut wide = if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast)
         && (plan.is_exact() || draft_sdpa)
@@ -809,7 +803,9 @@ fn lane_plan(
     special: bool,
     external_draft: bool,
     mtp_loaded: bool,
+    observe_margins: bool,
     has_nax_verify: impl FnOnce() -> bool,
+    has_dflash_qmv: impl FnOnce() -> bool,
     has_nax_sdpa: impl FnOnce() -> bool,
 ) -> Result<(Plan, bool), (&'static str, String)> {
     let budget = input_tokens.checked_add(limit).ok_or((
@@ -821,13 +817,18 @@ fn lane_plan(
     let (plan, use_external_draft) = if external_draft {
         let plan = precision::try_resolve_for_draft(mode, kind, budget, decode_width, true)
             .map_err(|err| ("precision_plan", err))?;
-        if special && plan.contains(Plan::C_VERIFY_NAX_QMV) {
-            return Err(("precision_plan", "DFlash2 NAX projection requires greedy unconstrained decoding".into()));
-        }
-        let plan = if special && plan == Plan::C_VERIFY_NAX_SDPA { Plan::EXACT } else { plan };
         let override_set = precision::candidate_plan_override()
             .map_err(|err| ("precision_plan", err))?
             .is_some();
+        if plan.contains(Plan::C_VERIFY_NAX_QMV) {
+            if !plan.allows_single_dflash2(kind) {
+                return Err(("precision_plan", format!("--draft-model does not support precision plan {plan:?} for {kind:?}")));
+            }
+            let plan = precision::admit_dflash2_nax(plan, override_set, (max_width, special, observe_margins),
+                has_dflash_qmv, has_nax_sdpa).map_err(|err| ("precision_plan", err))?;
+            return Ok((plan, true));
+        }
+        let plan = if special && plan == Plan::C_VERIFY_NAX_SDPA { Plan::EXACT } else { plan };
         external_draft_plan(
             mode,
             kind,
@@ -852,27 +853,6 @@ fn lane_plan(
         plan
     };
     Ok((plan_for_batch_lane(plan, use_external_draft), use_external_draft))
-}
-
-fn validate_dflash2_admission(
-    plan: Plan,
-    use_draft: bool,
-    width: usize,
-    special: bool,
-    observe_margins: bool,
-    eligible_q4: impl FnOnce() -> bool,
-    has_nax_sdpa: impl FnOnce() -> bool,
-) -> Result<(), (&'static str, String)> {
-    if !use_draft || !plan.contains(Plan::C_VERIFY_NAX_QMV) {
-        return Ok(());
-    }
-    if width != 1 || special || observe_margins {
-        return Err(("precision_plan", "DFlash2 NAX projection requires one greedy unconstrained lane without margin capture".into()));
-    }
-    if !eligible_q4() || (plan.contains(Plan::C_VERIFY_NAX_SDPA) && !has_nax_sdpa()) {
-        return Err(("precision_plan", "DFlash2 NAX projection requires Qwen27, an eight-row Q4 draft and supported affine target projections on a NAX GPU".into()));
-    }
-    Ok(())
 }
 
 pub(crate) fn check_batch_mtp_file(
@@ -1017,11 +997,11 @@ fn admit<'model>(
         special,
         model.dflash2_loaded() && supports_dflash2,
         model.mtp_loaded(),
+        observe_margins,
         || model.has_nax_verify(),
+        || model.has_qwen27_dflash2_nax_qmv(),
         || model.has_nax_sdpa(),
     )?;
-    validate_dflash2_admission(plan, use_external_draft, max_width, special, observe_margins,
-        || model.has_qwen27_dflash2_nax_qmv(), || model.has_nax_sdpa())?;
     let mut session = model
         .session(context)
         .map_err(|err| ("context_limit", err.to_string()))?;
@@ -1876,12 +1856,18 @@ fn read_request(
 fn select_decode_tick_slots(
     active: &[(usize, Plan, bool)],
     rotation: &mut Rotation,
+    (slot_count, observe_margins): (usize, bool),
     guard_nax: impl Fn(usize) -> bool,
+    dflash2_ready: impl Fn(usize) -> (bool, bool),
 ) -> Option<(Plan, Vec<usize>, Vec<usize>)> {
     let raw_plans: Vec<Plan> = active.iter().map(|&(_, plan, special)| {
         if special { plan.for_sampled_decode() } else { plan }
     }).collect();
-    let effective = precision::effective_decode_plans_with_nax_guard(&raw_plans, |i| guard_nax(active[i].0));
+    let effective = precision::effective_decode_plans_with_nax_guard(&raw_plans, |i| {
+        let slot = active[i].0;
+        guard_nax(slot) && !(slot_count == 1 && !observe_margins
+            && raw_plans[i] == Plan::DFLASH2_NAX_VERIFY && dflash2_ready(slot) == (true, true))
+    });
     let plan = rotation.choose(&effective)?;
     let mut ready = Vec::with_capacity(active.len());
     let mut sampled = Vec::new();
@@ -1924,9 +1910,15 @@ fn decode_tick<'model>(
             (!lane.generation.ids.is_empty()).then_some((slot, lane.plan, sampled_single))
         })
         .collect();
-    let selected = select_decode_tick_slots(&active, &mut run.rotation, |slot| {
-        slots[slot].as_ref().expect("ready slot").session.guards_nax_width()
-    });
+    let observe_margins = run.observe_margins;
+    let selected = select_decode_tick_slots(
+        &active, &mut run.rotation, (slots.len(), observe_margins),
+        |slot| slots[slot].as_ref().expect("ready slot").session.guards_nax_width(),
+        |slot| {
+            let lane = slots[slot].as_ref().expect("ready slot");
+            (lane.external_draft_enabled, lane.can_decode_dflash2(false))
+        },
+    );
     let Some((plan, sampled, mut ready)) = selected else {
         return Ok(false);
     };
@@ -2056,6 +2048,10 @@ fn decode_tick<'model>(
     Ok(true)
 }
 
+fn committed_dflash2_plan(plan: Plan, qmv_before: Option<u64>, qmv_after: impl FnOnce() -> u64) -> Plan {
+    plan.exercised_dflash2(qmv_before.is_some_and(|before| qmv_after() > before))
+}
+
 fn decode_dflash2_qwen27_batch<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
@@ -2106,8 +2102,8 @@ fn decode_dflash2_qwen27_batch<'model>(
     let ready_at = finished - run.started;
     match result {
         Ok(steps) => {
-            let qmv_hit = qmv_before.is_some_and(|before| vesperforge::text::nax_verify_qmv_calls_by_width()[8] > before);
-            let committed_plan = plan.exercised_dflash2(qmv_hit);
+            let committed_plan = committed_dflash2_plan(plan, qmv_before,
+                || vesperforge::text::nax_verify_qmv_calls_by_width()[8]);
             let timed = batch_slots
                 .iter()
                 .any(|&slot| !slots[slot].as_ref().expect("ready slot").warmup);
@@ -2177,8 +2173,8 @@ fn decode_dflash2_step<'model>(
             if !lane.plan.for_decode().is_exact()
                 && previous_verify_steps.is_some_and(|steps| lane.session.dflash2_stats().verify_steps > steps)
             {
-                let qmv_hit = qmv_before.is_some_and(|before| vesperforge::text::nax_verify_qmv_calls_by_width()[8] > before);
-                let committed_plan = lane.plan.exercised_dflash2(qmv_hit);
+                let committed_plan = committed_dflash2_plan(lane.plan, qmv_before,
+                    || vesperforge::text::nax_verify_qmv_calls_by_width()[8]);
                 lane.guard.decoded_lossy |= !committed_plan.is_exact();
                 lane.dflash2_verify_plan = lane.dflash2_verify_plan | committed_plan;
             }
@@ -3033,7 +3029,10 @@ fn slow_prefill_models_do_not_hold_ready_lanes_across_prefill_chunks() {
 #[test]
 fn batch_decode_tick_guards_scheduled_nax_without_counting_sampled_peers() {
     let plan = Plan::C_VERIFY_NAX_QMV;
-    let select = |active: &[(usize, Plan, bool)], guard| select_decode_tick_slots(active, &mut Rotation::default(), |_| guard).unwrap();
+    let select = |active: &[(usize, Plan, bool)], guard| {
+        select_decode_tick_slots(active, &mut Rotation::default(), (active.len(), false),
+            |_| guard, |_| (false, false)).unwrap()
+    };
     assert_eq!(select(&[(0, plan, false)], true), (Plan::EXACT, vec![], vec![0]));
     assert_eq!(select(&[(0, plan, false)], false), (plan, vec![], vec![0]));
     assert_eq!(select(&[(0, plan, false), (1, plan, false)], true), (plan, vec![], vec![0, 1]));
@@ -3048,6 +3047,31 @@ fn batch_decode_tick_guards_scheduled_nax_without_counting_sampled_peers() {
 
 #[cfg(test)]
 #[test]
+fn batch_decode_tick_keeps_certified_dflash2_nax_verify_and_receipt() {
+    let combined = Plan::DFLASH2_NAX_VERIFY;
+    let sdpa = Plan::C_VERIFY_NAX_SDPA;
+    let select = |slot_count, observe_margins, external_draft, can_decode| {
+        select_decode_tick_slots(&[(0, combined, false)], &mut Rotation::default(),
+            (slot_count, observe_margins), |_| true, |_| (external_draft, can_decode)).unwrap().0
+    };
+    let scheduled = select(1, false, true, true);
+    assert_eq!(scheduled, combined);
+    assert_eq!(select(4, false, true, true), sdpa);
+    assert_eq!(select(1, false, false, true), sdpa);
+    assert_eq!(select(1, true, true, true), sdpa);
+    assert_eq!(select(1, false, true, false), sdpa);
+
+    let before = scheduled.contains(Plan::C_VERIFY_NAX_QMV).then_some(10);
+    let committed = committed_dflash2_plan(scheduled, before, || 11);
+    assert_eq!(committed, combined);
+    assert_eq!(committed_dflash2_plan(scheduled, before, || 10), sdpa);
+    let replay = committed_dflash2_plan(Plan::EXACT, before, || 11);
+    assert_eq!(replay, Plan::EXACT);
+    assert_eq!(committed | replay, combined);
+}
+
+#[cfg(test)]
+#[test]
 fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
     let mut rotation = Rotation::default();
     let full = [
@@ -3056,7 +3080,7 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
         (2, Plan::C_QWEN_WIDE_M4, false),
         (3, Plan::C_QWEN_WIDE_M4, false),
     ];
-    let (plan, sampled, ready) = select_decode_tick_slots(&full, &mut rotation, |_| false).unwrap();
+    let (plan, sampled, ready) = select_decode_tick_slots(&full, &mut rotation, (full.len(), false), |_| false, |_| (false, false)).unwrap();
     assert_eq!(plan, Plan::C_QWEN_WIDE_M4);
     assert!(sampled.is_empty());
     assert_eq!(ready, [0, 1, 2, 3]);
@@ -3073,7 +3097,7 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
     ] {
         let mut rot = Rotation::default();
         let expected_ready: Vec<usize> = active.iter().map(|&(slot, _, _)| slot).collect();
-        let (plan, sampled, ready) = select_decode_tick_slots(&active, &mut rot, |_| false).unwrap();
+        let (plan, sampled, ready) = select_decode_tick_slots(&active, &mut rot, (active.len(), false), |_| false, |_| (false, false)).unwrap();
         assert_eq!(plan, Plan::EXACT);
         assert!(sampled.is_empty());
         assert_eq!(ready, expected_ready);
@@ -3085,8 +3109,8 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
         (0, Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, false),
         (1, Plan::EXACT, false),
     ];
-    let (first_plan, _, first_ready) = select_decode_tick_slots(&incompatible, &mut rot, |_| false).unwrap();
-    let (second_plan, _, second_ready) = select_decode_tick_slots(&incompatible, &mut rot, |_| false).unwrap();
+    let (first_plan, _, first_ready) = select_decode_tick_slots(&incompatible, &mut rot, (incompatible.len(), false), |_| false, |_| (false, false)).unwrap();
+    let (second_plan, _, second_ready) = select_decode_tick_slots(&incompatible, &mut rot, (incompatible.len(), false), |_| false, |_| (false, false)).unwrap();
     assert_eq!((first_plan, first_ready), (Plan::EXACT, vec![1]));
     assert_eq!((second_plan, second_ready), (Plan::K_QWEN_KV_Q8, vec![0]));
 }
@@ -3096,7 +3120,7 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
 fn sampled_lane_does_not_count_toward_wide_decode() {
     let wide = Plan::C_QWEN_WIDE_M4;
     let active = [(0, wide, false), (1, wide, false), (2, wide, false), (3, wide, true)];
-    let (plan, sampled, ready) = select_decode_tick_slots(&active, &mut Rotation::default(), |_| false).unwrap();
+    let (plan, sampled, ready) = select_decode_tick_slots(&active, &mut Rotation::default(), (active.len(), false), |_| false, |_| (false, false)).unwrap();
     assert_eq!(plan, Plan::EXACT);
     assert_eq!(sampled, [3]);
     assert_eq!(ready, [0, 1, 2]);
@@ -3127,11 +3151,11 @@ fn batch_decode_tick_keeps_dflash2_qmm_separate_from_exact() {
     let active = [(0, qmm, false), (1, Plan::EXACT, false), (2, qmm, false)];
     let mut rotation = Rotation::default();
     assert_eq!(
-        select_decode_tick_slots(&active, &mut rotation, |_| false),
+        select_decode_tick_slots(&active, &mut rotation, (active.len(), false), |_| false, |_| (false, false)),
         Some((Plan::EXACT, vec![], vec![1]))
     );
     assert_eq!(
-        select_decode_tick_slots(&active, &mut rotation, |_| false),
+        select_decode_tick_slots(&active, &mut rotation, (active.len(), false), |_| false, |_| (false, false)),
         Some((qmm, vec![], vec![0, 2]))
     );
 }
@@ -4560,7 +4584,9 @@ mod tests {
         let resolve = |input: usize, width: usize, external_draft: bool, mtp: bool, has_nax: Option<bool>| {
             let verify_probe = move || has_nax.expect("must not probe NAX");
             let sdpa_probe = move || has_nax.expect("must not probe NAX");
-            lane_plan(kind, PrecisionMode::Auto, (input, 128), width, false, external_draft, mtp, verify_probe, sdpa_probe).unwrap()
+            let dflash_probe = move || has_nax.expect("must not probe DFlash2 NAX");
+            lane_plan(kind, PrecisionMode::Auto, (input, 128), width, false, external_draft, mtp, false,
+                verify_probe, dflash_probe, sdpa_probe).unwrap()
         };
         // Full budgets from the 32K edge up to 1M tokens.
         for input in [1_024, 32_639, 32_640, 32_641, 65_409, 204_672, 1_048_448] {
@@ -4569,9 +4595,10 @@ mod tests {
                 // Without a draft model the lane never probes NAX. The scheduled plan strips the bits there.
                 let expected = if multi { combined } else { sdpa };
                 assert_eq!(resolve(input, width, false, true, None), (expected, false), "input {input} width {width}");
-                assert_eq!(resolve(input, width, true, false, Some(true)), (sdpa, true), "draft input {input} width {width}");
+                let external_plan = if multi { sdpa } else { Plan::DFLASH2_NAX_VERIFY };
+                assert_eq!(resolve(input, width, true, false, Some(true)), (external_plan, true), "draft input {input} width {width}");
                 assert_eq!(resolve(input, width, true, false, Some(false)), (Plan::EXACT, true), "draft input {input} width {width}");
-                let drafted = if multi { (combined, false) } else { (sdpa, true) };
+                let drafted = (combined, !multi);
                 assert_eq!(resolve(input, width, true, true, Some(true)), drafted, "mtp draft input {input} width {width}");
                 assert_eq!(resolve(input, width, true, true, Some(false)), (Plan::EXACT, true), "mtp draft input {input} width {width}");
             }
@@ -4580,15 +4607,18 @@ mod tests {
         assert_eq!(check_context_limit(32_641, 128, None).unwrap(), 32_768);
         // Sampled or constrained lanes never take the certified NAX decode plans.
         assert_eq!(
-            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, false, true, no_probe, no_probe).unwrap(),
+            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, false, true, false,
+                no_probe, no_probe, no_probe).unwrap(),
             (Plan::EXACT, false)
         );
         assert_eq!(
-            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, true, true, no_probe, no_probe).unwrap(),
+            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, true, true, false,
+                no_probe, no_probe, no_probe).unwrap(),
             (Plan::EXACT, true)
         );
         assert_eq!(
-            lane_plan(kind, PrecisionMode::Auto, (usize::MAX, 1), 4, false, false, true, no_probe, no_probe).unwrap_err().0,
+            lane_plan(kind, PrecisionMode::Auto, (usize::MAX, 1), 4, false, false, true, false,
+                no_probe, no_probe, no_probe).unwrap_err().0,
             "context_limit"
         );
     }
@@ -4660,9 +4690,7 @@ mod tests {
         let request: Request = serde_json::from_value(json!({"id":"qmv","prompt_ids":[1],"precision":"auto"})).unwrap();
         let mode = request.precision.unwrap_or(PrecisionMode::Exact);
         assert_eq!(mode, PrecisionMode::Auto);
-        let candidate = precision::parse_candidate_plan_override(Some("0x300000")).unwrap().unwrap();
-        let (plan, use_draft) = external_draft_plan(mode, precision::ModelKind::Qwen27, 64, 1,
-            false, false, || panic!("external QMV uses its dedicated check"), || true, candidate).unwrap();
+        let plan = precision::parse_candidate_plan_override(Some("0x300000")).unwrap().unwrap();
         for (q4, sdpa, width, special, margins, expected) in [
             (true, true, 1, false, false, true),
             (false, true, 1, false, false, false),
@@ -4671,8 +4699,21 @@ mod tests {
             (true, true, 1, true, false, false),
             (true, true, 1, false, true, false),
         ] {
-            assert_eq!(validate_dflash2_admission(plan, use_draft, width, special, margins,
+            assert_eq!(precision::admit_dflash2_nax(plan, true, (width, special, margins),
                 || q4, || sdpa).is_ok(), expected);
+        }
+        if precision::candidate_plan_override() == Ok(None) {
+            for mode in [mode, PrecisionMode::Fast] {
+                for (qmv, sdpa, margins, expected) in [
+                    (true, true, false, Plan::DFLASH2_NAX_VERIFY),
+                    (false, true, false, Plan::C_VERIFY_NAX_SDPA),
+                    (true, false, false, Plan::EXACT),
+                    (true, true, true, Plan::C_VERIFY_NAX_SDPA),
+                ] {
+                    assert_eq!(lane_plan(precision::ModelKind::Qwen27, mode, (1, 64), 1, false, true, false,
+                        margins, || panic!("must use the DFlash2 probe"), || qmv, || sdpa), Ok((expected, true)));
+                }
+            }
         }
         assert_eq!(plan.exercised_dflash2(false), Plan::C_VERIFY_NAX_SDPA);
         assert_eq!(plan.exercised_dflash2(true), plan);

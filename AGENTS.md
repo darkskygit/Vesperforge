@@ -57,6 +57,8 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   or Qwen4-35B-A3B use affine NAX decode projections (`C_VERIFY_NAX_QMV`), and one to four greedy lanes on Qwen3.8-27B
   use Metal 4 NAX 4-SG Split-D BF16 decode SDPA (`C_VERIFY_NAX_SDPA`) at every context length on NAX GPUs.
   Native `2W` MTP and external DFlash2 verification both support this attention route (`docs/runtime.md`).
+  A single greedy Qwen3.8-27B lane with a Q4 DFlash2 draft that supplies eight rows and supported affine target
+  projections also uses `C_VERIFY_NAX_QMV` for eight-row verification.
   A fused kernel enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows
   `0 ULP` against the stock MLX graph, with six approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
   bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
@@ -72,7 +74,8 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   attention and BF16 absorbed MLA matmul in `auto` and `fast` (verified within tolerance against the FP32 reference),
   while `--precision exact`, single-row and batched decode, and DSpark verification keep bit-exact FP32/reference paths.
   `C_VERIFY_NAX_QMV` on both models verifies projections against the FP32 reference within tolerance, with structural
-  rollback, width and MTP parity and a paired session benchmark without accuracy loss. `C_VERIFY_NAX_SDPA` on
+  rollback and width parity, native MTP parity or external DFlash2 verification, and a paired session benchmark
+  without accuracy loss. `C_VERIFY_NAX_SDPA` on
   Qwen3.8-27B runs for one to four greedy lanes at every context length on NAX GPUs and verifies decode attention
   against the FP32 reference within tolerance, with structural rollback and width parity, native MTP parity or
   external DFlash2 verification, and a paired session benchmark without accuracy loss. `--precision exact`,
@@ -107,7 +110,7 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   each row's reduction order, so `W > 1` matches `W = 1` at `0 ULP`. Batched MTP verifies `2W` rows in one trunk pass.
   Two to four greedy lanes on Qwen3.8-27B or Qwen4-35B-A3B use the certified `C_VERIFY_NAX_QMV` affine NAX
   projections on NAX GPUs, and one to four greedy lanes on Qwen3.8-27B use the certified `C_VERIFY_NAX_SDPA` decode
-  attention on NAX GPUs.
+  attention on NAX GPUs. These widths describe native MTP.
 - Build every custom kernel in `native/` with `vf::metal_kernel` (`native/metal_kernel.hpp`), never
   `mx::fast::metal_kernel`. On an older GPU without NAX a pipeline can allow fewer threads than a launch asks for,
   and MLX then refuses the launch.

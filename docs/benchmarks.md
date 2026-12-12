@@ -39,7 +39,9 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    (combining `C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA` at `W = 2..4`) at every
    context length on NAX GPUs. Both plans keep native `2W` MTP verification
    active. On NAX GPUs, one to four greedy Qwen27 streams with `--draft-model`
-   use `C_VERIFY_NAX_SDPA` for external DFlash2 verification. Under
+   use `C_VERIFY_NAX_SDPA` for external DFlash2 verification. At `W = 1`,
+   a Q4 draft with a block size of at least eight and supported affine target
+   projections also uses `C_VERIFY_NAX_QMV` for eight-row verification. Under
    `--precision auto`, concurrent streams (`W > 1`) share ragged cohort
    prefill tails and preserve exact batched decode outside these routes.
    Sampled or constrained streams, Qwen4 MoE at width one and GPUs without
@@ -65,7 +67,8 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    keep bit-exact `FP32`/reference paths), `C_VERIFY_NAX_QMV` affine NAX
    decode projections on `Qwen3.8-27B` and `Qwen4-35B-A3B` verify against the
    `FP32` reference within tolerance for two to four greedy streams on NAX
-   GPUs, and `C_VERIFY_NAX_SDPA` Metal 4 NAX 4-SG Split-D `BF16` decode SDPA
+   GPUs and for eligible single-stream Qwen3.8-27B DFlash2 eight-row verification.
+   `C_VERIFY_NAX_SDPA` Metal 4 NAX 4-SG Split-D `BF16` decode SDPA
    on `Qwen3.8-27B` verifies against the `FP32` reference within tolerance for
    one to four greedy streams on NAX GPUs.
 4. **Prompt sources:** On M5 Pro, input lengths inferred from Vesperforge

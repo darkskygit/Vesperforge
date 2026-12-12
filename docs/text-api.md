@@ -78,7 +78,9 @@ projections, keeping MTP pair verification active. On these models,
 `Qwen4-35B-A3B` at one lane, sampled or constrained requests, GPUs without NAX
 and `exact` mode keep bit-exact decode (`docs/runtime.md`). The CLI's
 `--draft-model` also uses certified `C_VERIFY_NAX_SDPA` for one to four
-greedy Qwen3.8-27B lanes on NAX GPUs in `auto`. The server uses native MTP.
+greedy Qwen3.8-27B lanes on NAX GPUs in `auto`. An eligible single greedy lane
+also uses `C_VERIFY_NAX_QMV` for eight-row external verification with a Q4
+draft and supported affine target projections. The server uses native MTP.
 
 ## WebSocket
 

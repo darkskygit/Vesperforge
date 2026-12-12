@@ -8222,6 +8222,7 @@ mod tests {
         let exact = Plan::EXACT;
         let qmm = Plan::C_QWEN_DFLASH_QMM;
         let sdpa = Plan::C_VERIFY_NAX_SDPA;
+        let stacked = Plan::DFLASH2_NAX_VERIFY;
         for (plans, expected) in [
             (&[exact][..], exact),
             (&[exact, exact][..], exact),
@@ -8232,6 +8233,8 @@ mod tests {
             (&[sdpa, sdpa][..], sdpa),
             (&[sdpa, qmm][..], exact),
             (&[sdpa, exact][..], exact),
+            (&[stacked][..], stacked),
+            (&[stacked, sdpa][..], exact),
         ] {
             assert_eq!(dflash2_batch_plan(plans.iter().copied()), expected);
         }
