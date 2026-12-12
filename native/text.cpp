@@ -1107,6 +1107,7 @@ struct FlashFold {
     Array hidden;                      // [rows, 4 x hidden] residual streams before the final mixer
     std::span<const uint32_t> tokens;  // the step's input tokens
     int32_t last_position;             // trunk position of the step's last row
+    bool decoding;
 };
 
 // Fold every committed (hidden[t], token[t + 1]) pair of plain trunk steps into the
@@ -1153,6 +1154,11 @@ void flash_mtp_observe(const Model& model, std::span<const FlashFold> folds, boo
         head.pending_position = fold.last_position;
         head.consumed = false;
         head.copy.append(fold.tokens);
+        if (layout.shortlist) {
+            const int32_t first = fold.last_position - count + 1;
+            if (fold.decoding) head.shortlist.commit(fold.tokens, first);
+            else head.shortlist.prefill(fold.tokens, first);
+        }
         heads.push_back(&head);
     }
     if (total > 0) {
@@ -1615,7 +1621,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             return;
         }
         auto hidden = hc_residual ? hc_write(x, hc_residual->first, hc_residual->second) : x;
-        const FlashFold fold{&session, hidden, tokens, position_ids[3 * (rows - 1)]};
+        const FlashFold fold{&session, hidden, tokens, position_ids[3 * (rows - 1)], decoding};
         flash_mtp_observe(model, {&fold, 1}, bulk);
     };
     const bool capture_dflash = !model.dense_27b && !model.glm &&
@@ -2296,7 +2302,7 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
     for (const auto& view : views) {
         if (view.session.flash_mtp && view.session.flash_mtp->valid) {
             folds.push_back({&view.session, view.slice(x), view.tokens,
-                             view.position_ids[3 * (view.rows - 1)]});
+                             view.position_ids[3 * (view.rows - 1)], false});
         }
     }
     if (!folds.empty()) {
@@ -3058,10 +3064,37 @@ uint32_t mtp_draft(Session& session, uint32_t token) {
 }
 
 
+Array flash_mtp_draft_readout(const Model& model, const Array& mixed, flash_mtp::DraftTier tier,
+                              std::optional<Array>* predicted_input = nullptr) {
+    const auto& w = model.weights;
+    const auto& layout = *model.flash_mtp;
+    const auto& context = precision::current();
+    if (layout.shortlist && !flash_mtp::full_vocab_draft() && !w.has_fast(head_name) &&
+        !(context.phase == precision::Phase::decode && context.has(precision::c_verify_nax_qmv))) {
+        const auto head = flash_mtp::shortlist_head(w, head_name);
+        // Keep the stock route if MLX would cast the affine metadata.
+        if (mixed.dtype() == head.scales.dtype()) {
+            if (tier != flash_mtp::DraftTier::full) {
+                if (predicted_input) *predicted_input = mixed;
+                const int end = tier == flash_mtp::DraftTier::a ? flash_mtp::shortlist_a : flash_mtp::shortlist_b;
+                return flash_mtp::shortlist_argmax(
+                    flash_mtp::shortlist_logits(mixed, head, 0, end),
+                    flash_mtp::shortlist_logits(mixed, head, flash_mtp::shortlist_tail, flash_mtp::shortlist_vocab));
+            }
+        }
+    }
+    auto scores = layout.draft_head
+        ? flash_mtp::project_draft_head(*layout.draft_head, mixed, false, w.pair_exact_four)
+        : w.linear(mixed, head_name);
+    if (layout.draft_head) ++flash_mtp::draft_head_calls;
+    return mx::astype(mx::argmax(mx::reshape(scores, {-1}), 0), mx::uint32);
+}
+
 // Flash MTP head step: fold all pairs but the last into the head cache, run the full
 // head layer on the last pair and return the lazy draft token (uint32 scalar).
 Array flash_mtp_draft_token(const Model& model, flash_mtp::State& head, const Array& hidden,
-                            const Array& tokens) {
+                            const Array& tokens, flash_mtp::DraftTier tier,
+                            std::optional<Array>* predicted_input = nullptr) {
     if (!head.valid) {
         throw std::logic_error("Flash MTP head timeline is invalid");
     }
@@ -3093,17 +3126,12 @@ Array flash_mtp_draft_token(const Model& model, flash_mtp::State& head, const Ar
     const auto readout = hc_v2 ? flash_hc_v2::project(w, layout.mixer, x, false) : std::nullopt;
     auto mixed = readout ? readout->mixed
                          : hc_mix(w, layout.mixer, hc_norm(x, w.get(layout.mixer + ".hc_norm.weight")));
-    auto scores = layout.draft_head
-        ? flash_mtp::project_draft_head(*layout.draft_head, mixed, false, w.pair_exact_four)
-        : w.linear(mixed, head_name);
-    if (layout.draft_head) {
-        ++flash_mtp::draft_head_calls;
-    }
+    auto draft = flash_mtp_draft_readout(model, mixed, tier, predicted_input);
     ++head.stats.draft_rows;
     ++head.stats.drafts;
     ++flash_mtp::totals.draft_rows;
     ++flash_mtp::totals.drafts;
-    return mx::astype(mx::argmax(mx::reshape(scores, {-1}), 0), mx::uint32);
+    return draft;
 }
 
 // Head drafts for W lanes in one head-layer pass: per lane the fused input and the history
@@ -3172,7 +3200,9 @@ uint32_t flash_mtp_draft(Session& session, uint32_t token) {
         throw std::invalid_argument("MTP draft token exceeds the vocabulary");
     }
     auto& head = *session.flash_mtp;
-    auto draft = flash_mtp_draft_token(model, head, *head.pending, Array(&token, {1}, mx::uint32));
+    auto shortlist = head.shortlist;
+    if (model.flash_mtp->shortlist) shortlist.commit({&token, 1}, head.pending_position + 1);
+    auto draft = flash_mtp_draft_token(model, head, *head.pending, Array(&token, {1}, mx::uint32), shortlist.tier());
     head.consumed = true;
     std::vector<Array> roots{draft};
     flash_mtp::retain(roots, head);
@@ -3190,6 +3220,7 @@ uint32_t flash_mtp_draft(Session& session, uint32_t token) {
     }
     mx::eval(std::move(roots));
     const uint32_t draft_id = draft.item<uint32_t>();
+    head.shortlist = shortlist;
     if (early_ple) {
         for (size_t i = 0; i < model.layers.size(); ++i) {
             if (model.layers[i].has_ple && session.layers[i].ple.hash_tables) {
@@ -3264,6 +3295,7 @@ struct FlashVerifyOutput {
     bool early_ple = false;
     std::optional<Array> draft;
     std::optional<Array> predicted_pending;
+    std::optional<Array> predicted_draft_input;
     std::optional<transaction::AttentionMark> head_before;
 };
 
@@ -3531,7 +3563,8 @@ FlashVerifyOutput verify_flash_trunk_rows(
                 const auto next_token = mx::reshape(mx::slice(readout, {rows - 1, 1}, {rows, 2}), {1});
                 const auto next_ids = mx::concatenate({Array(ids.data() + 1, {rows - 1}, mx::uint32), next_token});
                 out.predicted_pending = flash_mtp::own_row(out.head_rows, rows - 1);
-                out.draft = flash_mtp_draft_token(model, *mtp_head, out.head_rows, next_ids);
+                out.draft = flash_mtp_draft_token(model, *mtp_head, out.head_rows, next_ids,
+                                                 mtp_head->shortlist.tier(), &out.predicted_draft_input);
                 std::vector<Array> roots;
                 flash_mtp::retain(roots, *mtp_head);
                 for (const auto& root : roots) {
@@ -3620,6 +3653,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
         restore_head();
         out.head_before.reset();
         out.draft.reset();
+        out.predicted_draft_input.reset();
     }
 
     if (check) {
@@ -3710,11 +3744,18 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         result.tokens[k] = trunk.verified[std::min(k, count - 1)];
     }
     result.count = static_cast<uint32_t>(count);
+    auto shortlist = head.shortlist;
+    if (model.flash_mtp->shortlist) {
+        shortlist.commit({trunk.verified.data(), static_cast<size_t>(count)}, position + 1);
+    }
     const bool draft_ready = trunk.draft.has_value();
     if (!draft_ready) {
         // The head folds every committed row with the token after it and drafts past the last.
         trunk.draft = flash_mtp_draft_token(model, head, count == rows ? trunk.head_rows : flash_mtp::rows(trunk.head_rows, 0, count),
-                                            Array(trunk.verified.data(), {count}, mx::uint32));
+                                            Array(trunk.verified.data(), {count}, mx::uint32), shortlist.tier());
+    } else if (trunk.predicted_draft_input && shortlist.tier() > head.shortlist.tier()) {
+        // The accepted head cache is valid. A wider tier needs a new draft readout.
+        trunk.draft = flash_mtp_draft_readout(model, *trunk.predicted_draft_input, shortlist.tier());
     }
     head.stats.committed += result.count;
     flash_mtp::totals.committed += result.count;
@@ -3728,6 +3769,7 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         mx::eval(std::move(roots));
     }
     result.draft = trunk.draft->item<uint32_t>();
+    head.shortlist = shortlist;
     head.copy.append(ids.first(count));
     if (trunk.early_ple && !flash_mtp_check() && !session.stops(trunk.verified[count - 1])) {
         const auto& w = model.weights;
@@ -4567,7 +4609,12 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     mx::eval(std::move(roots));
     const auto* draft_ids = drafts.data<uint32_t>();
     for (size_t n = 0; n < heads.size(); ++n) {
-        results[head_lanes[n]].draft = draft_ids[n];
+        const size_t lane = head_lanes[n];
+        auto& result = results[lane];
+        result.draft = draft_ids[n];
+        if (model.flash_mtp->shortlist) {
+            heads[n]->shortlist.commit({result.tokens, result.count}, lanes[lane].position + 1);
+        }
     }
     ++mtp_batch_steps_by_width[width];
 }
@@ -4972,6 +5019,7 @@ void check_flash_mtp(Model& model) {
     check_attention(w, Layer{layout->layer, false, false}, g.hidden_size, false, g);
     check_flash_moe(w, layout->layer, model.flash_mtp_experts, g);
     layout->draft_head = flash_mtp::build_draft_head(w, head_name, model.flash_draft_head_allowed, g.hidden_size);
+    layout->shortlist = !layout->draft_head && flash_mtp::shortlist_weights(w, head_name);
     model.flash_mtp = std::move(layout);
 }
 
@@ -5182,7 +5230,7 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
             refs[n] = &heads[n];
         }
         if (lanes == 1) {
-            roots.push_back(flash_mtp_draft_token(model, heads[0], hidden, tokens));
+            roots.push_back(flash_mtp_draft_token(model, heads[0], hidden, tokens, heads[0].shortlist.tier()));
         } else {
             const std::array inputs{hidden, hidden, hidden, hidden};
             const std::array token_rows{tokens, tokens, tokens, tokens};
@@ -8663,6 +8711,9 @@ extern "C" int vf_text_session_snapshot_import(
                                          limit, {fault, owner, physical_pages, 0});
             if (tokens && session.flash_mtp && session.flash_mtp->valid) {
                 session.flash_mtp->copy.append({tokens, static_cast<size_t>(length)});
+                if (session.model.flash_mtp->shortlist) {
+                    session.flash_mtp->shortlist.prefill({tokens, static_cast<size_t>(length)}, 0);
+                }
             }
             if (session.flash_dflash2) {
                 session.flash_dflash2->reset();

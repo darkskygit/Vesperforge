@@ -64,6 +64,72 @@ struct DraftHead {
     uint64_t bytes = 0;
 };
 
+inline constexpr int shortlist_vocab = 248320;
+inline constexpr int shortlist_a = 98304;
+inline constexpr int shortlist_b = 148480;
+inline constexpr int shortlist_tail = 248000;
+inline constexpr int first_special = 248044;
+
+enum class DraftTier : uint8_t { a, b, full };
+
+class DraftShortlist {
+public:
+    DraftTier tier() const { return tier_; }
+
+    void prefill(std::span<const uint32_t> tokens, int32_t first) {
+        for (uint32_t token : new_tokens(tokens, first)) {
+            if (token < first_special) note_tail(required(token));
+        }
+        tier_ = recent_b_ < recent_ ? DraftTier::full
+              : recent_a_ < recent_ ? DraftTier::b : DraftTier::a;
+        run_a_ = run_b_ = 0;
+    }
+
+    void commit(std::span<const uint32_t> tokens, int32_t first) {
+        for (uint32_t token : new_tokens(tokens, first)) {
+            if (token >= first_special) continue;
+            const auto need = required(token);
+            note_tail(need);
+            run_a_ = streak(run_a_, need == DraftTier::a, demote_after);
+            run_b_ = streak(run_b_, need != DraftTier::full, demote_after);
+            if (need > tier_) tier_ = need;
+            if (run_a_ == demote_after) tier_ = DraftTier::a;
+            else if (tier_ == DraftTier::full && run_b_ == demote_after) tier_ = DraftTier::b;
+        }
+    }
+
+private:
+    static constexpr int prompt_tail = 64;
+    static constexpr int demote_after = 24;
+
+    static DraftTier required(uint32_t token) {
+        return token < shortlist_a || token >= shortlist_tail ? DraftTier::a
+             : token < shortlist_b ? DraftTier::b : DraftTier::full;
+    }
+
+    static uint8_t streak(int previous, bool keep, int cap) {
+        return keep ? static_cast<uint8_t>(std::min(previous + 1, cap)) : 0;
+    }
+
+    void note_tail(DraftTier need) {
+        recent_ = streak(recent_, true, prompt_tail);
+        recent_a_ = streak(recent_a_, need == DraftTier::a, prompt_tail);
+        recent_b_ = streak(recent_b_, need != DraftTier::full, prompt_tail);
+    }
+
+    std::span<const uint32_t> new_tokens(std::span<const uint32_t> tokens, int32_t first) {
+        // A target token can be returned by verify before a later plain step consumes it.
+        const size_t skip = static_cast<size_t>(std::max<int64_t>(next_ - first, 0));
+        next_ = std::max(next_, int64_t(first) + static_cast<int64_t>(tokens.size()));
+        return tokens.subspan(std::min(skip, tokens.size()));
+    }
+
+    int64_t next_ = 0;
+    DraftTier tier_ = DraftTier::full;
+    uint8_t recent_ = 0, recent_a_ = 0, recent_b_ = 0;
+    uint8_t run_a_ = 0, run_b_ = 0;
+};
+
 // Tensor names of the head, resolved once from the loaded checkpoint.
 struct Layout {
     std::string root;   // e.g. "mtp"
@@ -71,6 +137,7 @@ struct Layout {
     std::string mixer;  // root + ".hyper_connection_mixer"
     int top_k = 10;     // `mtp_num_experts_per_tok`, else the trunk's top-k.
     std::optional<DraftHead> draft_head = std::nullopt;
+    bool shortlist = false;
 
     std::string attn() const { return layer + ".self_attn"; }
 };
@@ -246,6 +313,49 @@ inline Array project_draft_head(const DraftHead& head, const Array& x, bool exac
                                       mx::expand_dims(head.scales, 0), mx::expand_dims(head.biases, 0),
                                       true, head.group_size, head.bits);
     return mx::squeeze(lanes, 1);
+}
+
+inline bool full_vocab_draft() {
+    // Set VESPERFORGE_MTP_FULL_VOCAB=1 to compare with the stock draft readout.
+    const auto* setting = std::getenv("VESPERFORGE_MTP_FULL_VOCAB");
+    return setting && std::string_view(setting) == "1";
+}
+
+inline bool shortlist_weights(const Weights& weights, const std::string& name) {
+    if (weights.is_iq4_nl(name) || !weights.affine(name) ||
+        !weights.has(name + ".scales") || !weights.has(name + ".biases")) {
+        return false;
+    }
+    const auto& w = weights.get(name + ".weight");
+    const auto& scales = weights.get(name + ".scales");
+    const auto& biases = weights.get(name + ".biases");
+    return w.ndim() == 2 && w.shape(0) == shortlist_vocab && w.dtype() == mx::uint32 &&
+           scales.ndim() == 2 && scales.shape(0) == shortlist_vocab &&
+           scales.shape() == biases.shape() && scales.dtype() == biases.dtype() &&
+           w.flags().row_contiguous && scales.flags().row_contiguous && biases.flags().row_contiguous;
+}
+
+inline AffineProjection shortlist_head(const Weights& weights, const std::string& name) {
+    return {weights.get(name + ".weight"), weights.get(name + ".scales"),
+            weights.get(name + ".biases"), weights.quant(name)};
+}
+
+inline Array shortlist_logits(const Array& x, const AffineProjection& head, int first, int last) {
+    const auto slice = [first, last](const Array& tensor) {
+        return mx::slice(tensor, {first, 0}, {last, tensor.shape(1)});
+    };
+    return mx::quantized_matmul(x, slice(head.weight), slice(head.scales), slice(head.biases),
+                                true, head.params.group_size, head.params.bits);
+}
+
+inline Array shortlist_argmax(const Array& prefix, const Array& tail) {
+    const auto a = mx::argmax(prefix, 1, true);
+    const auto b = mx::argmax(tail, 1, true);
+    const auto a_max = mx::take_along_axis(prefix, a, 1);
+    const auto b_max = mx::take_along_axis(tail, b, 1);
+    // All prefix IDs precede the retained tail IDs, including on equal scores.
+    return mx::reshape(mx::where(mx::greater(b_max, a_max),
+                                 mx::add(b, Array(uint32_t(shortlist_tail))), a), {});
 }
 
 // Committed trunk inputs of one session and an n-gram index over them. A verification step
@@ -437,6 +547,7 @@ private:
 struct State {
     AttentionCache attention;            // Head K/V, index bank (QSA layer, no GDN or PLE).
     CopyHistory copy;                    // Committed trunk inputs on this head's timeline.
+    DraftShortlist shortlist;
     flash_decode_moe::State decode_moe;  // Fused expert bindings of the head MLP.
     std::optional<Array> pending;        // [1, 4 x hidden] residual streams of the newest trunk row.
     int32_t pending_position = 0;        // Trunk position of `pending`.
@@ -452,6 +563,7 @@ struct State {
     void invalidate() {
         valid = false;
         pending.reset();
+        shortlist = {};
     }
 };
 

@@ -19,6 +19,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 const mlx::core::array& vf_vision_embedding_array(const void*) {
@@ -462,6 +463,154 @@ std::vector<std::vector<uint32_t>> decode_mtp_batch2(
     return out;
 }
 
+void test_draft_shortlist_state() {
+    using namespace vf::flash_mtp;
+    DraftShortlist english, other;
+    const std::array broad{uint32_t(shortlist_b)};
+    const std::array chinese{uint32_t(shortlist_a)};
+    const std::array narrow{uint32_t{17}};
+    const std::array special{uint32_t(first_special)};
+    std::array<uint32_t, 64> suffix{};
+    suffix.fill(narrow[0]);
+    english.prefill(broad, 0);
+    english.prefill(std::span(suffix).first(63), 1);
+    english.prefill(special, 64);
+    CHECK(english.tier() == DraftTier::full, "special or chunk boundary dropped a recent wide token");
+    english.prefill(narrow, 65);
+    CHECK(english.tier() == DraftTier::a, "older prompt text locked the tier");
+    other.prefill(chinese, 0);
+    CHECK(other.tier() == DraftTier::b && english.tier() == DraftTier::a, "prompt tiers crossed lanes");
+
+    english.commit(chinese, 66);
+    CHECK(english.tier() == DraftTier::b, "A did not widen to B");
+    english.commit(broad, 67);
+    CHECK(english.tier() == DraftTier::full, "B did not widen to full");
+    other.commit(narrow, 1);
+    CHECK(other.tier() == DraftTier::b, "another lane changed the streak");
+
+    std::array<uint32_t, 23> streak{};
+    streak.fill(chinese[0]);
+    english.commit(streak, 68);
+    english.commit(streak, 68);
+    english.commit(special, 91);
+    CHECK(english.tier() == DraftTier::full, "replayed or special tokens advanced the B streak");
+    english.commit(chinese, 92);
+    CHECK(english.tier() == DraftTier::b, "full did not narrow to B");
+    streak.fill(narrow[0]);
+    english.commit(streak, 93);
+    CHECK(english.tier() == DraftTier::b, "B narrowed too early");
+    english.commit(narrow, 116);
+    CHECK(english.tier() == DraftTier::a, "B did not narrow to A");
+    english.commit(broad, 117);
+    CHECK(english.tier() == DraftTier::full && other.tier() == DraftTier::b, "A did not widen independently");
+    std::puts("PASS: draft_shortlist_state");
+}
+
+void test_draft_shortlist_readout(const vf::Model& model) {
+    using namespace vf::flash_mtp;
+    const auto head = shortlist_head(model.weights, vf::head_name);
+    const auto x = normal({1, a3b.hidden}, 802, 0.25f);
+    auto full = model.weights.linear(x, vf::head_name);
+    mx::eval(full, head.weight, head.scales, head.biases);
+    CHECK(model.flash_mtp->shortlist && !model.flash_mtp->draft_head, "shared Q4 head did not opt in");
+    const std::array tensors{&head.weight, &head.scales, &head.biases};
+    for (int end : {shortlist_a, shortlist_b}) {
+        // Let prior readouts release their temporary buffers before sampling.
+        mx::synchronize();
+        const auto active = mx::get_active_memory();
+        std::vector<Array> views;
+        views.reserve(2 * tensors.size());
+        for (const auto* tensor : tensors) {
+            views.push_back(mx::slice(*tensor, {0, 0}, {end, tensor->shape(1)}));
+            views.push_back(mx::slice(*tensor, {shortlist_tail, 0}, {shortlist_vocab, tensor->shape(1)}));
+        }
+        mx::eval(views);
+        mx::synchronize();
+        CHECK(mx::get_active_memory() == active, "shortlist slices added resident bytes");
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const auto* tensor = tensors[i];
+            const auto& early = views[2 * i];
+            const auto& tail = views[2 * i + 1];
+            CHECK(early.data_shared_ptr() == tensor->data_shared_ptr() &&
+                  tail.data_shared_ptr() == tensor->data_shared_ptr() &&
+                  tail.offset() == tensor->offset() + int64_t(shortlist_tail) * tensor->shape(1) *
+                                   static_cast<int64_t>(tensor->itemsize()),
+                  "shortlist slice copied weights or lost its offset");
+        }
+        const auto prefix = shortlist_logits(x, head, 0, end);
+        const auto tail = shortlist_logits(x, head, shortlist_tail, shortlist_vocab);
+        for (const auto& [actual, first, upper] :
+             {std::tuple{prefix, 0, end}, std::tuple{tail, shortlist_tail, shortlist_vocab}}) {
+            const auto expected = mx::slice(full, {0, first}, {1, upper});
+            CHECK(mx::array_equal(mx::view(actual, mx::uint16), mx::view(expected, mx::uint16)).item<bool>(),
+                  "shortlist logits changed BF16 bits");
+        }
+        auto selected = shortlist_argmax(prefix, tail);
+        const auto prefix_max = mx::astype(mx::max(prefix), mx::float32).item<float>();
+        const auto tail_max = mx::astype(mx::max(tail), mx::float32).item<float>();
+        const uint32_t expected = tail_max > prefix_max
+            ? shortlist_tail + mx::argmax(tail, 1).item<uint32_t>() : mx::argmax(prefix, 1).item<uint32_t>();
+        CHECK(selected.item<uint32_t>() == expected, "shortlist argmax did not restore the global ID");
+        const auto full_id = mx::argmax(full, 1).item<uint32_t>();
+        if (full_id < uint32_t(end) || full_id >= uint32_t(shortlist_tail)) {
+            CHECK(expected == full_id, "retained full-vocabulary winner changed");
+        }
+        std::optional<Array> predicted;
+        const auto tier = end == shortlist_a ? DraftTier::a : DraftTier::b;
+        CHECK(vf::flash_mtp_draft_readout(model, x, tier, &predicted).item<uint32_t>() == expected &&
+              predicted.has_value(), "single-stream draft did not use its shortlist tier");
+    }
+    const Array prefix({1.f, 5.f, 5.f}, {1, 3}, mx::float32);
+    const Array tie({5.f, 5.f}, {1, 2}, mx::float32);
+    const Array tail_wins({5.f, 6.f}, {1, 2}, mx::float32);
+    CHECK(shortlist_argmax(prefix, tie).item<uint32_t>() == 1, "tie did not choose the lower ID");
+    CHECK(shortlist_argmax(prefix, tail_wins).item<uint32_t>() == shortlist_tail + 1, "tail offset lost");
+    std::optional<Array> full_input;
+    CHECK(vf::flash_mtp_draft_readout(model, x, DraftTier::full, &full_input).item<uint32_t>() ==
+          mx::argmax(full, 1).item<uint32_t>() && !full_input.has_value(), "full tier retained its projection input");
+    setenv("VESPERFORGE_MTP_FULL_VOCAB", "1", 1);
+    std::optional<Array> bypassed;
+    CHECK(vf::flash_mtp_draft_readout(model, x, DraftTier::a, &bypassed).item<uint32_t>() ==
+          mx::argmax(full, 1).item<uint32_t>() && !bypassed.has_value(), "stock readout switch did not bypass slices");
+    unsetenv("VESPERFORGE_MTP_FULL_VOCAB");
+    std::puts("PASS: draft_shortlist_readout");
+}
+
+void test_draft_shortlist_sessions(void* model) {
+    using namespace vf::flash_mtp;
+    const std::vector<uint32_t> prompt_a(16, 17), prompt_b(16, shortlist_a);
+    setenv("VESPERFORGE_MTP_FULL_VOCAB", "1", 1);
+    const auto stock_a = decode_mtp(model, prompt_a, 8);
+    const auto stock_b = decode_mtp(model, prompt_b, 8);
+    unsetenv("VESPERFORGE_MTP_FULL_VOCAB");
+    CHECK(decode_mtp(model, prompt_a, 8) == stock_a, "A changed committed target IDs");
+    CHECK(decode_mtp(model, prompt_b, 8) == stock_b, "B changed committed target IDs");
+
+    void* opaque = nullptr;
+    ok(vf_text_session_new_bounded(model, 48, &opaque, error_buffer, sizeof(error_buffer)), "shortlist session");
+    ok(vf_text_mtp_enable(opaque, error_buffer, sizeof(error_buffer)), "shortlist enable");
+    auto& session = *static_cast<vf::Session*>(opaque);
+    prefill(opaque, prompt_a);
+    CHECK(session.flash_mtp->shortlist.tier() == DraftTier::a, "prefill did not seed the prompt tier");
+    uint64_t mark = 0;
+    ok(vf_text_session_savepoint(opaque, &mark, error_buffer, sizeof(error_buffer)), "shortlist savepoint");
+    const uint32_t token = shortlist_a;
+    const auto pos = make_positions(static_cast<int>(prompt_a.size()), 1);
+    uint32_t next = 0;
+    ok(vf_text_decode_p(opaque, &token, pos.data(), 1, nullptr, 0, nullptr, vf::vocabulary, &next,
+                        vf::precision::exact, nullptr, error_buffer, sizeof(error_buffer)), "widen shortlist");
+    CHECK(session.flash_mtp->shortlist.tier() == DraftTier::b, "plain commit did not widen the tier");
+    ok(vf_text_session_rollback(opaque, mark, error_buffer, sizeof(error_buffer)), "shortlist rollback");
+    CHECK(!session.flash_mtp->valid && session.flash_mtp->shortlist.tier() == DraftTier::full,
+          "rollback retained the discarded draft tier");
+    ok(vf_text_session_reset(opaque, error_buffer, sizeof(error_buffer)), "shortlist reset");
+    prefill(opaque, prompt_b);
+    CHECK(session.flash_mtp->valid && session.flash_mtp->shortlist.tier() == DraftTier::b,
+          "reset retained the previous prompt tier");
+    vf_text_session_free(opaque);
+    std::puts("PASS: draft_shortlist_target_parity");
+}
+
 void test_draft_head_policy_and_zero_ulp() {
     const auto p0 = make_prompt(32, 101);
     const auto p1 = make_prompt(40, 202);
@@ -551,6 +700,8 @@ void test_draft_head_policy_and_zero_ulp() {
     CHECK(stats_4b[0] == 0 && stats_4b[4] == 0, "4-bit lm_head should default to 0 B shared head");
     CHECK(vf_text_model_weight_bytes(default_4b) == base_4b_bytes, "4-bit lm_head changed bytes");
     CHECK(decode_mtp(default_4b, p0, decode_count) == plain_4b_tokens, "4-bit default W=1 differs");
+    test_draft_shortlist_readout(*static_cast<const vf::Model*>(default_4b));
+    test_draft_shortlist_sessions(default_4b);
     vf_text_model_free(default_4b);
     mx::synchronize();
     mx::clear_cache();
@@ -650,6 +801,7 @@ int main() {
     try {
         mx::set_default_device(mx::Device::gpu);
         mx::set_cache_limit(size_t{128} << 20);
+        test_draft_shortlist_state();
         test_draft_head_policy_and_zero_ulp();
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
