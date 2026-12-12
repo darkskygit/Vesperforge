@@ -97,12 +97,24 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    `200K` at `W=1` and from `8K` to `128K` at `W=4`. The four-stream
    `200K` point retains its v0.0.22 measurement.
 
-   `Ling-3.2-air` and `Inkling-2-Mini` use re-tokenized prompts capped at
-   `target - 256` (`7,936`, `199,744`, `999,744`). Ling truncates longer
-   transcripts without repetition. Inkling concatenates shorter transcripts
+   The original v0.0.22 `Ling-3.2-air` and `Inkling-2-Mini` runs used
+   re-tokenized prompts capped at `target - 256` (`7,936`, `199,744`, `999,744`).
+   Ling truncates longer transcripts without repetition. Inkling concatenates shorter transcripts
    as `ids + ids` before truncation. Each stream in a `W=4` run receives a
    distinct session so prefix caching cannot collapse the four prompts into
    one.
+
+   On M5 Ultra, both v0.0.35 diagnostics with native block-`FP8`
+   `inclusionAI/Ling-3.2-air` failed at the first prefill step before decoding.
+   They used nominal `8K` inputs, `max_tokens: 8` and `--requests --precision auto`
+   at `W=1` and `W=4`. Both diagnostics passed under the same conditions with the
+   [prefill and batched decode fix](https://github.com/darkskygit/Vesperforge/commit/873c0449ed764611cf2b559f0dbdb8e80d86e165),
+   which landed on main after the v0.0.35 package. The benchmark tables retain
+   the original v0.0.22 Ling results because these runs served as diagnostics.
+
+   The original v0.0.22 `Inkling-2-Mini` `1M W=1` run used DSpark.
+   Since v0.0.33, Inkling uses DSpark at `W=1` when eligible and skips it for
+   prompts of 262,144 tokens or more.
 5. **oMLX baseline configuration:** The main `oMLX` (`0.8.6rc1` on M5 Ultra `1M`
    and M5 Pro `Qwen4-35B-A3B`, `0.8.5` on M5 Max, M5 Pro `Qwen3.8-27B`, M5 Ultra
    `Qwen3.8-27B` `8K` to `128K` and M5 Ultra `GLM-5.3-Flash` `8K/32K/64K W=1`

@@ -401,7 +401,8 @@
           },
           "methodologyNotes": [
             "Longer transcripts are truncated at the prompt budget without repetition.",
-            "Single-stream runs use the checkpoint's native NextN speculative head."
+            "Single-stream runs use the checkpoint's native NextN speculative head.",
+            "These results predate a regression in packed projections that the main branch has since fixed."
           ],
           "readme": {
             "readmeFormat": {
@@ -451,7 +452,7 @@
           },
           "methodologyNotes": [
             "Shorter transcripts are concatenated before truncation to the prompt budget.",
-            "Single-stream runs use the native DSpark drafter. Concurrent runs decode without drafting."
+            "Single-stream runs use DSpark when eligible. Newer releases skip it for long prompts. Concurrent runs decode without drafting."
           ],
           "readme": {
             "readmeFormat": {

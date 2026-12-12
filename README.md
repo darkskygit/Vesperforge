@@ -113,12 +113,16 @@ Each format loads every variant except these:
   (`--no-mtp` or `VESPERFORGE_MTP=0` disables it), switches automatically to
   `4x` YaRN scaling past `256K` through `1M`, and supports optional `Q8` KV
   caching (`VESPERFORGE_BAILING_KV_Q8=1`). Disk prompt snapshots
-  (`--context-cache`) are not supported.
+  (`--context-cache`) are not supported. In v0.0.23 through v0.0.35, Ling-3.2's
+  shared block-`FP8` prefill and batched decode code can read the original
+  projections after packing frees them. The same code also serves prompts beyond
+  the nominal `8K` used in diagnostics. See the
+  [fix on main](https://github.com/darkskygit/Vesperforge/commit/873c0449ed764611cf2b559f0dbdb8e80d86e165).
 - Inkling-2-Mini uses the checkpoint's packed NVFP4 and MXFP8 expert weights
   directly. The loader validates `hf_quant_config.json` and skips the vision
   tower. The optional `mtp.safetensors` draft head uses DSpark by default at
-  `W=1` when the wired memory budget has room (`--no-mtp` or
-  `VESPERFORGE_MTP=0` disables it). Inkling-2-Mini supports text input and
+  `W=1` when wired memory permits and the prompt has fewer than 262,144 tokens
+  (`--no-mtp` or `VESPERFORGE_MTP=0` disables it). Inkling-2-Mini supports text input and
   in-memory session rollback, and does not support `--context-cache` or
   `--mtp-probe`.
 - ERNIE-5.5-Flash-Preview loads the native `154.5 GiB` SafeTensors checkpoint
@@ -332,12 +336,14 @@ describe the 4-bit MLX weights measured in those runs.
 The `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` and `GLM-5.3-Flash` SafeTensors
 checkpoints include a speculative head.
 `DeepSeek-V4.1-Flash` runs the 3-bit mixed-precision MLX checkpoint with its
-native 3-layer DSpark speculative drafter at `W=1` (`0 ULP` verification). `Ling-3.2-air`
-uses `inclusionAI/Ling-3.2-air` in native block-`FP8` SafeTensors (`120.4 GiB`) with its
-`NextN` speculative head at `W=1` (hitting `2,011.5 / 54.4 tok/s` at `200K W=1`
-and `1,885.1 / 78.0 tok/s` at `200K W=4` in `126.7` to `127.3 GiB`). `Inkling-2-Mini`
-uses `thinkingmachines/Inkling-2-Mini` in native `NVFP4`/`MXFP8` SafeTensors (`18.3 GiB`) with its
-3-layer DSpark speculative head at `W=1`. `Qwen3.8-27B` GGUF rows run
+native 3-layer DSpark speculative drafter at `W=1` (`0 ULP` verification). The original v0.0.22
+`Ling-3.2-air` runs used `inclusionAI/Ling-3.2-air` in native block-`FP8` SafeTensors
+(`120.4 GiB`) with its `NextN` speculative head at `W=1`. The original v0.0.22
+`Inkling-2-Mini` runs used `thinkingmachines/Inkling-2-Mini` in native `NVFP4`/`MXFP8`
+SafeTensors (`18.3 GiB`) with its 3-layer DSpark speculative head at `W=1`.
+Since v0.0.33, Inkling uses DSpark at `W=1` when eligible and skips it for prompts
+of 262,144 tokens or more.
+`Qwen3.8-27B` GGUF rows run
 `unsloth/Qwen3.8-27B-GGUF` in `Q4_0` (where Vesperforge automatically activates the embedded
 speculative head at `82.6%` to `87.4%` acceptance). `Qwen4-35B-A3B` GGUF rows run
 `ggml-org/Qwen4-35B-A3B-GGUF` in three-shard `Q4_K_M` without a speculative head.
