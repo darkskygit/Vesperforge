@@ -118,7 +118,8 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 
 ## Build and test
 
-This repository has no pull-request CI. Run the checks for what you changed before you push.
+Harness and Web changes run Linux tests and browser checks in `.github/workflows/harness-ci.yml`.
+Run the checks for the paths you changed before you push.
 
 ```sh
 export MLX_ROOT=/path/to/mlx                     # tools/release.sh mlx <dir> fetches the pinned MLX

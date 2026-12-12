@@ -1,0 +1,99 @@
+name: Harness CI
+
+on:
+  pull_request:
+    paths:
+      - 'crates/vf-harness/**'
+      - 'crates/vf-harness-proto/**'
+      - 'web/**'
+      - 'tools/harness_web_e2e.mjs'
+      - '.github/workflows/harness-ci.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/vf-harness/**'
+      - 'crates/vf-harness-proto/**'
+      - 'web/**'
+      - 'tools/harness_web_e2e.mjs'
+      - '.github/workflows/harness-ci.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: '-D warnings'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Rust and the Wasm target
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+
+      - name: Test the harness
+        env:
+          VF_REQUIRE_OS_SANDBOX: '1'
+        run: cargo test -p vf-harness-proto -p vf-harness --locked
+
+      - name: Build the harness binary
+        run: cargo build -p vf-harness --release --locked
+
+      - name: Test the Web workspace
+        run: cargo test --manifest-path web/Cargo.toml --workspace --locked
+
+      - name: Install wasm-bindgen from the Web lockfile version
+        run: |
+          version=$(python3 - <<'PY'
+          import tomllib
+
+          with open("web/Cargo.lock", "rb") as lock:
+              packages = tomllib.load(lock)["package"]
+          (version,) = [pkg["version"] for pkg in packages if pkg["name"] == "wasm-bindgen"]
+          print(version)
+          PY
+          )
+          archive="wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz"
+          url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$archive"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$url"
+          curl -fsSLO "$url.sha256sum"
+          read -r digest _ < "$archive.sha256sum"
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
+          tar -xzf "$archive"
+          echo "$RUNNER_TEMP/${archive%.tar.gz}" >> "$GITHUB_PATH"
+
+      - name: Build the browser Wasm package
+        run: |
+          cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
+          wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
+
+      - name: Run the browser checks
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
+          TMPDIR: /tmp
+        run: |
+          "$CHROME_BIN" --version
+          node tools/harness_web_e2e.mjs --harness-bin target/release/vesperforge-harness --web-dir web
+          node web/harness_slash_e2e.mjs --harness-bin target/release/vesperforge-harness --web-dir web

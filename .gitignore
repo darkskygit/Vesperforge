@@ -1,4 +1,6 @@
 /target
+/web/target
+/web/pkg
 /.context
 /session-bench-private/
 /session-bench-sources/
