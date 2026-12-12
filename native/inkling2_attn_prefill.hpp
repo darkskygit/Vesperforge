@@ -179,7 +179,7 @@ inline constexpr auto kPrefillNaxSource = R"metal(
 
     const float scale_log2 = rsqrt(float(HD)) * LOG2E;
     const int q_max_pos = start_pos + q_base + q_valid - 1;
-    const int win_lo = (window_size > 0) ? max(0, start_pos + q_base - window_size + 1) : 0;
+    const int win_lo = HAS_WINDOW ? max(0, start_pos + q_base - window_size + 1) : 0;
     int k_pos = IS_RING ? win_lo : max(page_start, win_lo);
     const int k_limit = IS_RING ? (q_max_pos + 1) : min(page_start + valid_rows, q_max_pos + 1);
 
@@ -207,8 +207,10 @@ inline constexpr auto kPrefillNaxSource = R"metal(
             qk_op.run(q_hi_dev, k_hi, s_acc);
 
             float m_tile[2] = {-INFINITY, -INFINITY};
+            // The earliest query and last key bound the tile's minimum relative distance.
             const bool full_unmasked =
-                can_unmask && (!IS_RING) && (window_size <= 0) && (!HAS_REL_BIAS) &&
+                can_unmask && (!IS_RING) && (!HAS_WINDOW) &&
+                (!HAS_REL_BIAS || ((start_pos + q_base) - (k_pos + step - 1) >= rel_extent)) &&
                 (q_valid == BQ) && (step == BK) &&
                 (k_pos + step - 1 <= start_pos + q_base);
 
@@ -233,7 +235,7 @@ inline constexpr auto kPrefillNaxSource = R"metal(
                     const int kp = k_pos + cc;
                     const int dist = qp - kp;
                     const bool ok = rv && (cc < step) && (dist >= 0) &&
-                                    (window_size <= 0 || dist < window_size);
+                                    (!HAS_WINDOW || dist < window_size);
                     float val = -INFINITY;
                     if (ok) {
                         val = s_acc[i] * scale_log2;
@@ -626,7 +628,8 @@ inline std::vector<Array> prefill_flash_step_metal(
             {mx::float32, mx::float32, mx::float32, mx::bfloat16},
             {32 * q_blocks, gqa_ratio * num_kv_heads, 1}, {32, gqa_ratio, 1},
             {{"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio}, {"IS_RING", is_ring},
-             {"FIRST_PAGE", first_page}, {"HAS_REL_BIAS", has_rel_bias}, {"FINALIZE", finalize}},
+             {"FIRST_PAGE", first_page}, {"HAS_REL_BIAS", has_rel_bias}, {"FINALIZE", finalize},
+             {"HAS_WINDOW", window_size > 0}},
             std::nullopt, false, {});
     }
 

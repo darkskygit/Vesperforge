@@ -606,6 +606,130 @@ void test_prefill_v_tail_nan_regression() {
     }
 }
 
+void test_global_prefill_relative_tile_boundary() {
+    if (!mx::metal::is_nax_available()) return;
+    constexpr int heads = 24, kv_heads = 8, hd = 128, d_rel = 16;
+    constexpr int rel_extent = 1024, last_full_key = 63;
+    const auto rel = mx::slice_update(
+        mx::zeros({rel_extent, d_rel}, mx::bfloat16), mx::full({1, d_rel}, 0.25f, mx::bfloat16),
+        {rel_extent - 1, 0}, {rel_extent, d_rel});
+    const auto dummy = mx::zeros({1}, mx::float32);
+
+    for (int q_len : {15, 16}) {
+        const auto q = mx::zeros({q_len, heads, hd}, mx::bfloat16);
+        const auto r = mx::ones({q_len, heads, d_rel}, mx::bfloat16);
+        const auto sink = mx::zeros({q_len, heads}, mx::bfloat16);
+        for (int distance : {rel_extent - 1, rel_extent, rel_extent + 1}) {
+            const int valid = distance > rel_extent ? 97 : 96;
+            const auto poison = mx::full({128 - valid, kv_heads, hd},
+                                         std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+            const auto zeros = mx::zeros({valid, kv_heads, hd}, mx::bfloat16);
+            const auto k = mx::concatenate({zeros, poison}, 0);
+            const auto v = mx::concatenate({mx::slice_update(
+                zeros, mx::ones({1, kv_heads, hd}, mx::bfloat16),
+                {last_full_key, 0, 0}, {last_full_key + 1, kv_heads, hd}), poison}, 0);
+            const int start = last_full_key + distance;
+            const auto run = [&](int window) {
+                return attn_prefill_detail::prefill_flash_step_metal(
+                    q, r, sink, rel, k, v, dummy, dummy, dummy,
+                    start, 0, valid, 0, window, rel_extent, d_rel, heads / kv_heads,
+                    false, true, true, true)[3];
+            };
+            const auto out = run(0);
+            // The window includes every causal key and forces the masked path.
+            const auto masked = run(start + q_len);
+            const auto label = " at distance=" + std::to_string(distance) + " q=" + std::to_string(q_len);
+            check(mx::all(mx::isfinite(out)).item<bool>(), "poisoned global prefill tail" + label);
+            check(bits_equal(out, masked), "global prefill differs from masked path" + label);
+            // Only key 63 has a nonzero value, so boosting that key raises the first output.
+            const float first = mx::astype(mx::slice(out, {0, 0, 0}, {1, 1, 1}), mx::float32).item<float>();
+            check((first > 0.125f) == (distance == rel_extent - 1), "wrong relative bias boundary" + label);
+        }
+    }
+    std::cout << "PASS: global_prefill_relative_tile_boundary (max_ulp=0)\n";
+}
+
+void test_prefill_window_specialization() {
+    if (!mx::metal::is_nax_available()) return;
+    constexpr int rows = 16, heads = 24, kv_heads = 8, hd = 128, d_rel = 16;
+    constexpr int window = kDefaultSwaWindow, extent = 1024, start = kDefaultSwaRingCapacity - 2;
+    constexpr int lin_base = start - window, spike = 512;
+    static_assert(lin_base == start + rows - kDefaultSwaRingCapacity);
+    const auto q = mx::zeros({rows, heads, hd}, mx::bfloat16);
+    const auto r = mx::ones({rows, heads, d_rel}, mx::bfloat16);
+    const auto sink = mx::zeros({rows, heads}, mx::bfloat16);
+    const auto rel = mx::slice_update(
+        mx::zeros({extent, d_rel}, mx::bfloat16), mx::full({1, d_rel}, 0.25f, mx::bfloat16),
+        {extent - 1, 0}, {extent, d_rel});
+
+    const auto k = mx::zeros({start + rows, kv_heads, hd}, mx::bfloat16);
+    const auto v = mx::slice_update(
+        mx::ones(k.shape(), mx::bfloat16), mx::full({1, kv_heads, hd}, spike, mx::bfloat16),
+        {lin_base, 0, 0}, {lin_base + 1, kv_heads, hd});
+    SwaRingKvCache ring(kv_heads, hd, window, kDefaultSwaRingSlack);
+    ring.append(k, v);
+    const auto k_lin = mx::slice(k, {lin_base, 0, 0}, {start + rows, kv_heads, hd});
+    const auto v_lin = mx::slice(v, {lin_base, 0, 0}, {start + rows, kv_heads, hd});
+
+    // The ring retains the spike at lin_base. Positive windows exclude it.
+    // Use zero relative weights so each visible key and the sink have weight one.
+    const auto no_rel = mx::zeros(rel.shape(), mx::bfloat16);
+    const auto visible = mx::reshape(mx::arange(rows, mx::float32) + float(window + 1), {rows, 1, 1});
+    const auto unlimited = mx::astype(
+        mx::broadcast_to((visible + float(spike - 1)) / (visible + 1.0f), q.shape()), mx::bfloat16);
+    for (int width : {0, window, 17, window, 0}) {
+        const auto linear = inkling2_swa_attention_linear_prefill(
+            q, r, sink, no_rel, k_lin, v_lin, start, lin_base, width, extent, d_rel);
+        const auto expected = width == 0 ? unlimited : mx::full(
+            q.shape(), float(width) / float(width + 1), mx::bfloat16);
+        const auto label = " at window width " + std::to_string(width);
+        check(bits_equal(linear, expected), "linear prefill used the wrong window" + label);
+        if (width > 0) {
+            const auto wrapped = inkling2_swa_attention_prefill(
+                q, r, sink, no_rel, ring, start, width, extent, d_rel);
+            check(bits_equal(wrapped, expected), "ring prefill used the wrong window" + label);
+        }
+    }
+
+    // The first K64 tile is distant while the second tile still has relative bias.
+    constexpr int page_rows = 1088, total = page_rows + rows;
+    static_assert(page_rows - 63 >= extent && page_rows - 127 < extent);
+    const auto history_k = mx::zeros({page_rows, kv_heads, hd}, mx::bfloat16);
+    const auto tail = mx::zeros({rows, kv_heads, hd}, mx::bfloat16);
+    PagedKvPool pool(kv_heads, hd, page_rows, page_rows * 2);
+    pool.append(history_k, mx::ones(history_k.shape(), mx::bfloat16));
+    pool.append(tail, tail);
+    check(pool.page_count() == 2 && pool.page_valid_rows(0, total) == page_rows &&
+          pool.page_valid_rows(1, total) == rows, "unexpected global prefill page layout");
+    const auto dummy = mx::zeros({1}, mx::float32);
+    const auto first = [&](int width) {
+        const auto& page = pool.raw_page(0);
+        return attn_prefill_detail::prefill_flash_step_metal(
+            q, r, sink, rel, page.k, page.v, dummy, dummy, dummy,
+            page_rows, 0, page_rows, 0, width, extent, d_rel, heads / kv_heads,
+            false, true, true, false);
+    };
+    const auto state = first(0);
+    // This window covers every causal key and forces the original masked path.
+    const auto masked = first(total);
+    check(mx::min(masked[0]).item<float>() > 0.0f, "first page missed the near relative bias");
+    check(bits_equal(state[0], masked[0]) && bits_equal(state[1], masked[1]) &&
+          bits_equal(state[2], masked[2]), "global prefill changed the first page's state");
+
+    const auto& last = pool.raw_page(1);
+    const auto expected = attn_prefill_detail::prefill_flash_step_metal(
+        q, r, sink, rel, last.k, last.v, masked[0], masked[1], masked[2],
+        page_rows, page_rows, rows, 0, total, extent, d_rel, heads / kv_heads,
+        false, false, true, true)[3];
+    const auto global = inkling2_global_attention_prefill(
+        q, r, sink, rel, pool, page_rows, total, extent, d_rel);
+    check(bits_equal(global, expected), "global prefill changed the final output");
+    // The last page contains only zero values. Losing the carry would make the output zero.
+    check(mx::min(mx::astype(global, mx::float32)).item<float>() > 0.5f,
+          "global prefill lost the first page's state");
+    std::cout << "PASS: prefill_window_specialization (max_ulp=0)\n";
+}
+
 void test_split_merge_prefetch() {
     constexpr int heads = 6;
     constexpr float nan = std::numeric_limits<float>::quiet_NaN();
@@ -1608,6 +1732,8 @@ int main(int argc, char** argv) {
     }
     test_swa_1040_real_geometry();
     test_prefill_v_tail_nan_regression();
+    test_global_prefill_relative_tile_boundary();
+    test_prefill_window_specialization();
     test_split_merge_prefetch();
     test_bound_merge_prefetch();
     test_global_4096_real_geometry();
