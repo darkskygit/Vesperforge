@@ -532,16 +532,64 @@ test("release status catches missing entire curves, reporting each eligible stop
   ]);
 
   assert.ok(missingSparse.every((gap) => gap.reason === "missing"));
-  const moss = store.catalog.machines[0].panels.find(({ id }) => id === "moss");
-  moss.streamTargets[4] = "1024×1024";
-  store.results.get("m5-ultra/moss").series.vf.streams[1] = {};
-  const mossGaps = releaseGaps(store, release, { machine: "m5-ultra", model: "moss", series: "vf" });
-  assert.deepStrictEqual([...new Set(mossGaps.map(({ width }) => width))], ["1"]);
   assert.ok(!gaps.some((g) => g.machine === "m5-ultra" && g.model === "inkling2" && g.width === "4" && g.stop === "1M"));
   assert.ok(!gaps.some((g) => g.machine === "m5-pro" && g.model === "moss" && g.stop === "2048×2048"));
   const tool = join(defaultRepoRoot, "benchmarks", "verify.mjs");
   await assert.rejects(exec(process.execPath, [tool, "status", "--release", release, "--model", "unknown"]),
     /matches no benchmark series/);
+});
+
+test("release status reports only the configured table-only queue stop", () => {
+  const store = loadBenchmarkStore();
+  const scope = { machine: "m5-ultra", model: "moss", series: "vf" };
+  const queueGaps = () => releaseGaps(store, "v1.2.3", scope).filter(({ width }) => width === "4");
+  const expected = { ...scope, width: "4", stop: "1024×1024" };
+  const queue = store.results.get("m5-ultra/moss").series.vf.streams[4];
+  const oldVersion = queue["1024×1024"].engineVersion;
+  assert.deepStrictEqual(queueGaps(), [{ ...expected, reason: "v" + oldVersion + " ok" }]);
+  delete queue["1024×1024"];
+  assert.deepStrictEqual(queueGaps(), [{ ...expected, reason: "missing" }]);
+});
+
+test("a table-only queue refresh clears its single gap and keeps the row in the tables", async (t) => {
+  const root = fixture(t);
+  const scope = { machine: "m5-ultra", model: "moss", series: "vf" };
+  const options = { ...scope, streams: 4 };
+  const file = resultFile(root, scope.machine, scope.model);
+  const before = readJson(file);
+  const stop = "1024×1024";
+  const offScope = "768×768";
+  await assert.rejects(ingestReceipt(receipt(offScope, options), { root }), /outside the series targets/);
+  await assert.rejects(ingestReceipt(receipt(stop, { ...options, machine: "m5-max" }), { root }),
+    /outside the series targets/);
+  assert.deepStrictEqual(readJson(file), before);
+
+  const invalid = structuredClone(before);
+  invalid.series.vf.streams[4][offScope] = invalid.series.vf.streams[4][stop];
+  writeJson(file, invalid);
+  assert.throws(() => verifyBenchmarks(root), /moss\/vf\/4\/768×768 falls outside the series targets/);
+  writeJson(file, before);
+
+  const input = receipt(stop, options);
+  assert.equal(await ingestReceipt(input, { root, syncDocs: true }), 1);
+  const store = verifyBenchmarks(root);
+  const snapshot = store.results.get("m5-ultra/moss");
+  const changed = snapshot.series.vf.streams[4][stop];
+  assert.equal(changed.engineVersion, input.releaseTag.slice(1));
+  assert.deepStrictEqual(snapshot.series.vf.streams[1], before.series.vf.streams[1]);
+  assert.deepStrictEqual(snapshot.series.vf.tableOnlyStreams, ["4"]);
+  assert.deepStrictEqual(snapshot.series.comfy, before.series.comfy);
+  assert.ok(releaseGaps(store, input.releaseTag, scope).every(({ width }) => width === "1"));
+
+  const model = loadBenchmarkView(root).models.find(({ id }) => id === "moss");
+  assert.deepStrictEqual(model.runs[4].vf, { ...changed.metrics, vfVersion: changed.engineVersion });
+  assert.deepStrictEqual(model.runs[4].comfy, before.series.comfy.streams[4][stop].metrics);
+  assert.equal(model.scaling[4], undefined);
+  const guide = readFileSync(join(root, "docs", "benchmarks.md"), "utf8");
+  const rival = model.runs[4].comfy;
+  const row = "| " + [stop, ...[changed.metrics.seconds, changed.metrics.memory, rival.seconds, rival.memory].map(formatNumber)]
+    .join(" | ") + " |";
+  assert.ok(guide.includes(row));
 });
 
 test("verification refuses numerical methodology notes and orphan snapshots", (t) => {

@@ -625,6 +625,11 @@ working directory. Pass `--expected-tar-sha256` to pin a known archive digest.
 - For images, put the prompt in `prompt.txt`, pass the model ID and weights, and select resolutions with
   `--cells` (for example, `--model moss --cells 1:1024x1024`). The image adapter sets seed 42 and the
   model's schedule. It records seconds per image and peak physical memory, then removes each sample image.
+- Use `--cells 4:1024x1024` only for the MOSS-Image four-image queue on M5 Ultra.
+  One process renders images serially with seeds 42 through 45 and reuses the loaded weights.
+  Use the same top-level CLI `seconds` field as in the single-image run. Divide the queue total,
+  including the first image, by four for seconds per image. Record peak physical memory for the
+  whole queue.
 - Runs use the official release with a clean engine environment. The guard requires zero host swap growth
   and peak physical memory within the catalog limit. Preflight checks host load and competing processes.
   During measurement, the runner pauses and restores an idle oMLX launch agent it can identify. A

@@ -215,9 +215,9 @@ class RunnerTests(unittest.TestCase):
         out.write(json.dumps(summary) + "\n")
         return GuardReport(0, 10, getattr(self, "external_swap", 0))
 
-    def command(self, *, model="q27", series="vf", cells="1:8K", model_path=None, extra=()):
+    def command(self, *, model="q27", series="vf", cells="1:8K", model_path=None, machine="m5-pro", extra=()):
         return self.invoke(
-            "run", "--repo", str(self.repo), "--machine", "m5-pro", "--model", model, "--series", series,
+            "run", "--repo", str(self.repo), "--machine", machine, "--model", model, "--series", series,
             "--release", "v99.0.0", "--model-path", str(model_path or self.model),
             "--fixtures-dir", str(self.fixtures),
             "--out", str(self.output), "--cells", cells, "--cleanup", *extra,
@@ -830,6 +830,152 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(cell["metrics"], {"seconds": 23.5, "memory": 14})
                 self.assertTrue({"inputTokens", "outputTokens"}.isdisjoint(cell))
                 self.assertGreater(cell["wallSeconds"], 0)
+
+    def set_image_queue_plan(self, *, machine="m5-ultra", model="moss", series="vf", stop="1024×1024"):
+        host_row = next(row for row in self.catalog["machines"] if row["id"] == machine)
+        panel = next(row for row in host_row["panels"] if row["id"] == model)
+        panel.setdefault("seriesStops", {}).setdefault(series, {})["4"] = [stop]
+        self.catalog_path.write_text(json.dumps(self.catalog))
+        spec = host_row["hwMatch"]
+        self.hardware.side_effect = (
+            hardware(spec["chip"], spec["memoryGiB"]) | {"hw.model": spec.get("modelIdentifier")}
+        ).__getitem__
+
+    def moss_queue_output(self, command):
+        self.assertEqual(Path(command[0]).name, "vesperforge-image")
+        self.assertNotIn("--output", command)
+        self.assertNotIn("--seed", command)
+        for flag, value in (("--width", "1024"), ("--height", "1024"), ("--steps", "50"),
+                            ("--cfg", "3.0"), ("--shift", "5.0"), ("--sampler", "euler"),
+                            ("--precision", "auto")):
+            self.assertEqual(bin_option(command, flag), value)
+        queue = Path(bin_option(command, "--queue"))
+        prompt = Path(bin_option(command, "--prompt-file"))
+        self.assertEqual(prompt.read_text(), (self.fixtures / "prompt.txt").read_text())
+        jobs = json.loads(queue.read_text())
+        self.assertEqual([job["seed"] for job in jobs], [42, 43, 44, 45])
+        outputs = [Path(job["output"]) for job in jobs]
+        self.assertEqual(len(set(outputs)), 4)
+        self.assertTrue(all(path.parent == queue.parent and path.suffix == ".png" for path in outputs))
+        for output in outputs:
+            output.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+        record = {
+            "model": "moss-image", "mode": "serial_model_reuse", "batch_size": 1,
+            "width": 1024, "height": 1024, "steps": 50, "seconds": 100,
+            "images": [dict(job, seconds=12, full_steps=50, cached_steps=0) for job in jobs],
+        }
+        return record, [queue, prompt, *outputs]
+
+    def test_moss_image_queue_uses_whole_run_timing_and_resumes_across_cell_filters(self):
+        self.set_image_queue_plan()
+        paths = []
+
+        def engine(command, **kwargs):
+            self.assertEqual(kwargs["max_phys_footprint_gib"], 218)
+            if "--queue" in command:
+                record, files = self.moss_queue_output(command)
+                paths.extend(files)
+            else:
+                self.assertEqual(bin_option(command, "--seed"), "42")
+                Path(bin_option(command, "--output")).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+                record = {"model": "moss-image", "width": 1024, "height": 1024, "steps": 50, "seconds": 23.5}
+            json.dump(record, kwargs["stdout"])
+            return GuardReport(0, 37.5, 0)
+
+        self.engine.side_effect = engine
+        with mock.patch.object(measure, "time") as clock:
+            clock.monotonic.side_effect = (2, 112)
+            code, _, stderr = self.command(machine="m5-ultra", model="moss", cells="4:1024x1024")
+        self.assertEqual(code, 0, stderr)
+        self.engine.assert_called_once()
+        queue = self.read_receipt()["cells"][0]
+        self.assertEqual((queue["streams"], queue["stop"]), (4, "1024×1024"))
+        self.assertEqual(queue["metrics"], {"seconds": 25, "memory": 37.5})
+        self.assertEqual(queue["wallSeconds"], 110)
+        self.assertTrue(all(not path.exists() for path in paths))
+
+        code, _, stderr = self.command(machine="m5-ultra", model="moss", cells="1:1024x1024")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(self.engine.call_count, 2)
+        single, saved_queue = self.read_receipt()["cells"]
+        self.assertEqual(single["metrics"]["seconds"], 23.5)
+        self.assertEqual(saved_queue, queue)
+        with mock.patch.object(measure, "MOSS_QUEUE_SEEDS", (42, 43, 44, 46)):
+            code, _, stderr = self.command(machine="m5-ultra", model="moss", cells="1:1024x1024")
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("Existing receipt failed validation", stderr)
+        self.assertEqual(self.engine.call_count, 2)
+
+    def test_moss_image_queue_rejects_invalid_evidence_and_cleans_up(self):
+        self.set_image_queue_plan()
+        for case, edit, message in (
+            ("mode", lambda record: record.update(mode="batch"), "planned serial queue"),
+            ("batch", lambda record: record.update(batch_size=4), "planned serial queue"),
+            ("count", lambda record: record["images"].pop(), "planned serial queue"),
+            ("order", lambda record: record["images"].reverse(), "planned queue image"),
+            ("seed", lambda record: record["images"][1].update(seed=42), "planned queue image"),
+            ("image time", lambda record: record["images"][1].update(seconds=0), "planned queue image"),
+            ("cached steps", lambda record: record["images"][1].update(cached_steps=1), "without caching"),
+            ("full steps", lambda record: record["images"][1].update(full_steps=49), "without caching"),
+            ("queue time", lambda record: record.update(seconds=float("inf")), "invalid queue duration"),
+            ("PNG", None, "nonempty PNG"),
+        ):
+            with self.subTest(case=case):
+                paths = []
+
+                def engine(command, **kwargs):
+                    record, files = self.moss_queue_output(command)
+                    paths.extend(files)
+                    if edit:
+                        edit(record)
+                    else:
+                        files[-1].write_bytes(b"\x89PNG\r\n\x1a\n")
+                    json.dump(record, kwargs["stdout"])
+                    return GuardReport(0, 37.5, 0)
+
+                self.engine.reset_mock()
+                self.engine.side_effect = engine
+                code, _, stderr = self.command(machine="m5-ultra", model="moss", cells="4:1024x1024,1:1024x1024")
+                self.assertEqual(code, 1, stderr)
+                self.assertIn(message, stderr)
+                self.engine.assert_called_once()
+                self.assertFalse(self.output.exists())
+                self.assertTrue(all(not path.exists() for path in paths))
+
+    def test_moss_image_queue_cleans_up_after_guard_stops_the_run(self):
+        self.set_image_queue_plan()
+        paths = []
+
+        def engine(command, **kwargs):
+            _, files = self.moss_queue_output(command)
+            paths.extend(files)
+            files[-1].unlink()
+            return GuardReport(-15, 219, 0, ["memory guard"])
+
+        self.engine.side_effect = engine
+        code, _, stderr = self.command(machine="m5-ultra", model="moss", cells="4:1024x1024,1:1024x1024")
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("Benchmark guard stopped the cell", stderr)
+        self.engine.assert_called_once()
+        self.assertFalse(self.output.exists())
+        self.assertTrue(all(not path.exists() for path in paths))
+
+    def test_image_queue_rejects_other_multi_image_cells_before_launch(self):
+        for machine, model, series, stop in (
+            ("m5-pro", "moss", "vf", "1024×1024"),
+            ("m5-ultra", "moss", "vf", "512×512"),
+            ("m5-ultra", "moss", "vf_bf16", "1024×1024"),
+            ("m5-ultra", "anima-turbo", "vf", "1024×1024"),
+        ):
+            with self.subTest(machine=machine, model=model, series=series, stop=stop):
+                self.set_image_queue_plan(machine=machine, model=model, series=series, stop=stop)
+                for extra in ((), ("--dry-run",)):
+                    code, _, stderr = self.command(machine=machine, model=model, series=series,
+                                                   cells=f"4:{stop}", extra=extra)
+                    self.assertEqual(code, 1, stderr)
+                    self.assertIn("no multi-image adapter", stderr)
+        self.download.assert_not_called()
+        self.engine.assert_not_called()
 
     def test_resume_reuses_exact_content_and_refuses_modified_inputs_or_evidence(self):
         self.assertEqual(self.command()[0], 0)

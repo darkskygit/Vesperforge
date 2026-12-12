@@ -1,5 +1,6 @@
 """Build release commands and read their measured metrics."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import math
@@ -9,7 +10,7 @@ import tempfile
 import time
 
 from tools import bench_guard
-from tools.vf_bench.release import clean_env
+from tools.vf_bench.release import clean_env, owned_directory
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,11 @@ class Cell:
     @property
     def name(self):
         return f"{self.streams}:{self.stop}"
+
+
+MOSS_QUEUE_CELL = Cell(4, "1024×1024")
+MOSS_QUEUE_MODE = "serial_model_reuse"
+MOSS_QUEUE_SEEDS = (42, 43, 44, 45)
 
 
 def cell_plan(panel, series):
@@ -230,7 +236,27 @@ def text_result(summary, rows, memory, max_tokens):
     }
 
 
-def image_metrics(record, cell, profile, output, memory, series):
+def moss_queue_seconds(record, outputs, steps):
+    images = record.get("images")
+    batch_size = record.get("batch_size")
+    if (record.get("mode") != MOSS_QUEUE_MODE or type(batch_size) is not int or batch_size != 1
+            or not isinstance(images, list) or len(images) != len(outputs)):
+        raise ValueError("Image CLI did not report the planned serial queue")
+    for index, (image, output, seed) in enumerate(zip(images, outputs, MOSS_QUEUE_SEEDS), 1):
+        if (not isinstance(image, dict) or image.get("output") != str(output)
+                or type(image.get("seed")) is not int or image["seed"] != seed
+                or not positive(image.get("seconds"))):
+            raise ValueError(f"Image CLI did not report the planned queue image {index}")
+        full, cached = image.get("full_steps"), image.get("cached_steps")
+        if type(full) is not int or full != steps or type(cached) is not int or cached != 0:
+            raise ValueError(f"Queue image {index} did not run all denoising steps without caching")
+    seconds = record.get("seconds")
+    if not positive(seconds):
+        raise ValueError("Image CLI returned an invalid queue duration")
+    return seconds / len(outputs)
+
+
+def image_metrics(record, cell, profile, outputs, memory, series):
     width, height = map(int, cell.stop.split("×"))
     if (not isinstance(record, dict)
             or (record.get("model"), record.get("width"), record.get("height"), record.get("steps"))
@@ -241,10 +267,12 @@ def image_metrics(record, cell, profile, output, memory, series):
         if (type(quantized) is not int or quantized < 0
                 or (quantized > 0) != (series == "vf")):
             raise ValueError("Krea 2 weights do not match the planned benchmark series")
-    with output.open("rb") as png:
-        if png.read(8) != b"\x89PNG\r\n\x1a\n" or not png.read(1):
-            raise ValueError("Image CLI did not produce a nonempty PNG")
-    return {"seconds": record.get("seconds"), "memory": memory}
+    seconds = record.get("seconds") if cell.streams == 1 else moss_queue_seconds(record, outputs, profile.steps)
+    for output in outputs:
+        with output.open("rb") as png:
+            if png.read(8) != b"\x89PNG\r\n\x1a\n" or not png.read(1):
+                raise ValueError("Image CLI did not produce a nonempty PNG")
+    return {"seconds": seconds, "memory": memory}
 
 
 def guard_measurement(report, internal, cap, *, require_swap=False):
@@ -365,28 +393,40 @@ def measure_text(binary, model, requests, scratch, lock_fd, cap, max_tokens, qua
 
 
 def measure_image(binary, model, profile, cell, prompt, scratch, lock_fd, cap, *, series):
-    image_path = scratch / "image.png"
-    prompt_file = scratch / "prompt.txt"
-    prompt_file.write_text(prompt, encoding="utf-8")
-    width, height = cell.stop.split("×")
-    command = [
-        str(binary), "--model", str(model), "--prompt-file", str(prompt_file),
-        "--output", str(image_path), "--width", width, "--height", height,
-        *profile.flags, *IMAGE_FLAGS,
-    ]
-    if not profile.use_cli_schedule:
-        command.extend(("--steps", str(profile.steps), *IMAGE_SCHEDULE_FLAGS))
+    with ExitStack() as cleanup:
+        if cell.streams == 1:
+            image_path = scratch / "image.png"
+            prompt_file = scratch / "prompt.txt"
+            outputs = (image_path,)
+            output_flags = ("--output", str(image_path))
+            seed_flags = IMAGE_FLAGS
+            for path in (image_path, prompt_file):
+                cleanup.callback(path.unlink, missing_ok=True)
+        else:
+            staging = cleanup.enter_context(owned_directory(scratch, "queue-"))
+            prompt_file = staging / "prompt.txt"
+            queue_file = staging / "queue.json"
+            outputs = tuple(staging / f"image-{index}.png" for index in range(1, cell.streams + 1))
+            queue_file.write_text(json.dumps([
+                {"output": str(output), "seed": seed} for output, seed in zip(outputs, MOSS_QUEUE_SEEDS)
+            ]), encoding="utf-8")
+            output_flags = ("--queue", str(queue_file))
+            seed_flags = ()
+        prompt_file.write_text(prompt, encoding="utf-8")
+        width, height = cell.stop.split("×")
+        command = [
+            str(binary), "--model", str(model), "--prompt-file", str(prompt_file),
+            *output_flags, "--width", width, "--height", height, *profile.flags, *seed_flags,
+        ]
+        if not profile.use_cli_schedule:
+            command.extend(("--steps", str(profile.steps), *IMAGE_SCHEDULE_FLAGS))
 
-    def parse(output, report):
-        record = json.load(output)
-        if not isinstance(record, dict):
-            raise ValueError("Image CLI returned an invalid receipt")
-        memory = guard_measurement(report, record, cap)
-        return image_metrics(record, cell, profile, image_path, memory, series)
+        def parse(output, report):
+            record = json.load(output)
+            if not isinstance(record, dict):
+                raise ValueError("Image CLI returned an invalid receipt")
+            memory = guard_measurement(report, record, cap)
+            return image_metrics(record, cell, profile, outputs, memory, series)
 
-    try:
         wall, metrics = run_guarded_output(command, scratch, lock_fd, cap, IMAGE_TIMEOUT, parse)
         return metrics, wall
-    finally:
-        image_path.unlink(missing_ok=True)
-        prompt_file.unlink(missing_ok=True)

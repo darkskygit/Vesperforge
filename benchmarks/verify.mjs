@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { crc32 } from "node:zlib";
 import {
-  defaultRepoRoot, engineFor, isCurve, isMain, loadBenchmarkStore, projectBenchmarkView, readJson, selectHeadline, seriesStops, summaryLimit,
+  defaultRepoRoot, engineFor, isMain, loadBenchmarkStore, projectBenchmarkView, readJson, selectHeadline, seriesStops, summaryLimit,
 } from "./project.mjs";
 import { checkDocs } from "./sync-docs.mjs";
 import { MARK, OG_THEME } from "../site/src/brand.js";
@@ -226,7 +226,7 @@ export function validateSnapshot(snapshot, machine, panel, { engines, promptToke
       for (const [stop, cell] of Object.entries(points)) {
         const cellPath = at + "/" + width + "/" + stop;
         if (!panel.stops.includes(stop)) reject(cellPath, "has an unknown stop");
-        if (engine.self && isCurve(series, width) && !seriesStops(panel, id, width).includes(stop)) {
+        if (engine.self && !seriesStops(panel, id, width).includes(stop)) {
           reject(cellPath, "falls outside the series targets");
         }
         validateCell(cell, machine, panel, engine, cellPath);
@@ -362,7 +362,6 @@ export function releaseGaps(store, releaseTag, scope = {}) {
         matched = true;
         const series = result?.series[id];
         for (const width of Object.keys(widths)) {
-          if (series && !isCurve(series, width)) continue;
           for (const stop of seriesStops(panel, id, width)) {
             const cell = series?.streams[width]?.[stop];
             if (cell?.status === "ok" && "v" + cell.engineVersion === releaseTag) continue;

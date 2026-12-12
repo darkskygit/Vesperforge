@@ -238,6 +238,10 @@ def run(args):
         raise ValueError("--quant-cache applies to text models")
     plan = measure.cell_plan(panel, args.series)
     selected = measure.select_cells(plan, args.cells)
+    moss_queue = (machine["id"] == "m5-ultra" and panel["id"] == "moss" and args.series == "vf"
+                  and measure.MOSS_QUEUE_CELL in plan)
+    if image and any(cell.streams != 1 and not (moss_queue and cell == measure.MOSS_QUEUE_CELL) for cell in selected):
+        raise ValueError("The selected cell has no multi-image adapter")
     if args.dry_run:
         emit({"status": "DRY_RUN", "machine": machine["id"], "model": panel["id"],
               "series": args.series, "releaseTag": args.release,
@@ -279,14 +283,22 @@ def run(args):
                 "releaseTag": args.release, "tarballSha256": package.tarball_sha256,
                 "binarySha256": package.binary_sha256,
             }
+            image_config = None
+            if profile:
+                image_config = {
+                    "profile": asdict(profile), "flags": measure.IMAGE_FLAGS,
+                    "scheduleFlags": () if profile.use_cli_schedule else measure.IMAGE_SCHEDULE_FLAGS,
+                }
+                if moss_queue:
+                    image_config["queue"] = {
+                        "mode": measure.MOSS_QUEUE_MODE, "seeds": measure.MOSS_QUEUE_SEEDS,
+                        "timing": {"source": "seconds", "divisor": len(measure.MOSS_QUEUE_SEEDS)},
+                    }
             fingerprint = digest({
                 "identity": identity, "osVersion": hardware["osVersion"],
                 "weights": model_input.fingerprint, "fixtures": fixtures_input.fingerprint,
                 "maxTokens": args.max_tokens, "quantCache": args.quant_cache is not None or args.series == "vf_gguf",
-                "cli": {
-                    "profile": asdict(profile), "flags": measure.IMAGE_FLAGS,
-                    "scheduleFlags": () if profile.use_cli_schedule else measure.IMAGE_SCHEDULE_FLAGS,
-                } if profile else {
+                "cli": image_config if profile else {
                     "flags": measure.TEXT_FLAGS, "ignoreEos": True,
                     "requiredOutputTokens": measure.OFFICIAL_OUTPUT_TOKENS,
                     "promptTokenRanges": input_token_ranges,

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { join } from "node:path";
-import { defaultRepoRoot, engineFor, isCurve, isMain, loadBenchmarkStore, readJson, resultFile, seriesStops } from "./project.mjs";
+import { defaultRepoRoot, engineFor, isMain, loadBenchmarkStore, readJson, resultFile, seriesStops } from "./project.mjs";
 import { planDocs } from "./sync-docs.mjs";
 import { replaceFiles, withRepositoryLock } from "./storage.mjs";
 import { checkPublicData, compareVersions, validateCatalog, validateCell, validateShape, validateSnapshot } from "./verify.mjs";
@@ -67,12 +67,10 @@ export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedP
       if (input.series !== undefined && input.series !== receipt.series) throw new Error(route + " names another series");
       if (routes.has(route)) throw new Error(route + " occurs more than once in the receipt");
       routes.add(route);
-      const current = series.streams[width]?.[input.stop];
-      const eligible = isCurve(series, width) ? seriesStops(panel, receipt.series, width).includes(input.stop)
-        : current && panel.stops.includes(input.stop);
-      if (!eligible) {
+      if (!seriesStops(panel, receipt.series, width).includes(input.stop)) {
         throw new Error(route + " falls outside the series targets");
       }
+      const current = series.streams[width]?.[input.stop];
       const next = receiptCell(receipt, input);
       validateCell(next, machine, panel, engine, route);
       if (checkReplacement(current, next, expectedPrev, force, route)) {
