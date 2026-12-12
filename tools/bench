@@ -10,7 +10,8 @@ then
     exec uv run --no-project --python 3.12 python3 -B "$entry" "$@"
 fi
 
-for python in /opt/homebrew/bin/python3 "$HOME/.local/bin/python3"; do
+for python in /opt/homebrew/bin/python3 "$HOME/.local/bin/python3" \
+    "$HOME/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3"; do
     if [ -x "$python" ] && "$python" -B -c "$minimum" >/dev/null 2>&1
     then
         exec "$python" -B "$entry" "$@"

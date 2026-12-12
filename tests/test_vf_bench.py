@@ -1609,15 +1609,18 @@ class HostAndArchiveTests(unittest.TestCase):
     def test_launcher_never_calls_system_python_without_clt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            home = root / "test home"
             system = root / "system"
             brew = root / "brew"
-            local = root / ".local/bin"
-            for folder in (system, brew, local):
+            local = home / ".local/bin"
+            managed = home / ".local/share/uv/python/cpython-3.12-macos-aarch64-none/bin"
+            for folder in (system, brew, local, managed):
                 folder.mkdir(parents=True)
+            (system / "dirname").symlink_to(shutil.which("dirname"))
             launcher = root / "bench"
             source = (cli.ROOT / "tools/bench").read_text()
             source = source.replace("/opt/homebrew/bin", str(brew))
-            source = source.replace("/usr/local/bin:", "").replace("/usr/bin:", f"{system}:/usr/bin:")
+            source = source.replace("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", str(system))
             source = source.replace("/usr/bin/xcode-select", str(system / "xcode-select"))
             source = source.replace("/usr/bin/python3", str(system / "python3"))
             launcher.write_text(source)
@@ -1627,31 +1630,44 @@ class HostAndArchiveTests(unittest.TestCase):
                 path.chmod(0o755)
 
             script(system / "xcode-select", "exit 1")
-            marker = root / "system-started"
-            script(system / "python3", 'touch "$HOME/system-started"')
-            env = os.environ | {"HOME": str(root), "PATH": "/usr/bin:/bin"}
+            marker = home / "system-started"
+            script(system / "python3", ': > "$HOME/system-started"')
+            env = os.environ | {"HOME": str(home), "PATH": str(system)}
             cmd = ["/bin/sh", str(launcher), "preflight", "argument with spaces"]
 
             def launch():
                 return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5)
 
-            failed = launch()
-            self.assertEqual(failed.returncode, 1, failed.stdout)
-            self.assertIn("requires Python", failed.stderr)
-            self.assertFalse(marker.exists())
+            def assert_no_python():
+                result = launch()
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("requires Python", result.stderr)
+                self.assertFalse(marker.exists())
 
+            def assert_selected(name):
+                result = launch()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-2:],
+                                 [f"{name}:preflight", f"{name}:argument with spaces"])
+                self.assertFalse(marker.exists())
+
+            assert_no_python()
+            script(managed / "python3", 'printf "managed:%s\\n" "$@"')
+            (managed / "python3").chmod(0o644)
+            assert_no_python()
+            script(managed / "python3", '[ "$2" != "-c" ] || exit 1\nprintf "old:%s\\n" "$@"')
+            assert_no_python()
+            script(managed / "python3", 'printf "managed:%s\\n" "$@"')
+            assert_selected("managed")
             script(local / "python3", 'printf "local:%s\\n" "$@"')
-            result = launch()
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(result.stdout.endswith("local:preflight\nlocal:argument with spaces\n"))
+            assert_selected("local")
+            script(brew / "python3", 'printf "brew:%s\\n" "$@"')
+            assert_selected("brew")
             caller_path = root / "caller-bin"
             caller_path.mkdir()
-            env["PATH"] = str(caller_path) + ":/usr/bin:/bin"
+            env["PATH"] = str(caller_path)
             script(caller_path / "uv", 'printf "uv:%s\\n" "$@"')
-            result = launch()
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(result.stdout.endswith("uv:preflight\nuv:argument with spaces\n"))
-            self.assertFalse(marker.exists())
+            assert_selected("uv")
 
     def test_package_prose_and_decoded_receipt_values_pass_redaction_rules(self):
         private = re.compile(r"/(?:Users|home|Volumes)/|Resilio Sync|uncensored|abliterated|[;·]", re.IGNORECASE)
