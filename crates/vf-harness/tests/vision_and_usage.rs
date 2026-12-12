@@ -536,6 +536,7 @@ fn found<'a>(value: &'a Value, pred: &dyn Fn(&Value) -> bool) -> Vec<&'a Value> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adapter_model_sends_images_and_cache_markers_and_reads_usage_on_every_protocol() {
     let request = ModelRequest {
+        selection: None,
         messages: vec![
             Message::System {
                 text: "Describe images.".to_owned(),
@@ -557,13 +558,14 @@ async fn adapter_model_sends_images_and_cache_markers_and_reads_usage_on_every_p
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let model = AdapterModel {
-            protocol: AdapterModel::protocol(name).unwrap(),
+        let model = AdapterModel::new(
+            AdapterModel::protocol(name).unwrap(),
             base_url,
-            model: "m".to_owned(),
-            api_key: Secret::new("k".to_owned()),
-            client: reqwest::Client::new(),
-        };
+            vec!["m".to_owned()],
+            Secret::new("k".to_owned()),
+            reqwest::Client::new(),
+        )
+        .unwrap();
         let turn = model.complete(request.clone(), &|_| {}).await.unwrap();
         server.abort();
         assert_eq!(turn.text, "a dot", "{name}");

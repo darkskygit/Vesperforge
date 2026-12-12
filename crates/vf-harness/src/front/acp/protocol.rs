@@ -10,22 +10,60 @@ use vf_harness_proto::tree::{ExecStatus, Node, NodeKind, SessionAddr};
 
 use super::transport::{INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, SERVER_ERROR, rpc_error};
 use crate::kernel::KernelError;
-use crate::kernel::model::Usage;
+use crate::kernel::model::{Effort, ModelCatalog, ModelSelection, Usage};
 
-pub(super) fn config_options(model: Option<&str>) -> Vec<Value> {
-    model
-        .into_iter()
-        .map(|model| {
-            json!({
-                "id": "model",
-                "name": "Model",
-                "category": "model",
-                "type": "select",
-                "currentValue": model,
-                "options": [{ "value": model, "name": model }],
+pub(super) fn config_options(
+    catalog: Option<&ModelCatalog>,
+    selection: Option<&ModelSelection>,
+) -> Vec<Value> {
+    let (Some(catalog), Some(selected)) = (catalog, selection) else {
+        return Vec::new();
+    };
+    let models = catalog.options();
+    let Some(current) = models.iter().find(|option| option.id == selected.model) else {
+        return Vec::new();
+    };
+    let options: Vec<_> = models
+        .iter()
+        .map(|option| json!({ "value": option.id, "name": option.id }))
+        .collect();
+    let mut result = vec![json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": selected.model,
+        "options": options,
+    })];
+    if !current.efforts.is_empty() {
+        let options: Vec<_> = std::iter::once(Effort::Auto)
+            .chain(current.efforts.iter().copied())
+            .map(|effort| {
+                let value = effort.as_str();
+                let name = match effort {
+                    Effort::Auto => "Auto",
+                    Effort::None => "None",
+                    Effort::Off => "Off",
+                    Effort::Minimal => "Minimal",
+                    Effort::Low => "Low",
+                    Effort::Medium => "Medium",
+                    Effort::High => "High",
+                    Effort::Xhigh => "Extra high",
+                    Effort::Max => "Max",
+                };
+                json!({ "value": value, "name": name })
             })
-        })
-        .collect()
+            .collect();
+        result.push(json!({
+            "id": "thought_level",
+            "name": "Reasoning effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": selected.effort.as_str(),
+            "options": options,
+        }));
+    }
+    result
 }
 
 /// The protocol version this agent speaks.

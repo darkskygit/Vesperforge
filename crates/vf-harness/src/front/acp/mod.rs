@@ -26,6 +26,7 @@ use vf_harness_proto::events::{
 use vf_harness_proto::ext::{RpcError, RpcResponse};
 use vf_harness_proto::tree::{NodeKind, OpId};
 
+use crate::kernel::model::{Effort, ModelSelection, ModelSetting};
 use crate::kernel::{Cursor, EventStream, HostInjection, HostOverlay, KernelError, SessionKernel};
 use protocol::{ClientCaps, SystemPrompt, Turn, invalid, kernel_error, params};
 use transport::{Frame, Inbound, METHOD_NOT_FOUND, PARSE_ERROR, Peer, SERVER_ERROR, rpc_error};
@@ -56,12 +57,7 @@ where
         drop(input_open);
         result
     };
-    let model = kernel
-        .configured_model()
-        .filter(|model| is_public_model_id(model))
-        .map(str::to_owned);
     let conn = Arc::new(Conn {
-        model,
         kernel: kernel.without_sandbox_grants(),
         peer: peer.clone(),
         client: Mutex::new(ClientCaps::default()),
@@ -78,27 +74,6 @@ where
         Err(err) => Err(std::io::Error::other(err)),
     };
     read.and(written)
-}
-
-fn is_public_model_id(model: &str) -> bool {
-    fn id_part(part: &str) -> bool {
-        let bytes = part.as_bytes();
-        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-            && !matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
-            && bytes
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@'))
-    }
-
-    // The CLI takes an endpoint ID, including namespace/name. Explicit or existing paths stay private.
-    let mut parts = model.split('/');
-    if !parts.next().is_some_and(id_part)
-        || !parts.next().is_none_or(id_part)
-        || parts.next().is_some()
-    {
-        return false;
-    }
-    matches!(std::fs::symlink_metadata(model), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Watches for disconnect during session setup while requests still take effect in input order.
@@ -143,7 +118,6 @@ struct Started {
 }
 
 struct Conn {
-    model: Option<String>,
     kernel: SessionKernel,
     peer: Peer,
     client: Mutex<ClientCaps>,
@@ -273,15 +247,13 @@ impl Conn {
             "session/resume" => self.attach(params(raw)?, false).await,
             "session/set_mode" => {
                 let p: ModeParams = params(raw)?;
-                self.set_config(&p.session_id, "mode", json!(p.mode_id))
-                    .await?;
+                self.set_config(&p.session_id, "mode", json!(p.mode_id))?;
                 Ok(json!({}))
             }
             "session/set_config_option" => {
                 let p: ConfigParams = params(raw)?;
-                self.set_config(&p.session_id, &p.config_id, p.value)
-                    .await?;
-                Ok(json!({ "configOptions": protocol::config_options(self.model.as_deref()) }))
+                let selection = self.set_config(&p.session_id, &p.config_id, p.value)?;
+                Ok(json!({ "configOptions": self.config_options(selection.as_ref()) }))
             }
             _ => Err(rpc_error(
                 METHOD_NOT_FOUND,
@@ -378,9 +350,11 @@ impl Conn {
         self.insert(id.clone(), overlay.expect("a scoped host has an overlay"));
         // Nothing can call a client tool before this response, so the id is always set in time.
         let _ = session.set(id.clone());
-        Ok(
-            json!({ "sessionId": id, "configOptions": protocol::config_options(self.model.as_deref()) }),
-        )
+        let selection = self
+            .kernel
+            .model_catalog()
+            .map(|catalog| catalog.default_selection());
+        Ok(json!({ "sessionId": id, "configOptions": self.config_options(selection.as_ref()) }))
     }
 
     /// `session/load` replays the committed path before it answers. `session/resume` only
@@ -401,44 +375,63 @@ impl Conn {
             self.cancel_run(&slot);
             let _ = slot.run.subscribe().wait_for(Option::is_none).await;
         }
-        let overlay = self
+        let attached = self
             .kernel
-            .attach_host(&addr, host, Some(owner))
+            .attach_host(&addr, host, Some(owner), replay)
             .await
             .map_err(|e| kernel_error(&e))?;
-        if replay {
-            let snap = self.kernel.snapshot(&addr).map_err(|e| kernel_error(&e))?;
-            for update in protocol::history(&p.session_id, &snap.nodes) {
-                self.peer.notify("session/update", update);
-            }
+        for update in protocol::history(&p.session_id, &attached.history) {
+            self.peer.notify("session/update", update);
         }
-        self.insert(p.session_id, overlay.expect("a scoped host has an overlay"));
-        Ok(json!({ "configOptions": protocol::config_options(self.model.as_deref()) }))
+        self.insert(
+            p.session_id,
+            attached.overlay.expect("a scoped host has an overlay"),
+        );
+        Ok(json!({ "configOptions": self.config_options(attached.selection.as_ref()) }))
     }
 
-    async fn set_config(&self, id: &str, key: &str, value: Value) -> Result<(), RpcError> {
+    fn config_options(&self, selection: Option<&ModelSelection>) -> Vec<Value> {
+        protocol::config_options(self.kernel.model_catalog(), selection)
+    }
+
+    fn set_config(
+        &self,
+        id: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<Option<ModelSelection>, RpcError> {
         let slot = self.slot(id)?;
-        if key == "model" {
-            let model = self
-                .model
-                .as_deref()
-                .ok_or_else(|| invalid("no selectable model is available"))?;
-            return if value.as_str() == Some(model) {
-                Ok(())
-            } else {
-                Err(invalid("the model is fixed by --model"))
-            };
+        if slot.run.borrow().is_some() {
+            return Err(rpc_error(
+                SERVER_ERROR,
+                "the session already has a prompt in flight",
+                Some(json!({ "kind": "busy" })),
+            ));
         }
+        let setting = match key {
+            "model" => ModelSetting::Model(
+                value
+                    .as_str()
+                    .ok_or_else(|| invalid("a model ID must be a string"))?
+                    .to_owned(),
+            ),
+            "thought_level" => ModelSetting::Effort(
+                value
+                    .as_str()
+                    .and_then(Effort::parse)
+                    .ok_or_else(|| invalid("invalid reasoning effort"))?,
+            ),
+            _ => {
+                return self
+                    .kernel
+                    .set_host_config(&slot.overlay, &new_op(), key, value)
+                    .map_err(|e| kernel_error(&e));
+            }
+        };
         self.kernel
-            .dispatch(KernelCommand::SetConfig {
-                addr: slot.overlay.addr().clone(),
-                op: new_op(),
-                key: key.to_owned(),
-                value,
-            })
-            .await
-            .map_err(|e| kernel_error(&e))?;
-        Ok(())
+            .set_model_selection(&slot.overlay, setting)
+            .map(Some)
+            .map_err(|e| kernel_error(&e))
     }
 
     fn cancel_run(&self, slot: &Slot) {

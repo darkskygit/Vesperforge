@@ -12,7 +12,8 @@ use vf_harness::ext::{
     ToolGuard, ToolOutput, ToolSpec,
 };
 use vf_harness::kernel::model::{
-    Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
+    Delta, Message, Model, ModelError, ModelIdentity, ModelRequest, ModelSelection, ModelTurn,
+    ToolCallReq,
 };
 use vf_harness::kernel::{Cursor, EventStream, HostInjection, KernelConfig, SessionKernel, db};
 use vf_harness_proto::events::{
@@ -33,6 +34,14 @@ impl Model for Script {
         "script"
     }
 
+    fn identity(&self, _: Option<&ModelSelection>) -> Option<ModelIdentity> {
+        Some(ModelIdentity {
+            provider: "fixture-endpoint".into(),
+            protocol: self.family().into(),
+            model: "fixture-model".into(),
+        })
+    }
+
     fn complete<'a>(
         &'a self,
         request: ModelRequest,
@@ -51,7 +60,15 @@ impl Model for Script {
             let oversized = prompt == "oversized";
             let mut requests = self.requests.lock().unwrap();
             requests.push(request);
-            let mut turn = ModelTurn::default();
+            let identity = self
+                .identity(requests.last().unwrap().selection.as_ref())
+                .unwrap();
+            let mut turn = ModelTurn {
+                provider: identity.provider,
+                protocol: identity.protocol,
+                model: identity.model,
+                ..ModelTurn::default()
+            };
             if self.call_once && requests.len() == 1 {
                 if let Some(target) = contended_target {
                     for (tool, args) in [

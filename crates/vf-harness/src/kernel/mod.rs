@@ -41,7 +41,7 @@ use vf_harness_proto::tree::{Branch, Node, NodeKind, OpId, SessionAddr};
 
 use crate::ext::{Contribution, Item, Origin, Registry};
 use lock::ProcLock;
-use model::Model;
+use model::{Effort, MODEL_SELECTION_SOURCE, Model, ModelSelection, ModelSetting};
 use tree::NewNode;
 
 pub use secret::Secret;
@@ -173,6 +173,12 @@ pub(crate) struct HostOverlay {
     registry: Arc<Registry>,
     addr: SessionAddr,
     owner: watch::Receiver<()>,
+}
+
+pub(crate) struct AttachedHost {
+    pub overlay: Option<HostOverlay>,
+    pub selection: Option<ModelSelection>,
+    pub history: Vec<Node>,
 }
 
 impl HostOverlay {
@@ -733,7 +739,7 @@ impl SessionKernel {
     /// system prompt keeps the one the branch already has. A changed injection is recorded as a
     /// `config` node when the branch is idle.
     pub async fn attach(&self, addr: &SessionAddr, host: HostInjection) -> Result<(), KernelError> {
-        self.attach_host(addr, host, None).await.map(|_| ())
+        self.attach_host(addr, host, None, false).await.map(|_| ())
     }
 
     pub(crate) async fn attach_host(
@@ -741,10 +747,11 @@ impl SessionKernel {
         addr: &SessionAddr,
         mut host: HostInjection,
         owner: Option<watch::Sender<()>>,
-    ) -> Result<Option<HostOverlay>, KernelError> {
+        replay: bool,
+    ) -> Result<AttachedHost, KernelError> {
         let overlay = self.host_overlay(addr, owner.as_ref());
         let supplied_blob = self.store_host_prompt(host.system_prompt.as_deref())?;
-        let envs = self.write(|tx| {
+        let (envs, selection, history) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
             let b = tree::branch(tx, s.id, addr)?;
             let active = active_run(tx, s.id, &addr.branch)?.is_some();
@@ -754,6 +761,8 @@ impl SessionKernel {
                     addr.branch
                 )));
             }
+            let mut path = tree::path(tx, &addr.session, b.head)?;
+            let selection = self.model_selection(&path)?;
             let prompt_blob = if host.system_prompt.is_some() {
                 supplied_blob
             } else if let Some((text, hash)) = Self::stored_host_prompt(tx, b.head)? {
@@ -762,31 +771,36 @@ impl SessionKernel {
             } else {
                 None
             };
-            let Some(mounted) =
-                self.mount(addr, Path::new(&s.workspace_root), host, prompt_blob, owner)?
-            else {
-                return Ok(Vec::new());
-            };
-            let meta = &mounted.meta;
-            if active {
-                return Ok(Vec::new());
+            if replay {
+                tool_action::restore_unknown_status(tx, s.id, &mut path)?;
             }
-            let path = tree::path(tx, &addr.session, b.head)?;
+            let mounted =
+                self.mount(addr, Path::new(&s.workspace_root), host, prompt_blob, owner)?;
             let last = path
                 .iter()
                 .rev()
-                .find(|n| n.kind == NodeKind::Config && model::meta_str(n, "source") == "host");
-            let same = last.and_then(|n| n.meta.as_ref()).is_some_and(|m| {
-                m.get("tools") == meta.get("tools") && m.get("sections") == meta.get("sections")
-            });
-            if same {
-                return Ok(Vec::new());
-            }
-            self.record_config(tx, s.id, addr, b.head, mounted)
+                .find(|n| n.kind == NodeKind::Config && model::meta_str(n, "source") == "host")
+                .and_then(|n| n.meta.as_ref());
+            let envs = if let Some(mounted) = mounted.filter(|mounted| {
+                !active
+                    && !last.is_some_and(|m| {
+                        m.get("tools") == mounted.meta.get("tools")
+                            && m.get("sections") == mounted.meta.get("sections")
+                    })
+            }) {
+                self.record_config(tx, s.id, addr, b.head, mounted)?
+            } else {
+                Vec::new()
+            };
+            Ok((envs, selection, if replay { path } else { Vec::new() }))
         })?;
         self.emit(envs);
         self.refresh_plugins(addr, &self.workspace(addr)?).await?;
-        Ok(overlay)
+        Ok(AttachedHost {
+            overlay,
+            selection,
+            history,
+        })
     }
 
     fn host_overlay(
@@ -988,7 +1002,9 @@ impl SessionKernel {
                 op,
                 key,
                 value,
-            } => self.set_config(&addr, &op, &key, value),
+            } => self
+                .set_config(&addr, &op, &key, value, None)
+                .map(|(ack, _)| ack),
             KernelCommand::Resolve { approval, decision } => self.resolve(&approval, decision),
             KernelCommand::Fork { addr, op, at, name } => self.fork(&addr, &op, at, &name),
             KernelCommand::MoveHead {
@@ -1091,6 +1107,7 @@ impl SessionKernel {
                 return Err(KernelError::Rejected { code: "rollback_active", message: "a file rollback is active in this workspace" });
             }
             let path = tree::path(tx, &addr.session, b.head)?;
+            let selection = self.model_selection(&path)?;
             let mut envs = Vec::new();
             let mut parent = b.head;
             for (call_node, call_id, state) in tree::dangling_calls(tx, &path)? {
@@ -1146,7 +1163,7 @@ impl SessionKernel {
                 duplicate: false,
                 result: None,
             };
-            let start = driver::RunStart { run_id, epoch, session_id: s.id, workspace, interactive: overlay.is_none(), inherited_guards: Vec::new() };
+            let start = driver::RunStart { run_id, epoch, session_id: s.id, workspace, selection, interactive: overlay.is_none(), inherited_guards: Vec::new() };
             Ok((ack, envs, Some(start)))
         })?;
         self.emit(envs);
@@ -1261,21 +1278,119 @@ impl SessionKernel {
         })
     }
 
+    pub(crate) fn set_model_selection(
+        &self,
+        overlay: &HostOverlay,
+        setting: ModelSetting,
+    ) -> Result<ModelSelection, KernelError> {
+        let addr = overlay.addr();
+        let (selection, envs) = self.write(|tx| {
+            if !overlay.is_open() {
+                return Err(KernelError::Conflict(
+                    "the host overlay has closed".to_owned(),
+                ));
+            }
+            let s = tree::session(tx, &addr.session)?;
+            let b = tree::branch(tx, s.id, addr)?;
+            if active_run(tx, s.id, &addr.branch)?.is_some() {
+                return Err(KernelError::Busy(
+                    "the branch has a running turn".to_owned(),
+                ));
+            }
+            let path = tree::path(tx, &addr.session, b.head)?;
+            let current = self.model_selection(&path)?;
+            let catalog = self
+                .model_catalog()
+                .filter(|catalog| catalog.is_public())
+                .ok_or_else(|| {
+                    KernelError::Invalid("no selectable model is available".to_owned())
+                })?;
+            let current = current.expect("the catalog has a default model");
+            let selection = match setting {
+                ModelSetting::Model(model) => {
+                    if current.model == model {
+                        return Ok((current, Vec::new()));
+                    }
+                    ModelSelection {
+                        model,
+                        effort: Effort::Auto,
+                    }
+                }
+                ModelSetting::Effort(effort) => {
+                    let has_efforts = catalog
+                        .options()
+                        .iter()
+                        .any(|option| option.id == current.model && !option.efforts.is_empty());
+                    if !has_efforts {
+                        return Err(KernelError::Invalid(
+                            "reasoning effort is unavailable".to_owned(),
+                        ));
+                    }
+                    ModelSelection {
+                        model: current.model.clone(),
+                        effort,
+                    }
+                }
+            };
+            if !catalog.accepts(&selection) {
+                return Err(KernelError::Invalid(
+                    "the model or reasoning effort is unavailable".to_owned(),
+                ));
+            }
+            if current == selection {
+                return Ok((current, Vec::new()));
+            }
+            let (_, envs) = Self::append_config(
+                tx,
+                s.id,
+                addr,
+                &b,
+                None,
+                "",
+                json!({
+                    "source": MODEL_SELECTION_SOURCE,
+                    "model": selection.model,
+                    "effort": selection.effort,
+                }),
+            )?;
+            Ok((selection, envs))
+        })?;
+        self.emit(envs);
+        Ok(selection)
+    }
+
+    pub(crate) fn set_host_config(
+        &self,
+        overlay: &HostOverlay,
+        op: &OpId,
+        key: &str,
+        value: Value,
+    ) -> Result<Option<ModelSelection>, KernelError> {
+        self.set_config(overlay.addr(), op, key, value, Some(overlay))
+            .map(|(_, selection)| selection)
+    }
+
     fn set_config(
         &self,
         addr: &SessionAddr,
         op: &OpId,
         key: &str,
         value: Value,
-    ) -> Result<Ack, KernelError> {
+        overlay: Option<&HostOverlay>,
+    ) -> Result<(Ack, Option<ModelSelection>), KernelError> {
         let request = op_fingerprint(
             "set_config",
             json!({ "addr": addr, "key": key, "value": value }),
         );
-        let (ack, envs) = self.write(|tx| {
+        let (ack, selection, envs) = self.write(|tx| {
+            if overlay.is_some_and(|overlay| !overlay.is_open()) {
+                return Err(KernelError::Conflict(
+                    "the host overlay has closed".to_owned(),
+                ));
+            }
             let s = tree::session(tx, &addr.session)?;
             if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
-                return Ok((duplicate_ack(&env), Vec::new()));
+                return Ok((duplicate_ack(&env), None, Vec::new()));
             }
             if active_run(tx, s.id, &addr.branch)?.is_some() {
                 return Err(KernelError::Busy(format!(
@@ -1284,51 +1399,77 @@ impl SessionKernel {
                 )));
             }
             let b = tree::branch(tx, s.id, addr)?;
-            let id = tree::insert_node(
+            let selection = if overlay.is_some() {
+                self.model_selection(&tree::path(tx, &addr.session, b.head)?)?
+            } else {
+                None
+            };
+            let (ack, envs) = Self::append_config(
                 tx,
                 s.id,
-                NewNode {
-                    parent: b.head,
-                    gen_id: None,
-                    kind: NodeKind::Config,
-                    call_node_id: None,
-                    call_id: None,
-                    body: key,
-                    meta: Some(json!({ "source": "command", "key": key, "value": value })),
-                },
+                addr,
+                &b,
+                Some(op),
+                key,
+                json!({ "source": "command", "key": key, "value": value }),
             )?;
-            if !tree::cas_head(tx, s.id, &addr.branch, b.head, id)? {
-                return Err(KernelError::Stale("branch moved".to_owned()));
-            }
-            let node = tree::node(tx, &addr.session, id)?;
-            let envs = vec![
-                tree::log(
-                    tx,
-                    s.id,
-                    Some(op.0.as_str()),
-                    addr,
-                    None,
-                    tree::node_event(addr, node),
-                )?,
-                tree::log(
-                    tx,
-                    s.id,
-                    None,
-                    addr,
-                    None,
-                    branch_moved(addr, Some(id), b.rev + 1),
-                )?,
-            ];
-            let ack = Ack {
-                seq: seq_of(&envs, 0),
-                node: Some(id),
-                branch: Some(addr.branch.clone()),
-                ..Ack::default()
-            };
-            Ok((ack, envs))
+            Ok((ack, selection, envs))
         })?;
         self.emit(envs);
-        Ok(ack)
+        Ok((ack, selection))
+    }
+
+    fn append_config(
+        tx: &Transaction<'_>,
+        session_id: i64,
+        addr: &SessionAddr,
+        branch: &tree::BranchRow,
+        op: Option<&OpId>,
+        body: &str,
+        meta: Value,
+    ) -> Result<(Ack, Vec<Envelope>), KernelError> {
+        let id = tree::insert_node(
+            tx,
+            session_id,
+            NewNode {
+                parent: branch.head,
+                gen_id: None,
+                kind: NodeKind::Config,
+                call_node_id: None,
+                call_id: None,
+                body,
+                meta: Some(meta),
+            },
+        )?;
+        if !tree::cas_head(tx, session_id, &addr.branch, branch.head, id)? {
+            return Err(KernelError::Stale("branch moved".to_owned()));
+        }
+        let node = tree::node(tx, &addr.session, id)?;
+        let envs = vec![
+            tree::log(
+                tx,
+                session_id,
+                op.map(|op| op.0.as_str()),
+                addr,
+                None,
+                tree::node_event(addr, node),
+            )?,
+            tree::log(
+                tx,
+                session_id,
+                None,
+                addr,
+                None,
+                branch_moved(addr, Some(id), branch.rev + 1),
+            )?,
+        ];
+        let ack = Ack {
+            seq: seq_of(&envs, 0),
+            node: Some(id),
+            branch: Some(addr.branch.clone()),
+            ..Ack::default()
+        };
+        Ok((ack, envs))
     }
 
     /// Settles a pending approval of a run this process drives. `Allow` only marks the call
@@ -1809,7 +1950,7 @@ impl Blobs {
 
 #[cfg(test)]
 mod tests {
-    use super::model::{Delta, ModelError, ModelRequest, ModelTurn};
+    use super::model::{Delta, ModelCatalog, ModelError, ModelRequest, ModelTurn};
     use super::*;
     use crate::ext::BoxFuture;
 
@@ -1852,11 +1993,15 @@ mod tests {
     struct Answers {
         requests: std::sync::atomic::AtomicUsize,
         use_tool: bool,
+        catalog: Option<ModelCatalog>,
     }
 
     impl Model for Answers {
         fn family(&self) -> &str {
             "fixture"
+        }
+        fn catalog(&self) -> Option<&ModelCatalog> {
+            self.catalog.as_ref()
         }
         fn complete<'a>(
             &'a self,
@@ -1887,6 +2032,47 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn replaced_host_cannot_write_model_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Answers {
+            catalog: Some(
+                ModelCatalog::new(vec!["fixture-A".into(), "fixture-B".into()], |_| Vec::new())
+                    .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: dir.path().into(),
+            model: Arc::new(model),
+            registry: Arc::new(Registry::new(Vec::new())),
+        })
+        .unwrap();
+        let (old_owner, _) = watch::channel(());
+        let (addr, old) = kernel
+            .open_host(dir.path().into(), HostInjection::default(), Some(old_owner))
+            .await
+            .unwrap();
+        let old = old.unwrap();
+        let (owner, _) = watch::channel(());
+        let current = kernel
+            .attach_host(&addr, HostInjection::default(), Some(owner), false)
+            .await
+            .unwrap()
+            .overlay
+            .unwrap();
+        let before = kernel.snapshot(&addr).unwrap();
+        assert!(matches!(
+            kernel.set_model_selection(&old, ModelSetting::Model("fixture-B".into())),
+            Err(KernelError::Conflict(_))
+        ));
+        assert_eq!(kernel.snapshot(&addr).unwrap().last_seq, before.last_seq);
+        let selected = kernel
+            .set_model_selection(&current, ModelSetting::Model("fixture-B".into()))
+            .unwrap();
+        assert_eq!(selected.model, "fixture-B");
     }
 
     async fn prompt_and_wait(kernel: &SessionKernel, addr: &SessionAddr) {

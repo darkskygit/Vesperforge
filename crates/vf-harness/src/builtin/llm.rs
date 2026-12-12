@@ -6,33 +6,58 @@
 use std::collections::BTreeMap;
 
 use llm_adapter::backend::{
-    BackendConfig, ChatProtocol, HttpBody, IncrementalStreamParser, SensitiveString,
+    BackendConfig, ChatProtocol, HttpBody, HttpRequest, IncrementalStreamParser, SensitiveString,
     build_http_request,
 };
 use llm_adapter::core::{
     CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreRole, CoreToolDefinition,
-    CoreUsage, ReasoningOrigin, StreamEvent,
+    CoreUsage, ModelReasoningMode, ReasoningConfig, ReasoningOrigin, StreamEvent,
+    model_reasoning_mode,
 };
 use llm_adapter::stream::SseFrameDecoder;
 use llm_adapter::target::EgressPolicy;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::ext::BoxFuture;
 use crate::kernel::Secret;
 use crate::kernel::model::{
-    Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq, Usage,
+    Delta, Effort, Message, Model, ModelCatalog, ModelError, ModelIdentity, ModelRequest,
+    ModelSelection, ModelTurn, ToolCallReq, Usage,
 };
 
 /// One configured chat endpoint, such as a local `vesperforge-serve` or a remote API.
 pub struct AdapterModel {
-    pub protocol: ChatProtocol,
-    pub base_url: String,
-    pub model: String,
-    pub api_key: Secret,
-    pub client: reqwest::Client,
+    protocol: ChatProtocol,
+    base_url: String,
+    provider: String,
+    catalog: ModelCatalog,
+    api_key: Secret,
+    client: reqwest::Client,
 }
 
 impl AdapterModel {
+    pub fn new(
+        protocol: ChatProtocol,
+        base_url: String,
+        models: Vec<String>,
+        api_key: Secret,
+        client: reqwest::Client,
+    ) -> Result<Self, &'static str> {
+        let probe = backend_config(&base_url, "");
+        let catalog =
+            ModelCatalog::new(models, |model| encodable_efforts(&probe, protocol, model))?;
+        let provider = identity_hash("endpoint", base_url.as_bytes());
+        Ok(Self {
+            protocol,
+            base_url,
+            provider,
+            catalog,
+            api_key,
+            client,
+        })
+    }
+
     /// Parses a protocol name used on the command line.
     pub fn protocol(name: &str) -> Option<ChatProtocol> {
         match name {
@@ -53,7 +78,7 @@ impl AdapterModel {
         }
     }
 
-    fn core_request(&self, req: &ModelRequest) -> CoreRequest {
+    fn core_request(&self, req: &ModelRequest, selected: &ModelSelection) -> CoreRequest {
         let messages: Vec<CoreMessage> = req
             .messages
             .iter()
@@ -135,12 +160,19 @@ impl AdapterModel {
             })
             .collect();
         // The conversation so far is the prefix of the next step: cache through its last message.
+        let key = req.cache_key.as_ref().map(|session| {
+            if self.catalog.options().len() <= 1 {
+                return session.clone();
+            }
+            let scope = json!([session, self.provider, self.protocol_name(), selected.model]);
+            identity_hash("cache", scope.to_string().as_bytes())
+        });
         let prompt_cache = CorePromptCache {
-            key: req.cache_key.clone(),
+            key,
             breakpoints: messages.len().checked_sub(1).into_iter().collect(),
         };
         CoreRequest {
-            model: self.model.clone(),
+            model: selected.model.clone(),
             messages,
             stream: true,
             max_tokens: None,
@@ -156,10 +188,41 @@ impl AdapterModel {
                 .collect(),
             tool_choice: None,
             include: None,
-            reasoning: None,
+            reasoning: (selected.effort != Effort::Auto)
+                .then(|| ReasoningConfig::explicit_effort(selected.effort.as_str()).to_value()),
             response_schema: None,
             prompt_cache: Some(prompt_cache),
         }
+    }
+
+    fn encode(
+        &self,
+        req: &ModelRequest,
+        selected: &ModelSelection,
+    ) -> Result<HttpRequest, ModelError> {
+        let config_error = |message: &str| ModelError {
+            kind: "config".to_owned(),
+            message: message.to_owned(),
+        };
+        if !self.catalog.accepts(selected) {
+            return Err(config_error("the model or reasoning effort is unavailable"));
+        }
+        let config = backend_config(&self.base_url, self.api_key.expose());
+        let http = build_http_request(
+            &config,
+            &self.protocol,
+            &self.core_request(req, selected),
+            true,
+        )
+        .map_err(|_| config_error("could not encode the model request"))?;
+        if selected.effort != Effort::Auto
+            && !encodes_effort(&http.body, self.protocol, selected.effort)
+        {
+            return Err(config_error(
+                "could not encode the selected reasoning effort",
+            ));
+        }
+        Ok(http)
     }
 
     async fn run(
@@ -167,20 +230,11 @@ impl AdapterModel {
         req: ModelRequest,
         sink: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<ModelTurn, ModelError> {
-        let config = BackendConfig {
-            base_url: self.base_url.clone(),
-            auth_token: SensitiveString::new(self.api_key.expose().to_owned()),
-            request_layer: None,
-            headers: BTreeMap::new(),
-            no_streaming: false,
-            timeout_ms: None,
-            egress_policy: EgressPolicy::AllowPrivate,
-        };
-        let http = build_http_request(&config, &self.protocol, &self.core_request(&req), true)
-            .map_err(|e| ModelError {
-                kind: "config".to_owned(),
-                message: e.to_string(),
-            })?;
+        let selected = req
+            .selection
+            .clone()
+            .unwrap_or_else(|| self.catalog.default_selection());
+        let http = self.encode(&req, &selected)?;
         let HttpBody::Json(body) = &http.body else {
             return Err(ModelError {
                 kind: "config".to_owned(),
@@ -194,7 +248,6 @@ impl AdapterModel {
         let mut response = builder.send().await.map_err(net)?;
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
             let kind = match status.as_u16() {
                 401 | 403 => "auth",
                 429 => "rate_limit",
@@ -202,21 +255,22 @@ impl AdapterModel {
             };
             return Err(ModelError {
                 kind: kind.to_owned(),
-                message: format!("HTTP {status}: {text}"),
+                message: format!("the model endpoint returned HTTP {}", status.as_u16()),
             });
         }
+        let identity = self.model_identity(&selected);
         let mut collector = Collector::new(ModelTurn {
-            provider: self.base_url.clone(),
-            protocol: self.protocol_name().to_owned(),
-            model: self.model.clone(),
+            provider: identity.provider,
+            protocol: identity.protocol,
+            model: identity.model,
             ..ModelTurn::default()
         });
         let mut decoder = SseFrameDecoder::default();
         let mut parser = IncrementalStreamParser::new(&self.protocol);
         let mut pending: Vec<u8> = Vec::new();
-        let parse_err = |e: llm_adapter::stream::StreamParseError| ModelError {
+        let parse_err = |_| ModelError {
             kind: "model".to_owned(),
-            message: e.to_string(),
+            message: "could not decode the model stream".to_owned(),
         };
         while let Some(chunk) = response.chunk().await.map_err(net)? {
             pending.extend_from_slice(&chunk);
@@ -232,12 +286,87 @@ impl AdapterModel {
         collector.apply(parser.finish(), sink)?;
         Ok(collector.finish())
     }
+    fn model_identity(&self, selected: &ModelSelection) -> ModelIdentity {
+        ModelIdentity {
+            provider: self.provider.clone(),
+            protocol: self.protocol_name().to_owned(),
+            model: if self.catalog.is_public() {
+                selected.model.clone()
+            } else {
+                identity_hash("private-model", selected.model.as_bytes())
+            },
+        }
+    }
 }
 
-fn net(err: reqwest::Error) -> ModelError {
+fn identity_hash(kind: &str, bytes: &[u8]) -> String {
+    format!("{kind}-sha256-v1:{:x}", Sha256::digest(bytes))
+}
+
+fn backend_config(base_url: &str, api_key: &str) -> BackendConfig {
+    BackendConfig {
+        base_url: base_url.to_owned(),
+        auth_token: SensitiveString::new(api_key.to_owned()),
+        request_layer: None,
+        headers: BTreeMap::new(),
+        no_streaming: false,
+        timeout_ms: None,
+        egress_policy: EgressPolicy::AllowPrivate,
+    }
+}
+
+fn encodable_efforts(config: &BackendConfig, protocol: ChatProtocol, model: &str) -> Vec<Effort> {
+    if !matches!(
+        protocol,
+        ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions
+    ) || model_reasoning_mode(model) == Some(ModelReasoningMode::None)
+    {
+        return Vec::new();
+    }
+    let mut request = CoreRequest {
+        model: model.to_owned(),
+        messages: vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "probe".to_owned(),
+            }],
+        }],
+        stream: true,
+        max_tokens: None,
+        temperature: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        include: None,
+        reasoning: None,
+        response_schema: None,
+        prompt_cache: None,
+    };
+    Effort::NAMED
+        .into_iter()
+        .filter(|effort| {
+            request.reasoning = Some(ReasoningConfig::explicit_effort(effort.as_str()).to_value());
+            build_http_request(config, &protocol, &request, true)
+                .is_ok_and(|http| encodes_effort(&http.body, protocol, *effort))
+        })
+        .collect()
+}
+
+fn encodes_effort(body: &HttpBody, protocol: ChatProtocol, effort: Effort) -> bool {
+    let HttpBody::Json(body) = body else {
+        return false;
+    };
+    let value = match protocol {
+        ChatProtocol::OpenaiResponses => &body["reasoning"]["effort"],
+        ChatProtocol::OpenaiChatCompletions => &body["reasoning_effort"],
+        _ => return false,
+    };
+    value.as_str() == Some(effort.as_str())
+}
+
+fn net(_: reqwest::Error) -> ModelError {
     ModelError {
         kind: "network".to_owned(),
-        message: err.to_string(),
+        message: "could not reach or read from the model endpoint".to_owned(),
     }
 }
 
@@ -390,10 +519,23 @@ impl Collector {
                 | StreamEvent::Done {
                     usage: Some(usage), ..
                 } => merge_usage(&mut self.turn.usage, &usage),
-                StreamEvent::Error { message, code } => {
+                StreamEvent::Error { code, .. } => {
+                    let kind = match code.as_deref() {
+                        Some("rate_limit" | "rate_limit_exceeded" | "too_many_requests") => {
+                            "rate_limit"
+                        }
+                        Some(
+                            "auth"
+                            | "authentication_error"
+                            | "invalid_api_key"
+                            | "permission_denied",
+                        ) => "auth",
+                        Some("unexpected_eof") => "unexpected_eof",
+                        _ => "model",
+                    };
                     return Err(ModelError {
-                        kind: code.unwrap_or_else(|| "model".to_owned()),
-                        message,
+                        kind: kind.to_owned(),
+                        message: "the model stream reported an error".to_owned(),
                     });
                 }
                 StreamEvent::Done { usage: None, .. }
@@ -477,8 +619,12 @@ impl Model for AdapterModel {
         self.protocol_name()
     }
 
-    fn configured_model(&self) -> Option<&str> {
-        Some(&self.model)
+    fn catalog(&self) -> Option<&ModelCatalog> {
+        Some(&self.catalog)
+    }
+
+    fn identity(&self, selection: Option<&ModelSelection>) -> Option<ModelIdentity> {
+        selection.map(|selection| self.model_identity(selection))
     }
 
     fn complete<'a>(
@@ -599,14 +745,17 @@ mod tests {
         ];
         assert_eq!(blocks, expected);
 
-        let model = AdapterModel {
-            protocol: ChatProtocol::GeminiGenerateContent,
-            base_url: "http://127.0.0.1:1".to_owned(),
-            model: "m".to_owned(),
-            api_key: Secret::new(String::new()),
-            client: reqwest::Client::new(),
-        };
+        let model = AdapterModel::new(
+            ChatProtocol::GeminiGenerateContent,
+            "http://127.0.0.1:1".to_owned(),
+            vec!["m".to_owned()],
+            Secret::new(String::new()),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let selected = model.catalog.default_selection();
         let assistant = |opaque: Option<Vec<u8>>| ModelRequest {
+            selection: None,
             messages: vec![Message::Assistant {
                 reasoning: turn.reasoning.clone(),
                 opaque,
@@ -616,10 +765,77 @@ mod tests {
             tools: Vec::new(),
             cache_key: None,
         };
-        let replayed = model.core_request(&assistant(turn.opaque.clone()));
+        let replayed = model.core_request(&assistant(turn.opaque.clone()), &selected);
         assert_eq!(replayed.messages[0].content, expected);
-        let rebuilt = model.core_request(&assistant(None));
+        let rebuilt = model.core_request(&assistant(None), &selected);
         assert_eq!(rebuilt.messages[0].content.last(), Some(&call));
+    }
+
+    #[test]
+    fn only_lossless_efforts_are_selectable_and_auto_has_no_wire_field() {
+        for protocol in ["responses", "chat", "anthropic", "gemini"] {
+            let model = AdapterModel::new(
+                AdapterModel::protocol(protocol).unwrap(),
+                "http://127.0.0.1:1/v1".to_owned(),
+                vec!["fixture-unknown".into(), "gpt-4o".into(), "gpt-5.2".into()],
+                Secret::new(String::new()),
+                reqwest::Client::new(),
+            )
+            .unwrap();
+            let compatible = matches!(protocol, "responses" | "chat");
+            for option in model.catalog.options() {
+                let expected: Vec<_> = Effort::NAMED
+                    .into_iter()
+                    .filter(|effort| {
+                        compatible
+                            && option.id != "gpt-4o"
+                            && !(option.id == "gpt-5.2" && *effort == Effort::Minimal)
+                    })
+                    .collect();
+                assert_eq!(option.efforts, expected, "{protocol} {}", option.id);
+                for effort in std::iter::once(Effort::Auto).chain(Effort::NAMED) {
+                    let selected = ModelSelection {
+                        model: option.id.clone(),
+                        effort,
+                    };
+                    let req = ModelRequest {
+                        selection: Some(selected.clone()),
+                        messages: vec![Message::User {
+                            text: "fixture".into(),
+                            steered: false,
+                            images: Vec::new(),
+                        }],
+                        tools: Vec::new(),
+                        cache_key: None,
+                    };
+                    if effort != Effort::Auto && !expected.contains(&effort) {
+                        assert!(
+                            matches!(model.encode(&req, &selected), Err(error) if error.kind == "config")
+                        );
+                        continue;
+                    }
+                    let encoded = model.encode(&req, &selected).unwrap();
+                    let HttpBody::Json(body) = &encoded.body else {
+                        panic!("expected a JSON body");
+                    };
+                    if effort == Effort::Auto {
+                        assert!(model.core_request(&req, &selected).reasoning.is_none());
+                        assert!(body.pointer("/reasoning/effort").is_none());
+                        assert!(body.get("reasoning_effort").is_none());
+                    } else {
+                        let field = if protocol == "responses" {
+                            "/reasoning/effort"
+                        } else {
+                            "/reasoning_effort"
+                        };
+                        assert_eq!(
+                            body.pointer(field).and_then(Value::as_str),
+                            Some(effort.as_str())
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -639,33 +855,38 @@ mod tests {
 
     #[test]
     fn core_request_puts_images_on_their_user_message_with_bare_media_types() {
-        let model = AdapterModel {
-            protocol: ChatProtocol::AnthropicMessages,
-            base_url: "http://127.0.0.1:1".to_owned(),
-            model: "m".to_owned(),
-            api_key: Secret::new(String::new()),
-            client: reqwest::Client::new(),
-        };
+        let model = AdapterModel::new(
+            ChatProtocol::AnthropicMessages,
+            "http://127.0.0.1:1".to_owned(),
+            vec!["m".to_owned()],
+            Secret::new(String::new()),
+            reqwest::Client::new(),
+        )
+        .unwrap();
         let image = |mime: &str| ImagePart {
             mime: mime.to_owned(),
             data: std::sync::Arc::from(b"foo".as_slice()),
         };
-        let core = model.core_request(&ModelRequest {
-            messages: vec![
-                Message::User {
-                    text: "look".to_owned(),
-                    steered: false,
-                    images: vec![image("IMAGE/PNG; charset=binary")],
-                },
-                Message::User {
-                    text: String::new(),
-                    steered: false,
-                    images: vec![image("image/jpeg")],
-                },
-            ],
-            tools: Vec::new(),
-            cache_key: Some("s".to_owned()),
-        });
+        let core = model.core_request(
+            &ModelRequest {
+                selection: None,
+                messages: vec![
+                    Message::User {
+                        text: "look".to_owned(),
+                        steered: false,
+                        images: vec![image("IMAGE/PNG; charset=binary")],
+                    },
+                    Message::User {
+                        text: String::new(),
+                        steered: false,
+                        images: vec![image("image/jpeg")],
+                    },
+                ],
+                tools: Vec::new(),
+                cache_key: Some("s".to_owned()),
+            },
+            &model.catalog.default_selection(),
+        );
         let source = |mime: &str| CoreContent::Image {
             source: json!({ "data": "Zm9v", "media_type": mime }),
         };

@@ -13,8 +13,8 @@ use vf_harness::ext::{
     ToolGuard, ToolOutput, ToolSpec,
 };
 use vf_harness::kernel::model::{
-    Delta, Message, Model, ModelError, ModelRequest, ModelTurn, SKIPPED_TEXT, ToolCallReq,
-    UNKNOWN_TEXT,
+    Delta, Message, Model, ModelError, ModelIdentity, ModelRequest, ModelSelection, ModelTurn,
+    SKIPPED_TEXT, ToolCallReq, UNKNOWN_TEXT,
 };
 use vf_harness::kernel::{
     Cursor, EventStream, HostInjection, KernelConfig, KernelError, SessionKernel, db,
@@ -30,6 +30,7 @@ use vf_harness_proto::tree::{ExecClass, NodeKind, OpId, SessionAddr};
 struct ScriptModel {
     calls: AtomicUsize,
     seen: Mutex<Vec<ModelRequest>>,
+    known_identity: bool,
 }
 
 impl ScriptModel {
@@ -50,6 +51,14 @@ fn call(id: &str, tool: &str) -> ToolCallReq {
 impl Model for ScriptModel {
     fn family(&self) -> &str {
         "script"
+    }
+
+    fn identity(&self, _: Option<&ModelSelection>) -> Option<ModelIdentity> {
+        self.known_identity.then(|| ModelIdentity {
+            provider: "fixture-provider".into(),
+            protocol: "fixture-protocol".into(),
+            model: "fixture-model".into(),
+        })
     }
 
     fn complete<'a>(
@@ -157,7 +166,11 @@ struct Harness {
 }
 
 fn start(dir: &Path, vote: ToolDecision) -> Harness {
-    let model = Arc::new(ScriptModel::default());
+    start_with_model(dir, vote, ScriptModel::default())
+}
+
+fn start_with_model(dir: &Path, vote: ToolDecision, model: ScriptModel) -> Harness {
+    let model = Arc::new(model);
     let gate = Gate::new();
     let registry = Registry::new(vec![
         Contribution {
@@ -240,6 +253,181 @@ fn sql_count(dir: &Path, sql: &str) -> i64 {
 fn sql_text(dir: &Path, sql: &str) -> String {
     let conn = db::open(&dir.join("harness.sqlite")).unwrap();
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn replay_checks_generation_completeness_session_and_each_identity_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with_model(
+        dir.path(),
+        ToolDecision::Allow,
+        ScriptModel {
+            known_identity: true,
+            ..Default::default()
+        },
+    );
+    let addr = h
+        .kernel
+        .open(dir.path().into(), HostInjection::default())
+        .await
+        .unwrap();
+    h.kernel
+        .open(dir.path().into(), HostInjection::default())
+        .await
+        .unwrap();
+    let mut conn = db::open(&dir.path().join("harness.sqlite")).unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut parent = None;
+    let mut tags = Vec::new();
+    for (tag, session, provider, protocol, model, with_opaque) in [
+        (
+            "valid",
+            1,
+            "fixture-provider",
+            "fixture-protocol",
+            "fixture-model",
+            true,
+        ),
+        (
+            "tool-only",
+            1,
+            "fixture-provider",
+            "fixture-protocol",
+            "fixture-model",
+            false,
+        ),
+        (
+            "truncated",
+            1,
+            "fixture-provider",
+            "fixture-protocol",
+            "fixture-model",
+            true,
+        ),
+        (
+            "another-session",
+            2,
+            "fixture-provider",
+            "fixture-protocol",
+            "fixture-model",
+            true,
+        ),
+        (
+            "another-endpoint",
+            1,
+            "other-provider",
+            "fixture-protocol",
+            "fixture-model",
+            true,
+        ),
+        (
+            "another-protocol",
+            1,
+            "fixture-provider",
+            "other-protocol",
+            "fixture-model",
+            true,
+        ),
+        (
+            "another-model",
+            1,
+            "fixture-provider",
+            "fixture-protocol",
+            "other-model",
+            true,
+        ),
+        ("legacy", 1, "", "fixture-protocol", "fixture-model", true),
+    ] {
+        tx.execute(
+            "INSERT INTO generation (session_id, registry_rev, provider, protocol, model, response_id)
+             VALUES (?1, 0, ?2, ?3, ?4, 'unused-response')",
+            rusqlite::params![session, provider, protocol, model],
+        ).unwrap();
+        let generation = tx.last_insert_rowid();
+        if with_opaque {
+            tx.execute(
+                "INSERT INTO node (session_id,parent_id,gen_id,kind,body,created_ms)
+                 VALUES (1,?1,?2,'reasoning',?3,0)",
+                rusqlite::params![parent, generation, tag],
+            )
+            .unwrap();
+            parent = Some(tx.last_insert_rowid());
+            tx.execute(
+                "INSERT INTO provider_opaque (node_id,provider_family,opaque_blob) VALUES (?1,'script',?2)",
+                rusqlite::params![parent, tag.as_bytes()],
+            ).unwrap();
+        }
+        tx.execute(
+            "INSERT INTO node (session_id,parent_id,gen_id,kind,call_id,meta_json,created_ms)
+             VALUES (1,?1,?2,'tool_call',?3,?4,0)",
+            rusqlite::params![
+                parent,
+                generation,
+                tag,
+                json!({"tool":"fixture-tool","args":{"tag":tag},"thought":format!("sig-{tag}")})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+        let call = tx.last_insert_rowid();
+        if tag == "truncated" {
+            tx.execute(
+                "INSERT INTO node (session_id,parent_id,gen_id,kind,created_ms)
+                 VALUES (1,?1,?2,'assistant',0)",
+                rusqlite::params![call, generation],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO node (session_id,parent_id,kind,call_node_id,call_id,body,created_ms)
+             VALUES (1,?1,'tool_result',?1,?2,?2,0)",
+            rusqlite::params![call, tag],
+        )
+        .unwrap();
+        parent = Some(tx.last_insert_rowid());
+        tags.push(tag);
+    }
+    tx.execute(
+        "UPDATE branch SET head_node_id = ?1 WHERE session_id = 1",
+        [parent],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let mut events = h.kernel.subscribe(&addr, Cursor::Live).unwrap();
+    h.kernel
+        .dispatch(prompt(&addr, "replay", "replay", None))
+        .await
+        .unwrap();
+    until(&mut events, |event| is_phase(event, RunPhase::Done)).await;
+    let requests = h.model.seen.lock().unwrap();
+    let projected: Vec<_> = requests[0]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant {
+                reasoning,
+                opaque,
+                tool_calls,
+                ..
+            } => Some((reasoning, opaque, &tool_calls[0])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(projected.len(), tags.len());
+    for ((reasoning, opaque, call), tag) in projected.into_iter().zip(tags) {
+        assert_eq!(call.call_id, tag);
+        assert_eq!(call.args, json!({"tag":tag}));
+        assert_eq!(reasoning, if tag == "tool-only" { "" } else { tag });
+        assert_eq!(
+            opaque.as_deref(),
+            (tag == "valid").then_some(tag.as_bytes())
+        );
+        assert_eq!(
+            call.thought,
+            matches!(tag, "valid" | "tool-only").then(|| format!("sig-{tag}"))
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

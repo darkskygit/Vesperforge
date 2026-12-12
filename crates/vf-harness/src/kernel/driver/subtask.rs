@@ -308,6 +308,7 @@ fn spawn(
             epoch: 1,
             session_id: parent.session_id,
             workspace: parent.workspace.clone(),
+            selection: parent.selection.clone(),
             interactive: false,
             inherited_guards,
         };

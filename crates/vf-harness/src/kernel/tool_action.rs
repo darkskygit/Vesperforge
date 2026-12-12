@@ -275,6 +275,7 @@ impl SessionKernel {
             )?);
         }
         if rerun {
+            let selection = self.model_selection(&path)?;
             let root = super::layout::normalized_workspace(&workspace)?;
             if super::rollback::retry_has_intent(tx, &root, call_id)? {
                 return Err(KernelError::Rejected {
@@ -322,6 +323,7 @@ impl SessionKernel {
                     epoch,
                     session_id: session,
                     workspace,
+                    selection,
                     interactive: false,
                     inherited_guards: Vec::new(),
                 },

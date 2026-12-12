@@ -6,7 +6,7 @@ use super::hooks::{Effects, Hooks};
 use crate::ext::hooks::HookPoint;
 use crate::ext::loop_driver::{Directive, DriverInput, DriverPhase, LoopDriver};
 use loop_driver::{CheckedDirective, Driver, RunBudget};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,7 +21,8 @@ use vf_harness_proto::events::{
 use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
 
 use super::model::{
-    Delta, ModelRequest, ModelTurn, ProjectionInput, ToolCallReq, Usage, live_images, project,
+    Delta, ModelRequest, ModelSelection, ModelTurn, ProjectionInput, ToolCallReq, Usage,
+    live_images, project,
 };
 use super::sandbox_action::{self, Grant, Offer};
 use super::tree::{self, NewNode};
@@ -39,6 +40,7 @@ pub(crate) struct RunStart {
     pub epoch: i64,
     pub session_id: i64,
     pub workspace: PathBuf,
+    pub selection: Option<ModelSelection>,
     pub interactive: bool,
     pub inherited_guards: Vec<crate::ext::Contribution>,
 }
@@ -1319,6 +1321,7 @@ impl SessionKernel {
     ) -> Result<(ModelRequest, u64), KernelError> {
         // Even section visibility can consult a tool's spec during conflict resolution.
         let family = self.inner.model.family().to_owned();
+        let identity = self.inner.model.identity(start.selection.as_ref());
         let sections = snap.sections();
         let tools = snap.tools();
         self.with_db(|conn| {
@@ -1327,32 +1330,41 @@ impl SessionKernel {
             let mut path = tree::model_path(conn, addr, tail)?;
             super::rollback::project_records(conn, &mut path)?;
             let mut opaque = HashMap::new();
-            let mut gens: Vec<i64> = Vec::new();
-            for node in &path {
-                if node.kind == NodeKind::Reasoning {
-                    let blob: Option<Vec<u8>> = conn
-                        .query_row(
-                            "SELECT opaque_blob FROM provider_opaque WHERE node_id = ?1 AND provider_family = ?2",
-                            params![node.id, family],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if let Some(blob) = blob {
-                        opaque.insert(node.id, blob);
+            let mut replayable = HashSet::new();
+            if let Some(target) = identity.filter(|target| {
+                !target.provider.is_empty() && !target.protocol.is_empty() && !target.model.is_empty()
+            }) {
+                let mut generation_counts = HashMap::<i64, i64>::new();
+                for generation in path.iter().filter_map(|node| node.gen_id) {
+                    *generation_counts.entry(generation).or_default() += 1;
+                }
+                let mut generation = conn.prepare_cached(
+                    "SELECT (SELECT COUNT(*) FROM node WHERE gen_id = g.id)
+                     FROM generation g WHERE g.id = ?1 AND g.session_id = ?2
+                     AND g.provider = ?3 AND g.protocol = ?4 AND g.model = ?5",
+                )?;
+                for (id, count) in generation_counts {
+                    let stored = generation.query_row(
+                        params![id, start.session_id, target.provider, target.protocol, target.model],
+                        |row| row.get::<_, i64>(0),
+                    ).optional()?;
+                    if stored == Some(count) {
+                        replayable.insert(id);
                     }
                 }
-                if let Some(g) = node.gen_id
-                    && !gens.contains(&g)
-                {
-                    gens.push(g);
-                }
-            }
-            let mut intact = Vec::new();
-            for g in gens {
-                let stored: i64 = conn.query_row("SELECT COUNT(*) FROM node WHERE gen_id = ?1", [g], |row| row.get(0))?;
-                let on_path = path.iter().filter(|n| n.gen_id == Some(g)).count();
-                if usize::try_from(stored).is_ok_and(|s| s == on_path) {
-                    intact.push(g);
+                let mut signature = conn.prepare_cached(
+                    "SELECT opaque_blob FROM provider_opaque WHERE node_id = ?1 AND provider_family = ?2",
+                )?;
+                for node in path.iter().filter(|node| {
+                    node.kind == NodeKind::Reasoning
+                        && node.gen_id.is_some_and(|id| replayable.contains(&id))
+                }) {
+                    if let Some(bytes) = signature
+                        .query_row(params![node.id, family], |row| row.get(0))
+                        .optional()?
+                    {
+                        opaque.insert(node.id, bytes);
+                    }
                 }
             }
             let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
@@ -1363,8 +1375,8 @@ impl SessionKernel {
                     images.insert(image.content_hash.clone(), Arc::from(bytes));
                 }
             }
-            let messages = project(&ProjectionInput { path: &path, opaque: &opaque, intact_gens: &intact, sections: &sections, images: &images });
-            Ok((ModelRequest { messages, tools, cache_key: Some(addr.session.clone()) }, step_base_seq))
+            let messages = project(&ProjectionInput { path: &path, opaque: &opaque, replayable: &replayable, sections: &sections, images: &images });
+            Ok((ModelRequest { selection: start.selection.clone(), messages, tools, cache_key: Some(addr.session.clone()) }, step_base_seq))
         })
     }
 

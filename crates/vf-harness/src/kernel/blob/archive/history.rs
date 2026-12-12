@@ -17,6 +17,7 @@ use vf_harness_proto::tree::{BlobRef, Node, NodeKind};
 
 use super::{invalid, json_error};
 use crate::builtin::fs_write::Image;
+use crate::kernel::model::MODEL_SELECTION_SOURCE;
 use crate::kernel::{HOST_PROMPT_KEY, KernelError, blob, rollback};
 
 #[derive(Serialize, Deserialize)]
@@ -183,6 +184,12 @@ pub(super) fn collect(conn: &Connection, node: &mut Node) -> Result<(), KernelEr
         if node.kind == NodeKind::Config && meta["source"] == "host" {
             meta["source"] = json!("archived_host");
         }
+        if node.kind == NodeKind::Config && meta["source"] == MODEL_SELECTION_SOURCE {
+            let object = meta.as_object_mut().expect("the source is an object field");
+            object.remove("model");
+            object.remove("effort");
+            object.insert("source".to_owned(), json!("archived_model_selection"));
+        }
         if let Some(grant) = meta.pointer_mut("/ui_details/sandbox/grant") {
             *grant = Value::Null;
         }
@@ -223,7 +230,8 @@ pub(super) fn check(
     slots: &HashMap<&str, &BlobRef>,
 ) -> Result<Option<FileRollbackRange>, KernelError> {
     let meta = node.meta.as_ref().unwrap_or(&Value::Null);
-    if node.kind == NodeKind::Config && meta["source"] == "host"
+    if node.kind == NodeKind::Config
+        && (meta["source"] == "host" || meta["source"] == MODEL_SELECTION_SOURCE)
         || node.kind == NodeKind::System
         || node.blobs.iter().any(|b| b.slot == HOST_PROMPT_KEY)
         || !meta["ui_details"]["sandbox"]["grant"].is_null()

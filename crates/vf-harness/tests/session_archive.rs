@@ -406,6 +406,58 @@ fn rewrite(archive: &[u8], change: impl FnOnce(&mut Value, &mut Vec<u8>)) -> Vec
 }
 
 #[tokio::test]
+async fn archive_model_selection_is_inert_and_cannot_be_forged_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, sql) = start(dir.path());
+    let addr = kernel
+        .open(dir.path().into(), HostInjection::default())
+        .await
+        .unwrap();
+    sql.execute_batch(
+        r#"
+        INSERT INTO node (id,session_id,kind,meta_json,created_ms) VALUES
+            (10,1,'config','{"source":"model_selection","model":"old-route","effort":"high"}',1);
+        UPDATE branch SET head_node_id = 10;
+    "#,
+    )
+    .unwrap();
+    let archive = kernel.export_session(&addr.session).unwrap();
+    assert!(!String::from_utf8_lossy(&archive).contains("old-route"));
+    let imported = kernel.import_session(dir.path().into(), &archive).unwrap();
+    assert_eq!(
+        kernel.snapshot(&imported).unwrap().nodes[0].meta,
+        Some(json!({"source":"archived_model_selection"}))
+    );
+    kernel
+        .attach(&imported, HostInjection::default())
+        .await
+        .unwrap();
+    prompt(&kernel, &imported).await;
+    assert_eq!(
+        kernel
+            .snapshot(&imported)
+            .unwrap()
+            .nodes
+            .last()
+            .unwrap()
+            .body,
+        "answer"
+    );
+    let forged = rewrite(&archive, |manifest, _| {
+        manifest["nodes"][0]["meta"] =
+            json!({"source":"model_selection","model":"new-route","effort":"auto"});
+    });
+    let error = kernel
+        .import_session(dir.path().into(), &forged)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("active host or provider data"),
+        "{error}"
+    );
+    assert_eq!(count(&sql, "session"), 2);
+}
+
+#[tokio::test]
 async fn dot_names_round_trip_as_plugin_ids_but_are_invalid_branch_ids() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(dir.path());

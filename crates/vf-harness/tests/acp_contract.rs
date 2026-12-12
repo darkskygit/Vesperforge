@@ -23,7 +23,8 @@ use vf_harness::ext::{
     ToolGuard, ToolOutput, ToolSpec,
 };
 use vf_harness::kernel::model::{
-    Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq, Usage,
+    Delta, Effort, Message, Model, ModelCatalog, ModelError, ModelRequest, ModelSelection,
+    ModelTurn, ToolCallReq, Usage,
 };
 use vf_harness::kernel::{KernelConfig, SessionKernel, db};
 use vf_harness_proto::events::KernelCommand;
@@ -35,6 +36,7 @@ use vf_harness_proto::tree::{ExecClass, OpId, SessionAddr};
 #[derive(Default)]
 struct ScriptModel {
     seen: Mutex<Vec<ModelRequest>>,
+    catalog: Option<ModelCatalog>,
 }
 
 fn args_for(tool: &str) -> Value {
@@ -50,6 +52,10 @@ impl Model for ScriptModel {
         "script"
     }
 
+    fn catalog(&self) -> Option<&ModelCatalog> {
+        self.catalog.as_ref()
+    }
+
     fn complete<'a>(
         &'a self,
         req: ModelRequest,
@@ -57,11 +63,16 @@ impl Model for ScriptModel {
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
         Box::pin(async move {
             let last = req.messages.last().cloned();
+            let model = req
+                .selection
+                .as_ref()
+                .map(|s| s.model.clone())
+                .unwrap_or_else(|| "m".to_owned());
             self.seen.lock().unwrap().push(req);
             let mut turn = ModelTurn {
                 provider: "script".to_owned(),
                 protocol: "script".to_owned(),
-                model: "m".to_owned(),
+                model,
                 ..ModelTurn::default()
             };
             match last {
@@ -235,7 +246,32 @@ fn start_with_contributions(
     mode: PermissionMode,
     contributions: Vec<Contribution>,
 ) -> Harness {
-    let model = Arc::new(ScriptModel::default());
+    start_with_script(dir, mode, contributions, ScriptModel::default())
+}
+
+fn selectable_script() -> ScriptModel {
+    ScriptModel {
+        catalog: Some(
+            ModelCatalog::new(vec!["fixture-A".into(), "fixture-B".into()], |model| {
+                if model == "fixture-B" {
+                    vec![Effort::High]
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap(),
+        ),
+        ..Default::default()
+    }
+}
+
+fn start_with_script(
+    dir: &Path,
+    mode: PermissionMode,
+    contributions: Vec<Contribution>,
+    model: ScriptModel,
+) -> Harness {
+    let model = Arc::new(model);
     let lookup = Counter::new("lookup", ExecClass::Read, "lookup result");
     let probe = Counter::new("probe", ExecClass::Shell, "probed");
     let mut contribs = builtin::core_contributions(mode);
@@ -384,6 +420,18 @@ impl Client {
         let resp = self.response(&id).await;
         assert!(resp.get("error").is_none(), "{method} failed: {resp}");
         resp["result"].clone()
+    }
+
+    async fn set(&mut self, session: &str, config: &str, value: &str) -> Value {
+        let id = self
+            .call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session, "configId": config, "value": value,
+                }),
+            )
+            .await;
+        self.response(&id).await
     }
 
     async fn initialize(&mut self, caps: Value) -> Value {
@@ -653,7 +701,7 @@ async fn nested_subtasks_report_usage_and_settle_only_announced_approvals() {
         ("move_head", "cancelled", "failed"),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let h = start_with_contributions(
+        let h = start_with_script(
             dir.path(),
             PermissionMode::Ask,
             vec![Contribution {
@@ -665,10 +713,23 @@ async fn nested_subtasks_report_usage_and_settle_only_announced_approvals() {
                     Some("inspect sample"),
                 ])))),
             }],
+            selectable_script(),
         );
         let (mut c, task) = connect(&h.kernel);
         c.initialize(json!({})).await;
         let session = c.new_session(dir.path()).await;
+        assert!(
+            c.set(&session, "model", "fixture-B")
+                .await
+                .get("error")
+                .is_none()
+        );
+        assert!(
+            c.set(&session, "thought_level", "high")
+                .await
+                .get("error")
+                .is_none()
+        );
         let mark = c.frames.len();
         let id = c
             .call(
@@ -691,6 +752,10 @@ async fn nested_subtasks_report_usage_and_settle_only_announced_approvals() {
         assert_eq!(calls[0]["title"], "probe");
         assert_eq!(calls[0]["status"], "pending");
         assert_eq!(h.probe.runs(), 0);
+
+        let busy = c.set(&session, "model", "fixture-B").await;
+        assert_eq!(busy["error"]["code"], -32000, "{busy}");
+        assert_eq!(busy["error"]["data"]["kind"], "busy", "{busy}");
 
         match action {
             "cancel" => {
@@ -754,6 +819,11 @@ async fn nested_subtasks_report_usage_and_settle_only_announced_approvals() {
         };
         assert_eq!(joined(&ups, "agent_message_chunk"), text);
 
+        assert!(h.model.seen.lock().unwrap().iter().all(|req| req.selection
+            == Some(ModelSelection {
+                model: "fixture-B".to_owned(),
+                effort: Effort::High,
+            })));
         let (next, _) = c.prompt(&session, "hello").await;
         assert_eq!(next["result"], json!({ "stopReason": "end_turn" }));
         c.close_input();
@@ -986,6 +1056,240 @@ async fn pipelined_requests_take_effect_in_input_order() {
             .collect();
         assert!(names.contains(&"client_read_text_file"), "{names:?}");
     }
+    c.close_input();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_selection_is_branch_local_and_busy_checks_cover_other_kernels() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with_script(dir.path(), PermissionMode::Ask, vec![], selectable_script());
+    let other = start_with_script(dir.path(), PermissionMode::Ask, vec![], selectable_script());
+    let (mut c, task) = connect(&h.kernel);
+    let (mut remote, remote_task) = connect(&other.kernel);
+    c.initialize(json!({})).await;
+    remote.initialize(json!({})).await;
+    let session = c.new_session(dir.path()).await;
+    let untouched = c.new_session(dir.path()).await;
+    let addr = main_addr(&session);
+    remote
+        .result("session/resume", json!({"sessionId":session}))
+        .await;
+
+    let initial = h.kernel.snapshot(&addr).unwrap();
+    assert_eq!(initial.rev, 0);
+    let frames = [
+        json!({"id":"model","method":"session/set_config_option","params":{"sessionId":session,"configId":"model","value":"fixture-B"}}),
+        json!({"id":"effort","method":"session/set_config_option","params":{"sessionId":session,"configId":"thought_level","value":"high"}}),
+        json!({"id":"prompt","method":"session/prompt","params":Client::prompt_params(&session, "hang")}),
+    ];
+    let batch: String = frames
+        .into_iter()
+        .map(|mut frame| {
+            frame["jsonrpc"] = json!("2.0");
+            format!("{frame}\n")
+        })
+        .collect();
+    c.tx.as_mut()
+        .unwrap()
+        .write_all(batch.as_bytes())
+        .await
+        .unwrap();
+    let model = c.response(&json!("model")).await;
+    assert_eq!(
+        model["result"]["configOptions"][0]["currentValue"],
+        "fixture-B"
+    );
+    assert_eq!(model["result"]["configOptions"][1]["currentValue"], "auto");
+    let effort = c.response(&json!("effort")).await;
+    assert_eq!(effort["result"]["configOptions"][1]["currentValue"], "high");
+    c.until(|frame| frame["params"]["update"]["sessionUpdate"] == "agent_thought_chunk")
+        .await;
+    let running = h.kernel.snapshot(&addr).unwrap();
+    assert_eq!(running.rev, 3);
+    assert_eq!(
+        running.nodes[0].meta,
+        Some(json!({"source":"model_selection","model":"fixture-B","effort":"auto"}))
+    );
+    assert_eq!(
+        running.nodes[1].meta,
+        Some(json!({"source":"model_selection","model":"fixture-B","effort":"high"}))
+    );
+    for peer in [&mut c, &mut remote] {
+        let busy = peer.set(&session, "model", "fixture-B").await;
+        assert_eq!(busy["error"]["code"], -32000, "{busy}");
+        assert_eq!(busy["error"]["data"]["kind"], "busy");
+    }
+    let after_busy = h.kernel.snapshot(&addr).unwrap();
+    assert_eq!(after_busy.rev, running.rev);
+    assert_eq!(after_busy.last_seq, running.last_seq);
+    c.notify("session/cancel", json!({"sessionId":session}))
+        .await;
+    assert_eq!(
+        c.response(&json!("prompt")).await["result"]["stopReason"],
+        "cancelled"
+    );
+    let done = h.kernel.snapshot(&addr).unwrap();
+    let unchanged = remote.set(&session, "model", "fixture-B").await;
+    assert_eq!(
+        unchanged["result"]["configOptions"][1]["currentValue"],
+        "high"
+    );
+    assert_eq!(h.kernel.snapshot(&addr).unwrap().last_seq, done.last_seq);
+
+    assert_eq!(
+        c.prompt(&untouched, "hello").await.0["result"]["stopReason"],
+        "end_turn"
+    );
+    {
+        let requests = h.model.seen.lock().unwrap();
+        assert_eq!(
+            requests[0].selection,
+            Some(ModelSelection {
+                model: "fixture-B".into(),
+                effort: Effort::High
+            })
+        );
+        assert_eq!(
+            requests[1].selection,
+            Some(ModelSelection {
+                model: "fixture-A".into(),
+                effort: Effort::Auto
+            })
+        );
+    }
+    let switch = remote.set(&session, "model", "fixture-A").await;
+    assert_eq!(
+        switch["result"]["configOptions"].as_array().unwrap().len(),
+        1
+    );
+    let invalid = remote.set(&session, "thought_level", "auto").await;
+    assert_eq!(invalid["error"]["code"], -32602);
+    c.close_input();
+    remote.close_input();
+    task.await.unwrap().unwrap();
+    remote_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn forks_and_head_moves_restore_selection_across_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with_script(dir.path(), PermissionMode::Ask, vec![], selectable_script());
+    let (mut c, task) = connect(&h.kernel);
+    c.initialize(json!({})).await;
+    let session = c.new_session(dir.path()).await;
+    let addr = main_addr(&session);
+    let (first, _) = c.prompt(&session, "hello").await;
+    assert_eq!(first["result"]["stopReason"], "end_turn");
+    let baseline = h.kernel.snapshot(&addr).unwrap().head.unwrap();
+    assert!(
+        c.set(&session, "model", "fixture-B")
+            .await
+            .get("error")
+            .is_none()
+    );
+    assert!(
+        c.set(&session, "thought_level", "high")
+            .await
+            .get("error")
+            .is_none()
+    );
+    let selected = h.kernel.snapshot(&addr).unwrap().head.unwrap();
+
+    for (at, op, expected) in [
+        (baseline, "before", "fixture-A"),
+        (selected, "after", "fixture-B"),
+    ] {
+        let fork = h
+            .kernel
+            .dispatch(KernelCommand::Fork {
+                addr: addr.clone(),
+                op: OpId(op.into()),
+                at,
+                name: op.into(),
+            })
+            .await
+            .unwrap()
+            .branch
+            .unwrap();
+        let fork_id = format!("{session}_{fork}");
+        let resumed = c
+            .result("session/resume", json!({"sessionId":fork_id}))
+            .await;
+        assert_eq!(resumed["configOptions"][0]["currentValue"], expected);
+        assert_eq!(
+            c.prompt(&fork_id, "hello").await.0["result"]["stopReason"],
+            "end_turn"
+        );
+        assert_eq!(
+            h.model
+                .seen
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .selection
+                .as_ref()
+                .unwrap()
+                .model,
+            expected
+        );
+    }
+
+    let fake = KernelCommand::SetConfig {
+        addr: addr.clone(),
+        op: OpId("fake-selection".into()),
+        key: "model_selection".into(),
+        value: json!({"source":"model_selection","model":"fixture-A","effort":"auto"}),
+    };
+    let ack = h.kernel.dispatch(fake.clone()).await.unwrap();
+    let duplicate = h.kernel.dispatch(fake).await.unwrap();
+    assert!(duplicate.duplicate);
+    assert_eq!(duplicate.node, ack.node);
+    let snapshot = h.kernel.snapshot(&addr).unwrap();
+    assert_eq!(
+        snapshot.nodes.last().unwrap().meta.as_ref().unwrap()["source"],
+        "command"
+    );
+    h.kernel
+        .dispatch(KernelCommand::Compact {
+            addr: addr.clone(),
+            op: OpId("compact".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        c.prompt(&session, "hello").await.0["result"]["stopReason"],
+        "end_turn"
+    );
+    {
+        let requests = h.model.seen.lock().unwrap();
+        assert_eq!(
+            requests.last().unwrap().selection,
+            Some(ModelSelection {
+                model: "fixture-B".into(),
+                effort: Effort::High,
+            })
+        );
+        assert_eq!(requests.last().unwrap().messages.len(), 2);
+    }
+
+    let rev = h.kernel.snapshot(&addr).unwrap().rev;
+    h.kernel
+        .dispatch(KernelCommand::MoveHead {
+            addr: addr.clone(),
+            op: OpId("restore".into()),
+            to: baseline,
+            expected_rev: rev,
+        })
+        .await
+        .unwrap();
+    let same = c.set(&session, "model", "fixture-A").await;
+    assert_eq!(
+        same["result"]["configOptions"][0]["currentValue"],
+        "fixture-A"
+    );
+    assert_eq!(h.kernel.snapshot(&addr).unwrap().rev, rev + 1);
     c.close_input();
     task.await.unwrap().unwrap();
 }

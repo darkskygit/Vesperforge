@@ -1,12 +1,13 @@
 //! Transport independent model contract and the pure context projector.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vf_harness_proto::tree::{BlobRef, Node, NodeKind};
 
-use super::SessionKernel;
+use super::{KernelError, SessionKernel};
 use crate::ext::{BoxFuture, ToolSpec};
 
 /// One projected conversation message.
@@ -51,9 +52,164 @@ pub struct ToolCallReq {
     pub thought: Option<String>,
 }
 
+/// A reasoning setting the backend can encode without translating it to a budget.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    #[default]
+    Auto,
+    None,
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub const NAMED: [Self; 8] = [
+        Self::None,
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        std::iter::once(Self::Auto)
+            .chain(Self::NAMED)
+            .find(|effort| effort.as_str() == name)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ModelSelection {
+    pub model: String,
+    pub effort: Effort,
+}
+
+pub(crate) enum ModelSetting {
+    Model(String),
+    Effort(Effort),
+}
+
+pub(crate) const MODEL_SELECTION_SOURCE: &str = "model_selection";
+
+pub struct ModelOption {
+    pub id: String,
+    /// Encodable named values. A nonempty list also permits Auto.
+    pub efforts: Vec<Effort>,
+}
+
+/// Immutable startup choices, validated once before any client can read or change them.
+pub struct ModelCatalog {
+    models: Vec<ModelOption>,
+    public: bool,
+}
+
+impl ModelCatalog {
+    pub fn new(
+        models: Vec<String>,
+        efforts: impl Fn(&str) -> Vec<Effort>,
+    ) -> Result<Self, &'static str> {
+        if models.is_empty() {
+            return Err("a model is required");
+        }
+        let multiple = models.len() > 1;
+        let mut seen = HashSet::new();
+        let models: Vec<_> = models
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+        let public = models.iter().all(|id| is_public_model_id(id));
+        if !public && multiple {
+            return Err("multiple models require public model IDs");
+        }
+        Ok(Self {
+            models: models
+                .into_iter()
+                .map(|id| ModelOption {
+                    efforts: if public { efforts(&id) } else { Vec::new() },
+                    id,
+                })
+                .collect(),
+            public,
+        })
+    }
+
+    pub fn options(&self) -> &[ModelOption] {
+        if self.public { &self.models } else { &[] }
+    }
+
+    pub fn default_selection(&self) -> ModelSelection {
+        ModelSelection {
+            model: self.models[0].id.clone(),
+            effort: Effort::Auto,
+        }
+    }
+
+    pub fn accepts(&self, selection: &ModelSelection) -> bool {
+        self.models.iter().any(|option| {
+            option.id == selection.model
+                && (selection.effort == Effort::Auto || option.efforts.contains(&selection.effort))
+        })
+    }
+
+    pub fn is_public(&self) -> bool {
+        self.public
+    }
+}
+
+fn is_public_model_id(model: &str) -> bool {
+    fn id_part(part: &str) -> bool {
+        let bytes = part.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && !matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@'))
+    }
+
+    let mut parts = model.split('/');
+    if !parts.next().is_some_and(id_part)
+        || !parts.next().is_none_or(id_part)
+        || parts.next().is_some()
+    {
+        return false;
+    }
+    matches!(std::fs::symlink_metadata(model), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The exact destination that can consume a generation's continuation data.
+pub struct ModelIdentity {
+    pub provider: String,
+    pub protocol: String,
+    pub model: String,
+}
+
 /// One model request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelRequest {
+    pub selection: Option<ModelSelection>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     /// Stable per session key that routes requests sharing a prefix to one provider cache.
@@ -88,7 +244,7 @@ pub struct ModelTurn {
     pub model: String,
     pub response_id: Option<String>,
     pub reasoning: String,
-    /// Provider continuation state for the reasoning block, replayed only to the same family.
+    /// Provider continuation state for the reasoning block, replayed only to the originating model identity.
     pub opaque: Option<Vec<u8>>,
     pub text: String,
     pub tool_calls: Vec<ToolCallReq>,
@@ -107,8 +263,12 @@ pub trait Model: Send + Sync {
     /// Provider family whose opaque continuation state this backend accepts.
     fn family(&self) -> &str;
 
-    /// Configured model identifier, when the backend has one before the first request.
-    fn configured_model(&self) -> Option<&str> {
+    fn catalog(&self) -> Option<&ModelCatalog> {
+        None
+    }
+
+    /// Backends without an identity do not receive stored signatures.
+    fn identity(&self, _selection: Option<&ModelSelection>) -> Option<ModelIdentity> {
         None
     }
 
@@ -120,8 +280,39 @@ pub trait Model: Send + Sync {
 }
 
 impl SessionKernel {
-    pub(crate) fn configured_model(&self) -> Option<&str> {
-        self.inner.model.configured_model()
+    pub(crate) fn model_catalog(&self) -> Option<&ModelCatalog> {
+        self.inner.model.catalog()
+    }
+
+    pub(crate) fn model_selection(
+        &self,
+        path: &[Node],
+    ) -> Result<Option<ModelSelection>, KernelError> {
+        let catalog = self.model_catalog();
+        for node in path
+            .iter()
+            .rev()
+            .filter(|node| node.kind == NodeKind::Config)
+        {
+            let Some(meta) = node
+                .meta
+                .as_ref()
+                .filter(|meta| meta["source"] == MODEL_SELECTION_SOURCE)
+            else {
+                continue;
+            };
+            let selection = serde_json::from_value::<ModelSelection>(meta.clone()).ok();
+            return selection
+                .filter(|selection| {
+                    catalog.is_some_and(|catalog| catalog.is_public() && catalog.accepts(selection))
+                })
+                .map(Some)
+                .ok_or(KernelError::Rejected {
+                    code: "model_config_unavailable",
+                    message: "restore a compatible startup model list and protocol",
+                });
+        }
+        Ok(catalog.map(ModelCatalog::default_selection))
     }
 }
 
@@ -136,8 +327,8 @@ pub struct ProjectionInput<'a> {
     pub path: &'a [Node],
     /// Opaque continuation blobs of reasoning nodes for the target family.
     pub opaque: &'a HashMap<i64, Vec<u8>>,
-    /// Generations whose every node is on this path. Only they replay opaque state.
-    pub intact_gens: &'a [i64],
+    /// Complete generations on this path from the same session and model identity.
+    pub replayable: &'a HashSet<i64>,
     pub sections: &'a [(String, String)],
     /// Image bytes by content hash. A user image is sent only when its bytes are here.
     pub images: &'a HashMap<String, Arc<[u8]>>,
@@ -213,11 +404,11 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                 else {
                     continue;
                 };
+                let replay = node.gen_id.is_some_and(|g| input.replayable.contains(&g));
                 match node.kind {
                     NodeKind::Reasoning => {
                         reasoning.push_str(&node.body);
-                        let intact = node.gen_id.is_some_and(|g| input.intact_gens.contains(&g));
-                        if intact {
+                        if replay {
                             *opaque = input.opaque.get(&node.id).cloned();
                         }
                     }
@@ -234,6 +425,7 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                         thought: node
                             .meta
                             .as_ref()
+                            .filter(|_| replay)
                             .and_then(|m| m.get("thought"))
                             .and_then(Value::as_str)
                             .map(str::to_owned),
@@ -375,7 +567,7 @@ mod tests {
         let intact = project(&ProjectionInput {
             path: &path,
             opaque: &opaque,
-            intact_gens: &[1],
+            replayable: &HashSet::from([1]),
             sections: &sections,
             images: &HashMap::new(),
         });
@@ -411,13 +603,13 @@ mod tests {
         let truncated = project(&ProjectionInput {
             path: &path,
             opaque: &opaque,
-            intact_gens: &[],
+            replayable: &HashSet::new(),
             sections: &[],
             images: &HashMap::new(),
         });
         assert!(matches!(
             &truncated[1],
-            Message::Assistant { opaque: None, .. }
+            Message::Assistant { opaque: None, tool_calls, .. } if tool_calls[0].thought.is_none()
         ));
     }
 
@@ -459,7 +651,7 @@ mod tests {
         let messages = project(&ProjectionInput {
             path: &path,
             opaque: &HashMap::new(),
-            intact_gens: &[],
+            replayable: &HashSet::new(),
             sections: &[],
             images: &images,
         });

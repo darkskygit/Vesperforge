@@ -41,8 +41,9 @@ Vesperforge/
 ```
 
 The harness can use a running `vesperforge-serve` over loopback HTTP `/v1/responses`, keeping
-model weights and inference scheduling in the daemon. A host configures one endpoint, model and
-protocol (`responses`, `chat`, `anthropic` or `gemini`). The kernel projects history and tool
+model weights and inference scheduling in the daemon. A host fixes the endpoint, credentials and
+protocol (`responses`, `chat`, `anthropic` or `gemini`) at startup. The server takes one model ID.
+ACP takes an ordered list of model IDs on the same endpoint. The kernel projects history and tool
 definitions into a model request, stores continuation state and records usage. The host adapter
 uses `llm_adapter` to encode requests and decode streams, and owns the provider HTTP client and
 credentials. Plugin processes receive only their documented point inputs.
@@ -86,10 +87,18 @@ Conversation history is stored as an append-only causal tree (`node`) indexed by
    intents as `unknown` for inspection. It marks queued steering `unapplied(crashed)`. The kernel
    uses WAL, `busy_timeout = 5000`, foreign keys and `BEGIN IMMEDIATE` for writes. It keeps model
    streams and tool calls outside the write transaction.
-4. **Provider continuation**. A generation that is intact on the projected path can replay its
-   opaque assistant content to the same provider family. An incomplete generation or a different
-   family uses reconstructed messages. The adapter sends a session cache key and prompt cache
-   breakpoints through the selected protocol.
+4. **Provider continuation**. A generation can replay opaque assistant content and tool-call
+   thought signatures only when all its nodes are on the projected path and its session, provider,
+   protocol and model match the current request. The adapter records a versioned hash of the
+   configured endpoint as provider identity and hashes private model IDs before storing them.
+   Other generations use reconstructed messages with text, tool calls and results. Requests
+   carry prompt cache breakpoints and a session cache key. A multi-model endpoint partitions
+   the cache key by provider, protocol and model.
+5. **Model selection**. An idle branch can append a `config` node with source `model_selection`
+   and the complete model ID and effort. Forking or moving the head restores the selection at that
+   point. A new run reads the full ancestor path before committing the prompt and freezes the
+   selection for every step and subtask, even when compaction trims the projected history.
+   Paths without a selection use the current launch default and automatic effort.
 
 A branch move changes conversation history. File restoration is a separate preflight and commit.
 The browser can request a rollback plan and diff for tracked writes, choose `keep_current` or
@@ -523,12 +532,16 @@ Import validates the graph, causal references, scoped state, and file content an
 Structured file-write and rollback paths must be relative and use normal path components. Import
 binds a fresh session to the normalized UTF-8 destination and inserts the remapped history, state
 and blobs in one transaction. Plugin JSON stays opaque. Import creates no workspace files and
-restores no live approvals, runs, mounts, plugin grants or provider continuations. A host can
-attach explicitly after import.
+restores no live approvals, runs, mounts, plugin grants or provider continuations. Export
+converts model selections to inert history and drops their model and effort fields. Import
+rejects active selection records. A host can attach explicitly after import.
 
 ## 11. Session Kernel and Front Ends
 
-The kernel never holds a transport handle. Every front end translates its wire protocol into one `KernelCommand` type from `vf-harness-proto` and renders one `Envelope` event type back. The kernel and extension registry stay independent of HTTP and ACP.
+The kernel never holds a transport handle. Front ends translate their wire protocols into
+`KernelCommand` and render `Envelope` events from `vf-harness-proto`. ACP uses the kernel's
+scoped host entry points for prompts and model selection. The kernel and extension registry
+stay independent of HTTP and ACP.
 
 | Kernel surface | Contract |
 | --- | --- |
@@ -557,7 +570,25 @@ The kernel never holds a transport handle. Every front end translates its wire p
   Built-in file tools refuse paths that leave the workspace through `..`, through a symlink or through a symlink whose target does not exist yet. Library code writes logs to stderr only, so stdout stays free for the protocol of the mode.
 - **One binary, three modes**. `vesperforge-harness serve` runs the HTTP front end (`POST /v1/commands`, Server-Sent Events, `GET /blob/{hash}` with immutable caching, and the zero-Wasm `/recovery` page built from plain HTML forms). `vesperforge-harness acp` runs the Agent Client Protocol front end over stdio and reaches the same kernel in process. `vesperforge-harness js-worker` runs JavaScript plugins. When `VF_HARNESS_TOKEN` is set, the HTTP listener authenticates API and browser requests.
 - **Standalone distribution**. The harness release embeds the browser shell in the same executable as all three modes. The harness and inference archives build independently.
-- **ACP model option**. Session new, load, resume and successful config changes return the launch model as a single `model` select option when the backend has a public ID. ACP accepts a bare ID or `namespace/name` and omits explicit file paths and local paths it finds at startup. Setting the current model succeeds without a database write. Setting any other model returns invalid params. Other session config keys still use the normal config command.
+- **ACP model and effort options**. New, load, resume and successful config changes return
+  the full `configOptions` list. Repeat `--model` to declare the allowed IDs. The first ID is the
+  default and duplicates are removed in input order. Matching is case-sensitive. IDs can use
+  `namespace/name`. A single local path stays callable and returns an empty options list.
+  Startup rejects a list containing a private ID. The list involves no network discovery.
+  A model change resets `thought_level` to `auto`. Responses and Chat Completions offer named
+  efforts that the adapter can encode exactly for the chosen model. `auto` leaves the request's
+  effort unset. An idle request for the current value adds no history. Running or parked branches
+  reject changes with `busy`. An explicit saved selection that the launch list or protocol can
+  no longer honor returns `model_config_unavailable` on attach or prompt. Other config keys
+  use the normal config command.
+- **ACP client behavior**. The harness applies selection requests in wire order. A host that
+  reuses a running ACP process needs to send `session/set_config_option` to change its selection.
+  Reattaching with the same launch arguments preserves explicit selections on the saved branch.
+
+  ```sh
+  vesperforge-harness acp --base-url http://127.0.0.1:8080/v1 --model default --model org/alternate
+  ```
+
 - **ACP session tools**. The stdio front end accepts Streamable HTTP MCP endpoints supplied on session new, load and resume. It discovers their tools as `mcp__<server>__<tool>` and runs them through the normal tool guard. The HTTP connect, initialize and list requests have a 30-second limit, the initialized notification has a 5-second limit and discovery as a whole has a 60-second limit. Each tool call has a 900-second total limit that includes reading the response body. Turn cancellation stops in-flight tool calls. Disconnect and overlay replacement close the previous mount and cancel its requests.
 - **MCP responses**. SSE accepts explicit and default `message` events, joins their `data` lines and ignores other event types. JSON-RPC errors report the remote code and up to 256 characters of sanitized message. The harness drops the message when it detects a transport dump and omits JSON-RPC error data. It scrubs known credentials and session IDs from diagnostics and tool output, including decoded and escaped query credentials. Short values match as whole tokens.
 - **ACP turn usage**. The prompt result sums input, output, cache reads and cache writes over the root run and its descendant runs. Current context usage remains tied to the root's last model call. Input counts only uncached tokens. When the model provides usage, the total includes all four categories.

@@ -2,11 +2,12 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::post};
+use axum::{Json, Router, extract::State, routing::post};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpListener;
@@ -23,15 +24,21 @@ struct Acp {
 
 impl Acp {
     fn start(dir: &Path, model: &str, base_url: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vesperforge-harness"))
+        Self::start_models(dir, &[model], base_url, "chat")
+    }
+
+    fn command(dir: &Path, models: &[&str], base_url: &str, protocol: &str, mode: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vesperforge-harness"));
+        command.arg(mode);
+        for model in models {
+            command.args(["--model", model]);
+        }
+        command
             .args([
-                "acp",
-                "--model",
-                model,
                 "--base-url",
                 base_url,
                 "--protocol",
-                "chat",
+                protocol,
                 "--permission-mode",
                 "full-access",
                 "--data-dir",
@@ -42,6 +49,12 @@ impl Acp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    fn start_models(dir: &Path, models: &[&str], base_url: &str, protocol: &str) -> Self {
+        let mut child = Self::command(dir, models, base_url, protocol, "acp")
             .spawn()
             .unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -106,6 +119,15 @@ fn options(model: &str) -> Value {
     json!([{
         "id": "model", "category": "model", "name": "Model", "type": "select",
         "currentValue": model, "options": [{ "value": model, "name": model }],
+    }, {
+        "id": "thought_level", "category": "thought_level", "name": "Reasoning effort",
+        "type": "select", "currentValue": "auto", "options": [
+            {"value":"auto","name":"Auto"}, {"value":"none","name":"None"},
+            {"value":"off","name":"Off"}, {"value":"minimal","name":"Minimal"},
+            {"value":"low","name":"Low"}, {"value":"medium","name":"Medium"},
+            {"value":"high","name":"High"}, {"value":"xhigh","name":"Extra high"},
+            {"value":"max","name":"Max"},
+        ]
     }])
 }
 
@@ -161,11 +183,18 @@ async fn launch_model_is_consistent_read_only_and_absent_for_paths() {
     }
     acp.close().await;
 
-    for path in [
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("absent-fixture-target", work.join("dangling-model")).unwrap();
+    let mut private = vec![
         "/private-fixture/checkpoints/synthetic",
         namespaced,
         "./other/model",
-    ] {
+        "C:private-model",
+    ];
+    if cfg!(unix) {
+        private.push("dangling-model");
+    }
+    for path in private {
         let mut acp = Acp::start(work, path, url);
         acp.result("initialize", json!({ "protocolVersion": 1 }))
             .await;
@@ -196,6 +225,259 @@ async fn launch_model_is_consistent_read_only_and_absent_for_paths() {
         )
         .unwrap();
     assert_eq!((count, key.as_str(), value), (1, "fixture", 1));
+}
+
+const A: &str = "fixture-A";
+const B: &str = "org/fixture-B";
+const PRIVATE: &str = "/private-fixture/model";
+const RESPONSE_ID: &str = "synthetic-response-id";
+const UPSTREAM_DETAIL: &str = "https://example.invalid/private?key=fixture-secret";
+type Recorded = Arc<Mutex<Vec<Value>>>;
+
+async fn selection_endpoint(State(recorded): State<Recorded>, Json(body): Json<Value>) -> Response {
+    recorded.lock().unwrap().push(body.clone());
+    let model = body["model"].as_str().unwrap();
+    let requests = body.get("messages").or_else(|| body.get("input")).unwrap();
+    let last = requests.as_array().unwrap().last().unwrap();
+    let prompt = last["content"].to_string();
+    if prompt.contains("http failure") {
+        return (StatusCode::UNAUTHORIZED, UPSTREAM_DETAIL).into_response();
+    }
+    let stream = if prompt.contains("stream failure") {
+        format!(
+            "data: {}\n\n",
+            json!({"type":"error","error":{"code":UPSTREAM_DETAIL,"message":UPSTREAM_DETAIL}})
+        )
+    } else if body.get("input").is_some() {
+        let mut frames =
+            vec![json!({"type":"response.created","response":{"id":RESPONSE_ID,"model":model}})];
+        if prompt.contains("generate signatures") {
+            for index in 1..=2 {
+                frames.push(json!({
+                    "type":"response.output_item.done",
+                    "item":{"type":"reasoning","id":format!("reasoning-{model}-{index}"),
+                            "encrypted_content":format!("opaque-{model}-{index}")},
+                }));
+            }
+        }
+        frames.push(json!({"type":"response.output_text.delta","delta":"answer"}));
+        frames.push(
+            json!({"type":"response.completed","response":{"id":RESPONSE_ID,"status":"completed"}}),
+        );
+        frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect()
+    } else {
+        let (delta, stop) = if prompt.contains("generate signatures") && last["role"] == "user" {
+            (
+                json!({"tool_calls":[{
+                    "index":0,"id":format!("call-{model}"),"type":"function","thought":format!("thought-{model}"),
+                    "function":{"name":"fixture_missing_tool","arguments":"{}"},
+                }]}),
+                "tool_calls",
+            )
+        } else {
+            (json!({"content":"answer"}), "stop")
+        };
+        let chunk = json!({"id":RESPONSE_ID,"model":model,"choices":[{"index":0,"delta":delta}]});
+        let terminal = json!({"id":RESPONSE_ID,"model":model,"choices":[{"index":0,"delta":{},"finish_reason":stop}]});
+        format!("data: {chunk}\n\ndata: {terminal}\n\ndata: [DONE]\n\n")
+    };
+    ([(header::CONTENT_TYPE, "text/event-stream")], stream).into_response()
+}
+
+async fn record_requests() -> (String, Recorded, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let recorded = Recorded::default();
+    let app = Router::new()
+        .fallback(selection_endpoint)
+        .with_state(recorded.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, recorded, server)
+}
+
+async fn set(acp: &mut Acp, id: &Value, config: &str, value: Value) -> Value {
+    acp.call(
+        "session/set_config_option",
+        json!({"sessionId":id,"configId":config,"value":value}),
+    )
+    .await
+}
+
+async fn ask(acp: &mut Acp, id: &Value, prompt: &str) -> Value {
+    acp.call(
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":prompt}]}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn repeated_model_arguments_reject_private_lists_and_serve_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    for (mode, models) in [
+        ("acp", vec![A, PRIVATE]),
+        ("acp", vec![PRIVATE, PRIVATE]),
+        ("serve", vec![A, A]),
+    ] {
+        let out = Acp::command(dir.path(), &models, "http://127.0.0.1:1/v1", "chat", mode)
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains(PRIVATE), "{stderr}");
+        assert!(
+            stderr.contains(if mode == "acp" {
+                "multiple models require public model IDs"
+            } else {
+                "serve accepts only one --model"
+            }),
+            "{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_process_switches_models_and_replays_signatures_only_to_their_identity() {
+    for protocol in ["responses", "chat"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, recorded, server) = record_requests().await;
+        let mut acp = Acp::start_models(dir.path(), &[A, B, A, "fixture-a"], &base, protocol);
+        acp.result("initialize", json!({"protocolVersion":1})).await;
+        let opened = acp.result("session/new", json!({"cwd":dir.path()})).await;
+        let choices = opened["configOptions"][0]["options"].as_array().unwrap();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|option| option["value"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [A, B, "fixture-a"]
+        );
+        let id = &opened["sessionId"];
+        for (key, value) in [
+            ("model", json!("unlisted-secret")),
+            ("thought_level", json!("90")),
+            ("thought_level", json!(90)),
+            ("thought_level", json!(null)),
+            ("thought_level", json!("")),
+        ] {
+            let error = set(&mut acp, id, key, value).await;
+            assert_eq!(error["error"]["code"], -32602, "{error}");
+            assert!(!error.to_string().contains("unlisted-secret"));
+        }
+        assert!(
+            recorded.lock().unwrap().is_empty(),
+            "discovery made a request"
+        );
+        let result = ask(&mut acp, id, "generate signatures").await;
+        assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
+        assert_eq!(
+            set(&mut acp, id, "model", json!(B)).await["result"]["configOptions"][1]["currentValue"],
+            "auto"
+        );
+        assert_eq!(
+            set(&mut acp, id, "thought_level", json!("high")).await["result"]["configOptions"][1]["currentValue"],
+            "high"
+        );
+        assert_eq!(
+            set(&mut acp, id, "model", json!(B)).await["result"]["configOptions"][1]["currentValue"],
+            "high"
+        );
+        let before_b = recorded.lock().unwrap().len();
+        let result = ask(&mut acp, id, "generate signatures").await;
+        assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
+        assert_eq!(
+            set(&mut acp, id, "model", json!(A)).await["result"]["configOptions"][1]["currentValue"],
+            "auto"
+        );
+        let result = ask(&mut acp, id, "switch back").await;
+        assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
+        {
+            let bodies = recorded.lock().unwrap();
+            let b = &bodies[before_b];
+            let a = bodies.last().unwrap();
+            assert_eq!(b["model"], B);
+            assert_eq!(a["model"], A);
+            let field = if protocol == "responses" {
+                "/reasoning/effort"
+            } else {
+                "/reasoning_effort"
+            };
+            assert_eq!(b.pointer(field), Some(&json!("high")));
+            assert!(a.pointer(field).is_none());
+            assert_ne!(a["prompt_cache_key"], b["prompt_cache_key"]);
+            assert_eq!(a["prompt_cache_key"], bodies[0]["prompt_cache_key"]);
+            let sigs = if protocol == "responses" {
+                vec![format!("opaque-{A}-1"), format!("opaque-{A}-2")]
+            } else {
+                vec![format!("thought-{A}")]
+            };
+            for sig in sigs {
+                assert!(a.to_string().contains(&sig), "{a}");
+                assert!(!b.to_string().contains(&sig), "{b}");
+            }
+            let b_signature = if protocol == "responses" {
+                format!("opaque-{B}-1")
+            } else {
+                format!("thought-{B}")
+            };
+            assert!(!a.to_string().contains(&b_signature), "{a}");
+            if protocol == "chat" {
+                assert!(bodies[before_b + 1].to_string().contains(&b_signature));
+            }
+            for request in bodies.iter() {
+                assert!(request.get("previous_response_id").is_none());
+                assert!(!request.to_string().contains(RESPONSE_ID));
+            }
+        }
+
+        for (prompt, kind) in [("http failure", "auth"), ("stream failure", "model")] {
+            let before_failure = recorded.lock().unwrap().len();
+            let result = ask(&mut acp, id, prompt).await;
+            assert_eq!(result["error"]["data"]["kind"], kind, "{result}");
+            assert_eq!(recorded.lock().unwrap().len(), before_failure + 1);
+            assert!(!result.to_string().contains(UPSTREAM_DETAIL));
+        }
+        let (stdout, stderr) = acp.close().await;
+        assert!(!stdout.contains(UPSTREAM_DETAIL) && !stderr.contains(UPSTREAM_DETAIL));
+
+        let mut acp = Acp::start_models(dir.path(), &[B, A], &base, protocol);
+        let before_attach = recorded.lock().unwrap().len();
+        for method in ["session/load", "session/resume"] {
+            let options = acp.result(method, json!({"sessionId":id})).await;
+            assert_eq!(options["configOptions"][0]["currentValue"], A);
+        }
+        assert_eq!(recorded.lock().unwrap().len(), before_attach);
+        acp.close().await;
+
+        let mut acp = Acp::start_models(dir.path(), &[B], &base, protocol);
+        let missing = acp.call("session/resume", json!({"sessionId":id})).await;
+        assert_eq!(missing["error"]["code"], -32000);
+        assert_eq!(missing["error"]["data"]["kind"], "model_config_unavailable");
+        assert!(!missing.to_string().contains(A));
+        acp.close().await;
+
+        let (other_base, other_requests, other_server) = record_requests().await;
+        let mut acp = Acp::start_models(dir.path(), &[A, B], &other_base, protocol);
+        acp.result("session/resume", json!({"sessionId":id})).await;
+        let result = ask(&mut acp, id, "new endpoint").await;
+        assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
+        let other = other_requests.lock().unwrap()[0].to_string();
+        assert!(
+            !other.contains("opaque-") && !other.contains("thought-"),
+            "{other}"
+        );
+        acp.close().await;
+        other_server.abort();
+        server.abort();
+        eprintln!(
+            "{protocol}: captured A to B to A, verified model/effort, signature isolation, sanitized failures and restart"
+        );
+    }
 }
 
 const MODEL: &str = "example-model";

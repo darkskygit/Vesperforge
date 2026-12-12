@@ -21,7 +21,7 @@ const USAGE: &str = "usage: vesperforge-harness <serve | acp | js-worker> [optio
 serve and acp options:
   --data-dir DIR            database and lock directory (default ~/.vf)
   --base-url URL            model endpoint, such as a local vesperforge-serve (required)
-  --model NAME              model id sent to the endpoint (required)
+  --model NAME              model ID (required, repeat in acp for selectable IDs)
   --protocol NAME           responses, chat, anthropic or gemini (default responses)
   --permission-mode MODE    ask or full-access (default ask)
 
@@ -104,7 +104,7 @@ struct Args {
     web_dir: Option<PathBuf>,
     data_dir: PathBuf,
     base_url: String,
-    model: String,
+    models: Vec<String>,
     protocol: String,
     permission: PermissionMode,
 }
@@ -115,7 +115,7 @@ impl Args {
         let mut web_dir = None;
         let mut data_dir = None;
         let mut base_url = None;
-        let mut model = None;
+        let mut models = Vec::new();
         let mut protocol = "responses".to_owned();
         let mut permission = PermissionMode::Ask;
         let mut iter = args.into_iter();
@@ -134,7 +134,17 @@ impl Args {
                 "--web-dir" if serve => web_dir = Some(PathBuf::from(value()?)),
                 "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
                 "--base-url" => base_url = Some(value()?),
-                "--model" => model = Some(value()?),
+                "--model" => {
+                    if serve && !models.is_empty() {
+                        return Err("serve accepts only one --model".to_owned());
+                    }
+                    let model = iter
+                        .next()
+                        .ok_or("--model needs a value")?
+                        .into_string()
+                        .map_err(|_| "--model must be valid UTF-8")?;
+                    models.push(model);
+                }
                 "--protocol" => protocol = value()?,
                 "--permission-mode" => {
                     permission = match value()?.as_str() {
@@ -153,12 +163,15 @@ impl Args {
                     .join(".vf")
             }
         };
+        if models.is_empty() {
+            return Err("--model is required".to_owned());
+        }
         Ok(Self {
             listen,
             web_dir,
             data_dir,
             base_url: base_url.ok_or("--base-url is required")?,
-            model: model.ok_or("--model is required")?,
+            models,
             protocol,
             permission,
         })
@@ -169,13 +182,13 @@ impl Args {
         let protocol = AdapterModel::protocol(&self.protocol)
             .ok_or_else(|| format!("unknown protocol {}", self.protocol))?;
         let api_key = Secret::new(std::env::var("VF_HARNESS_API_KEY").unwrap_or_default());
-        let model = AdapterModel {
+        let model = AdapterModel::new(
             protocol,
-            base_url: self.base_url,
-            model: self.model,
+            self.base_url,
+            self.models,
             api_key,
-            client: reqwest::Client::new(),
-        };
+            reqwest::Client::new(),
+        )?;
         let registry = Arc::new(Registry::new(builtin::core_contributions(self.permission)));
         let kernel = SessionKernel::start(KernelConfig {
             data_dir: self.data_dir,
