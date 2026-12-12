@@ -685,8 +685,9 @@ IFS= read -r frame
                 .unwrap()
                 .success()
         );
+        // A fresh receiver waits for the runner's first write. Keep the runner as
+        // the only writer so a concurrent spawn cannot inherit a fixture writer.
         let mut reader = pipe::OpenOptions::new().open_receiver(&pipe).unwrap();
-        let writer = fs::OpenOptions::new().write(true).open(&pipe).unwrap();
         let (preparing, ready) = oneshot::channel();
         let provider = Probe {
             program,
@@ -747,7 +748,6 @@ IFS= read -r frame
             Ok(n) => assert!(in_flight && n > 0, "runner opened after revocation"),
             Err(err) => assert!(!in_flight && err.kind() == std::io::ErrorKind::WouldBlock),
         }
-        drop(writer);
         // A live writer yields WouldBlock here. EOF proves the runner closed its descriptor.
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
         server.assert_revoked(&token).await;
