@@ -7,6 +7,9 @@ description = "Transport independent agent harness kernel with web and stdio fro
 license = "AGPL-3.0-only"
 publish = false
 
+[features]
+embed-web = []
+
 [dependencies]
 vf-harness-proto = { path = "../vf-harness-proto" }
 assetpack = { package = "assetpack-core", git = "https://github.com/darkskygit/assetpack.git", branch = "master", default-features = false, features = ["rusqlite-store"] }

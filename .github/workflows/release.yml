@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref }}
+  group: release-${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -22,6 +22,8 @@ jobs:
     name: aarch64-apple-darwin
     runs-on: macos-26
     timeout-minutes: 120
+    outputs:
+      sha: ${{ steps.version.outputs.sha }}
     env:
       CARGO_TERM_COLOR: always
       VESPERFORGE_PORTABLE_RELEASE: "1"
@@ -29,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Resolve version
         id: version
@@ -44,7 +46,10 @@ jobs:
           if [[ -n "$RELEASE_TAG" ]]; then
             [[ "$RELEASE_TAG" == "v$version" ]] || {
               echo "::error::tag $RELEASE_TAG does not match Cargo.toml version $version"; exit 1; }
+            git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+            [[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$(git rev-parse HEAD)" ]]
           fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "name=vesperforge-$version-aarch64-apple-darwin" >> "$GITHUB_OUTPUT"
 
@@ -95,10 +100,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ steps.version.outputs.name }}
         run: |
+          if existing=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets); then
+            jq -e --arg name "$NAME" '
+              (.isDraft | not) and
+              ([.assets[].name] | (index($name + ".tar.gz") != null and
+                                  index($name + ".tar.gz.sha256") != null))
+            ' <<< "$existing" >/dev/null
+            exit 0
+          fi
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Prebuilt Vesperforge inference binaries for Apple silicon (macOS 26.2 or newer), bundling Apple MLX 0.32.5 (\`libmlx.dylib\`, \`mlx.metallib\`).
 
-          The \`vesperforge-harness\` daemon and \`web/\` Wasm client are delivered as source in this repository. See \`docs/vf-harness-architecture.md\` for build and startup steps.
+          The standalone harness archive with the bundled Web client is built separately. See \`docs/vf-harness-architecture.md\` for installation and startup.
 
           \`\`\`sh
           brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge
@@ -111,3 +124,238 @@ jobs:
             "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256" \
             --verify-tag --title "Vesperforge $RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/notes.md"
+
+  harness-release:
+    name: standalone harness (aarch64-apple-darwin)
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.version.outputs.sha }}
+      name: ${{ steps.version.outputs.name }}
+      tag: ${{ steps.version.outputs.tag }}
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: "26.2"
+      RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve harness and bindgen versions
+        id: version
+        run: |
+          python3 - <<'PY'
+          import tomllib
+          import os
+          from pathlib import Path
+
+          def read(path):
+              return tomllib.loads(Path(path).read_text(encoding="utf-8"))
+
+          manifests = [
+              "Cargo.toml", "crates/vf-serve/Cargo.toml",
+              "crates/vf-harness-proto/Cargo.toml", "crates/vf-harness/Cargo.toml",
+          ]
+          versions = [read(path)["package"]["version"] for path in manifests]
+          versions.append(read("web/Cargo.toml")["workspace"]["package"]["version"])
+          packages = read("web/Cargo.lock")["package"]
+          for name in ("vf-web", "vf-harness-proto"):
+              version, = [package["version"] for package in packages if package["name"] == name]
+              versions.append(version)
+          version = versions[0]
+          if any(other != version for other in versions):
+              raise SystemExit(f"release versions differ: {versions}")
+          bindgen, = [package["version"] for package in packages if package["name"] == "wasm-bindgen"]
+          tag = os.environ["RELEASE_TAG"]
+          if tag and tag != f"v{version}":
+              raise SystemExit(f"tag {tag} does not match version {version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"version={version}", f"tag={tag}", f"bindgen={bindgen}",
+                    f"name=vesperforge-harness-{version}-aarch64-apple-darwin", sep="\n", file=output)
+          PY
+          if [[ -n "$RELEASE_TAG" ]]; then
+            git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+            [[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$(git rev-parse HEAD)" ]]
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: standalone-harness
+          workspaces: |
+            . -> target
+            web -> target
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Configure reproducible build paths
+        run: |
+          echo "RUSTFLAGS=-D warnings --remap-path-prefix=$HOME=~ --remap-path-prefix=$GITHUB_WORKSPACE=. --remap-path-prefix=$RUNNER_TEMP=/tmp" >> "$GITHUB_ENV"
+          echo "CFLAGS=-ffile-prefix-map=$GITHUB_WORKSPACE=. -ffile-prefix-map=$RUNNER_TEMP=/tmp -ffile-prefix-map=$HOME=~" >> "$GITHUB_ENV"
+
+      - name: Test without embedded assets
+        run: |
+          test ! -e web/pkg
+          test -z "${VF_HARNESS_EMBED_WEB_DIR+x}"
+          cargo test -p vf-harness -p vf-harness-proto --lib --bins --tests --release --locked
+          cargo test --manifest-path web/Cargo.toml --workspace --locked
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/harness-bindgen
+          key: harness-bindgen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/Cargo.lock') }}
+
+      - name: Build and stage WebAssembly
+        env:
+          BINDGEN_VERSION: ${{ steps.version.outputs.bindgen }}
+        run: |
+          bindgen="$RUNNER_TEMP/harness-bindgen/bin/wasm-bindgen"
+          if [[ ! -x "$bindgen" ]]; then
+            cargo install wasm-bindgen-cli --version "=$BINDGEN_VERSION" --locked --root "$RUNNER_TEMP/harness-bindgen"
+          fi
+          [[ $("$bindgen" --version) == "wasm-bindgen $BINDGEN_VERSION" ]]
+          cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
+          assets=$(mktemp -d "$RUNNER_TEMP/harness-web.XXXXXX")
+          "$bindgen" --target web --out-dir "$assets/bindgen" web/target/wasm32-unknown-unknown/release/vf_web.wasm
+          tools/release.sh stage-harness-web "$assets/bindgen" "$assets/stage"
+          echo "VF_HARNESS_EMBED_WEB_DIR=$assets/stage" >> "$GITHUB_ENV"
+
+      - name: Build and test the embedded harness
+        run: |
+          cargo build -p vf-harness --bin vesperforge-harness --features embed-web --release --locked
+          cargo test -p vf-harness --features embed-web --release --locked \
+            --test phase0_web_e2e --test web_front --test acp_process_contract --test js_worker --test architecture
+
+      - name: Package and test the relocated harness
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tools/release.sh package-harness "$VERSION" target/release/vesperforge-harness dist
+          archive="$GITHUB_WORKSPACE/dist/$NAME.tar.gz"
+          python3 tools/harness_release_smoke.py --archive "$archive" \
+            --web-stage "$VF_HARNESS_EMBED_WEB_DIR" --version "$VERSION"
+          relocated=$(mktemp -d "$RUNNER_TEMP/harness-relocated.XXXXXX")
+          tar -xzf "$archive" -C "$relocated"
+          bin="$relocated/$NAME/bin/vesperforge-harness"
+          TMPDIR=/tmp node tools/harness_web_e2e.mjs --harness-bin "$bin"
+          TMPDIR=/tmp node web/harness_slash_e2e.mjs --harness-bin "$bin"
+
+      - name: Test a local Homebrew formula on a dry run
+        if: env.RELEASE_TAG == ''
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          archive="$GITHUB_WORKSPACE/dist/$NAME.tar.gz"
+          sha=$(cut -d' ' -f1 "$archive.sha256")
+          tap=local/harness-check
+          brew tap-new --no-git "$tap"
+          tap_dir=$(brew --repository "$tap")
+          cat > "$tap_dir/Formula/vesperforge-harness.rb" <<RUBY
+          class VesperforgeHarness < Formula
+            desc "Agent harness with a bundled browser client"
+            homepage "https://vesperforge.dev"
+            url "file://$archive"
+            sha256 "$sha"
+            license "AGPL-3.0-only"
+
+            depends_on arch: :arm64
+            depends_on macos: :tahoe
+
+            def install
+              odie "The harness requires macOS 26.2 or newer." if MacOS.full_version < "26.2"
+              bin.install "bin/vesperforge-harness"
+              doc.install "LICENSE", "THIRD_PARTY.md"
+            end
+
+            test do
+              assert_equal "vesperforge-harness #{version}", shell_output("#{bin}/vesperforge-harness --version").strip
+              help = shell_output("#{bin}/vesperforge-harness --help")
+              %w[serve acp js-worker].each { |mode| assert_match mode, help }
+            end
+          end
+          RUBY
+          brew install "$tap/vesperforge-harness"
+          brew test "$tap/vesperforge-harness"
+          cp Formula/vesperforge.rb "$tap_dir/Formula/"
+          brew install "$tap/vesperforge"
+          brew test "$tap/vesperforge-harness"
+          brew uninstall "$tap/vesperforge-harness"
+          "$(brew --prefix "$tap/vesperforge")/bin/vesperforge" --version
+          brew uninstall "$tap/vesperforge"
+          brew untap "$tap"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.name }}
+          if-no-files-found: error
+          path: |
+            dist/${{ steps.version.outputs.name }}.tar.gz
+            dist/${{ steps.version.outputs.name }}.tar.gz.sha256
+
+  harness-publish:
+    name: attach standalone harness to release
+    needs: [release, harness-release]
+    if: needs.harness-release.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NAME: ${{ needs.harness-release.outputs.name }}
+      RELEASE_TAG: ${{ needs.harness-release.outputs.tag }}
+      HARNESS_SHA: ${{ needs.harness-release.outputs.sha }}
+      RELEASE_SHA: ${{ needs.release.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.harness-release.outputs.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.harness-release.outputs.name }}
+          path: dist
+
+      - name: Append and verify the harness assets
+        working-directory: dist
+        run: |
+          [[ "$HARNESS_SHA" == "$RELEASE_SHA" && "$HARNESS_SHA" == "$(git rev-parse HEAD)" ]]
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          [[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$HARNESS_SHA" ]]
+          archive="$NAME.tar.gz"
+          checksum="$archive.sha256"
+          [[ $(sha256sum "$archive") == "$(cat "$checksum")" ]]
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets,isDraft > release.json
+          jq -e '.isDraft == false' release.json >/dev/null
+          mkdir before after
+          missing=()
+          for asset in "$archive" "$checksum"; do
+            if jq -e --arg name "$asset" 'any(.assets[]; .name == $name)' release.json >/dev/null; then
+              gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir before
+              cmp "$asset" "before/$asset"
+            else
+              missing+=("$asset")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
+          fi
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" --pattern "$checksum" --dir after
+          cmp "$checksum" "after/$checksum"
+          (cd after && sha256sum --check "$checksum")

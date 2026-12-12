@@ -200,8 +200,9 @@ Run the narrowest check that proves or falsifies a change before escalating to f
 
 ## Releases
 
-- `Cargo.toml`, `crates/vf-serve/Cargo.toml`, `crates/vf-harness-proto/Cargo.toml` and `crates/vf-harness/Cargo.toml`
-  carry the same version. `.github/workflows/release.yml` fails when they differ or when the tag is not `v<version>`.
+- `Cargo.toml`, `crates/vf-serve/Cargo.toml`, `crates/vf-harness-proto/Cargo.toml`, `crates/vf-harness/Cargo.toml`,
+  `web/Cargo.toml` and `web/Cargo.lock` carry the same version. `.github/workflows/release.yml` fails when they differ
+  or when the tag is not `v<version>`.
 - Push the tag `v<version>` to build, test, package and publish the archive. After the release, set the new URL and
   `sha256` in `Formula/vesperforge.rb` in a separate `chore(release)` commit.
 - The MLX pin lives in `tools/release.sh` (`MLX_VERSION`, `MLX_WHEEL_SHA256`). Change `README.md`, `THIRD_PARTY.md`

@@ -473,6 +473,111 @@ async fn static_web_shell_serves_whitelisted_assets_and_blocks_traversal() {
     }
 }
 
+#[tokio::test]
+async fn serve_cli_only_reads_web_files_from_an_explicit_directory() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+
+    const BIN: &str = env!("CARGO_BIN_EXE_vesperforge-harness");
+    let root = tempfile::tempdir().unwrap();
+    let local_web = root.path().join("web");
+    std::fs::create_dir(&local_web).unwrap();
+    std::fs::write(local_web.join("index.html"), "local fixture").unwrap();
+
+    let version = Command::new(BIN)
+        .arg("--version")
+        .current_dir(root.path())
+        .env_remove("HOME")
+        .output()
+        .await
+        .unwrap();
+    assert!(version.status.success(), "{version:?}");
+    assert_eq!(
+        version.stdout,
+        concat!("vesperforge-harness ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+    assert!(version.stderr.is_empty());
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for explicit in [false, true] {
+        let mut command = Command::new(BIN);
+        command
+            .args([
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--base-url",
+                "http://127.0.0.1:1/v1",
+                "--model",
+                "fixture",
+                "--data-dir",
+            ])
+            .arg(
+                root.path()
+                    .join(if explicit { "explicit" } else { "default" }),
+            )
+            .current_dir(root.path())
+            .env_remove("VF_HARNESS_API_KEY")
+            .env_remove("VF_HARNESS_TOKEN")
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if explicit {
+            command.args(["--web-dir", "web"]);
+        }
+        let mut child = command.spawn().unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        let base = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(line) = stderr.next_line().await.unwrap() {
+                if let Some(base) = line.strip_prefix("vesperforge-harness: listening on ") {
+                    return base.to_owned();
+                }
+                eprintln!("{line}");
+            }
+            panic!("serve exited before listening");
+        })
+        .await
+        .expect("serve did not announce its address");
+
+        let index = client.get(format!("{base}/")).send().await.unwrap();
+        if explicit {
+            assert_eq!(index.status(), 200);
+            assert_eq!(index.text().await.unwrap(), "local fixture");
+        } else if cfg!(feature = "embed-web") {
+            assert_eq!(index.status(), 200);
+            let etag = index.headers()["etag"].to_str().unwrap().to_owned();
+            assert_eq!(index.headers()["cache-control"], "no-cache");
+            assert_ne!(index.text().await.unwrap(), "local fixture");
+            let cached = client
+                .get(format!("{base}/index.html"))
+                .header("if-none-match", format!("\"unrelated,tag\", W/{etag}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cached.status(), 304);
+            assert_eq!(cached.headers()["etag"], etag);
+            assert!(cached.bytes().await.unwrap().is_empty());
+        } else {
+            assert_eq!(index.status(), 404);
+        }
+        if explicit {
+            let missing = client
+                .get(format!("{base}/pkg/vf_web_bg.wasm"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(missing.status(), 404);
+        }
+        let recovery = client.get(format!("{base}/recovery")).send().await.unwrap();
+        assert_eq!(recovery.status(), 200);
+        child.kill().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase0_http_sse_approval_tool_move_head_and_reconnect_e2e() {
     let data_dir = tempfile::tempdir().unwrap();

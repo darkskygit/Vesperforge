@@ -16,6 +16,7 @@ use vf_harness::front::web::AccessToken;
 use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
 
 const USAGE: &str = "usage: vesperforge-harness <serve | acp | js-worker> [options]
+       vesperforge-harness --version
 
 serve and acp options:
   --data-dir DIR            database and lock directory (default ~/.vf)
@@ -26,7 +27,7 @@ serve and acp options:
 
 serve options:
   --listen ADDR             listen address (default 127.0.0.1:7878)
-  --web-dir DIR             web shell directory (default ./web when web/index.html exists)
+  --web-dir DIR             override the bundled web shell with this directory
 
 js-worker --timeout-ms MS -- ENTRY runs a classic plugin script over stdio JSON-RPC.
 acp speaks the Agent Client Protocol on stdin and stdout.
@@ -53,6 +54,10 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("--version") if rest.is_empty() => {
+            println!("vesperforge-harness {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Some("js-worker") => js_worker(&rest),
         Some("help" | "-h" | "--help") => {
             println!("{USAGE}");
@@ -150,11 +155,7 @@ impl Args {
         };
         Ok(Self {
             listen,
-            web_dir: web_dir.or_else(|| {
-                std::path::Path::new("web/index.html")
-                    .is_file()
-                    .then(|| PathBuf::from("web"))
-            }),
+            web_dir,
             data_dir,
             base_url: base_url.ok_or("--base-url is required")?,
             model: model.ok_or("--model is required")?,
@@ -312,7 +313,7 @@ fn serve(args: Args) -> ExitCode {
             .local_addr()
             .map_err(|err| format!("bind {listen}: {err}"))
             .and_then(|addr| {
-                let app = vf_harness::front::web::router_with_web_dir(kernel, web_dir);
+                let app = vf_harness::front::web::serve_router(kernel, web_dir);
                 vf_harness::front::web::guard(app, addr, token).map(|app| (addr, app))
             });
         let (addr, app) = match app {

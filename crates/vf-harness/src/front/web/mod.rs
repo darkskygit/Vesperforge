@@ -42,7 +42,7 @@ const INLINE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image
 struct AppState {
     kernel: SessionKernel,
     started: Instant,
-    web_dir: Option<PathBuf>,
+    web_assets: assets::Source,
     data_tickets: plugin_data::Tickets,
     recovery_nonces: std::sync::Arc<std::sync::Mutex<recovery::Nonces>>,
 }
@@ -252,11 +252,30 @@ pub fn router(kernel: SessionKernel) -> Router {
 
 /// Builds the router with optional static web shell asset hosting from `web_dir`.
 pub fn router_with_web_dir(kernel: SessionKernel, web_dir: Option<PathBuf>) -> Router {
-    let has_web_dir = web_dir.is_some();
+    router_with_assets(
+        kernel,
+        web_dir.map_or(assets::Source::Disabled, assets::Source::Directory),
+    )
+}
+
+/// Builds the CLI router. An explicit directory takes precedence over the embedded shell.
+pub fn serve_router(kernel: SessionKernel, web_dir: Option<PathBuf>) -> Router {
+    if web_dir.is_some() {
+        return router_with_web_dir(kernel, web_dir);
+    }
+    #[cfg(feature = "embed-web")]
+    let source = assets::Source::Embedded;
+    #[cfg(not(feature = "embed-web"))]
+    let source = assets::Source::Disabled;
+    router_with_assets(kernel, source)
+}
+
+fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Router {
+    let serve_assets = !matches!(web_assets, assets::Source::Disabled);
     let state = AppState {
         kernel,
         started: Instant::now(),
-        web_dir,
+        web_assets,
         recovery_nonces: Default::default(),
         data_tickets: Default::default(),
     };
@@ -295,7 +314,7 @@ pub fn router_with_web_dir(kernel: SessionKernel, web_dir: Option<PathBuf>) -> R
             post(put_blob).layer(DefaultBodyLimit::max(MAX_BLOB_BYTES)),
         )
         .route("/blob/{hash}", get(get_blob));
-    if has_web_dir {
+    if serve_assets {
         app = app.merge(assets::routes());
     }
     app.with_state(state)

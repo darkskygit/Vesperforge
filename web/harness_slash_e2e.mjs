@@ -14,12 +14,14 @@ const { values } = parseArgs({ options: {
   "web-dir": { type: "string" },
   "screenshots-dir": { type: "string" },
 } });
-assert(values["harness-bin"] && values["web-dir"],
-  "Usage: node web/harness_slash_e2e.mjs --harness-bin PATH --web-dir PATH");
+assert(values["harness-bin"],
+  "Usage: node web/harness_slash_e2e.mjs --harness-bin PATH [--web-dir PATH]");
 const harnessBin = resolve(values["harness-bin"]);
-const webDir = resolve(values["web-dir"]);
+const webDir = values["web-dir"] === undefined ? null : resolve(values["web-dir"]);
 const projectBackground = "#FFF8FD";
-await Promise.all(["boot.js", "pkg/vf_web.js", "pkg/vf_web_bg.wasm"].map(path => access(join(webDir, path))));
+if (webDir !== null) {
+  await Promise.all(["boot.js", "pkg/vf_web.js", "pkg/vf_web_bg.wasm"].map(path => access(join(webDir, path))));
+}
 
 async function chromeBinary() {
   const candidates = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : [
@@ -190,7 +192,7 @@ background = "${projectBackground}"
   harness = launch(harnessBin, [
     "serve", "--listen", "127.0.0.1:0", "--protocol", "chat", "--model", "slash-fixture",
     "--base-url", `http://127.0.0.1:${mock.address().port}/v1`,
-    "--data-dir", join(tmp, "data"), "--web-dir", webDir,
+    "--data-dir", join(tmp, "data"), ...(webDir === null ? [] : ["--web-dir", webDir]),
   ], /listening on (http:\/\/127\.0\.0\.1:\d+)/, env);
   browser = launch(chrome, [
     "--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0",

@@ -556,48 +556,86 @@ The kernel never holds a transport handle. Every front end translates its wire p
   [provider cleanup contract](#9-sandbox-backends).
   Built-in file tools refuse paths that leave the workspace through `..`, through a symlink or through a symlink whose target does not exist yet. Library code writes logs to stderr only, so stdout stays free for the protocol of the mode.
 - **One binary, three modes**. `vesperforge-harness serve` runs the HTTP front end (`POST /v1/commands`, Server-Sent Events, `GET /blob/{hash}` with immutable caching, and the zero-Wasm `/recovery` page built from plain HTML forms). `vesperforge-harness acp` runs the Agent Client Protocol front end over stdio and reaches the same kernel in process. `vesperforge-harness js-worker` runs JavaScript plugins. When `VF_HARNESS_TOKEN` is set, the HTTP listener authenticates API and browser requests.
+- **Standalone distribution**. The harness release embeds the browser shell in the same executable as all three modes. The harness and inference archives build independently.
 - **ACP model option**. Session new, load, resume and successful config changes return the launch model as a single `model` select option when the backend has a public ID. ACP accepts a bare ID or `namespace/name` and omits explicit file paths and local paths it finds at startup. Setting the current model succeeds without a database write. Setting any other model returns invalid params. Other session config keys still use the normal config command.
 - **ACP session tools**. The stdio front end accepts Streamable HTTP MCP endpoints supplied on session new, load and resume. It discovers their tools as `mcp__<server>__<tool>` and runs them through the normal tool guard. The HTTP connect, initialize and list requests have a 30-second limit, the initialized notification has a 5-second limit and discovery as a whole has a 60-second limit. Each tool call has a 900-second total limit that includes reading the response body. Turn cancellation stops in-flight tool calls. Disconnect and overlay replacement close the previous mount and cancel its requests.
 - **MCP responses**. SSE accepts explicit and default `message` events, joins their `data` lines and ignores other event types. JSON-RPC errors report the remote code and up to 256 characters of sanitized message. The harness drops the message when it detects a transport dump and omits JSON-RPC error data. It scrubs known credentials and session IDs from diagnostics and tool output, including decoded and escaped query credentials. Short values match as whole tokens.
 - **ACP turn usage**. The prompt result sums input, output, cache reads and cache writes over the root run and its descendant runs. Current context usage remains tied to the root's last model call. Input counts only uncached tokens. When the model provides usage, the total includes all four categories.
 - **Layering checks**. `crates/vf-harness/tests/architecture.rs` fails when `src/kernel/` or `src/ext/` references a front end or an HTTP crate, when `vf-harness-proto` contains a transport word, when a child inherits stdio or when `Secret` gains a printable or serializable trait.
 
-## 12. Building from Source
+## 12. Distribution and Source Builds
 
-The prebuilt macOS release archive (`vesperforge-<version>-aarch64-apple-darwin.tar.gz`) and the Homebrew formula ship only the inference and benchmark binaries together with Apple MLX. Keeping `vesperforge-harness` and `web/` outside that archive keeps inference releases independent.
-
-The following commands build and serve the harness and browser shell from a checkout.
+The release workflow builds a standalone harness archive for Apple silicon on
+macOS 26.2 or newer. Download `vesperforge-harness-<version>-aarch64-apple-darwin.tar.gz`
+and its `.tar.gz.sha256` from the same GitHub release and verify the checksum
+with `shasum -a 256 -c`. Unpack the archive and run `bin/vesperforge-harness`
+from any directory. The archive contains the executable, license and
+third-party notices. The Web client is compiled into the executable. The
+harness connects to a model endpoint you provide and needs no local MLX
+installation. The inference archive and its Homebrew formula continue to
+distribute the inference and benchmark binaries with Apple MLX.
 
 ```sh
-# 1. Build the harness binary (serve, acp, and js-worker modes)
-cargo build -p vf-harness --release --locked
+bin/vesperforge-harness --version
+bin/vesperforge-harness serve --base-url http://127.0.0.1:8080/v1 --model default
+```
 
-# 2. Build the browser Wasm package into web/pkg/ (vf_web.js and vf_web_bg.wasm)
+The default listen address is `127.0.0.1:7878`. Set `VF_HARNESS_TOKEN` for a
+non-loopback listener. API clients then send `Authorization: Bearer <token>`.
+In a browser, enter the token in the sign-in form to obtain an `HttpOnly`,
+`SameSite=Strict` cookie for the app, live events and Recovery.
+
+`serve` uses an explicit `--web-dir DIR` when supplied. It reads that
+directory live and returns 404 for missing files. Without an override, an
+`embed-web` build serves the bundled client. Other builds serve the API and
+`/recovery`. Every build serves Recovery through the same authentication
+guard and keeps it independent of Wasm. Embedded files carry content-based
+ETags and require cache revalidation.
+
+Project plugin surfaces and their packaged assets are bound to the workspace
+trust hash. The browser opens each surface in an opaque-origin frame. An
+authenticated entry URL redirects to a session and plugin scoped asset path.
+The asset ticket authorizes only that plugin's static resources and lets
+relative imports work inside the frame. Recovery preserves the open session
+and branch and can disable the project's plugins for that session.
+
+### Source development
+
+A default harness build requires Rust and has no Wasm build step. To run the
+Web client from a checkout, install the `wasm-bindgen-cli` version locked in
+`web/Cargo.lock` (currently `0.2.130`) and generate the browser package.
+
+```sh
+cargo build -p vf-harness --release --locked
 rustup target add wasm32-unknown-unknown
 cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
 wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
-
-# 3. Serve the browser shell and /recovery on loopback
 target/release/vesperforge-harness serve --base-url http://127.0.0.1:8080/v1 --model default --web-dir web
 ```
 
-Install the `wasm-bindgen-cli` version matching `wasm-bindgen` in `web/Cargo.lock` (currently `0.2.130`). `serve --web-dir web` serves `/`, `/index.html`, `/boot.js`, `/assets/recovery-theme.css`, `/assets/theme-tokens.json`, `/pkg/vf_web.js`, and `/pkg/vf_web_bg.wasm`, along with `/recovery`. Without a built `web/pkg/`, `/recovery` and the `/` boot page remain available while `/pkg/*` returns 404. `serve` binds `127.0.0.1:7878` by default and refuses non-loopback `--listen` addresses unless `VF_HARNESS_TOKEN` is set. API clients send `Authorization: Bearer <token>`.
-In a browser, enter the same token in the sign-in form. The server exchanges it for a derived `HttpOnly`, `SameSite=Strict` cookie that authenticates the app, live events and Recovery.
+### Building a standalone executable
 
-Project plugin surfaces and their packaged assets are bound to the workspace trust hash. The browser opens each surface in an opaque-origin frame. An authenticated entry URL redirects to a session and plugin scoped asset path. The asset ticket authorizes only that plugin's static resources and lets relative imports work inside the frame. Recovery preserves the open session and branch and can disable the project's plugins for that session.
-
-After generating `web/pkg/`, run the browser and server check with Node 24 and headless Chromium.
-
-```sh
-node tools/harness_web_e2e.mjs --harness-bin target/release/vesperforge-harness --web-dir web
-```
-
-Run the slash command check with the same binary and web directory.
+Generate the browser package into a fresh directory and stage the six
+allowlisted files. Builds that enable `embed-web`, including harness
+`--all-features` builds, require the absolute path to this staging directory
+at compile time.
 
 ```sh
-node web/harness_slash_e2e.mjs --harness-bin target/release/vesperforge-harness --web-dir web
+assets=$(mktemp -d)
+wasm-bindgen --target web --out-dir "$assets/bindgen" web/target/wasm32-unknown-unknown/release/vf_web.wasm
+tools/release.sh stage-harness-web "$assets/bindgen" "$assets/stage"
+VF_HARNESS_EMBED_WEB_DIR="$assets/stage" \
+  cargo build -p vf-harness --bin vesperforge-harness --features embed-web --release --locked
 ```
 
-Add `--screenshots-dir <directory>` to save PNGs of the slash menu with the project command
-visible and with only built-in commands visible. Keep the temporary directory path short so
-Chromium can create its Unix socket. Set `TMPDIR=/tmp` for the check if the default path is too long.
+Run the browser checks with Node 24 and headless Chromium. These commands
+exercise the embedded client. Add `--web-dir web` to exercise the client
+from the checkout instead.
+
+```sh
+node tools/harness_web_e2e.mjs --harness-bin target/release/vesperforge-harness
+node web/harness_slash_e2e.mjs --harness-bin target/release/vesperforge-harness
+```
+
+Add `--screenshots-dir DIR` to either check to save PNGs of the session or
+slash menu. Set `TMPDIR=/tmp` if Chromium needs a shorter Unix socket path.

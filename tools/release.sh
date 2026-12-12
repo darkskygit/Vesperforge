@@ -6,6 +6,8 @@
 #                                               assemble, check and sign <out>/<name>/
 #   tools/release.sh smoke <out>/<name>         run the relocated binaries
 #   tools/release.sh archive <out>/<name>       write <name>.tar.gz and .sha256
+#   tools/release.sh stage-harness-web <bindgen-output> <new-stage>
+#   tools/release.sh package-harness <version> <binary> <out>
 set -euo pipefail
 
 MLX_VERSION=0.32.5
@@ -137,10 +139,103 @@ archive() {
   ls -lh "${root}.tar.gz"
 }
 
+
+stage_harness_web() {
+  python3 - "$1" "$2" <<'PYTHON'
+import json
+from pathlib import Path
+import shutil
+import sys
+
+generated, stage = map(Path, sys.argv[1:])
+sources = {
+    name: Path("web") / name
+    for name in (
+        "index.html", "boot.js", "assets/recovery-theme.css", "assets/theme-tokens.json"
+    )
+}
+sources.update({
+    "pkg/vf_web.js": generated / "vf_web.js",
+    "pkg/vf_web_bg.wasm": generated / "vf_web_bg.wasm",
+})
+
+
+def stage_web():
+    for source in sources.values():
+        if source.is_symlink() or source.parent.is_symlink():
+            raise ValueError(f"symbolic link in source path: {source}")
+        if not source.is_file() or not source.stat().st_size:
+            raise ValueError(f"missing or empty asset: {source}")
+
+    css = Path("web/assets/recovery-theme.css").read_bytes()
+    if css != Path("crates/vf-harness/assets/recovery-theme.css").read_bytes():
+        raise ValueError("web and recovery theme CSS differ")
+    json.loads(Path("web/assets/theme-tokens.json").read_bytes())
+    with (generated / "vf_web_bg.wasm").open("rb") as wasm:
+        if wasm.read(8) != b"\0asm\x01\0\0\0":
+            raise ValueError("invalid Wasm header")
+    if "vf_web_bg.wasm" not in (generated / "vf_web.js").read_text(encoding="utf-8"):
+        raise ValueError("generated JavaScript must load the adjacent Wasm")
+
+    stage.mkdir()
+    for name, source in sources.items():
+        target = stage / name
+        target.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, target)
+
+
+try:
+    stage_web()
+except (OSError, ValueError) as error:
+    sys.exit(f"error: {error}")
+PYTHON
+}
+
+package_harness() {
+  local version=$1 binary=$2 out=$3 target
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid harness version: $version"
+  [[ -f $binary && ! -L $binary && -x $binary ]] || die "expected a regular harness executable"
+  case "$(uname -s)" in
+    Darwin) target=$TARGET ;;
+    Linux) target="$(uname -m)-unknown-linux-gnu" ;;
+    *) die "unsupported harness package platform" ;;
+  esac
+  local root=$out/vesperforge-harness-${version}-${target}
+  mkdir -p "$out"
+  mkdir "$root"
+  mkdir "$root/bin"
+  install -m 755 "$binary" "$root/bin/vesperforge-harness"
+  install -m 644 LICENSE THIRD_PARTY.md "$root"
+
+  if [[ $target == "$TARGET" ]]; then
+    local file=$root/bin/vesperforge-harness load_commands dependencies
+    local leaks=("$HOME" "$PWD" /opt/homebrew/ /usr/local/Cellar/ /usr/local/opt/)
+    [[ -n ${RUNNER_TEMP:-} ]] && leaks+=("$RUNNER_TEMP")
+    [[ $(lipo -archs "$file") == arm64 ]] || die "harness must be arm64"
+    load_commands=$(otool -l "$file")
+    if grep -F 'cmd LC_RPATH' <<< "$load_commands" >/dev/null; then
+      die "unexpected harness rpath"
+    fi
+    local minos
+    minos=$(awk '/cmd LC_BUILD_VERSION/ { in_version = 1 } in_version && $1 == "minos" { print $2; exit }' <<< "$load_commands")
+    [[ $minos == 26.2 ]] || die "expected harness minimum macOS version 26.2, got $minos"
+    dependencies=$(otool -L "$file")
+    if awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { invalid = 1; print } END { exit !invalid }' <<< "$dependencies"; then
+      die "harness loads a non-system library"
+    fi
+    check_paths "$file" "${leaks[@]}"
+    codesign --force --sign - "$file"
+    codesign --verify --strict "$file"
+  fi
+  archive "$root"
+}
+
 case "${1:-}" in
   mlx)     fetch_mlx "${2:?missing dir}" ;;
   package) package "${2:?missing version}" "${3:?missing mlx}" "${4:?missing out}" ;;
   smoke)   smoke "${2:?missing archive dir}" ;;
   archive) archive "${2:?missing archive dir}" ;;
-  *)       die "usage: $0 {mlx|package|smoke|archive} ..." ;;
+  stage-harness-web) stage_harness_web "${2:?missing bindgen output}" "${3:?missing staging directory}" ;;
+  package-harness) package_harness "${2:?missing version}" "${3:?missing binary}" "${4:?missing out}" ;;
+  *)       die "usage: $0 {mlx|package|smoke|archive|stage-harness-web|package-harness} ..." ;;
 esac

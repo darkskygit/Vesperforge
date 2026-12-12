@@ -12,13 +12,16 @@ import { parseArgs } from "node:util";
 const { values } = parseArgs({ options: {
   "harness-bin": { type: "string" },
   "web-dir": { type: "string" },
+  "screenshots-dir": { type: "string" },
 } });
-assert(values["harness-bin"] && values["web-dir"],
-  "Usage: node tools/harness_web_e2e.mjs --harness-bin PATH --web-dir PATH");
+assert(values["harness-bin"],
+  "Usage: node tools/harness_web_e2e.mjs --harness-bin PATH [--web-dir PATH]");
 
 const harnessBin = resolve(values["harness-bin"]);
-const webDir = resolve(values["web-dir"]);
-await Promise.all(["boot.js", "pkg/vf_web.js", "pkg/vf_web_bg.wasm"].map(path => access(join(webDir, path))));
+const webDir = values["web-dir"] === undefined ? null : resolve(values["web-dir"]);
+if (webDir !== null) {
+  await Promise.all(["boot.js", "pkg/vf_web.js", "pkg/vf_web_bg.wasm"].map(path => access(join(webDir, path))));
+}
 
 async function findChrome() {
   const candidates = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : [
@@ -216,7 +219,7 @@ try {
   async function startHarness(listen) {
     server = launch(harnessBin, [
       "serve", "--listen", listen, "--base-url", model, "--model", "mock-1", "--protocol", "chat",
-      "--data-dir", join(tmp, "data"), "--web-dir", webDir, "--permission-mode", "full-access",
+      "--data-dir", join(tmp, "data"), ...(webDir === null ? [] : ["--web-dir", webDir]), "--permission-mode", "full-access",
     ], { env: { ...process.env, VF_HARNESS_TOKEN: token, VF_HARNESS_API_KEY: "" } });
     return until("harness listening address", () => {
       alive(server, "Harness");
@@ -573,6 +576,12 @@ spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_i
   await commandTriggered("file_rollback", () => click("rollback:apply"));
   await until("restored file contents", async () => await readFile(join(workspace, "fixture.txt"), "utf8") === "before\n");
 
+  if (values["screenshots-dir"]) {
+    const directory = values["screenshots-dir"];
+    await mkdir(directory, { recursive: true });
+    const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
+    await writeFile(join(directory, "harness-session.png"), Buffer.from(data, "base64"));
+  }
   assert.deepEqual(mockErrors, []);
   assert.deepEqual(consoleErrors, [], "browser console.error calls");
   assert.deepEqual(pageErrors, [], "unhandled page errors");
