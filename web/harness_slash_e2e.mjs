@@ -397,6 +397,19 @@ background = "${projectBackground}"
   await visible("built-in tree command", hit("/tree"));
   assert.equal(await evaluate(`slashFixture.frame.scene.commands.some(item =>
     item.op === "text" && item.text.includes("Shadowed tree"))`), false);
+  await visible("unclipped Recovery command after measuring its label", `(() => {
+    const commands = slashFixture.frame.scene.commands;
+    const index = commands.findIndex(item => item.op === "text" && item.text === "/recovery");
+    const clip = commands[index - 1];
+    if (clip?.op !== "push_clip") return false;
+    const label = commands[index];
+    const ctx = document.getElementById("vf-stage").getContext("2d");
+    ctx.save();
+    ctx.font = label.weight + " " + label.size + 'px system-ui, -apple-system, "Segoe UI", sans-serif';
+    const right = ctx.measureText(label.text).actualBoundingBoxRight;
+    ctx.restore();
+    return clip.rect.x + clip.rect.w >= label.x + right;
+  })()`);
   await capture("slash-project-command");
   const snapshot = await api(branchPath(addr));
   await api("/v1/commands", {

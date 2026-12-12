@@ -21,7 +21,7 @@ let addressGeneration = 0;
 let reconnectTimer = null;
 let frameTimer = null;
 let reconnectSeconds = 1;
-let scheduled = false;
+let scheduledWidthCorrection = null;
 let imeComposing = false;
 let securityDialogOpen = false;
 let fallbackOpCounter = 1;
@@ -109,16 +109,21 @@ function isSafeSurfaceEntrypoint(ep) {
   return idx > 0 && !rest.slice(0, idx).includes("/") && rest.slice(idx + "/surfaces/".length).length > 0;
 }
 
-function scheduleRender() {
-  if (scheduled || !client) return;
-  scheduled = true;
+function scheduleRender(widthCorrection = false) {
+  if (!client) return;
+  if (scheduledWidthCorrection !== null) {
+    scheduledWidthCorrection &&= widthCorrection;
+    return;
+  }
+  scheduledWidthCorrection = widthCorrection;
   window.requestAnimationFrame(() => {
-    scheduled = false;
-    renderFrame();
+    const widthCorrection = scheduledWidthCorrection;
+    scheduledWidthCorrection = null;
+    renderFrame(widthCorrection);
   });
 }
 
-function renderFrame() {
+function renderFrame(widthCorrection) {
   if (!client || !ctx) return;
   const w = window.innerWidth;
   const h = window.innerHeight;
@@ -166,7 +171,8 @@ function renderFrame() {
 
   if (missingWidths.length > 0) {
     try {
-      client.set_measured_widths_json(jsonBody(missingWidths.slice(0, 64)));
+      client.set_measured_widths_json(jsonBody(missingWidths));
+      if (!widthCorrection) scheduleRender(true);
     } catch (_) {}
   }
 
@@ -233,7 +239,7 @@ function drawCommand(c, cmd, missingWidths) {
       } else {
         c.fillText(cmd.text, cmd.x, cmd.y);
       }
-      if (cmd.text.length > 0 && cmd.text.length < 120) {
+      if (missingWidths.length < 64 && cmd.text.length > 0 && cmd.text.length < 120) {
         const key = `${cmd.size}|${cmd.mono ? 1 : 0}|${cmd.text}`;
         if (!measuredKeys.has(key)) {
           if (measuredKeys.size >= 2048) {
@@ -952,7 +958,7 @@ async function dispatchShortcutEvent(ev, modPrimary) {
 }
 
 function wireDomListeners() {
-  window.addEventListener("resize", scheduleRender);
+  window.addEventListener("resize", () => scheduleRender());
   darkQuery.addEventListener("change", (ev) => {
     if (!client) return;
     client.set_dark_mode(ev.matches);
