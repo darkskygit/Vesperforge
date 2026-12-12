@@ -6,11 +6,15 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use vf_harness_proto::events::{Envelope, ServerEvent};
 use vf_harness_proto::ext::{Origin, PluginRunner, SandboxMode};
+use vf_harness_proto::theme::{
+    ThemeDiagnosticSummary, ThemeOverrideRequest, project_theme_diagnostics,
+};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
 use super::{Ack, KernelError, SessionKernel, lock, op_fingerprint, tree};
 use crate::ext::breaker::Health;
-use crate::ext::manifest::Manifest;
+use crate::ext::decl::CliTemplateArg;
+use crate::ext::manifest::{CapabilityLevel, Manifest};
 use crate::ext::reload::{PluginPreview, ReloadAuthorization, ReloadRollback, ReloadStage};
 use crate::ext::trust::{PluginContent, surface_mime};
 
@@ -51,11 +55,7 @@ fn directories(workspace: &Path) -> Vec<PathBuf> {
 }
 
 fn needs_grant(preview: &PluginPreview) -> bool {
-    preview.has_surfaces
-        || matches!(
-            preview.manifest.runner,
-            PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
-        )
+    preview.has_surfaces || preview.manifest.requires_execution_trust()
 }
 
 fn string<'a>(input: &'a Value, field: &str) -> Result<&'a str, KernelError> {
@@ -69,6 +69,16 @@ fn permission_text(item: &Value) -> String {
     let verb = item["verb"].as_str().unwrap_or_default();
     let detail = item["detail"].as_str().unwrap_or_default();
     format!("{verb} {detail}")
+}
+
+fn theme_diagnostics(manifest: &Manifest) -> Vec<ThemeDiagnosticSummary> {
+    manifest.theme.as_ref().map_or_else(Vec::new, |theme| {
+        project_theme_diagnostics(&ThemeOverrideRequest {
+            plugin_id: manifest.id.clone(),
+            colors: theme.colors.clone(),
+            geometry: theme.geometry.clone(),
+        })
+    })
 }
 
 pub(super) fn disabled_plugins(
@@ -140,7 +150,6 @@ fn disabled_events(
     addr: &SessionAddr,
     session: i64,
     id: &str,
-    disabled: bool,
 ) -> Result<Vec<Envelope>, KernelError> {
     let mut envs = Vec::new();
     for branch in tree::branches(tx, session, &addr.session)? {
@@ -152,7 +161,10 @@ fn disabled_events(
             .into_iter()
             .find(|entry| entry["plugin_id"] == id && entry["diagnostic"].is_null());
         if let Some(mut value) = registration {
-            value["disabled"] = json!(disabled);
+            value["disabled"] = json!(true);
+            value["commands"] = json!([]);
+            value["theme"] = Value::Null;
+            value["keybindings"] = json!([]);
             envs.push(tree::log(
                 tx,
                 session,
@@ -226,7 +238,122 @@ fn receipt_ack(env: &Envelope, duplicate: bool) -> Ack {
     }
 }
 
+fn doc_patch_in(
+    tx: &Transaction<'_>,
+    session: i64,
+    addr: &SessionAddr,
+    scope: &str,
+    id: &str,
+    key: Option<String>,
+    value: Value,
+) -> Result<Vec<Envelope>, KernelError> {
+    let mut targets = vec![addr.clone()];
+    let registration = scope == "plugin_trust";
+    if registration {
+        targets.extend(
+            tree::branches(tx, session, &addr.session)?
+                .into_iter()
+                .filter(|branch| branch.id != addr.branch)
+                .map(|branch| SessionAddr {
+                    session: addr.session.clone(),
+                    branch: branch.id,
+                }),
+        );
+    }
+    let mut events = Vec::new();
+    for target in targets {
+        if registration {
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT json_extract(payload_json, '$.ev.value')
+             FROM change_log WHERE session_id = ?1
+               AND json_extract(payload_json, '$.addr.branch') = ?2
+               AND json_extract(payload_json, '$.ev.scope') = 'plugin_trust'
+               AND json_extract(payload_json, '$.ev.plugin_id') = ?3
+             ORDER BY seq DESC LIMIT 1",
+                    params![session, target.branch, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if (previous.is_none() && target != *addr)
+                || previous
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .as_ref()
+                    == Some(&value)
+            {
+                continue;
+            }
+        }
+        events.push(tree::log(
+            tx,
+            session,
+            None,
+            &target,
+            None,
+            ServerEvent::DocPatch {
+                session_uid: addr.session.clone(),
+                scope: scope.to_owned(),
+                plugin_id: id.to_owned(),
+                branch_id: Some(target.branch.clone()),
+                key: key.clone(),
+                value: value.clone(),
+            },
+        )?);
+    }
+    Ok(events)
+}
+
 impl SessionKernel {
+    /// Identifies the latest usable workspace plugin registration for the session.
+    pub(crate) fn plugin_grant_revision(
+        &self,
+        addr: &SessionAddr,
+        id: &str,
+    ) -> Result<u64, KernelError> {
+        self.with_db(|conn| self.plugin_grant_revision_in(conn, addr, id))
+    }
+
+    pub(super) fn plugin_grant_revision_in(
+        &self,
+        conn: &Connection,
+        addr: &SessionAddr,
+        id: &str,
+    ) -> Result<u64, KernelError> {
+        let session = tree::session(conn, &addr.session)?;
+        tree::branch(conn, session.id, addr)?;
+        let missing = || KernelError::NotFound("active plugin registration".into());
+        let published = self
+            .inner
+            .registry
+            .plugin_doc(Path::new(&session.workspace_root), id)
+            .filter(|doc| doc.trusted && doc.health != Health::Quarantined)
+            .ok_or_else(missing)?;
+        let grant: Option<i64> = conn.query_row(
+            "WITH registrations AS (
+                SELECT seq, coalesce(
+                    json_extract(payload_json, '$.ev.value.content_hash') = ?3
+                    AND json_extract(payload_json, '$.ev.value.needs_trust') = 0
+                    AND json_extract(payload_json, '$.ev.value.disabled') = 0
+                    AND coalesce(json_extract(payload_json, '$.ev.value.removed'), 0) = 0
+                    AND json_extract(payload_json, '$.ev.value.diagnostic') IS NULL, 0
+                ) AS granted
+                FROM change_log JOIN session ON session.id = change_log.session_id
+                WHERE session.id = ?1 AND session.archived = 0
+                  AND NOT EXISTS (SELECT 1 FROM session_plugin_disabled
+                                  WHERE session_id = ?1 AND plugin_id = ?2)
+                  AND json_extract(payload_json, '$.ev.scope') = 'plugin_trust'
+                  AND json_extract(payload_json, '$.ev.plugin_id') = ?2
+             )
+             SELECT min(seq) FROM registrations WHERE granted = 1
+               AND seq > coalesce((SELECT max(seq) FROM registrations WHERE granted = 0), 0)",
+            params![session.id, id, published.content_hash],
+            |row| row.get(0),
+        )?;
+        grant
+            .and_then(|seq| u64::try_from(seq).ok())
+            .ok_or_else(missing)
+    }
+
     pub(super) fn workspace(&self, addr: &SessionAddr) -> Result<PathBuf, KernelError> {
         self.with_db(|conn| {
             let session = tree::session(conn, &addr.session)?;
@@ -240,17 +367,23 @@ impl SessionKernel {
         &self,
         addr: &SessionAddr,
     ) -> Result<crate::ext::RegistrySnapshot, KernelError> {
-        self.with_db(|conn| {
-            let session = tree::session(conn, &addr.session)?;
-            let branch = tree::branch(conn, session.id, addr)?;
-            let disabled = disabled_plugins(conn, session.id)?;
-            self.refresh_host_prompt(conn, addr, branch.head)?;
-            Ok(self.inner.registry.pin_for_workspace(
-                addr,
-                Path::new(&session.workspace_root),
-                &disabled,
-            ))
-        })
+        self.with_db(|conn| self.pin_workspace_in(conn, addr))
+    }
+
+    pub(super) fn pin_workspace_in(
+        &self,
+        conn: &Connection,
+        addr: &SessionAddr,
+    ) -> Result<crate::ext::RegistrySnapshot, KernelError> {
+        let session = tree::session(conn, &addr.session)?;
+        let branch = tree::branch(conn, session.id, addr)?;
+        let disabled = disabled_plugins(conn, session.id)?;
+        self.refresh_host_prompt(conn, addr, branch.head)?;
+        Ok(self.inner.registry.pin_for_workspace(
+            addr,
+            Path::new(&session.workspace_root),
+            &disabled,
+        ))
     }
 
     /// Selects an explicit session or the most recently opened active workspace.
@@ -337,46 +470,21 @@ impl SessionKernel {
         key: Option<String>,
         value: Value,
     ) -> Result<(), KernelError> {
-        let env = self.write(|tx| {
-            let s = tree::session(tx, &addr.session)?;
-            if scope == "plugin_trust" {
-                let previous: Option<String> = tx
-                    .query_row(
-                        "SELECT json_extract(payload_json, '$.ev.value')
-                     FROM change_log WHERE session_id = ?1
-                       AND json_extract(payload_json, '$.addr.branch') = ?2
-                       AND json_extract(payload_json, '$.ev.scope') = 'plugin_trust'
-                       AND json_extract(payload_json, '$.ev.plugin_id') = ?3
-                     ORDER BY seq DESC LIMIT 1",
-                        params![s.id, addr.branch, id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if previous
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .as_ref()
-                    == Some(&value)
-                {
-                    return Ok(Vec::new());
-                }
+        let events = self.write(|tx| {
+            let session = tree::session(tx, &addr.session)?;
+            let mut value = value;
+            if scope == "plugin_trust"
+                && value.get("removed").and_then(Value::as_bool) != Some(true)
+                && let Some(entry) = value.as_object_mut()
+            {
+                entry.insert(
+                    "disabled".to_owned(),
+                    json!(disabled_plugins(tx, session.id)?.contains(id)),
+                );
             }
-            Ok(vec![tree::log(
-                tx,
-                s.id,
-                None,
-                addr,
-                None,
-                ServerEvent::DocPatch {
-                    session_uid: addr.session.clone(),
-                    scope: scope.to_owned(),
-                    plugin_id: id.to_owned(),
-                    branch_id: Some(addr.branch.clone()),
-                    key,
-                    value,
-                },
-            )?])
+            doc_patch_in(tx, session.id, addr, scope, id, key, value)
         })?;
-        self.emit(env);
+        self.emit(events);
         Ok(())
     }
 
@@ -486,7 +594,7 @@ impl SessionKernel {
             registry.remove_workspace_plugin(&workspace, id);
             self.doc_patch(addr, "plugin_trust", id, None, json!({
                 "plugin_id": id, "plugin_path": path, "content_hash": "", "origin": Origin::Project,
-                "disabled": disabled.contains(id), "diagnostic": diagnostic,
+                "diagnostic": diagnostic,
             }))?;
         }
 
@@ -498,13 +606,13 @@ impl SessionKernel {
             let hash = &preview.content_hash;
             let trusted = !needs_grant(preview) || host.trusted(&workspace, &id, hash)?;
             let published = registry.plugin_doc(&workspace, &id);
-            if trusted
+            let _reload = if trusted
                 && !disabled.contains(&id)
                 && published
                     .as_ref()
                     .is_none_or(|doc| doc.content_hash != *hash)
             {
-                let Some((_slot, _)) = self.begin_reload(&workspace, addr, &id, hash, None) else {
+                let Some((slot, _)) = self.begin_reload(&workspace, addr, &id, hash, None) else {
                     continue;
                 };
                 if let Err(rollback) = registry
@@ -519,7 +627,10 @@ impl SessionKernel {
                         &rollback,
                     )?;
                 }
-            }
+                Some(slot)
+            } else {
+                None
+            };
             self.register_plugin(addr, path, preview, trusted)?;
         }
         Ok(())
@@ -527,6 +638,7 @@ impl SessionKernel {
 
     fn plugin_permissions(
         &self,
+        workspace: &Path,
         manifest: &Manifest,
         has_surfaces: bool,
     ) -> (&'static str, Option<String>, Vec<Value>) {
@@ -535,6 +647,10 @@ impl SessionKernel {
             permissions.push(json!({"verb": verb, "detail": detail, "risk": risk}));
         };
         let (tier, summary) = match &manifest.runner {
+            PluginRunner::Declarative if !manifest.cli_tools.is_empty() => (
+                "C1",
+                Some("Runs inside the OS sandbox. Read only. Network off.".to_owned()),
+            ),
             PluginRunner::Declarative => ("A", None),
             PluginRunner::JsWorker { entry } => {
                 permission("Runs", entry.clone(), "elevated");
@@ -547,9 +663,19 @@ impl SessionKernel {
             }
             PluginRunner::Command { argv } => {
                 permission("Runs", argv.join(" "), "high");
-                let policy = self.inner.plugin_host.policy();
-                let writes = policy.mode != SandboxMode::ReadOnly
-                    && manifest.capabilities.sandbox == Some(SandboxMode::WorkspaceWrite);
+                let writes = !manifest.capabilities.tools.is_empty()
+                    && self
+                        .inner
+                        .plugin_host
+                        .policy_for(workspace)
+                        .and_then(|policy| {
+                            crate::ext::proc::process_tool_policy(&policy, workspace, manifest)
+                        })
+                        .is_ok_and(|policy| {
+                            policy.mode != SandboxMode::ReadOnly
+                                && (policy.workspace_root.is_some()
+                                    || !policy.additional_writable_roots.is_empty())
+                        });
                 let summary = if writes {
                     "Runs inside the OS sandbox. Workspace write. Network off."
                 } else {
@@ -557,7 +683,10 @@ impl SessionKernel {
                 };
                 ("C1", Some(summary.to_owned()))
             }
-            PluginRunner::ServiceRef { .. } => ("C2", None),
+            PluginRunner::ServiceRef { uses } => {
+                permission("Uses", uses.clone(), "plain");
+                ("C2", None)
+            }
         };
         if has_surfaces {
             permission(
@@ -570,12 +699,27 @@ impl SessionKernel {
             let (verb, risk) = match point.as_str() {
                 "prepare_tool_args" | "pre_request" => ("Rewrites", "elevated"),
                 "tool_guard" | "pre_tool" => ("Votes on", "elevated"),
+                "driver" => ("Drives", "high"),
                 _ => ("Hooks", "plain"),
             };
             permission(verb, point.clone(), risk);
         }
         for tool in &manifest.capabilities.tools {
             permission("Adds", tool.clone(), "plain");
+        }
+        for tool in &manifest.cli_tools {
+            let argv: Vec<_> = tool
+                .argv
+                .iter()
+                .map(|part| match part {
+                    CliTemplateArg::Literal(text) => json!(text).to_string(),
+                    CliTemplateArg::Parameter { param } => format!("{{{param}}}"),
+                })
+                .collect();
+            permission("Runs", format!("{}: {}", tool.name, argv.join(" ")), "high");
+        }
+        if manifest.levels.contains(&CapabilityLevel::L3) {
+            permission("Stores", "branch and session state".to_owned(), "plain");
         }
         for slot in &manifest.capabilities.slots {
             permission("Renders", slot.clone(), "plain");
@@ -592,59 +736,80 @@ impl SessionKernel {
     ) -> Result<(), KernelError> {
         let manifest = &preview.manifest;
         let id = &manifest.id;
-        let (tier, summary, permissions) = self.plugin_permissions(manifest, preview.has_surfaces);
+        let workspace = self.workspace(addr)?;
+        let (tier, summary, permissions) =
+            self.plugin_permissions(&workspace, manifest, preview.has_surfaces);
         let mut previous_trust = None;
-        if !trusted {
-            let workspace = self.workspace(addr)?;
-            if let Some((hash, trusted_at)) =
+        if !trusted
+            && let Some((hash, trusted_at)) =
                 self.inner
                     .plugin_host
                     .previous_version(&workspace, id, &preview.content_hash)?
-            {
-                let old_permissions = self
-                    .inner
-                    .registry
-                    .plugin_doc(&workspace, id)
-                    .filter(|doc| doc.content_hash == hash)
-                    .map(|doc| self.plugin_permissions(&doc.manifest, doc.has_surfaces).2);
-                let (adds, removes) = old_permissions.as_ref().map_or_else(
+        {
+            let old_permissions = self
+                .inner
+                .registry
+                .plugin_doc(&workspace, id)
+                .filter(|doc| doc.content_hash == hash)
+                .map(|doc| {
+                    self.plugin_permissions(&workspace, &doc.manifest, doc.has_surfaces)
+                        .2
+                });
+            let (adds, removes) =
+                old_permissions.as_ref().map_or_else(
                     || (Vec::new(), Vec::new()),
                     |old| {
                         let adds = permissions.iter().filter(|item| !old.contains(item))
-                            .map(|item| json!({"detail": permission_text(item), "risk": item["risk"]}))
+                        .map(|item| json!({"detail": permission_text(item), "risk": item["risk"]}))
+                        .collect();
+                        let removes = old
+                            .iter()
+                            .filter(|item| !permissions.contains(item))
+                            .map(permission_text)
                             .collect();
-                        let removes = old.iter().filter(|item| !permissions.contains(item))
-                            .map(permission_text).collect();
                         (adds, removes)
                     },
                 );
-                let trusted_at = self.with_db(|conn| {
-                    let date: Option<String> = conn.query_row(
-                        "SELECT date(?1, 'unixepoch')",
-                        [i64::try_from(trusted_at).unwrap_or(0)],
-                        |row| row.get(0),
-                    )?;
-                    Ok(date
-                        .filter(|_| trusted_at != 0)
-                        .unwrap_or_else(|| "unknown date".to_owned()))
-                })?;
-                previous_trust = Some(
-                    json!({"content_hash": hash, "trusted_at": trusted_at, "adds": adds, "removes": removes}),
-                );
-            }
+            let trusted_at = self.with_db(|conn| {
+                let date: Option<String> = conn.query_row(
+                    "SELECT date(?1, 'unixepoch')",
+                    [i64::try_from(trusted_at).unwrap_or(0)],
+                    |row| row.get(0),
+                )?;
+                Ok(date
+                    .filter(|_| trusted_at != 0)
+                    .unwrap_or_else(|| "unknown date".to_owned()))
+            })?;
+            previous_trust = Some(
+                json!({"content_hash": hash, "trusted_at": trusted_at, "adds": adds, "removes": removes}),
+            );
         }
-        let disabled =
-            self.with_db(|conn| disabled_plugins(conn, tree::session(conn, &addr.session)?.id))?;
-        self.doc_patch(
-            addr,
-            "plugin_trust",
-            id,
-            None,
-            json!({
+        let events = self.write(|tx| {
+            let session = tree::session(tx, &addr.session)?;
+            let disabled = disabled_plugins(tx, session.id)?.contains(id);
+            let published = self.inner.registry.plugin_doc(&workspace, id);
+            if trusted
+                && !disabled
+                && published
+                    .as_ref()
+                    .is_some_and(|doc| doc.content_hash != preview.content_hash)
+            {
+                return Ok(Vec::new());
+            }
+            let declarations = published
+                .as_ref()
+                .filter(|doc| {
+                    trusted && !disabled && doc.trusted && doc.health != Health::Quarantined
+                })
+                .map(|doc| &doc.manifest);
+            let value = json!({
                 "plugin_id": id,
                 "content_hash": preview.content_hash,
                 "origin": Origin::Project,
                 "views": manifest.views,
+                "commands": declarations.map_or(&[][..], |manifest| &manifest.commands),
+                "theme": declarations.and_then(|manifest| manifest.theme.as_ref()),
+                "keybindings": declarations.map_or(&[][..], |manifest| &manifest.keybindings),
                 "tier": tier,
                 "manifest_path": path.join("plugin.toml"),
                 "plugin_path": path,
@@ -652,10 +817,13 @@ impl SessionKernel {
                 "permissions": permissions,
                 "sandbox_summary": summary,
                 "needs_trust": !trusted,
-                "disabled": disabled.contains(id),
+                "disabled": disabled,
                 "previous_trust": previous_trust,
-            }),
-        )
+            });
+            doc_patch_in(tx, session.id, addr, "plugin_trust", id, None, value)
+        })?;
+        self.emit(events);
+        Ok(())
     }
 
     /// Discovers plugins for recovery without activating a plugin provider.
@@ -670,9 +838,51 @@ impl SessionKernel {
             Ok(preview) => Ok(json!({
                 "plugin_id": preview.manifest.id, "disabled": disabled.contains(&preview.manifest.id),
                 "needs_trust": needs_grant(&preview) && !self.inner.plugin_host.trusted(&workspace, &preview.manifest.id, &preview.content_hash)?,
+                "theme_diagnostics": theme_diagnostics(&preview.manifest),
             })),
-            Err(diagnostic) => Ok(json!({ "plugin_id": path, "diagnostic": diagnostic })),
+            Err(diagnostic) => Ok(json!({ "plugin_id": path, "diagnostic": diagnostic, "theme_diagnostics": [] })),
         }).collect()
+    }
+
+    /// Returns the newest theme self-check diagnostics from successful reloads in this session.
+    pub fn recovery_theme_log(&self, addr: &SessionAddr) -> Result<Vec<Value>, KernelError> {
+        self.with_db(|conn| {
+            let session = tree::session(conn, &addr.session)?;
+            tree::branch(conn, session.id, addr)?;
+            let mut stmt = conn.prepare_cached(
+                "WITH checks AS (
+                    SELECT seq,
+                           strftime('%H:%M:%S', json_extract(payload_json, '$.ev.value.checked_ms') / 1000, 'unixepoch') AS time,
+                           json_extract(payload_json, '$.ev.plugin_id') AS plugin_id,
+                           json_extract(payload_json, '$.ev.value.content_hash') AS content_hash,
+                           json_extract(payload_json, '$.ev.value.theme_diagnostics') AS diagnostics
+                    FROM change_log
+                    WHERE session_id = ?1
+                      AND json_extract(payload_json, '$.ev.scope') = 'plugin_reload'
+                      AND json_extract(payload_json, '$.ev.value.status') = 'succeeded'
+                      AND json_type(payload_json, '$.ev.value.checked_ms') = 'integer'
+                      AND json_array_length(payload_json, '$.ev.value.theme_diagnostics') > 0
+                    ORDER BY seq DESC LIMIT 50
+                )
+                SELECT checks.time, checks.plugin_id, checks.content_hash,
+                       json_extract(diag.value, '$.code'),
+                       json_extract(diag.value, '$.token'),
+                       json_extract(diag.value, '$.theme')
+                FROM checks, json_each(checks.diagnostics) AS diag
+                ORDER BY checks.seq DESC, diag.key LIMIT 50",
+            )?;
+            let rows = stmt.query_map([session.id], |row| {
+                Ok(json!({
+                    "time": row.get::<_, String>(0)?,
+                    "plugin_id": row.get::<_, String>(1)?,
+                    "content_hash": row.get::<_, String>(2)?,
+                    "code": row.get::<_, String>(3)?,
+                    "token": row.get::<_, String>(4)?,
+                    "theme": row.get::<_, String>(5)?,
+                }))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     pub fn disable_project_plugins(&self, addr: &SessionAddr) -> Result<(), KernelError> {
@@ -689,8 +899,10 @@ impl SessionKernel {
             let session = tree::session(tx, &addr.session)?;
             let mut envs = Vec::new();
             for id in ids {
-                update_disabled(tx, session.id, &id, true)?;
-                envs.extend(disabled_events(tx, addr, session.id, &id, true)?);
+                if !disabled_plugins(tx, session.id)?.contains(&id) {
+                    update_disabled(tx, session.id, &id, true)?;
+                    envs.extend(disabled_events(tx, addr, session.id, &id)?);
+                }
             }
             Ok(envs)
         })?;
@@ -734,8 +946,16 @@ impl SessionKernel {
                     if !valid {
                         return Err(KernelError::NotFound("workspace plugin is missing".to_owned()));
                     }
-                    update_disabled(tx, session.id, id, disabled)?;
-                    (Ack::default(), disabled_events(tx, addr, session.id, id, disabled)?, None)
+                    let was_disabled = disabled_plugins(tx, session.id)?.contains(id);
+                    if disabled != was_disabled {
+                        update_disabled(tx, session.id, id, disabled)?;
+                    }
+                    let events = if disabled && !was_disabled {
+                        disabled_events(tx, addr, session.id, id)?
+                    } else {
+                        Vec::new()
+                    };
+                    (Ack::default(), events, None)
                 } else {
                     self.tool_action(tx, addr, session.id, PathBuf::from(session.workspace_root), action, input)?
                 };
@@ -871,24 +1091,27 @@ impl SessionKernel {
         let host = &self.inner.plugin_host;
         let published = registry.plugin_doc(&workspace, id);
         if action == "retry_plugin" {
+            let stale = || KernelError::Stale("plugin version is not active".to_owned());
             if published
                 .as_ref()
                 .is_none_or(|doc| doc.content_hash != hash || !doc.trusted)
             {
-                return Err(KernelError::Stale(
-                    "plugin version is not active".to_owned(),
-                ));
+                return Err(stale());
             }
             host.breaker_for(&workspace)?.reset(id, hash);
-            self.doc_patch(
-                addr,
-                "plugin_reload",
-                id,
-                None,
-                json!({
-                    "status": "succeeded", "content_hash": hash
-                }),
-            )?;
+            self.refresh_workspace_plugins(addr).await?;
+            let current = registry
+                .plugin_doc(&workspace, id)
+                .filter(|doc| doc.content_hash == hash && doc.trusted)
+                .ok_or_else(stale)?;
+            let source_matches = registry
+                .plugin_directory(&workspace, id)
+                .and_then(|directory| PluginContent::read(&workspace, &directory).ok())
+                .is_some_and(|source| source.hash == current.content_hash);
+            if !source_matches {
+                return Err(stale());
+            }
+            self.report_reload_success(addr, id, &current.content_hash, Some(&current.manifest))?;
             return Ok(Ack::default());
         }
         let trust = action == "trust_plugin";
@@ -993,15 +1216,16 @@ impl SessionKernel {
         };
         match result {
             Ok(reloaded) => {
-                self.doc_patch(
-                    addr,
-                    "plugin_reload",
-                    id,
-                    None,
-                    json!({
-                        "status": "succeeded", "content_hash": reloaded.content_hash
-                    }),
-                )?;
+                let current = registry
+                    .plugin_doc(&workspace, id)
+                    .filter(|doc| doc.content_hash == reloaded.content_hash);
+                let manifest = current.as_ref().map(|doc| &doc.manifest).or_else(|| {
+                    candidate
+                        .as_ref()
+                        .filter(|(_, preview)| preview.content_hash == reloaded.content_hash)
+                        .map(|(_, preview)| &preview.manifest)
+                });
+                self.report_reload_success(addr, id, &reloaded.content_hash, manifest)?;
                 if let Some((path, preview)) = candidate
                     && preview.content_hash == reloaded.content_hash
                 {
@@ -1029,6 +1253,26 @@ impl SessionKernel {
                 Err(KernelError::Invalid(rollback.diagnostic.to_string()))
             }
         }
+    }
+
+    fn report_reload_success(
+        &self,
+        addr: &SessionAddr,
+        id: &str,
+        hash: &str,
+        manifest: Option<&Manifest>,
+    ) -> Result<(), KernelError> {
+        let diagnostics = manifest.map_or_else(Vec::new, theme_diagnostics);
+        self.doc_patch(
+            addr,
+            "plugin_reload",
+            id,
+            None,
+            json!({
+                "status": "succeeded", "content_hash": hash, "theme_diagnostics": diagnostics,
+                "checked_ms": super::db::now_ms(),
+            }),
+        )
     }
 
     fn report_reload(
@@ -1074,5 +1318,121 @@ impl SessionKernel {
                 }
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext::{BoxFuture, Registry};
+    use crate::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+    use crate::kernel::{Cursor, HostInjection, KernelConfig, db};
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct IdleModel;
+
+    impl Model for IdleModel {
+        fn family(&self) -> &str {
+            "fixture"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _request: ModelRequest,
+            _sink: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_waiting_for_a_disable_commit_keeps_declarations_inactive() {
+        thread_local! {
+            static DISABLE_WRITER: RefCell<Option<Connection>> = const { RefCell::new(None) };
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let path = Path::new(".vf");
+        std::fs::create_dir(workspace.path().join(path)).unwrap();
+        let manifest = workspace.path().join(path).join("plugin.toml");
+        let source = r#"
+id = "repo.declarations"
+version = "1"
+[[command]]
+name = "review"
+description = "Review version one"
+template = "Review these changes"
+"#;
+        std::fs::write(&manifest, source).unwrap();
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: data.path().to_owned(),
+            model: Arc::new(IdleModel),
+            registry: Arc::new(Registry::new(Vec::new())),
+        })
+        .unwrap();
+        let addr = kernel
+            .open(workspace.path().to_owned(), HostInjection::default())
+            .await
+            .unwrap();
+        let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+        std::fs::write(&manifest, source.replace("version one", "version two")).unwrap();
+        let preview = PluginPreview::read(workspace.path(), path).unwrap();
+        kernel
+            .inner
+            .registry
+            .reload_candidate(
+                &kernel.inner.plugin_host,
+                workspace.path(),
+                path,
+                ReloadAuthorization::Workspace,
+            )
+            .await
+            .unwrap_or_else(|failure| panic!("fixture reload failed: {}", failure.diagnostic));
+        let writer = db::open(&data.path().join("harness.sqlite")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let session = tree::session(&writer, &addr.session).unwrap();
+        update_disabled(&writer, session.id, "repo.declarations", true).unwrap();
+        assert!(DISABLE_WRITER.replace(Some(writer)).is_none());
+        kernel
+            .with_db(|conn| {
+                conn.busy_handler(Some(|_| {
+                    DISABLE_WRITER
+                        .take()
+                        .is_some_and(|writer| writer.execute_batch("COMMIT").is_ok())
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let result = kernel.register_plugin(&addr, path, &preview, true);
+        assert!(
+            DISABLE_WRITER.take().is_none(),
+            "the registration must wait for the writer"
+        );
+        kernel
+            .with_db(|conn| {
+                conn.busy_timeout(Duration::from_secs(5))?;
+                Ok(())
+            })
+            .unwrap();
+        result.unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let ServerEvent::DocPatch { scope, value, .. } = event.ev else {
+            panic!("expected the registration event");
+        };
+        assert_eq!(scope, "plugin_trust");
+        assert_eq!(value["disabled"], true);
+        assert_eq!(value["content_hash"], preview.content_hash);
+        assert_eq!(value["commands"], json!([]));
+        assert_eq!(value["theme"], Value::Null);
+        assert_eq!(value["keybindings"], json!([]));
+        assert_eq!(kernel.snapshot(&addr).unwrap().plugins, [value]);
     }
 }

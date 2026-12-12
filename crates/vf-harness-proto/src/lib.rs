@@ -5,6 +5,7 @@ pub mod expr;
 pub mod ext;
 pub mod layout;
 pub mod rollback;
+pub mod theme;
 pub mod tree;
 pub mod view;
 

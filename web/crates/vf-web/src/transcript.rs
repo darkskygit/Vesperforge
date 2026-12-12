@@ -15,7 +15,7 @@ use vf_harness_proto::tree::{ExecStatus, Node, NodeKind};
 use crate::rollback::{measure_record_card, record_rows, render_record_card};
 use crate::state::{
     ClientState, ConnectionStatus, ExecOverlay, ParallelCallBranchStatus, SandboxDecisionState,
-    SandboxFailureKind, SandboxUiDetails, abbreviate_home, grant_allows_elevation,
+    SandboxFailureKind, SandboxUiDetails, abbreviate_home, grant_allows_elevation, is_unknown_skip,
 };
 use crate::ui::format_clock;
 use crate::view_renderer::{
@@ -467,15 +467,27 @@ fn build_tool_entry(
     seen_results: &BTreeMap<i64, &Node>,
     rolled_back: &BTreeMap<i64, i64>,
 ) -> ToolEntry {
-    let overlay = state.execs.get(&call_node.id).cloned();
+    let mut overlay = state.execs.get(&call_node.id).cloned();
     let res_node = seen_results.get(&call_node.id).copied();
-    let skipped = res_node.is_some_and(|n| n.kind == NodeKind::SkippedToolResult);
+    let read_only_unknown =
+        state.is_archived_unknown(call_node.id) || res_node.is_some_and(is_unknown_skip);
+    if read_only_unknown && let Some(overlay) = &mut overlay {
+        overlay.record.status = ExecStatus::Unknown;
+        overlay.needs_approval = false;
+        overlay.pending_approval = None;
+    }
+    let skipped =
+        !read_only_unknown && res_node.is_some_and(|n| n.kind == NodeKind::SkippedToolResult);
     let late_receipt_branch = if skipped {
         state.late_receipt_branch(call_node.id)
     } else {
         None
     };
-    let parallel_status = state.parallel_call_status(call_node.id);
+    let parallel_status = if read_only_unknown {
+        ParallelCallBranchStatus::SettledOnActive
+    } else {
+        state.parallel_call_status(call_node.id)
+    };
     let raw_on = state.raw_toggles.contains(&call_node.id);
     let instance_key = format!("tool-{}", call_node.id);
     let mut local_state = state
@@ -577,6 +589,7 @@ fn measure_timeline_item(
                 measure_record_card(
                     &rows,
                     state.rollback_save_open.contains(node_id),
+                    !state.is_archived_rollback(*node_id),
                     width,
                     theme,
                     measurer,
@@ -715,13 +728,16 @@ fn measure_tool_entry(
                 message,
                 backend,
             } => {
-                let (_, next_copy) = sandbox_failure_copy(*error);
+                let (heading, _, next_copy) = sandbox_failure_copy(*error, *backend);
+                let heading_lines = measurer
+                    .wrap_lines(heading, body_w, base_tm.size, false)
+                    .len()
+                    .max(1) as f32;
                 let next_lines = measurer
                     .wrap_lines(next_copy, (body_w - 96.0).max(60.0), sm_tm.size, false)
                     .len()
                     .max(1) as f32;
-                let mut h = base_tm.line_height
-                    + sm_tm.line_height
+                let mut h = heading_lines * base_tm.line_height
                     + u
                     + 24.0
                     + next_lines * sm_tm.line_height
@@ -1114,6 +1130,7 @@ fn render_timeline_item(
                     &time_label,
                     focused_node_id == Some(*node_id),
                     state.rollback_save_open.contains(node_id),
+                    !state.is_archived_rollback(*node_id),
                     bounds,
                     theme,
                     mode,
@@ -1530,7 +1547,9 @@ fn render_tool_card(
     if entry.raw_on {
         render_raw_content_region(
             state,
-            entry,
+            entry.call_node.id,
+            entry.overlay.as_ref(),
+            entry.inspector,
             focused,
             focus_item,
             content_rect,
@@ -1790,7 +1809,9 @@ pub fn render_inspector_card(
 #[allow(clippy::too_many_arguments)]
 fn render_raw_content_region(
     state: &ClientState,
-    entry: &ToolEntry,
+    call_node_id: i64,
+    overlay: Option<&ExecOverlay>,
+    fit_height: bool,
     focused: bool,
     focus_item: Option<CardFocusItem>,
     content_rect: Rect,
@@ -1805,7 +1826,7 @@ fn render_raw_content_region(
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
 
-    let Some(ov) = &entry.overlay else {
+    let Some(ov) = overlay else {
         scene.fill_rect(
             content_rect,
             theme.color(mode, "code-background"),
@@ -1882,11 +1903,11 @@ fn render_raw_content_region(
             None,
         );
         scene.push_hit(HitRegion {
-            id: format!("card:copy_frozen:{}", entry.call_node.id),
+            id: format!("card:copy_frozen:{call_node_id}"),
             rect: copy_rect,
             cursor: CursorKind::Pointer,
             action: "card:copy_frozen_args".to_owned(),
-            payload: entry.call_node.id.to_string(),
+            payload: call_node_id.to_string(),
         });
         Rect::new(
             content_rect.x,
@@ -1908,7 +1929,7 @@ fn render_raw_content_region(
     };
     let all_lines: Vec<&str> = text_source.lines().collect();
     let total_lines = all_lines.len().max(1);
-    let cap = if entry.inspector {
+    let cap = if fit_height {
         (((code_rect.h - 2.0 * u) / code_tm.line_height).floor() as usize).max(1)
     } else {
         16
@@ -1916,7 +1937,7 @@ fn render_raw_content_region(
     let max_offset = total_lines.saturating_sub(cap);
     let scroll_off = state
         .raw_scroll_offsets
-        .get(&entry.call_node.id)
+        .get(&call_node_id)
         .copied()
         .unwrap_or(0)
         .min(max_offset);
@@ -1951,6 +1972,132 @@ fn render_raw_content_region(
             2.0,
         );
     }
+}
+
+pub(crate) fn external_approval_height(state: &ClientState) -> f32 {
+    state.external_approval().map_or(0.0, |(call_id, _)| {
+        if state.raw_toggles.contains(&call_id) {
+            166.0
+        } else {
+            112.0
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_external_approval(
+    state: &ClientState,
+    focused_node: Option<i64>,
+    focus_item: Option<CardFocusItem>,
+    bounds: Rect,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    measurer: &dyn TextMeasurer,
+    scene: &mut SceneBuilder,
+) {
+    let Some((call_id, overlay)) = state.external_approval() else {
+        return;
+    };
+    let geom = theme.geometry();
+    let u = geom.space_unit;
+    let sm = type_metrics(geom.text_base, TypeStep::Sm);
+    let code = type_metrics(geom.text_base, TypeStep::Code);
+    let focused = focused_node == Some(call_id);
+    let raw = state.raw_toggles.contains(&call_id);
+    let inner = Rect::new(bounds.x + 3.0 * u, bounds.y, bounds.w - 6.0 * u, bounds.h);
+    scene.fill_rect(bounds, theme.color(mode, "card"), geom.radius);
+    scene.stroke_rect(
+        bounds,
+        theme.color(mode, if focused { "ring" } else { "border" }),
+        1.0,
+        geom.radius,
+        false,
+    );
+    scene.push_hit(HitRegion {
+        id: format!("card:focus:{call_id}"),
+        rect: bounds,
+        cursor: CursorKind::Default,
+        action: "card:focus".to_owned(),
+        payload: call_id.to_string(),
+    });
+    let raw_rect = Rect::new(inner.x + inner.w - 48.0, inner.y + u, 48.0, 26.0);
+    scene.text(
+        inner.x,
+        inner.y + 2.0 * u,
+        format!(
+            "Child task #{} · {}",
+            overlay.record.run_id, overlay.tool_name
+        ),
+        theme.color(mode, "foreground"),
+        sm.size,
+        sm.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some((inner.w - 60.0).max(1.0)),
+    );
+    if focused && focus_item == Some(CardFocusItem::Raw) {
+        scene.stroke_rect(
+            raw_rect,
+            theme.color(mode, "ring"),
+            1.5,
+            geom.radius_sm(),
+            false,
+        );
+    }
+    scene.text(
+        raw_rect.x + 4.0,
+        raw_rect.y + 4.0,
+        "Raw",
+        theme.color(mode, "primary"),
+        sm.size,
+        sm.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some(raw_rect.w - 8.0),
+    );
+    scene.push_hit(HitRegion {
+        id: format!("card:raw:{call_id}"),
+        rect: raw_rect,
+        cursor: CursorKind::Pointer,
+        action: "card:toggle_raw".to_owned(),
+        payload: call_id.to_string(),
+    });
+    let content = Rect::new(inner.x, inner.y + 36.0, inner.w, inner.h - 80.0);
+    if raw {
+        render_raw_content_region(
+            state,
+            call_id,
+            Some(overlay),
+            true,
+            focused,
+            focus_item,
+            content,
+            theme,
+            mode,
+            measurer,
+            &code,
+            scene,
+        );
+    } else if let Some(args) = overlay.record.final_args.as_ref() {
+        scene.text(
+            content.x,
+            content.y + u,
+            args.to_string(),
+            theme.color(mode, "code-foreground"),
+            code.size,
+            code.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            Some(content.w),
+        );
+    }
+    let footer = Rect::new(inner.x, inner.y + inner.h - 40.0, inner.w, 40.0);
+    render_card_host_footer(
+        state, call_id, overlay, focused, focus_item, footer, theme, mode, scene,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2244,35 +2391,23 @@ fn render_sandbox_failure_body(
     let code_tm = type_metrics(geom.text_base, TypeStep::Code);
 
     let mut cy = content_rect.y;
-    scene.text(
-        content_rect.x,
-        cy,
-        "The sandbox could not start, so the command did not run.",
-        theme.color(mode, "status-error"),
-        base.size,
-        base.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(content_rect.w),
-    );
-    cy += base.line_height;
-
-    scene.text(
-        content_rect.x,
-        cy,
-        "Nothing was bypassed.",
-        theme.color(mode, "foreground"),
-        sm.size,
-        sm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        Some(content_rect.w),
-    );
-    cy += sm.line_height + u;
-
-    let (cause_copy, next_copy) = sandbox_failure_copy(error);
+    let (heading, cause_copy, next_copy) = sandbox_failure_copy(error, backend);
+    for line in measurer.wrap_lines(heading, content_rect.w, base.size, false) {
+        scene.text(
+            content_rect.x,
+            cy,
+            line,
+            theme.color(mode, "status-error"),
+            base.size,
+            base.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(content_rect.w),
+        );
+        cy += base.line_height;
+    }
+    cy += u;
     scene.text(
         content_rect.x,
         cy + 3.0,
@@ -2383,17 +2518,39 @@ fn sandbox_failure_diag_text(
     }
 }
 
-fn sandbox_failure_copy(error: SandboxFailureKind) -> (&'static str, &'static str) {
+fn sandbox_failure_copy(
+    error: SandboxFailureKind,
+    backend: crate::state::SandboxBackendKind,
+) -> (&'static str, &'static str, &'static str) {
+    use crate::state::SandboxBackendKind;
+    let provider = matches!(
+        backend,
+        SandboxBackendKind::Container | SandboxBackendKind::Ssh | SandboxBackendKind::Vm
+    );
+    const DID_NOT_RUN: &str = "The sandbox could not start, so the command did not run.";
     match error {
+        SandboxFailureKind::Unavailable if provider => (
+            DID_NOT_RUN,
+            "The sandbox provider is unavailable",
+            "Check the sandbox provider and its connection before retrying.",
+        ),
         SandboxFailureKind::Unavailable => (
+            DID_NOT_RUN,
             "No sandbox backend on this platform",
             "Linux: needs a kernel with Landlock ABI 3 or newer (Linux 6.2 and later) with Landlock enabled. macOS: Seatbelt (sandbox-exec) must be present. Then retry.",
         ),
         SandboxFailureKind::PolicyInvalid => (
+            DID_NOT_RUN,
             "The sandbox policy is invalid",
             "Fix the path named in the diagnostics. Paths must be absolute, UTF-8 and without \"..\".",
         ),
+        SandboxFailureKind::RunnerCrashed if provider => (
+            "The sandbox provider could not report the command outcome.",
+            "The sandbox runner or connection failed",
+            "Check whether the command ran and verify its effects before retrying.",
+        ),
         SandboxFailureKind::RunnerCrashed => (
+            DID_NOT_RUN,
             "The sandbox runner exited before the command started",
             "Open diagnostics. If it repeats, open recovery.",
         ),
@@ -2438,7 +2595,10 @@ fn render_card_host_footer(
     let hit_y = btn_y - 4.0;
     let hit_h = 32.0;
 
-    if ov.needs_approval && ov.pending_approval.is_some() {
+    if ov.needs_approval
+        && let Some(approval) = &ov.pending_approval
+    {
+        let payload = format!("{call_node_id}:{}", approval.fingerprint);
         let deny_w = 72.0;
         let allow_w = 96.0;
         let deny_rect = Rect::new(footer_rect.x + footer_rect.w - deny_w, btn_y, deny_w, 24.0);
@@ -2489,7 +2649,7 @@ fn render_card_host_footer(
             rect: Rect::new(allow_rect.x, hit_y, allow_rect.w, hit_h),
             cursor: CursorKind::Pointer,
             action: "exec:approve".to_owned(),
-            payload: call_node_id.to_string(),
+            payload: payload.clone(),
         });
 
         scene.stroke_rect(
@@ -2530,12 +2690,36 @@ fn render_card_host_footer(
             rect: Rect::new(deny_rect.x, hit_y, deny_rect.w, hit_h),
             cursor: CursorKind::Pointer,
             action: "exec:deny".to_owned(),
-            payload: call_node_id.to_string(),
+            payload,
         });
         return;
     }
 
     if ov.record.status == ExecStatus::Unknown {
+        if state.is_read_only_unknown(call_node_id) {
+            let text = if state.nodes.get(&call_node_id).is_some_and(|node| {
+                node.meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.get("archived_exec").is_some())
+            }) {
+                "Archived outcome is unknown."
+            } else {
+                "Outcome is unknown."
+            };
+            scene.text(
+                footer_rect.x,
+                footer_rect.y + 12.0,
+                text,
+                theme.color(mode, "status-warning"),
+                xs.size,
+                xs.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                Some(footer_rect.w),
+            );
+            return;
+        }
         let rerun_rect = Rect::new(footer_rect.x + footer_rect.w - 82.0, btn_y, 82.0, 24.0);
         let done_rect = Rect::new(rerun_rect.x - 2.0 * u - 88.0, btn_y, 88.0, 24.0);
         scene.text(

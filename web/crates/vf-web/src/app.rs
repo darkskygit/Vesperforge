@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,12 +11,12 @@ use vf_gpui::input::{
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, SceneBuilder, SceneFrame};
 use vf_gpui::text::{CachedTextMeasurer, TextMeasurer, TypeStep, truncate_middle, type_metrics};
-use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
+use vf_gpui::theme::{ThemeMode, ThemeOverrideRequest, ThemeTokenStore};
 use vf_gpui::virtual_list::{VirtualItemMetrics, VirtualListState};
 use vf_harness_proto::events::{
-    ActionRequest, ActionResponse, ApprovalDecision, RunPhase, ServerEventEnvelope,
+    ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, RunPhase, ServerEventEnvelope,
 };
-use vf_harness_proto::expr::{EvalBudget, EvalContext, eval_expr};
+use vf_harness_proto::expr::{EvalBudget, EvalContext, eval_expr, eval_template};
 use vf_harness_proto::layout::{BuiltinStageLayout, StageLayoutRef};
 use vf_harness_proto::rollback::{
     FileRollbackBlocked, FileRollbackChoice, FileRollbackDiff, FileRollbackOutcome,
@@ -26,7 +26,8 @@ use vf_harness_proto::tree::NodeKind;
 use vf_harness_proto::view::{Tone, ViewAction, ViewNode, ViewSlot, ViewSpec};
 
 use crate::composer::{
-    AttachmentUploadState, ComposerKeyOutcome, ComposerState, DraftAttachment, render_composer,
+    AttachmentUploadState, BUILTIN_SLASH_COMMANDS, ComposerKeyOutcome, ComposerState,
+    DraftAttachment, ProjectSlashCommand, render_composer,
 };
 use crate::dialogs::{
     ElevationRequest, QueuedSecurityDialog, SecurityDialogQueue, TrustApplyState,
@@ -51,11 +52,22 @@ use crate::state::{
     AttachmentBlobRef, ClientIntent, ClientState, PathSnapshot, SandboxDecisionState,
     SandboxUiDetails, SessionSnapshot, ToastMessage, abbreviate_home, grant_allows_elevation,
 };
-use crate::transcript::{CardFocusItem, render_inspector_card, render_transcript};
+use crate::transcript::{
+    CardFocusItem, external_approval_height, render_external_approval, render_inspector_card,
+    render_transcript,
+};
 use crate::tree_nav::{TreeNavState, render_tree_nav};
 use crate::view_renderer::{
     ViewButtonAction, ViewRenderEnv, merge_local_defaults, render_view_spec,
 };
+
+fn split_slash(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with('/') {
+        return None;
+    }
+    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    Some((name, args.trim_start()))
+}
 
 /// Attachment metadata forwarded from browser paste or drag-and-drop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +247,7 @@ pub struct VfWebApp {
     pub theme: ThemeTokenStore,
     pub mode: ThemeMode,
     pub state: ClientState,
+    address_loading: bool,
     pub composer: ComposerState,
     pub transcript_scroll: VirtualListState,
     pub tree_nav: TreeNavState,
@@ -247,6 +260,7 @@ pub struct VfWebApp {
     pub focused_node_id: Option<i64>,
     pub card_focus_item: Option<CardFocusItem>,
     pub focused_card_at_ms: Option<(i64, u64)>,
+    focused_approval: Option<ApprovalId>,
     pub now_ms: u64,
     pub reduced_motion: bool,
     pub popover_scroll_y: f32,
@@ -295,11 +309,23 @@ pub struct VfWebApp {
 }
 
 impl VfWebApp {
+    pub fn composer_has_slash_matches(&self) -> bool {
+        let sid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
+        let bid = self.state.active_branch_id().unwrap_or("main");
+        let draft = self.composer.draft_for(sid, bid);
+        self.composer.slash_menu_open
+            && self.state.external_approval().is_none()
+            && !self
+                .composer
+                .filtered_slash_commands(&draft.text)
+                .is_empty()
+    }
     pub fn new(mode: ThemeMode, safe_mode: bool) -> Self {
         Self {
             theme: ThemeTokenStore::from_embedded(),
             mode,
             state: ClientState::new(safe_mode),
+            address_loading: false,
             composer: ComposerState::new(),
             transcript_scroll: VirtualListState::new(),
             tree_nav: TreeNavState::default(),
@@ -312,6 +338,7 @@ impl VfWebApp {
             focused_node_id: None,
             card_focus_item: None,
             focused_card_at_ms: None,
+            focused_approval: None,
             now_ms: 0,
             reduced_motion: false,
             popover_scroll_y: 0.0,
@@ -371,7 +398,9 @@ impl VfWebApp {
     }
 
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
+        self.address_loading = false;
         let before = self.snapshot_marks();
+        let previous_approval = self.state.external_approval().map(|(call_id, _)| call_id);
         if !snap.models.is_empty() {
             self.composer.available_models = snap.models.clone();
             if let Some(first) = snap.models.first() {
@@ -379,6 +408,8 @@ impl VfWebApp {
             }
         }
         self.state.load_snapshot(snap);
+        self.composer.slash_completed();
+        self.sync_project_declarations();
         self.tree_nav.selected_node_id = self.state.active_branch().and_then(|b| b.head_node_id);
         self.dialogs = SecurityDialogQueue::new();
         self.state
@@ -387,12 +418,16 @@ impl VfWebApp {
         self.last_capsule_severity = self.state.boundary.highest_state();
         self.capsule_pulse_until_ms = None;
         self.enqueue_pending_trust_if_idle();
-        self.settle_phase_two_after_load(before);
+        self.settle_phase_two_after_load(before, previous_approval);
     }
 
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
+        self.address_loading = false;
         let before = self.snapshot_marks();
+        let previous_approval = self.state.external_approval().map(|(call_id, _)| call_id);
         self.state.load_path_snapshot(snap);
+        self.composer.slash_completed();
+        self.sync_project_declarations();
         self.tree_nav.selected_node_id = self.state.active_branch().and_then(|b| b.head_node_id);
         self.dialogs = SecurityDialogQueue::new();
         self.state
@@ -401,7 +436,7 @@ impl VfWebApp {
         self.last_capsule_severity = self.state.boundary.highest_state();
         self.capsule_pulse_until_ms = None;
         self.enqueue_pending_trust_if_idle();
-        self.settle_phase_two_after_load(before);
+        self.settle_phase_two_after_load(before, previous_approval);
     }
 
     /// Session, branch and saved layout before a snapshot replaces them.
@@ -419,6 +454,7 @@ impl VfWebApp {
     fn settle_phase_two_after_load(
         &mut self,
         before: (Option<String>, Option<String>, StageLayoutRef),
+        previous_approval: Option<i64>,
     ) {
         let (prev_session, prev_branch, prev_saved) = before;
         let session = self.state.session.as_ref().map(|s| s.uid.clone());
@@ -433,6 +469,12 @@ impl VfWebApp {
         self.drag = None;
         self.state.rollback_checking = None;
         let session_changed = prev_session != session;
+        if session_changed || prev_branch != branch {
+            self.set_focused_node(None);
+            self.reconcile_external_approval(None);
+        } else {
+            self.reconcile_external_approval(previous_approval);
+        }
         if session_changed || self.state.safe_mode {
             self.preview = None;
             self.stage_failed = None;
@@ -469,6 +511,7 @@ impl VfWebApp {
 
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
         let prev_saved = self.state.stage_layout_saved.clone();
+        let previous_approval = self.state.external_approval().map(|(call_id, _)| call_id);
         let removed_trust_plugin = match &env.event {
             vf_harness_proto::events::ServerEvent::DocPatch {
                 session_uid,
@@ -499,21 +542,35 @@ impl VfWebApp {
             &env.event,
             vf_harness_proto::events::ServerEvent::DocPatch { scope, .. } if scope == "plugin_trust"
         );
-        let pending_rollback = match &env.event {
-            vf_harness_proto::events::ServerEvent::FileRollbackSettled {
-                session_uid,
-                branch_id,
-                node_id,
-                ..
-            } if self.pending_rollback_toast.as_ref().is_some_and(|(session, branch, node)| {
-                session == session_uid && branch == branch_id && node == node_id
-            }) && self.rollback_view_is(session_uid, branch_id) =>
-            {
-                Some(*node_id)
-            }
-            _ => None,
-        };
+        let pending_rollback =
+            match &env.event {
+                vf_harness_proto::events::ServerEvent::FileRollbackSettled {
+                    session_uid,
+                    branch_id,
+                    node_id,
+                    ..
+                } if self.pending_rollback_toast.as_ref().is_some_and(
+                    |(session, branch, node)| {
+                        session == session_uid && branch == branch_id && node == node_id
+                    },
+                ) && self.rollback_view_is(session_uid, branch_id) =>
+                {
+                    Some(*node_id)
+                }
+                _ => None,
+            };
         self.state.apply_server_event(env);
+        self.reconcile_external_approval(previous_approval);
+        if self.focused_node_id.is_some_and(|id| {
+            !self.state.nodes.contains_key(&id)
+                && self
+                    .state
+                    .execs
+                    .get(&id)
+                    .is_some_and(|entry| entry.pending_approval.is_none())
+        }) {
+            self.set_focused_node(None);
+        }
         if let Some(node_id) = pending_rollback {
             self.show_rollback_receipt(node_id);
         }
@@ -528,6 +585,7 @@ impl VfWebApp {
             self.set_focused_node(Some(ret));
         }
         if is_trust_patch {
+            self.sync_project_declarations();
             self.enqueue_pending_trust_if_idle();
         }
         if self.state.stage_layout_saved != prev_saved {
@@ -627,13 +685,42 @@ impl VfWebApp {
     }
 
     fn set_focused_node(&mut self, node_id: Option<i64>) {
-        if self.focused_node_id != node_id {
+        let approval = node_id
+            .and_then(|id| self.state.visible_approval(id))
+            .cloned();
+        if self.focused_node_id != node_id || self.focused_approval != approval {
             self.focused_node_id = node_id;
+            self.focused_approval = approval;
             self.card_focus_item = None;
             self.focused_card_at_ms = node_id
                 .filter(|id| self.state.execs.contains_key(id))
                 .map(|id| (id, self.now_ms));
         }
+    }
+
+    fn reconcile_external_approval(&mut self, previous: Option<i64>) {
+        self.state.keep_external_approval(previous);
+        let current = self.state.external_approval().map(|(call_id, _)| call_id);
+        if (previous.is_some() && previous == self.focused_node_id && previous != current)
+            || self.focused_approval.as_ref().is_some_and(|approval| {
+                self.state.visible_approval(approval.call_node_id) != Some(approval)
+            })
+        {
+            self.set_focused_node(None);
+        }
+    }
+
+    fn approval_intent(
+        &self,
+        approval: &ApprovalId,
+        decision: ApprovalDecision,
+    ) -> Option<ClientIntent> {
+        (!self.address_loading
+            && self.state.visible_approval(approval.call_node_id) == Some(approval))
+        .then(|| ClientIntent::ResolveApproval {
+            approval: approval.clone(),
+            decision,
+        })
     }
 
     fn sync_health_cues(&mut self) {
@@ -678,11 +765,102 @@ impl VfWebApp {
         self.theme.replay_overrides_for_mode(mode);
     }
 
+    pub fn begin_address_load(&mut self) {
+        self.address_loading = true;
+        self.set_focused_node(None);
+        self.composer.slash_completed();
+        self.sync_project_declarations();
+    }
+
+    fn sync_project_theme(&mut self) {
+        let overrides = self.state.plugin_registrations.values().filter_map(|reg| {
+            if self.address_loading
+                || self.state.safe_mode
+                || reg.disabled
+                || reg.needs_trust
+                || reg.diagnostic.is_some()
+            {
+                return None;
+            }
+            reg.declarations
+                .theme
+                .as_ref()
+                .map(|theme| ThemeOverrideRequest {
+                    plugin_id: reg.plugin_id.clone(),
+                    colors: theme.colors.clone(),
+                    geometry: theme.geometry.clone(),
+                })
+        });
+        self.theme
+            .replace_project_overrides(self.mode, self.last_viewport.1, overrides);
+    }
+
+    fn sync_project_declarations(&mut self) {
+        self.sync_project_theme();
+        self.key_router.clear_plugins();
+        let mut commands = Vec::new();
+        let mut occupied: BTreeSet<String> = BUILTIN_SLASH_COMMANDS
+            .iter()
+            .map(|item| item.command.to_owned())
+            .collect();
+        if !self.address_loading && !self.state.safe_mode {
+            for reg in self.state.plugin_registrations.values() {
+                if reg.disabled || reg.needs_trust || reg.diagnostic.is_some() {
+                    continue;
+                }
+                let mut actions = BTreeMap::new();
+                for command in &reg.declarations.commands {
+                    let label = format!("/{}", command.name);
+                    let name = label.to_ascii_lowercase();
+                    if !occupied.insert(name.clone()) {
+                        continue;
+                    }
+                    let action = format!("{}:{}/{}", reg.plugin_id, reg.content_hash, command.name);
+                    actions.insert(command.name.as_str(), action.clone());
+                    commands.push((
+                        name,
+                        ProjectSlashCommand {
+                            label,
+                            description: command.description.clone(),
+                            action,
+                            template: command.template.clone(),
+                        },
+                    ));
+                }
+                for binding in &reg.declarations.keybindings {
+                    if let Some(action) = actions.get(binding.command.as_str()) {
+                        self.key_router.register_plugin_binding(
+                            &reg.plugin_id,
+                            binding.chord.clone(),
+                            action,
+                        );
+                    }
+                }
+            }
+        }
+        commands.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let commands = commands.into_iter().map(|(_, command)| command).collect();
+        if self.composer.project_commands != commands {
+            self.composer.project_commands = commands;
+            self.composer.slash_selected = 0;
+        }
+    }
+
     /// Renders a full frame at `(viewport_w, viewport_h, dpr)` and retains hit regions.
     pub fn render_frame(&mut self, viewport_w: f32, viewport_h: f32, dpr: f32) -> RenderedAppFrame {
         let vw = viewport_w.max(320.0);
         let vh = viewport_h.max(240.0);
+        let height_changed = self.last_viewport.1 != vh;
         self.last_viewport = (vw, vh, dpr);
+        if height_changed
+            && self
+                .state
+                .plugin_registrations
+                .values()
+                .any(|reg| reg.declarations.theme.is_some())
+        {
+            self.sync_project_theme();
+        }
         self.state.boundary.begin_pass();
         self.needs_rerender = false;
         self.activate_queued_rollback();
@@ -1096,7 +1274,11 @@ impl VfWebApp {
         RenderedAppFrame {
             scene: frame,
             composer_text: draft.text,
-            composer_placeholder: "Ask, or type / for commands".to_owned(),
+            composer_placeholder: if self.state.resume_turn_key(branch_id).is_some() {
+                "Paused. Add a message to resume.".to_owned()
+            } else {
+                "Ask, or type / for commands".to_owned()
+            },
             composer_disabled: overlay_obscuring || self.state.session.is_none(),
             composer_theme: ComposerDomTheme {
                 background: self.theme.color(self.mode, "background").to_hex(),
@@ -1245,7 +1427,14 @@ impl VfWebApp {
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .map(|r| r.action.clone())
                     .unwrap_or_default();
-                if let Some(d) = self.rollback.as_mut() {
+                if matches!(over.as_str(), "composer:slash_menu" | "composer:run_slash")
+                    && self.composer.slash_menu_open
+                    && !self.dialogs.is_open()
+                    && self.rollback.is_none()
+                {
+                    self.composer
+                        .scroll_slash(&session_uid, &branch_id, delta_y);
+                } else if let Some(d) = self.rollback.as_mut() {
                     if over == "rollback:diff_area" {
                         d.diff_scroll = (d.diff_scroll + delta_y).clamp(0.0, d.diff_max_scroll);
                     } else {
@@ -1328,6 +1517,22 @@ impl VfWebApp {
                 key_code,
                 is_composing,
             } => {
+                if self.dialogs.is_open() || self.rollback.is_some() || self.approval_dialog_open {
+                    return intents;
+                }
+                if self.state.external_approval().is_some() {
+                    self.composer.slash_completed();
+                }
+                if key == "Escape"
+                    && !self.composer.is_composing
+                    && !is_composing
+                    && key_code != 229
+                    && let Some(intent) = self.stop_active_run(&session_uid, &branch_id)
+                {
+                    self.composer.slash_completed();
+                    intents.push(intent);
+                    return intents;
+                }
                 let outcome = self.composer.handle_key_down(
                     &session_uid,
                     &branch_id,
@@ -1338,7 +1543,8 @@ impl VfWebApp {
                 );
                 match outcome {
                     ComposerKeyOutcome::Submit => {
-                        if let Some(intent) = self.submit_composer(&session_uid, &branch_id) {
+                        if let Some(intent) = self.submit_or_expand_slash(&session_uid, &branch_id)
+                        {
                             intents.push(intent);
                         }
                     }
@@ -1445,6 +1651,32 @@ impl VfWebApp {
         session_uid: &str,
         branch_id: &str,
     ) -> (bool, Vec<ClientIntent>) {
+        self.route_key_down_with_input_policy(
+            mod_primary,
+            ctrl,
+            alt,
+            shift,
+            key,
+            repeat,
+            false,
+            session_uid,
+            branch_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn route_key_down_with_input_policy(
+        &mut self,
+        mod_primary: bool,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        key: String,
+        repeat: bool,
+        prefer_text: bool,
+        session_uid: &str,
+        branch_id: &str,
+    ) -> (bool, Vec<ClientIntent>) {
         let mut intents = Vec::new();
         let chord = KeyChord {
             mod_primary,
@@ -1528,27 +1760,21 @@ impl VfWebApp {
                 }
                 match self.card_focus_item {
                     Some(CardFocusItem::Deny) => {
-                        if let Some(ov) = self.state.execs.get(&cid)
-                            && ov.needs_approval
-                            && let Some(approval) = ov.pending_approval.clone()
+                        if let Some(approval) = &self.focused_approval
+                            && let Some(intent) =
+                                self.approval_intent(approval, ApprovalDecision::Deny)
                         {
-                            intents.push(ClientIntent::ResolveApproval {
-                                approval,
-                                decision: ApprovalDecision::Deny,
-                            });
+                            intents.push(intent);
                             return (true, intents);
                         }
                     }
                     Some(CardFocusItem::AllowOnce) => {
                         if self.card_focused_for_500ms(cid)
-                            && let Some(ov) = self.state.execs.get(&cid)
-                            && ov.needs_approval
-                            && let Some(approval) = ov.pending_approval.clone()
+                            && let Some(approval) = &self.focused_approval
+                            && let Some(intent) =
+                                self.approval_intent(approval, ApprovalDecision::Allow)
                         {
-                            intents.push(ClientIntent::ResolveApproval {
-                                approval,
-                                decision: ApprovalDecision::Allow,
-                            });
+                            intents.push(intent);
                         }
                         return (true, intents);
                     }
@@ -1607,13 +1833,10 @@ impl VfWebApp {
                 if !self.card_focused_for_500ms(cid) {
                     return (true, intents);
                 }
-                if ov.needs_approval
-                    && let Some(approval) = ov.pending_approval.clone()
+                if let Some(approval) = &self.focused_approval
+                    && let Some(intent) = self.approval_intent(approval, ApprovalDecision::Allow)
                 {
-                    intents.push(ClientIntent::ResolveApproval {
-                        approval,
-                        decision: ApprovalDecision::Allow,
-                    });
+                    intents.push(intent);
                 }
                 true
             }
@@ -1662,7 +1885,27 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::CommandPalette | HostAction::SessionSwitcher) => true,
-            KeyRouteResult::Plugin(_) => true,
+            KeyRouteResult::Plugin(command) => {
+                if prefer_text
+                    || repeat
+                    || self.composer.is_composing
+                    || (ctx.in_text_input && !(mod_primary || ctrl || alt))
+                    || !self
+                        .composer
+                        .draft_for(session_uid, branch_id)
+                        .text
+                        .trim()
+                        .is_empty()
+                {
+                    return (false, intents);
+                }
+                if let Some(intent) = self.expand_project_slash(&command, session_uid, branch_id) {
+                    intents.push(intent);
+                    true
+                } else {
+                    false
+                }
+            }
             KeyRouteResult::Unhandled => false,
         };
         (handled, intents)
@@ -1678,7 +1921,7 @@ impl VfWebApp {
     fn card_focus_items(&self, cid: i64) -> Vec<CardFocusItem> {
         let mut out = vec![CardFocusItem::Raw];
         if let Some(ov) = self.state.execs.get(&cid) {
-            let awaiting = ov.needs_approval && ov.pending_approval.is_some();
+            let awaiting = self.state.visible_approval(cid).is_some();
             if self.state.raw_toggles.contains(&cid) && (awaiting || ov.had_approval) {
                 out.push(CardFocusItem::CopyFrozenArgs);
             }
@@ -2125,7 +2368,9 @@ impl VfWebApp {
                 }
             }
             "parallel:run_here" => {
-                if let Ok(cid) = payload.parse::<i64>() {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && !self.state.is_read_only_unknown(cid)
+                {
                     let op_id = self.state.next_op_id();
                     intents.push(ClientIntent::RunToolHere {
                         session_uid,
@@ -2136,7 +2381,9 @@ impl VfWebApp {
                 }
             }
             "parallel:skip" => {
-                if let Ok(cid) = payload.parse::<i64>() {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && !self.state.is_read_only_unknown(cid)
+                {
                     let op_id = self.state.next_op_id();
                     intents.push(ClientIntent::MarkToolSkipped {
                         session_uid,
@@ -2147,7 +2394,9 @@ impl VfWebApp {
                 }
             }
             "exec:mark_done" | "exec:run_again" => {
-                if let Ok(cid) = payload.parse::<i64>() {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && !self.state.is_read_only_unknown(cid)
+                {
                     let op_id = self.state.next_op_id();
                     intents.push(ClientIntent::ResolveUnknownExec {
                         session_uid,
@@ -2159,23 +2408,22 @@ impl VfWebApp {
                 }
             }
             "exec:approve" | "exec:deny" => {
-                if let Ok(cid) = payload.parse::<i64>()
-                    && let Some(ov) = self.state.execs.get(&cid)
-                    && ov.needs_approval
-                    && let Some(approval) = ov.pending_approval.clone()
+                let decision = if action == "exec:approve" {
+                    ApprovalDecision::Allow
+                } else {
+                    ApprovalDecision::Deny
+                };
+                if let Some((call_id, fingerprint)) = payload.split_once(':')
+                    && let Ok(call_node_id) = call_id.parse::<i64>()
+                    && let Some(approval) = self.state.visible_approval(call_node_id)
+                    && approval.fingerprint == fingerprint
+                    && let Some(intent) = self.approval_intent(approval, decision)
                 {
-                    intents.push(ClientIntent::ResolveApproval {
-                        approval,
-                        decision: if action == "exec:approve" {
-                            ApprovalDecision::Allow
-                        } else {
-                            ApprovalDecision::Deny
-                        },
-                    });
+                    intents.push(intent);
                 }
             }
             "composer:send" => {
-                if let Some(intent) = self.submit_composer(&session_uid, &branch_id) {
+                if let Some(intent) = self.submit_or_expand_slash(&session_uid, &branch_id) {
                     intents.push(intent);
                 }
             }
@@ -2185,7 +2433,16 @@ impl VfWebApp {
                 }
             }
             "composer:run_slash" => {
-                self.execute_slash_command(payload, &session_uid, &branch_id, intents);
+                let draft = self.composer.draft_for(&session_uid, &branch_id);
+                if self.composer.slash_menu_open
+                    && self
+                        .composer
+                        .filtered_slash_commands(&draft.text)
+                        .iter()
+                        .any(|item| item.action == payload)
+                {
+                    self.execute_slash_command(payload, &session_uid, &branch_id, intents);
+                }
             }
             "composer:remove_attachment" => {
                 if !session_uid.is_empty() {
@@ -2264,7 +2521,20 @@ impl VfWebApp {
                     .into_iter()
                     .find(|r| r.plugin_id == payload)
                 {
-                    let text = if let Some(rep) = &rec.reload_report {
+                    let theme_diagnostics: Vec<_> = self
+                        .theme
+                        .diagnostics
+                        .iter()
+                        .filter(|diag| diag.plugin_id == rec.plugin_id)
+                        .collect();
+                    let text = if !theme_diagnostics.is_empty() {
+                        serde_json::to_string_pretty(&json!({
+                            "theme": theme_diagnostics,
+                            "reload": rec.reload_report,
+                            "slot": rec.last_diagnostic,
+                        }))
+                        .unwrap_or_default()
+                    } else if let Some(rep) = &rec.reload_report {
                         serde_json::to_string_pretty(rep).unwrap_or_default()
                     } else if let Some(d) = &rec.last_diagnostic {
                         serde_json::to_string_pretty(d).unwrap_or_default()
@@ -2446,6 +2716,80 @@ impl VfWebApp {
         }
     }
 
+    fn submit_or_expand_slash(
+        &mut self,
+        session_uid: &str,
+        branch_id: &str,
+    ) -> Option<ClientIntent> {
+        let draft = self.composer.draft_for(session_uid, branch_id);
+        if !draft.expanded_slash
+            && let Some((name, _)) = split_slash(&draft.text)
+            && let Some(command) = self
+                .composer
+                .project_commands
+                .iter()
+                .find(|cmd| cmd.label.eq_ignore_ascii_case(name))
+        {
+            let action = command.action.clone();
+            return self.expand_project_slash(&action, session_uid, branch_id);
+        }
+        self.submit_composer(session_uid, branch_id)
+    }
+
+    fn expand_project_slash(
+        &mut self,
+        action: &str,
+        session_uid: &str,
+        branch_id: &str,
+    ) -> Option<ClientIntent> {
+        if session_uid.is_empty()
+            || self.state.safe_mode
+            || self.dialogs.is_open()
+            || self.rollback.is_some()
+            || self.approval_dialog_open
+            || self.composer.is_composing
+        {
+            return None;
+        }
+        let command = self
+            .composer
+            .project_commands
+            .iter()
+            .find(|cmd| cmd.action == action)?;
+        let draft = self.composer.draft_for(session_uid, branch_id);
+        if draft.expanded_slash {
+            return None;
+        }
+        let args = split_slash(&draft.text)
+            .filter(|(name, _)| command.label.eq_ignore_ascii_case(name))
+            .map_or("", |(_, args)| args);
+        let text = if let Some(template) = &command.template {
+            let doc = json!({"args": args});
+            let ctx = EvalContext {
+                doc: &doc,
+                local: &Value::Null,
+                item: None,
+            };
+            match eval_template(template, &ctx, &EvalBudget::default()) {
+                Ok(text) if !text.trim().is_empty() => text,
+                Ok(_) | Err(_) => {
+                    self.state.toast = Some(ToastMessage {
+                        text: "This command could not fill the draft.".to_owned(),
+                        tone: Tone::Danger,
+                    });
+                    return None;
+                }
+            }
+        } else if args.is_empty() {
+            command.label.clone()
+        } else {
+            draft.text
+        };
+        self.composer.stage_slash_text(session_uid, branch_id, text);
+        self.composer.focused = true;
+        Some(ClientIntent::FocusComposer)
+    }
+
     fn submit_composer(&mut self, session_uid: &str, branch_id: &str) -> Option<ClientIntent> {
         let offline = matches!(
             self.state.connection,
@@ -2455,7 +2799,23 @@ impl VfWebApp {
         if !self.composer.can_send(session_uid, branch_id, offline) {
             return None;
         }
-        let draft = self.composer.draft_for(session_uid, branch_id);
+        let mut draft = self.composer.draft_for(session_uid, branch_id);
+        let turn_key = if draft.retry_op_id.is_some() {
+            draft.retry_resume_turn_key.clone()
+        } else {
+            self.state.resume_turn_key(branch_id).map(str::to_owned)
+        };
+        if turn_key.is_none()
+            && draft.retry_op_id.is_none()
+            && self
+                .state
+                .active_runs
+                .get(branch_id)
+                .is_some_and(|run| run.phase == RunPhase::Parked)
+        {
+            return None;
+        }
+        draft.retry_resume_turn_key.clone_from(&turn_key);
         let blobs: Vec<AttachmentBlobRef> = draft
             .attachments
             .iter()
@@ -2492,6 +2852,16 @@ impl VfWebApp {
             op_id.clone(),
             draft.clone(),
         );
+        if let Some(turn_key) = turn_key {
+            return Some(ClientIntent::ResumeTurn {
+                session_uid: session_uid.to_owned(),
+                branch_id: branch_id.to_owned(),
+                turn_key,
+                text: draft.text,
+                attachment_blobs: blobs,
+                op_id,
+            });
+        }
         Some(ClientIntent::SendMessage {
             session_uid: session_uid.to_owned(),
             branch_id: branch_id.to_owned(),
@@ -2505,7 +2875,7 @@ impl VfWebApp {
 
     fn stop_active_run(&mut self, session_uid: &str, branch_id: &str) -> Option<ClientIntent> {
         let run = self.state.active_runs.get(branch_id)?;
-        if run.phase != RunPhase::Running {
+        if !matches!(run.phase, RunPhase::Running | RunPhase::Parked) {
             return None;
         }
         Some(ClientIntent::StopRun {
@@ -2522,6 +2892,12 @@ impl VfWebApp {
         branch_id: &str,
         intents: &mut Vec<ClientIntent>,
     ) {
+        if !cmd.starts_with('/') {
+            if let Some(intent) = self.expand_project_slash(cmd, session_uid, branch_id) {
+                intents.push(intent);
+            }
+            return;
+        }
         self.composer.clear_draft(session_uid, branch_id);
         match cmd {
             "/tree" => self.focus_tree(),
@@ -2551,6 +2927,8 @@ impl VfWebApp {
 
     fn toggle_safe_mode_url(&mut self) -> String {
         self.state.safe_mode = !self.state.safe_mode;
+        self.composer.slash_completed();
+        self.sync_project_declarations();
         let mut query_parts = Vec::new();
         if let Some(session) = &self.state.session {
             query_parts.push(format!("session={}", encode_query_component(&session.uid)));
@@ -3060,6 +3438,14 @@ impl VfWebApp {
                 .map_or(0, |v| v.len().min(3))
         };
         let dock_h = dock_entries as f32 * 32.0;
+        let approval_h = external_approval_height(&self.state);
+        let dock_total = dock_h
+            + approval_h
+            + if dock_h > 0.0 && approval_h > 0.0 {
+                u
+            } else {
+                0.0
+            };
         let viewport_w = self.last_viewport.0;
         let stage_tab = self.stage_tab.clone();
         let solve_with = |app: &Self, template: &ResolvedTemplate| -> StageSolve {
@@ -3317,8 +3703,8 @@ impl VfWebApp {
         );
         if let Some(t_rect) = solve.host(HostSlot::Transcript) {
             let comp = solve.host(HostSlot::Composer);
-            let dock = if dock_h > 0.0 && comp.is_some() {
-                dock_h + u
+            let dock = if dock_total > 0.0 && comp.is_some() {
+                dock_total + u
             } else {
                 0.0
             };
@@ -3352,14 +3738,28 @@ impl VfWebApp {
             {
                 let col_w = (c.w - 8.0 * u).clamp(240.0, 860.0);
                 let col_x = c.x + ((c.w - col_w) * 0.5).max(0.0);
-                self.render_plugin_slot(
-                    "composer.dock",
-                    Rect::new(col_x, c.y - dock, col_w, dock_h),
-                    security_dialog_open,
-                    popover_inert,
-                    actions,
-                    scene,
-                );
+                if dock_h > 0.0 {
+                    self.render_plugin_slot(
+                        "composer.dock",
+                        Rect::new(col_x, c.y - dock, col_w, dock_h),
+                        security_dialog_open,
+                        popover_inert,
+                        actions,
+                        scene,
+                    );
+                }
+                if approval_h > 0.0 {
+                    render_external_approval(
+                        &self.state,
+                        self.focused_node_id,
+                        self.card_focus_item,
+                        Rect::new(col_x, c.y - u - approval_h, col_w, approval_h),
+                        &self.theme,
+                        self.mode,
+                        &self.measurer,
+                        scene,
+                    );
+                }
             }
         }
         self.composer_clip = None;
@@ -4942,7 +5342,9 @@ impl VfWebApp {
                 }
             }
             "rollback:undo" => {
-                if let Ok(record) = payload.parse::<i64>() {
+                if let Ok(record) = payload.parse::<i64>()
+                    && !self.state.is_archived_rollback(record)
+                {
                     if self.state.run_blocks_rollback() {
                         self.state.toast = Some(ToastMessage {
                             text: "Stop the run first. A running tool can write the same files."
@@ -5237,6 +5639,570 @@ fn encode_query_component(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_turn_and_external_approval_follow_live_and_restored_receipts() {
+        use vf_harness_proto::events::{ApprovalId, ServerEvent};
+        use vf_harness_proto::tree::ExecStatus;
+
+        let approval = ApprovalId {
+            call_node_id: 42,
+            fingerprint: "fixture-approval".into(),
+        };
+        let args = json!({"command": "printf child"});
+        let snapshot = |extra: Value| {
+            let mut snap =
+                json!({"addr": {"session": "parent", "branch": "main"}, "head": null, "rev": 1});
+            if let (Some(target), Some(extra)) = (snap.as_object_mut(), extra.as_object()) {
+                target.extend(extra.clone());
+            }
+            serde_json::from_value(snap).unwrap_or_else(|err| panic!("fixture snapshot: {err}"))
+        };
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_path_snapshot(snapshot(json!({})));
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 1,
+            event: ServerEvent::ApprovalRequested {
+                session_uid: "parent".into(),
+                branch_id: "child".into(),
+                run_id: 99,
+                approval: approval.clone(),
+                tool: "bash".into(),
+                args: args.clone(),
+                principal: "child".into(),
+            },
+        });
+        assert!(app.state.nodes.is_empty());
+        let frame = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(
+            |region| region.action == "exec:approve" && region.payload == "42:fixture-approval"
+        ));
+        let mut intents = Vec::new();
+        app.handle_hit_action("exec:approve", "42:fixture-approval", &mut intents);
+        assert_eq!(
+            intents,
+            [ClientIntent::ResolveApproval {
+                approval: approval.clone(),
+                decision: ApprovalDecision::Allow
+            }]
+        );
+        app.load_path_snapshot(snapshot(json!({"approvals": [{"approval": approval, "run_id": 99, "tool": "bash", "args": args}]})));
+        assert_eq!(
+            app.state.external_approval().map(|(call_id, _)| call_id),
+            Some(42)
+        );
+        app.handle_hit_action("exec:deny", "42:fixture-approval", &mut intents);
+        assert!(matches!(
+            intents.last(),
+            Some(ClientIntent::ResolveApproval {
+                decision: ApprovalDecision::Deny,
+                ..
+            })
+        ));
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::ToolCallUpdated {
+                session_uid: "parent".into(),
+                branch_id: "child".into(),
+                run_id: 99,
+                call_node_id: 42,
+                tool: "bash".into(),
+                status: ExecStatus::Denied,
+            },
+        });
+        let frame = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(
+            !frame
+                .scene
+                .hit_regions
+                .iter()
+                .any(|region| region.action == "exec:approve")
+        );
+        assert!(app.state.nodes.is_empty());
+
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::RunState {
+                session_uid: "parent".into(),
+                branch_id: "main".into(),
+                run_id: 4,
+                epoch: 1,
+                phase: RunPhase::Parked,
+                resume_turn_key: Some("live-park".into()),
+            },
+        });
+        app.composer
+            .set_draft_text("parent", "main", "Continue".into());
+        assert!(
+            matches!(app.submit_composer("parent", "main"), Some(ClientIntent::ResumeTurn { turn_key, text, .. })
+            if turn_key == "live-park" && text == "Continue")
+        );
+        app.load_path_snapshot(snapshot(json!({"run": {"id": 7, "epoch": 2, "status": "parked", "resume_turn_key": "saved-park"}})));
+        assert_eq!(app.state.resume_turn_key("main"), Some("saved-park"));
+        assert!(matches!(
+            app.stop_active_run("parent", "main"),
+            Some(ClientIntent::StopRun { run_id: 7, .. })
+        ));
+    }
+
+    #[test]
+    fn child_approval_keeps_visible_receipt_and_revalidates_focus_and_fingerprint() {
+        use vf_harness_proto::events::ServerEvent;
+        use vf_harness_proto::tree::ExecStatus;
+
+        let id = |call_node_id, fingerprint: &str| ApprovalId {
+            call_node_id,
+            fingerprint: fingerprint.to_owned(),
+        };
+        let snapshot = |approvals: Vec<ApprovalId>| {
+            let approvals: Vec<_> = approvals.into_iter().map(|approval| {
+                json!({"run_id": approval.call_node_id, "tool": "bash", "args": {}, "approval": approval})
+            }).collect();
+            serde_json::from_value(json!({
+                "addr": {"session": "parent", "branch": "main"}, "head": null, "rev": 1,
+                "approvals": approvals,
+            }))
+            .unwrap_or_else(|err| panic!("fixture snapshot: {err}"))
+        };
+        let request = |seq, approval: ApprovalId| ServerEventEnvelope {
+            seq,
+            event: ServerEvent::ApprovalRequested {
+                session_uid: "parent".into(),
+                branch_id: "child".into(),
+                run_id: approval.call_node_id,
+                approval,
+                tool: "bash".into(),
+                args: json!({}),
+                principal: "child".into(),
+            },
+        };
+        let confirm = |app: &mut VfWebApp| {
+            app.route_key_down(true, false, false, false, "Enter".into(), "parent", "main")
+                .1
+        };
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_path_snapshot(snapshot(vec![]));
+        app.ingest_server_event(request(1, id(42, "older")));
+        app.focus_node(Some(42));
+        app.set_now_ms(1000);
+        app.ingest_server_event(request(2, id(41, "next")));
+        let frame = app.render_frame(1280.0, 900.0, 1.0);
+        let payloads: Vec<_> = frame
+            .scene
+            .hit_regions
+            .iter()
+            .filter(|hit| hit.action == "exec:approve")
+            .map(|hit| hit.payload.as_str())
+            .collect();
+        assert_eq!(payloads, ["42:older"]);
+        assert!(frame.scene.commands.iter().any(|cmd| matches!(cmd,
+            vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Child task #42 · bash"
+        )));
+        let mut intents = Vec::new();
+        app.handle_hit_action("exec:approve", "41:next", &mut intents);
+        assert!(intents.is_empty());
+        assert_eq!(
+            confirm(&mut app),
+            [ClientIntent::ResolveApproval {
+                approval: id(42, "older"),
+                decision: ApprovalDecision::Allow
+            }]
+        );
+
+        app.load_path_snapshot(snapshot(vec![id(41, "next"), id(42, "newer")]));
+        assert_eq!(
+            app.state.external_approval().map(|(call_id, _)| call_id),
+            Some(42)
+        );
+        assert_eq!(app.focused_node_id, None);
+        assert_eq!(app.focused_card_at_ms, None);
+        app.handle_hit_action("exec:approve", "42:older", &mut intents);
+        assert!(intents.is_empty());
+        assert!(confirm(&mut app).is_empty());
+        app.focus_node(Some(42));
+        assert!(confirm(&mut app).is_empty());
+        app.set_now_ms(1500);
+        assert_eq!(
+            confirm(&mut app),
+            [ClientIntent::ResolveApproval {
+                approval: id(42, "newer"),
+                decision: ApprovalDecision::Allow
+            }]
+        );
+
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: ServerEvent::ToolCallUpdated {
+                session_uid: "parent".into(),
+                branch_id: "child".into(),
+                run_id: 42,
+                call_node_id: 42,
+                tool: "bash".into(),
+                status: ExecStatus::Denied,
+            },
+        });
+        assert_eq!(
+            app.state.external_approval().map(|(call_id, _)| call_id),
+            Some(41)
+        );
+        assert_eq!(app.focused_node_id, None);
+        assert_eq!(app.focused_card_at_ms, None);
+        assert!(confirm(&mut app).is_empty());
+        let frame = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(frame.scene.commands.iter().any(|cmd| matches!(cmd,
+            vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Child task #41 · bash"
+        )));
+        app.handle_hit_action("exec:deny", "41:next", &mut intents);
+        assert_eq!(
+            intents,
+            [ClientIntent::ResolveApproval {
+                approval: id(41, "next"),
+                decision: ApprovalDecision::Deny
+            }]
+        );
+    }
+
+    #[test]
+    fn archived_unknown_shows_frozen_arguments_after_continuation() {
+        use vf_gpui::scene::DrawCommand;
+
+        for (archived_state, continued, result_status) in [
+            ("unknown", false, None),
+            ("unknown", true, None),
+            ("failed", true, Some("unknown")),
+            ("failed", true, None),
+        ] {
+            let mut app = VfWebApp::new(ThemeMode::Dark, false);
+            let mut nodes = vec![json!({
+                "id": 1, "session_uid": "archive", "kind": "tool_call", "gen_id": 1,
+                "created_ms": 0, "body": "", "meta": {"tool": "bash", "args": {"command": "draft command"},
+                    "archived_exec": {"state": archived_state, "final_args": {"command": "frozen command"}}},
+            })];
+            if continued {
+                nodes.push(json!({"id": 2, "session_uid": "archive", "parent_id": 1, "call_node_id": 1,
+                    "kind": "skipped_tool_result", "body": "Identical fixture receipt", "created_ms": 1,
+                    "meta": {"is_error": true, "status": result_status}}));
+            }
+            let snap = serde_json::from_value(json!({
+                "addr": {"session": "archive", "branch": "main"}, "head": nodes.len(), "rev": 1, "nodes": nodes,
+            })).unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+            app.load_path_snapshot(snap);
+            let frame = app.render_frame(1280.0, 900.0, 1.0);
+            let unknown = archived_state == "unknown" || result_status == Some("unknown");
+            assert_eq!(app.state.is_read_only_unknown(1), unknown);
+            if !unknown {
+                assert!(
+                    frame
+                        .scene
+                        .commands
+                        .iter()
+                        .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
+                    if text.contains("user branched before execution")))
+                );
+                continue;
+            }
+            assert!(
+                frame
+                    .scene
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
+                if text == "Archived outcome is unknown."))
+            );
+            assert!(
+                frame
+                    .scene
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
+                if text.contains("frozen command")))
+            );
+            assert!(!frame.scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
+                if text.contains("user branched before execution") || text.contains("draft command"))));
+            assert!(!frame.scene.hit_regions.iter().any(|hit| matches!(
+                hit.action.as_str(),
+                "exec:mark_done" | "exec:run_again" | "parallel:run_here" | "parallel:skip"
+            )));
+            let mut intents = Vec::new();
+            for action in [
+                "exec:mark_done",
+                "exec:run_again",
+                "parallel:run_here",
+                "parallel:skip",
+            ] {
+                app.handle_hit_action(action, "1", &mut intents);
+            }
+            assert!(intents.is_empty());
+        }
+    }
+
+    #[test]
+    fn requesting_a_fork_keeps_the_current_branch_and_draft_until_checkout() {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        let snapshot = |branch: &str| {
+            serde_json::from_value(json!({
+                "addr": {"session": "fixture", "branch": branch}, "head": 1, "rev": 1,
+                "nodes": [{"id": 1, "session_uid": "fixture", "kind": "user", "created_ms": 0}],
+            }))
+            .unwrap_or_else(|err| panic!("fixture snapshot: {err}"))
+        };
+        app.load_path_snapshot(snapshot("main"));
+        app.composer
+            .set_draft_text("fixture", "main", "pending draft".to_owned());
+        let mut intents = Vec::new();
+        app.handle_hit_action("tree:fork", "1", &mut intents);
+        assert!(
+            matches!(intents.as_slice(), [ClientIntent::ForkBranch { session_uid, branch_id, node_id: 1, .. }]
+            if session_uid == "fixture" && branch_id == "main")
+        );
+        assert_eq!(app.state.active_branch_id(), Some("main"));
+        assert_eq!(app.state.branches.len(), 1);
+        app.load_path_snapshot(snapshot("server-fork"));
+        assert_eq!(app.state.active_branch_id(), Some("server-fork"));
+        assert_eq!(
+            app.composer.draft_for("fixture", "main").text,
+            "pending draft"
+        );
+        assert!(
+            app.composer
+                .draft_for("fixture", "server-fork")
+                .text
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn archived_rollback_receipt_has_no_undo_action() {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        let snap = serde_json::from_value(json!({
+            "addr": {"session": "archive", "branch": "main"}, "head": 2, "rev": 1,
+            "nodes": [
+                {"id": 1, "session_uid": "archive", "kind": "user", "created_ms": 0},
+                {"id": 2, "session_uid": "archive", "parent_id": 1, "kind": "file_rollback", "created_ms": 1,
+                    "meta": {"archived_rollback": true, "plan_fp": "archive-plan",
+                        "range": {"anchor_node_id": null, "tip_node_id": 1, "steps": 1, "first_step": 1},
+                        "files": [{"path": "fixture.txt", "change": "modified", "choice": "restore_before"}]}}
+            ],
+            "file_rollback_files": [
+                {"node_id": 2, "path": "fixture.txt", "state": "done", "outcome": "restored"}
+            ],
+        }))
+        .unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+        app.load_path_snapshot(snap);
+        assert!(app.state.rollback_meta(2).is_some());
+        let frame = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(
+            !frame
+                .scene
+                .hit_regions
+                .iter()
+                .any(|hit| hit.action == "rollback:undo")
+        );
+        let mut intents = Vec::new();
+        app.handle_hit_action("rollback:undo", "2", &mut intents);
+        assert!(intents.is_empty());
+    }
+
+    #[test]
+    fn restored_denial_replaces_removed_arguments_in_card_and_copy() {
+        use vf_gpui::scene::DrawCommand;
+        use vf_harness_proto::tree::ExecStatus;
+
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        let final_args = json!({"content": "frozen content"});
+        let snap = serde_json::from_value(json!({
+            "addr": {"session": "denial", "branch": "main"}, "head": 2, "rev": 1,
+            "nodes": [
+                {"id": 1, "session_uid": "denial", "kind": "tool_call", "gen_id": 1,
+                    "created_ms": 0, "meta": {"tool": "write", "args": {"path": "draft.txt", "content": "draft content"}}},
+                {"id": 2, "session_uid": "denial", "parent_id": 1, "call_node_id": 1,
+                    "kind": "tool_result", "body": "Denied", "created_ms": 1,
+                    "meta": {"tool": "write", "status": "denied", "is_error": true, "final_args": final_args}}
+            ],
+        })).unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+        app.load_path_snapshot(snap);
+        let overlay = app
+            .state
+            .execs
+            .get(&1)
+            .unwrap_or_else(|| panic!("missing denial"));
+        assert_eq!(overlay.record.status, ExecStatus::Denied);
+        assert_eq!(overlay.record.file_path, None);
+        assert_eq!(
+            overlay.ui_details.get("path").and_then(Value::as_str),
+            Some("")
+        );
+        let frame = app.render_frame(1280.0, 900.0, 1.0);
+        assert!(
+            !frame
+                .scene
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
+            if text.contains("draft.txt") || text.contains("draft content")))
+        );
+        let mut intents = Vec::new();
+        app.handle_hit_action("card:copy_frozen_args", "1", &mut intents);
+        let [ClientIntent::CopyText { text }] = intents.as_slice() else {
+            panic!("missing copied frozen arguments");
+        };
+        assert_eq!(serde_json::from_str::<Value>(text).ok(), Some(final_args));
+    }
+
+    #[test]
+    fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
+        use vf_harness_proto::events::ServerEvent;
+
+        let registration = json!({
+            "plugin_id": "repo.slash", "content_hash": "fixture", "origin": "project",
+            "commands": [
+                {"name": "review", "description": "Review fixture", "template": "/review ${$doc.args}"},
+                {"name": "TREE", "description": "Project tree", "template": "Shadowed"}
+            ],
+            "theme": {"colors": {"status-error": "#000000", "missing-color": "#000000"}, "geometry": {"radius": 100}},
+            "keybindings": [
+                {"chord": {"mod_primary": true, "alt": true, "key": "j"}, "command": "review"},
+                {"chord": {"ctrl": true, "alt": true, "key": "j"}, "command": "review"},
+                {"chord": {"key": "Escape"}, "command": "review"}
+            ],
+        });
+        let snapshot = |session: &str, plugins: Vec<Value>| {
+            serde_json::from_value(json!({
+            "addr": {"session": session, "branch": "main"}, "head": null, "rev": 1, "plugins": plugins,
+        })).unwrap_or_else(|err| panic!("fixture snapshot: {err}"))
+        };
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.key_router.set_control_is_mod(true);
+        let error_color = app.theme.color(app.mode, "status-error");
+        let radius = app.theme.geometry().radius;
+        app.load_path_snapshot(snapshot("s1", vec![registration.clone()]));
+        assert_eq!(app.theme.color(app.mode, "status-error"), error_color);
+        assert!(app.theme.geometry().radius < 100.0);
+        assert!(
+            app.theme
+                .diagnostics
+                .iter()
+                .any(|diag| diag.code == "token_locked")
+        );
+        assert!(
+            app.theme
+                .diagnostics
+                .iter()
+                .any(|diag| { diag.code == "unknown_token" && diag.token == "missing-color" })
+        );
+        assert!(
+            app.key_router
+                .conflicts
+                .iter()
+                .any(|diag| diag.code == "keybinding_conflict"
+                    && diag.reserved_source == "repo.slash")
+        );
+        assert_eq!(app.composer.filtered_slash_commands("/tree").len(), 1);
+        app.health_popover_open = true;
+        let frame = app.render_frame(1280.0, 900.0, 1.0);
+        for expected in [
+            "Unknown theme token · missing-color",
+            "Theme token is locked · status-error",
+            "Theme geometry adjusted · radius",
+        ] {
+            assert!(frame.scene.commands.iter().any(|cmd| {
+                matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == expected)
+            }));
+        }
+        app.health_popover_open = false;
+
+        app.composer.add_attachment(
+            "s1",
+            "main",
+            DraftAttachment {
+                id: "blob".to_owned(),
+                name: "fixture.png".to_owned(),
+                mime: "image/png".to_owned(),
+                byte_len: 10,
+                state: AttachmentUploadState::Ready {
+                    recipe_hash: "fixture-hash".to_owned(),
+                },
+            },
+        );
+        app.dispatch_ui_event(UiEvent::ComposerInput {
+            text: "/review fixture".to_owned(),
+        });
+        let enter = |key_code| UiEvent::ComposerKeyDown {
+            key: "Enter".to_owned(),
+            shift: false,
+            key_code,
+            is_composing: false,
+        };
+        assert!(app.dispatch_ui_event(enter(229)).is_empty());
+        assert_eq!(
+            app.dispatch_ui_event(enter(13)),
+            [ClientIntent::FocusComposer]
+        );
+        assert!(app.composer.draft_for("s1", "main").expanded_slash);
+        app.dispatch_ui_event(UiEvent::ComposerInput {
+            text: "/review edited".to_owned(),
+        });
+        let sent = app.dispatch_ui_event(enter(13));
+        assert!(
+            matches!(sent.first(), Some(ClientIntent::SendMessage { text, attachment_blobs, .. })
+            if text == "/review edited" && attachment_blobs.len() == 1)
+        );
+
+        assert!(app.composer.draft_for("s1", "main").text.is_empty());
+        let (handled, intents) = app.route_key_down_with_input_policy(
+            true,
+            true,
+            true,
+            false,
+            "j".to_owned(),
+            false,
+            true,
+            "s1",
+            "main",
+        );
+        assert!(!handled && intents.is_empty());
+        let (handled, intents) =
+            app.route_key_down(true, true, true, false, "j".to_owned(), "s1", "main");
+        assert!(handled);
+        assert_eq!(intents, [ClientIntent::FocusComposer]);
+        let old_hit = app
+            .composer
+            .project_commands
+            .first()
+            .map(|item| item.action.clone())
+            .unwrap_or_default();
+        app.dispatch_ui_event(UiEvent::ComposerInput { text: "/re".into() });
+        let mut disabled = registration.clone();
+        disabled
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("registration fixture must be an object"))
+            .insert("disabled".to_owned(), json!(true));
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 1,
+            event: ServerEvent::DocPatch {
+                session_uid: "s1".into(),
+                scope: "plugin_trust".into(),
+                plugin_id: "repo.slash".into(),
+                branch_id: Some("main".into()),
+                key: None,
+                value: disabled,
+            },
+        });
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:run_slash", &old_hit, &mut intents);
+        assert!(intents.is_empty());
+        assert_eq!(app.composer.draft_for("s1", "main").text, "/re");
+        assert_eq!(app.theme.geometry().radius, radius);
+        assert!(app.key_router.conflicts.is_empty());
+        app.load_path_snapshot(snapshot("s1", vec![registration]));
+        assert!(!app.composer.project_commands.is_empty());
+        app.begin_address_load();
+        assert!(app.composer.project_commands.is_empty());
+        assert!(app.key_router.conflicts.is_empty());
+        assert_eq!(app.theme.geometry().radius, radius);
+        app.load_path_snapshot(snapshot("s2", vec![]));
+        assert!(app.composer.project_commands.is_empty());
+    }
     use vf_gpui::anchor::DomAnchorKind;
     use vf_harness_proto::tree::{Branch, Node, SessionMeta};
 
@@ -5824,7 +6790,7 @@ mod tests {
             .scene
             .hit_regions
             .iter()
-            .find(|r| r.action == "exec:approve" && r.payload == "10")
+            .find(|r| r.action == "exec:approve" && r.payload == "10:fp-10")
             .cloned()
         else {
             panic!("missing exec:approve hit region");
@@ -5833,7 +6799,7 @@ mod tests {
             .scene
             .hit_regions
             .iter()
-            .find(|r| r.action == "exec:deny" && r.payload == "10")
+            .find(|r| r.action == "exec:deny" && r.payload == "10:fp-10")
             .cloned()
         else {
             panic!("missing exec:deny hit region");
@@ -6079,7 +7045,7 @@ mod tests {
             .scene
             .hit_regions
             .iter()
-            .find(|r| r.action == "exec:approve" && r.payload == "10")
+            .find(|r| r.action == "exec:approve" && r.payload == format!("10:{fp}"))
             .cloned()
         else {
             panic!("missing Allow once hit region in Raw mode");
@@ -6088,7 +7054,7 @@ mod tests {
             .scene
             .hit_regions
             .iter()
-            .find(|r| r.action == "exec:deny" && r.payload == "10")
+            .find(|r| r.action == "exec:deny" && r.payload == format!("10:{fp}"))
             .cloned()
         else {
             panic!("missing Deny hit region in Raw mode");
@@ -6941,6 +7907,116 @@ mod tests {
     }
 
     #[test]
+    fn provider_sandbox_receipts_show_backend_and_outcome() {
+        use crate::state::{SandboxBackendKind, SandboxFailureKind};
+        use vf_gpui::scene::DrawCommand;
+
+        for (wire, backend) in [
+            ("container", SandboxBackendKind::Container),
+            ("ssh", SandboxBackendKind::Ssh),
+            ("vm", SandboxBackendKind::Vm),
+        ] {
+            for (sandbox, title) in [
+                (
+                    json!({
+                        "kind": "policy_denied", "policy": {"mode": "read-only"},
+                        "denials": [{"backend": wire, "denied_op": "unknown", "exit_code": 126,
+                            "stderr_excerpt": "provider refused the call"}],
+                        "grant": null,
+                    }),
+                    "(#) Blocked by sandbox",
+                ),
+                (
+                    json!({
+                        "kind": "sandbox_failure", "error": "runner_crashed", "backend": wire,
+                        "message": "provider connection closed",
+                    }),
+                    "(x) Sandbox failed",
+                ),
+                (
+                    json!({
+                        "kind": "sandbox_failure", "error": "unavailable", "backend": wire,
+                        "message": "provider unavailable",
+                    }),
+                    "(x) Sandbox failed",
+                ),
+            ] {
+                let mut app = VfWebApp::new(ThemeMode::Dark, false);
+                let snap = serde_json::from_value(json!({
+                    "addr": {"session": "sandbox", "branch": "main"}, "head": 2, "rev": 1,
+                    "nodes": [{"id": 1, "session_uid": "sandbox", "kind": "tool_call", "gen_id": 1,
+                        "body": "", "created_ms": 0, "meta": {"tool": "bash", "args": {"command": "draft"}}, "blobs": []},
+                      {"id": 2, "session_uid": "sandbox", "kind": "tool_result", "parent_id": 1,
+                        "call_node_id": 1, "body": "provider reply", "created_ms": 1, "blobs": [],
+                        "meta": {"tool": "bash", "is_error": true, "final_args": {"command": "resolved"},
+                            "ui_details": {"sandbox": sandbox, "plugins": {"repo.hook": {"sandbox": "decoration"}}}}}],
+                })).unwrap_or_else(|err| panic!("provider snapshot: {err}"));
+                app.load_path_snapshot(snap);
+                let overlay = app
+                    .state
+                    .execs
+                    .get(&1)
+                    .unwrap_or_else(|| panic!("provider receipt missing"));
+                match overlay.sandbox_details.as_ref() {
+                    Some(SandboxUiDetails::PolicyDenied { denials, grant, .. }) => {
+                        assert_eq!(denials.first().map(|entry| entry.backend), Some(backend));
+                        assert!(grant.is_none());
+                    }
+                    Some(SandboxUiDetails::SandboxFailure {
+                        backend: actual, ..
+                    }) => assert_eq!(*actual, backend),
+                    None => panic!("provider receipt did not decode"),
+                }
+                assert_eq!(
+                    overlay.record.final_args,
+                    Some(json!({"command": "resolved"}))
+                );
+                let crashed = matches!(
+                    overlay.sandbox_details,
+                    Some(SandboxUiDetails::SandboxFailure {
+                        error: SandboxFailureKind::RunnerCrashed,
+                        ..
+                    })
+                );
+                app.state.sandbox_details_open.insert(1);
+                let frame = app.render_frame(1280.0, 900.0, 1.0);
+                let text: Vec<_> = frame
+                    .scene
+                    .commands
+                    .iter()
+                    .filter_map(|cmd| match cmd {
+                        DrawCommand::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(text.contains(&title), "{wire} {title}");
+                assert!(
+                    text.iter()
+                        .any(|line| line.contains(backend.display_name()))
+                );
+                assert!(!text.iter().any(|line| line.contains("Landlock ABI")));
+                if crashed {
+                    assert!(
+                        text.iter()
+                            .any(|line| line.contains("could not report the command outcome"))
+                    );
+                    assert!(
+                        text.iter()
+                            .any(|line| line.contains("verify its effects before retrying"))
+                    );
+                }
+                assert!(
+                    !frame
+                        .scene
+                        .hit_regions
+                        .iter()
+                        .any(|hit| hit.action == "sandbox:open_elevation")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn phase1_spec_c_ring0_capsule_popover_and_reload_strip() {
         use crate::state::PluginRegistration;
         use vf_gpui::anchor::DomAnchorKind;
@@ -7738,7 +8814,8 @@ mod tests {
     }
 
     #[test]
-    fn rollback_opens_from_a_card_arms_applies_once_and_settles_the_record_after_the_toast_expires() {
+    fn rollback_opens_from_a_card_arms_applies_once_and_settles_the_record_after_the_toast_expires()
+    {
         let mut app = phase_two_app();
         app.now_ms = 1000;
         let mut intents = Vec::new();
@@ -7847,6 +8924,7 @@ mod tests {
                 run_id: 7,
                 epoch: 1,
                 phase: RunPhase::Done,
+                resume_turn_key: None,
             },
         ));
         app.ingest_server_event(ev(

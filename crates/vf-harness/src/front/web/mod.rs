@@ -1,8 +1,9 @@
 //! Thin HTTP front end: POST commands, Server-Sent Events, blobs and the zero-Wasm recovery page.
-//! It keeps no state. Everything it shows comes from the kernel. A loopback listener is open to
+//! It owns short-lived browser tickets. A loopback listener is open to
 //! local clients. Any other listener requires a bearer token on every route.
 
 mod assets;
+mod plugin_data;
 mod recovery;
 mod surface;
 
@@ -42,6 +43,7 @@ struct AppState {
     kernel: SessionKernel,
     started: Instant,
     web_dir: Option<PathBuf>,
+    data_tickets: plugin_data::Tickets,
     recovery_nonces: std::sync::Arc<std::sync::Mutex<recovery::Nonces>>,
 }
 
@@ -256,6 +258,7 @@ pub fn router_with_web_dir(kernel: SessionKernel, web_dir: Option<PathBuf>) -> R
         started: Instant::now(),
         web_dir,
         recovery_nonces: Default::default(),
+        data_tickets: Default::default(),
     };
     let mut app = Router::new()
         .route("/recovery", get(recovery::page))
@@ -267,6 +270,7 @@ pub fn router_with_web_dir(kernel: SessionKernel, web_dir: Option<PathBuf>) -> R
             post(recovery::disable_plugins),
         )
         .merge(surface::routes())
+        .merge(plugin_data::routes())
         .route(
             "/v1/sessions/{session}/branches/{branch}/rollback/preflight",
             get(rollback_preflight),

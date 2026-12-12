@@ -7,8 +7,8 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,15 +16,24 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
-use vf_harness_proto::ext::{PluginCapabilities, RpcId, RpcRequest, RpcResponse, SandboxMode};
+use vf_harness_proto::ext::{
+    PluginCapabilities, PluginRunner, RpcId, RpcRequest, RpcResponse, SandboxMode,
+};
 use vf_harness_proto::tree::ExecClass;
 
-use crate::sandbox::{SandboxKind, SandboxPolicy, default_backend};
+use crate::sandbox::{
+    PROVIDER_RUNNER_FAILURE_CODE, SandboxBackend, SandboxKind, SandboxPolicy, prepare_command,
+};
 
-use super::manifest::is_guard_point;
-use super::reload::PluginGate;
+use super::decl::Rules;
+use super::hooks::{HookFailure, HookPoint, LifecycleHook};
+use super::loop_driver::{Directive, DriverInput, LoopDriver};
+use super::manifest::{Manifest, is_guard_point};
+use super::reload::{PluginGate, SpawnFailure};
+use super::state::{StatePatch, StateSnapshot};
 use super::{
-    BoxFuture, GuardInput, Tool, ToolCtx, ToolDecision, ToolGuard, ToolOutput, ToolSpec, Verdict,
+    BoxFuture, GuardInput, Principal, Tool, ToolCtx, ToolDecision, ToolGuard, ToolOutput, ToolSpec,
+    Verdict,
 };
 
 pub(crate) const MAX_FRAME: usize = 256 * 1024;
@@ -42,6 +51,7 @@ pub(crate) struct Process {
     policy: SandboxPolicy,
     probe_policy: SandboxPolicy,
     timeout: Duration,
+    backend: Arc<dyn SandboxBackend>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +86,8 @@ struct ToolReply {
     content: String,
     #[serde(default)]
     is_error: bool,
+    #[serde(default)]
+    state_patch: StatePatch,
 }
 
 #[derive(Deserialize)]
@@ -86,35 +98,42 @@ struct GuardReply {
     reason: String,
 }
 
+/// Resolves the command tool's write ceiling for execution and permission display.
+pub(crate) fn process_tool_policy(
+    core_policy: &SandboxPolicy,
+    workspace: &Path,
+    manifest: &Manifest,
+) -> io::Result<SandboxPolicy> {
+    let absolute_path = |path: &Path| {
+        path.canonicalize()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| io::Error::other("sandbox workspace path must be UTF-8"))
+    };
+    let ceiling = match (&manifest.runner, manifest.capabilities.sandbox) {
+        (PluginRunner::Command { .. }, Some(SandboxMode::WorkspaceWrite)) => {
+            SandboxPolicy::workspace_write(absolute_path(workspace)?)
+        }
+        _ => SandboxPolicy::read_only(),
+    };
+    let mut core_policy = core_policy.clone();
+    if core_policy.mode == SandboxMode::WorkspaceWrite
+        && let Some(root) = &core_policy.workspace_root
+    {
+        core_policy.workspace_root = Some(absolute_path(Path::new(root))?);
+    }
+    Ok(core_policy.tighten(&ceiling))
+}
+
 impl Process {
     pub(crate) fn new(
         entry: &[u8],
         launcher: Launcher<'_>,
         gate: Arc<PluginGate>,
-        core_policy: &SandboxPolicy,
-        requested_mode: Option<SandboxMode>,
+        policy: SandboxPolicy,
         timeout: Duration,
+        backend: Arc<dyn SandboxBackend>,
     ) -> io::Result<Self> {
-        let workspace = gate
-            .workspace
-            .to_str()
-            .ok_or_else(|| io::Error::other("workspace path must be UTF-8"))?;
-        let ceiling = match (&launcher, requested_mode) {
-            (Launcher::Command(_), Some(SandboxMode::WorkspaceWrite)) => {
-                SandboxPolicy::workspace_write(workspace)
-            }
-            _ => SandboxPolicy::read_only(),
-        };
-        let mut core_policy = core_policy.clone();
-        if core_policy.mode == SandboxMode::WorkspaceWrite {
-            core_policy.workspace_root = Some(match core_policy.workspace_root {
-                Some(root) => std::fs::canonicalize(root)?
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| io::Error::other("sandbox workspace path must be UTF-8"))?,
-                None => workspace.to_owned(),
-            });
-        }
         let (staged, program, args) = match launcher {
             Launcher::Command(args) => {
                 let staged = StagedEntry::new(entry, "entry", 0o500)?;
@@ -144,9 +163,10 @@ impl Process {
             args,
             _staged: staged,
             gate,
-            policy: core_policy.tighten(&ceiling),
-            probe_policy: core_policy.tighten(&SandboxPolicy::read_only()),
+            probe_policy: policy.tighten(&SandboxPolicy::read_only()),
+            policy,
             timeout,
+            backend,
         })
     }
 
@@ -166,7 +186,8 @@ impl Process {
         tool: &str,
         input: Value,
         probe: bool,
-    ) -> Result<String, String> {
+        state: Option<&StateSnapshot>,
+    ) -> Result<(String, StatePatch), String> {
         let policy = if probe {
             &self.probe_policy
         } else {
@@ -175,11 +196,16 @@ impl Process {
         let outcome = self
             .rpc(
                 "tool.invoke",
-                json!({ "name": tool, "input": input }),
+                with_state(json!({ "name": tool, "input": input }), state),
                 policy,
             )
             .await
             .and_then(|result| {
+                if state.is_none() && result.get("state_patch").is_some() {
+                    return Err(RpcFailure::Execution(
+                        "tool does not have writable state".into(),
+                    ));
+                }
                 serde_json::from_value::<ToolReply>(result)
                     .map_err(|err| RpcFailure::Execution(err.to_string()))
             })
@@ -187,7 +213,7 @@ impl Process {
                 if reply.is_error {
                     Err(RpcFailure::Execution(reply.content))
                 } else {
-                    Ok(reply.content)
+                    Ok((reply.content, reply.state_patch))
                 }
             });
         if probe {
@@ -212,13 +238,8 @@ impl Process {
         &self,
         points: &[String],
         params: Value,
-        probe: bool,
+        stop_at_deny: bool,
     ) -> Result<Verdict, RpcFailure> {
-        let policy = if probe {
-            &self.probe_policy
-        } else {
-            &self.policy
-        };
         let mut merged = Verdict {
             decision: ToolDecision::Allow,
             reason: String::new(),
@@ -226,7 +247,7 @@ impl Process {
         for point in points {
             let mut input = params.clone();
             input["point"] = json!(point);
-            let result = self.rpc("guard.decide", input, policy).await?;
+            let result = self.rpc("guard.decide", input, &self.probe_policy).await?;
             let reply: GuardReply =
                 serde_json::from_value(result).map_err(|err| err.to_string())?;
             if reply.decision > merged.decision {
@@ -234,6 +255,9 @@ impl Process {
                     decision: reply.decision,
                     reason: reply.reason,
                 };
+            }
+            if stop_at_deny && merged.decision == ToolDecision::Deny {
+                break;
             }
         }
         Ok(merged)
@@ -249,7 +273,7 @@ impl Process {
                     "class": "plugin",
                     "args": {},
                 }),
-                true,
+                false,
             )
             .await;
         self.record_failure(&outcome);
@@ -274,16 +298,22 @@ impl Process {
             ));
         }
         request.push(b'\n');
-        let backend = default_backend();
-        if backend.kind() == SandboxKind::Unavailable {
+        let kind = self.backend.kind();
+        if kind == SandboxKind::Unavailable {
             return Err(RpcFailure::Unavailable(
                 "plugin sandbox is unavailable".into(),
             ));
         }
-        let mut command = backend
-            .prepare(&self.program, &self.args, &self.gate.workspace, &[], policy)
-            .and_then(|prepared| prepared.into_command())
-            .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
+        let mut command = prepare_command(
+            self.backend.as_ref(),
+            &self.program,
+            &self.args,
+            &self.gate.workspace,
+            &[],
+            policy,
+        )
+        .and_then(|prepared| prepared.into_command())
+        .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
 
         // Build the environment from the fixed system path and core sandbox policy.
         command
@@ -294,10 +324,11 @@ impl Process {
             .stderr(Stdio::null());
         if let Some(root) = policy.workspace_root.as_deref()
             && policy.mode == SandboxMode::WorkspaceWrite
+            && !kind.is_provider()
         {
             command.env("TMPDIR", root);
         }
-        let mut child = self.gate.spawn(&mut command).await?;
+        let mut child = self.gate.spawn(&mut command, kind).await?;
         drop(command);
         let mut group = ProcessGroup(child.id());
         let mut stdin = child
@@ -310,33 +341,37 @@ impl Process {
             .ok_or_else(|| "plugin stdout is unavailable".to_owned())?
             .take((MAX_FRAME + 1) as u64);
 
-        let response = tokio::time::timeout(self.timeout, async {
+        let (response, status, broken_pipe) = tokio::time::timeout(self.timeout, async {
             let read = async {
                 let mut frame = Vec::new();
                 stdout.read_to_end(&mut frame).await?;
                 Ok::<_, io::Error>(frame)
             };
             let write = async {
-                stdin.write_all(&request).await?;
-                stdin.shutdown().await?;
+                let result = match stdin.write_all(&request).await {
+                    Ok(()) => stdin.shutdown().await,
+                    Err(err) => Err(err),
+                };
                 drop(stdin);
-                Ok::<_, io::Error>(())
+                match result {
+                    Ok(()) => Ok(None),
+                    Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(Some(err)),
+                    Err(err) => Err(err),
+                }
             };
-            let (frame, ()) = tokio::try_join!(read, write)?;
+            let (frame, broken_pipe) = tokio::try_join!(read, write)?;
             if frame.len() > MAX_FRAME {
                 return Err(io::Error::other("plugin response exceeds its frame limit"));
             }
             let status = child.wait().await?;
             group.0 = None;
-            if !status.success() {
-                return Err(io::Error::other("plugin exited unsuccessfully"));
-            }
-            Ok(frame)
+            Ok((frame, status, broken_pipe))
         })
         .await
         .map_err(|_| "plugin request timed out".to_owned())?
         .map_err(|err| err.to_string())?;
         drop(group);
+        check_rpc_exit(kind, status, broken_pipe)?;
         let line = response
             .strip_suffix(b"\n")
             .ok_or_else(|| "plugin response must end in a newline".to_owned())?;
@@ -368,6 +403,42 @@ impl Process {
     }
 }
 
+fn check_rpc_exit(
+    kind: SandboxKind,
+    status: ExitStatus,
+    broken_pipe: Option<io::Error>,
+) -> Result<(), RpcFailure> {
+    if kind.is_provider() {
+        match status.code() {
+            Some(PROVIDER_RUNNER_FAILURE_CODE) => {
+                return Err(RpcFailure::Unavailable(
+                    "plugin sandbox provider failed".into(),
+                ));
+            }
+            None => {
+                return Err(RpcFailure::Unavailable(
+                    "plugin sandbox provider terminated without an exit code".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some(err) = broken_pipe {
+        return Err(RpcFailure::Execution(err.to_string()));
+    }
+    if !status.success() {
+        return Err(RpcFailure::Execution("plugin exited unsuccessfully".into()));
+    }
+    Ok(())
+}
+
+fn with_state(mut params: Value, state: Option<&StateSnapshot>) -> Value {
+    if let Some(state) = state {
+        params["state"] = json!(state);
+    }
+    params
+}
+
 pub(crate) enum RpcFailure {
     Inactive,
     Unavailable(String),
@@ -380,6 +451,17 @@ impl From<String> for RpcFailure {
     }
 }
 
+impl From<SpawnFailure> for RpcFailure {
+    fn from(failure: SpawnFailure) -> Self {
+        match failure {
+            SpawnFailure::Inactive => Self::Inactive,
+            SpawnFailure::Unavailable(message) => Self::Unavailable(message),
+            provider @ SpawnFailure::ProviderStart(_) => Self::Unavailable(provider.to_string()),
+            SpawnFailure::Execution(message) => Self::Execution(message),
+        }
+    }
+}
+
 impl std::fmt::Display for RpcFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -389,9 +471,20 @@ impl std::fmt::Display for RpcFailure {
     }
 }
 
+impl From<RpcFailure> for HookFailure {
+    fn from(failure: RpcFailure) -> Self {
+        match failure {
+            RpcFailure::Inactive => Self::Inactive,
+            RpcFailure::Unavailable(message) => Self::Unavailable(message),
+            RpcFailure::Execution(message) => Self::Execution(message),
+        }
+    }
+}
+
 pub(crate) struct ProcessTool {
     pub runner: Arc<Process>,
     pub spec: ToolSpec,
+    pub supports_state: bool,
 }
 
 impl Tool for ProcessTool {
@@ -400,28 +493,164 @@ impl Tool for ProcessTool {
     }
 
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move { self.call_with_state(args, ctx, None).await.0 })
+    }
+
+    fn state_owner(&self) -> Option<&str> {
+        self.supports_state
+            .then_some(self.runner.gate.plugin_id.as_str())
+    }
+
+    fn call_with_state<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolCtx,
+        state: Option<&'a StateSnapshot>,
+    ) -> BoxFuture<'a, (ToolOutput, StatePatch)> {
         Box::pin(async move {
             if !ctx
                 .workspace
                 .canonicalize()
                 .is_ok_and(|path| path == self.runner.gate.workspace)
             {
-                return ToolOutput::error("plugin tool belongs to another workspace");
+                return (
+                    ToolOutput::error("plugin tool belongs to another workspace"),
+                    StatePatch::default(),
+                );
             }
-            match self.runner.invoke(&self.spec.name, args, false).await {
-                Ok(content) => ToolOutput::ok(content),
-                Err(message) => ToolOutput::error(message),
+            let state = state.filter(|_| self.supports_state);
+            match self
+                .runner
+                .invoke(&self.spec.name, args, false, state)
+                .await
+            {
+                Ok((content, patch)) => (ToolOutput::ok(content), patch),
+                Err(message) => (ToolOutput::error(message), StatePatch::default()),
             }
         })
     }
 }
 
-pub(crate) struct ProcessGuard {
+pub(crate) struct ProcessHook {
     pub runner: Arc<Process>,
-    pub points: Vec<String>,
+    pub point: HookPoint,
+    pub supports_state: bool,
 }
 
-impl ToolGuard for ProcessGuard {
+impl LifecycleHook for ProcessHook {
+    fn point(&self) -> HookPoint {
+        self.point
+    }
+
+    fn supports_state(&self) -> bool {
+        self.supports_state
+    }
+
+    fn call<'a>(
+        &'a self,
+        input: Value,
+        state: Option<&'a StateSnapshot>,
+    ) -> BoxFuture<'a, Result<Value, HookFailure>> {
+        Box::pin(async move {
+            let params = with_state(
+                json!({ "point": self.point.as_str(), "input": input }),
+                state,
+            );
+            let outcome = self
+                .runner
+                .rpc("hook.invoke", params, &self.runner.probe_policy)
+                .await;
+            self.runner.gate.check_enabled()?;
+            outcome.map_err(HookFailure::from)
+        })
+    }
+
+    fn record(&self, success: bool) {
+        self.runner.gate.record(success);
+    }
+}
+
+pub(crate) struct ProcessDriver {
+    pub runner: Arc<Process>,
+}
+
+impl LoopDriver for ProcessDriver {
+    fn available(&self) -> bool {
+        self.runner.gate.check_source().is_ok()
+    }
+
+    fn decide<'a>(&'a self, input: &'a DriverInput) -> BoxFuture<'a, Result<Directive, String>> {
+        Box::pin(async move {
+            let outcome = self
+                .runner
+                .rpc("driver.next", json!(input), &self.runner.probe_policy)
+                .await
+                .and_then(|reply| {
+                    let directive: Directive =
+                        serde_json::from_value(reply).map_err(|err| err.to_string())?;
+                    directive.validate(input).map_err(str::to_owned)?;
+                    Ok(directive)
+                });
+            match &outcome {
+                Ok(_) => self.runner.gate.record(true),
+                Err(RpcFailure::Execution(_)) => self.runner.gate.record(false),
+                _ => {}
+            }
+            outcome.map_err(|err| err.to_string())
+        })
+    }
+}
+
+/// A plugin's declarative and process guards share one health outcome per tool call.
+pub(crate) struct PluginGuard {
+    pub gate: Arc<PluginGate>,
+    pub rules: Arc<Rules>,
+    pub process: Option<(Arc<Process>, Vec<String>)>,
+}
+
+impl PluginGuard {
+    fn process_votes(
+        runner: &Process,
+        points: &[String],
+        input: &GuardInput<'_>,
+        ancestors: &[Principal],
+    ) -> Result<Vec<Verdict>, RpcFailure> {
+        // The guard entry point is synchronous even on a single-thread runtime.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|err| RpcFailure::Unavailable(err.to_string()))?
+                        .block_on(async {
+                            let mut votes = Vec::with_capacity(ancestors.len() + 1);
+                            for principal in ancestors.iter().chain([input.principal]) {
+                                let params = json!({
+                                    "principal": principal.label(),
+                                    "tool": input.tool,
+                                    "class": input.class,
+                                    "args": input.args,
+                                });
+                                let vote =
+                                    runner.guard(points, params, !ancestors.is_empty()).await?;
+                                let deny = vote.decision == ToolDecision::Deny;
+                                votes.push(vote);
+                                if deny {
+                                    break;
+                                }
+                            }
+                            Ok(votes)
+                        })
+                })
+                .map_err(|err| RpcFailure::Unavailable(err.to_string()))?
+                .join()
+                .map_err(|_| RpcFailure::Unavailable("plugin guard worker stopped".into()))?
+        })
+    }
+}
+
+impl ToolGuard for PluginGuard {
     fn decide(&self, input: &GuardInput<'_>) -> Result<ToolDecision, String> {
         Ok(self
             .verdict(input)?
@@ -429,39 +658,79 @@ impl ToolGuard for ProcessGuard {
     }
 
     fn verdict(&self, input: &GuardInput<'_>) -> Result<Option<Verdict>, String> {
-        let params = json!({
-            "principal": input.principal.label(),
-            "tool": input.tool,
-            "class": input.class,
-            "args": input.args,
-        });
-        // The existing guard trait is synchronous. Drive subprocess IO on a separate runtime so
-        // this also works when the caller is on a single-thread runtime.
-        let outcome = std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .spawn_scoped(scope, || {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|err| err.to_string())?
-                        .block_on(self.runner.guard(&self.points, params, true))
-                })
-                .map_err(|err| err.to_string())?
-                .join()
-                .map_err(|_| "plugin guard worker stopped".to_owned())?
-        });
-        match outcome {
-            Ok(verdict) => {
-                self.runner.gate.record(true);
-                Ok(Some(verdict))
-            }
-            Err(RpcFailure::Execution(message)) => {
-                self.runner.gate.record(false);
-                Err(message)
-            }
-            Err(RpcFailure::Unavailable(message)) => Err(message),
-            Err(RpcFailure::Inactive) => Ok(None),
+        let mut verdict = None;
+        self.verdict_for_lineage(input, &[], &mut |_, vote| verdict = Some(vote))?;
+        Ok(verdict)
+    }
+
+    fn verdict_for_lineage(
+        &self,
+        input: &GuardInput<'_>,
+        ancestors: &[Principal],
+        visit: &mut dyn FnMut(usize, Verdict),
+    ) -> Result<(), String> {
+        if !self.gate.enabled().map_err(|err| err.to_string())? {
+            return Ok(());
         }
+        let (report, rules_failed) = self.rules.evaluate(None, Some(input.tool), input.args);
+        let rule_vote = report
+            .matches
+            .into_iter()
+            .find(|rule| rule.decision == report.decision)
+            .map(|rule| Verdict {
+                decision: rule.decision,
+                reason: rule.reason,
+            });
+        if !ancestors.is_empty()
+            && let Some(vote) = &rule_vote
+            && vote.decision == ToolDecision::Deny
+        {
+            self.gate.record(!rules_failed);
+            visit(0, vote.clone());
+            return Ok(());
+        }
+
+        let mut process_votes = Vec::new().into_iter();
+        let mut health = rule_vote.as_ref().map(|_| !rules_failed);
+        if let Some((runner, points)) = &self.process {
+            match Self::process_votes(runner, points, input, ancestors) {
+                Ok(votes) => {
+                    process_votes = votes.into_iter();
+                    health = Some(!rules_failed);
+                }
+                Err(RpcFailure::Inactive) => {
+                    health = rules_failed.then_some(false);
+                }
+                Err(err) => {
+                    if rules_failed || matches!(err, RpcFailure::Execution(_)) {
+                        self.gate.record(false);
+                    }
+                    if let Some(vote) = rule_vote.filter(|vote| vote.decision == ToolDecision::Deny)
+                    {
+                        visit(0, vote);
+                        return Ok(());
+                    }
+                    return Err(err.to_string());
+                }
+            }
+        }
+        if let Some(success) = health {
+            self.gate.record(success);
+        }
+        for index in 0..=ancestors.len() {
+            let vote = match (rule_vote.as_ref(), process_votes.next()) {
+                (Some(rule), Some(process)) if process.decision > rule.decision => process,
+                (Some(rule), _) => rule.clone(),
+                (None, Some(process)) => process,
+                (None, None) => break,
+            };
+            let deny = vote.decision == ToolDecision::Deny;
+            visit(index, vote);
+            if deny {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -474,14 +743,14 @@ pub(crate) fn process_points(capabilities: &PluginCapabilities) -> Vec<String> {
         .collect()
 }
 
-struct StagedEntry {
+pub(crate) struct StagedEntry {
     directory: PathBuf,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 impl StagedEntry {
     #[cfg(unix)]
-    fn new(bytes: &[u8], name: &str, mode: u32) -> io::Result<Self> {
+    pub(crate) fn new(bytes: &[u8], name: &str, mode: u32) -> io::Result<Self> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let directory = std::env::temp_dir()
@@ -502,7 +771,7 @@ impl StagedEntry {
     }
 
     #[cfg(not(unix))]
-    fn new(_bytes: &[u8], _name: &str, _mode: u32) -> io::Result<Self> {
+    pub(crate) fn new(_bytes: &[u8], _name: &str, _mode: u32) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "plugin process isolation is unavailable",
@@ -517,7 +786,7 @@ impl Drop for StagedEntry {
     }
 }
 
-struct ProcessGroup(Option<u32>);
+pub(crate) struct ProcessGroup(pub(crate) Option<u32>);
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -536,5 +805,22 @@ impl Drop for ProcessGroup {
             // SAFETY: This group id came from a child spawned as its own group leader.
             unsafe { kill(-id, SIGKILL) };
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+
+    #[test]
+    fn provider_exit_without_code_is_unavailable() {
+        let status = ExitStatus::from_raw(libc::SIGTERM);
+        assert!(matches!(
+            check_rpc_exit(SandboxKind::Container, status, None),
+            Err(RpcFailure::Unavailable(reason))
+                if reason == "plugin sandbox provider terminated without an exit code"
+        ));
     }
 }

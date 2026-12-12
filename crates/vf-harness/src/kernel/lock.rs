@@ -33,7 +33,9 @@ impl ProcLock {
                 format!("instance lock for {owner} is held by another process"),
             ));
         };
-        let checked = lock.mark().and_then(|()| reject_legacy_holders(locks_dir, &lock.path));
+        let checked = lock
+            .mark()
+            .and_then(|()| reject_legacy_holders(locks_dir, &lock.path));
         if let Err(err) = checked {
             let _ = fs::remove_file(&lock.path);
             return Err(err);
@@ -160,7 +162,8 @@ fn reject_legacy_holders(locks_dir: &Path, own: &Path) -> io::Result<()> {
             Err(TryLockError::Error(err)) => return Err(err),
         }
         let mut head = Vec::with_capacity(PROTOCOL_MARK.len());
-        file.take(PROTOCOL_MARK.len() as u64).read_to_end(&mut head)?;
+        file.take(PROTOCOL_MARK.len() as u64)
+            .read_to_end(&mut head)?;
         if head != PROTOCOL_MARK {
             return Err(io::Error::other(format!(
                 "a running process of an older build holds {name}. Stop it before starting this build on the same data directory"
@@ -213,18 +216,25 @@ mod tests {
     fn live_unmarked_lock_blocks_start_and_marked_locks_coexist() {
         let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("tempdir: {err}"));
         let legacy_path = dir.path().join("proc-legacy.lock");
-        let legacy = std::fs::File::create(&legacy_path).unwrap_or_else(|err| panic!("create: {err}"));
+        let legacy =
+            std::fs::File::create(&legacy_path).unwrap_or_else(|err| panic!("create: {err}"));
         legacy.lock().unwrap_or_else(|err| panic!("lock: {err}"));
         let refused = ProcLock::acquire(dir.path(), "current-1").err();
         assert!(refused.is_some_and(|err| err.to_string().contains("older build")));
         assert!(!dir.path().join("proc-current-1.lock").exists());
         drop(legacy);
-        let first = ProcLock::acquire(dir.path(), "current-1").unwrap_or_else(|err| panic!("{err}"));
-        let second = ProcLock::acquire(dir.path(), "current-2").unwrap_or_else(|err| panic!("{err}"));
+        let first =
+            ProcLock::acquire(dir.path(), "current-1").unwrap_or_else(|err| panic!("{err}"));
+        let second =
+            ProcLock::acquire(dir.path(), "current-2").unwrap_or_else(|err| panic!("{err}"));
         let mark = std::fs::read(dir.path().join("proc-current-2.lock")).unwrap_or_default();
         assert_eq!(mark, b"v2\n");
-        let claimed = ProcLock::claim_dead(dir.path(), "legacy").unwrap_or_else(|err| panic!("{err}"));
-        assert!(claimed.is_some(), "an unheld legacy lock belongs to a dead owner");
+        let claimed =
+            ProcLock::claim_dead(dir.path(), "legacy").unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            claimed.is_some(),
+            "an unheld legacy lock belongs to a dead owner"
+        );
         assert!(ProcLock::acquire(dir.path(), "current-3").is_ok());
         drop((first, second, claimed));
     }

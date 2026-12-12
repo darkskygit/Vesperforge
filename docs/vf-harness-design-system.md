@@ -305,7 +305,7 @@ The search always ends: black or white reaches at least 4.58 against any opaque 
 | `image.max_height` | 16 to 1600 px |
 | `surface.height` | 120 to 1600 px, default 320 |
 
-Diagnostics go to the plugin health popover (section 8.2), to `plugin_reload` self check output and to the breaker log on `/recovery`.
+Diagnostics go to the plugin health popover (section 8.2), to `plugin_reload` self check output and to the breaker log on `/recovery`. Reload and recovery check each plugin separately against the built-in light and dark themes at a 900 px reference height. Each check reports up to 32 distinct diagnostics per theme with only the code, token name and theme. Recovery shows the 50 newest diagnostic entries from successful reloads in the session, including entries for removed plugins. Theme diagnostics are advisory and leave publication and plugin failure counts unchanged.
 
 ## 6. Shell layout and slots
 
@@ -955,7 +955,7 @@ While running, `$doc` streams from the branch live document at about 100 ms and 
 | Failed | Built in body plus a red left rule. `bash` opens on stderr. |
 | Denied, blocked, sandbox failed | Section 10 |
 | Interrupted | Body with whatever data arrived and a footer "Stopped before completion" |
-| Unknown, verify | Footer: "This call may have run before the restart. Check its effects." Buttons `Mark as done` and `Run again` (both need a click, nothing runs on its own, stays visible with `[Raw]` on) |
+| Unknown, verify | A local receipt offers `Mark as done` and `Run again` with "This call may have run before the restart. Check its effects." An imported receipt says "Archived outcome is unknown." Its footer has no local execution actions. |
 | Skipped | No body. One line: "Skipped: the user branched before execution." |
 | View failed | Default host view plus the folded warning strip (section 8.3) |
 
@@ -1144,10 +1144,15 @@ Input rules:
 - `Enter` sends. `Shift+Enter` inserts a newline. During IME composition (`isComposing` or key code 229) `Enter` confirms the candidate and never sends.
 - `Esc` stops the run on the active branch (reserved, plugins cannot bind it). With no run, `Esc` clears a pending slash menu, then blurs.
 - `Up` in an empty composer edits the last user message on this branch (section 9.5).
-- `/` at the start opens the command menu (`popover`, rows 28 px, max 8 visible). `Tab` completes.
+- `/` at the start opens the command menu. The menu uses `popover`, a 1 px `border`, radius-lg and 4 px inner padding. It sits one spacing unit above the Composer and is as wide as the Composer up to 420 px. It shows up to eight 28 px rows and scrolls when more match. Selection uses `accent`. Command names use `popover-foreground`. Descriptions align to the same baseline and clip at the right edge. The menu stays below Ring 0 and security dialogs.
+- Built-in commands come first in their existing order. Project commands from the active registration match the prefix without regard to ASCII case, ordered by name and then plugin ID. A built-in name keeps its row. When two plugins use the same name, the first plugin ID supplies the row.
+- Arrow keys move through the matches and keep the selected row visible. `Tab` completes the command name. `Enter` or click on a project command expands its prompt into the focused Composer. Send also expands an exact command name. The text after the command name is available in the template as `$doc.args`. Without a template, selection completes the name. Draft attachments stay attached. The user reviews the expanded text and presses Enter or Send again to submit it through the regular Composer. Expanded text is not interpreted as a second command.
+- A declared shortcut targets a command in the same plugin and opens it in the empty Composer. Ring 0 keys, host shortcuts, text editing and IME composition keep priority. Safe mode, a security dialog, disabling a plugin and changing to an address without its active registration remove access to the affected project commands and shortcuts.
 - Paste or drop of an image creates an upload lease, shows the thumbnail at once and uploads in the background. Send waits for pending uploads and shows "Uploading 1 file" on the button.
 - Drag over the stage shows a drop target: dashed 2 px `ring` border and "Drop to attach" in `foreground` on `accent`.
 - The draft survives branch switches, layout changes and slot reloads. It is stored per session and branch.
+- A turn paused for input shows “Paused. Add a message to resume.” in the Composer and replaces Send with Resume. Resume submits the draft and attachments to the parked turn through its resume key. Stop and `Esc` cancel that turn. A turn waiting on tool approval keeps the existing approval controls and does not offer Resume.
+- A pending approval from a child task appears in a host card above the Composer, in the same column. The card identifies the child task and tool, shows the frozen arguments, and uses the existing Raw, Copy frozen arguments, Allow once and Deny controls. It shows the first pending child approval and advances to the next when settled. The card stays out of the branch path and returns after reconnect while its approval remains pending. Cancellation or settlement removes the card.
 
 States:
 
@@ -1185,7 +1190,7 @@ The kernel sends one structured object in `ui_details.sandbox`. The client never
 
 | Field | Rule |
 |---|---|
-| Wire values | `policy.mode` is `read-only`, `workspace-write` or `danger-full-access` (`SandboxMode`, kebab case). `backend` is `seatbelt`, `landlock-seccomp` or `unavailable` (`SandboxKind`, kebab case). |
+| Wire values | `policy.mode` is `read-only`, `workspace-write` or `danger-full-access` (`SandboxMode`, kebab case). `backend` is `seatbelt`, `landlock-seccomp`, `container`, `ssh`, `vm` or `unavailable` (`SandboxKind`, kebab case). |
 | `denials[]` | One entry per `DenialEvidence`. `access` is `read`, `write` or absent. The kernel sets `access` only when the tool semantics fix it (for example the `write` and `edit` tools). An advisory filesystem denial classified from the stderr of a process such as `bash` has no `access`. `protected` is true when the target is under `denied_read_paths` (the defaults `~/.ssh`, `~/.aws`, `~/.gnupg` plus user and project additions). The kernel sets it. |
 | `grant` | The narrowest grant that would let this exact call pass. Absent when no denial has a concrete target (`denied_op` is `unknown`, or a filesystem denial without `target_hint`), when a filesystem denial has no `access`, or when the kernel rules below refuse it. Then no elevation is offered. |
 | `error` | `unavailable`, `policy_invalid` or `runner_crashed`. |
@@ -1201,7 +1206,7 @@ Kernel rules for `protected` and `grant`. The client trusts these fields and nev
 |---|---|---|
 | Capsule | "(#) Blocked by sandbox", `status-denial`, shield | "(x) Sandbox failed", `status-error`, cross |
 | Left rule | 2 px `status-denial` | 2 px `status-error` |
-| Command ran | Partly, up to the refused operation | No |
+| Command ran | Partly, up to the refused operation | Unknown when a container, SSH or VM runner loses the outcome. Startup failures prevent execution. |
 | Card actions | `Keep denied`, `Allow once...` (opens 10.3), `Copy details` | `View diagnostics`, `Retry`, `Open recovery` |
 | Elevation | Once, for this call and these exact arguments | Never. No button, no shortcut, no link to a policy setting. |
 
@@ -1300,7 +1305,6 @@ State machine:
 ```text
 +-- [x] bash  ./scripts/sync.sh                               (x) Sandbox failed   [Raw] --+
 |  The sandbox could not start, so the command did not run.                               |
-|  Nothing was bypassed.                                                                  |
 |  Cause    No sandbox backend on this platform                                           |
 |  Next     Use Linux 6.2 or newer (Landlock ABI 3), or macOS. Then retry.              |
 |  ------------------------------------------------------------------------------------   |
@@ -1314,9 +1318,11 @@ State machine:
 | `policy_invalid` | The sandbox policy is invalid | Fix the path named in the diagnostics. Paths must be absolute, UTF-8 and without "..". |
 | `runner_crashed` | The sandbox runner exited before the command started | Open diagnostics. If it repeats, open recovery. |
 
+For a container, SSH or VM backend, `runner_crashed` means the provider could not report the command outcome. The card says to check whether the command ran and verify its effects before retrying. If that provider is `unavailable`, the next step is to check the provider and its connection.
+
 | Rule | Spec |
 |---|---|
-| Text | First line `base` weight 500 `status-error` (5.24 Light, 6.59 Dark on `card`). "Nothing was bypassed." `sm` `foreground`. Cause and Next use the field grid. |
+| Text | The outcome message wraps in `base` weight 500 `status-error` (5.24 Light, 6.59 Dark on `card`). Cause and Next use the field grid. |
 | Forbidden | No `Allow once`, no "run without sandbox", no "change policy" link, no `Mod+Enter` binding on this card. A view or plugin cannot add one: U1 `decorate` and `replace` cannot reach the footer, and `tool.card.actions` contributions are hidden while the card is in this state. |
 | View diagnostics | Expands the full `message`, backend and the policy JSON in `code`. |
 | Retry | Reruns with the same policy. Disabled while a run streams on this branch. |
@@ -1384,11 +1390,11 @@ Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow 
 
 | Trigger | Result |
 |---|---|
-| A `.vf/` plugin declares Tier B (`entry = "plugin.js"`) or Tier C1 (`run = [...]`) and `(workspace, plugin_id, content_hash)` is not in the trust table | Plugin loads in read-only preview. Modal variant "New plugin". |
+| A `.vf/` plugin declares Tier B (`entry = "plugin.js"`) or Tier C1 (`run = [...]` or `[[cli_tool]]`) and `(workspace, plugin_id, content_hash)` is not in the trust table | Plugin loads in read-only preview. Modal variant "New plugin". |
 | The plugin id is trusted for this workspace but its `content_hash` changed | Plugin loads in read-only preview. The old hash is not used either. Modal variant "Changed plugin". |
 | Tier A only (`[[rule]]`, `[[command]]`, `[[view]]`) or Tier C2 (`uses = "name@version"`, trusted through the user global install) | No modal. |
 
-Read-only preview means what section 5.1 of the architecture says for untrusted repositories: L0 declarative contributions (theme tokens, static `ViewSpec`, keybindings) render, no process and no MCP server starts, and every hook, tool and driver from the plugin is absent from the registry snapshot.
+Read-only preview shows static `ViewSpec` contributions. Registered project themes, keybindings and slash commands use the active content hash. The host clears them when their registration loses trust, is disabled or is removed. The host also clears them in Safe mode. No process or MCP server starts in preview.
 
 Opening policy: the modal opens on its own once, at session load, for each pending `(plugin_id, content_hash)`. It never opens while a text input has focus and a non empty draft. In that case, and after `Keep read-only preview`, the request stays in the Ring 0 capsule (section 8.2, state "Needs trust") and opens from there. A hash change during a running session (for example the agent edits `.vf/plugins/*`) does not open the modal mid run. It updates the capsule only.
 
@@ -1440,7 +1446,7 @@ Changed plugin variant inserts a callout under the identity block and changes th
 | Plugin id | Mono `base` (13/20) weight 500 `foreground`. Never truncated. Wraps if longer than the dialog. |
 | Manifest path | `sm` `muted-foreground`, relative to the workspace root. |
 | Tier badge | Pill 20 px, radius full, padding 0 2u, `xs` (11/16) weight 500. Tier B "Tier B  JS worker": 1 px `border` outline, `foreground` text. Tier C1 "Tier C1  Project command": 1 px `status-warning` outline and `status-warning` text (5.49 Light, 6.00 Dark on `surface-elevated`). |
-| Capability badges | One pill per declared level, in order `L0`, `L1`, `L2a`, `L2b`, `L3`, `L4`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `secondary` fill and `secondary-foreground` text. Badges are neutral on purpose because levels classify surface area, not privilege (architecture section 5.1). Risk is carried by the permission rows. Hover shows the level name ("L2b  Custom loop driver"). Gap 1u, wraps. |
+| Capability badges | One pill per declared level, in order `L0`, `L1`, `L2a`, `L2b`, `L3`, `L4`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `secondary` fill and `secondary-foreground` text. Badges are neutral on purpose because levels classify surface area, not privilege ([architecture section 5](vf-harness-architecture.md#5-plugin-declarations-and-publication)). Risk is carried by the permission rows. Hover shows the level name ("L2b  Custom loop driver"). Gap 1u, wraps. |
 | Fingerprint | Label "Fingerprint". Value "sha256 " plus the first 16 hex digits of `content_hash` in 4 groups of 4, lower case, mono `sm`. `[Copy]` is a 24 px ghost icon button that copies the full 64 digit hash and shows "Copied" for 1.5 s. Tooltip shows the full hash. |
 | Changed callout | `muted` fill, radius-sm, 2 px left rule `status-warning`, padding 2u 3u. Heading "Changed since you trusted it" `sm` weight 500 `status-warning` (4.99 Light, 5.93 Dark on `muted`). Rows use the field grid. `Trusted` shows the previous 16 digit fingerprint and trust date. `Adds` and `Removes` list the capability and permission diff from the reload handshake (stage 2). `Adds` values in `foreground` with the risk tag, `Removes` values in `muted-foreground`. With no permission change the callout says "Same permissions. Only the content changed." |
 | Permissions | Section label "Permissions" `sm` weight 500 `foreground`. One row per manifest entry, 28 px, icon column 16 px, verb column 72 px (`sm` `muted-foreground`), detail in mono `sm` `foreground`, risk tag right aligned. Sorted high, then elevated, then plain. Show at most 8 rows. More collapse behind "Show 5 more" (`sm`, `primary`). |
@@ -1849,7 +1855,7 @@ The `file_rollback` node renders as a host card in the transcript:
 |---|---|
 | Capsule | Done: `(o)` in `status-success`, word "Files rolled back". Partial (any `stale`, `failed` or unknown row): `(!)` in `status-warning`, word "Partly rolled back". |
 | Rows | One per file with its outcome word: `restored`, `deleted`, `recreated`, `kept`, `stale` after a precheck shows that rollback left the file untouched. A `stale` result with an error shows the write conflict and the full recovery detail (`status-warning`), including any staged filename. A `failed` row shows the error (`status-error`), `unknown after a crash` (`status-warning`). Rows come from `file_rollback_file`, which the snapshot carries for each record node. |
-| Undo rollback | Opens the same dialog with the reverse plan from the undo preflight: target is the saved current content, `after` is the restored content, `current` is hashed again. Conflicts are detected the same way. Undo appends its own `file_rollback` node. |
+| Undo rollback | Opens the same dialog with the reverse plan from the undo preflight: target is the saved current content, `after` is the restored content, `current` is hashed again. Conflicts are detected the same way. Undo appends its own `file_rollback` node. Imported records offer their saved versions for download. |
 | Save replaced version as | Lists the pre-rollback version from `saved_blob_hash` and every version in `preserved`. Each version has its own label, short hash and download action using `GET /blob/{hash}`. The `preserved` list also carries the captured permission bits. |
 | Steps in the range | Their tool cards gain the badge "Files rolled back" (`badge`, tone `muted`) that links to the record. The steps, their results and the tree do not change. |
 | Model | The projector sends the record to the model as one short text block in the next request: the range and each file with its outcome. It is never sent while a run streams, because rollback is blocked during a run. |

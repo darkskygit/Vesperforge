@@ -112,8 +112,12 @@ mod tests {
 
     #[test]
     fn surface_entrypoint_allowlist_blocks_schemes_and_traversal() {
-        assert!(is_safe_surface_entrypoint("/plugins/openpencil/surfaces/index.html"));
-        assert!(is_safe_surface_entrypoint("/plugins/repo.check/surfaces/view/main.html"));
+        assert!(is_safe_surface_entrypoint(
+            "/plugins/openpencil/surfaces/index.html"
+        ));
+        assert!(is_safe_surface_entrypoint(
+            "/plugins/repo.check/surfaces/view/main.html"
+        ));
 
         for bad in [
             "javascript:alert(1)",
@@ -129,8 +133,12 @@ mod tests {
             "/plugins/demo/surfaces/\nindex.html",
             "index.html",
         ] {
-            assert!(!is_safe_surface_entrypoint(bad), "expected {bad} to be rejected");
-            let anchor = DomAnchor::surface("s1", "surf", bad, Rect::new(0.0, 40.0, 300.0, 200.0), false);
+            assert!(
+                !is_safe_surface_entrypoint(bad),
+                "expected {bad} to be rejected"
+            );
+            let anchor =
+                DomAnchor::surface("s1", "surf", bad, Rect::new(0.0, 40.0, 300.0, 200.0), false);
             assert!(!anchor.visible);
             assert!(anchor.placeholder_reason.is_some());
         }

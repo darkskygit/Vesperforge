@@ -9,11 +9,13 @@ use rquickjs::context::intrinsic::{
     Date, Eval, Json, MapSet, Promise, RegExp, RegExpCompiler, TypedArrays,
 };
 use rquickjs::function::{Func, Rest, This};
-use rquickjs::{Coerced, Context, Ctx, Error, Function, Object, Runtime, Value as JsValue, qjs};
+use rquickjs::{
+    Array, Coerced, Context, Ctx, Error, Function, Object, Runtime, Value as JsValue, qjs,
+};
 use serde_json::Value;
 use vf_harness_proto::ext::{RpcError, RpcId, RpcRequest, RpcResponse};
 
-use crate::ext::{proc::MAX_FRAME, trust::ENTRY_LIMIT};
+use crate::ext::{hooks::HookPoint, proc::MAX_FRAME, trust::ENTRY_LIMIT};
 
 const JS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const JS_STACK_LIMIT_BYTES: usize = 1024 * 1024;
@@ -131,6 +133,7 @@ fn respond(
         return error(None, -32600, "expected a JSON-RPC 2.0 request with an id");
     }
     let id = request.id;
+    let state = request.params.get("state");
     let call = match request.method.as_str() {
         "initialize" => Call::Initialize,
         "tool.invoke" => {
@@ -140,10 +143,38 @@ fn respond(
             ) else {
                 return error(id, -32602, "tool.invoke needs a name and input");
             };
-            Call::Invoke(name, input)
+            if state.is_some_and(|state| !state.is_object()) {
+                return error(id, -32602, "tool.invoke state must be an object");
+            }
+            Call::Invoke(name, input, state)
         }
         "guard.decide" if request.params.is_object() => Call::Guard(&request.params),
         "guard.decide" => return error(id, -32602, "guard.decide needs an input object"),
+        "hook.invoke" => {
+            let (Some(point), Some(input)) = (
+                request
+                    .params
+                    .get("point")
+                    .and_then(Value::as_str)
+                    .and_then(HookPoint::parse),
+                request
+                    .params
+                    .get("input")
+                    .filter(|input| input.is_object()),
+            ) else {
+                return error(
+                    id,
+                    -32602,
+                    "hook.invoke needs a known point and input object",
+                );
+            };
+            if state.is_some_and(|state| !state.is_object()) {
+                return error(id, -32602, "hook.invoke state must be an object");
+            }
+            Call::Hook(point, input, state)
+        }
+        "driver.next" if request.params.is_object() => Call::Driver(&request.params),
+        "driver.next" => return error(id, -32602, "driver.next needs an input object"),
         _ => return error(id, -32601, "unknown JavaScript worker method"),
     };
     let result = source
@@ -158,8 +189,10 @@ fn respond(
 
 enum Call<'a> {
     Initialize,
-    Invoke(&'a str, &'a Value),
+    Invoke(&'a str, &'a Value, Option<&'a Value>),
     Guard(&'a Value),
+    Hook(HookPoint, &'a Value, Option<&'a Value>),
+    Driver(&'a Value),
 }
 
 fn execute(
@@ -296,18 +329,39 @@ fn dispatch<'js>(ctx: &Ctx<'js>, exports: Object<'js>, call: Call<'_>) -> rquick
     let result = match call {
         Call::Initialize => {
             let description = Object::new(ctx.clone())?;
-            for key in ["capabilities", "tools"] {
-                description.set(key, exports.get::<_, JsValue<'_>>(key)?)?;
+            let capabilities: JsValue<'_> = exports.get("capabilities")?;
+            if let Some(capabilities) = capabilities.as_object()
+                && let Some(points) = capabilities.get::<_, Option<Array<'_>>>("points")?
+            {
+                let mut hook = false;
+                let mut driver = false;
+                for point in points.iter::<String>() {
+                    let point = point?;
+                    hook |= HookPoint::parse(&point).is_some();
+                    driver |= point == "driver";
+                }
+                if hook {
+                    exports.get::<_, Function<'_>>("hook")?;
+                }
+                if driver {
+                    exports.get::<_, Function<'_>>("driver")?;
+                }
             }
+            description.set("capabilities", capabilities)?;
+            description.set("tools", exports.get::<_, JsValue<'_>>("tools")?)?;
             description.into_value()
         }
-        Call::Invoke(name, input) => {
-            let invoke: Function<'_> = exports.get("invoke")?;
-            invoke.call((This(exports), name, ctx.json_parse(input.to_string())?))?
-        }
+        Call::Invoke(name, input, state) => call_named(ctx, exports, "invoke", name, input, state)?,
         Call::Guard(input) => {
             let guard: Function<'_> = exports.get("guard")?;
             guard.call((This(exports), ctx.json_parse(input.to_string())?))?
+        }
+        Call::Hook(point, input, state) => {
+            call_named(ctx, exports, "hook", point.as_str(), input, state)?
+        }
+        Call::Driver(input) => {
+            let driver: Function<'_> = exports.get("driver")?;
+            driver.call((This(exports), ctx.json_parse(input.to_string())?))?
         }
     };
     if !result.is_object() || result.is_array() || result.is_promise() {
@@ -320,6 +374,28 @@ fn dispatch<'js>(ctx: &Ctx<'js>, exports: Object<'js>, call: Call<'_>) -> rquick
         return Err(Error::new_from_js("plugin result", "JSON"));
     };
     json.to_string()
+}
+
+fn call_named<'js>(
+    ctx: &Ctx<'js>,
+    exports: Object<'js>,
+    export: &str,
+    name: &str,
+    input: &Value,
+    state: Option<&Value>,
+) -> rquickjs::Result<JsValue<'js>> {
+    let function: Function<'_> = exports.get(export)?;
+    let input = ctx.json_parse(input.to_string())?;
+    if let Some(state) = state {
+        function.call((
+            This(exports),
+            name,
+            input,
+            ctx.json_parse(state.to_string())?,
+        ))
+    } else {
+        function.call((This(exports), name, input))
+    }
 }
 
 fn js_error(ctx: &Ctx<'_>, err: Error, deadline: Instant) -> String {

@@ -14,7 +14,9 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use vf_harness::builtin::{self, guard::PermissionMode};
-use vf_harness::ext::{BoxFuture, Contribution, Item, Origin, Registry, Tool, ToolCtx, ToolOutput, ToolSpec};
+use vf_harness::ext::{
+    BoxFuture, Contribution, Item, Origin, Registry, Tool, ToolCtx, ToolOutput, ToolSpec,
+};
 use vf_harness::front::web::router;
 use vf_harness::kernel::lock::ProcLock;
 use vf_harness::kernel::model::{
@@ -139,7 +141,10 @@ impl Tool for ControlledWrite {
             if let Some(release) = &self.release {
                 release.notified().await;
             }
-            ToolOutput { file_path: Some(path.to_str().unwrap().to_owned()), ..ToolOutput::ok("done") }
+            ToolOutput {
+                file_path: Some(path.to_str().unwrap().to_owned()),
+                ..ToolOutput::ok("done")
+            }
         })
     }
 }
@@ -172,7 +177,11 @@ fn names_match(dir: &Path, left: &str, right: &str) -> bool {
 async fn wait_done(events: &mut vf_harness::kernel::EventStream) {
     loop {
         let event = events.next().await.expect("run ended without a receipt");
-        if let ServerEvent::RunState { phase: RunPhase::Done, .. } = event.ev {
+        if let ServerEvent::RunState {
+            phase: RunPhase::Done,
+            ..
+        } = event.ev
+        {
             break;
         }
     }
@@ -202,20 +211,33 @@ async fn assert_spellings_share_one_write_lock(left: &'static str, right: &'stat
     let second = Arc::new(ControlledWrite::new(right, b"second write", false));
     let a = start_controlled_writer(data.path(), first.clone());
     let b = start_controlled_writer(data.path(), second.clone());
-    let a_addr = a.open(root.clone(), HostInjection::default()).await.unwrap();
-    let b_addr = b.open(root.clone(), HostInjection::default()).await.unwrap();
+    let a_addr = a
+        .open(root.clone(), HostInjection::default())
+        .await
+        .unwrap();
+    let b_addr = b
+        .open(root.clone(), HostInjection::default())
+        .await
+        .unwrap();
     let mut a_events = a.subscribe(&a_addr, Cursor::Live).unwrap();
     let mut b_events = b.subscribe(&b_addr, Cursor::Live).unwrap();
-    a.dispatch(prompt(&a_addr, "a", &format!("write {left}"))).await.unwrap();
+    a.dispatch(prompt(&a_addr, "a", &format!("write {left}")))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         first.wrote.notified().await;
-        b.dispatch(prompt(&b_addr, "b", &format!("write {right}"))).await.unwrap();
+        b.dispatch(prompt(&b_addr, "b", &format!("write {right}")))
+            .await
+            .unwrap();
         second.targeted.notified().await;
         if folds {
             // The second spelling waits for the lock the first creator holds.
             let blocked = !second.called.load(Ordering::Relaxed);
             first.release.as_ref().unwrap().notify_one();
-            assert!(blocked, "{right:?} was written while {left:?} was being created");
+            assert!(
+                blocked,
+                "{right:?} was written while {left:?} was being created"
+            );
             wait_done(&mut a_events).await;
             wait_done(&mut b_events).await;
         } else {
@@ -247,7 +269,11 @@ async fn assert_spellings_share_one_write_lock(left: &'static str, right: &'stat
     let second_before: Option<&[u8]> = if folds { Some(b"first write") } else { None };
     assert_eq!(bytes(before).as_deref(), second_before);
     assert_eq!(bytes(after).as_deref(), Some(&b"second write"[..]));
-    let first_now: &[u8] = if folds { b"second write" } else { b"first write" };
+    let first_now: &[u8] = if folds {
+        b"second write"
+    } else {
+        b"first write"
+    };
     assert_eq!(fs::read(root.join(left)).unwrap(), first_now);
     assert_eq!(fs::read(root.join(right)).unwrap(), b"second write");
 
@@ -256,10 +282,24 @@ async fn assert_spellings_share_one_write_lock(left: &'static str, right: &'stat
             &a,
             &a_addr,
             left,
-            if folds { FileRollbackStatus::Conflict } else { FileRollbackStatus::Clean },
-            if folds { FileRollbackChoice::KeepCurrent } else { FileRollbackChoice::RestoreBefore },
+            if folds {
+                FileRollbackStatus::Conflict
+            } else {
+                FileRollbackStatus::Clean
+            },
+            if folds {
+                FileRollbackChoice::KeepCurrent
+            } else {
+                FileRollbackChoice::RestoreBefore
+            },
         ),
-        (&b, &b_addr, right, FileRollbackStatus::Clean, FileRollbackChoice::RestoreBefore),
+        (
+            &b,
+            &b_addr,
+            right,
+            FileRollbackStatus::Clean,
+            FileRollbackChoice::RestoreBefore,
+        ),
     ] {
         let tip = kernel.snapshot(addr).unwrap().head.unwrap();
         let plan = kernel
@@ -291,7 +331,11 @@ async fn spellings_of_one_entry_in_one_branch_form_one_rollback_range() {
             assert_eq!(file.status, FileRollbackStatus::Clean);
             assert_eq!(file.default_choice, Some(FileRollbackChoice::RestoreBefore));
             assert_eq!(file.call_node_ids, [first, second]);
-            let ack = f.kernel.dispatch(apply(&f.addr, &plan, "rollback", &[left])).await.unwrap();
+            let ack = f
+                .kernel
+                .dispatch(apply(&f.addr, &plan, "rollback", &[left]))
+                .await
+                .unwrap();
             f.settled(&ack).await;
             assert!(!f.root.join(left).exists());
             assert!(!f.root.join(right).exists());
@@ -385,17 +429,26 @@ async fn assert_file_write_images(
         second.targeted.notified().await;
         let blocked = !second.called.load(Ordering::Relaxed);
         first.release.as_ref().unwrap().notify_one();
-        assert!(blocked, "second write entered while the first still held its images");
+        assert!(
+            blocked,
+            "second write entered while the first still held its images"
+        );
 
         for events in [&mut a_events, &mut b_events] {
             loop {
                 let event = events.next().await.expect("run ended without a receipt");
-                if let ServerEvent::RunState { phase: RunPhase::Done, .. } = event.ev {
+                if let ServerEvent::RunState {
+                    phase: RunPhase::Done,
+                    ..
+                } = event.ev
+                {
                     break;
                 }
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(fs::read(&first_file).unwrap(), b"second write");
     assert_eq!(fs::read(&second_file).unwrap(), b"second write");
 
@@ -409,8 +462,9 @@ async fn assert_file_write_images(
             &b"second write"[..],
         ),
     ] {
-        let (before, after): (String, String) = conn.query_row(
-            "SELECT f.before_blob_hash, f.after_blob_hash FROM fs_write_file f
+        let (before, after): (String, String) = conn
+            .query_row(
+                "SELECT f.before_blob_hash, f.after_blob_hash FROM fs_write_file f
              JOIN node n ON n.id = f.call_node_id JOIN session s ON s.id = n.session_id
              WHERE s.uid = ?1 AND f.file_path = ?2",
                 params![addr.session, path],
@@ -752,7 +806,9 @@ fn data_directory_refuses_an_older_write_lock_protocol_in_both_directions() {
         SessionKernel::start(KernelConfig {
             data_dir: data.path().to_owned(),
             model: Arc::new(Script),
-            registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+            registry: Arc::new(Registry::new(builtin::core_contributions(
+                PermissionMode::FullAccess,
+            ))),
         })
     };
 
@@ -784,10 +840,13 @@ fn data_directory_refuses_an_older_write_lock_protocol_in_both_directions() {
     // Rows from before the upgrade stay readable and updatable. New rows from the older build fail.
     let conn = db::open(&path).unwrap();
     let protocol: i64 = conn
-        .query_row("SELECT lock_protocol FROM run WHERE id = 1", [], |row| row.get(0))
+        .query_row("SELECT lock_protocol FROM run WHERE id = 1", [], |row| {
+            row.get(0)
+        })
         .unwrap();
     assert_eq!(protocol, 1);
-    conn.execute("UPDATE run SET status = 'aborted' WHERE id = 1", []).unwrap();
+    conn.execute("UPDATE run SET status = 'aborted' WHERE id = 1", [])
+        .unwrap();
     for sql in [
         "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms)
          VALUES (1, 'side', 'legacy', 1, 'done', 1)",
@@ -818,10 +877,18 @@ fn schema_refuses_an_older_build_that_starts_after_the_instance_lock() {
     let err = db::ensure_schema(&mut conn, &lock).unwrap_err();
     assert!(err.to_string().contains("older build"), "{err}");
     let count = |kind: &str| -> i64 {
-        conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type = ?1", [kind], |row| row.get(0))
-            .unwrap()
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = ?1",
+            [kind],
+            |row| row.get(0),
+        )
+        .unwrap()
     };
-    assert_eq!((count("table"), count("trigger")), (0, 0), "the schema transaction rolled back");
+    assert_eq!(
+        (count("table"), count("trigger")),
+        (0, 0),
+        "the schema transaction rolled back"
+    );
     drop(legacy);
     db::ensure_schema(&mut conn, &lock).unwrap();
     let installed: i64 = conn
@@ -1114,29 +1181,58 @@ async fn rollback_and_undo_recreate_deleted_files_with_recorded_modes() {
     let f = Fixture::new().await;
     let files = [("secret", 0o600u32), ("executable", 0o755)];
     let paths = files.map(|(path, _)| path);
-    let call = f.seed_call(&[("secret", Some("secret"), None), ("executable", Some("script"), None)]);
+    let call = f.seed_call(&[
+        ("secret", Some("secret"), None),
+        ("executable", Some("script"), None),
+    ]);
     let conn = f.conn();
     for (path, mode) in files {
         conn.execute(
             "UPDATE fs_write_file SET before_json = json_set(before_json, '$.Present.mode', ?3)
              WHERE call_node_id = ?1 AND file_path = ?2",
             params![call, path, mode],
-        ).unwrap();
+        )
+        .unwrap();
     }
-    let restore = f.kernel.dispatch(apply(&f.addr, &f.preflight(), "restore-mode", &paths)).await.unwrap();
+    let restore = f
+        .kernel
+        .dispatch(apply(&f.addr, &f.preflight(), "restore-mode", &paths))
+        .await
+        .unwrap();
     f.settled(&restore).await;
-    let mode_at = |path| fs::metadata(f.root.join(path)).unwrap().permissions().mode() & 0o777;
+    let mode_at = |path| {
+        fs::metadata(f.root.join(path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
     for (path, mode) in files {
         assert_eq!(mode_at(path), mode);
     }
 
-    let undo = |ack: &Ack| f.kernel.rollback_undo_preflight(
-        &f.addr, FileRollbackUndoPreflight { record: ack.node.unwrap() },
-    ).unwrap();
-    let remove = f.kernel.dispatch(apply(&f.addr, &undo(&restore), "undo-restore", &paths)).await.unwrap();
+    let undo = |ack: &Ack| {
+        f.kernel
+            .rollback_undo_preflight(
+                &f.addr,
+                FileRollbackUndoPreflight {
+                    record: ack.node.unwrap(),
+                },
+            )
+            .unwrap()
+    };
+    let remove = f
+        .kernel
+        .dispatch(apply(&f.addr, &undo(&restore), "undo-restore", &paths))
+        .await
+        .unwrap();
     f.settled(&remove).await;
     assert!(paths.iter().all(|path| !f.root.join(path).exists()));
-    let restore_again = f.kernel.dispatch(apply(&f.addr, &undo(&remove), "undo-remove", &paths)).await.unwrap();
+    let restore_again = f
+        .kernel
+        .dispatch(apply(&f.addr, &undo(&remove), "undo-remove", &paths))
+        .await
+        .unwrap();
     f.settled(&restore_again).await;
     for (path, mode) in files {
         assert_eq!(mode_at(path), mode);
@@ -1415,7 +1511,10 @@ async fn a_rollback_on_a_linked_target_fails_only_that_call_and_blocks_its_retry
         .iter()
         .find(|node| {
             node.kind == NodeKind::ToolCall
-                && node.meta.as_ref().is_some_and(|meta| meta["args"]["path"] == "file")
+                && node
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta["args"]["path"] == "file")
         })
         .unwrap()
         .id;
@@ -1423,7 +1522,11 @@ async fn a_rollback_on_a_linked_target_fails_only_that_call_and_blocks_its_retry
         .iter()
         .find(|node| node.kind == NodeKind::ToolResult && node.call_node_id == Some(call))
         .unwrap();
-    assert!(result.body.contains("file rollback is active"), "{}", result.body);
+    assert!(
+        result.body.contains("file rollback is active"),
+        "{}",
+        result.body
+    );
     assert_eq!(result.meta.as_ref().unwrap()["is_error"], true);
 
     // The retry checks the recorded target, so the link in the other workspace blocks it.
@@ -1435,7 +1538,10 @@ async fn a_rollback_on_a_linked_target_fails_only_that_call_and_blocks_its_retry
         action_id: "run_tool_here".to_owned(),
         input: json!({"call_node_id": call}),
     };
-    assert_eq!(f.kernel.dispatch(retry).await.unwrap_err().code(), "rollback_active");
+    assert_eq!(
+        f.kernel.dispatch(retry).await.unwrap_err().code(),
+        "rollback_active"
+    );
 }
 
 #[tokio::test]

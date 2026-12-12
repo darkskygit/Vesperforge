@@ -54,6 +54,7 @@ pub struct ActiveRunState {
     pub run_id: i64,
     pub epoch: u64,
     pub phase: RunPhase,
+    pub resume_turn_key: Option<String>,
     pub started_ms: i64,
     pub elapsed_s: u32,
     pub streaming_text: String,
@@ -68,6 +69,9 @@ pub struct ActiveRunState {
 pub enum SandboxBackendKind {
     Seatbelt,
     LandlockSeccomp,
+    Container,
+    Ssh,
+    Vm,
     #[default]
     Unavailable,
 }
@@ -77,6 +81,9 @@ impl SandboxBackendKind {
         match self {
             Self::Seatbelt => "Seatbelt",
             Self::LandlockSeccomp => "Landlock with seccomp",
+            Self::Container => "Container",
+            Self::Ssh => "SSH",
+            Self::Vm => "VM",
             Self::Unavailable => "Unavailable",
         }
     }
@@ -336,6 +343,8 @@ pub struct PathRunView {
     pub id: i64,
     pub epoch: i64,
     pub status: String,
+    #[serde(default)]
+    pub resume_turn_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -363,6 +372,8 @@ pub struct PluginRegistration {
     pub disabled: bool,
     #[serde(default)]
     pub views: Vec<PluginView>,
+    #[serde(flatten)]
+    pub declarations: PluginDeclarations,
     #[serde(default)]
     pub tier: PluginTier,
     #[serde(default)]
@@ -383,6 +394,35 @@ pub struct PluginRegistration {
     pub reload_report: Option<ReloadReport>,
     #[serde(default)]
     pub diagnostic: Option<ManifestDiagnostic>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginDeclarations {
+    #[serde(default)]
+    pub commands: Vec<DeclaredCommand>,
+    #[serde(default)]
+    pub theme: Option<DeclaredTheme>,
+    #[serde(default)]
+    pub keybindings: Vec<DeclaredKeybinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredCommand {
+    pub name: String,
+    pub description: String,
+    pub template: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeclaredTheme {
+    pub colors: BTreeMap<String, String>,
+    pub geometry: BTreeMap<String, f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredKeybinding {
+    pub chord: vf_gpui::input::KeyChord,
+    pub command: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -426,6 +466,7 @@ impl Default for PluginRegistration {
             origin: Origin::Project,
             disabled: false,
             views: Vec::new(),
+            declarations: PluginDeclarations::default(),
             tier: PluginTier::A,
             manifest_path: None,
             plugin_path: None,
@@ -444,12 +485,21 @@ impl Default for PluginRegistration {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientIntent {
+    FocusComposer,
     SendMessage {
         session_uid: String,
         branch_id: String,
         head_node_id: Option<i64>,
         text: String,
         model: String,
+        attachment_blobs: Vec<AttachmentBlobRef>,
+        op_id: String,
+    },
+    ResumeTurn {
+        session_uid: String,
+        branch_id: String,
+        turn_key: String,
+        text: String,
         attachment_blobs: Vec<AttachmentBlobRef>,
         op_id: String,
     },
@@ -464,8 +514,8 @@ pub enum ClientIntent {
     },
     ForkBranch {
         session_uid: String,
+        branch_id: String,
         node_id: i64,
-        new_branch_id: String,
         new_branch_name: String,
         op_id: String,
     },
@@ -604,6 +654,7 @@ pub struct ClientState {
     pub branches: BTreeMap<String, Branch>,
     pub nodes: BTreeMap<i64, Node>,
     pub execs: BTreeMap<i64, ExecOverlay>,
+    external_approval_call: Option<i64>,
     pub active_runs: BTreeMap<String, ActiveRunState>,
     pub plugin_docs: BTreeMap<(String, String, Option<String>, Option<String>), Value>,
     pub plugin_views: BTreeMap<String, Vec<RegisteredViewSpec>>,
@@ -681,6 +732,7 @@ impl ClientState {
             branches: BTreeMap::new(),
             nodes: BTreeMap::new(),
             execs: BTreeMap::new(),
+            external_approval_call: None,
             active_runs: BTreeMap::new(),
             plugin_docs: BTreeMap::new(),
             plugin_views: BTreeMap::new(),
@@ -784,6 +836,7 @@ impl ClientState {
             .collect();
         self.nodes.clear();
         self.execs.clear();
+        self.external_approval_call = None;
         self.active_runs.clear();
         self.plugin_docs.clear();
         self.local_states.clear();
@@ -1027,6 +1080,7 @@ impl ClientState {
                         run_id: run.id,
                         epoch: run.epoch.max(0) as u64,
                         phase,
+                        resume_turn_key: run.resume_turn_key,
                         started_ms: 0,
                         elapsed_s: 0,
                         streaming_text: String::new(),
@@ -1038,61 +1092,7 @@ impl ClientState {
             }
         }
         for av in snap.approvals {
-            let entry = self
-                .execs
-                .entry(av.approval.call_node_id)
-                .or_insert_with(|| {
-                    let ui_details =
-                        synthesize_tool_ui_details(&av.tool, &av.args, "", false, None);
-                    ExecOverlay {
-                        record: ExecRecord {
-                            call_node_id: av.approval.call_node_id,
-                            run_id: av.run_id,
-                            class: infer_exec_class(&av.tool),
-                            status: ExecStatus::Awaiting,
-                            final_args: Some(av.args.clone()),
-                            file_path: av
-                                .args
-                                .get("path")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            before_recipe: None,
-                            after_recipe: None,
-                            receipt_recipe: None,
-                        },
-                        tool_name: av.tool.clone(),
-                        duration_ms: None,
-                        elapsed_s: None,
-                        ui_details,
-                        raw_output: String::new(),
-                        is_error: false,
-                        needs_approval: true,
-                        denial_reason: None,
-                        sandbox_blocked: None,
-                        sandbox_failure: None,
-                        sandbox_details: None,
-                        sandbox_decision: SandboxDecisionState::None,
-                        had_approval: true,
-                        interrupted: false,
-                        adopted_from_branch: None,
-                        pending_approval: Some(av.approval.clone()),
-                    }
-                });
-            entry.record.status = ExecStatus::Awaiting;
-            entry.record.run_id = av.run_id;
-            if entry.record.final_args.is_none() && !av.args.is_null() {
-                entry.record.final_args = Some(av.args.clone());
-                entry.ui_details = synthesize_tool_ui_details(
-                    &entry.tool_name,
-                    &av.args,
-                    &entry.raw_output,
-                    entry.is_error,
-                    entry.duration_ms,
-                );
-            }
-            entry.needs_approval = true;
-            entry.had_approval = true;
-            entry.pending_approval = Some(av.approval);
+            self.register_approval(av.run_id, av.approval, av.tool, av.args);
         }
     }
 
@@ -1213,6 +1213,12 @@ impl ClientState {
                     return;
                 }
                 if scope == "plugin_trust" {
+                    if branch_id
+                        .as_deref()
+                        .is_some_and(|branch| self.active_branch_id() != Some(branch))
+                    {
+                        return;
+                    }
                     if value.get("removed").and_then(Value::as_bool) == Some(true) {
                         let target_id = value
                             .get("plugin_id")
@@ -1254,6 +1260,7 @@ impl ClientState {
                 run_id,
                 epoch,
                 phase,
+                resume_turn_key,
             } => {
                 if !self.matches_session(&session_uid) {
                     return;
@@ -1267,6 +1274,11 @@ impl ClientState {
                 }
                 if let Some(active) = self.ensure_run_epoch(&branch_id, run_id, epoch) {
                     active.phase = phase;
+                    active.resume_turn_key = if phase == RunPhase::Parked {
+                        resume_turn_key
+                    } else {
+                        None
+                    };
                     if matches!(phase, RunPhase::Done | RunPhase::Failed | RunPhase::Fenced) {
                         active.streaming_text.clear();
                         active.streaming_reasoning.clear();
@@ -1391,59 +1403,7 @@ impl ClientState {
                 if !self.matches_session(&session_uid) {
                     return;
                 }
-                let class = infer_exec_class(&tool);
-                let overlay = self.execs.entry(approval.call_node_id).or_insert_with(|| {
-                    let ui_details = synthesize_tool_ui_details(&tool, &args, "", false, None);
-                    ExecOverlay {
-                        record: ExecRecord {
-                            call_node_id: approval.call_node_id,
-                            run_id,
-                            class,
-                            status: ExecStatus::Awaiting,
-                            final_args: Some(args.clone()),
-                            file_path: args
-                                .get("path")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            before_recipe: None,
-                            after_recipe: None,
-                            receipt_recipe: None,
-                        },
-                        tool_name: tool.clone(),
-                        duration_ms: None,
-                        elapsed_s: None,
-                        ui_details,
-                        raw_output: String::new(),
-                        is_error: false,
-                        needs_approval: true,
-                        denial_reason: None,
-                        sandbox_blocked: None,
-                        sandbox_failure: None,
-                        sandbox_details: None,
-                        sandbox_decision: SandboxDecisionState::None,
-                        had_approval: true,
-                        interrupted: false,
-                        adopted_from_branch: None,
-                        pending_approval: Some(approval.clone()),
-                    }
-                });
-                overlay.tool_name = tool;
-                overlay.record.run_id = run_id;
-                overlay.record.class = class;
-                overlay.record.status = ExecStatus::Awaiting;
-                overlay.needs_approval = true;
-                overlay.had_approval = true;
-                overlay.pending_approval = Some(approval);
-                if !args.is_null() {
-                    overlay.record.final_args = Some(args.clone());
-                    overlay.ui_details = synthesize_tool_ui_details(
-                        &overlay.tool_name,
-                        &args,
-                        &overlay.raw_output,
-                        overlay.is_error,
-                        overlay.duration_ms,
-                    );
-                }
+                self.register_approval(run_id, approval, tool, args);
             }
             ServerEvent::FileRollbackSettled {
                 session_uid,
@@ -1648,41 +1608,24 @@ impl ClientState {
         })
     }
 
-    /// Creates a new branch pointer at `node_id` and activates it (0 nodes, 0 runs).
+    /// Requests a fork from the current branch. The server assigns its branch ID.
     pub fn fork_at_node(&mut self, node_id: i64) -> Option<ClientIntent> {
-        let session_uid = self.session.as_ref()?.uid.clone();
-        let mut idx = self.next_branch_counter;
-        while self.branches.contains_key(&format!("branch-{idx}")) {
-            idx = idx.saturating_add(1);
-        }
-        self.next_branch_counter = idx.saturating_add(1);
-        let new_id = format!("branch-{idx}");
-        let new_name = new_id.clone();
-
-        self.branches.insert(
-            new_id.clone(),
-            Branch {
-                session_uid: session_uid.clone(),
-                id: new_id.clone(),
-                name: new_name.clone(),
-                head_node_id: Some(node_id),
-                rev: 1,
-                updated_ms: 0,
-            },
-        );
-        if let Some(s) = self.session.as_mut() {
-            s.active_branch = new_id.clone();
-        }
+        let session = self.session.as_ref()?;
+        let session_uid = session.uid.clone();
+        let branch_id = session.active_branch.clone();
+        let new_branch_name = loop {
+            let name = format!("branch-{}", self.next_branch_counter);
+            self.next_branch_counter = self.next_branch_counter.checked_add(1)?;
+            if !self.branches.values().any(|branch| branch.name == name) {
+                break name;
+            }
+        };
         let op_id = self.next_op_id();
-        self.toast = Some(ToastMessage {
-            text: format!("Forked {new_name}. Nothing was rerun."),
-            tone: Tone::Accent,
-        });
         Some(ClientIntent::ForkBranch {
             session_uid,
+            branch_id,
             node_id,
-            new_branch_id: new_id,
-            new_branch_name: new_name,
+            new_branch_name,
             op_id,
         })
     }
@@ -2113,6 +2056,7 @@ impl ClientState {
                 run_id,
                 epoch,
                 phase: RunPhase::Running,
+                resume_turn_key: None,
                 started_ms: 0,
                 elapsed_s: 0,
                 streaming_text: String::new(),
@@ -2124,11 +2068,121 @@ impl ClientState {
             entry.run_id = run_id;
             entry.epoch = epoch;
             entry.phase = RunPhase::Running;
+            entry.resume_turn_key = None;
             entry.streaming_text.clear();
             entry.streaming_reasoning.clear();
             entry.reasoning_collapsed = false;
         }
         Some(entry)
+    }
+
+    /// Applies the actionable values carried by a live or restored approval receipt.
+    fn register_approval(&mut self, run_id: i64, approval: ApprovalId, tool: String, args: Value) {
+        let call_id = approval.call_node_id;
+        let class = infer_exec_class(&tool);
+        let file_path = args.get("path").and_then(Value::as_str).map(str::to_owned);
+        if !self.execs.contains_key(&call_id) {
+            self.ingest_exec_record(ExecRecord {
+                call_node_id: call_id,
+                run_id,
+                class,
+                status: ExecStatus::Awaiting,
+                final_args: None,
+                file_path: None,
+                before_recipe: None,
+                after_recipe: None,
+                receipt_recipe: None,
+            });
+        }
+        if let Some(overlay) = self.execs.get_mut(&call_id) {
+            overlay.tool_name = tool;
+            overlay.record.run_id = run_id;
+            overlay.record.class = class;
+            overlay.record.status = ExecStatus::Awaiting;
+            overlay.record.file_path = file_path;
+            overlay.needs_approval = true;
+            overlay.had_approval = true;
+            overlay.pending_approval = Some(approval);
+            overlay.is_error = false;
+            overlay.ui_details = synthesize_tool_ui_details(
+                &overlay.tool_name,
+                &args,
+                &overlay.raw_output,
+                false,
+                overlay.duration_ms,
+            );
+            overlay.record.final_args = Some(args);
+        }
+    }
+
+    pub fn external_approval(&self) -> Option<(i64, &ExecOverlay)> {
+        if let Some(call_id) = self.external_approval_call
+            && let Some(overlay) = self.execs.get(&call_id)
+            && self.is_external_approval(call_id, overlay)
+        {
+            return Some((call_id, overlay));
+        }
+        self.execs.iter().find_map(|(&call_id, overlay)| {
+            self.is_external_approval(call_id, overlay)
+                .then_some((call_id, overlay))
+        })
+    }
+
+    fn is_external_approval(&self, call_id: i64, overlay: &ExecOverlay) -> bool {
+        overlay.needs_approval
+            && overlay.pending_approval.is_some()
+            && !self.nodes.contains_key(&call_id)
+    }
+
+    pub(crate) fn keep_external_approval(&mut self, previous: Option<i64>) {
+        self.external_approval_call = previous;
+        self.external_approval_call = self.external_approval().map(|(call_id, _)| call_id);
+    }
+
+    pub(crate) fn visible_approval(&self, call_id: i64) -> Option<&ApprovalId> {
+        let overlay = self.execs.get(&call_id)?;
+        if !overlay.needs_approval
+            || (!self.nodes.contains_key(&call_id)
+                && self
+                    .external_approval()
+                    .is_none_or(|(visible, _)| visible != call_id))
+        {
+            return None;
+        }
+        overlay.pending_approval.as_ref()
+    }
+
+    pub fn resume_turn_key(&self, branch_id: &str) -> Option<&str> {
+        self.active_runs
+            .get(branch_id)
+            .filter(|run| run.phase == RunPhase::Parked)
+            .and_then(|run| run.resume_turn_key.as_deref())
+    }
+
+    pub fn is_archived_rollback(&self, node_id: i64) -> bool {
+        self.nodes
+            .get(&node_id)
+            .and_then(|node| node.meta.as_ref())
+            .is_some_and(|meta| meta.get("archived_rollback").is_some())
+    }
+
+    pub fn is_archived_unknown(&self, call_id: i64) -> bool {
+        self.nodes
+            .get(&call_id)
+            .and_then(|node| node.meta.as_ref())
+            .is_some_and(|meta| {
+                meta.pointer("/archived_exec/state").and_then(Value::as_str) == Some("unknown")
+            })
+    }
+
+    pub(crate) fn has_unknown_skip(&self, call_id: i64) -> bool {
+        self.active_branch_path()
+            .iter()
+            .any(|node| node.call_node_id == Some(call_id) && is_unknown_skip(node))
+    }
+
+    pub(crate) fn is_read_only_unknown(&self, call_id: i64) -> bool {
+        self.is_archived_unknown(call_id) || self.has_unknown_skip(call_id)
     }
 
     fn ingest_exec_record(&mut self, rec: ExecRecord) {
@@ -2175,9 +2229,16 @@ impl ClientState {
                     .and_then(Value::as_str)
                     .unwrap_or("tool")
                     .to_owned();
-                let explicit_ui = meta.get("ui_details").cloned();
-                let args = meta
-                    .get("args")
+                let archived_args = meta
+                    .pointer("/archived_exec/final_args")
+                    .filter(|args| !args.is_null());
+                let explicit_ui = if archived_args.is_some() {
+                    None
+                } else {
+                    meta.get("ui_details").cloned()
+                };
+                let args = archived_args
+                    .or_else(|| meta.get("args"))
                     .cloned()
                     .or_else(|| serde_json::from_str::<Value>(&node.body).ok())
                     .unwrap_or_else(|| json!({}));
@@ -2185,7 +2246,11 @@ impl ClientState {
                 let ui_details = explicit_ui.clone().unwrap_or_else(|| {
                     synthesize_tool_ui_details(&tool_name, &args, "", false, duration_ms)
                 });
-                let status = parse_exec_status(meta.get("status").and_then(Value::as_str));
+                let status = parse_exec_status(
+                    meta.pointer("/archived_exec/state")
+                        .or_else(|| meta.get("status"))
+                        .and_then(Value::as_str),
+                );
                 let entry = self.execs.entry(node.id).or_insert_with(|| ExecOverlay {
                     record: ExecRecord {
                         call_node_id: node.id,
@@ -2314,42 +2379,67 @@ impl ClientState {
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                overlay.record.status = if meta.get("denial_reason").is_some()
-                    || meta.get("status").and_then(Value::as_str) == Some("denied")
-                {
-                    ExecStatus::Denied
-                } else if overlay.is_error {
-                    ExecStatus::Failed
-                } else {
-                    ExecStatus::Done
-                };
+                overlay.record.status = meta
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .and_then(ExecStatus::parse)
+                    .unwrap_or_else(|| {
+                        if meta.get("denial_reason").is_some() {
+                            ExecStatus::Denied
+                        } else if overlay.is_error {
+                            ExecStatus::Failed
+                        } else {
+                            ExecStatus::Done
+                        }
+                    });
+                overlay.is_error |= matches!(
+                    overlay.record.status,
+                    ExecStatus::Denied | ExecStatus::Failed
+                );
                 overlay.needs_approval = false;
                 overlay.pending_approval = None;
                 if let Some(d) = meta.get("duration_ms").and_then(Value::as_u64) {
                     overlay.duration_ms = Some(d);
                 }
-                if let Some(ui) = meta.get("ui_details") {
-                    overlay.ui_details = ui.clone();
-                } else if let Some(args) = meta
-                    .get("args")
-                    .cloned()
-                    .or_else(|| overlay.record.final_args.clone())
+                if let Some(args) = meta.get("final_args") {
+                    overlay.record.final_args = Some(args.clone());
+                    overlay.record.file_path =
+                        args.get("path").and_then(Value::as_str).map(str::to_owned);
+                }
+                let ui = meta.get("ui_details").and_then(Value::as_object);
+                if let Some(details) =
+                    ui.filter(|details| details.keys().any(|key| key != "plugins"))
                 {
-                    overlay.ui_details = synthesize_tool_ui_details(
-                        &overlay.tool_name,
-                        &args,
-                        &overlay.raw_output,
-                        overlay.is_error,
-                        overlay.duration_ms,
-                    );
-                } else if overlay.ui_details == json!({}) {
-                    overlay.ui_details = synthesize_tool_ui_details(
-                        &overlay.tool_name,
-                        &json!({}),
-                        &overlay.raw_output,
-                        overlay.is_error,
-                        overlay.duration_ms,
-                    );
+                    overlay.ui_details = Value::Object(details.clone());
+                } else {
+                    let args = meta
+                        .get("final_args")
+                        .or_else(|| meta.get("args"))
+                        .or(overlay.record.final_args.as_ref());
+                    if args.is_some() || overlay.ui_details == json!({}) {
+                        let mut synthesized = synthesize_tool_ui_details(
+                            &overlay.tool_name,
+                            args.unwrap_or(&Value::Null),
+                            &overlay.raw_output,
+                            overlay.is_error,
+                            overlay.duration_ms,
+                        );
+                        if meta.get("final_args").is_some() {
+                            for key in ["sandbox", "sandbox_allowed_once"] {
+                                if let Some(value) = overlay.ui_details.get(key)
+                                    && let Some(details) = synthesized.as_object_mut()
+                                {
+                                    details.insert(key.to_owned(), value.clone());
+                                }
+                            }
+                            overlay.ui_details = synthesized;
+                        } else {
+                            merge_json_object(&mut overlay.ui_details, &synthesized);
+                        }
+                    }
+                    if let Some(plugins) = ui.and_then(|details| details.get("plugins")) {
+                        merge_json_object(&mut overlay.ui_details, &json!({"plugins": plugins}));
+                    }
                 }
                 if let Some(branch) = meta.get("adopted_from").and_then(Value::as_str) {
                     overlay.adopted_from_branch = Some(branch.to_owned());
@@ -2383,6 +2473,16 @@ impl ClientState {
             _ => {}
         }
     }
+}
+
+pub(crate) fn is_unknown_skip(node: &Node) -> bool {
+    node.kind == NodeKind::SkippedToolResult
+        && node
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("status"))
+            .and_then(Value::as_str)
+            == Some("unknown")
 }
 
 pub fn slot_storage_key(slot: &ViewSlot) -> String {
@@ -2938,10 +3038,12 @@ mod tests {
         let fork_intent = st.fork_at_node(1);
         assert!(matches!(
             fork_intent,
-            Some(ClientIntent::ForkBranch { ref new_branch_id, .. }) if new_branch_id == "branch-2"
+            Some(ClientIntent::ForkBranch { ref branch_id, ref new_branch_name, .. })
+                if branch_id == "main" && new_branch_name == "branch-2"
         ));
         assert!(st.branches.contains_key("branch-1"));
-        assert!(st.branches.contains_key("branch-2"));
+        assert!(!st.branches.contains_key("branch-2"));
+        assert_eq!(st.active_branch_id(), Some("main"));
     }
 
     #[test]
@@ -2961,6 +3063,7 @@ mod tests {
                 id: 7,
                 epoch: 2,
                 status: "running".to_owned(),
+                resume_turn_key: None,
             }),
             approvals: Vec::new(),
             plugins: Vec::new(),
@@ -3037,6 +3140,7 @@ mod tests {
                 run_id: 7,
                 epoch: 2,
                 phase: RunPhase::Fenced,
+                resume_turn_key: None,
             },
         });
         assert!(!st.active_runs.contains_key("main"));
@@ -3223,6 +3327,7 @@ mod tests {
                 run_id: 7,
                 epoch: 1,
                 phase: RunPhase::Aborted,
+                resume_turn_key: None,
             },
         });
         assert!(!st.has_pending_approval());

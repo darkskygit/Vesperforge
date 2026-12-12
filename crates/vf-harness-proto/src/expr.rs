@@ -35,15 +35,41 @@ pub struct EvalContext<'a> {
 /// Deterministic error returned when parsing or evaluating a bounded micro-expression fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
-    ParseError { pos: usize, message: String },
-    DepthExceeded { depth: usize, max: usize },
-    BudgetExceeded { ops: usize, max: usize },
-    TypeMismatch { expected: &'static str, found: &'static str },
-    UnknownRoot { name: String },
-    UnknownFunction { name: String },
-    ArityMismatch { name: String, expected: &'static str, got: usize },
-    ArrayLimitExceeded { len: usize, max: usize },
-    StringLimitExceeded { len: usize, max: usize },
+    ParseError {
+        pos: usize,
+        message: String,
+    },
+    DepthExceeded {
+        depth: usize,
+        max: usize,
+    },
+    BudgetExceeded {
+        ops: usize,
+        max: usize,
+    },
+    TypeMismatch {
+        expected: &'static str,
+        found: &'static str,
+    },
+    UnknownRoot {
+        name: String,
+    },
+    UnknownFunction {
+        name: String,
+    },
+    ArityMismatch {
+        name: String,
+        expected: &'static str,
+        got: usize,
+    },
+    ArrayLimitExceeded {
+        len: usize,
+        max: usize,
+    },
+    StringLimitExceeded {
+        len: usize,
+        max: usize,
+    },
 }
 
 impl fmt::Display for EvalError {
@@ -468,7 +494,8 @@ impl Lexer {
             if ch.is_ascii_digit() {
                 raw.push(ch);
                 self.advance();
-            } else if ch == '.' && !is_float && self.peek_next().is_some_and(|n| n.is_ascii_digit()) {
+            } else if ch == '.' && !is_float && self.peek_next().is_some_and(|n| n.is_ascii_digit())
+            {
                 is_float = true;
                 raw.push(ch);
                 self.advance();
@@ -549,16 +576,15 @@ impl Lexer {
     fn lex_backtick_template(&mut self) -> Result<Vec<RawTemplatePart>, EvalError> {
         let start = self.pos;
         self.advance();
-        scan_template_parts(&self.chars, &mut self.pos, true, &self.budget).map_err(|err| {
-            match err {
-                EvalError::ParseError { message, .. } if message == "unterminated template literal" => {
-                    EvalError::ParseError {
-                        pos: start,
-                        message,
-                    }
+        scan_template_parts(&self.chars, &mut self.pos, true, &self.budget).map_err(|err| match err
+        {
+            EvalError::ParseError { message, .. } if message == "unterminated template literal" => {
+                EvalError::ParseError {
+                    pos: start,
+                    message,
                 }
-                other => other,
             }
+            other => other,
         })
     }
 }
@@ -961,10 +987,11 @@ impl Parser {
                             kind: TokenKind::Int(idx),
                             pos,
                         }) if *idx >= 0 => {
-                            let idx_usize = usize::try_from(*idx).map_err(|_| EvalError::ParseError {
-                                pos: *pos,
-                                message: "index exceeds platform usize".to_owned(),
-                            })?;
+                            let idx_usize =
+                                usize::try_from(*idx).map_err(|_| EvalError::ParseError {
+                                    pos: *pos,
+                                    message: "index exceeds platform usize".to_owned(),
+                                })?;
                             Ok((String::new(), Some(idx_usize)))
                         }
                         Some(tok) => Err(EvalError::ParseError {
@@ -998,10 +1025,11 @@ impl Parser {
                             kind: TokenKind::Int(idx),
                             pos,
                         }) if *idx >= 0 => {
-                            let idx_usize = usize::try_from(*idx).map_err(|_| EvalError::ParseError {
-                                pos: *pos,
-                                message: "index exceeds platform usize".to_owned(),
-                            })?;
+                            let idx_usize =
+                                usize::try_from(*idx).map_err(|_| EvalError::ParseError {
+                                    pos: *pos,
+                                    message: "index exceeds platform usize".to_owned(),
+                                })?;
                             PathSegment::Index(idx_usize)
                         }
                         Some(Token {
@@ -1011,8 +1039,9 @@ impl Parser {
                         Some(tok) => {
                             return Err(EvalError::ParseError {
                                 pos: tok.pos,
-                                message: "expected non-negative integer or string index inside '[]'"
-                                    .to_owned(),
+                                message:
+                                    "expected non-negative integer or string index inside '[]'"
+                                        .to_owned(),
                             });
                         }
                         None => {
@@ -1253,10 +1282,13 @@ fn compile_template_parts(
         match part {
             RawTemplatePart::Literal(s) => segments.push(TemplateSegment::Literal(s)),
             RawTemplatePart::ExprSrc { pos, src } => {
-                let parsed = parse_expr_with_depth(&src, budget, depth).map_err(|err| match err {
-                    EvalError::ParseError { message, .. } => EvalError::ParseError { pos, message },
-                    other => other,
-                })?;
+                let parsed =
+                    parse_expr_with_depth(&src, budget, depth).map_err(|err| match err {
+                        EvalError::ParseError { message, .. } => {
+                            EvalError::ParseError { pos, message }
+                        }
+                        other => other,
+                    })?;
                 segments.push(TemplateSegment::Expr(parsed));
             }
         }
@@ -1265,7 +1297,10 @@ fn compile_template_parts(
 }
 
 /// Parses a template string containing `${expr}` interpolations into reusable segments.
-pub fn parse_template(template: &str, budget: &EvalBudget) -> Result<Vec<TemplateSegment>, EvalError> {
+pub fn parse_template(
+    template: &str,
+    budget: &EvalBudget,
+) -> Result<Vec<TemplateSegment>, EvalError> {
     if template.len() > budget.max_string_len {
         return Err(EvalError::StringLimitExceeded {
             len: template.len(),
@@ -1405,12 +1440,24 @@ fn eval_inner(
             BinaryOp::Eq => {
                 let lhs = eval_inner(left, ctx, budget, ops, depth + 1)?;
                 let rhs = eval_inner(right, ctx, budget, ops, depth + 1)?;
-                Ok(Value::Bool(values_equal(&lhs, &rhs, budget, ops, depth + 1)?))
+                Ok(Value::Bool(values_equal(
+                    &lhs,
+                    &rhs,
+                    budget,
+                    ops,
+                    depth + 1,
+                )?))
             }
             BinaryOp::Ne => {
                 let lhs = eval_inner(left, ctx, budget, ops, depth + 1)?;
                 let rhs = eval_inner(right, ctx, budget, ops, depth + 1)?;
-                Ok(Value::Bool(!values_equal(&lhs, &rhs, budget, ops, depth + 1)?))
+                Ok(Value::Bool(!values_equal(
+                    &lhs,
+                    &rhs,
+                    budget,
+                    ops,
+                    depth + 1,
+                )?))
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                 let lhs = eval_inner(left, ctx, budget, ops, depth + 1)?;
@@ -2151,14 +2198,24 @@ mod tests {
         assert_eq!(eval_expr("true", &ctx, &budget), Ok(json!(true)));
         assert_eq!(eval_expr("-42", &ctx, &budget), Ok(json!(-42)));
         assert_eq!(eval_expr("3.5", &ctx, &budget), Ok(json!(3.5)));
-        assert_eq!(eval_expr("$doc.meta.branch", &ctx, &budget), Ok(json!("main")));
-        assert_eq!(eval_expr("$doc.missing.deep", &ctx, &budget), Ok(Value::Null));
+        assert_eq!(
+            eval_expr("$doc.meta.branch", &ctx, &budget),
+            Ok(json!("main"))
+        );
+        assert_eq!(
+            eval_expr("$doc.missing.deep", &ctx, &budget),
+            Ok(Value::Null)
+        );
         assert_eq!(
             eval_expr("$doc.cases[1].name", &ctx, &budget),
             Ok(json!("test_beta_slow"))
         );
         assert_eq!(
-            eval_expr("$doc.score >= $local.threshold && $doc.count == 3.0", &ctx, &budget),
+            eval_expr(
+                "$doc.score >= $local.threshold && $doc.count == 3.0",
+                &ctx,
+                &budget
+            ),
             Ok(json!(true))
         );
         assert_eq!(
@@ -2170,7 +2227,11 @@ mod tests {
             Ok(json!("deny"))
         );
         assert_eq!(
-            eval_expr("starts_with($doc.cmd, \"git\") && ends_with($doc.cmd, \"'\")", &ctx, &budget),
+            eval_expr(
+                "starts_with($doc.cmd, \"git\") && ends_with($doc.cmd, \"'\")",
+                &ctx,
+                &budget
+            ),
             Ok(json!(true))
         );
     }
@@ -2191,7 +2252,11 @@ mod tests {
             Ok(json!(false))
         );
         assert_eq!(
-            eval_expr("!$doc.has_name || contains($doc.name, \"x\")", &ctx, &budget),
+            eval_expr(
+                "!$doc.has_name || contains($doc.name, \"x\")",
+                &ctx,
+                &budget
+            ),
             Ok(json!(true))
         );
         assert_eq!(
@@ -2350,11 +2415,19 @@ mod tests {
             Ok(json!(true))
         );
         assert_eq!(
-            eval_expr("$doc.neg_zero <= $doc.pos_zero && $doc.neg_zero >= $doc.pos_zero", &ctx, &budget),
+            eval_expr(
+                "$doc.neg_zero <= $doc.pos_zero && $doc.neg_zero >= $doc.pos_zero",
+                &ctx,
+                &budget
+            ),
             Ok(json!(true))
         );
         assert_eq!(
-            eval_expr("$doc.neg_int < $doc.big_u64 && $doc.big_u64 > $doc.neg_int", &ctx, &budget),
+            eval_expr(
+                "$doc.neg_int < $doc.big_u64 && $doc.big_u64 > $doc.neg_int",
+                &ctx,
+                &budget
+            ),
             Ok(json!(true))
         );
         assert_eq!(
@@ -2369,7 +2442,11 @@ mod tests {
         let sorted = must(eval_expr("sort($doc.mixed)", &ctx, &budget));
         assert_eq!(
             sorted,
-            json!([9_007_199_254_740_992.0_f64, 9_007_199_254_740_992_i64, 9_007_199_254_740_993_i64])
+            json!([
+                9_007_199_254_740_992.0_f64,
+                9_007_199_254_740_992_i64,
+                9_007_199_254_740_993_i64
+            ])
         );
     }
 

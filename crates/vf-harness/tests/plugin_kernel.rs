@@ -335,7 +335,7 @@ async fn reload_keeps_last_known_good_until_all_stages_pass() {
     );
     assert_eq!(pinned.sections()[1].1, "Review changed files");
 
-    registry.publish_global(vec![core("Updated core")]);
+    registry.publish_global(vec![core("Updated core")]).unwrap();
     assert_eq!(
         registry
             .pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new())
@@ -539,10 +539,8 @@ async fn process_contract() {
     let workspace = TempDir::new().unwrap();
     let directory = process_plugin(workspace.path(), WORKER);
     let trust = Arc::new(TrustStore::default());
-    let policy = SandboxPolicy {
-        mode: SandboxMode::WorkspaceWrite,
-        ..SandboxPolicy::read_only()
-    };
+    let canonical = workspace.path().canonicalize().unwrap();
+    let policy = SandboxPolicy::workspace_write(canonical.to_str().unwrap());
     let host = PluginHost::new(trust.clone(), policy).with_timeout(Duration::from_secs(1));
     let registry = Registry::new(vec![core("Core")]);
     let untrusted = registry
@@ -671,6 +669,63 @@ async fn process_contract() {
     );
 }
 
+#[tokio::test]
+async fn command_tool_writes_only_under_the_effective_workspace_policy() {
+    let unrelated_dir = TempDir::new().unwrap();
+    let unrelated = unrelated_dir.path().canonicalize().unwrap();
+    let cases = [
+        (
+            SandboxPolicy {
+                mode: SandboxMode::WorkspaceWrite,
+                ..SandboxPolicy::read_only()
+            },
+            false,
+        ),
+        (SandboxPolicy::danger_full_access(), true),
+        (
+            SandboxPolicy::workspace_write(unrelated.to_str().unwrap()),
+            false,
+        ),
+    ];
+    let script = WORKER.replace(
+        r#"    [ -n "${TMPDIR:-}" ] || exit 5
+    : > "$TMPDIR/tool-write" || exit 5"#,
+        r#"    if ( : > tool-write ) 2>/dev/null; then
+        [ -n "${TMPDIR:-}" ] || exit 5
+    else
+        [ -z "${TMPDIR:-}" ] || exit 5
+    fi"#,
+    );
+    assert_ne!(script, WORKER);
+    for (policy, should_write) in cases {
+        let workspace = TempDir::new().unwrap();
+        let directory = process_plugin(workspace.path(), &script);
+        let trust = Arc::new(TrustStore::default());
+        grant(&trust, workspace.path(), &directory);
+        let host = PluginHost::new(trust, policy);
+        let registry = Registry::new(vec![]);
+        registry
+            .plugin_reload(&host, workspace.path(), &directory)
+            .await
+            .unwrap();
+        let tool = registry
+            .pin_for_workspace(&addr(), workspace.path(), &BTreeSet::new())
+            .tool("repo.check")
+            .unwrap();
+        let output = tool
+            .call(
+                json!({}),
+                &ToolCtx {
+                    workspace: workspace.path().into(),
+                },
+            )
+            .await;
+        assert_eq!(output, ToolOutput::ok("checked"));
+        assert_eq!(workspace.path().join("tool-write").exists(), should_write);
+        assert!(!workspace.path().join("probe-write").exists());
+    }
+}
+
 async fn assert_child_stopped(pid: u32) {
     let pid = pid.to_string();
     for _ in 0..30 {
@@ -708,7 +763,9 @@ async fn reload_cas_keeps_concurrent_global_publication() {
         Poll::Ready(_) => panic!("reload completed before the isolated handshake was released"),
     })
     .await;
-    let revision = registry.publish_global(vec![core("Concurrent core")]);
+    let revision = registry
+        .publish_global(vec![core("Concurrent core")])
+        .unwrap();
     fs::write(workspace.path().join("release"), b"").unwrap();
     let error = reload.await.unwrap_err();
     assert_eq!(error.stage, ReloadStage::Publication);

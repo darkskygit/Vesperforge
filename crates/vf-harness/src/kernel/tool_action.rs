@@ -35,9 +35,14 @@ pub(super) fn restore_unknown_status(
         "SELECT e.call_node_id FROM exec e JOIN run r ON r.id = e.run_id
          WHERE r.session_id = ?1 AND e.state = 'unknown'",
     )?;
-    let unknown: std::collections::BTreeSet<i64> = stmt
+    let mut unknown: std::collections::BTreeSet<i64> = stmt
         .query_map([session], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    for call in nodes.iter().filter(|call| tree::archived_unknown(call)) {
+        if exec_state(conn, call.id)?.is_none() {
+            unknown.insert(call.id);
+        }
+    }
     if unknown.is_empty() {
         return Ok(());
     }
@@ -65,15 +70,18 @@ pub(super) fn settle_skipped_exec(
     tx: &Transaction<'_>,
     call: i64,
     state: Option<&str>,
-) -> Result<&'static str, KernelError> {
+) -> Result<(&'static str, Value), KernelError> {
     if state == Some("unknown") {
         tx.execute(
             "UPDATE exec SET state = 'failed' WHERE call_node_id = ?1 AND state = 'unknown'",
             [call],
         )?;
-        Ok(super::model::UNKNOWN_TEXT)
+        Ok((
+            super::model::UNKNOWN_TEXT,
+            json!({"is_error":true,"status":"unknown"}),
+        ))
     } else {
-        Ok(SKIPPED_TEXT)
+        Ok((SKIPPED_TEXT, json!({"is_error":true})))
     }
 }
 
@@ -229,13 +237,12 @@ impl SessionKernel {
                     None,
                 )
             } else {
-                let body = settle_skipped_exec(tx, call_id, state.as_deref())?;
-                (
-                    NodeKind::SkippedToolResult,
-                    body.to_owned(),
-                    json!({ "is_error": true }),
-                    None,
-                )
+                let (body, meta) = settle_skipped_exec(
+                    tx,
+                    call_id,
+                    tree::unsettled_state(call, state.as_deref()),
+                )?;
+                (NodeKind::SkippedToolResult, body.to_owned(), meta, None)
             };
             let id = tree::insert_node(
                 tx,
@@ -315,6 +322,8 @@ impl SessionKernel {
                     epoch,
                     session_id: session,
                     workspace,
+                    interactive: false,
+                    inherited_guards: Vec::new(),
                 },
                 call_node: id,
                 call: req,
@@ -476,6 +485,24 @@ mod tests {
             Ok((complete, unknown, insert_call("uncertain-retry", "unknown")?, insert_call("uncertain-skip", "unknown")?))
         }).unwrap();
 
+        let archive = |branch: &str| {
+            kernel.write(|tx| {
+            let session=tree::session(tx,&addr.session)?.id;
+            let id=tree::insert_node(tx, session, NewNode {
+                parent: None, gen_id: None, kind: NodeKind::ToolCall, call_node_id: None,
+                call_id: Some(branch), body: "",
+                meta: Some(json!({"tool":"counter","args":{"name":"fixture"},"archived_exec":{"state":"unknown"}})),
+            })?;
+            tx.execute(
+                "INSERT INTO branch (session_id,id,name,head_node_id,rev,updated_ms) VALUES (?1,?2,?2,?3,1,0)",
+                params![session,branch,id],
+            )?;
+            Ok(id)
+        }).unwrap()
+        };
+        let archived_skip = archive("archived-skip");
+        let archived_retry = archive("archived-retry");
+
         let fork = |name: &str| KernelCommand::Fork {
             addr: addr.clone(),
             op: OpId(format!("fork-{name}")),
@@ -524,6 +551,10 @@ mod tests {
         assert_eq!(
             nodes(&branch).last().unwrap().kind,
             NodeKind::SkippedToolResult
+        );
+        assert_eq!(
+            nodes(&branch).last().unwrap().meta,
+            Some(json!({"is_error":true}))
         );
         kernel
             .dispatch(action(
@@ -585,9 +616,31 @@ mod tests {
             NodeKind::SkippedToolResult
         );
 
+        assert!(matches!(
+            kernel
+                .dispatch(action(
+                    "archived-skip",
+                    "cannot-settle",
+                    "resolve_unknown_exec",
+                    json!({"call_node_id":archived_skip,"mark_done":true})
+                ))
+                .await,
+            Err(KernelError::Stale(_))
+        ));
+        kernel
+            .dispatch(action(
+                "archived-skip",
+                "skip-archive",
+                "mark_tool_skipped",
+                json!({"call_node_id":archived_skip}),
+            ))
+            .await
+            .unwrap();
+
         for (index, (branch, name, call_id)) in [
             (branch.as_str(), "run_tool_here", completed),
             ("uncertain-retry", "resolve_unknown_exec", unknown_retry),
+            ("archived-retry", "run_tool_here", archived_retry),
         ]
         .into_iter()
         .enumerate()
@@ -667,6 +720,31 @@ mod tests {
                 .as_deref(),
             Some("failed")
         );
+        for (branch, call) in [
+            ("uncertain-skip", unknown_skip),
+            ("uncertain-retry", unknown_retry),
+            ("archived-skip", archived_skip),
+            ("archived-retry", archived_retry),
+        ] {
+            assert_eq!(
+                kernel
+                    .with_db(|conn| exec_state(conn, call))
+                    .unwrap()
+                    .as_deref(),
+                branch.starts_with("uncertain-").then_some("failed")
+            );
+            let history = nodes(branch);
+            let skipped = history
+                .iter()
+                .find(|node| node.call_node_id == Some(call))
+                .unwrap();
+            assert_eq!(
+                skipped.meta,
+                Some(json!({"is_error":true,"status":"unknown"}))
+            );
+            assert_eq!(skipped.kind, NodeKind::SkippedToolResult);
+            assert_eq!(skipped.body, crate::kernel::model::UNKNOWN_TEXT);
+        }
         let original = nodes("uncertain-retry")
             .into_iter()
             .find(|node| node.id == unknown_retry)

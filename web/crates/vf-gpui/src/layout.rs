@@ -43,7 +43,11 @@ impl Rect {
 
     /// Snaps coordinates to device pixel boundaries for crisp 1px borders.
     pub fn snap(self, dpr: f32) -> Self {
-        let scale = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+        let scale = if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        };
         let snap_val = |v: f32| (v * scale).round() / scale;
         Self {
             x: snap_val(self.x),
@@ -245,13 +249,23 @@ pub fn layout_split_panes(
         (
             Rect::new(bounds.x, bounds.y, first_len, bounds.h),
             Rect::new(bounds.x + first_len, bounds.y, divider_px, bounds.h),
-            Rect::new(bounds.x + first_len + divider_px, bounds.y, second_len, bounds.h),
+            Rect::new(
+                bounds.x + first_len + divider_px,
+                bounds.y,
+                second_len,
+                bounds.h,
+            ),
         )
     } else {
         (
             Rect::new(bounds.x, bounds.y, bounds.w, first_len),
             Rect::new(bounds.x, bounds.y + first_len, bounds.w, divider_px),
-            Rect::new(bounds.x, bounds.y + first_len + divider_px, bounds.w, second_len),
+            Rect::new(
+                bounds.x,
+                bounds.y + first_len + divider_px,
+                bounds.w,
+                second_len,
+            ),
         )
     }
 }
@@ -300,7 +314,8 @@ mod tests {
 
     #[test]
     fn split_panes_enforces_min_160px_floor() {
-        let (left, div, right) = layout_split_panes(Rect::new(0.0, 0.0, 801.0, 500.0), true, 0.05, 160.0);
+        let (left, div, right) =
+            layout_split_panes(Rect::new(0.0, 0.0, 801.0, 500.0), true, 0.05, 160.0);
         assert!((left.w - 160.0).abs() < 0.01);
         assert_eq!(div.w, 1.0);
         assert!((right.w - 640.0).abs() < 0.01);

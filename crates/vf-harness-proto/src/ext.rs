@@ -108,6 +108,7 @@ impl SandboxPolicy {
 
     /// Monotonically combines `self` with `overlay`, never relaxing access, network,
     /// writable roots, or read denials.
+    /// Resolve aliases in the execution namespace before composing writable roots.
     pub fn tighten(&self, overlay: &Self) -> Self {
         let mode = self.mode.tighten(overlay.mode);
         let allow_network = self.allow_network && overlay.allow_network;
@@ -180,22 +181,19 @@ fn dedup_sorted(items: &[String]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn normalize_lexical_path(path: &str) -> Option<(bool, Vec<&str>)> {
-    if path.trim().is_empty() {
+fn workspace_components(path: &str) -> Option<Vec<&str>> {
+    if !path.starts_with('/') || path.contains(['\0', '\r', '\n']) {
         return None;
     }
-    let is_abs = path.starts_with('/');
     let mut segs = Vec::new();
     for seg in path.split('/') {
         match seg {
             "" | "." => {}
-            ".." => {
-                segs.pop()?;
-            }
+            ".." => return None,
             other => segs.push(other),
         }
     }
-    Some((is_abs, segs))
+    Some(segs)
 }
 
 fn tighten_workspace_root(
@@ -212,12 +210,9 @@ fn tighten_workspace_root(
     }
     match (base_root, overlay_root) {
         (Some(a), Some(b)) => {
-            let (abs_a, segs_a) = normalize_lexical_path(a)?;
-            let (abs_b, segs_b) = normalize_lexical_path(b)?;
-            if abs_a != abs_b {
-                return None;
-            }
-            if segs_a == segs_b || segs_a.starts_with(&segs_b) {
+            let segs_a = workspace_components(a)?;
+            let segs_b = workspace_components(b)?;
+            if segs_a.starts_with(&segs_b) {
                 Some(a.clone())
             } else if segs_b.starts_with(&segs_a) {
                 Some(b.clone())

@@ -1,5 +1,11 @@
 //! The core loop driver. One task per run: consume steer, call the model, gate and run tools.
 
+pub mod loop_driver;
+pub(super) mod subtask;
+use super::hooks::{Effects, Hooks};
+use crate::ext::hooks::HookPoint;
+use crate::ext::loop_driver::{Directive, DriverInput, DriverPhase, LoopDriver};
+use loop_driver::{CheckedDirective, Driver, RunBudget};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -9,7 +15,9 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
-use vf_harness_proto::events::{ApprovalDecision, ApprovalId, ContentPart, Envelope, ServerEvent};
+use vf_harness_proto::events::{
+    ApprovalDecision, ApprovalId, ContentPart, Envelope, RunPhase, ServerEvent,
+};
 use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
 
 use super::model::{
@@ -17,10 +25,10 @@ use super::model::{
 };
 use super::sandbox_action::{self, Grant, Offer};
 use super::tree::{self, NewNode};
-use super::{
-    KernelError, LIVE, SessionKernel, blob, branch_moved, db, fingerprint, lock, run_state,
+use super::{KernelError, SessionKernel, blob, branch_moved, db, fingerprint, lock, run_state};
+use crate::ext::{
+    GuardInput, Origin, Principal, RegistrySnapshot, ToolCtx, ToolDecision, ToolOutput,
 };
-use crate::ext::{GuardInput, Principal, RegistrySnapshot, ToolCtx, ToolDecision, ToolOutput};
 
 /// How often a streaming draft is written to `run.draft_json` for crash recovery.
 const DRAFT_INTERVAL: Duration = Duration::from_millis(500);
@@ -31,6 +39,27 @@ pub(crate) struct RunStart {
     pub epoch: i64,
     pub session_id: i64,
     pub workspace: PathBuf,
+    pub interactive: bool,
+    pub inherited_guards: Vec<crate::ext::Contribution>,
+}
+
+const ROLLBACK_BUSY: &str = "a file rollback is active for this target";
+
+enum Denial<'a> {
+    Guard(ExecClass, &'a str),
+    Rejected,
+}
+
+enum Admission<'a> {
+    Allowed(ExecClass, &'a str),
+    Approved(&'a str),
+    Sandbox,
+}
+
+enum Launch {
+    Fenced,
+    Busy,
+    Started(Option<crate::ext::state::StateSnapshot>),
 }
 
 enum End {
@@ -52,11 +81,23 @@ pub(crate) async fn drive(
     start: RunStart,
     mut cancel: watch::Receiver<bool>,
 ) {
-    let outcome = step_loop(&kernel, &addr, &start, &mut cancel).await;
-    finish_drive(&kernel, &addr, &start, outcome);
+    let outcome = async {
+        let mut driver = pin_driver(&kernel, &addr, &start, None).await?;
+        step_loop(
+            &kernel,
+            &addr,
+            &start,
+            &mut cancel,
+            Principal::root(start.run_id),
+            &mut driver,
+        )
+        .await
+    }
+    .await;
+    finish_drive(&kernel, &addr, &start, outcome).await;
 }
 
-fn finish_drive(
+async fn finish_drive(
     kernel: &SessionKernel,
     addr: &SessionAddr,
     start: &RunStart,
@@ -94,6 +135,30 @@ fn finish_drive(
         }
     }
     lock(&kernel.inner.live).remove(&start.run_id);
+    if let Ok(snap) = kernel.pin_workspace(addr)
+        && snap.hooks(HookPoint::AfterRun).next().is_some()
+        && let Ok(status) = kernel.with_db(|conn| {
+            Ok(
+                conn.query_row("SELECT status FROM run WHERE id=?1", [start.run_id], |r| {
+                    r.get::<_, String>(0)
+                })?,
+            )
+        })
+        && matches!(
+            status.as_str(),
+            "done" | "aborted" | "failed" | "interrupted"
+        )
+    {
+        let hooks = Hooks {
+            kernel,
+            addr,
+            start,
+            snap: &snap,
+        };
+        let _ = hooks
+            .boundary(HookPoint::AfterRun, json!({"status":status}), None)
+            .await;
+    }
 }
 
 impl SessionKernel {
@@ -123,14 +188,14 @@ impl SessionKernel {
                 .await?;
                 if *rx.borrow() {
                     Ok(End::Cancelled)
-                } else if fenced || !kernel.finish_if_idle(&addr, &start)? {
+                } else if fenced || !kernel.finish_if_idle(&addr, &start, None)? {
                     Ok(End::Fenced)
                 } else {
                     Ok(End::Done)
                 }
             }
             .await;
-            finish_drive(&kernel, &addr, &start, outcome);
+            finish_drive(&kernel, &addr, &start, outcome).await;
         });
     }
 }
@@ -146,83 +211,438 @@ async fn cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+struct PinnedDriver {
+    kernel: SessionKernel,
+    addr: SessionAddr,
+    id: String,
+    origin: Origin,
+    grant: u64,
+    provider: Arc<dyn LoopDriver>,
+}
+
+impl LoopDriver for PinnedDriver {
+    fn available(&self) -> bool {
+        self.provider.available()
+            && self.kernel.pin_workspace(&self.addr).is_ok_and(|snap| {
+                snap.alternate_driver_with_origin()
+                    .is_some_and(|(id, origin, provider)| {
+                        id == self.id
+                            && origin == self.origin
+                            && Arc::ptr_eq(&provider, &self.provider)
+                            && (origin != Origin::Project
+                                || self.kernel.plugin_grant_revision(&self.addr, id).ok()
+                                    == Some(self.grant))
+                    })
+            })
+    }
+
+    fn decide<'a>(
+        &'a self,
+        input: &'a DriverInput,
+    ) -> crate::ext::BoxFuture<'a, Result<Directive, String>> {
+        self.provider.decide(input)
+    }
+}
+
+async fn pin_driver(
+    kernel: &SessionKernel,
+    addr: &SessionAddr,
+    start: &RunStart,
+    budget: Option<RunBudget>,
+) -> Result<Driver, KernelError> {
+    kernel.refresh_plugins(addr, &start.workspace).await?;
+    let snap = kernel.pin_workspace(addr)?;
+    let alternate = snap
+        .alternate_driver_with_origin()
+        .and_then(|(id, origin, provider)| {
+            let grant = if origin == Origin::Project {
+                kernel.plugin_grant_revision(addr, id).ok()?
+            } else {
+                0
+            };
+            Some(Arc::new(PinnedDriver {
+                kernel: kernel.clone(),
+                addr: addr.clone(),
+                id: id.to_owned(),
+                origin,
+                grant,
+                provider,
+            }) as Arc<dyn LoopDriver>)
+        });
+    Ok(match budget {
+        Some(budget) => Driver::with_budget(snap.core_driver(), alternate, budget),
+        None => Driver::new(snap.core_driver(), alternate),
+    })
+}
+
+pub(super) fn owns_head(
+    conn: &rusqlite::Connection,
+    owner: &str,
+    addr: &SessionAddr,
+    start: &RunStart,
+) -> Result<bool, KernelError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM run r JOIN branch b ON b.session_id=r.session_id AND b.id=r.branch_id
+        WHERE r.id=?1 AND r.epoch=?2 AND r.owner=?3 AND r.session_id=?4 AND r.branch_id=?5
+        AND r.status IN ('running','parked') AND r.tail_node_id IS b.head_node_id)",
+        params![start.run_id, start.epoch, owner, start.session_id, addr.branch], |r|r.get(0))?)
+}
+
+async fn prepare_step(
+    kernel: &SessionKernel,
+    addr: &SessionAddr,
+    start: &RunStart,
+    snap: &mut RegistrySnapshot,
+    first: bool,
+    initial: bool,
+) -> Result<bool, KernelError> {
+    if !first {
+        kernel.refresh_plugins(addr, &start.workspace).await?;
+        *snap = kernel
+            .pin_workspace(addr)?
+            .with_session_guards(&start.inherited_guards);
+    }
+    let mut inputs = Vec::new();
+    if initial && snap.hooks(HookPoint::OnInput).next().is_some() {
+        inputs.push(kernel.with_db(|conn| {
+            conn.query_row(
+                "SELECT tail_node_id FROM run WHERE id=?1",
+                [start.run_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(Into::into)
+        })?);
+    }
+    let steered = kernel.consume_steer(addr, start)?;
+    let has_steer = !steered.is_empty();
+    inputs.extend(steered);
+    if snap.hooks(HookPoint::OnInput).next().is_some() {
+        let hooks = Hooks {
+            kernel,
+            addr,
+            start,
+            snap,
+        };
+        for id in inputs {
+            let user = kernel.with_db(|conn| tree::node(conn, &addr.session, id))?;
+            if user.kind != NodeKind::User {
+                continue;
+            }
+            let steered = user.meta.as_ref().is_some_and(|m| m["steered"] == true);
+            let input = json!({"text":user.body, "steered":steered});
+            hooks.boundary(HookPoint::OnInput, input, Some(id)).await?;
+        }
+    }
+    Ok(has_steer)
+}
+
 async fn step_loop(
     kernel: &SessionKernel,
     addr: &SessionAddr,
     start: &RunStart,
     cancel: &mut watch::Receiver<bool>,
+    principal: Principal,
+    driver: &mut Driver,
 ) -> Result<End, KernelError> {
-    let principal = Principal::root(start.run_id);
+    let mut phase = DriverPhase::Ready;
+    let mut flow: Option<super::hooks::Flow> = None;
+    let mut calls: Vec<(i64, ToolCallReq)> = Vec::new();
+    let mut step = 0_u64;
+    let mut first = true;
+    let mut snap = kernel
+        .pin_workspace(addr)?
+        .with_session_guards(&start.inherited_guards);
     loop {
         if *cancel.borrow() {
             return Ok(End::Cancelled);
         }
-        if kernel.consume_steer(addr, start)? {
+        if !kernel.owns_run(addr, start)? {
             return Ok(End::Fenced);
         }
-        kernel.refresh_plugins(addr, &start.workspace).await?;
-        let snap = kernel.pin_workspace(addr)?;
-        let (req, step_base_seq) = kernel.build_request(addr, start, &snap)?;
-        let draft = Mutex::new(Draft::default());
-        let sink = |delta: Delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
-        let turn = tokio::select! {
-            turn = kernel.inner.model.complete(req, &sink) => turn,
-            () = cancelled(cancel) => return Ok(End::Cancelled),
-        };
-        let turn = turn.map_err(|err| KernelError::Model {
-            kind: err.kind,
-            message: err.message,
-        })?;
-        let (calls, fenced) = kernel.commit_turn(addr, start, &snap, &turn)?;
-        if fenced {
-            return Ok(End::Fenced);
-        }
-        if calls.is_empty() {
-            if kernel.finish_if_idle(addr, start)? {
-                return Ok(End::Done);
-            }
-            continue;
-        }
-        let mut tasks = JoinSet::new();
-        for (call_node, call) in calls {
-            tasks.spawn(run_tool(
-                kernel.clone(),
-                addr.clone(),
-                start.clone(),
-                principal.clone(),
-                snap.clone(),
-                call_node,
-                call,
-                cancel.clone(),
-            ));
-        }
-        let mut any_fenced = false;
-        loop {
+        if phase == DriverPhase::Ready {
             tokio::select! {
-                joined = tasks.join_next() => match joined {
-                    None => break,
-                    Some(Ok(Ok(fenced))) => any_fenced |= fenced,
-                    Some(Ok(Err(err))) => {
-                        tasks.abort_all();
-                        return Err(err);
-                    }
-                    Some(Err(err)) => {
-                        tasks.abort_all();
-                        return Err(KernelError::Invalid(format!("tool task failed: {err}")));
-                    }
-                },
-                () = cancelled(cancel) => {
-                    tasks.abort_all();
-                    return Ok(End::Cancelled);
+                biased;
+                () = cancelled(cancel) => return Ok(End::Cancelled),
+                steered = prepare_step(kernel, addr, start, &mut snap, first, first && principal.is_root()) => {
+                    if steered? {flow=None;}
                 }
             }
+            first = false;
         }
-        if any_fenced {
+        let pending = calls.len();
+        let mut next = tokio::select! {
+            biased;
+            () = cancelled(cancel) => return Ok(End::Cancelled),
+            next = driver.decide(phase, pending) => next?,
+        };
+        let override_flow = flow
+            .take()
+            .filter(|proposal| proposal.current(kernel, addr));
+        let original = if let Some(proposal) = &override_flow {
+            let checked = driver.check(phase, pending, proposal.directive.clone())?;
+            Some(std::mem::replace(&mut next, checked))
+        } else {
+            None
+        };
+        if *cancel.borrow() {
+            return Ok(End::Cancelled);
+        }
+        if !kernel.owns_run(addr, start)? {
             return Ok(End::Fenced);
+        }
+        // A continuation starts a new step even when the driver did not visit Ready.
+        // A pending tool batch, in contrast, belongs to the request that produced it.
+        if phase == DriverPhase::ModelComplete && matches!(next, CheckedDirective::CallModel) {
+            let steered = tokio::select! {
+                biased;
+                () = cancelled(cancel) => return Ok(End::Cancelled),
+                result = prepare_step(kernel, addr, start, &mut snap, false, false) => result?,
+            };
+            // A steer supplies its own reason to continue. Otherwise an expired
+            // hook restores the pending driver decision, which may itself be stale.
+            if steered {
+                next = driver.check(DriverPhase::Ready, pending, Directive::CallModel {})?;
+            } else if !override_flow.is_some_and(|proposal| proposal.current(kernel, addr)) {
+                next = tokio::select! {
+                    biased;
+                    () = cancelled(cancel) => return Ok(End::Cancelled),
+                    decision = driver.revalidate_decision(phase, pending, original.unwrap_or(next)) => decision?,
+                };
+            }
+            if !kernel.owns_run(addr, start)? {
+                return Ok(End::Fenced);
+            }
+        }
+        if !start.interactive && matches!(next, CheckedDirective::Park) {
+            driver.disable_alternate();
+            next = tokio::select! {
+                biased;
+                () = cancelled(cancel) => return Ok(End::Cancelled),
+                next = driver.decide(phase, pending) => next?,
+            };
+            if !kernel.owns_run(addr, start)? {
+                return Ok(End::Fenced);
+            }
+            if matches!(next, CheckedDirective::Park) {
+                return Err(KernelError::Invalid(
+                    "this host cannot resume a parked driver".into(),
+                ));
+            }
+        }
+        let hooks = Hooks {
+            kernel,
+            addr,
+            start,
+            snap: &snap,
+        };
+        driver.charge(&next, pending)?;
+        phase = DriverPhase::Ready;
+        match next {
+            CheckedDirective::CallModel => {
+                step += 1;
+                let input = json!({"step":step});
+                tokio::select! {
+                    biased;
+                    () = cancelled(cancel) => return Ok(End::Cancelled),
+                    outcome = hooks.boundary(HookPoint::PreRequest, input, None) => { outcome?; }
+                }
+                if !kernel.owns_run(addr, start)? {
+                    return Ok(End::Fenced);
+                }
+                let (req, step_base_seq) = kernel.build_request(addr, start, &snap)?;
+                let draft = Mutex::new(Draft::default());
+                let sink =
+                    |delta: Delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
+                let turn = tokio::select! {
+                    biased;
+                    () = cancelled(cancel) => return Ok(End::Cancelled),
+                    turn = kernel.inner.model.complete(req, &sink) => turn,
+                }
+                .map_err(|err| KernelError::Model {
+                    kind: err.kind,
+                    message: err.message,
+                })?;
+                let (committed, fenced) = kernel.commit_turn(addr, start, &snap, &turn)?;
+                if fenced {
+                    return Ok(End::Fenced);
+                }
+                calls = committed;
+                if calls.is_empty() {
+                    phase = DriverPhase::ModelComplete;
+                    let input = json!({"text":turn.text});
+                    flow = tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => return Ok(End::Cancelled),
+                        outcome = hooks.boundary(HookPoint::OnYield, input, None) => outcome?,
+                    };
+                } else {
+                    phase = DriverPhase::ToolsPending;
+                }
+            }
+            CheckedDirective::RunTools => {
+                let mut tasks = JoinSet::new();
+                let mut batch = Vec::with_capacity(pending);
+                for (call_node, call) in calls.drain(..) {
+                    batch.push((call_node, call.call_id.clone(), call.name.clone()));
+                    tasks.spawn(run_tool(
+                        kernel.clone(),
+                        addr.clone(),
+                        start.clone(),
+                        principal.clone(),
+                        snap.clone(),
+                        call_node,
+                        call,
+                        cancel.clone(),
+                    ));
+                }
+                // Each worker observes cancellation. Drain it so an already completed
+                // call can commit its receipt even if a decorator was still waiting.
+                let mut fenced = false;
+                while let Some(result) = tasks.join_next().await {
+                    fenced |= result.map_err(|err| {
+                        KernelError::Invalid(format!("tool task failed: {err}"))
+                    })??;
+                }
+                if *cancel.borrow() {
+                    return Ok(End::Cancelled);
+                }
+                if fenced || !kernel.owns_run(addr, start)? {
+                    return Ok(End::Fenced);
+                }
+                if snap.hooks(HookPoint::AfterTools).next().is_some() {
+                    let results = kernel.batch_results(addr, start, batch)?;
+                    tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => return Ok(End::Cancelled),
+                        outcome = hooks.boundary(HookPoint::AfterTools, results, None) => flow = outcome?,
+                    }
+                }
+            }
+            CheckedDirective::Park => {
+                if let Some(end) = kernel.park(&hooks, cancel).await? {
+                    return Ok(end);
+                }
+            }
+            CheckedDirective::SpawnSubtask { prompt } => {
+                if let Some(end) =
+                    subtask::run(kernel, addr, start, cancel, &principal, driver, prompt).await?
+                {
+                    return Ok(end);
+                }
+            }
+            CheckedDirective::Finish | CheckedDirective::AwaitUser { .. } => {
+                let question = match next {
+                    CheckedDirective::AwaitUser { question } => Some(question),
+                    _ => None,
+                };
+                if kernel.finish_if_idle(addr, start, question)? {
+                    return Ok(End::Done);
+                }
+            }
         }
     }
 }
 
+impl SessionKernel {
+    fn owns_run(&self, addr: &SessionAddr, start: &RunStart) -> Result<bool, KernelError> {
+        self.with_db(|conn| owns_head(conn, self.owner(), addr, start))
+    }
+
+    // Subscribe first so a move by another process cannot slip between the
+    // ownership check and the wait. Running tools still drain their receipts.
+    async fn lost_head(&self, addr: &SessionAddr, start: &RunStart) -> Result<(), KernelError> {
+        let mut events = self.subscribe(addr, super::Cursor::Live)?;
+        if self.owns_run(addr, start)? {
+            while let Some(event) = events.next().await {
+                if event.run == Some(start.run_id)
+                    && matches!(
+                        event.ev,
+                        ServerEvent::RunState {
+                            phase: RunPhase::Fenced | RunPhase::Interrupted,
+                            ..
+                        }
+                    )
+                {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn batch_results(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        batch: Vec<(i64, String, String)>,
+    ) -> Result<Value, KernelError> {
+        self.with_db(|conn| {
+            let tail = conn.query_row("SELECT tail_node_id FROM run WHERE id=?1", [start.run_id], |r|r.get(0))?;
+            let nodes = tree::path(conn, &addr.session, tail)?;
+            let results = batch.into_iter().map(|(id, call_id, tool)| {
+                let node = nodes.iter().rev().find(|node| node.kind == NodeKind::ToolResult && node.call_node_id == Some(id))
+                    .ok_or_else(||KernelError::Invalid("missing tool result".into()))?;
+                let is_error = node.meta.as_ref().is_some_and(|m| m["is_error"] == true);
+                Ok(json!({"tool":tool,"call_id":call_id,"content":node.body,"is_error":is_error}))
+            }).collect::<Result<Vec<_>,KernelError>>()?;
+            Ok(json!({"results":results}))
+        })
+    }
+
+    async fn park(
+        &self,
+        hooks: &Hooks<'_>,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Option<End>, KernelError> {
+        let start = hooks.start;
+        let addr = hooks.addr;
+        let parked = self.write(|tx| {
+            if !owns_head(tx,self.owner(),addr,start)? { return Ok(None); }
+            let key:String = tx.query_row(
+                "UPDATE run SET status='parked', turn_key=COALESCE(turn_key,?1), updated_ms=?2 WHERE id=?3 RETURNING turn_key",
+                params![uuid::Uuid::new_v4().to_string(),db::now_ms(),start.run_id],|r|r.get(0))?;
+            let event = tree::log(tx,start.session_id,None,addr,Some(start.run_id),ServerEvent::RunState {
+                session_uid:addr.session.clone(), branch_id:addr.branch.clone(),
+                run_id:start.run_id, epoch:start.epoch.max(0) as u64,
+                phase:vf_harness_proto::events::RunPhase::Parked, resume_turn_key:Some(key.clone()),
+            })?;
+            Ok(Some((key,event)))
+        })?;
+        let Some((key, event)) = parked else {
+            return Ok(Some(End::Fenced));
+        };
+        self.emit(vec![event]);
+        let input = json!({"turn_key":key});
+        tokio::select! {
+            biased;
+            () = cancelled(cancel) => return Ok(Some(End::Cancelled)),
+            outcome = hooks.boundary(HookPoint::Park, input, None) => { outcome?; }
+        }
+        loop {
+            if *cancel.borrow_and_update() {
+                return Ok(Some(End::Cancelled));
+            }
+            if !self.owns_run(addr, start)? {
+                return Ok(Some(End::Fenced));
+            }
+            let queued: bool =
+                self.with_db(|conn| {
+                    Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM steer_queue WHERE run_id=?1 AND status='queued')",
+                [start.run_id], |r|r.get(0))?)
+                })?;
+            if queued {
+                self.unpark(addr, start)?;
+                return Ok(None);
+            }
+            // A different process may enqueue input or move the branch.
+            tokio::select! {
+                _ = tokio::time::sleep(super::LOG_POLL) => (),
+                changed = cancel.changed() => if changed.is_err() {return Ok(Some(End::Cancelled));},
+            }
+        }
+    }
+}
 #[allow(clippy::too_many_arguments)]
 async fn run_tool(
     kernel: SessionKernel,
@@ -234,7 +654,16 @@ async fn run_tool(
     call: ToolCallReq,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<bool, KernelError> {
-    let Some(tool) = snap.tool(&call.name) else {
+    let hooks = Hooks {
+        kernel: &kernel,
+        addr: &addr,
+        start: &start,
+        snap: &snap,
+    };
+    if !kernel.owns_run(&addr, &start)? {
+        return Ok(true);
+    }
+    let Some((tool_id, origin, tool)) = snap.tool_with_origin(&call.name) else {
         return kernel.commit_result(
             &addr,
             &start,
@@ -248,34 +677,89 @@ async fn run_tool(
     let ctx = ToolCtx {
         workspace: start.workspace.clone(),
     };
-    let args = call.args.clone();
+    let mut effects = Effects::default();
+    let tool_grant = if origin == Origin::Project {
+        let Ok(grant) = kernel.plugin_grant_revision(&addr, tool_id) else {
+            return kernel.commit_result(
+                &addr,
+                &start,
+                call_node,
+                &call,
+                ToolOutput::error("Tool grant changed"),
+                Some(Denial::Rejected),
+            );
+        };
+        effects.require_grant(tool_id, grant);
+        grant
+    } else {
+        0
+    };
+    let mut request = json!({"tool":call.name, "args":call.args});
     let policy_revision = snap.policy_revision();
-    let verdict = snap.decide(&GuardInput {
-        principal: &principal,
-        tool: &call.name,
-        class,
-        args: &args,
-    });
+    let prepared = tokio::select! {
+        biased;
+        () = cancelled(&mut cancel) => return Ok(false),
+        result = hooks.invoke(HookPoint::PrepareToolArgs, &mut request, Some(&tool.spec().parameters), &mut effects) => result,
+    };
+    let args = match prepared.and_then(|()| {
+        if !effects.current(&hooks) {
+            return Err(KernelError::Invalid("tool rewrite provider changed".into()));
+        }
+        tool.freeze_args(request["args"].take())
+            .map_err(KernelError::Invalid)
+    }) {
+        Ok(args) => args,
+        Err(KernelError::Invalid(_)) => {
+            return kernel.commit_result(
+                &addr,
+                &start,
+                call_node,
+                &call,
+                ToolOutput::error("Rejected invalid tool arguments"),
+                Some(Denial::Rejected),
+            );
+        }
+        Err(err) => return Err(err),
+    };
+    let call = ToolCallReq {
+        args: args.clone(),
+        ..call
+    };
     let fp = fingerprint(
         &principal.label(),
         &args,
         &call.name,
         start.run_id,
         start.epoch,
-        snap.rev,
+        &policy_revision,
     );
+    if *cancel.borrow() || !kernel.owns_run(&addr, &start)? {
+        return Ok(true);
+    }
+    let current = || -> Result<bool, KernelError> {
+        Ok(kernel.pin_workspace(&addr)?.policy_revision() == policy_revision)
+    };
+    if !current()? {
+        return kernel.commit_result(
+            &addr,
+            &start,
+            call_node,
+            &call,
+            ToolOutput::error("Tool policy changed"),
+            Some(Denial::Rejected),
+        );
+    }
+    let verdict = snap.decide(&GuardInput {
+        principal: &principal,
+        tool: &call.name,
+        class,
+        args: &args,
+    });
+    if *cancel.borrow() || !kernel.owns_run(&addr, &start)? {
+        return Ok(true);
+    }
     match verdict.decision {
         ToolDecision::Deny => {
-            kernel.record_exec(
-                &addr,
-                &start,
-                call_node,
-                &call.name,
-                class,
-                ExecStatus::Denied,
-                &args,
-                &fp,
-            )?;
             let out = ToolOutput::error(format!("Denied by policy ({})", verdict.reason));
             return kernel.commit_result(
                 &addr,
@@ -283,69 +767,41 @@ async fn run_tool(
                 call_node,
                 &call,
                 out,
-                Some(ExecStatus::Denied),
+                Some(Denial::Guard(class, &fp)),
             );
         }
         ToolDecision::AskHuman => {
             let (tx, rx) = oneshot::channel();
             let _slot = ApprovalSlot::register(&kernel, call_node, tx);
-            let asked = kernel.request_approval(
+            if !kernel.request_approval(
                 &addr, &start, call_node, &call, class, &args, &fp, &principal,
-            )?;
-            if !asked {
-                // The run lost its branch before it could ask. Nobody can answer, so refuse.
-                kernel.record_exec(
-                    &addr,
-                    &start,
-                    call_node,
-                    &call.name,
-                    class,
-                    ExecStatus::Denied,
-                    &args,
-                    &fp,
-                )?;
-                let out = ToolOutput::error("Denied: the branch moved before approval");
-                return kernel.commit_result(
-                    &addr,
-                    &start,
-                    call_node,
-                    &call,
-                    out,
-                    Some(ExecStatus::Denied),
-                );
+            )? {
+                return Ok(true);
             }
             let decision = tokio::select! {
-                decision = rx => decision.unwrap_or(ApprovalDecision::Deny),
+                biased;
                 () = cancelled(&mut cancel) => return Ok(false),
+                lost = kernel.lost_head(&addr, &start) => { lost?; return Ok(true); },
+                decision = rx => decision.unwrap_or(ApprovalDecision::Deny),
             };
             kernel.unpark(&addr, &start)?;
-            if decision == ApprovalDecision::Deny {
-                let out = ToolOutput::error("Denied by the user");
+            if decision == ApprovalDecision::Deny || !current()? {
+                let reason = if decision == ApprovalDecision::Deny {
+                    "Denied by the user"
+                } else {
+                    "Tool policy changed after approval"
+                };
                 return kernel.commit_result(
                     &addr,
                     &start,
                     call_node,
                     &call,
-                    out,
-                    Some(ExecStatus::Denied),
+                    ToolOutput::error(reason),
+                    Some(Denial::Rejected),
                 );
             }
-            if *cancel.borrow() || !kernel.start_approved(&addr, &start, call_node, &call.name)? {
-                return Ok(false);
-            }
         }
-        ToolDecision::Allow => {
-            kernel.record_exec(
-                &addr,
-                &start,
-                call_node,
-                &call.name,
-                class,
-                ExecStatus::Intent,
-                &args,
-                &fp,
-            )?;
-        }
+        ToolDecision::Allow => {}
     }
     let target = (class == ExecClass::FsWrite)
         .then(|| tool.file_write_target(&args, &ctx))
@@ -354,40 +810,117 @@ async fn run_tool(
         Some(target) => Some(tokio::select! {
             biased;
             () = cancelled(&mut cancel) => return Ok(false),
-            guard = kernel.lock_tool_write(&start.workspace, target, call_node) => match guard {
-                Ok(guard) => guard,
-                // A busy target fails this call only. Sibling calls and the run go on.
-                Err(KernelError::Rejected { code: "rollback_active", message }) => {
-                    let out = ToolOutput::error(message);
-                    return kernel.commit_result(&addr, &start, call_node, &call, out, None);
-                }
-                Err(err) => return Err(err),
-            },
+            guard = kernel.lock_tool_write(target) => guard?,
         }),
         None => None,
     };
     if *cancel.borrow() {
         return Ok(false);
     }
+    if !kernel.owns_run(&addr, &start)? {
+        return Ok(true);
+    }
     let capture = target
         .as_deref()
         .and_then(|target| super::rollback::begin_capture(&start.workspace, target));
-    let out = tool.call(args.clone(), &ctx).await;
+    if !current()? || !effects.current(&hooks) {
+        return kernel.commit_result(
+            &addr,
+            &start,
+            call_node,
+            &call,
+            ToolOutput::error("Tool policy changed"),
+            Some(Denial::Rejected),
+        );
+    }
+    if *cancel.borrow() {
+        return Ok(false);
+    }
+    let admission = if verdict.decision == ToolDecision::AskHuman {
+        Admission::Approved(&fp)
+    } else {
+        Admission::Allowed(class, &fp)
+    };
+    let retry_grants = effects.grants_only();
+    let state = match kernel.launch(
+        &addr,
+        &start,
+        call_node,
+        &call,
+        admission,
+        write_gate.as_ref(),
+        effects,
+        tool.state_owner(),
+        &cancel,
+    ) {
+        Ok(Launch::Fenced) => return Ok(true),
+        Ok(Launch::Busy) => {
+            return kernel.commit_result(
+                &addr,
+                &start,
+                call_node,
+                &call,
+                ToolOutput::error(ROLLBACK_BUSY),
+                None,
+            );
+        }
+        Ok(Launch::Started(state)) => state,
+        Err(err @ KernelError::Rejected { .. }) => {
+            return kernel.commit_result(
+                &addr,
+                &start,
+                call_node,
+                &call,
+                ToolOutput::error(format!("Rejected argument rewrite: {err}")),
+                Some(Denial::Rejected),
+            );
+        }
+        Err(err) => return Err(err),
+    };
+    let (out, patch) = tokio::select! {
+        biased;
+        result = tool.call_with_state(args.clone(), &ctx, state.as_ref()) => result,
+        () = cancelled(&mut cancel) => return Ok(false),
+    };
+    let mut effects = Effects::default();
+    if !out.is_error
+        && let (Some(id), Some(seen)) = (tool.state_owner(), state)
+    {
+        effects.patch(id, tool_grant, seen, patch);
+    }
     if let Some(capture) = capture {
         kernel.finish_capture(call_node, capture, out.file_path.as_deref(), !out.is_error)?;
     }
     drop(write_gate);
-    if !kernel.sandbox_grants {
-        return kernel.commit_result(&addr, &start, call_node, &call, out, None);
+    if kernel.owns_run(&addr, &start)? && current()? {
+        hooks
+            .decorate(&call, &out, &mut effects, &mut cancel)
+            .await?;
+    }
+    if !current()? {
+        effects = Effects::default();
     }
     let sandbox = out.sandbox.as_deref();
-    let Some(exception) = sandbox.and_then(|outcome| {
-        sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
-    }) else {
-        return kernel.commit_result(&addr, &start, call_node, &call, out, None);
+    let exception = sandbox
+        .filter(|_| kernel.sandbox_grants)
+        .and_then(|outcome| {
+            sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
+        });
+    let Some(exception) = exception.filter(|_| !*cancel.borrow()) else {
+        return kernel
+            .commit_sandbox_result(&addr, &start, call_node, &call, &out, None, false, effects);
     };
-    if !kernel.current_run(&addr, &start)? {
-        return kernel.commit_result(&addr, &start, call_node, &call, out, None);
+    if !kernel.owns_run(&addr, &start)? || !current()? {
+        return kernel.commit_sandbox_result(
+            &addr,
+            &start,
+            call_node,
+            &call,
+            &out,
+            None,
+            false,
+            Effects::default(),
+        );
     }
     let grant = exception.grant(
         &principal.label(),
@@ -411,12 +944,22 @@ async fn run_tool(
         kernel: &kernel,
         call_node,
     };
-    if kernel.commit_sandbox_result(&addr, &start, call_node, &call, &out, Some(&grant), false)? {
+    if kernel.commit_sandbox_result(
+        &addr,
+        &start,
+        call_node,
+        &call,
+        &out,
+        Some(&grant),
+        false,
+        effects,
+    )? {
         return Ok(true);
     }
     let allow = tokio::select! {
         biased;
         () = cancelled(&mut cancel) => return Ok(false),
+        lost = kernel.lost_head(&addr, &start) => { lost?; return Ok(true); },
         response = response => response.unwrap_or(false),
     };
     if !kernel.current_run(&addr, &start)? {
@@ -434,7 +977,9 @@ async fn run_tool(
         return Ok(false);
     }
 
-    let current = kernel.pin_workspace(&addr)?;
+    let current = kernel
+        .pin_workspace(&addr)?
+        .with_session_guards(&start.inherited_guards);
     let refreshed = sandbox.and_then(|outcome| {
         sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
     });
@@ -466,21 +1011,11 @@ async fn run_tool(
     if current.policy_revision() != current_revision {
         return Ok(false);
     }
-    if *cancel.borrow() || !kernel.start_sandbox_rerun(&addr, &start, call_node, &call.name)? {
-        return Ok(true);
-    }
-    let _write_gate = if class == ExecClass::FsWrite {
+    let write_gate = if class == ExecClass::FsWrite {
         Some(tokio::select! {
             biased;
             () = cancelled(&mut cancel) => return Ok(false),
-            guard = kernel.lock_tool_write(&start.workspace, &valid.target, call_node) => match guard {
-                Ok(guard) => guard,
-                Err(KernelError::Rejected { code: "rollback_active", message }) => {
-                    let out = ToolOutput::error(message);
-                    return kernel.commit_sandbox_result(&addr, &start, call_node, &call, &out, None, true);
-                }
-                Err(err) => return Err(err),
-            },
+            guard = kernel.lock_tool_write(&valid.target) => guard?,
         })
     } else {
         None
@@ -488,10 +1023,51 @@ async fn run_tool(
     if *cancel.borrow() {
         return Ok(false);
     }
+    if !kernel.owns_run(&addr, &start)? {
+        return Ok(true);
+    }
+    // A grant that expired while waiting for the lock leaves the original
+    // failed receipt in place. The run still owns the branch.
+    if kernel.pin_workspace(&addr)?.policy_revision() != policy_revision {
+        return Ok(false);
+    }
     let capture = (class == ExecClass::FsWrite)
         .then(|| super::rollback::begin_capture(&start.workspace, &valid.target))
         .flatten();
-    let out = tokio::time::timeout(
+    match kernel.launch(
+        &addr,
+        &start,
+        call_node,
+        &call,
+        Admission::Sandbox,
+        write_gate.as_ref(),
+        retry_grants,
+        None,
+        &cancel,
+    ) {
+        Err(KernelError::Rejected {
+            code: "plugin_grant_changed",
+            ..
+        }) => return Ok(false),
+        Err(err) => return Err(err),
+        Ok(Launch::Fenced) => return Ok(true),
+        Ok(Launch::Busy) => {
+            return kernel.commit_sandbox_result(
+                &addr,
+                &start,
+                call_node,
+                &call,
+                &ToolOutput::error(ROLLBACK_BUSY),
+                None,
+                true,
+                Effects::default(),
+            );
+        }
+        Ok(Launch::Started(_)) => {}
+    }
+    let out = tokio::select! {
+        biased;
+        output = tokio::time::timeout(
         Duration::from_secs(30),
         crate::builtin::tools::run_file_once(
             &call.name,
@@ -501,13 +1077,43 @@ async fn run_tool(
             &valid.target,
             valid.exact_read,
         ),
-    )
-    .await
-    .unwrap_or_else(|_| ToolOutput::error("confined file operation timed out"));
+    ) => output.unwrap_or_else(|_| ToolOutput::error("confined file operation timed out")),
+        () = cancelled(&mut cancel) => return Ok(false),
+    };
     if let Some(capture) = capture {
         kernel.finish_capture(call_node, capture, out.file_path.as_deref(), !out.is_error)?;
     }
-    kernel.commit_sandbox_result(&addr, &start, call_node, &call, &out, None, true)
+    drop(write_gate);
+    let mut effects = Effects::default();
+    if kernel.owns_run(&addr, &start)?
+        && kernel.pin_workspace(&addr)?.policy_revision() == policy_revision
+    {
+        hooks
+            .decorate(&call, &out, &mut effects, &mut cancel)
+            .await?;
+    }
+    kernel.commit_sandbox_result(&addr, &start, call_node, &call, &out, None, true, effects)
+}
+
+impl<'a> Hooks<'a> {
+    async fn decorate(
+        &self,
+        call: &ToolCallReq,
+        out: &ToolOutput,
+        effects: &mut Effects<'a>,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), KernelError> {
+        if self.snap.hooks(HookPoint::PostTool).next().is_some() {
+            let mut input = json!({"tool":call.name,"args":call.args,"content":out.content,"is_error":out.is_error});
+            tokio::select! {
+                biased;
+                () = cancelled(cancel) => (),
+                _ = self.kernel.lost_head(self.addr, self.start) => return Ok(()),
+                result = self.invoke(HookPoint::PostTool, &mut input, None, effects) => result?,
+            }
+        }
+        Ok(())
+    }
 }
 
 struct SandboxSlot<'a> {
@@ -561,7 +1167,7 @@ impl Drop for ApprovalSlot {
 }
 
 /// `(kind, gen_id, call_node_id, call_id, body, meta)` of one node to append.
-type ChainNode = (
+pub(super) type ChainNode = (
     NodeKind,
     Option<i64>,
     Option<i64>,
@@ -573,7 +1179,7 @@ type ChainNode = (
 /// Appends a chain of nodes after the run tail and moves the branch head along if nobody moved
 /// it. `attachments[i]` holds the blobs bound to the i-th node. Returns the new node ids and
 /// whether the run is fenced off its branch.
-fn append_chain(
+pub(super) fn append_chain(
     tx: &Transaction<'_>,
     addr: &SessionAddr,
     start: &RunStart,
@@ -623,7 +1229,11 @@ fn append_chain(
         "UPDATE run SET tail_node_id = ?1, updated_ms = ?2 WHERE id = ?3",
         params![new_tail, db::now_ms(), start.run_id],
     )?;
-    let moved = tree::cas_head(tx, start.session_id, &addr.branch, tail, new_tail)?;
+    let moved = tx.query_row(
+        "SELECT status != 'fenced' FROM run WHERE id = ?1",
+        [start.run_id],
+        |r| r.get::<_, bool>(0),
+    )? && tree::cas_head(tx, start.session_id, &addr.branch, tail, new_tail)?;
     if moved {
         let b = tree::branch(tx, start.session_id, addr)?;
         envs.push(tree::log(
@@ -707,12 +1317,15 @@ impl SessionKernel {
         start: &RunStart,
         snap: &RegistrySnapshot,
     ) -> Result<(ModelRequest, u64), KernelError> {
+        // Even section visibility can consult a tool's spec during conflict resolution.
+        let family = self.inner.model.family().to_owned();
+        let sections = snap.sections();
+        let tools = snap.tools();
         self.with_db(|conn| {
             let step_base_seq = tree::last_seq(conn, start.session_id, &addr.branch)?;
             let tail: Option<i64> = conn.query_row("SELECT tail_node_id FROM run WHERE id = ?1", [start.run_id], |row| row.get(0))?;
-            let mut path = tree::path(conn, &addr.session, tail)?;
+            let mut path = tree::model_path(conn, addr, tail)?;
             super::rollback::project_records(conn, &mut path)?;
-            let family = self.inner.model.family().to_owned();
             let mut opaque = HashMap::new();
             let mut gens: Vec<i64> = Vec::new();
             for node in &path {
@@ -750,16 +1363,16 @@ impl SessionKernel {
                     images.insert(image.content_hash.clone(), Arc::from(bytes));
                 }
             }
-            let sections = snap.sections();
             let messages = project(&ProjectionInput { path: &path, opaque: &opaque, intact_gens: &intact, sections: &sections, images: &images });
-            Ok((ModelRequest { messages, tools: snap.tools(), cache_key: Some(addr.session.clone()) }, step_base_seq))
+            Ok((ModelRequest { messages, tools, cache_key: Some(addr.session.clone()) }, step_base_seq))
         })
     }
 
     /// Moves queued steer entries into the run as `User(steered = true)` nodes. Runs only at a
     /// step boundary: after a tool batch committed and before the next model call.
-    fn consume_steer(&self, addr: &SessionAddr, start: &RunStart) -> Result<bool, KernelError> {
-        let (fenced, envs) = self.write(|tx| {
+    fn consume_steer(&self, addr: &SessionAddr, start: &RunStart) -> Result<Vec<i64>, KernelError> {
+        let (ids, envs) = self.write(|tx| {
+            if !owns_head(tx, self.owner(), addr, start)? { return Ok((Vec::new(), Vec::new())); }
             let queued: Vec<(i64, String, String)> = {
                 let mut stmt = tx.prepare_cached(
                     "SELECT seq, op_id, payload_json FROM steer_queue WHERE run_id = ?1 AND status = 'queued' ORDER BY seq",
@@ -769,7 +1382,7 @@ impl SessionKernel {
             };
             let mut envs = Vec::new();
             if queued.is_empty() {
-                return Ok((false, envs));
+                return Ok((Vec::new(), envs));
             }
             let mut nodes = Vec::new();
             let mut attachments = Vec::new();
@@ -785,23 +1398,31 @@ impl SessionKernel {
                 ));
                 attachments.push(content);
             }
-            let (ids, fenced) = append_chain(tx, addr, start, nodes, &attachments, &mut envs)?;
+            let (ids, _) = append_chain(tx, addr, start, nodes, &attachments, &mut envs)?;
             for ((seq, _, _), id) in queued.iter().zip(&ids) {
                 tx.execute(
                     "UPDATE steer_queue SET status = 'applied', applied_node_id = ?1 WHERE seq = ?2",
                     params![id, seq],
                 )?;
             }
-            Ok((fenced, envs))
+            Ok((ids, envs))
         })?;
         self.emit(envs);
-        Ok(fenced)
+        Ok(ids)
     }
 
     /// Ends the run as `done` unless steer arrived since the last boundary. Steer and finish
     /// serialize on the write lock, so an entry is either consumed or refused, never lost.
-    fn finish_if_idle(&self, addr: &SessionAddr, start: &RunStart) -> Result<bool, KernelError> {
+    fn finish_if_idle(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        question: Option<String>,
+    ) -> Result<bool, KernelError> {
         let (done, envs) = self.write(|tx| {
+            if !owns_head(tx, self.owner(), addr, start)? {
+                return Ok((false, Vec::new()));
+            }
             let queued: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM steer_queue WHERE run_id = ?1 AND status = 'queued'",
                 [start.run_id],
@@ -810,7 +1431,25 @@ impl SessionKernel {
             if queued > 0 {
                 return Ok((false, Vec::new()));
             }
-            let envs = self.close_run(tx, addr, start.run_id, start.epoch, "done", None)?;
+            let mut envs = Vec::new();
+            if let Some(question) = question {
+                append_chain(
+                    tx,
+                    addr,
+                    start,
+                    vec![(
+                        NodeKind::Assistant,
+                        None,
+                        None,
+                        None,
+                        question,
+                        Some(json!({"source":"driver"})),
+                    )],
+                    &[],
+                    &mut envs,
+                )?;
+            }
+            envs.extend(self.close_run(tx, addr, start.run_id, start.epoch, "done", None)?);
             Ok((true, envs))
         })?;
         self.emit(envs);
@@ -902,59 +1541,57 @@ impl SessionKernel {
         Ok((calls, fenced))
     }
 
+    /// The lock, approval, and frozen policy have been checked. Commit the
+    /// intent and all rewrite state together before polling the tool.
     #[allow(clippy::too_many_arguments)]
-    fn record_exec(
+    fn launch(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
         call_node: i64,
-        tool: &str,
-        class: ExecClass,
-        state: ExecStatus,
-        args: &Value,
-        fp: &str,
-    ) -> Result<(), KernelError> {
-        let envs = self.write(|tx| {
-            tx.execute(
-                "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp, lock_protocol)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![call_node, start.run_id, class.as_str(), state.as_str(), args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
-            )?;
-            Ok(vec![tree::log(tx, start.session_id, None, addr, Some(start.run_id), tool_event(addr, start, call_node, tool, state))?])
-        })?;
-        self.emit(envs);
-        Ok(())
-    }
-
-    /// Moves an approved call to `intent` right before it runs. Fails when the run was closed in
-    /// between, so a call never reads `intent` without having started.
-    fn start_approved(
-        &self,
-        addr: &SessionAddr,
-        start: &RunStart,
-        call_node: i64,
-        tool: &str,
-    ) -> Result<bool, KernelError> {
-        let sql = format!(
-            "UPDATE exec SET state = 'intent' WHERE call_node_id = ?1 AND state = 'approved'
-             AND run_id IN (SELECT id FROM run WHERE {LIVE})"
-        );
-        let envs = self.write(|tx| {
-            if tx.execute(&sql, [call_node])? != 1 {
-                return Ok(Vec::new());
+        call: &ToolCallReq,
+        admission: Admission<'_>,
+        guard: Option<&super::rollback::FileWriteGuard>,
+        effects: Effects<'_>,
+        state_owner: Option<&str>,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Launch, KernelError> {
+        let (launch,envs)=self.write(|tx| {
+            let mut envs=Vec::new();
+            if *cancel.borrow() || !owns_head(tx,self.owner(),addr,start)? {
+                return Ok((Launch::Fenced,envs));
             }
-            Ok(vec![tree::log(
-                tx,
-                start.session_id,
-                None,
-                addr,
-                Some(start.run_id),
-                tool_event(addr, start, call_node, tool, ExecStatus::Intent),
-            )?])
+            let updated=match admission {
+                Admission::Allowed(class,fp) => tx.execute(
+                    "INSERT INTO exec (call_node_id,run_id,class,state,final_args_json,approval_fp,lock_protocol)
+                     VALUES (?1,?2,?3,'intent',?4,?5,?6)",
+                    params![call_node,start.run_id,class.as_str(),call.args.to_string(),fp,db::WRITE_LOCK_PROTOCOL],
+                )?,
+                Admission::Approved(fp) => tx.execute(
+                    "UPDATE exec SET state='intent' WHERE call_node_id=?1 AND run_id=?2 AND state='approved' AND approval_fp=?3",
+                    params![call_node,start.run_id,fp],
+                )?,
+                Admission::Sandbox => tx.execute(
+                    "UPDATE exec SET state='intent' WHERE call_node_id=?1 AND run_id=?2 AND state='failed'",
+                    params![call_node,start.run_id],
+                )?,
+            };
+            if updated!=1 { return Ok((Launch::Fenced,envs)); }
+            if let Some(guard)=guard && Self::bind_tool_write(tx,&start.workspace,call_node,guard)? {
+                tx.execute("UPDATE exec SET state='failed' WHERE call_node_id=?1",[call_node])?;
+                return Ok((Launch::Busy,envs));
+            }
+            effects.apply(self,tx,addr,start,HookPoint::PrepareToolArgs,&mut envs)?;
+            let state=state_owner.map(|plugin|{
+                let parent=tree::branch(tx,start.session_id,addr)?.head;
+                super::plugin_state::snapshot(tx,start.session_id,parent,plugin)
+            }).transpose()?;
+            envs.push(tree::log(tx,start.session_id,None,addr,Some(start.run_id),
+                tool_event(addr,start,call_node,&call.name,ExecStatus::Intent))?);
+            Ok((Launch::Started(state),envs))
         })?;
-        let started = !envs.is_empty();
         self.emit(envs);
-        Ok(started)
+        Ok(launch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -970,9 +1607,7 @@ impl SessionKernel {
         principal: &Principal,
     ) -> Result<bool, KernelError> {
         let envs = self.write(|tx| {
-            let status: String =
-                tx.query_row("SELECT status FROM run WHERE id = ?1", [start.run_id], |row| row.get(0))?;
-            if status != "running" && status != "parked" {
+            if !owns_head(tx,self.owner(),addr,start)? {
                 return Ok(None);
             }
             tx.execute(
@@ -980,12 +1615,7 @@ impl SessionKernel {
                  VALUES (?1, ?2, ?3, 'awaiting', ?4, ?5, ?6)",
                 params![call_node, start.run_id, class.as_str(), args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
             )?;
-            let mut envs = vec![tree::log(
-                tx,
-                start.session_id,
-                None,
-                addr,
-                Some(start.run_id),
+            let mut envs = subtask::approval(tx,start,addr,
                 ServerEvent::ApprovalRequested {
                     session_uid: addr.session.clone(),
                     branch_id: addr.branch.clone(),
@@ -995,7 +1625,7 @@ impl SessionKernel {
                     args: args.clone(),
                     principal: principal.label(),
                 },
-            )?];
+            )?;
             let parked = tx.execute("UPDATE run SET status = 'parked' WHERE id = ?1 AND status = 'running'", [start.run_id])?;
             if parked == 1 {
                 envs.push(tree::log(tx, start.session_id, None, addr, Some(start.run_id), run_state(addr, start.run_id, start.epoch, "parked"))?);
@@ -1038,37 +1668,6 @@ impl SessionKernel {
         Ok(())
     }
 
-    fn start_sandbox_rerun(
-        &self,
-        addr: &SessionAddr,
-        start: &RunStart,
-        call: i64,
-        tool: &str,
-    ) -> Result<bool, KernelError> {
-        let envs = self.write(|tx| {
-            let sql = format!(
-                "UPDATE exec SET state = 'intent'
-                 WHERE call_node_id = ?1 AND state = 'failed' AND run_id = ?2
-                 AND EXISTS (SELECT 1 FROM run WHERE id = ?2 AND epoch = ?3 AND {})",
-                super::ACTIVE,
-            );
-            if tx.execute(&sql, params![call, start.run_id, start.epoch])? != 1 {
-                return Ok(Vec::new());
-            }
-            Ok(vec![tree::log(
-                tx,
-                start.session_id,
-                None,
-                addr,
-                Some(start.run_id),
-                tool_event(addr, start, call, tool, ExecStatus::Intent),
-            )?])
-        })?;
-        let started = !envs.is_empty();
-        self.emit(envs);
-        Ok(started)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn commit_sandbox_result(
         &self,
@@ -1079,6 +1678,7 @@ impl SessionKernel {
         out: &ToolOutput,
         grant: Option<&Grant>,
         allowed: bool,
+        effects: Effects<'_>,
     ) -> Result<bool, KernelError> {
         let details = sandbox_action::result_details(out, grant, &call.name, &call.args, allowed);
         self.commit_tool_output(
@@ -1090,6 +1690,7 @@ impl SessionKernel {
             None,
             details,
             grant.is_some(),
+            effects,
         )
     }
 
@@ -1102,10 +1703,20 @@ impl SessionKernel {
         call_node: i64,
         call: &ToolCallReq,
         out: ToolOutput,
-        state: Option<ExecStatus>,
+        denial: Option<Denial<'_>>,
     ) -> Result<bool, KernelError> {
         let details = sandbox_action::result_details(&out, None, &call.name, &call.args, false);
-        self.commit_tool_output(addr, start, call_node, call, &out, state, details, false)
+        self.commit_tool_output(
+            addr,
+            start,
+            call_node,
+            call,
+            &out,
+            denial,
+            details,
+            false,
+            Effects::default(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1116,18 +1727,31 @@ impl SessionKernel {
         call_node: i64,
         call: &ToolCallReq,
         out: &ToolOutput,
-        state: Option<ExecStatus>,
-        details: Value,
+        denial: Option<Denial<'_>>,
+        mut details: Value,
         awaiting_grant: bool,
+        effects: Effects<'_>,
     ) -> Result<bool, KernelError> {
-        let state = state.unwrap_or(if out.is_error {
+        let state = if denial.is_some() {
+            ExecStatus::Denied
+        } else if out.is_error {
             ExecStatus::Failed
         } else {
             ExecStatus::Done
-        });
+        };
         let (fenced, envs) = self.write(|tx| {
             let mut envs = Vec::new();
-            let mut meta = json!({ "tool": call.name, "is_error": out.is_error });
+            let active = owns_head(tx,self.owner(),addr,start)?;
+            if !active && denial.is_some() {
+                return Ok((true,envs));
+            }
+            if active {
+                let effects=effects.apply(self,tx,addr,start,HookPoint::PostTool,&mut envs)?;
+                if !effects.details.is_empty() {
+                    details["plugins"] = Value::Object(effects.details);
+                }
+            }
+            let mut meta = json!({ "tool": call.name, "is_error": out.is_error, "status": state.as_str(), "final_args":call.args });
             if details.as_object().is_some_and(|fields| !fields.is_empty()) {
                 meta["ui_details"] = details;
             }
@@ -1139,13 +1763,25 @@ impl SessionKernel {
                 out.content.clone(),
                 Some(meta),
             );
-            let (_, fenced) = append_chain(tx, addr, start, vec![node], &[], &mut envs)?;
-            let sql = format!(
-                "UPDATE exec SET state = ?1, file_path = COALESCE(?2, file_path) WHERE call_node_id = ?3
-                 AND run_id IN (SELECT id FROM run WHERE {LIVE})"
-            );
-            tx.execute(&sql, params![state.as_str(), out.file_path, call_node])?;
-            envs.push(tree::log(tx, start.session_id, None, addr, Some(start.run_id), tool_event(addr, start, call_node, &call.name, state))?);
+            let (ids, fenced) = append_chain(tx, addr, start, vec![node], &[], &mut envs)?;
+            if ids.is_empty() {
+                // Another owner already closed this run. No receipt means no completion event.
+                return Ok((true, envs));
+            }
+            if let Some(Denial::Guard(class,fp))=denial {
+                tx.execute(
+                    "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp, lock_protocol)
+                     VALUES (?1, ?2, ?3, 'denied', ?4, ?5, ?6)",
+                    params![call_node,start.run_id,class.as_str(),call.args.to_string(),fp,db::WRITE_LOCK_PROTOCOL],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE exec SET state = ?1, file_path = COALESCE(?2, file_path)
+                     WHERE call_node_id = ?3 AND run_id = ?4",
+                    params![state.as_str(),out.file_path,call_node,start.run_id],
+                )?;
+            }
+            envs.extend(subtask::approval(tx,start,addr,tool_event(addr,start,call_node,&call.name,state))?);
             if awaiting_grant && !fenced {
                 let parked = tx.execute(
                     "UPDATE run SET status = 'parked' WHERE id = ?1 AND status = 'running'",

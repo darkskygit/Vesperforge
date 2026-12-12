@@ -3,6 +3,8 @@
 //! The public handle of a blob is the SHA3-256 of its bytes. `assetpack` maps it to the recipe
 //! that lists the stored chunks. Chunking and hashing run before the write transaction.
 
+mod archive;
+
 use assetpack::{
     Codec, FastCdcSplitter, FileReadLimits, FileReader, Hash32, ObjectSource, RusqliteStore,
     SqliteStoreOptions, TRANSFORM_ID_NONE, TRANSFORM_VERSION_NONE, TransformDecoderRegistry,
@@ -80,43 +82,47 @@ pub(crate) fn put(
     prepared: &Prepared<'_>,
     mime: &str,
 ) -> Result<String, KernelError> {
-    let Prepared {
-        content_hash,
-        chunks,
-        recipe,
-        recipe_hash,
-    } = prepared;
     db::write_tx(conn, |tx| {
-        let store = store(tx)?;
-        if store
-            .recipe_for_file_hash(content_hash)
-            .map_err(blob_err)?
-            .is_none()
-        {
-            for (hash, slice) in chunks {
-                store
-                    .put_chunk(*hash, slice, Codec::Raw)
-                    .map_err(blob_err)?;
-            }
-            store
-                .put_recipe(*recipe_hash, recipe, Codec::Raw)
-                .map_err(blob_err)?;
-            store
-                .put_file_recipe_cache_batch(&[(*content_hash, *recipe_hash)])
-                .map_err(blob_err)?;
-        }
+        save(&store(tx)?, prepared)?;
         tx.execute(
             "INSERT INTO upload_pin (pin_id, recipe_hash, mime, expires_ms) VALUES (?1, ?2, ?3, ?4)",
             params![
                 uuid::Uuid::new_v4().simple().to_string(),
-                recipe_hash.as_bytes().as_slice(),
+                prepared.recipe_hash.as_bytes().as_slice(),
                 mime,
                 db::now_ms() + UPLOAD_PIN_MS
             ],
         )?;
         Ok(())
     })?;
-    Ok(content_hash.to_hex())
+    Ok(prepared.content_hash.to_hex())
+}
+
+/// Stores content under the caller's transaction. A durable binding needs no upload pin.
+fn save(store: &RusqliteStore<'_>, prepared: &Prepared<'_>) -> Result<(), KernelError> {
+    if let Some(existing) = store
+        .recipe_for_file_hash(&prepared.content_hash)
+        .map_err(blob_err)?
+    {
+        if existing != prepared.recipe_hash {
+            return Err(KernelError::Blob(
+                "conflicting recipe for stored content".into(),
+            ));
+        }
+        return Ok(());
+    }
+    for (hash, slice) in &prepared.chunks {
+        store
+            .put_chunk(*hash, slice, Codec::Raw)
+            .map_err(blob_err)?;
+    }
+    store
+        .put_recipe(prepared.recipe_hash, &prepared.recipe, Codec::Raw)
+        .map_err(blob_err)?;
+    store
+        .put_file_recipe_cache_batch(&[(prepared.content_hash, prepared.recipe_hash)])
+        .map_err(blob_err)?;
+    Ok(())
 }
 
 /// Facts about a stored blob, used to bind it to a node.

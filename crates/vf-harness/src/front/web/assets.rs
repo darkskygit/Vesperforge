@@ -47,7 +47,10 @@ async fn asset(State(state): State<AppState>, AxumPath(name): AxumPath<String>) 
     }
     let (rel, mime) = match name.as_str() {
         "recovery-theme.css" => ("assets/recovery-theme.css", "text/css; charset=utf-8"),
-        "theme-tokens.json" => ("assets/theme-tokens.json", "application/json; charset=utf-8"),
+        "theme-tokens.json" => (
+            "assets/theme-tokens.json",
+            "application/json; charset=utf-8",
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     serve_file(state.web_dir.as_deref(), rel, mime, false).await

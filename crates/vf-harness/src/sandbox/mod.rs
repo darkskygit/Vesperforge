@@ -11,14 +11,28 @@ use tokio::process::Command;
 pub use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 
 pub mod linux;
+mod provider;
 pub mod seatbelt;
+
+pub use provider::{
+    PROVIDER_RUNNER_FAILURE_CODE, ProviderBackend, ProviderLaunch, ProviderRequest, SandboxProvider,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxKind {
     Seatbelt,
     LandlockSeccomp,
+    Container,
+    Ssh,
+    Vm,
     Unavailable,
+}
+
+impl SandboxKind {
+    pub fn is_provider(self) -> bool {
+        matches!(self, Self::Container | Self::Ssh | Self::Vm)
+    }
 }
 
 #[derive(Debug)]
@@ -39,14 +53,21 @@ impl fmt::Display for SandboxError {
 impl std::error::Error for SandboxError {}
 
 #[derive(Debug)]
+struct ProviderBinding {
+    kind: SandboxKind,
+    policy: SandboxPolicy,
+}
+
+#[derive(Debug)]
 pub struct SandboxedCommand {
-    pub program: PathBuf,
-    pub args: Vec<String>,
-    pub cwd: PathBuf,
-    pub env_clear_keys: Vec<String>,
-    pub pre_exec_policy: Option<SandboxPolicy>,
+    program: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    env_clear_keys: Vec<String>,
+    pre_exec_policy: Option<SandboxPolicy>,
     temp_dir: Option<PathBuf>,
     exact_read: Option<PathBuf>,
+    provider: Option<ProviderBinding>,
 }
 
 impl SandboxedCommand {
@@ -59,6 +80,7 @@ impl SandboxedCommand {
             pre_exec_policy: None,
             temp_dir: None,
             exact_read: None,
+            provider: None,
         }
     }
 
@@ -70,6 +92,9 @@ impl SandboxedCommand {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if self.provider.is_some() {
+            cmd.env_clear().env("PATH", "/usr/bin:/bin");
+        }
         if let Some(dir) = self.temp_dir {
             cmd.env("TMPDIR", dir);
         }
@@ -96,6 +121,36 @@ pub trait SandboxBackend: Send + Sync {
         env_clear_keys: &[&str],
         policy: &SandboxPolicy,
     ) -> Result<SandboxedCommand, SandboxError>;
+}
+
+/// Prepares an invocation and checks that it uses the selected execution backend.
+pub fn prepare_command(
+    backend: &dyn SandboxBackend,
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    env_clear_keys: &[&str],
+    policy: &SandboxPolicy,
+) -> Result<SandboxedCommand, SandboxError> {
+    let kind = backend.kind();
+    let effective_policy = kind
+        .is_provider()
+        .then(|| with_default_denials(policy))
+        .transpose()?;
+    let requested = effective_policy.as_ref().unwrap_or(policy);
+    let prepared = backend.prepare(program, args, cwd, env_clear_keys, requested)?;
+    if prepared.provider.as_ref().map(|binding| binding.kind) != kind.is_provider().then_some(kind)
+    {
+        return Err(SandboxError::PolicyInvalid(
+            "sandbox runner does not match the selected backend".into(),
+        ));
+    }
+    if prepared.provider.as_ref().map(|binding| &binding.policy) != effective_policy.as_ref() {
+        return Err(SandboxError::PolicyInvalid(
+            "sandbox runner does not match the selected policy".into(),
+        ));
+    }
+    Ok(prepared)
 }
 
 /// Confine a fixed read operation while allowing just one file inside a denied path.

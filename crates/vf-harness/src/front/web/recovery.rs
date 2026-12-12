@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 
 use serde::Deserialize;
+use serde_json::Value;
 use vf_harness_proto::layout::StageLayoutRef;
 
 use super::{AppState, error};
@@ -56,13 +57,16 @@ h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
 section { background: var(--card); color: var(--card-foreground); border: 1px solid var(--border);
           border-radius: calc(var(--radius) + 2px); padding: 16px; margin-top: 16px; }
 section h2 { font-size: 16px; font-weight: 600; margin: 0 0 8px; }
+section li code { overflow-wrap: anywhere; }
+.breaker-log { margin: 0; overflow-x: auto; }
+.breaker-log code { font-family: var(--font-mono); }
 .row { display: flex; gap: 16px; }
 .row .label { width: 120px; color: var(--muted-foreground); }
 .ok { color: var(--status-success); }
 .err { color: var(--status-error); }
 button { font: inherit; padding: 6px 12px; border-radius: var(--radius); border: 1px solid var(--primary);
          background: var(--primary); color: var(--primary-foreground); cursor: pointer; }
-a:focus-visible, button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+a:focus-visible, button:focus-visible, .breaker-log:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 "#;
 
 fn uptime(secs: u64) -> String {
@@ -150,7 +154,7 @@ pub(super) async fn page(State(state): State<AppState>, Query(target): Query<Tar
         ),
     };
     let layouts = stage_layouts(&state, &target);
-    let projects = project_plugins(&state, &target);
+    let (projects, breaker_log) = project_plugin_sections(&state, &target);
     let open_app = escape(&target.url("/"));
     let safe_app = escape(&target.url("/?safe=1"));
     let session_inputs = target.inputs();
@@ -175,6 +179,7 @@ pub(super) async fn page(State(state): State<AppState>, Query(target): Query<Tar
 <div class="row"><span class="label">Database</span><span>{database}</span></div>
 </section>
 {projects}
+{breaker_log}
 <section>
 <h2>Safe mode</h2>
 <p>Open the app with every plugin UI contribution ignored.</p>
@@ -193,9 +198,19 @@ pub(super) async fn page(State(state): State<AppState>, Query(target): Query<Tar
     ([(header::CACHE_CONTROL, "no-store")], html).into_response()
 }
 
-fn project_plugins(state: &AppState, target: &Target) -> String {
+fn project_plugin_sections(state: &AppState, target: &Target) -> (String, String) {
+    let address = state
+        .kernel
+        .recovery_address(target.session.as_deref(), target.branch.as_deref());
+    let breaker_log = match &address {
+        Ok(Some(addr)) => match state.kernel.recovery_theme_log(addr) {
+            Ok(entries) => render_breaker_log(&entries),
+            Err(_) => r#"<section><h2>Breaker log</h2><p class="err">Theme diagnostic history could not be read.</p></section>"#.to_owned(),
+        },
+        _ => String::new(),
+    };
     let content = (|| {
-        let Some(addr) = state.kernel.recovery_address(target.session.as_deref(), target.branch.as_deref())? else {
+        let Some(addr) = address? else {
             return Ok("<p>No project plugins installed.</p>".to_owned());
         };
         let entries = state.kernel.recovery_plugins(&addr)?;
@@ -204,18 +219,7 @@ fn project_plugins(state: &AppState, target: &Target) -> String {
         }
         let mut content = String::from("<ul>");
         for entry in entries {
-            let id = escape(entry["plugin_id"].as_str().unwrap_or_default());
-            let diagnostic = &entry["diagnostic"];
-            let status = if !diagnostic.is_null() {
-                format!("{} {}", escape(diagnostic["pointer"].as_str().unwrap_or_default()), escape(diagnostic["message"].as_str().unwrap_or_default()))
-            } else if entry["disabled"].as_bool() == Some(true) {
-                "Disabled for this session".to_owned()
-            } else if entry["needs_trust"].as_bool() == Some(true) {
-                "Awaiting trust".to_owned()
-            } else {
-                "Available".to_owned()
-            };
-            content.push_str(&format!("<li>{id} <span class=\"muted\">{status}</span></li>"));
+            content.push_str(&project_plugin(&entry));
         }
         let target = Target { session: Some(addr.session), branch: target.branch.clone() };
         let action = escape(&target.url("/recovery/plugins/disable-all"));
@@ -223,7 +227,71 @@ fn project_plugins(state: &AppState, target: &Target) -> String {
         content.push_str(&format!(r#"</ul><form method="post" action="{action}"><input type="hidden" name="nonce" value="{nonce}"><button type="submit">Disable all project plugins</button></form>"#));
         Ok::<_, crate::kernel::KernelError>(content)
     })().unwrap_or_else(|err| format!(r#"<p class="err">{}</p>"#, escape(&err.to_string())));
-    format!("<section><h2>Project plugins</h2>{content}</section>")
+    (
+        format!("<section><h2>Project plugins</h2>{content}</section>"),
+        breaker_log,
+    )
+}
+
+fn project_plugin(entry: &Value) -> String {
+    let id = escape(entry["plugin_id"].as_str().unwrap_or_default());
+    let diagnostic = &entry["diagnostic"];
+    let status = if !diagnostic.is_null() {
+        format!(
+            "{} {}",
+            escape(diagnostic["pointer"].as_str().unwrap_or_default()),
+            escape(diagnostic["message"].as_str().unwrap_or_default())
+        )
+    } else if entry["disabled"].as_bool() == Some(true) {
+        "Disabled for this session".to_owned()
+    } else if entry["needs_trust"].as_bool() == Some(true) {
+        "Awaiting trust".to_owned()
+    } else {
+        "Available".to_owned()
+    };
+    let theme_diagnostics: String = entry["theme_diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|diagnostic| {
+            let code = escape(diagnostic["code"].as_str()?);
+            let token = escape(diagnostic["token"].as_str()?);
+            let theme = escape(diagnostic["theme"].as_str()?);
+            Some(format!(
+                "<li>{code} for <code>{token}</code> in the {theme} theme</li>"
+            ))
+        })
+        .collect();
+    let mut row = format!(r#"<li>{id} <span class="muted">{status}</span>"#);
+    if !theme_diagnostics.is_empty() {
+        row.push_str(&format!(r#"<ul class="muted">{theme_diagnostics}</ul>"#));
+    }
+    row.push_str("</li>");
+    row
+}
+
+fn render_breaker_log(entries: &[Value]) -> String {
+    let rows: String = entries
+        .iter()
+        .filter_map(|entry| {
+            let time = escape(entry["time"].as_str()?);
+            let plugin_id = escape(entry["plugin_id"].as_str()?);
+            let hash: String = entry["content_hash"].as_str()?.chars().take(8).collect();
+            let hash = escape(&hash);
+            let code = escape(entry["code"].as_str()?);
+            let token = escape(entry["token"].as_str()?);
+            let theme = escape(entry["theme"].as_str()?);
+            Some(format!(
+                "{time}  {plugin_id}  {hash}  theme self check (informational)  {code}  {token}  {theme}\n"
+            ))
+        })
+        .collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"<section aria-labelledby="breaker-log-title"><h2 id="breaker-log-title">Breaker log</h2><pre class="breaker-log" tabindex="0" aria-labelledby="breaker-log-title"><code>{rows}</code></pre></section>"#
+    )
 }
 
 fn layout_form(target: &Target, row_id: &str, nonce: &str, title: &str) -> String {
@@ -398,8 +466,78 @@ pub(super) fn escape(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NONCES, NONCE_TTL, Nonces};
+    use super::{MAX_NONCES, NONCE_TTL, Nonces, project_plugin, render_breaker_log};
+    use serde_json::json;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn plugin_theme_diagnostics_escape_fields_and_omit_request_values() {
+        let row = project_plugin(&json!({
+            "plugin_id": "fixture",
+            "disabled": true,
+            "needs_trust": true,
+            "theme_diagnostics": [
+                {"code": "invalid<color>", "token": "text&\"", "theme": "<dark>", "requested": "PRIVATE_VALUE"},
+                {"code": "unknown_token", "token": "border", "theme": "light", "applied": "PRIVATE_VALUE"},
+                {"code": "incomplete", "theme": "light"},
+            ],
+        }));
+        assert_eq!(
+            row,
+            concat!(
+                r#"<li>fixture <span class="muted">Disabled for this session</span><ul class="muted">"#,
+                "<li>invalid&lt;color&gt; for <code>text&amp;&quot;</code> in the &lt;dark&gt; theme</li>",
+                "<li>unknown_token for <code>border</code> in the light theme</li></ul></li>",
+            )
+        );
+    }
+
+    #[test]
+    fn absent_or_empty_theme_diagnostics_preserve_the_plugin_row() {
+        for entry in [
+            json!({"plugin_id": "fixture", "needs_trust": true}),
+            json!({"plugin_id": "fixture", "needs_trust": true, "theme_diagnostics": []}),
+        ] {
+            assert_eq!(
+                project_plugin(&entry),
+                r#"<li>fixture <span class="muted">Awaiting trust</span></li>"#
+            );
+        }
+    }
+
+    #[test]
+    fn breaker_log_escapes_fields_and_keeps_history_order() {
+        let rendered = render_breaker_log(&[
+            json!({
+                "time": "00:00:01<",
+                "plugin_id": "retired&",
+                "content_hash": "é1234<&7remainder",
+                "code": "unknown<token>",
+                "token": "text\"",
+                "theme": "<dark>",
+                "requested": "PRIVATE_VALUE",
+            }),
+            json!({
+                "time": "23:59:59",
+                "plugin_id": "retired",
+                "content_hash": "1234567890",
+                "code": "invalid_color",
+                "token": "background",
+                "theme": "light",
+            }),
+        ]);
+        assert_eq!(
+            rendered,
+            concat!(
+                r#"<section aria-labelledby="breaker-log-title"><h2 id="breaker-log-title">Breaker log</h2>"#,
+                r#"<pre class="breaker-log" tabindex="0" aria-labelledby="breaker-log-title"><code>"#,
+                "00:00:01&lt;  retired&amp;  é1234&lt;&amp;7  theme self check (informational)  unknown&lt;token&gt;  text&quot;  &lt;dark&gt;\n",
+                "23:59:59  retired  12345678  theme self check (informational)  invalid_color  background  light\n",
+                "</code></pre></section>",
+            )
+        );
+        assert!(render_breaker_log(&[]).is_empty());
+    }
 
     #[test]
     fn nonce_expires_after_ten_minutes_and_can_only_be_consumed_once() {

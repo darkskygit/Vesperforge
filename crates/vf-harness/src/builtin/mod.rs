@@ -7,9 +7,11 @@ pub mod tools;
 
 use std::sync::Arc;
 
+use crate::ext::hooks::CoreCompactor;
+use crate::ext::loop_driver::CoreReactDriver;
 use crate::ext::{Contribution, Item, Origin};
 
-/// Every built-in contribution: `read`, `edit`, `write`, `bash` and the core guard.
+/// The built-in tools, guard, compactor and loop driver.
 pub fn core_contributions(mode: guard::PermissionMode) -> Vec<Contribution> {
     let mut out: Vec<Contribution> = tools::core_tools()
         .into_iter()
@@ -26,5 +28,19 @@ pub fn core_contributions(mode: guard::PermissionMode) -> Vec<Contribution> {
         order: 0,
         item: Item::Guard(Arc::new(guard::CoreGuard { mode })),
     });
+    out.extend([
+        Contribution {
+            origin: Origin::Core,
+            plugin_id: "core.compact".to_owned(),
+            order: 0,
+            item: Item::Hook(Arc::new(CoreCompactor)),
+        },
+        Contribution {
+            origin: Origin::Core,
+            plugin_id: "core.driver".to_owned(),
+            order: 0,
+            item: Item::Driver(Arc::new(CoreReactDriver)),
+        },
+    ]);
     out
 }

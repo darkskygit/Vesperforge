@@ -3,7 +3,7 @@ use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
-use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
+use vf_gpui::theme::{Color, ThemeDiagnostic, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::events::RunPhase;
 
 use crate::state::{ClientState, ConnectionStatus};
@@ -335,13 +335,43 @@ struct CapsuleRenderSpec {
     width: f32,
 }
 
+fn theme_diagnostics<'a>(
+    rec: &'a PluginHealthRecord,
+    theme: &'a ThemeTokenStore,
+) -> impl Iterator<Item = &'a ThemeDiagnostic> {
+    theme
+        .diagnostics
+        .iter()
+        .filter(move |diag| diag.plugin_id == rec.plugin_id)
+}
+
+fn visible_health(rec: &PluginHealthRecord, theme: &ThemeTokenStore) -> PluginHealthState {
+    if rec.state == PluginHealthState::Healthy && theme_diagnostics(rec, theme).next().is_some() {
+        PluginHealthState::Degraded
+    } else {
+        rec.state
+    }
+}
+
 fn compute_capsule_spec(
     state: &ClientState,
     viewport_w: f32,
     theme: &ThemeTokenStore,
     measurer: &dyn TextMeasurer,
 ) -> CapsuleRenderSpec {
-    let summary = state.boundary.summary();
+    let mut summary = state.boundary.summary();
+    let theme_degraded = state
+        .boundary
+        .records()
+        .into_iter()
+        .filter(|rec| {
+            !rec.disabled
+                && rec.state == PluginHealthState::Healthy
+                && visible_health(rec, theme) == PluginHealthState::Degraded
+        })
+        .count();
+    summary.healthy = summary.healthy.saturating_sub(theme_degraded);
+    summary.degraded += theme_degraded;
     let tm = type_metrics(13.0, TypeStep::Ring0);
     let u = theme.geometry().space_unit;
     let fg = theme.color(ThemeMode::Dark, "ring0-bar-foreground");
@@ -395,7 +425,12 @@ fn compute_capsule_spec(
         )
     } else {
         let col = theme.ring0_health_color("success");
-        ("(o)", "plugins", "", summary.healthy, col, None, None)
+        let word = if summary.healthy == 1 {
+            "plugin"
+        } else {
+            "plugins"
+        };
+        ("(o)", word, "", summary.healthy, col, None, None)
     };
 
     let other_non_healthy = if non_healthy_total > 0 {
@@ -483,7 +518,7 @@ pub fn render_health_popover(
     let degraded: Vec<&PluginHealthRecord> = records
         .iter()
         .copied()
-        .filter(|r| !r.disabled && r.state == PluginHealthState::Degraded)
+        .filter(|r| !r.disabled && visible_health(r, theme) == PluginHealthState::Degraded)
         .collect();
     let needs_trust: Vec<&PluginHealthRecord> = records
         .iter()
@@ -493,7 +528,7 @@ pub fn render_health_popover(
     let healthy: Vec<&PluginHealthRecord> = records
         .iter()
         .copied()
-        .filter(|r| !r.disabled && r.state == PluginHealthState::Healthy)
+        .filter(|r| !r.disabled && visible_health(r, theme) == PluginHealthState::Healthy)
         .collect();
 
     let disabled: Vec<_> = records.iter().copied().filter(|rec| rec.disabled).collect();
@@ -505,7 +540,7 @@ pub fn render_health_popover(
         ("DISABLED", &disabled),
     ];
     let header_h = 36.0;
-    let content_h = measure_popover_content_h(state, &groups, &healthy, u);
+    let content_h = measure_popover_content_h(state, &groups, &healthy, theme, u);
     let pop_h = (header_h + content_h + 2.0 * u).min(max_h);
     let rect = Rect::new(px, py, pop_w, pop_h);
 
@@ -702,6 +737,7 @@ fn measure_popover_content_h(
     state: &ClientState,
     groups: &[(&str, &[&PluginHealthRecord])],
     healthy: &[&PluginHealthRecord],
+    theme: &ThemeTokenStore,
     u: f32,
 ) -> f32 {
     if groups.iter().all(|(_, list)| list.is_empty()) && healthy.is_empty() {
@@ -714,14 +750,14 @@ fn measure_popover_content_h(
         }
         h += 2.0 * u + 16.0 + u;
         for rec in list {
-            h += popover_row_height(state, rec);
+            h += popover_row_height(state, rec, theme);
         }
     }
     if !healthy.is_empty() {
         h += 28.0;
         if state.popover_healthy_expanded {
             for rec in healthy {
-                h += popover_row_height(state, rec);
+                h += popover_row_height(state, rec, theme);
             }
         }
     }
@@ -742,8 +778,15 @@ fn overflow_height(rec: &PluginHealthRecord) -> f32 {
     }
 }
 
-fn popover_row_height(state: &ClientState, rec: &PluginHealthRecord) -> f32 {
+const THEME_DIAGNOSTIC_ROW_H: f32 = 22.0;
+
+fn popover_row_height(
+    state: &ClientState,
+    rec: &PluginHealthRecord,
+    theme: &ThemeTokenStore,
+) -> f32 {
     let mut h = 28.0;
+    h += THEME_DIAGNOSTIC_ROW_H * theme_diagnostics(rec, theme).count() as f32;
     if rec.reload_report.is_some() || rec.last_diagnostic.is_some() {
         h += 20.0;
     }
@@ -786,7 +829,7 @@ fn render_popover_row(
             "disabled".to_owned(),
         )
     } else {
-        match rec.state {
+        match visible_health(rec, theme) {
             PluginHealthState::BreakerOpen => (
                 "(x)",
                 theme.color(mode, "status-error"),
@@ -911,6 +954,31 @@ fn render_popover_row(
             Some((w - 2.0 * pad_x - 24.0).max(60.0)),
         );
         cy += 20.0;
+    }
+
+    for diag in theme_diagnostics(rec, theme) {
+        let label = match diag.code.as_str() {
+            "unknown_token" => "Unknown theme token",
+            "token_locked" => "Theme token is locked",
+            "invalid_color" => "Invalid theme color",
+            "invalid_value" => "Invalid theme value",
+            "contrast_clamped" => "Theme contrast adjusted",
+            "geometry_clamped" => "Theme geometry adjusted",
+            _ => "Theme override rejected",
+        };
+        scene.text(
+            x + pad_x + 24.0,
+            cy + 1.0,
+            format!("{label} · {}", diag.token),
+            theme.color(mode, "muted-foreground"),
+            sm.size,
+            sm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            Some((w - 2.0 * pad_x - 24.0).max(60.0)),
+        );
+        cy += THEME_DIAGNOSTIC_ROW_H;
     }
 
     {

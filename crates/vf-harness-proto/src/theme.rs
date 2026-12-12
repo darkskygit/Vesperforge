@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ext::Origin;
+use crate::view::Tone;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vf_harness_proto::ext::Origin;
-use vf_harness_proto::view::Tone;
 
-const EMBEDDED_TOKENS_JSON: &str = include_str!("../../../assets/theme-tokens.json");
+const EMBEDDED_TOKENS_JSON: &str = include_str!("../../../web/assets/theme-tokens.json");
 
 /// Active color scheme.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -204,6 +204,42 @@ pub struct ThemeOverrideRequest {
     pub colors: BTreeMap<String, String>,
     #[serde(default)]
     pub geometry: BTreeMap<String, f32>,
+}
+
+/// A diagnostic safe to publish without including the requested or applied value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ThemeDiagnosticSummary {
+    pub code: String,
+    pub token: String,
+    pub theme: ThemeMode,
+}
+
+/// Checks one project theme against the built-in light and dark themes at a 900 px reference height.
+pub fn project_theme_diagnostics(request: &ThemeOverrideRequest) -> Vec<ThemeDiagnosticSummary> {
+    const REFERENCE_HEIGHT_PX: f32 = 900.0;
+    const MAX_PER_MODE: usize = 32;
+    const MAX_TOKEN_CHARS: usize = 128;
+
+    let defaults = ThemeTokenStore::from_embedded();
+    let mut summaries = Vec::new();
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut store = defaults.clone();
+        store.apply_overrides_inner(Origin::Project, theme, REFERENCE_HEIGHT_PX, request);
+        let mut seen = BTreeSet::new();
+        summaries.extend(
+            store
+                .diagnostics
+                .iter()
+                .filter(|diag| seen.insert((diag.code.as_str(), diag.token.as_str())))
+                .take(MAX_PER_MODE)
+                .map(|diag| ThemeDiagnosticSummary {
+                    code: diag.code.clone(),
+                    token: diag.token.chars().take(MAX_TOKEN_CHARS).collect(),
+                    theme,
+                }),
+        );
+    }
+    summaries
 }
 
 /// Semantic color and geometry token store initialized from embedded `theme-tokens.json`.
@@ -410,10 +446,7 @@ impl ThemeTokenStore {
             Tone::Warning => "warning",
             Tone::Danger => "danger",
         };
-        let token = self
-            .tone_map
-            .get(key)
-            .map_or("foreground", String::as_str);
+        let token = self.tone_map.get(key).map_or("foreground", String::as_str);
         self.color(mode, token)
     }
 
@@ -426,8 +459,27 @@ impl ThemeTokenStore {
         self.diagnostics.clear();
     }
 
+    /// Replaces the project declarations while keeping host and user preferences.
+    pub fn replace_project_overrides(
+        &mut self,
+        mode: ThemeMode,
+        viewport_height: f32,
+        requests: impl IntoIterator<Item = ThemeOverrideRequest>,
+    ) {
+        self.cached_overrides
+            .retain(|(origin, _, _)| *origin != Origin::Project);
+        self.cached_overrides.extend(
+            requests
+                .into_iter()
+                .map(|req| (Origin::Project, viewport_height, req)),
+        );
+        self.cached_overrides.sort_by_key(|(origin, _, _)| *origin);
+        self.replay_overrides_for_mode(mode);
+    }
+
     /// Replays cached overrides onto `mode` after switching Light or Dark theme.
     pub fn replay_overrides_for_mode(&mut self, mode: ThemeMode) {
+        self.diagnostics.clear();
         match mode {
             ThemeMode::Light => self.active_light = self.defaults_light.clone(),
             ThemeMode::Dark => self.active_dark = self.defaults_dark.clone(),
@@ -461,6 +513,10 @@ impl ThemeTokenStore {
     ) {
         let mut requested_tokens = BTreeSet::new();
         for (token, raw_val) in &req.colors {
+            if !self.defaults_light.contains_key(token) && !self.defaults_dark.contains_key(token) {
+                self.record_unknown_token(mode, req, token, raw_val.clone());
+                continue;
+            }
             if self.is_token_locked(origin, token) {
                 self.diagnostics.push(ThemeDiagnostic {
                     code: "token_locked".to_owned(),
@@ -521,6 +577,10 @@ impl ThemeTokenStore {
         self.clamp_contrast_for_overrides(mode, &req.plugin_id, &requested_tokens, &req.colors);
 
         for (token, &raw_num) in &req.geometry {
+            if self.geometry_current_value(token).is_none() {
+                self.record_unknown_token(mode, req, token, raw_num.to_string());
+                continue;
+            }
             if self.is_token_locked(origin, token) {
                 let current_val = self
                     .geometry_current_value(token)
@@ -594,6 +654,26 @@ impl ThemeTokenStore {
             return true;
         }
         false
+    }
+
+    fn record_unknown_token(
+        &mut self,
+        mode: ThemeMode,
+        req: &ThemeOverrideRequest,
+        token: &str,
+        requested: String,
+    ) {
+        self.diagnostics.push(ThemeDiagnostic {
+            code: "unknown_token".to_owned(),
+            token: token.to_owned(),
+            theme: mode.as_str().to_owned(),
+            requested,
+            applied: String::new(),
+            pair: None,
+            ratio_before: None,
+            ratio_after: None,
+            plugin_id: req.plugin_id.clone(),
+        });
     }
 
     fn default_color(&self, mode: ThemeMode, token: &str) -> Color {
@@ -1079,8 +1159,14 @@ mod tests {
         assert_eq!(store.total_token_count(), 55);
         assert_eq!(store.color(ThemeMode::Dark, "primary").to_hex(), "#9BB7D4");
         assert_eq!(store.color(ThemeMode::Light, "primary").to_hex(), "#2C6192");
-        assert_eq!(store.color(ThemeMode::Light, "ring0-bar").to_hex(), "#0A243C");
-        assert_eq!(store.color(ThemeMode::Dark, "ring0-bar").to_hex(), "#0A243C");
+        assert_eq!(
+            store.color(ThemeMode::Light, "ring0-bar").to_hex(),
+            "#0A243C"
+        );
+        assert_eq!(
+            store.color(ThemeMode::Dark, "ring0-bar").to_hex(),
+            "#0A243C"
+        );
         assert_eq!(store.geometry().ring0_bar_height, 28.0);
     }
 
@@ -1129,7 +1215,10 @@ mod tests {
             },
         );
 
-        assert_eq!(store.color(ThemeMode::Dark, "ring0-bar").to_hex(), "#0A243C");
+        assert_eq!(
+            store.color(ThemeMode::Dark, "ring0-bar").to_hex(),
+            "#0A243C"
+        );
         assert_eq!(store.geometry().ring0_bar_height, 28.0);
         assert_eq!(store.geometry().sidebar_left_width, 420.0);
 
@@ -1137,15 +1226,28 @@ mod tests {
         let card = store.color(ThemeMode::Dark, "card");
         assert!(clamped_fg.contrast_ratio(card) >= 4.5);
         assert!(store.diagnostics.iter().any(|d| d.code == "token_locked"));
-        assert!(store.diagnostics.iter().any(|d| d.code == "contrast_clamped"));
-        assert!(store.diagnostics.iter().any(|d| d.code == "geometry_clamped"));
+        assert!(
+            store
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "contrast_clamped")
+        );
+        assert!(
+            store
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "geometry_clamped")
+        );
     }
 
     #[test]
     fn rejects_non_opaque_override_colors_with_invalid_color() {
         let mut store = ThemeTokenStore::from_embedded();
         let mut colors = BTreeMap::new();
-        colors.insert("background".to_owned(), "oklch(0.95 0.01 240 / 0.5)".to_owned());
+        colors.insert(
+            "background".to_owned(),
+            "oklch(0.95 0.01 240 / 0.5)".to_owned(),
+        );
         store.apply_overrides(
             Origin::UserGlobal,
             ThemeMode::Light,
@@ -1156,7 +1258,10 @@ mod tests {
                 geometry: BTreeMap::new(),
             },
         );
-        assert_eq!(store.color(ThemeMode::Light, "background").to_hex(), "#FFFFFF");
+        assert_eq!(
+            store.color(ThemeMode::Light, "background").to_hex(),
+            "#FFFFFF"
+        );
         assert!(store.diagnostics.iter().any(|d| d.code == "invalid_color"));
     }
 
@@ -1176,8 +1281,16 @@ mod tests {
                 geometry: BTreeMap::new(),
             },
         );
-        assert_eq!(store.color(ThemeMode::Light, "status-error").to_hex(), "#BE3939");
-        assert!(store.diagnostics.iter().any(|d| d.code == "token_locked" && d.token == "status-error"));
+        assert_eq!(
+            store.color(ThemeMode::Light, "status-error").to_hex(),
+            "#BE3939"
+        );
+        assert!(
+            store
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "token_locked" && d.token == "status-error")
+        );
         assert_eq!(store.color(ThemeMode::Light, "primary").to_hex(), "#1A4A76");
 
         store.replay_overrides_for_mode(ThemeMode::Dark);
@@ -1202,7 +1315,17 @@ mod tests {
             },
         );
         let card = store.color(ThemeMode::Light, "card");
-        assert!(store.color(ThemeMode::Light, "foreground").contrast_ratio(card) >= 4.5);
-        assert!(store.color(ThemeMode::Light, "muted-foreground").contrast_ratio(card) >= 4.5);
+        assert!(
+            store
+                .color(ThemeMode::Light, "foreground")
+                .contrast_ratio(card)
+                >= 4.5
+        );
+        assert!(
+            store
+                .color(ThemeMode::Light, "muted-foreground")
+                .contrast_ratio(card)
+                >= 4.5
+        );
     }
 }

@@ -2504,6 +2504,7 @@ struct RecordLayout {
 impl RecordLayout {
     fn new(
         rows: &[RecordRow],
+        allow_undo: bool,
         width: f32,
         u: f32,
         sm: TypeMetrics,
@@ -2531,9 +2532,7 @@ impl RecordLayout {
             .iter()
             .any(|r| !r.versions.is_empty())
             .then(|| button_width(measurer, RECORD_SAVE, sm, u).min(body_width));
-        let undo_width = rows
-            .iter()
-            .any(|r| r.restored)
+        let undo_width = (allow_undo && rows.iter().any(|r| r.restored))
             .then(|| button_width(measurer, RECORD_UNDO, sm, u).min(body_width));
         let wrap_actions = save_width
             .zip(undo_width)
@@ -2563,13 +2562,14 @@ impl RecordLayout {
 pub fn measure_record_card(
     rows: &[RecordRow],
     save_open: bool,
+    allow_undo: bool,
     width: f32,
     theme: &ThemeTokenStore,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     let geom = theme.geometry();
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
-    let layout = RecordLayout::new(rows, width, geom.space_unit, sm, measurer);
+    let layout = RecordLayout::new(rows, allow_undo, width, geom.space_unit, sm, measurer);
     let saves = if save_open {
         rows.iter().map(|r| r.versions.len()).sum::<usize>() as f32 * RECORD_VERSION_H
     } else {
@@ -2593,6 +2593,7 @@ pub fn render_record_card(
     time_label: &str,
     focused: bool,
     save_open: bool,
+    allow_undo: bool,
     bounds: Rect,
     theme: &ThemeTokenStore,
     mode: ThemeMode,
@@ -2662,7 +2663,7 @@ pub fn render_record_card(
         1.0,
     );
 
-    let layout = RecordLayout::new(rows, bounds.w, u, sm, measurer);
+    let layout = RecordLayout::new(rows, allow_undo, bounds.w, u, sm, measurer);
     let body_x = bounds.x + 3.0 * u;
     let mut y = bounds.y + 32.0 + u;
     let restored = rows.iter().filter(|r| r.restored).count();
@@ -3092,8 +3093,8 @@ mod tests {
         let theme = ThemeTokenStore::from_embedded();
         let measurer = vf_gpui::text::CachedTextMeasurer::new();
         assert!(
-            measure_record_card(&out, true, 600.0, &theme, &measurer)
-                > measure_record_card(&out, false, 600.0, &theme, &measurer)
+            measure_record_card(&out, true, true, 600.0, &theme, &measurer)
+                > measure_record_card(&out, false, true, 600.0, &theme, &measurer)
         );
     }
 
@@ -3120,7 +3121,7 @@ mod tests {
         let rows = record_rows(&meta, &[row]);
         let theme = ThemeTokenStore::from_embedded();
         let measurer = vf_gpui::text::CachedTextMeasurer::new();
-        let height = measure_record_card(&rows, save_open, width, &theme, &measurer);
+        let height = measure_record_card(&rows, save_open, true, width, &theme, &measurer);
         let mut scene = SceneBuilder::new(width, height, 2.0);
         render_record_card(
             900,
@@ -3129,6 +3130,7 @@ mod tests {
             "10:15",
             false,
             save_open,
+            true,
             Rect::new(0.0, 0.0, width, height),
             &theme,
             ThemeMode::Light,

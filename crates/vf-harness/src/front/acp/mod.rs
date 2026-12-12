@@ -24,7 +24,7 @@ use vf_harness_proto::events::{
     ApprovalDecision, ApprovalId, KernelCommand, RunPhase, ServerEvent,
 };
 use vf_harness_proto::ext::{RpcError, RpcResponse};
-use vf_harness_proto::tree::OpId;
+use vf_harness_proto::tree::{NodeKind, OpId};
 
 use crate::kernel::{Cursor, EventStream, HostInjection, HostOverlay, KernelError, SessionKernel};
 use protocol::{ClientCaps, SystemPrompt, Turn, invalid, kernel_error, params};
@@ -500,6 +500,7 @@ impl Conn {
         } = started;
         let slot = &owner.0;
         let mut turn = Turn::new(slot.id.clone());
+        let mut spawned_subtask = false;
         // Dropping the set when the turn ends forgets permission requests still open.
         let mut asks = JoinSet::new();
         loop {
@@ -517,6 +518,14 @@ impl Conn {
                 self.peer.notify("session/update", update);
             }
             match env.ev {
+                ServerEvent::NodeCommitted { node, .. }
+                    if node.kind == NodeKind::Config
+                        && node.meta.as_ref().is_some_and(|meta| {
+                            meta.get("subtask_branch").is_some_and(Value::is_string)
+                        }) =>
+                {
+                    spawned_subtask = true;
+                }
                 ServerEvent::ApprovalRequested {
                     approval,
                     tool,
@@ -532,22 +541,36 @@ impl Conn {
                         args,
                     ));
                 }
-                ServerEvent::RunState { phase, .. } => match phase {
-                    RunPhase::Done => return Ok(turn.result("end_turn")),
-                    RunPhase::Aborted | RunPhase::Interrupted => {
+                ServerEvent::RunState {
+                    phase: phase @ (RunPhase::Done | RunPhase::Aborted | RunPhase::Interrupted),
+                    ..
+                } => {
+                    let stop = if phase == RunPhase::Done {
+                        "end_turn"
+                    } else {
                         for update in turn.close_open() {
                             self.peer.notify("session/update", update);
                         }
-                        return Ok(turn.result("cancelled"));
+                        "cancelled"
+                    };
+                    if spawned_subtask {
+                        let usage = self
+                            .kernel
+                            .subtask_usage(slot.overlay.addr(), run)
+                            .map_err(|e| kernel_error(&e))?;
+                        turn.add_usage(usage);
                     }
-                    RunPhase::Failed => {
-                        for update in turn.close_open() {
-                            self.peer.notify("session/update", update);
-                        }
-                        return Err(turn.failure());
+                    return Ok(turn.result(stop));
+                }
+                ServerEvent::RunState {
+                    phase: RunPhase::Failed,
+                    ..
+                } => {
+                    for update in turn.close_open() {
+                        self.peer.notify("session/update", update);
                     }
-                    RunPhase::Running | RunPhase::Parked | RunPhase::Fenced => {}
-                },
+                    return Err(turn.failure());
+                }
                 _ => {}
             }
         }

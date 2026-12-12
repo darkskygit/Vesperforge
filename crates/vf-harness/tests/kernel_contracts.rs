@@ -808,7 +808,8 @@ async fn approval_waits_durably_and_resolves_once_by_fingerprint() {
 fn concurrent_immediate_writers_never_see_busy_and_one_active_run_per_branch() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("harness.sqlite");
-    let lock = vf_harness::kernel::lock::ProcLock::acquire(&dir.path().join("locks"), "schema").unwrap();
+    let lock =
+        vf_harness::kernel::lock::ProcLock::acquire(&dir.path().join("locks"), "schema").unwrap();
     db::ensure_schema(&mut db::open(&path).unwrap(), &lock).unwrap();
     let threads: Vec<_> = (0..8)
         .map(|t| {

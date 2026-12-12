@@ -1,14 +1,16 @@
-//! Evaluate compiled declarative guard rules without running plugin code.
+//! Evaluate declarative guard rules and prepare one-shot CLI tools.
 
-use std::sync::Arc;
+mod cli;
+
+pub(crate) use cli::CliTemplateTool;
+pub use cli::{CliTemplateArg, CliTemplateSpec};
 
 use serde::Serialize;
 use serde_json::Value;
 use vf_harness_proto::expr::{EvalBudget, EvalContext, Expr, eval_parsed};
 use vf_harness_proto::ext::L0Rule;
 
-use super::reload::PluginGate;
-use super::{GuardInput, ToolDecision, ToolGuard, Verdict};
+use super::ToolDecision;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuleMatch {
@@ -97,36 +99,5 @@ impl Rules {
             });
         }
         (report, failed)
-    }
-}
-
-pub(crate) struct DeclarativeGuard {
-    pub rules: Arc<Rules>,
-    pub gate: Arc<PluginGate>,
-}
-
-impl ToolGuard for DeclarativeGuard {
-    fn decide(&self, input: &GuardInput<'_>) -> Result<ToolDecision, String> {
-        Ok(self
-            .verdict(input)?
-            .map_or(ToolDecision::Allow, |verdict| verdict.decision))
-    }
-
-    fn verdict(&self, input: &GuardInput<'_>) -> Result<Option<Verdict>, String> {
-        if !self.gate.enabled().map_err(|err| err.to_string())? {
-            return Ok(None);
-        }
-        let (report, failed) = self.rules.evaluate(None, Some(input.tool), input.args);
-        if !report.matches.is_empty() {
-            self.gate.record(!failed);
-        }
-        Ok(report
-            .matches
-            .into_iter()
-            .find(|rule| rule.decision == report.decision)
-            .map(|rule| Verdict {
-                decision: rule.decision,
-                reason: rule.reason,
-            }))
     }
 }

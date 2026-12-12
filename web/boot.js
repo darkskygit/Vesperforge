@@ -12,9 +12,12 @@ const params = new URLSearchParams(window.location.search);
 const safeMode = params.get("safe") === "1";
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+const macKeyboard = navigator.platform.includes("Mac");
 
 let client = null;
 let eventSource = null;
+let addressLoad = null;
+let addressGeneration = 0;
 let reconnectTimer = null;
 let frameTimer = null;
 let reconnectSeconds = 1;
@@ -466,9 +469,10 @@ async function sendSettledCommand(command, settle) {
 }
 
 async function sendCommand(command) {
+  const sentFrom = addressGeneration;
   const { status, data: resp } = await postJsonWithStatus("/v1/commands", command);
   if (client) {
-    if (command && command.type === "prompt") {
+    if (command && (command.type === "prompt" || command.type === "steer")) {
       const ok = Boolean(
         resp &&
           (status === 0 || (status >= 200 && status < 300)) &&
@@ -507,7 +511,7 @@ async function sendCommand(command) {
     };
     try {
       client.handle_action_response_json(jsonBody(effective));
-      if (effective.status === "stale_view" && command.addr &&
+      if (sentFrom === addressGeneration && !addressLoad && effective.status === "stale_view" && command.addr &&
           command.addr.session === client.active_session_uid() &&
           command.addr.branch === client.active_branch_id()) {
         await loadBranchSnapshot(command.addr.session, command.addr.branch);
@@ -523,19 +527,28 @@ async function sendCommand(command) {
 async function loadBranchSnapshot(sessionUid, branchId) {
   if (!client || !sessionUid) return false;
   const branch = branchId || "main";
+  addressLoad?.abort();
+  const load = new AbortController();
+  addressLoad = load;
+  addressGeneration += 1;
+  closeEventStream();
+  client.begin_address_load();
+  client.set_connection_reconnecting(1);
+  scheduleRender();
   try {
     const resp = await fetch(
       `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branch)}`,
+      { signal: load.signal },
     );
+    if (addressLoad !== load) return false;
     if (resp.ok) {
       const snapText = await resp.text();
-      let snapshotLastSeq = 0;
-      try {
-        const snapObj = JSON.parse(snapText);
-        if (snapObj && typeof snapObj.last_seq === "number" && snapObj.last_seq > 0) {
-          snapshotLastSeq = Math.floor(snapObj.last_seq);
-        }
-      } catch (_) {}
+      if (addressLoad !== load) return false;
+      const snap = JSON.parse(snapText);
+      if (snap.addr?.session !== sessionUid || snap.addr?.branch !== branch) {
+        throw new Error("Snapshot address did not match the selected branch");
+      }
+      const snapshotLastSeq = Math.max(0, Math.floor(Number(snap.last_seq) || 0));
       client.load_snapshot_json(snapText);
       const uid = client.active_session_uid() || sessionUid;
       const bid = client.active_branch_id() || branch;
@@ -546,8 +559,11 @@ async function loadBranchSnapshot(sessionUid, branchId) {
     }
     client.set_connection_error(`HTTP ${resp.status}`);
   } catch (err) {
+    if (addressLoad !== load) return false;
     console.error("loadBranchSnapshot failed", err);
     client.set_connection_error(String(err));
+  } finally {
+    if (addressLoad === load) addressLoad = null;
   }
   scheduleRender();
   return false;
@@ -559,6 +575,11 @@ async function executeIntent(intent) {
   const viewRev = client ? Number(client.view_revision()) : 1;
 
   switch (intent.kind) {
+    case "focus_composer":
+      requestAnimationFrame(() => {
+        if (!textarea.disabled && !securityDialogOpen) textarea.focus({ preventScroll: true });
+      });
+      break;
     case "navigate_url":
       if (typeof intent.url === "string" && /^\/(?![\/\\])/.test(intent.url)) {
         const target = new URL(intent.url, window.location.origin);
@@ -592,7 +613,8 @@ async function executeIntent(intent) {
         await navigator.clipboard.writeText(intent.text).catch(() => {});
       }
       break;
-    case "send_message": {
+    case "send_message":
+    case "resume_turn": {
       const content = [];
       if (intent.text) {
         content.push({ type: "text", text: intent.text });
@@ -606,13 +628,16 @@ async function executeIntent(intent) {
           });
         }
       }
-      await sendCommand({
-        type: "prompt",
+      const command = {
         addr: { session: intent.session_uid, branch: intent.branch_id },
         op: intent.op_id,
         content,
-        expected_head: intent.head_node_id,
-      });
+      };
+      if (intent.kind === "resume_turn") {
+        await sendCommand({ ...command, type: "steer", turn_key: intent.turn_key });
+      } else {
+        await sendCommand({ ...command, type: "prompt", expected_head: intent.head_node_id });
+      }
       break;
     }
     case "stop_run":
@@ -632,14 +657,18 @@ async function executeIntent(intent) {
       await loadBranchSnapshot(intent.session_uid, intent.branch_id);
       break;
     case "fork_branch": {
+      if (addressLoad || !client ||
+          client.active_session_uid() !== intent.session_uid ||
+          client.active_branch_id() !== intent.branch_id) break;
+      const request = ++addressGeneration;
       const forkResp = await sendCommand({
         type: "fork",
-        addr: { session: intent.session_uid, branch: activeBid },
+        addr: { session: intent.session_uid, branch: intent.branch_id },
         op: intent.op_id,
         at: intent.node_id,
         name: intent.new_branch_name,
       });
-      if (forkResp && forkResp.branch) {
+      if (request === addressGeneration && forkResp?.branch && !forkResp.code) {
         await loadBranchSnapshot(intent.session_uid, forkResp.branch);
       }
       break;
@@ -817,27 +846,31 @@ async function postJson(url, body) {
   return data;
 }
 
-function connectEventStream(sessionUid, branchId, minAfter = 0) {
+function closeEventStream() {
   window.clearTimeout(reconnectTimer);
   reconnectTimer = null;
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
-  }
+  eventSource?.close();
+  eventSource = null;
+}
+
+function connectEventStream(sessionUid, branchId, minAfter = 0) {
+  closeEventStream();
   const branch = branchId || "main";
   const clientSeq = client ? Number(client.last_seq()) : 0;
   const after = clientSeq > 0 ? clientSeq : minAfter;
   const url = `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branch)}/events?after=${after}`;
-  eventSource = new EventSource(url);
-  eventSource.onopen = () => {
+  const source = new EventSource(url);
+  eventSource = source;
+  source.onopen = () => {
+    if (eventSource !== source) return;
     reconnectSeconds = 1;
     if (client) {
       client.set_connection_connected();
       scheduleRender();
     }
   };
-  eventSource.onmessage = (ev) => {
-    if (!client) return;
+  source.onmessage = (ev) => {
+    if (!client || eventSource !== source) return;
     try {
       client.ingest_event_json(ev.data);
       const env = JSON.parse(ev.data);
@@ -862,11 +895,9 @@ function connectEventStream(sessionUid, branchId, minAfter = 0) {
       console.error("ingest_event failed", err);
     }
   };
-  eventSource.onerror = () => {
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
-    }
+  source.onerror = () => {
+    if (eventSource !== source) return;
+    closeEventStream();
     if (!client) return;
     client.set_connection_reconnecting(reconnectSeconds);
     scheduleRender();
@@ -890,16 +921,19 @@ function normalizeShortcutKey(ev) {
 async function dispatchShortcutEvent(ev, modPrimary) {
   if (!client) return false;
   try {
+    const altGraph = ev.getModifierState("AltGraph");
+    const optionText = macKeyboard && ev.altKey && !ev.metaKey && !ev.ctrlKey && ev.target === textarea;
     client.set_now_ms(Math.floor(performance.now()));
     const res = JSON.parse(
       client.try_key_shortcut_json(
         jsonBody({
-          mod_primary: modPrimary,
-          ctrl: ev.ctrlKey,
-          alt: ev.altKey,
+          mod_primary: modPrimary && !altGraph,
+          ctrl: ev.ctrlKey && !altGraph,
+          alt: ev.altKey && !altGraph,
           shift: ev.shiftKey,
           key: normalizeShortcutKey(ev),
           repeat: Boolean(ev.repeat),
+          prefer_text: altGraph || optionText || ev.key === "Dead" || ev.key === "Process",
         }),
       ),
     );
@@ -945,8 +979,8 @@ function wireDomListeners() {
   }, { passive: false });
 
   window.addEventListener("keydown", async (ev) => {
-    if (document.activeElement === textarea) return;
-    const modPrimary = navigator.platform.includes("Mac") ? ev.metaKey : ev.ctrlKey;
+    if (document.activeElement === textarea || ev.isComposing || ev.keyCode === 229 || imeComposing) return;
+    const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
     await dispatchShortcutEvent(ev, modPrimary);
   });
 
@@ -969,7 +1003,7 @@ function wireDomListeners() {
     dispatchAndExecute({ type: "composer_input", text: textarea.value });
   });
   textarea.addEventListener("keydown", async (ev) => {
-    const modPrimary = navigator.platform.includes("Mac") ? ev.metaKey : ev.ctrlKey;
+    const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
     if (ev.isComposing || ev.keyCode === 229 || imeComposing) {
       // Mod+Alt+0 is a Ring 0 key: it must reach the host during a composition, which defers
       // the reset to compositionend instead of dropping it.
@@ -987,9 +1021,12 @@ function wireDomListeners() {
       }
     }
 
-    if ((ev.key === "Enter" && !ev.shiftKey) || ev.key === "Tab") {
+    if ((ev.key === "Enter" && !ev.shiftKey) ||
+        ((ev.key === "Tab" || ev.key === "ArrowUp" || ev.key === "ArrowDown") &&
+         client?.composer_has_slash_matches())) {
       ev.preventDefault();
     }
+    if (ev.key === "Enter" && ev.repeat) return;
     dispatchAndExecute({
       type: "composer_key_down",
       key: ev.key,
@@ -1077,6 +1114,7 @@ async function boot() {
   try {
     await init();
     client = new WasmClient(darkQuery.matches, safeMode);
+    client.set_control_is_mod(!macKeyboard);
     client.set_op_prefix(instanceOpPrefix);
     client.set_reduced_motion(reducedMotionQuery.matches);
     client.set_now_ms(Math.floor(performance.now()));

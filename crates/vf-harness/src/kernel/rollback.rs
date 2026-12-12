@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use vf_harness_proto::events::ServerEvent;
@@ -167,7 +167,11 @@ pub(super) fn workspace_has_intent(conn: &Connection, root: &Path) -> Result<boo
 
 /// Whether a rollback intent covers the workspace of a retried call, or the file that call last
 /// locked for writing. The file check reaches a hard link in another workspace.
-pub(super) fn retry_has_intent(conn: &Connection, root: &Path, call: i64) -> Result<bool, KernelError> {
+pub(super) fn retry_has_intent(
+    conn: &Connection,
+    root: &Path,
+    call: i64,
+) -> Result<bool, KernelError> {
     let target: Option<String> = conn
         .query_row(
             "SELECT write_target FROM exec WHERE call_node_id = ?1",
@@ -254,34 +258,51 @@ pub(super) fn file_rows(
     conn: &Connection,
     path: &[Node],
 ) -> Result<Vec<FileRollbackFileRow>, KernelError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT file_path, state, outcome, saved_blob_hash, error, preserved_json FROM file_rollback_file
-         WHERE node_id = ?1 ORDER BY file_path",
-    )?;
     let mut out = Vec::new();
     for node in path
         .iter()
         .filter(|node| node.kind == NodeKind::FileRollback)
     {
-        let mut rows = stmt.query([node.id])?;
-        while let Some(row) = rows.next()? {
-            let state = match row.get::<_, String>(1)?.as_str() {
-                "intent" => FileRollbackFileState::Intent,
-                "done" => FileRollbackFileState::Done,
-                "unknown" => FileRollbackFileState::Unknown,
-                _ => return Err(KernelError::Invalid("invalid stored rollback state".into())),
-            };
-            let outcome: Option<String> = row.get(2)?;
-            out.push(FileRollbackFileRow {
-                node_id: node.id,
-                path: row.get(0)?,
-                state,
-                outcome: outcome.as_deref().map(parse_outcome).transpose()?,
-                saved_blob_hash: row.get(3)?,
-                error: row.get(4)?,
-                preserved: decode(&row.get::<_, String>(5)?)?,
-            });
+        if let Some(archived) = node.meta.as_ref().and_then(|m| m.get("archived_rollback")) {
+            // Imported history is visible to snapshots and model projection only.
+            let rows: Vec<FileRollbackFileRow> = serde_json::from_value(archived.clone())
+                .map_err(|err| KernelError::Invalid(err.to_string()))?;
+            out.extend(rows);
+        } else {
+            out.extend(stored_file_rows(conn, node.id)?);
         }
+    }
+    Ok(out)
+}
+
+/// Only the local ledger can supply live records for archive export.
+pub(super) fn stored_file_rows(
+    conn: &Connection,
+    node_id: i64,
+) -> Result<Vec<FileRollbackFileRow>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT file_path, state, outcome, saved_blob_hash, error, preserved_json FROM file_rollback_file
+         WHERE node_id = ?1 ORDER BY file_path",
+    )?;
+    let mut out = Vec::new();
+    let mut rows = stmt.query([node_id])?;
+    while let Some(row) = rows.next()? {
+        let state = match row.get::<_, String>(1)?.as_str() {
+            "intent" => FileRollbackFileState::Intent,
+            "done" => FileRollbackFileState::Done,
+            "unknown" => FileRollbackFileState::Unknown,
+            _ => return Err(KernelError::Invalid("invalid stored rollback state".into())),
+        };
+        let outcome: Option<String> = row.get(2)?;
+        out.push(FileRollbackFileRow {
+            node_id,
+            path: row.get(0)?,
+            state,
+            outcome: outcome.as_deref().map(parse_outcome).transpose()?,
+            saved_blob_hash: row.get(3)?,
+            error: row.get(4)?,
+            preserved: decode(&row.get::<_, String>(5)?)?,
+        });
     }
     Ok(out)
 }
@@ -403,13 +424,21 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
 fn name_key(path: &Path, case_sensitive: bool) -> Vec<u8> {
     let raw = path.as_os_str().as_encoded_bytes();
     let Some(text) = path.to_str() else {
-        return if case_sensitive { raw.to_vec() } else { raw.to_ascii_lowercase() };
+        return if case_sensitive {
+            raw.to_vec()
+        } else {
+            raw.to_ascii_lowercase()
+        };
     };
     #[cfg(target_os = "macos")]
     if let Some(key) = core_foundation::decomposed(text, !case_sensitive) {
         return key;
     }
-    if case_sensitive { raw.to_vec() } else { text.to_lowercase().into_bytes() }
+    if case_sensitive {
+        raw.to_vec()
+    } else {
+        text.to_lowercase().into_bytes()
+    }
 }
 
 /// Unicode decomposition and case folding through CoreFoundation, the library that applies
@@ -442,7 +471,11 @@ mod core_foundation {
             encoding: u32,
             external: u8,
         ) -> StringRef;
-        fn CFStringCreateMutableCopy(alloc: *const c_void, max: Index, text: StringRef) -> StringRef;
+        fn CFStringCreateMutableCopy(
+            alloc: *const c_void,
+            max: Index,
+            text: StringRef,
+        ) -> StringRef;
         fn CFStringNormalize(text: StringRef, form: Index);
         fn CFStringFold(text: StringRef, options: usize, locale: *const c_void);
         fn CFStringGetLength(text: StringRef) -> Index;
@@ -503,16 +536,7 @@ mod core_foundation {
             };
             let mut size: Index = 0;
             let read = |buffer: *mut u8, max: Index, used: &mut Index| {
-                CFStringGetBytes(
-                    name.0,
-                    range,
-                    ENCODING_UTF8,
-                    0,
-                    0,
-                    buffer,
-                    max,
-                    used,
-                )
+                CFStringGetBytes(name.0, range, ENCODING_UTF8, 0, 0, buffer, max, used)
             };
             if read(ptr::null_mut(), 0, &mut size) != range.length {
                 return None;
@@ -643,32 +667,30 @@ async fn open_write_lock(dir: PathBuf, key: &str) -> io::Result<File> {
 impl SessionKernel {
     pub(super) async fn lock_tool_write(
         &self,
-        workspace: &Path,
         target: &Path,
-        call: i64,
     ) -> Result<FileWriteGuard, KernelError> {
-        let guard = self.lock_file_write(target, true).await?;
+        self.lock_file_write(target, true).await
+    }
+
+    /// Bind the locked target in the transaction that records the intent. A conflict
+    /// blocks execution but the caller must commit the target for retry checks.
+    pub(super) fn bind_tool_write(
+        tx: &Transaction<'_>,
+        workspace: &Path,
+        call: i64,
+        guard: &FileWriteGuard,
+    ) -> Result<bool, KernelError> {
         let identity = &guard.identities[0];
         let root = layout::normalized_workspace(workspace)?;
-        // The target is recorded even when a rollback holds it, so a retry can check it first.
-        let busy = self.write(|tx| {
-            let updated = tx.execute(
-                "UPDATE exec SET write_target = ?2, write_inode = ?3
-                 WHERE call_node_id = ?1 AND state = 'intent'",
-                params![call, identity.path.to_string_lossy(), identity.inode],
-            )?;
-            if updated != 1 {
-                return Err(KernelError::Stale("file write intent is gone".to_owned()));
-            }
-            rollback_intent_conflicts(tx, &root, &guard.identities)
-        })?;
-        if busy {
-            return Err(rejected(
-                "rollback_active",
-                "a file rollback is active for this target",
-            ));
+        let updated = tx.execute(
+            "UPDATE exec SET write_target = ?2, write_inode = ?3
+             WHERE call_node_id = ?1 AND state = 'intent'",
+            params![call, identity.path.to_string_lossy(), identity.inode],
+        )?;
+        if updated != 1 {
+            return Err(KernelError::Stale("file write intent is gone".to_owned()));
         }
-        Ok(guard)
+        rollback_intent_conflicts(tx, &root, &guard.identities)
     }
 
     async fn lock_file_write(
@@ -779,8 +801,7 @@ fn branch_tip(
     if old { Ok(()) } else { Err(plan_mismatch()) }
 }
 
-fn tool_summary(node: &Node, tool: &str) -> String {
-    let args = node.meta.as_ref().and_then(|meta| meta.get("args"));
+fn tool_summary(tool: &str, args: Option<&Value>) -> String {
     let field = if tool == "bash" { "command" } else { "path" };
     let summary = args
         .and_then(|args| args.get(field))
@@ -806,8 +827,9 @@ fn tracked_range(
             .or_insert(path)
             .clone()
     };
-    let mut exec =
-        conn.prepare_cached("SELECT class, state, file_path FROM exec WHERE call_node_id = ?1")?;
+    let mut exec = conn.prepare_cached(
+        "SELECT class, state, file_path, final_args_json FROM exec WHERE call_node_id = ?1",
+    )?;
     let mut changes = conn.prepare_cached(
         "SELECT file_path, before_json, after_json FROM fs_write_file WHERE call_node_id = ?1 ORDER BY file_path",
     )?;
@@ -826,8 +848,10 @@ fn tracked_range(
                 let replaced: Option<String> = row.get(1)?;
                 let mode: Option<u32> = row.get(3)?;
                 let previously_expected = match &range.after {
-                    Image::Present(image) => replaced.as_deref() == Some(image.hash.as_str())
-                        && (mode.is_none() || image.mode.is_none() || mode == image.mode),
+                    Image::Present(image) => {
+                        replaced.as_deref() == Some(image.hash.as_str())
+                            && (mode.is_none() || image.mode.is_none() || mode == image.mode)
+                    }
                     Image::Missing => replaced.is_none(),
                     Image::Unavailable => false,
                 };
@@ -845,18 +869,12 @@ fn tracked_range(
             .and_then(|meta| meta.get("tool"))
             .and_then(Value::as_str)
             .unwrap_or("tool");
-        let Some((class, state, path)) = exec
-            .query_row([node.id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .optional()?
-        else {
+        let mut executions = exec.query([node.id])?;
+        let Some(execution) = executions.next()? else {
             continue;
         };
+        let class: String = execution.get(0)?;
+        let state: String = execution.get(1)?;
         let mut tracked = false;
         if class == "fs_write" {
             let mut rows = changes.query([node.id])?;
@@ -872,7 +890,8 @@ fn tracked_range(
             }
             if !tracked
                 && state == "done"
-                && let Some(relative) = path
+                && let Some(relative) = execution
+                    .get::<_, Option<String>>(2)?
                     .as_deref()
                     .and_then(|path| relative_to(root, Path::new(path)))
             {
@@ -892,10 +911,17 @@ fn tracked_range(
             _ => false,
         };
         if !tracked && report_untracked {
+            // Only older rows without frozen arguments use the model's original request.
+            let frozen = execution
+                .get::<_, Option<String>>(3)?
+                .as_deref()
+                .map(decode::<Value>)
+                .transpose()?;
+            let args = frozen.as_ref().or_else(|| node.meta.as_ref()?.get("args"));
             untracked.push(FileRollbackUntrackedCall {
                 call_node_id: node.id,
                 tool: tool.to_owned(),
-                summary: tool_summary(node, tool),
+                summary: tool_summary(tool, args),
             });
         }
     }
@@ -1146,9 +1172,7 @@ impl SessionKernel {
         let read = |selected| -> Result<Vec<u8>, KernelError> {
             if selected == FileRollbackVersion::Current {
                 let actual = fs_write::workspace_image(&workspace, Path::new(&file.path))?;
-                let actual_hash = actual
-                    .as_ref()
-                    .map(|image| image.describe().hash);
+                let actual_hash = actual.as_ref().map(|image| image.describe().hash);
                 if actual_hash.as_ref() != file.current.as_ref().map(|image| &image.hash) {
                     return Err(plan_mismatch());
                 }
@@ -1346,7 +1370,10 @@ impl SessionKernel {
             let addr = addr.clone();
             let workspace = cached.workspace;
             tokio::spawn(async move {
-                if let Err(err) = kernel.settle_rollback(&addr, node_id, &workspace, writes).await {
+                if let Err(err) = kernel
+                    .settle_rollback(&addr, node_id, &workspace, writes)
+                    .await
+                {
                     eprintln!("vf-harness: file rollback {node_id} settlement failed: {err}");
                 }
             });
@@ -1423,7 +1450,8 @@ impl SessionKernel {
         }
         let restore = match &write.restore {
             Image::Present(image) => Some((
-                self.blob_bytes(&image.hash).map_err(|err| err.to_string())?,
+                self.blob_bytes(&image.hash)
+                    .map_err(|err| err.to_string())?,
                 image.mode,
             )),
             Image::Missing => None,
@@ -1442,7 +1470,9 @@ impl SessionKernel {
         };
         let replacement = target
             .replace(
-                restore.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)),
+                restore
+                    .as_ref()
+                    .map(|(bytes, mode)| (bytes.as_slice(), *mode)),
                 expected,
                 |image| {
                     let facts = self
@@ -1489,7 +1519,6 @@ impl SessionKernel {
         })?;
         Ok(facts)
     }
-
 }
 
 fn initial_ack(
@@ -1629,6 +1658,52 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn untracked_summaries_use_the_arguments_frozen_for_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = start(dir.path());
+        let addr = kernel
+            .open(dir.path().into(), Default::default())
+            .await
+            .unwrap();
+        kernel.write(|tx| {
+            tx.execute_batch(r#"
+                INSERT INTO node (id, session_id, parent_id, kind, call_id, meta_json, created_ms) VALUES
+                    (10,1,NULL,'tool_call','a','{"tool":"bash","args":{"command":"echo proposed"}}',1),
+                    (11,1,10,'tool_call','b','{"tool":"write","args":{"path":"proposed.txt"}}',2),
+                    (12,1,11,'tool_call','c','{"tool":"plugin","args":{"path":"removed.txt"}}',3),
+                    (13,1,12,'tool_call','d','{"tool":"bash","args":{"command":"echo legacy"}}',4);
+                UPDATE branch SET head_node_id = 13;
+                INSERT INTO run (id, session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
+                    VALUES (1,1,'main','fixture',1,'done',5,2);
+                INSERT INTO exec (call_node_id,run_id,class,state,approval_fp,final_args_json,lock_protocol) VALUES
+                    (10,1,'shell','done','a','{"command":"echo approved"}',2),
+                    (11,1,'fs_write','unknown','b','{"path":"approved.txt"}',2),
+                    (12,1,'plugin','failed','c','{}',2),
+                    (13,1,'shell','done',NULL,NULL,2);
+            "#)?;
+            Ok(())
+        }).unwrap();
+        let plan = kernel
+            .rollback_preflight(
+                &addr,
+                FileRollbackPreflight {
+                    anchor: None,
+                    tip: 13,
+                },
+            )
+            .unwrap();
+        let summaries: Vec<_> = plan
+            .untracked
+            .iter()
+            .map(|call| call.summary.as_str())
+            .collect();
+        assert_eq!(
+            summaries,
+            ["echo approved", "approved.txt", "plugin", "echo legacy"]
+        );
+    }
+
     #[test]
     fn spellings_of_one_entry_share_write_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -1645,21 +1720,32 @@ mod tests {
             assert!(write_keys(&[a]).is_disjoint(&write_keys(&[b])));
         }
         // A pending inode key never splits a created entry from a pending one.
-        let created = FileIdentity::with_keys(root.join("Foo.txt"), Some("inode:1:2".into()), false);
+        let created =
+            FileIdentity::with_keys(root.join("Foo.txt"), Some("inode:1:2".into()), false);
         assert!(created.overlaps(&keyed("foo.txt", false)));
         assert!(write_keys(&[keyed("foo.txt", false)]).is_subset(&write_keys(&[created])));
 
         // Composed and decomposed spellings name one entry on macOS, at any depth and whether or
         // not their directories exist yet.
-        let pairs = [("\u{e9}.txt", "e\u{301}.txt"), ("\u{e9}/\u{e9}.txt", "e\u{301}/e\u{301}.txt")];
+        let pairs = [
+            ("\u{e9}.txt", "e\u{301}.txt"),
+            ("\u{e9}/\u{e9}.txt", "e\u{301}/e\u{301}.txt"),
+        ];
         for created in [false, true] {
             if created {
                 std::fs::create_dir(root.join("\u{e9}")).unwrap();
             }
             for (composed, decomposed) in pairs {
                 for case_sensitive in [false, true] {
-                    let (a, b) = (keyed(composed, case_sensitive), keyed(decomposed, case_sensitive));
-                    assert_eq!(a.overlaps(&b), cfg!(target_os = "macos"), "{composed:?} {created}");
+                    let (a, b) = (
+                        keyed(composed, case_sensitive),
+                        keyed(decomposed, case_sensitive),
+                    );
+                    assert_eq!(
+                        a.overlaps(&b),
+                        cfg!(target_os = "macos"),
+                        "{composed:?} {created}"
+                    );
                     assert_eq!(
                         write_keys(&[a]) == write_keys(&[b]),
                         cfg!(target_os = "macos"),

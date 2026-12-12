@@ -354,7 +354,10 @@ async fn a_live_peer_refreshes_only_the_persisted_host_prompt() {
         system_prompt: Some(text.to_owned()),
         ..HostInjection::default()
     };
-    let addr = writer.open(dir.path().to_owned(), host("Original prompt.")).await.unwrap();
+    let addr = writer
+        .open(dir.path().to_owned(), host("Original prompt."))
+        .await
+        .unwrap();
     let peer_host = || HostInjection {
         system_prompt: None,
         contributions: vec![
@@ -373,13 +376,18 @@ async fn a_live_peer_refreshes_only_the_persisted_host_prompt() {
                 origin: Origin::Session,
                 plugin_id: "host".to_owned(),
                 order: 1,
-                item: Item::Section { key: "peer.context".to_owned(), text: "Local context.".to_owned() },
+                item: Item::Section {
+                    key: "peer.context".to_owned(),
+                    text: "Local context.".to_owned(),
+                },
             },
         ],
     };
     peer.attach(&addr, peer_host()).await.unwrap();
     let mut events = peer.subscribe(&addr, Cursor::Live).unwrap();
-    let run = |text: &str| Message::System { text: text.to_owned() };
+    let run = |text: &str| Message::System {
+        text: text.to_owned(),
+    };
     first_message(&peer, &addr, &mut events, &model, "before-update").await;
     writer.attach(&addr, host("New prompt.")).await.unwrap();
     first_message(&peer, &addr, &mut events, &model, "after-update").await;
@@ -388,12 +396,25 @@ async fn a_live_peer_refreshes_only_the_persisted_host_prompt() {
     first_message(&peer, &addr, &mut events, &model, "after-attach").await;
 
     let seen = model.seen.lock().unwrap();
-    for (request, prompt) in seen.iter().zip(["Original prompt.", "New prompt.", "Newest prompt."]) {
-        let system: Vec<_> = request.messages.iter().filter(|m| matches!(m, Message::System { .. })).cloned().collect();
+    for (request, prompt) in seen
+        .iter()
+        .zip(["Original prompt.", "New prompt.", "Newest prompt."])
+    {
+        let system: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|m| matches!(m, Message::System { .. }))
+            .cloned()
+            .collect();
         assert_eq!(system.len(), 2);
         assert!(system.contains(&run(prompt)));
         assert!(system.contains(&run("Local context.")));
-        assert!(request.tools.iter().any(|tool| tool.name == "mcp__client__peer"));
+        assert!(
+            request
+                .tools
+                .iter()
+                .any(|tool| tool.name == "mcp__client__peer")
+        );
     }
     assert_eq!(seen.len(), 3);
 }

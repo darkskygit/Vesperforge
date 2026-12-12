@@ -9,6 +9,9 @@ mod actions;
 pub mod blob;
 pub mod db;
 mod driver;
+mod hooks;
+mod plugin_state;
+pub use driver::loop_driver;
 mod layout;
 pub mod lock;
 pub mod model;
@@ -20,7 +23,7 @@ mod tree;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -231,6 +234,8 @@ pub struct RunView {
     pub epoch: i64,
     pub status: String,
     pub turn_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_turn_key: Option<String>,
     pub owner: String,
 }
 
@@ -462,6 +467,7 @@ fn run_state(addr: &SessionAddr, run_id: i64, epoch: i64, status: &str) -> Serve
         run_id,
         epoch: epoch.max(0) as u64,
         phase: phase(status),
+        resume_turn_key: None,
     }
 }
 
@@ -508,7 +514,7 @@ pub(crate) fn fingerprint(
     tool: &str,
     run_id: i64,
     epoch: i64,
-    policy_rev: u64,
+    policy_rev: &str,
 ) -> String {
     let material = json!([principal, canonical(args), tool, run_id, epoch, policy_rev]);
     let digest = Sha256::digest(material.to_string().as_bytes());
@@ -558,13 +564,9 @@ impl SessionKernel {
         std::fs::create_dir_all(&cfg.data_dir)?;
         let trust =
             crate::ext::trust::TrustStore::json_file(cfg.data_dir.join("plugin-trust.json"))?;
-        let plugin_host = Arc::new(crate::ext::reload::PluginHost::new(
-            Arc::new(trust),
-            crate::sandbox::SandboxPolicy {
-                mode: crate::sandbox::SandboxMode::WorkspaceWrite,
-                ..crate::sandbox::SandboxPolicy::read_only()
-            },
-        ));
+        let plugin_host = Arc::new(crate::ext::reload::PluginHost::for_workspaces(Arc::new(
+            trust,
+        )));
         Self::start_with_plugin_host(cfg, plugin_host)
     }
 
@@ -705,7 +707,7 @@ impl SessionKernel {
         };
         let prompt_blob = self.store_host_prompt(host.system_prompt.as_deref())?;
         let overlay = self.host_overlay(&addr, owner.as_ref());
-        let config = self.mount(&addr, host, prompt_blob, owner)?;
+        let config = self.mount(&addr, &cwd, host, prompt_blob, owner)?;
         let envs = self.write(|tx| {
             let now = db::now_ms();
             tx.execute(
@@ -746,7 +748,7 @@ impl SessionKernel {
             let s = tree::session(tx, &addr.session)?;
             let b = tree::branch(tx, s.id, addr)?;
             let active = active_run(tx, s.id, &addr.branch)?.is_some();
-            if active && owner.is_some() {
+            if active && (owner.is_some() || driver::subtask::in_subtask(tx, s.id, &addr.branch)?) {
                 return Err(KernelError::Busy(format!(
                     "branch {} already has a running turn",
                     addr.branch
@@ -760,7 +762,9 @@ impl SessionKernel {
             } else {
                 None
             };
-            let Some(mounted) = self.mount(addr, host, prompt_blob, owner)? else {
+            let Some(mounted) =
+                self.mount(addr, Path::new(&s.workspace_root), host, prompt_blob, owner)?
+            else {
                 return Ok(Vec::new());
             };
             let meta = &mounted.meta;
@@ -857,6 +861,7 @@ impl SessionKernel {
     fn mount(
         &self,
         addr: &SessionAddr,
+        workspace: &Path,
         host: HostInjection,
         prompt_blob: Option<String>,
         owner: Option<watch::Sender<()>>,
@@ -872,6 +877,7 @@ impl SessionKernel {
         }
         let mut tools = Vec::new();
         let mut sections = Vec::new();
+        let mut scope = None;
         for c in &contribs {
             match &c.item {
                 Item::Tool(tool) => tools.push(tool.spec().name.clone()),
@@ -880,13 +886,15 @@ impl SessionKernel {
                     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
                     sections.push(json!({ "key": key, "sha256": hex }));
                 }
-                Item::Guard(_) => {}
+                // Hosts without a driver can still attach if the workspace is offline.
+                Item::Driver(_) => scope = Some(workspace),
+                Item::Guard(_) | Item::Hook(_) => {}
             }
         }
         let rev = self
             .inner
             .registry
-            .publish_host_overlay(addr, contribs, owner)
+            .publish_host_overlay_for_workspace(addr, scope, contribs, owner)
             .map_err(|err| KernelError::Invalid(err.to_string()))?;
         Ok(Some(Mounted {
             meta: json!({ "source": "host", "registry_rev": rev, "tools": tools, "sections": sections }),
@@ -1007,9 +1015,7 @@ impl SessionKernel {
                 .map_err(|err| KernelError::Io(std::io::Error::other(err)))?
             }
 
-            KernelCommand::Compact { .. } => Err(KernelError::Unsupported(
-                "compact is not available in this build".to_owned(),
-            )),
+            KernelCommand::Compact { addr, op } => self.compact(&addr, &op).await,
             KernelCommand::Action {
                 addr,
                 op,
@@ -1088,7 +1094,7 @@ impl SessionKernel {
             let mut envs = Vec::new();
             let mut parent = b.head;
             for (call_node, call_id, state) in tree::dangling_calls(tx, &path)? {
-                let body = tool_action::settle_skipped_exec(tx, call_node, state.as_deref())?;
+                let (body, meta) = tool_action::settle_skipped_exec(tx, call_node, state.as_deref())?;
                 let id = tree::insert_node(
                     tx,
                     s.id,
@@ -1099,7 +1105,7 @@ impl SessionKernel {
                         call_node_id: Some(call_node),
                         call_id: call_id.as_deref(),
                         body,
-                        meta: Some(json!({ "is_error": true })),
+                        meta: Some(meta),
                     },
                 )?;
                 parent = Some(id);
@@ -1140,7 +1146,7 @@ impl SessionKernel {
                 duplicate: false,
                 result: None,
             };
-            let start = driver::RunStart { run_id, epoch, session_id: s.id, workspace };
+            let start = driver::RunStart { run_id, epoch, session_id: s.id, workspace, interactive: overlay.is_none(), inherited_guards: Vec::new() };
             Ok((ack, envs, Some(start)))
         })?;
         self.emit(envs);
@@ -1164,7 +1170,7 @@ impl SessionKernel {
         }
         let payload =
             serde_json::to_string(content).map_err(|e| KernelError::Invalid(e.to_string()))?;
-        self.write(|tx| {
+        let ack = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
             check_blobs(tx, content)?;
             let existing: Option<(i64, i64, String, String)> = tx
@@ -1202,7 +1208,13 @@ impl SessionKernel {
                 branch: Some(addr.branch.clone()),
                 ..Ack::default()
             })
-        })
+        })?;
+        if let Some(run) = ack.run
+            && let Some(wake) = lock(&self.inner.live).get(&run)
+        {
+            wake.send_modify(|_| {});
+        }
+        Ok(ack)
     }
 
     fn cancel(&self, addr: &SessionAddr) -> Result<Ack, KernelError> {
@@ -1425,8 +1437,13 @@ impl SessionKernel {
                 && run.tail != Some(to)
             {
                 if run.status == "parked" {
-                    envs.extend(self.close_run(tx, addr, run.id, run.epoch, "interrupted", Some("forked"))?);
-                    stopped = Some(run.id);
+                    let (events, draining) = driver::subtask::interrupt(self, tx, addr, run.id)?;
+                    envs.extend(events);
+                    if draining {
+                        fenced = Some(run.id);
+                    } else {
+                        stopped = Some(run.id);
+                    }
                 } else {
                     fenced = Some(run.id);
                     tx.execute("UPDATE run SET status = 'fenced', updated_ms = ?1 WHERE id = ?2", params![db::now_ms(), run.id])?;
@@ -1541,7 +1558,7 @@ impl SessionKernel {
             let b = tree::branch(conn, s.id, addr)?;
             let mut nodes = tree::path(conn, &addr.session, b.head)?;
             tool_action::restore_unknown_status(conn, s.id, &mut nodes)?;
-            let run = conn
+            let mut run = conn
                 .query_row(
                     &format!(
                         "SELECT id, epoch, status, turn_key, owner FROM run WHERE session_id = ?1 AND branch_id = ?2 AND {LIVE}
@@ -1554,32 +1571,22 @@ impl SessionKernel {
                             epoch: row.get(1)?,
                             status: row.get(2)?,
                             turn_key: row.get(3)?,
+                            resume_turn_key: None,
                             owner: row.get(4)?,
                         })
                     },
                 )
                 .optional()?;
-            let mut stmt = conn.prepare_cached(
-                "SELECT e.call_node_id, e.approval_fp, e.run_id, n.meta_json, e.final_args_json FROM exec e
-                 JOIN run r ON r.id = e.run_id JOIN node n ON n.id = e.call_node_id
-                 WHERE r.session_id = ?1 AND r.branch_id = ?2 AND e.state = 'awaiting'
-                 AND r.status IN ('running', 'parked') ORDER BY e.call_node_id",
-            )?;
-            let approvals = stmt
-                .query_map(params![s.id, addr.branch], |row| {
-                    let meta: Option<String> = row.get(3)?;
-                    let meta: Value = meta.and_then(|m| serde_json::from_str(&m).ok()).unwrap_or(Value::Null);
-                    Ok(ApprovalView {
-                        approval: ApprovalId { call_node_id: row.get(0)?, fingerprint: row.get::<_, Option<String>>(1)?.unwrap_or_default() },
-                        run_id: row.get(2)?,
-                        tool: meta.get("tool").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                        args: row
-                            .get::<_, Option<String>>(4)?
-                            .and_then(|a| serde_json::from_str(&a).ok())
-                            .unwrap_or(Value::Null),
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if let Some(parked) = run.as_mut().filter(|r| r.status == "parked") {
+                parked.resume_turn_key = conn.query_row(
+                    "SELECT json_extract(payload_json, '$.ev.resume_turn_key') FROM change_log
+                     WHERE session_id = ?1 AND json_extract(payload_json, '$.addr.branch') = ?2
+                     AND json_extract(payload_json, '$.ev.type') = 'run_state'
+                     AND json_extract(payload_json, '$.ev.run_id') = ?3 ORDER BY seq DESC LIMIT 1",
+                    params![s.id, addr.branch, parked.id], |row| row.get::<_,Option<String>>(0),
+                ).optional()?.flatten();
+            }
+            let approvals = driver::subtask::approvals(conn, s.id, &addr.branch)?;
             let mut stmt = conn.prepare_cached(
                 "SELECT seq, op_id, status, reason, applied_node_id FROM steer_queue WHERE run_id =
                  (SELECT MAX(id) FROM run WHERE session_id = ?1 AND branch_id = ?2) ORDER BY seq",
@@ -1642,7 +1649,7 @@ impl SessionKernel {
         let (count, envs) = self.write(|tx| {
             let sql = format!(
                 "SELECT r.id, r.epoch, s.uid, r.branch_id FROM run r JOIN session s ON s.id = r.session_id
-                 WHERE r.owner = ?1 AND r.{LIVE}"
+                 WHERE r.owner = ?1 AND r.{LIVE} ORDER BY r.id DESC"
             );
             let runs: Vec<(i64, i64, String, String)> = {
                 let mut stmt = tx.prepare(&sql)?;
@@ -1724,7 +1731,8 @@ impl SessionKernel {
                 tree::node_event(addr, tree::node(tx, &addr.session, id)?),
             )?);
         }
-        if parent != tail
+        if current != "fenced"
+            && parent != tail
             && let Some(head) = parent
             && tree::cas_head(tx, s.id, &addr.branch, tail, head)?
         {
@@ -1736,6 +1744,11 @@ impl SessionKernel {
                 addr,
                 Some(run_id),
                 branch_moved(addr, Some(head), b.rev),
+            )?);
+        }
+        if status != "done" {
+            envs.extend(driver::subtask::close_approvals(
+                tx, s.id, addr, run_id, epoch,
             )?);
         }
         tx.execute(
@@ -1800,6 +1813,545 @@ mod tests {
     use super::*;
     use crate::ext::BoxFuture;
 
+    // On the current-thread runtime the writer releases its lock exactly when
+    // the kernel tries BEGIN IMMEDIATE, after all provider futures have returned.
+    thread_local! {
+        static WRITER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn hold_writer(path: &Path, change: impl FnOnce(&Connection) + 'static) {
+        let writer = db::open(&path.join("harness.sqlite")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(
+            WRITER
+                .replace(Some(Box::new(move || {
+                    change(&writer);
+                    writer.execute_batch("COMMIT").unwrap();
+                })))
+                .is_none()
+        );
+    }
+
+    fn release_writer(kernel: &SessionKernel) {
+        kernel
+            .with_db(|conn| {
+                conn.busy_handler(Some(|_| {
+                    if let Some(commit) = WRITER.take() {
+                        commit();
+                        true
+                    } else {
+                        false
+                    }
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[derive(Default)]
+    struct Answers {
+        requests: std::sync::atomic::AtomicUsize,
+        use_tool: bool,
+    }
+
+    impl Model for Answers {
+        fn family(&self) -> &str {
+            "fixture"
+        }
+        fn complete<'a>(
+            &'a self,
+            _: ModelRequest,
+            _: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            let first = self
+                .requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0;
+            if first && self.use_tool {
+                return Box::pin(async {
+                    Ok(ModelTurn {
+                        tool_calls: vec![model::ToolCallReq {
+                            call_id: "one".into(),
+                            name: "lookup".into(),
+                            args: json!({"key":"original"}),
+                            thought: None,
+                        }],
+                        ..Default::default()
+                    })
+                });
+            }
+            Box::pin(async {
+                Ok(ModelTurn {
+                    text: "answer".into(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    async fn prompt_and_wait(kernel: &SessionKernel, addr: &SessionAddr) {
+        let mut events = kernel.subscribe(addr, Cursor::Live).unwrap();
+        kernel
+            .dispatch(KernelCommand::Prompt {
+                addr: addr.clone(),
+                op: OpId("question".into()),
+                content: vec![ContentPart::Text {
+                    text: "question".into(),
+                }],
+                expected_head: None,
+                turn_key: Some("question".into()),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.next().await {
+                if let ServerEvent::RunState { phase, .. } = event.ev {
+                    match phase {
+                        RunPhase::Running => (),
+                        RunPhase::Done => return,
+                        _ => panic!("unexpected phase {phase:?}"),
+                    }
+                }
+            }
+            panic!("event stream ended");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn building_a_request_calls_providers_without_the_database_lock() {
+        use crate::ext::{Tool, ToolCtx, ToolOutput, ToolSpec};
+        use std::sync::OnceLock;
+        use vf_harness_proto::tree::ExecClass;
+
+        struct Probe {
+            kernel: OnceLock<Weak<Inner>>,
+            checks: Mutex<Vec<(&'static str, bool)>>,
+            spec: ToolSpec,
+            answers: Answers,
+        }
+        impl Probe {
+            fn check(&self, callback: &'static str) {
+                if let Some(inner) = self.kernel.get().and_then(Weak::upgrade) {
+                    let free = inner.db.try_lock().is_ok();
+                    lock(&self.checks).push((callback, free));
+                }
+            }
+        }
+        impl Model for Probe {
+            fn family(&self) -> &str {
+                self.check("family");
+                self.answers.family()
+            }
+            fn complete<'a>(
+                &'a self,
+                req: ModelRequest,
+                sink: &'a (dyn Fn(Delta) + Send + Sync),
+            ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+                self.check("complete");
+                self.answers.complete(req, sink)
+            }
+        }
+        impl Tool for Probe {
+            fn spec(&self) -> &ToolSpec {
+                self.check("spec");
+                &self.spec
+            }
+            fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Arc::new(Probe {
+            kernel: OnceLock::new(),
+            checks: Mutex::default(),
+            spec: ToolSpec {
+                name: "lookup".into(),
+                description: "read a key".into(),
+                parameters: json!({"type":"object"}),
+                class: ExecClass::Read,
+            },
+            answers: Answers::default(),
+        });
+        // Force sections() to resolve a tool name conflict against Core.
+        let items = [Origin::Core, Origin::UserGlobal].map(|origin| Contribution {
+            origin,
+            plugin_id: "fixture".into(),
+            order: 0,
+            item: Item::Tool(probe.clone()),
+        });
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: dir.path().into(),
+            model: probe.clone(),
+            registry: Arc::new(Registry::new(items.into())),
+        })
+        .unwrap();
+        let addr = kernel
+            .open(dir.path().into(), HostInjection::default())
+            .await
+            .unwrap();
+        probe.kernel.set(Arc::downgrade(&kernel.inner)).unwrap();
+        prompt_and_wait(&kernel, &addr).await;
+        let checks = lock(&probe.checks);
+        let end = checks
+            .iter()
+            .position(|&(name, _)| name == "complete")
+            .unwrap();
+        let begin = checks[..end]
+            .iter()
+            .position(|&(name, _)| name == "family")
+            .unwrap();
+        let request = &checks[begin..end];
+        assert!(request.contains(&("spec", true)), "{request:?}");
+        assert!(request.iter().all(|&(_, free)| free), "{request:?}");
+    }
+
+    #[tokio::test]
+    async fn refreshing_a_continuation_rechecks_the_original_driver_without_replaying_it() {
+        use crate::ext::hooks::{HookFailure, HookPoint, LifecycleHook};
+        use crate::ext::loop_driver::{Directive, DriverInput, DriverPhase, LoopDriver};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Continue;
+        impl LifecycleHook for Continue {
+            fn point(&self) -> HookPoint {
+                HookPoint::OnYield
+            }
+            fn call<'a>(
+                &'a self,
+                _: Value,
+                _: Option<&'a crate::ext::state::StateSnapshot>,
+            ) -> BoxFuture<'a, Result<Value, HookFailure>> {
+                Box::pin(async { Ok(json!({"flow":"continue"})) })
+            }
+        }
+        struct Alternate {
+            root: PathBuf,
+            registry: Weak<Registry>,
+            completed: AtomicUsize,
+            spawn: bool,
+            revoke: bool,
+        }
+        impl LoopDriver for Alternate {
+            fn decide<'a>(
+                &'a self,
+                input: &'a DriverInput,
+            ) -> BoxFuture<'a, Result<Directive, String>> {
+                Box::pin(async move {
+                    if input.phase == DriverPhase::Ready {
+                        return Ok(Directive::CallModel {});
+                    }
+                    if self.completed.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return Ok(Directive::Finish {});
+                    }
+                    let registry = self.registry.upgrade().unwrap();
+                    let revoke = self.revoke;
+                    hold_writer(&self.root, move |_| {
+                        if revoke {
+                            registry.publish_global(vec![]).unwrap();
+                        }
+                    });
+                    Ok(if self.spawn {
+                        Directive::SpawnSubtask {
+                            prompt: "stale".into(),
+                        }
+                    } else {
+                        Directive::CallModel {}
+                    })
+                })
+            }
+        }
+        for (spawn, revoke) in [(true, true), (false, true), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = Arc::new(Registry::new(vec![]));
+            let driver = Arc::new(Alternate {
+                root: dir.path().into(),
+                registry: Arc::downgrade(&registry),
+                completed: AtomicUsize::default(),
+                spawn,
+                revoke,
+            });
+            let mut items = vec![Contribution {
+                origin: Origin::UserGlobal,
+                plugin_id: "alternate".into(),
+                order: 0,
+                item: Item::Driver(driver.clone()),
+            }];
+            if spawn {
+                items.push(Contribution {
+                    origin: Origin::UserGlobal,
+                    plugin_id: "more".into(),
+                    order: 0,
+                    item: Item::Hook(Arc::new(Continue)),
+                });
+            }
+            registry.publish_global(items).unwrap();
+            let model = Arc::new(Answers::default());
+            let kernel = SessionKernel::start(KernelConfig {
+                data_dir: dir.path().into(),
+                model: model.clone(),
+                registry,
+            })
+            .unwrap();
+            let addr = kernel
+                .open(dir.path().into(), HostInjection::default())
+                .await
+                .unwrap();
+            release_writer(&kernel);
+            prompt_and_wait(&kernel, &addr).await;
+            assert!(WRITER.take().is_none());
+            let expected = if revoke { 1 } else { 2 };
+            assert_eq!(driver.completed.load(Ordering::SeqCst), expected);
+            assert_eq!(model.requests.load(Ordering::SeqCst), expected);
+            assert_eq!(
+                kernel
+                    .with_db(|conn| Ok(
+                        conn.query_row("SELECT count(*) FROM run", [], |r| r.get::<_, i64>(0))?
+                    ))
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn renewing_a_grant_or_replacing_a_hook_while_the_writer_waits_discards_stale_effects() {
+        use crate::ext::hooks::{HookFailure, HookPoint, LifecycleHook};
+        use crate::ext::{
+            GuardInput, Tool, ToolCtx, ToolDecision, ToolGuard, ToolOutput, ToolSpec,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vf_harness_proto::tree::ExecClass;
+
+        struct Renewal {
+            root: PathBuf,
+            point: HookPoint,
+            replace: Option<Weak<Registry>>,
+        }
+        impl LifecycleHook for Renewal {
+            fn point(&self) -> HookPoint {
+                self.point
+            }
+            fn supports_state(&self) -> bool {
+                true
+            }
+            fn call<'a>(
+                &'a self,
+                _: Value,
+                _: Option<&'a crate::ext::state::StateSnapshot>,
+            ) -> BoxFuture<'a, Result<Value, HookFailure>> {
+                Box::pin(async move {
+                    let replace = self.replace.clone();
+                    let root = self.root.clone();
+                    let point = self.point;
+                    hold_writer(&self.root, move |writer| {
+                        if let Some(registry) = replace {
+                            registry
+                                .upgrade()
+                                .unwrap()
+                                .publish_global(vec![Contribution {
+                                    origin: Origin::UserGlobal,
+                                    plugin_id: "fixture".into(),
+                                    order: 0,
+                                    item: Item::Hook(Arc::new(Renewal {
+                                        root,
+                                        point,
+                                        replace: None,
+                                    })),
+                                }])
+                                .unwrap();
+                            return;
+                        }
+                        // Revoke and grant the same hash again, leaving the provider
+                        // and the final disabled flag unchanged.
+                        for (op, disabled) in [("revoke", "true"), ("renew", "false")] {
+                            let rows=writer.execute(
+                                "INSERT INTO change_log(session_id,op_id,payload_json)
+                                 SELECT session_id, ?1, json_set(payload_json,'$.ev.value.disabled',json(?2))
+                                 FROM change_log WHERE json_extract(payload_json,'$.ev.scope')='plugin_trust'
+                                 AND json_extract(payload_json,'$.ev.plugin_id')='fixture'
+                                 ORDER BY seq DESC LIMIT 1",params![op,disabled]).unwrap();
+                            assert_eq!(rows, 1);
+                        }
+                    });
+                    let mut fields = match self.point {
+                        HookPoint::OnInput => json!({"text":"obsolete"}),
+                        HookPoint::PrepareToolArgs => json!({"args":{"key":"obsolete"}}),
+                        HookPoint::PostTool => json!({"ui_details":{"label":"obsolete"}}),
+                        HookPoint::Compact => return Ok(json!({"summary":"obsolete"})),
+                        _ => unreachable!(),
+                    };
+                    fields["state_patch"] =
+                        json!([{"scope":"session","op":"set","key":"stale","value":true}]);
+                    Ok(fields)
+                })
+            }
+        }
+        struct Dependent;
+        impl LifecycleHook for Dependent {
+            fn point(&self) -> HookPoint {
+                HookPoint::OnInput
+            }
+            fn call<'a>(
+                &'a self,
+                input: Value,
+                _: Option<&'a crate::ext::state::StateSnapshot>,
+            ) -> BoxFuture<'a, Result<Value, HookFailure>> {
+                Box::pin(async move {
+                    assert_eq!(input["text"], "obsolete");
+                    Ok(json!({"text":"dependent"}))
+                })
+            }
+        }
+        struct Lookup(ToolSpec, AtomicUsize);
+        impl Tool for Lookup {
+            fn spec(&self) -> &ToolSpec {
+                &self.0
+            }
+            fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { ToolOutput::ok("real receipt") })
+            }
+        }
+        impl ToolGuard for Lookup {
+            fn decide(&self, _: &GuardInput<'_>) -> Result<ToolDecision, String> {
+                Ok(ToolDecision::Allow)
+            }
+        }
+        for (point, origin) in [
+            HookPoint::OnInput,
+            HookPoint::PrepareToolArgs,
+            HookPoint::PostTool,
+            HookPoint::Compact,
+        ]
+        .into_iter()
+        .flat_map(|point| [Origin::Project, Origin::UserGlobal].map(|origin| (point, origin)))
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let plugin = dir.path().join(".vf");
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(
+                plugin.join("plugin.toml"),
+                "id = 'fixture'\nversion = '1'\n",
+            )
+            .unwrap();
+            let lookup = Arc::new(Lookup(
+                ToolSpec {
+                    name: "lookup".into(),
+                    description: "read a key".into(),
+                    parameters: json!({"type":"object"}),
+                    class: ExecClass::Read,
+                },
+                AtomicUsize::default(),
+            ));
+            let registry = Arc::new(Registry::new(vec![]));
+            let old_hook: Arc<dyn LifecycleHook> = Arc::new(Renewal {
+                root: dir.path().into(),
+                point,
+                replace: (origin == Origin::UserGlobal).then(|| Arc::downgrade(&registry)),
+            });
+            let mut items = vec![Contribution {
+                origin,
+                plugin_id: "fixture".into(),
+                order: 0,
+                item: Item::Hook(old_hook.clone()),
+            }];
+            if point == HookPoint::OnInput {
+                items.push(Contribution {
+                    origin: Origin::Session,
+                    plugin_id: "later".into(),
+                    order: 0,
+                    item: Item::Hook(Arc::new(Dependent)),
+                });
+            }
+            for item in [Item::Tool(lookup.clone()), Item::Guard(lookup.clone())] {
+                items.push(Contribution {
+                    origin: Origin::Core,
+                    plugin_id: "lookup".into(),
+                    order: 0,
+                    item,
+                });
+            }
+            registry.publish_global(items).unwrap();
+            let use_tool = matches!(point, HookPoint::PrepareToolArgs | HookPoint::PostTool);
+            let kernel = SessionKernel::start(KernelConfig {
+                data_dir: dir.path().into(),
+                model: Arc::new(Answers {
+                    use_tool,
+                    ..Default::default()
+                }),
+                registry: registry.clone(),
+            })
+            .unwrap();
+            let addr = kernel
+                .open(dir.path().into(), HostInjection::default())
+                .await
+                .unwrap();
+            kernel.refresh_workspace_plugins(&addr).await.unwrap();
+            let old = kernel.plugin_grant_revision(&addr, "fixture").unwrap();
+            release_writer(&kernel);
+            prompt_and_wait(&kernel, &addr).await;
+            if point == HookPoint::Compact {
+                assert!(matches!(
+                    kernel
+                        .dispatch(KernelCommand::Compact {
+                            addr: addr.clone(),
+                            op: OpId("compact".into())
+                        })
+                        .await,
+                    Err(KernelError::Stale(_))
+                ));
+            }
+            let revision = kernel.plugin_grant_revision(&addr, "fixture").unwrap();
+            if origin == Origin::Project {
+                assert!(revision > old, "{point:?}");
+            } else {
+                assert_eq!(revision, old);
+                let snap = kernel.pin_workspace(&addr).unwrap();
+                let new = snap
+                    .hooks(point)
+                    .find(|hook| hook.plugin_id() == "fixture")
+                    .unwrap();
+                assert!(!new.matches_provider(&old_hook), "{point:?}");
+            }
+            let nodes = kernel.snapshot(&addr).unwrap().nodes;
+            assert!(
+                !nodes.iter().any(|n| matches!(
+                    n.kind,
+                    NodeKind::Override | NodeKind::PluginStatePatch | NodeKind::Compaction
+                )),
+                "{point:?}"
+            );
+            if use_tool {
+                let result = nodes
+                    .iter()
+                    .find(|n| n.kind == NodeKind::ToolResult)
+                    .unwrap();
+                let meta = result.meta.as_ref().unwrap();
+                assert!(meta["ui_details"]["plugins"]["fixture"].is_null());
+                if point == HookPoint::PostTool {
+                    assert_eq!(lookup.1.load(Ordering::SeqCst), 1);
+                    assert_eq!(result.body, "real receipt");
+                    assert_eq!(meta["status"], "done");
+                } else {
+                    assert_eq!(lookup.1.load(Ordering::SeqCst), 0);
+                    assert_eq!(meta["status"], "denied");
+                    assert_eq!(
+                        kernel
+                            .with_db(|conn| Ok(conn.query_row(
+                                "SELECT count(*) FROM exec",
+                                [],
+                                |r| r.get::<_, i64>(0)
+                            )?))
+                            .unwrap(),
+                        0
+                    );
+                }
+            }
+        }
+    }
+
     /// A model that is never asked: the test runs no turn.
     struct NoModel;
 
@@ -1820,13 +2372,19 @@ mod tests {
     #[tokio::test]
     async fn host_action_replays_success_failure_and_interrupted_outcomes_before_revision_checks() {
         let dir = tempfile::tempdir().unwrap();
-        let start = || SessionKernel::start(KernelConfig {
-            data_dir: dir.path().to_owned(),
-            model: Arc::new(NoModel),
-            registry: Arc::new(Registry::new(Vec::new())),
-        }).unwrap();
+        let start = || {
+            SessionKernel::start(KernelConfig {
+                data_dir: dir.path().to_owned(),
+                model: Arc::new(NoModel),
+                registry: Arc::new(Registry::new(Vec::new())),
+            })
+            .unwrap()
+        };
         let kernel = start();
-        let addr = kernel.open(dir.path().to_owned(), HostInjection::default()).await.unwrap();
+        let addr = kernel
+            .open(dir.path().to_owned(), HostInjection::default())
+            .await
+            .unwrap();
         let action = "cancel_plugin_trust";
         let input = json!({"plugin_id": "sample", "content_hash": "fixture"});
         let command = |op: &str, revision: u64, input: Value| KernelCommand::Action {
@@ -1837,7 +2395,11 @@ mod tests {
             action_id: action.to_owned(),
             input,
         };
-        let succeeded = command("succeeded", kernel.view_revision(&addr).unwrap(), input.clone());
+        let succeeded = command(
+            "succeeded",
+            kernel.view_revision(&addr).unwrap(),
+            input.clone(),
+        );
         let receipt = kernel.dispatch(succeeded.clone()).await.unwrap();
         let revision = kernel.view_revision(&addr).unwrap();
         let failed = command("failed", revision, json!({}));
@@ -1849,25 +2411,30 @@ mod tests {
             "host_action",
             json!({"addr": addr, "revision": revision, "action": action, "input": input}),
         );
-        kernel.write(|tx| {
-            let session = tree::session(tx, &addr.session)?;
-            tx.execute(
-                "INSERT INTO host_action_pending (session_id, op_id, fingerprint, owner)
+        kernel
+            .write(|tx| {
+                let session = tree::session(tx, &addr.session)?;
+                tx.execute(
+                    "INSERT INTO host_action_pending (session_id, op_id, fingerprint, owner)
                  VALUES (?1, 'interrupted', ?2, ?3)",
-                params![session.id, fingerprint, kernel.owner()],
-            )?;
-            Ok(())
-        }).unwrap();
+                    params![session.id, fingerprint, kernel.owner()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let live_peer = start();
         let pending = live_peer.dispatch(interrupted.clone()).await.unwrap_err();
         assert_eq!(pending.code(), "busy");
 
-        kernel.dispatch(KernelCommand::SetConfig {
-            addr: addr.clone(),
-            op: OpId("change-view".to_owned()),
-            key: "fixture".to_owned(),
-            value: json!(true),
-        }).await.unwrap();
+        kernel
+            .dispatch(KernelCommand::SetConfig {
+                addr: addr.clone(),
+                op: OpId("change-view".to_owned()),
+                key: "fixture".to_owned(),
+                value: json!(true),
+            })
+            .await
+            .unwrap();
         drop(kernel);
 
         for _ in 0..2 {
@@ -1882,7 +2449,10 @@ mod tests {
             let replay = recovered.dispatch(interrupted.clone()).await.unwrap_err();
             assert_eq!(replay.code(), "host_action_unknown");
             let reused = command("interrupted", revision, json!({}));
-            assert_eq!(recovered.dispatch(reused).await.unwrap_err().code(), "conflict");
+            assert_eq!(
+                recovered.dispatch(reused).await.unwrap_err().code(),
+                "conflict"
+            );
         }
     }
 

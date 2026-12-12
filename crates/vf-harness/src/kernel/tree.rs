@@ -207,6 +207,54 @@ pub(crate) fn path(
     Ok(nodes)
 }
 
+/// Materialize only the text edits and covered history on this path. Keep the
+/// original nodes and their attachments available when a branch moves back.
+pub(super) fn model_path(
+    conn: &Connection,
+    addr: &SessionAddr,
+    head: Option<i64>,
+) -> Result<Vec<Node>, KernelError> {
+    let mut nodes = path(conn, &addr.session, head)?;
+    if let Some(index) = nodes.iter().rposition(|node| {
+        node.kind == NodeKind::Compaction
+            && node.parent_id.is_some()
+            && node
+                .meta
+                .as_ref()
+                .and_then(|meta| meta["covered_through"].as_i64())
+                == node.parent_id
+    }) {
+        nodes.drain(..index);
+    }
+    for index in 0..nodes.len() {
+        if nodes[index].kind == NodeKind::Override
+            && let Some(target) = nodes[index]
+                .meta
+                .as_ref()
+                .and_then(|m| m["target"].as_i64())
+            && let Ok(old) = nodes[..index].binary_search_by_key(&target, |n| n.id)
+            && nodes[old].kind == NodeKind::User
+        {
+            nodes[old].body = nodes[index].body.clone();
+        }
+    }
+    Ok(nodes)
+}
+
+/// Archive metadata supplies historical uncertainty only. It never grants
+/// authority to resolve an execution in the live ledger.
+pub(super) fn unsettled_state<'a>(call: &Node, live: Option<&'a str>) -> Option<&'a str> {
+    live.or_else(|| archived_unknown(call).then_some("unknown"))
+}
+
+pub(super) fn archived_unknown(call: &Node) -> bool {
+    call.kind == NodeKind::ToolCall
+        && call
+            .meta
+            .as_ref()
+            .is_some_and(|m| m["archived_exec"]["state"] == "unknown")
+}
+
 /// `(call_node_id, call_id, exec state)` of a tool call without a result.
 pub(crate) type Dangling = (i64, Option<String>, Option<String>);
 
@@ -232,6 +280,7 @@ pub(crate) fn dangling_calls(
                 |row| row.get(0),
             )
             .optional()?;
+        let state = unsettled_state(call, state.as_deref()).map(str::to_owned);
         out.push((call.id, call.call_id.clone(), state));
     }
     Ok(out)
@@ -279,12 +328,14 @@ pub(crate) fn find_op(
             "op {op_id} was used with a different request"
         ))),
         None => {
-            let action: Option<(String, String, Option<String>)> = conn.query_row(
-                "SELECT fingerprint, state, error FROM host_action_pending
+            let action: Option<(String, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT fingerprint, state, error FROM host_action_pending
                  WHERE session_id = ?1 AND op_id = ?2",
-                params![session_id, op_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            ).optional()?;
+                    params![session_id, op_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
             let Some((stored, state, error)) = action else {
                 return Ok(None);
             };

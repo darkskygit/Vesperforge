@@ -69,6 +69,9 @@ pub enum ServerEvent {
         run_id: i64,
         epoch: u64,
         phase: RunPhase,
+        /// Only a driver waiting for input can resume with this key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_turn_key: Option<String>,
     },
     ToolCallUpdated {
         session_uid: String,
@@ -343,6 +346,7 @@ mod tests {
                 run_id: 1,
                 epoch: 2,
                 phase: RunPhase::Done,
+                resume_turn_key: None,
             },
             ServerEvent::ToolCallUpdated {
                 session_uid: "s1".to_owned(),

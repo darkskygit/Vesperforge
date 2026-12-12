@@ -245,7 +245,13 @@ mod tests {
     #[test]
     fn wrap_and_middle_truncate_preserve_bounds() {
         let measurer = CachedTextMeasurer::new();
-        let wrapped = wrap_text_lines(&measurer, "hello world this is a long line", 70.0, 13.0, false);
+        let wrapped = wrap_text_lines(
+            &measurer,
+            "hello world this is a long line",
+            70.0,
+            13.0,
+            false,
+        );
         assert!(wrapped.len() >= 2);
         let truncated = truncate_middle("crates/vf-harness-proto/src/events.rs", 18);
         assert_eq!(truncated.chars().count(), 18);

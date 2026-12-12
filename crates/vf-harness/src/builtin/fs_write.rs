@@ -480,7 +480,9 @@ mod safe {
                     };
                     match moved {
                         Ok(()) => {
-                            return Ok(Replacement::Conflict("file changed during rollback".to_owned()));
+                            return Ok(Replacement::Conflict(
+                                "file changed during rollback".to_owned(),
+                            ));
                         }
                         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => true,
                         Err(err) => return Err(retained_error(&tmp, err)),
@@ -508,7 +510,10 @@ mod safe {
     }
 
     fn retained_error(name: &CStr, err: io::Error) -> io::Error {
-        io::Error::other(format!("file retained as {}: {err}", name.to_string_lossy()))
+        io::Error::other(format!(
+            "file retained as {}: {err}",
+            name.to_string_lossy()
+        ))
     }
 
     fn read_retained(fd: RawFd, name: &CStr) -> io::Result<FileImage> {
@@ -540,13 +545,23 @@ mod safe {
         // SAFETY: The syscall takes two live directory descriptors, names and the rename flags.
         #[cfg(target_os = "linux")]
         let result = unsafe {
-            libc::syscall(libc::SYS_renameat2, fd, from.as_ptr(), fd, to.as_ptr(), flags) as c_int
+            libc::syscall(
+                libc::SYS_renameat2,
+                fd,
+                from.as_ptr(),
+                fd,
+                to.as_ptr(),
+                flags,
+            ) as c_int
         };
         status(result)
     }
 
     fn atomic_rename_unsupported(err: &io::Error) -> bool {
-        matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL))
+        matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
+        )
     }
 
     fn unlink(fd: RawFd, name: &CStr) -> io::Result<()> {
@@ -621,7 +636,10 @@ mod safe {
                     assert!(matches!(result, Replacement::Conflict(_)));
                     assert_eq!(preserved[0], (b"editor version".to_vec(), Some(0o755)));
                     if second_edit && restore.is_some() {
-                        assert_eq!(preserved[1], (b"newer editor version".to_vec(), Some(0o640)));
+                        assert_eq!(
+                            preserved[1],
+                            (b"newer editor version".to_vec(), Some(0o640))
+                        );
                     } else {
                         assert_eq!(preserved.len(), 1);
                     }
@@ -740,7 +758,6 @@ mod safe {
             assert_eq!(fs::read(retained.path()).unwrap(), b"editor version");
         }
     }
-
 }
 
 #[cfg(not(any(

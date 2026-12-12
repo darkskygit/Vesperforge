@@ -51,6 +51,14 @@ impl WasmClient {
         self.app.state.set_op_prefix(prefix);
     }
 
+    pub fn set_control_is_mod(&mut self, enabled: bool) {
+        self.app.key_router.set_control_is_mod(enabled);
+    }
+
+    pub fn begin_address_load(&mut self) {
+        self.app.begin_address_load();
+    }
+
     pub fn load_snapshot_json(&mut self, raw: &str) -> Result<(), JsValue> {
         let val: Value = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid snapshot: {err}")))?;
@@ -105,13 +113,14 @@ impl WasmClient {
             .active_branch_id()
             .unwrap_or("main")
             .to_owned();
-        let (handled, intents) = self.app.route_key_down_with_repeat(
+        let (handled, intents) = self.app.route_key_down_with_input_policy(
             req.mod_primary,
             req.ctrl,
             req.alt,
             req.shift,
             req.key,
             req.repeat,
+            req.prefer_text,
             &sid,
             &bid,
         );
@@ -224,6 +233,10 @@ impl WasmClient {
             .to_owned()
     }
 
+    pub fn composer_has_slash_matches(&self) -> bool {
+        self.app.composer_has_slash_matches()
+    }
+
     /// View revision as a JS number so `JSON.stringify` writes an integer.
     pub fn view_revision(&self) -> f64 {
         self.app.state.view_revision as f64
@@ -333,6 +346,8 @@ struct ShortcutInput {
     key: String,
     #[serde(default)]
     repeat: bool,
+    #[serde(default)]
+    prefer_text: bool,
 }
 
 #[derive(serde::Deserialize)]

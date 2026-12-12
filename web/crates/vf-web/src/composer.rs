@@ -41,6 +41,10 @@ pub struct BranchDraft {
     pub retry_op_id: Option<String>,
     #[serde(default)]
     pub retry_head_node_id: Option<Option<i64>>,
+    #[serde(default)]
+    pub retry_resume_turn_key: Option<String>,
+    #[serde(default)]
+    pub expanded_slash: bool,
 }
 
 /// In-flight prompt submission preserved until the server acknowledges or rejects it.
@@ -53,35 +57,51 @@ pub struct PendingPromptSend {
     pub op_id: String,
 }
 
-/// Built-in slash command entry offered in the `/` popover.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlashCommandItem {
-    pub command: &'static str,
-    pub description: &'static str,
+/// Slash command entry offered in the `/` popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlashCommandItem<'a> {
+    pub command: &'a str,
+    pub description: &'a str,
+    pub action: &'a str,
 }
 
-pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandItem] = &[
+pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandItem<'static>] = &[
     SlashCommandItem {
         command: "/tree",
         description: "Focus the branch tree panel",
+        action: "/tree",
     },
     SlashCommandItem {
         command: "/fork",
         description: "Fork a new branch at the active head",
+        action: "/fork",
     },
     SlashCommandItem {
         command: "/safe",
         description: "Toggle Safe mode",
+        action: "/safe",
     },
     SlashCommandItem {
         command: "/recovery",
         description: "Open the zero-Wasm recovery page",
+        action: "/recovery",
     },
     SlashCommandItem {
         command: "/clear",
         description: "Clear the current composer draft",
+        action: "/clear",
     },
 ];
+
+const SLASH_VISIBLE_ROWS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectSlashCommand {
+    pub label: String,
+    pub description: String,
+    pub action: String,
+    pub template: Option<String>,
+}
 
 /// Outcome of handling a DOM `<textarea>` keydown inside the Composer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +112,7 @@ pub enum ComposerKeyOutcome {
     CompleteSlash(String),
     RunSlash(String),
     CloseSlashMenu,
+    MoveSlashSelection,
     InterruptOrBlur,
     EditLastUserMessage,
     PassThrough,
@@ -108,6 +129,7 @@ pub struct ComposerState {
     pub is_composing: bool,
     pub slash_menu_open: bool,
     pub slash_selected: usize,
+    pub(crate) project_commands: Vec<ProjectSlashCommand>,
     pub available_models: Vec<String>,
     pub selected_model: String,
     pub focused: bool,
@@ -130,6 +152,7 @@ impl ComposerState {
             is_composing: false,
             slash_menu_open: false,
             slash_selected: 0,
+            project_commands: Vec::new(),
             available_models: vec!["default".to_owned()],
             selected_model: "default".to_owned(),
             focused: false,
@@ -150,15 +173,47 @@ impl ComposerState {
             .drafts
             .entry((session_uid.to_owned(), branch_id.to_owned()))
             .or_default();
-        self.slash_menu_open = text.starts_with('/') && !text.contains('\n') && !text.contains(' ');
-        if !self.slash_menu_open {
+        if text.is_empty() {
+            entry.expanded_slash = false;
+        }
+        self.slash_menu_open = !entry.expanded_slash
+            && text.starts_with('/')
+            && !text.chars().any(char::is_whitespace);
+        if entry.text != text || !self.slash_menu_open {
             self.slash_selected = 0;
         }
         if entry.text != text {
             entry.retry_op_id = None;
             entry.retry_head_node_id = None;
+            entry.retry_resume_turn_key = None;
         }
         entry.text = text;
+    }
+
+    pub(crate) fn stage_slash_text(&mut self, session_uid: &str, branch_id: &str, text: String) {
+        self.set_draft_text(session_uid, branch_id, text);
+        if let Some(draft) = self
+            .drafts
+            .get_mut(&(session_uid.to_owned(), branch_id.to_owned()))
+        {
+            draft.expanded_slash = true;
+        }
+        self.slash_completed();
+    }
+
+    pub(crate) fn slash_completed(&mut self) {
+        self.slash_menu_open = false;
+        self.slash_selected = 0;
+    }
+
+    pub(crate) fn scroll_slash(&mut self, session_uid: &str, branch_id: &str, delta: f32) {
+        let text = self.draft_for(session_uid, branch_id).text;
+        let last = self.filtered_slash_commands(&text).len().saturating_sub(1);
+        if delta < 0.0 {
+            self.slash_selected = self.slash_selected.saturating_sub(1);
+        } else if delta > 0.0 {
+            self.slash_selected = (self.slash_selected + 1).min(last);
+        }
     }
 
     pub fn add_attachment(&mut self, session_uid: &str, branch_id: &str, att: DraftAttachment) {
@@ -168,6 +223,7 @@ impl ComposerState {
             .or_default();
         entry.retry_op_id = None;
         entry.retry_head_node_id = None;
+        entry.retry_resume_turn_key = None;
         entry.attachments.push(att);
     }
 
@@ -197,6 +253,7 @@ impl ComposerState {
             if draft.attachments.len() != before {
                 draft.retry_op_id = None;
                 draft.retry_head_node_id = None;
+                draft.retry_resume_turn_key = None;
             }
         }
     }
@@ -204,8 +261,7 @@ impl ComposerState {
     pub fn clear_draft(&mut self, session_uid: &str, branch_id: &str) {
         self.drafts
             .remove(&(session_uid.to_owned(), branch_id.to_owned()));
-        self.slash_menu_open = false;
-        self.slash_selected = 0;
+        self.slash_completed();
     }
 
     /// Moves the active branch draft into `pending_sends` while a prompt request is in flight.
@@ -251,6 +307,7 @@ impl ComposerState {
         } else {
             pending.draft.retry_op_id = None;
             pending.draft.retry_head_node_id = None;
+            pending.draft.retry_resume_turn_key = None;
         }
         let key = (pending.session_uid.clone(), pending.branch_id.clone());
         let occupied = self
@@ -327,12 +384,17 @@ impl ComposerState {
         !has_pending && (!d.text.trim().is_empty() || has_ready_att)
     }
 
-    pub fn filtered_slash_commands(&self, text: &str) -> Vec<&'static SlashCommandItem> {
-        let query = text.trim();
+    pub fn filtered_slash_commands(&self, text: &str) -> Vec<SlashCommandItem<'_>> {
+        let query = text.trim().to_ascii_lowercase();
         BUILTIN_SLASH_COMMANDS
             .iter()
-            .filter(|cmd| query.is_empty() || cmd.command.starts_with(query))
-            .take(8)
+            .copied()
+            .chain(self.project_commands.iter().map(|cmd| SlashCommandItem {
+                command: &cmd.label,
+                description: &cmd.description,
+                action: &cmd.action,
+            }))
+            .filter(|cmd| cmd.command.to_ascii_lowercase().starts_with(&query))
             .collect()
     }
 
@@ -356,33 +418,32 @@ impl ComposerState {
             match key {
                 "ArrowDown" if !matches.is_empty() => {
                     self.slash_selected = (self.slash_selected + 1) % matches.len();
-                    return ComposerKeyOutcome::PassThrough;
+                    return ComposerKeyOutcome::MoveSlashSelection;
                 }
                 "ArrowUp" if !matches.is_empty() => {
                     self.slash_selected = self
                         .slash_selected
                         .checked_sub(1)
                         .unwrap_or_else(|| matches.len().saturating_sub(1));
-                    return ComposerKeyOutcome::PassThrough;
+                    return ComposerKeyOutcome::MoveSlashSelection;
                 }
                 "Tab" => {
                     if let Some(item) = matches.get(self.slash_selected).or_else(|| matches.first())
                     {
                         let cmd = item.command.to_owned();
                         self.set_draft_text(session_uid, branch_id, cmd.clone());
-                        self.slash_menu_open = false;
+                        self.slash_completed();
                         return ComposerKeyOutcome::CompleteSlash(cmd);
                     }
                 }
                 "Enter" if !shift => {
                     if let Some(item) = matches.get(self.slash_selected).or_else(|| matches.first())
                     {
-                        self.slash_menu_open = false;
-                        return ComposerKeyOutcome::RunSlash(item.command.to_owned());
+                        return ComposerKeyOutcome::RunSlash(item.action.to_owned());
                     }
                 }
                 "Escape" => {
-                    self.slash_menu_open = false;
+                    self.slash_completed();
                     return ComposerKeyOutcome::CloseSlashMenu;
                 }
                 _ => {}
@@ -569,6 +630,7 @@ pub fn render_composer(
         1.0,
     );
 
+    let resume = state.resume_turn_key(branch_id).is_some();
     let branch_name = state.active_branch().map_or(branch_id, |b| b.name.as_str());
     let head_id = state.active_branch().and_then(|b| b.head_node_id);
     let head_label = if let Some(hid) = head_id
@@ -591,16 +653,28 @@ pub fn render_composer(
         false,
         FontWeight::Medium,
         false,
-        Some((footer.w * 0.45).max(80.0)),
+        Some(if resume {
+            (footer.w - 215.0).max(1.0)
+        } else {
+            (footer.w * 0.45).max(80.0)
+        }),
     );
 
-    let run_active = state
-        .active_runs
-        .get(branch_id)
-        .is_some_and(|r| r.phase == vf_harness_proto::events::RunPhase::Running);
+    let run_active = state.active_runs.get(branch_id).is_some_and(|r| {
+        matches!(
+            r.phase,
+            vf_harness_proto::events::RunPhase::Running
+                | vf_harness_proto::events::RunPhase::Parked
+        )
+    });
     let pending_uploads = composer.pending_uploads_count(session_uid, branch_id);
+    let send_label = if resume {
+        "Resume  Enter"
+    } else {
+        "Send  Enter"
+    };
 
-    let (btn_label, btn_fill, btn_fg, btn_action) = if run_active {
+    let (btn_label, btn_fill, btn_fg, btn_action) = if run_active && !resume {
         (
             "Stop  Esc".to_owned(),
             theme.color(mode, "destructive"),
@@ -616,14 +690,14 @@ pub fn render_composer(
         )
     } else if composer.can_send(session_uid, branch_id, offline) {
         (
-            "Send  Enter".to_owned(),
+            send_label.to_owned(),
             theme.color(mode, "primary"),
             theme.color(mode, "primary-foreground"),
             "composer:send",
         )
     } else {
         (
-            "Send  Enter".to_owned(),
+            send_label.to_owned(),
             theme.color(mode, "secondary"),
             theme.color(mode, "muted-foreground"),
             "composer:noop",
@@ -660,7 +734,11 @@ pub fn render_composer(
         });
     }
 
-    let model_label = format!("{} v", composer.selected_model);
+    let model_label = if resume {
+        "Stop  Esc".to_owned()
+    } else {
+        format!("{} v", composer.selected_model)
+    };
     let model_w = measurer.measure_width(&model_label, sm_tm.size, false) + 3.0 * u;
     let model_rect = Rect::new(
         btn_rect.x - model_w - 2.0 * u,
@@ -681,10 +759,20 @@ pub fn render_composer(
         Some(model_w),
     );
     scene.push_hit(HitRegion {
-        id: "composer:model_menu".to_owned(),
+        id: if resume {
+            "composer:cancel_park"
+        } else {
+            "composer:model_menu"
+        }
+        .to_owned(),
         rect: model_rect,
         cursor: CursorKind::Pointer,
-        action: "composer:toggle_model_menu".to_owned(),
+        action: if resume {
+            "composer:stop"
+        } else {
+            "composer:toggle_model_menu"
+        }
+        .to_owned(),
         payload: String::new(),
     });
 
@@ -703,10 +791,14 @@ pub fn render_composer(
         );
     }
 
-    if composer.slash_menu_open {
+    if composer.slash_menu_open && !approval_open && state.external_approval().is_none() {
         let cmds = composer.filtered_slash_commands(&draft.text);
-        if !cmds.is_empty() {
-            let menu_h = (cmds.len() as f32) * 28.0 + 8.0;
+        let available = ((bounds.y - u - 36.0) / 28.0).floor().max(0.0) as usize;
+        let visible = cmds.len().min(SLASH_VISIBLE_ROWS).min(available);
+        if visible > 0 {
+            let selected = composer.slash_selected.min(cmds.len().saturating_sub(1));
+            let first = (selected + 1).saturating_sub(visible);
+            let menu_h = (visible as f32) * 28.0 + 8.0;
             let menu_rect = Rect::new(bounds.x, bounds.y - menu_h - u, bounds.w.min(420.0), menu_h);
             scene.fill_rect(menu_rect, theme.color(mode, "popover"), geom.radius_lg());
             scene.stroke_rect(
@@ -716,34 +808,83 @@ pub fn render_composer(
                 geom.radius_lg(),
                 false,
             );
-            for (idx, item) in cmds.iter().enumerate() {
+            scene.push_hit(HitRegion {
+                id: "slash:menu".to_owned(),
+                rect: menu_rect,
+                cursor: CursorKind::Default,
+                action: "composer:slash_menu".to_owned(),
+                payload: String::new(),
+            });
+            for (idx, item) in cmds.iter().enumerate().skip(first).take(visible) {
                 let row = Rect::new(
                     menu_rect.x + 4.0,
-                    menu_rect.y + 4.0 + (idx as f32) * 28.0,
+                    menu_rect.y + 4.0 + ((idx - first) as f32) * 28.0,
                     menu_rect.w - 8.0,
                     28.0,
                 );
-                if idx == composer.slash_selected {
+                if idx == selected {
                     scene.fill_rect(row, theme.color(mode, "accent"), geom.radius_sm());
                 }
+                let x = row.x + 2.0 * u;
+                let y = row.y + (row.h - sm_tm.line_height) / 2.0;
+                let text_w = (row.w - 4.0 * u).max(0.0);
+                let name_w = measurer
+                    .measure_width(item.command, sm_tm.size, false)
+                    .min(text_w * 0.65);
+                scene.push_clip(Rect::new(x, row.y, name_w + 1.0, row.h));
                 scene.text(
-                    row.x + 2.0 * u,
-                    row.y + 4.0,
-                    format!("{}  {}", item.command, item.description),
-                    theme.color(mode, "popover-foreground"),
+                    x,
+                    y,
+                    item.command,
+                    theme.color(
+                        mode,
+                        if idx == selected {
+                            "accent-foreground"
+                        } else {
+                            "popover-foreground"
+                        },
+                    ),
                     sm_tm.size,
                     sm_tm.line_height,
                     false,
                     FontWeight::Regular,
                     false,
-                    Some((row.w - 4.0 * u).max(0.0)),
+                    None,
                 );
+                scene.pop_clip();
+                let desc_x = x + name_w + 2.0 * u;
+                scene.push_clip(Rect::new(
+                    desc_x,
+                    row.y,
+                    (x + text_w - desc_x).max(0.0),
+                    row.h,
+                ));
+                scene.text(
+                    desc_x,
+                    y,
+                    item.description,
+                    theme.color(
+                        mode,
+                        if idx == selected {
+                            "accent-foreground"
+                        } else {
+                            "muted-foreground"
+                        },
+                    ),
+                    sm_tm.size,
+                    sm_tm.line_height,
+                    false,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
+                scene.pop_clip();
                 scene.push_hit(HitRegion {
-                    id: format!("slash:{}", item.command),
+                    id: format!("slash:{}", item.action),
                     rect: row,
                     cursor: CursorKind::Pointer,
                     action: "composer:run_slash".to_owned(),
-                    payload: item.command.to_owned(),
+                    payload: item.action.to_owned(),
                 });
             }
         }

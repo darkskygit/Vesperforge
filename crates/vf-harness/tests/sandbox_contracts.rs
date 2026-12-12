@@ -1,4 +1,4 @@
-//! Contracts for native sandbox profiles, filters, and Bash execution.
+//! Contracts for native sandbox enforcement and external runners.
 
 use std::path::Path;
 
@@ -190,6 +190,41 @@ fn permission_diagnostics_produce_advisory_denial_evidence() {
     assert_eq!(evidence.stderr_excerpt.chars().count(), 512);
 }
 
+#[test]
+fn tightening_preserves_the_strictest_policy_dimensions() {
+    let mut user = SandboxPolicy::workspace_write("/repo");
+    user.additional_writable_roots = vec!["/shared".into(), "/user-only".into()];
+    user.denied_read_paths = vec!["/secrets/user".into()];
+    user.allow_network = true;
+
+    let mut project = SandboxPolicy::workspace_write("/repo/src");
+    project.additional_writable_roots = vec!["/shared".into(), "/project-only".into()];
+    project.denied_read_paths = vec!["/secrets/project".into()];
+
+    let tightened = user.tighten(&project);
+    assert_eq!(tightened, project.tighten(&user));
+    assert_eq!(tightened, tightened.tighten(&user));
+    assert_eq!(tightened, tightened.tighten(&project));
+    assert_eq!(tightened.mode, SandboxMode::WorkspaceWrite);
+    assert_eq!(tightened.workspace_root.as_deref(), Some("/repo/src"));
+    assert_eq!(tightened.additional_writable_roots, ["/shared"]);
+    assert_eq!(
+        tightened.denied_read_paths,
+        ["/secrets/project", "/secrets/user"],
+    );
+    assert!(!tightened.allow_network);
+    assert_eq!(
+        tightened,
+        tightened.tighten(&SandboxPolicy::danger_full_access())
+    );
+    for disjoint in ["/other", "/repository", "/repo/../repo/src"] {
+        let other = SandboxPolicy::workspace_write(disjoint);
+        let tightened = user.tighten(&other);
+        assert_eq!(tightened.workspace_root, None);
+        assert_eq!(tightened, tightened.tighten(&user));
+    }
+}
+
 #[tokio::test]
 async fn built_in_file_tools_follow_read_only_and_read_exclusions() {
     use serde_json::json;
@@ -285,6 +320,436 @@ async fn built_in_read_and_write_share_additional_roots() {
     assert_eq!(out.content, "allowed");
 }
 
+#[cfg(unix)]
+mod provider {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use vf_harness::builtin::tools::core_tools_with_sandbox_backend;
+    use vf_harness::ext::{ToolCtx, ToolOutput};
+    use vf_harness::sandbox::{
+        FailureKind, ProviderBackend, ProviderLaunch, ProviderRequest, SandboxBackend,
+        SandboxProvider, SandboxedCommand, ToolSandbox, default_backend, default_denied_read_paths,
+    };
+
+    use super::*;
+
+    const KINDS: [SandboxKind; 3] = [SandboxKind::Container, SandboxKind::Ssh, SandboxKind::Vm];
+    const REQUEST: &str = "touch native-fallback";
+    const RUNNER: &str = r#"#!/bin/sh
+if [ "${VF_HARNESS_TOKEN+x}" ] || [ "${VF_TEST_PROVIDER_INHERIT+x}" ]; then
+    printf 'runner inherited host environment\n' >&2
+    exit 125
+fi
+case "$1" in
+    success)
+        if IFS= read -r input; then exit 125; fi
+        printf 'guest received: %s\n' "$2"
+        ;;
+    denial)
+        printf 'touch: /guest/blocked: Permission denied\n' >&2
+        exit 1
+        ;;
+    guest_error) exit 7 ;;
+    failure)
+        printf 'guest work\n' >> runner-work
+        printf 'runner transport: Permission denied\n' >&2
+        exit 125
+        ;;
+    *) exit 125 ;;
+esac
+"#;
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Run(&'static str),
+        Reject,
+        Weaken,
+        NativeCommand,
+        Missing,
+    }
+
+    struct Driver {
+        runner: PathBuf,
+        policy: SandboxPolicy,
+        reply: Reply,
+    }
+
+    impl SandboxProvider for Driver {
+        fn prepare(&self, request: ProviderRequest<'_>) -> Result<ProviderLaunch, SandboxError> {
+            assert_eq!(request.program, Path::new("/bin/sh"));
+            assert_eq!(request.args, ["-c", REQUEST]);
+            assert_eq!(request.cwd, self.runner.parent().unwrap());
+            assert_eq!(*request.policy, self.policy);
+            let mut launch = ProviderLaunch {
+                program: self.runner.clone(),
+                args: vec!["success".into(), request.args[1].clone()],
+                policy: request.policy.clone(),
+            };
+            match self.reply {
+                Reply::Run(mode) => launch.args[0] = mode.into(),
+                Reply::Reject => {
+                    return Err(SandboxError::PolicyInvalid(
+                        "the runner cannot enforce denied reads".into(),
+                    ));
+                }
+                Reply::Weaken => launch.policy.denied_read_paths.clear(),
+                Reply::NativeCommand => launch.program = request.program.to_owned(),
+                Reply::Missing => launch.program.set_file_name("missing"),
+            }
+            Ok(launch)
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        ctx: ToolCtx,
+        runner: PathBuf,
+        policy: SandboxPolicy,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().canonicalize().unwrap();
+            let runner = workspace.join("runner");
+            std::fs::write(&runner, RUNNER).unwrap();
+            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let base = SandboxPolicy::workspace_write("/workspace");
+            let mut overlay = SandboxPolicy::workspace_write("/other");
+            overlay.denied_read_paths.push("/guest/blocked".into());
+            Self {
+                _dir: dir,
+                ctx: ToolCtx { workspace },
+                runner,
+                policy: base.tighten(&overlay),
+            }
+        }
+
+        async fn call(&self, kind: SandboxKind, reply: Reply) -> ToolOutput {
+            self.call_with_policy(&self.policy, kind, reply).await
+        }
+
+        async fn call_with_policy(
+            &self,
+            policy: &SandboxPolicy,
+            kind: SandboxKind,
+            reply: Reply,
+        ) -> ToolOutput {
+            let backend = self.backend(policy, kind, reply);
+            self.bash_with_policy(policy, Arc::new(backend)).await
+        }
+
+        fn backend(
+            &self,
+            policy: &SandboxPolicy,
+            kind: SandboxKind,
+            reply: Reply,
+        ) -> ProviderBackend {
+            let mut policy = policy.clone();
+            policy
+                .denied_read_paths
+                .extend(default_denied_read_paths().unwrap());
+            ProviderBackend::new(
+                kind,
+                Driver {
+                    runner: self.runner.clone(),
+                    policy,
+                    reply,
+                },
+            )
+            .unwrap()
+        }
+
+        async fn bash(&self, backend: Arc<dyn SandboxBackend>) -> ToolOutput {
+            self.bash_with_policy(&self.policy, backend).await
+        }
+
+        async fn bash_with_policy(
+            &self,
+            policy: &SandboxPolicy,
+            backend: Arc<dyn SandboxBackend>,
+        ) -> ToolOutput {
+            let tools = core_tools_with_sandbox_backend(Some(policy.clone()), backend);
+            let bash = tools
+                .iter()
+                .find(|tool| tool.spec().name == "bash")
+                .unwrap();
+            bash.call(
+                json!({ "command": REQUEST, "timeout_ms": 10000 }),
+                &self.ctx,
+            )
+            .await
+        }
+
+        fn assert_native_command_did_not_run(&self) {
+            assert!(!self.ctx.workspace.join("native-fallback").exists());
+        }
+
+        fn runner_work(&self) -> PathBuf {
+            self.ctx.workspace.join("runner-work")
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        fn writable_policy(&self) -> SandboxPolicy {
+            let mut policy = self.policy.clone();
+            policy.workspace_root = Some(self.ctx.workspace.to_str().unwrap().to_owned());
+            policy
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        async fn assert_native_would_run(&self, policy: &SandboxPolicy) {
+            let native = self
+                .bash_with_policy(policy, Arc::from(default_backend()))
+                .await;
+            assert!(!native.is_error, "{}", native.content);
+            let marker = self.ctx.workspace.join("native-fallback");
+            assert!(marker.is_file());
+            std::fs::remove_file(&marker).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn each_provider_runs_with_core_stdio_and_environment() {
+        const INHERIT: &str = "VF_TEST_PROVIDER_INHERIT";
+        if std::env::var_os(INHERIT).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::each_provider_runs_with_core_stdio_and_environment",
+                    "--nocapture",
+                ])
+                .env(INHERIT, "synthetic")
+                .env("VF_HARNESS_TOKEN", "synthetic")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let fixture = Fixture::new();
+        assert_eq!(fixture.policy.workspace_root, None);
+        for (kind, wire) in KINDS.into_iter().zip(["container", "ssh", "vm"]) {
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+            let output = fixture.call(kind, Reply::Run("success")).await;
+            assert!(!output.is_error, "{}", output.content);
+            assert!(output.sandbox.is_none());
+            assert_eq!(
+                output.content,
+                format!("guest received: {REQUEST}\n\n[exit 0]")
+            );
+        }
+        fixture.assert_native_command_did_not_run();
+    }
+
+    #[tokio::test]
+    async fn provider_guest_error_and_denial_are_distinct() {
+        let fixture = Fixture::new();
+        for kind in KINDS {
+            let guest_error = fixture.call(kind, Reply::Run("guest_error")).await;
+            assert!(guest_error.is_error);
+            assert!(guest_error.sandbox.is_none());
+            assert!(guest_error.content.ends_with("[exit 7]"));
+            let denied = fixture.call(kind, Reply::Run("denial")).await;
+            assert!(denied.is_error);
+            let Some(ToolSandbox::Denied {
+                evidence,
+                access: None,
+                ..
+            }) = denied.sandbox.as_deref()
+            else {
+                panic!("expected advisory denial: {denied:?}");
+            };
+            assert_eq!(evidence.backend, kind);
+            assert_eq!(evidence.denied_op, "filesystem");
+        }
+        fixture.assert_native_command_did_not_run();
+    }
+
+    #[tokio::test]
+    async fn provider_transport_failure_after_guest_work_is_not_retried() {
+        let fixture = Fixture::new();
+        let marker = fixture.runner_work();
+        for kind in KINDS {
+            let failure = fixture.call(kind, Reply::Run("failure")).await;
+            assert!(failure.is_error);
+            assert!(failure.content.contains("runner transport"));
+            assert_eq!(
+                failure.sandbox.as_deref(),
+                Some(&ToolSandbox::Failed {
+                    backend: kind,
+                    error: FailureKind::RunnerCrashed
+                }),
+            );
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "guest work\n");
+            std::fs::remove_file(&marker).unwrap();
+        }
+        fixture.assert_native_command_did_not_run();
+    }
+
+    #[tokio::test]
+    async fn invalid_and_unavailable_providers_do_not_fall_back() {
+        let fixture = Fixture::new();
+        assert_eq!(fixture.policy.workspace_root, None);
+        for kind in KINDS {
+            for (reply, error) in [
+                (Reply::Reject, FailureKind::PolicyInvalid),
+                (Reply::Weaken, FailureKind::PolicyInvalid),
+                (Reply::NativeCommand, FailureKind::PolicyInvalid),
+                (Reply::Missing, FailureKind::Unavailable),
+            ] {
+                let output = fixture.call(kind, reply).await;
+                assert!(output.is_error, "{}", output.content);
+                assert_eq!(
+                    output.sandbox.as_deref(),
+                    Some(&ToolSandbox::Failed {
+                        backend: kind,
+                        error
+                    }),
+                    "{}",
+                    output.content,
+                );
+            }
+        }
+        fixture.assert_native_command_did_not_run();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn failed_providers_do_not_run_a_command_that_would_succeed_natively() {
+        let fixture = Fixture::new();
+        let workspace = &fixture.ctx.workspace;
+        if !super::native::require_sandbox(workspace).await {
+            return;
+        }
+        let policy = fixture.writable_policy();
+        for kind in KINDS {
+            for (reply, error) in [
+                (Reply::Reject, FailureKind::PolicyInvalid),
+                (Reply::Missing, FailureKind::Unavailable),
+            ] {
+                fixture.assert_native_would_run(&policy).await;
+
+                let failure = fixture.call_with_policy(&policy, kind, reply).await;
+                assert!(failure.is_error, "{}", failure.content);
+                assert_eq!(
+                    failure.sandbox.as_deref(),
+                    Some(&ToolSandbox::Failed {
+                        backend: kind,
+                        error
+                    }),
+                );
+                fixture.assert_native_command_did_not_run();
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct MismatchedBackend;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl SandboxBackend for MismatchedBackend {
+        fn kind(&self) -> SandboxKind {
+            SandboxKind::Container
+        }
+
+        fn prepare(
+            &self,
+            program: &Path,
+            args: &[String],
+            cwd: &Path,
+            env_clear_keys: &[&str],
+            policy: &SandboxPolicy,
+        ) -> Result<SandboxedCommand, SandboxError> {
+            default_backend().prepare(program, args, cwd, env_clear_keys, policy)
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn core_rejects_a_backend_that_prepares_a_different_runner_kind() {
+        let fixture = Fixture::new();
+        if !super::native::require_sandbox(&fixture.ctx.workspace).await {
+            return;
+        }
+        let policy = fixture.writable_policy();
+        fixture.assert_native_would_run(&policy).await;
+        let output = fixture
+            .bash_with_policy(&policy, Arc::new(MismatchedBackend))
+            .await;
+        assert_eq!(
+            output.sandbox.as_deref(),
+            Some(&ToolSandbox::Failed {
+                backend: SandboxKind::Container,
+                error: FailureKind::PolicyInvalid,
+            }),
+        );
+        assert!(
+            output.content.contains("does not match"),
+            "{}",
+            output.content
+        );
+        fixture.assert_native_command_did_not_run();
+    }
+
+    struct MismatchedPolicy(ProviderBackend);
+
+    impl SandboxBackend for MismatchedPolicy {
+        fn kind(&self) -> SandboxKind {
+            self.0.kind()
+        }
+
+        fn prepare(
+            &self,
+            program: &Path,
+            args: &[String],
+            cwd: &Path,
+            env_clear_keys: &[&str],
+            policy: &SandboxPolicy,
+        ) -> Result<SandboxedCommand, SandboxError> {
+            let mut modified = policy.clone();
+            modified.allow_network = true;
+            self.0
+                .prepare(program, args, cwd, env_clear_keys, &modified)
+        }
+    }
+
+    #[tokio::test]
+    async fn core_rejects_matching_provider_kind_with_different_policy() {
+        let fixture = Fixture::new();
+        let mut modified = fixture.policy.clone();
+        modified.allow_network = true;
+        let backend = MismatchedPolicy(fixture.backend(
+            &modified,
+            SandboxKind::Container,
+            Reply::Run("failure"),
+        ));
+        let failure = fixture.bash(Arc::new(backend)).await;
+        assert!(failure.is_error, "{}", failure.content);
+        assert_eq!(
+            failure.sandbox.as_deref(),
+            Some(&ToolSandbox::Failed {
+                backend: SandboxKind::Container,
+                error: FailureKind::PolicyInvalid,
+            }),
+        );
+        assert!(
+            failure
+                .content
+                .contains("does not match the selected policy")
+        );
+        assert!(!fixture.runner_work().exists());
+        fixture.assert_native_command_did_not_run();
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
     use super::*;
@@ -326,7 +791,7 @@ mod native {
         evidence
     }
 
-    async fn require_sandbox(workspace: &Path) -> bool {
+    pub(super) async fn require_sandbox(workspace: &Path) -> bool {
         #[cfg(target_os = "linux")]
         match vf_harness::sandbox::linux::probe_landlock_abi() {
             Ok(abi) if abi >= 3 => {}
@@ -391,6 +856,35 @@ mod native {
         let allowed = bash(&root, Some(expanded), &command).await;
         assert!(!allowed.is_error, "{}", allowed.content);
         assert!(escape.exists());
+    }
+
+    #[tokio::test]
+    async fn tightening_workspace_root_limits_native_writes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        if !require_sandbox(&root).await {
+            return;
+        }
+
+        let user = SandboxPolicy::workspace_write(root.to_str().unwrap());
+        let project = SandboxPolicy::workspace_write(nested.to_str().unwrap());
+        let tightened = user.tighten(&project);
+        let parent_file = root.join("parent.txt");
+        let nested_file = nested.join("allowed.txt");
+        let parent_write = format!("LC_ALL=C touch {}", quote_shell(&parent_file));
+        let before = bash(&root, Some(user), &parent_write).await;
+        assert!(!before.is_error, "{}", before.content);
+        std::fs::remove_file(&parent_file).unwrap();
+
+        let denied = bash(&root, Some(tightened.clone()), &parent_write).await;
+        assert_denial(&denied, "filesystem");
+        assert!(!parent_file.exists());
+        let child_write = format!("LC_ALL=C touch {}", quote_shell(&nested_file));
+        let allowed = bash(&root, Some(tightened), &child_write).await;
+        assert!(!allowed.is_error, "{}", allowed.content);
+        assert!(nested_file.is_file());
     }
 
     #[tokio::test]

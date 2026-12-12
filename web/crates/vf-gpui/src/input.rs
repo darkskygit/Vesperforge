@@ -131,12 +131,25 @@ pub struct KeybindingConflict {
 #[derive(Clone, Debug, Default)]
 pub struct KeyRouter {
     plugin_bindings: BTreeMap<KeyChord, (String, String)>,
+    control_is_mod: bool,
     pub conflicts: Vec<KeybindingConflict>,
 }
 
 impl KeyRouter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_control_is_mod(&mut self, enabled: bool) {
+        self.control_is_mod = enabled;
+    }
+
+    fn plugin_chord(&self, mut chord: KeyChord) -> KeyChord {
+        if self.control_is_mod && chord.ctrl {
+            chord.mod_primary = true;
+            chord.ctrl = false;
+        }
+        chord
     }
 
     /// Registers a plugin shortcut unless it collides with a Ring 0 reserved chord.
@@ -147,7 +160,7 @@ impl KeyRouter {
         command_id: impl Into<String>,
     ) -> bool {
         let plugin_id = plugin_id.into();
-        let normalized = normalize_chord(chord);
+        let normalized = self.plugin_chord(normalize_chord(chord));
         if let Some(source) = reserved_source_name(&normalized) {
             self.conflicts.push(KeybindingConflict {
                 code: "keybinding_conflict".to_owned(),
@@ -157,9 +170,19 @@ impl KeyRouter {
             });
             return false;
         }
-        self.plugin_bindings
-            .insert(normalized, (plugin_id, command_id.into()));
-        true
+        if let Some((winner, _)) = self.plugin_bindings.get(&normalized) {
+            self.conflicts.push(KeybindingConflict {
+                code: "keybinding_conflict".to_owned(),
+                chord: normalized.canonical_label(),
+                plugin_id,
+                reserved_source: winner.clone(),
+            });
+            false
+        } else {
+            self.plugin_bindings
+                .insert(normalized, (plugin_id, command_id.into()));
+            true
+        }
     }
 
     /// Clears all plugin-registered bindings (for example on reload or Safe Mode).
@@ -202,7 +225,7 @@ impl KeyRouter {
 
         if !ctx.approval_dialog_open
             && !safe_mode
-            && let Some((_, cmd)) = self.plugin_bindings.get(&norm)
+            && let Some((_, cmd)) = self.plugin_bindings.get(&self.plugin_chord(norm))
         {
             return KeyRouteResult::Plugin(cmd.clone());
         }

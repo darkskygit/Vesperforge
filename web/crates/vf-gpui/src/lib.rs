@@ -6,5 +6,6 @@ pub mod input;
 pub mod layout;
 pub mod scene;
 pub mod text;
-pub mod theme;
 pub mod virtual_list;
+
+pub use vf_harness_proto::theme;

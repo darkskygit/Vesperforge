@@ -17,14 +17,17 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use vf_harness::builtin::{self, guard::PermissionMode};
+use vf_harness::ext::loop_driver::{Directive, DriverInput, DriverPhase, LoopDriver};
 use vf_harness::ext::{
-    BoxFuture, Contribution, Item, Origin, Registry, Tool, ToolCtx, ToolOutput, ToolSpec,
+    BoxFuture, Contribution, GuardInput, Item, Origin, Registry, Tool, ToolCtx, ToolDecision,
+    ToolGuard, ToolOutput, ToolSpec,
 };
 use vf_harness::kernel::model::{
     Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq, Usage,
 };
 use vf_harness::kernel::{KernelConfig, SessionKernel, db};
-use vf_harness_proto::tree::{ExecClass, SessionAddr};
+use vf_harness_proto::events::KernelCommand;
+use vf_harness_proto::tree::{ExecClass, OpId, SessionAddr};
 
 /// Answers by the last message: `hello` streams a thought and a message, `call <tool> [path]`
 /// asks for one call, `hang` streams a thought and never finishes, a tool result gets `done` without
@@ -105,6 +108,40 @@ impl Model for ScriptModel {
                 {
                     turn.text = "saw the MCP failure".to_owned();
                     turn.usage = usage(30, 8, 9, 10);
+                }
+                Some(Message::User { text, .. }) if text == "inspect sample" => {
+                    turn.tool_calls.push(ToolCallReq {
+                        call_id: "subtask-lookup".into(),
+                        name: "lookup".into(),
+                        args: args_for("lookup"),
+                        thought: None,
+                    });
+                    turn.usage = usage(1, 2, 3, 4);
+                }
+                Some(Message::ToolResult {
+                    call_id,
+                    content,
+                    is_error: false,
+                }) if call_id == "subtask-lookup" && content == "lookup result" => {
+                    turn.tool_calls.push(ToolCallReq {
+                        call_id: "subtask-probe".into(),
+                        name: "probe".into(),
+                        args: args_for("probe"),
+                        thought: None,
+                    });
+                    turn.usage = usage(5, 6, 7, 8);
+                }
+                Some(Message::ToolResult { call_id, .. }) if call_id == "subtask-probe" => {
+                    turn.text = "inspection complete".into();
+                    turn.usage = usage(9, 10, 11, 12);
+                }
+                Some(Message::User { text, .. }) if text.ends_with("\ninspection complete") => {
+                    turn.text = "summary ready".into();
+                    turn.usage = usage(13, 14, 15, 16);
+                }
+                Some(Message::User { text, .. }) if text.ends_with("\nsummary ready") => {
+                    turn.text = "report ready".into();
+                    turn.usage = usage(17, 18, 19, 20);
                 }
                 Some(Message::User { text, .. }) if text == "hang" => {
                     sink(Delta::Reasoning("waiting".to_owned()));
@@ -190,6 +227,14 @@ fn start(dir: &Path) -> Harness {
 }
 
 fn start_with_mode(dir: &Path, mode: PermissionMode) -> Harness {
+    start_with_contributions(dir, mode, Vec::new())
+}
+
+fn start_with_contributions(
+    dir: &Path,
+    mode: PermissionMode,
+    contributions: Vec<Contribution>,
+) -> Harness {
     let model = Arc::new(ScriptModel::default());
     let lookup = Counter::new("lookup", ExecClass::Read, "lookup result");
     let probe = Counter::new("probe", ExecClass::Shell, "probed");
@@ -202,6 +247,7 @@ fn start_with_mode(dir: &Path, mode: PermissionMode) -> Harness {
             item: Item::Tool(tool),
         });
     }
+    contribs.extend(contributions);
     let registry = Arc::new(Registry::new(contribs));
     let kernel = SessionKernel::start(KernelConfig {
         data_dir: dir.to_path_buf(),
@@ -214,6 +260,33 @@ fn start_with_mode(dir: &Path, mode: PermissionMode) -> Harness {
         model,
         probe,
         registry,
+    }
+}
+
+struct SubtaskDriver(Mutex<[Option<&'static str>; 2]>);
+
+impl LoopDriver for SubtaskDriver {
+    fn decide<'a>(&'a self, input: &'a DriverInput) -> BoxFuture<'a, Result<Directive, String>> {
+        Box::pin(async move {
+            Ok(match input.phase {
+                DriverPhase::Ready => {
+                    let prompt = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .get_mut(usize::from(input.depth))
+                        .and_then(Option::take);
+                    match prompt {
+                        Some(prompt) => Directive::SpawnSubtask {
+                            prompt: prompt.into(),
+                        },
+                        None => Directive::CallModel {},
+                    }
+                }
+                DriverPhase::ToolsPending => Directive::RunTools {},
+                DriverPhase::ModelComplete => Directive::Finish {},
+            })
+        })
     }
 }
 
@@ -365,7 +438,10 @@ fn joined(updates: &[Value], kind: &str) -> String {
 }
 
 fn of_kind<'a>(updates: &'a [Value], kind: &str) -> Vec<&'a Value> {
-    updates.iter().filter(|u| u["sessionUpdate"] == kind).collect()
+    updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == kind)
+        .collect()
 }
 
 fn tool_text(update: &Value) -> &str {
@@ -380,7 +456,10 @@ async fn prompt_streams_thoughts_messages_and_tool_calls_then_ends_turn() {
     let init = c.initialize(json!({})).await;
     assert_eq!(init["protocolVersion"], 1);
     assert_eq!(init["agentCapabilities"]["loadSession"], true);
-    assert_eq!(init["agentCapabilities"]["promptCapabilities"]["image"], false);
+    assert_eq!(
+        init["agentCapabilities"]["promptCapabilities"]["image"],
+        false
+    );
     let session = c.new_session(dir.path()).await;
 
     let (resp, ups) = c.prompt(&session, "hello").await;
@@ -404,12 +483,18 @@ async fn prompt_streams_thoughts_messages_and_tool_calls_then_ends_turn() {
         .into_iter()
         .filter(|u| u["toolCallId"] == id)
         .collect();
-    let names: Vec<&str> = statuses.iter().map(|u| u["status"].as_str().unwrap()).collect();
+    let names: Vec<&str> = statuses
+        .iter()
+        .map(|u| u["status"].as_str().unwrap())
+        .collect();
     assert_eq!(names, ["in_progress", "completed"]);
     assert_eq!(tool_text(statuses[1]), "lookup result");
     // A message the model did not stream still reaches the client once, after the tool.
     assert_eq!(joined(&ups, "agent_message_chunk"), "done");
-    let call_at = ups.iter().position(|u| u["sessionUpdate"] == "tool_call").unwrap();
+    let call_at = ups
+        .iter()
+        .position(|u| u["sessionUpdate"] == "tool_call")
+        .unwrap();
     let done_at = ups
         .iter()
         .position(|u| u["sessionUpdate"] == "agent_message_chunk")
@@ -427,13 +512,21 @@ async fn approval_goes_to_request_permission_and_allow_or_reject_settles_it() {
     let (mut c, task) = connect(&h.kernel);
     c.initialize(json!({})).await;
     let session = c.new_session(dir.path()).await;
-    let cases = [("allow_once", 1, "completed", "probed"), ("reject_once", 1, "failed", "Denied by the user")];
+    let cases = [
+        ("allow_once", 1, "completed", "probed"),
+        ("reject_once", 1, "failed", "Denied by the user"),
+    ];
     for (option, runs, status, output) in cases {
         let mark = c.frames.len();
         let id = c
-            .call("session/prompt", Client::prompt_params(&session, "call probe"))
+            .call(
+                "session/prompt",
+                Client::prompt_params(&session, "call probe"),
+            )
             .await;
-        let ask = c.until(|f| is_request(f, "session/request_permission")).await;
+        let ask = c
+            .until(|f| is_request(f, "session/request_permission"))
+            .await;
         assert!(ask["id"].is_u64(), "agent request ids are numbers: {ask}");
         let params = &ask["params"];
         assert_eq!(params["sessionId"], session.as_str());
@@ -472,6 +565,203 @@ async fn approval_goes_to_request_permission_and_allow_or_reject_settles_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_denial_reports_one_failed_update_with_the_same_reason_on_load() {
+    struct Deny;
+
+    impl ToolGuard for Deny {
+        fn decide(&self, _input: &GuardInput<'_>) -> Result<ToolDecision, String> {
+            Ok(ToolDecision::Deny)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with_contributions(
+        dir.path(),
+        PermissionMode::Ask,
+        vec![Contribution {
+            origin: Origin::UserGlobal,
+            plugin_id: "sample-policy".into(),
+            order: 0,
+            item: Item::Guard(Arc::new(Deny)),
+        }],
+    );
+    let (mut c, task) = connect(&h.kernel);
+    c.initialize(json!({})).await;
+    let session = c.new_session(dir.path()).await;
+    let mark = c.frames.len();
+    let id = c
+        .call(
+            "session/prompt",
+            Client::prompt_params(&session, "call probe"),
+        )
+        .await;
+    let response = c
+        .until(|f| is_request(f, "session/request_permission") || is_response(f, &id))
+        .await;
+    assert!(
+        is_response(&response, &id),
+        "policy denial asked for permission: {response}"
+    );
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert_eq!(h.probe.runs(), 0);
+    let live = updates(&c.frames[mark..]);
+    c.close_input();
+    task.await.unwrap().unwrap();
+
+    let (mut c, task) = connect(&h.kernel);
+    c.initialize(json!({})).await;
+    let mark = c.frames.len();
+    c.result(
+        "session/load",
+        json!({ "sessionId": session, "cwd": dir.path(), "mcpServers": [] }),
+    )
+    .await;
+    let frames = &c.frames[mark..];
+    assert!(
+        !frames
+            .iter()
+            .any(|f| is_request(f, "session/request_permission"))
+    );
+    let replay = updates(frames);
+    for ups in [&live, &replay] {
+        let calls: Vec<_> = ups
+            .iter()
+            .filter(|u| {
+                u["sessionUpdate"] == "tool_call" || u["sessionUpdate"] == "tool_call_update"
+            })
+            .collect();
+        assert_eq!(calls.len(), 2, "{ups:#?}");
+        assert_eq!(calls[0]["sessionUpdate"], "tool_call");
+        assert_eq!(calls[0]["title"], "probe");
+        assert_eq!(calls[0]["status"], "pending");
+        assert_eq!(calls[1]["sessionUpdate"], "tool_call_update");
+        assert_eq!(calls[1]["toolCallId"], calls[0]["toolCallId"]);
+        assert_eq!(calls[1]["status"], "failed");
+        assert_eq!(tool_text(calls[1]), "Denied by policy (sample-policy)");
+    }
+    assert_eq!(h.probe.runs(), 0);
+    c.close_input();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nested_subtasks_report_usage_and_settle_only_announced_approvals() {
+    for (action, stop, settlement) in [
+        ("allow_once", "end_turn", "completed"),
+        ("reject_once", "end_turn", "failed"),
+        ("cancel", "cancelled", "failed"),
+        ("move_head", "cancelled", "failed"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = start_with_contributions(
+            dir.path(),
+            PermissionMode::Ask,
+            vec![Contribution {
+                origin: Origin::UserGlobal,
+                plugin_id: "inspection".into(),
+                order: 0,
+                item: Item::Driver(Arc::new(SubtaskDriver(Mutex::new([
+                    Some("prepare inspection"),
+                    Some("inspect sample"),
+                ])))),
+            }],
+        );
+        let (mut c, task) = connect(&h.kernel);
+        c.initialize(json!({})).await;
+        let session = c.new_session(dir.path()).await;
+        let mark = c.frames.len();
+        let id = c
+            .call(
+                "session/prompt",
+                Client::prompt_params(&session, "delegate"),
+            )
+            .await;
+        let ask = c
+            .until(|f| is_request(f, "session/request_permission") || is_response(f, &id))
+            .await;
+        assert!(is_request(&ask, "session/request_permission"), "{ask}");
+        assert_eq!(ask["params"]["sessionId"], session);
+        let requested_call = &ask["params"]["toolCall"];
+        let call_id = &requested_call["toolCallId"];
+        assert_eq!(requested_call["rawInput"], args_for("probe"));
+        let before_ask = updates(&c.frames[mark..c.frames.len() - 1]);
+        let calls = of_kind(&before_ask, "tool_call");
+        assert_eq!(calls.len(), 1, "{before_ask:#?}");
+        assert_eq!(&calls[0]["toolCallId"], call_id);
+        assert_eq!(calls[0]["title"], "probe");
+        assert_eq!(calls[0]["status"], "pending");
+        assert_eq!(h.probe.runs(), 0);
+
+        match action {
+            "cancel" => {
+                c.notify("session/cancel", json!({ "sessionId": session }))
+                    .await
+            }
+            "move_head" => {
+                let addr = main_addr(&session);
+                let view = h.kernel.snapshot(&addr).unwrap();
+                let to = view.nodes.iter().find(|n| n.body == "delegate").unwrap().id;
+                h.kernel
+                    .dispatch(KernelCommand::MoveHead {
+                        addr,
+                        op: OpId("rewind".into()),
+                        to,
+                        expected_rev: view.rev,
+                    })
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                c.reply(
+                    &ask["id"],
+                    json!({ "outcome": { "outcome": "selected", "optionId": action } }),
+                )
+                .await
+            }
+        }
+
+        let result = c.response(&id).await["result"].clone();
+        assert_eq!(result["stopReason"], stop, "{action}: {result}");
+        let expected = if stop == "end_turn" {
+            assert_eq!(result["_meta"]["vesperforge.dev/usage"]["used"], 74);
+            json!({"inputTokens": 45, "outputTokens": 50, "cachedReadTokens": 55,
+                   "cachedWriteTokens": 60, "totalTokens": 210})
+        } else {
+            assert!(result.get("_meta").is_none(), "{result}");
+            json!({"inputTokens": 6, "outputTokens": 8, "cachedReadTokens": 10,
+                   "cachedWriteTokens": 12, "totalTokens": 36})
+        };
+        assert_eq!(result["usage"], expected, "{action}");
+        assert_eq!(h.probe.runs(), usize::from(action == "allow_once"));
+        let frames = &c.frames[mark..];
+        let ups = updates(frames);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| is_request(f, "session/request_permission"))
+                .count(),
+            1
+        );
+        assert_eq!(of_kind(&ups, "tool_call").len(), 1, "{ups:#?}");
+        let settlements = of_kind(&ups, "tool_call_update");
+        assert_eq!(settlements.len(), 1, "{ups:#?}");
+        assert_eq!(&settlements[0]["toolCallId"], call_id);
+        assert_eq!(settlements[0]["status"], settlement);
+        let text = if stop == "end_turn" {
+            "report ready"
+        } else {
+            ""
+        };
+        assert_eq!(joined(&ups, "agent_message_chunk"), text);
+
+        let (next, _) = c.prompt(&session, "hello").await;
+        assert_eq!(next["result"], json!({ "stopReason": "end_turn" }));
+        c.close_input();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_ends_a_running_turn_with_cancelled_and_frees_the_session() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
@@ -490,7 +780,8 @@ async fn cancel_ends_a_running_turn_with_cancelled_and_frees_the_session() {
     let busy = c.response(&second).await;
     assert_eq!(busy["error"]["data"]["kind"], "busy", "{busy}");
 
-    c.notify("session/cancel", json!({ "sessionId": session })).await;
+    c.notify("session/cancel", json!({ "sessionId": session }))
+        .await;
     let resp = c.response(&id).await;
     assert_eq!(resp["result"]["stopReason"], "cancelled", "{resp}");
 
@@ -501,7 +792,8 @@ async fn cancel_ends_a_running_turn_with_cancelled_and_frees_the_session() {
     let id = c
         .call("session/prompt", Client::prompt_params(&session, "hang"))
         .await;
-    c.notify("session/cancel", json!({ "sessionId": session })).await;
+    c.notify("session/cancel", json!({ "sessionId": session }))
+        .await;
     let resp = c.response(&id).await;
     assert_eq!(resp["result"]["stopReason"], "cancelled", "{resp}");
     c.close_input();
@@ -521,7 +813,9 @@ async fn client_terminal_tool_asks_then_creates_waits_reads_and_releases() {
             Client::prompt_params(&session, "call client_terminal"),
         )
         .await;
-    let ask = c.until(|f| is_request(f, "session/request_permission")).await;
+    let ask = c
+        .until(|f| is_request(f, "session/request_permission"))
+        .await;
     assert_eq!(ask["params"]["toolCall"]["kind"], "execute");
     c.reply(
         &ask["id"],
@@ -532,13 +826,18 @@ async fn client_terminal_tool_asks_then_creates_waits_reads_and_releases() {
     assert_eq!(create["params"]["command"], "echo");
     assert_eq!(create["params"]["args"], json!(["hi"]));
     assert_eq!(create["params"]["cwd"], dir.path().to_str().unwrap());
-    c.reply(&create["id"], json!({ "terminalId": "term-1" })).await;
+    c.reply(&create["id"], json!({ "terminalId": "term-1" }))
+        .await;
     let wait = c.until(|f| is_request(f, "terminal/wait_for_exit")).await;
     assert_eq!(wait["params"]["terminalId"], "term-1");
-    c.reply(&wait["id"], json!({ "exitCode": 0, "signal": null })).await;
-    let output = c.until(|f| is_request(f, "terminal/output")).await;
-    c.reply(&output["id"], json!({ "output": "hi\n", "truncated": false }))
+    c.reply(&wait["id"], json!({ "exitCode": 0, "signal": null }))
         .await;
+    let output = c.until(|f| is_request(f, "terminal/output")).await;
+    c.reply(
+        &output["id"],
+        json!({ "output": "hi\n", "truncated": false }),
+    )
+    .await;
     // The release runs beside the rest of the turn, so it may come before or after the response.
     let (mut resp, mut released) = (None, false);
     while resp.is_none() || !released {
@@ -559,7 +858,11 @@ async fn client_terminal_tool_asks_then_creates_waits_reads_and_releases() {
         .find(|u| u["status"] == "completed")
         .expect("no completed tool update");
     assert_eq!(tool_text(done), "hi\n\n[exit code 0]");
-    let kills = c.frames.iter().filter(|f| is_request(f, "terminal/kill")).count();
+    let kills = c
+        .frames
+        .iter()
+        .filter(|f| is_request(f, "terminal/kill"))
+        .count();
     assert_eq!(kills, 0, "a command that exited was killed");
 
     // A cancel while the command runs kills it, releases it and closes its call as failed.
@@ -570,16 +873,20 @@ async fn client_terminal_tool_asks_then_creates_waits_reads_and_releases() {
             Client::prompt_params(&session, "call client_terminal"),
         )
         .await;
-    let ask = c.until(|f| is_request(f, "session/request_permission")).await;
+    let ask = c
+        .until(|f| is_request(f, "session/request_permission"))
+        .await;
     c.reply(
         &ask["id"],
         json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } }),
     )
     .await;
     let create = c.until(|f| is_request(f, "terminal/create")).await;
-    c.reply(&create["id"], json!({ "terminalId": "term-2" })).await;
+    c.reply(&create["id"], json!({ "terminalId": "term-2" }))
+        .await;
     c.until(|f| is_request(f, "terminal/wait_for_exit")).await;
-    c.notify("session/cancel", json!({ "sessionId": session })).await;
+    c.notify("session/cancel", json!({ "sessionId": session }))
+        .await;
     let (mut resp, mut kill_at, mut release_at) = (None, None, None);
     while resp.is_none() || kill_at.is_none() || release_at.is_none() {
         let frame = c.recv().await;
@@ -670,7 +977,13 @@ async fn pipelined_requests_take_effect_in_input_order() {
     assert_eq!(responses[3]["result"]["stopReason"], "end_turn");
     {
         let seen = h.model.seen.lock().unwrap();
-        let names: Vec<&str> = seen.last().unwrap().tools.iter().map(|t| t.name.as_str()).collect();
+        let names: Vec<&str> = seen
+            .last()
+            .unwrap()
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
         assert!(names.contains(&"client_read_text_file"), "{names:?}");
     }
     c.close_input();
@@ -698,9 +1011,17 @@ async fn end_of_input_cancels_the_turn_answers_it_and_returns() {
         branch: "main".to_owned(),
     };
     let snap = h.kernel.snapshot(&addr).unwrap();
-    assert!(snap.run.is_none(), "a run outlived its client: {:?}", snap.run);
+    assert!(
+        snap.run.is_none(),
+        "a run outlived its client: {:?}",
+        snap.run
+    );
     let mut tail = String::new();
-    assert_eq!(c.rx.read_line(&mut tail).await.unwrap(), 0, "extra output: {tail}");
+    assert_eq!(
+        c.rx.read_line(&mut tail).await.unwrap(),
+        0,
+        "extra output: {tail}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -779,7 +1100,10 @@ async fn load_replays_a_persisted_session_before_answering_and_resume_replays_no
         )
         .await;
     assert_eq!(resumed, json!({ "configOptions": [] }));
-    assert!(updates(&c.frames[mark..]).is_empty(), "resume replayed history");
+    assert!(
+        updates(&c.frames[mark..]).is_empty(),
+        "resume replayed history"
+    );
     let missing = c
         .call(
             "session/load",
@@ -797,8 +1121,10 @@ async fn client_read_text_file_tool_round_trips_through_the_client() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
     let (mut c, task) = connect(&h.kernel);
-    c.initialize(json!({ "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": false }))
-        .await;
+    c.initialize(
+        json!({ "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": false }),
+    )
+    .await;
     let session = c.new_session(dir.path()).await;
     let id = c
         .call(
@@ -810,7 +1136,8 @@ async fn client_read_text_file_tool_round_trips_through_the_client() {
     assert_eq!(read["params"]["sessionId"], session.as_str());
     let want_path = dir.path().canonicalize().unwrap().join("notes.txt");
     assert_eq!(read["params"]["path"], want_path.to_str().unwrap());
-    c.reply(&read["id"], json!({ "content": "synthetic notes" })).await;
+    c.reply(&read["id"], json!({ "content": "synthetic notes" }))
+        .await;
     let resp = c.response(&id).await;
     assert_eq!(resp["result"]["stopReason"], "end_turn", "{resp}");
     let ups = updates(&c.frames);
@@ -836,7 +1163,8 @@ async fn client_read_text_file_tool_round_trips_through_the_client() {
 
     // Paths outside the workspace never reach the client.
     let (mut c, task) = connect(&h.kernel);
-    c.initialize(json!({ "fs": { "readTextFile": true } })).await;
+    c.initialize(json!({ "fs": { "readTextFile": true } }))
+        .await;
     let session = c.new_session(dir.path()).await;
     for path in ["../outside", "/etc/passwd"] {
         let mark = c.frames.len();
@@ -845,14 +1173,19 @@ async fn client_read_text_file_tool_round_trips_through_the_client() {
             .await;
         assert_eq!(resp["result"]["stopReason"], "end_turn", "{path}: {resp}");
         assert!(
-            !c.frames[mark..].iter().any(|f| is_request(f, "fs/read_text_file")),
+            !c.frames[mark..]
+                .iter()
+                .any(|f| is_request(f, "fs/read_text_file")),
             "{path} reached the client"
         );
         let failed = of_kind(&ups, "tool_call_update")
             .into_iter()
             .find(|u| u["status"] == "failed")
             .unwrap_or_else(|| panic!("{path}: no failed update in {ups:#?}"));
-        assert!(tool_text(failed).contains("leaves the workspace"), "{path}: {failed}");
+        assert!(
+            tool_text(failed).contains("leaves the workspace"),
+            "{path}: {failed}"
+        );
     }
     c.close_input();
     task.await.unwrap().unwrap();
@@ -864,7 +1197,13 @@ async fn client_read_text_file_tool_round_trips_through_the_client() {
     c.prompt(&session, "hello").await;
     {
         let seen = h.model.seen.lock().unwrap();
-        let names: Vec<&str> = seen.last().unwrap().tools.iter().map(|t| t.name.as_str()).collect();
+        let names: Vec<&str> = seen
+            .last()
+            .unwrap()
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
         assert!(!names.iter().any(|n| n.starts_with("client_")), "{names:?}");
     }
     c.close_input();
@@ -920,7 +1259,10 @@ async fn bad_frames_get_standard_errors_and_the_connection_keeps_working() {
     assert_eq!(init["result"]["protocolVersion"], 1);
 
     let relative = c
-        .call("session/new", json!({ "cwd": "relative/dir", "mcpServers": [] }))
+        .call(
+            "session/new",
+            json!({ "cwd": "relative/dir", "mcpServers": [] }),
+        )
         .await;
     assert_eq!(c.response(&relative).await["error"]["code"], -32602);
     let mcp = c
@@ -946,7 +1288,11 @@ async fn bad_frames_get_standard_errors_and_the_connection_keeps_working() {
     c.close_input();
     task.await.unwrap().unwrap();
     let mut tail = String::new();
-    assert_eq!(c.rx.read_line(&mut tail).await.unwrap(), 0, "extra output: {tail}");
+    assert_eq!(
+        c.rx.read_line(&mut tail).await.unwrap(),
+        0,
+        "extra output: {tail}"
+    );
     for frame in &c.frames {
         let has = |k: &str| frame.get(k).is_some();
         assert!(

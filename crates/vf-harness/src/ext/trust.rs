@@ -154,6 +154,14 @@ struct Grant {
     content_hash: String,
     #[serde(default)]
     trusted_at: u64,
+    #[serde(default)]
+    generation: String,
+}
+
+pub(crate) struct ServiceFiles {
+    pub manifest: Vec<u8>,
+    pub metadata: fs::Metadata,
+    pub daemon: Vec<u8>,
 }
 
 /// Trust lives in memory or in a host-owned JSON file shared by harness processes.
@@ -193,6 +201,67 @@ impl TrustStore {
 
     pub fn is_trusted(&self, workspace: &Path, plugin_id: &str, hash: &str) -> io::Result<bool> {
         self.with_grant(workspace, plugin_id, hash, Ok)
+    }
+
+    pub(crate) fn grant_generation(
+        &self,
+        workspace: &Path,
+        plugin_id: &str,
+        hash: &str,
+    ) -> io::Result<Option<String>> {
+        self.access(false, |grants| {
+            Ok(grants
+                .iter()
+                .find(|grant| {
+                    grant.workspace == workspace
+                        && grant.plugin_id == plugin_id
+                        && grant.content_hash == hash
+                })
+                .map(|grant| grant.generation.clone()))
+        })
+    }
+
+    pub(crate) fn service_root(&self) -> io::Result<&Path> {
+        self.path
+            .as_deref()
+            .and_then(Path::parent)
+            .ok_or_else(|| io::Error::other("services require a host data directory"))
+    }
+
+    /// Resolve both files under one open directory, independently of the project.
+    pub(crate) fn service_files(&self, name: &str, workspace: &Path) -> io::Result<ServiceFiles> {
+        let root = self.service_root()?;
+        if root.starts_with(workspace)
+            || workspace.starts_with(root)
+            || name.is_empty()
+            || matches!(name, "." | "..")
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-@".contains(&c))
+        {
+            return Err(io::Error::other("invalid service location"));
+        }
+        let dir = safe_files::directory(root, &Path::new("services").join(name))?;
+        let read = |name: &str, limit| -> io::Result<_> {
+            let file = safe_files::open(&dir, std::ffi::OsStr::new(name))?;
+            let metadata = file.metadata()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(io::Error::other("expected a private service file"));
+                }
+            }
+            Ok((limited_read(file, limit)?, metadata))
+        };
+        let (manifest, metadata) = read("service.toml", MANIFEST_LIMIT)?;
+        let (daemon, _) = read("daemon", ENTRY_LIMIT)?;
+        Ok(ServiceFiles {
+            manifest,
+            metadata,
+            daemon,
+        })
     }
 
     pub(crate) fn previous_version(
@@ -267,6 +336,7 @@ impl TrustStore {
                     workspace,
                     plugin_id: plugin_id.to_owned(),
                     content_hash: hash.to_owned(),
+                    generation: Uuid::new_v4().to_string(),
                     trusted_at: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -424,7 +494,7 @@ mod safe_files {
     #[cfg(target_os = "macos")]
     const NOFOLLOW_NONBLOCK_CLOEXEC: i32 = 0x100 | 0x4 | 0x1000000;
 
-    fn open(dir: &File, name: &OsStr) -> io::Result<File> {
+    pub(super) fn open(dir: &File, name: &OsStr) -> io::Result<File> {
         let name = CString::new(name.as_bytes())?;
         // SAFETY: The descriptor and C string are live and the call uses no creation flags.
         let fd = unsafe { openat(dir.as_raw_fd(), name.as_ptr(), NOFOLLOW_NONBLOCK_CLOEXEC) };
@@ -485,6 +555,13 @@ mod safe_files {
     use std::fs::File;
     use std::io;
     use std::path::Path;
+
+    pub(super) fn open(_dir: &File, _name: &std::ffi::OsStr) -> io::Result<File> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "safe service loading is unavailable",
+        ))
+    }
 
     pub(super) fn directory(_workspace: &Path, _relative: &Path) -> io::Result<File> {
         Err(io::Error::new(

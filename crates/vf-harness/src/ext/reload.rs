@@ -12,12 +12,17 @@ use serde_json::Value;
 use tokio::process::{Child, Command};
 use vf_harness_proto::ext::{Origin, PluginRunner, SandboxMode};
 
-use crate::sandbox::SandboxPolicy;
+use crate::sandbox::{SandboxBackend, SandboxKind, SandboxPolicy, default_backend};
 
 use super::breaker::{CircuitBreaker, Health};
-use super::decl::{DeclarativeGuard, Rules, TryReport};
-use super::manifest::{Diagnostic, Manifest, SelfTest, is_guard_point};
-use super::proc::{Launcher, Process, ProcessGuard, ProcessTool, RpcFailure, process_points};
+use super::decl::{CliTemplateTool, Rules, TryReport};
+use super::hooks::HookPoint;
+use super::manifest::{CapabilityLevel, Diagnostic, Manifest, SelfTest, is_guard_point};
+use super::proc::{
+    Launcher, PluginGuard, Process, ProcessDriver, ProcessHook, ProcessTool, RpcFailure,
+    process_points, process_tool_policy,
+};
+use super::services::Service;
 use super::trust::{PluginContent, TrustStore};
 use super::{Contribution, Item, Registry, RegistrySnapshot};
 
@@ -25,9 +30,10 @@ use super::{Contribution, Item, Registry, RegistrySnapshot};
 pub struct PluginHost {
     trust: Arc<TrustStore>,
     breakers: Mutex<HashMap<PathBuf, Arc<CircuitBreaker>>>,
-    policy: SandboxPolicy,
+    policy: Option<SandboxPolicy>,
     timeout: Duration,
     js_worker: Option<PathBuf>,
+    pub(crate) backend: Arc<dyn SandboxBackend>,
 }
 
 impl PluginHost {
@@ -35,9 +41,18 @@ impl PluginHost {
         Self {
             trust,
             breakers: Mutex::new(HashMap::new()),
-            policy,
+            policy: Some(policy),
             timeout: Duration::from_secs(2),
             js_worker: None,
+            backend: Arc::from(default_backend()),
+        }
+    }
+
+    /// Resolve the default writable root from each session workspace.
+    pub fn for_workspaces(trust: Arc<TrustStore>) -> Self {
+        Self {
+            policy: None,
+            ..Self::new(trust, SandboxPolicy::read_only())
         }
     }
 
@@ -49,6 +64,11 @@ impl PluginHost {
     /// Use a host-supplied harness binary, for example from an integration test.
     pub fn with_js_worker(mut self, path: impl Into<PathBuf>) -> Self {
         self.js_worker = Some(path.into());
+        self
+    }
+
+    pub fn with_sandbox_backend(mut self, backend: Arc<dyn SandboxBackend>) -> Self {
+        self.backend = backend;
         self
     }
 
@@ -103,8 +123,16 @@ impl PluginHost {
         self.trust.previous_version(workspace, id, hash)
     }
 
-    pub(crate) fn policy(&self) -> &SandboxPolicy {
-        &self.policy
+    pub(crate) fn policy_for(&self, workspace: &Path) -> io::Result<SandboxPolicy> {
+        if let Some(policy) = &self.policy {
+            return Ok(policy.clone());
+        }
+        let root = workspace
+            .canonicalize()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| io::Error::other("sandbox workspace path must be UTF-8"))?;
+        Ok(SandboxPolicy::workspace_write(root))
     }
 
     pub fn breaker_for(&self, workspace: &Path) -> io::Result<Arc<CircuitBreaker>> {
@@ -202,6 +230,23 @@ pub(crate) struct PluginGate {
     breaker: Arc<CircuitBreaker>,
 }
 
+pub(crate) enum SpawnFailure {
+    Inactive,
+    Unavailable(String),
+    ProviderStart(io::Error),
+    Execution(String),
+}
+
+impl std::fmt::Display for SpawnFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inactive => f.write_str("plugin grant or health check failed"),
+            Self::Unavailable(message) | Self::Execution(message) => f.write_str(message),
+            Self::ProviderStart(err) => write!(f, "start plugin sandbox provider: {err}"),
+        }
+    }
+}
+
 impl PluginGate {
     pub(crate) fn active(&self) -> bool {
         self.enabled().unwrap_or(false)
@@ -239,12 +284,7 @@ impl PluginGate {
     }
 
     pub(crate) fn check_source(&self) -> Result<(), RpcFailure> {
-        if !self
-            .enabled()
-            .map_err(|err| RpcFailure::Unavailable(err.to_string()))?
-        {
-            return Err(RpcFailure::Inactive);
-        }
+        self.check_enabled()?;
         let content = PluginContent::read(&self.workspace, &self.directory)
             .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
         if content.hash != self.hash {
@@ -255,7 +295,21 @@ impl PluginGate {
         Ok(())
     }
 
-    pub(crate) async fn spawn(&self, command: &mut Command) -> Result<Child, RpcFailure> {
+    pub(crate) fn check_enabled(&self) -> Result<(), RpcFailure> {
+        if !self
+            .enabled()
+            .map_err(|err| RpcFailure::Unavailable(err.to_string()))?
+        {
+            return Err(RpcFailure::Inactive);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn spawn(
+        &self,
+        command: &mut Command,
+        backend: SandboxKind,
+    ) -> Result<Child, SpawnFailure> {
         let mut retry_delays = [1, 2, 2].into_iter();
         loop {
             let launch = self
@@ -267,22 +321,25 @@ impl PluginGate {
                             .then(|| command.spawn()),
                     )
                 })
-                .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
-            match launch.ok_or(RpcFailure::Inactive)? {
+                .map_err(|err| SpawnFailure::Unavailable(err.to_string()))?;
+            match launch.ok_or(SpawnFailure::Inactive)? {
                 Ok(child) => return Ok(child),
+                Err(err) if backend.is_provider() => {
+                    return Err(SpawnFailure::ProviderStart(err));
+                }
                 Err(err)
                     if cfg!(target_os = "linux")
                         && err.kind() == io::ErrorKind::ExecutableFileBusy =>
                 {
                     let Some(delay) = retry_delays.next() else {
-                        return Err(RpcFailure::Unavailable(format!(
+                        return Err(SpawnFailure::Unavailable(format!(
                             "start confined plugin: {err}"
                         )));
                     };
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
                 Err(err) => {
-                    return Err(RpcFailure::Execution(format!(
+                    return Err(SpawnFailure::Execution(format!(
                         "start confined plugin: {err}"
                     )));
                 }
@@ -296,6 +353,7 @@ pub(crate) struct PublishedPlugin {
     pub manifest: Manifest,
     pub items: Vec<Contribution>,
     pub rules: Arc<Rules>,
+    pub(crate) service: Option<Service>,
     has_surfaces: bool,
 }
 
@@ -495,22 +553,23 @@ async fn prepare(
     allow_declarative: bool,
 ) -> Result<(PublishedPlugin, Option<Arc<Process>>), Diagnostic> {
     let manifest = content.validated.manifest;
+    let policy = host
+        .policy_for(&content.workspace)
+        .map_err(|err| Diagnostic::new("/capabilities/sandbox", err))?;
     let breaker = host
         .breaker_for(&content.workspace)
         .map_err(|err| Diagnostic::new("", err))?;
     let has_surfaces = !content.surfaces.is_empty();
-    let reads_source_at_runtime = has_surfaces
-        || matches!(
-            manifest.runner,
-            PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
-        );
+    let executable = manifest.requires_execution_trust();
+    let is_service = matches!(&manifest.runner, PluginRunner::ServiceRef { .. });
+    let reads_source_at_runtime = has_surfaces || executable || is_service;
     let gate = Arc::new(PluginGate {
         workspace: content.workspace,
         plugin_id: manifest.id.clone(),
         hash: content.hash,
         directory: content.directory,
         staging_trust: AtomicBool::new(staging_trust),
-        requires_trust: !allow_declarative || reads_source_at_runtime,
+        requires_trust: has_surfaces || executable || (!allow_declarative && !is_service),
         reads_source_at_runtime,
         trust: host.trust.clone(),
         breaker,
@@ -535,18 +594,31 @@ async fn prepare(
         order: 0,
         item,
     };
-    if !manifest.rules.is_empty() {
-        items.push(make(Item::Guard(Arc::new(DeclarativeGuard {
-            rules: rules.clone(),
-            gate: gate.clone(),
-        }))));
-    }
     for section in &manifest.sections {
         items.push(make(Item::Section {
             key: section.key.clone(),
             text: section.text.clone(),
         }));
     }
+    for (index, spec) in manifest.cli_tools.iter().enumerate() {
+        let tool = CliTemplateTool::new(
+            spec.clone(),
+            gate.clone(),
+            policy.clone(),
+            host.timeout,
+            host.backend.clone(),
+        )
+        .map_err(|err| Diagnostic::new(format!("/cli_tool/{index}/argv/0"), err))?;
+        items.push(make(Item::Tool(Arc::new(tool))));
+    }
+    let service = Service::resolve(
+        &manifest,
+        &host.trust,
+        &policy,
+        host.timeout,
+        host.backend.clone(),
+        &gate,
+    )?;
 
     let process_entry = match &manifest.runner {
         PluginRunner::Command { argv } => Some(("/run/0", Launcher::Command(&argv[1..]))),
@@ -561,10 +633,10 @@ async fn prepare(
     };
     if let Some((pointer, launcher)) = process_entry {
         for (index, point) in manifest.capabilities.points.iter().enumerate() {
-            if !is_guard_point(point) {
+            if !is_guard_point(point) && HookPoint::parse(point).is_none() && point != "driver" {
                 return Err(Diagnostic::new(
                     format!("/capabilities/points/{index}"),
-                    "unsupported process guard point",
+                    "unsupported process point",
                 ));
             }
         }
@@ -581,14 +653,16 @@ async fn prepare(
             .entry
             .as_deref()
             .ok_or_else(|| Diagnostic::new(pointer, "missing pinned plugin entry"))?;
+        let tool_policy = process_tool_policy(&policy, &gate.workspace, &manifest)
+            .map_err(|err| Diagnostic::new("/capabilities/sandbox", err))?;
         let runner = Arc::new(
             Process::new(
                 entry,
                 launcher,
                 gate.clone(),
-                &host.policy,
-                manifest.capabilities.sandbox,
+                tool_policy,
                 host.timeout,
+                host.backend.clone(),
             )
             .map_err(|err| Diagnostic::new(pointer, err))?,
         );
@@ -609,6 +683,7 @@ async fn prepare(
                 "process capabilities differ from the manifest",
             ));
         }
+        let supports_state = manifest.levels.contains(&CapabilityLevel::L3);
         let mut tools = BTreeSet::new();
         for tool in handshake.tools {
             let spec = tool.spec();
@@ -625,6 +700,7 @@ async fn prepare(
             items.push(make(Item::Tool(Arc::new(ProcessTool {
                 runner: runner.clone(),
                 spec,
+                supports_state,
             }))));
         }
         if tools.len() != declared.tools.len() {
@@ -634,14 +710,40 @@ async fn prepare(
                 "process omitted a declared tool",
             ));
         }
-        let points = process_points(&manifest.capabilities);
-        if !points.is_empty() {
-            items.push(make(Item::Guard(Arc::new(ProcessGuard {
+        for point in manifest
+            .capabilities
+            .points
+            .iter()
+            .filter_map(|point| HookPoint::parse(point))
+        {
+            items.push(make(Item::Hook(Arc::new(ProcessHook {
                 runner: runner.clone(),
-                points,
+                point,
+                supports_state,
+            }))));
+        }
+        if manifest
+            .capabilities
+            .points
+            .iter()
+            .any(|point| point == "driver")
+        {
+            items.push(make(Item::Driver(Arc::new(ProcessDriver {
+                runner: runner.clone(),
             }))));
         }
         process = Some(runner);
+    }
+    let guard_points = process_points(&manifest.capabilities);
+    if !manifest.rules.is_empty() || !guard_points.is_empty() {
+        items.push(make(Item::Guard(Arc::new(PluginGuard {
+            gate: gate.clone(),
+            rules: rules.clone(),
+            process: process
+                .as_ref()
+                .filter(|_| !guard_points.is_empty())
+                .map(|runner| (runner.clone(), guard_points)),
+        }))));
     }
     Ok((
         PublishedPlugin {
@@ -649,6 +751,7 @@ async fn prepare(
             manifest,
             items,
             rules,
+            service,
             has_surfaces,
         },
         process,
@@ -695,8 +798,8 @@ async fn self_test(plugin: &PublishedPlugin, process: Option<&Process>) -> Resul
                     .ok_or_else(|| {
                         Diagnostic::new(format!("{pointer}/tool"), "unknown process tool")
                     })?;
-                let actual = process
-                    .invoke(tool, input.clone(), true)
+                let (actual, _) = process
+                    .invoke(tool, input.clone(), true, None)
                     .await
                     .map_err(|err| Diagnostic::new(format!("{pointer}/content"), err))?;
                 if &actual != content {

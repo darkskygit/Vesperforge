@@ -313,7 +313,11 @@ async fn static_web_shell_serves_whitelisted_assets_and_blocks_traversal() {
     }
 
     let cases: [(&str, &str, &[u8]); 5] = [
-        ("/boot.js", "text/javascript; charset=utf-8", b"export const ok = true;"),
+        (
+            "/boot.js",
+            "text/javascript; charset=utf-8",
+            b"export const ok = true;",
+        ),
         (
             "/assets/recovery-theme.css",
             "text/css; charset=utf-8",
@@ -329,13 +333,21 @@ async fn static_web_shell_serves_whitelisted_assets_and_blocks_traversal() {
             "text/javascript; charset=utf-8",
             b"export default async function init() {}",
         ),
-        ("/pkg/vf_web_bg.wasm", "application/wasm", b"\0asm\x01\0\0\0"),
+        (
+            "/pkg/vf_web_bg.wasm",
+            "application/wasm",
+            b"\0asm\x01\0\0\0",
+        ),
     ];
     for (path, mime, body) in cases {
         let resp = client.get(format!("{base}{path}")).send().await.unwrap();
         assert_eq!(resp.status(), 200, "{path}");
         assert_eq!(resp.headers()["content-type"], mime, "{path}");
-        assert_eq!(resp.headers()["x-content-type-options"], "nosniff", "{path}");
+        assert_eq!(
+            resp.headers()["x-content-type-options"],
+            "nosniff",
+            "{path}"
+        );
         assert_eq!(resp.headers()["referrer-policy"], "no-referrer", "{path}");
         assert!(
             !resp.headers().contains_key("content-security-policy"),
@@ -471,12 +483,7 @@ async fn phase0_http_sse_approval_tool_move_head_and_reconnect_e2e() {
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
 
-    let bad_open = post_json(
-        &client,
-        format!("{base}/v1/sessions"),
-        json!({ "cwd": "" }),
-    )
-    .await;
+    let bad_open = post_json(&client, format!("{base}/v1/sessions"), json!({ "cwd": "" })).await;
     assert_eq!(bad_open.status(), 400);
 
     let rel_open = post_json(
@@ -542,7 +549,10 @@ async fn phase0_http_sse_approval_tool_move_head_and_reconnect_e2e() {
         got_png.headers()["content-security-policy"],
         "default-src 'none'; sandbox"
     );
-    assert_eq!(got_png.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
+    assert_eq!(
+        got_png.bytes().await.unwrap().as_ref(),
+        png_bytes.as_slice()
+    );
 
     for (mime, payload) in [
         ("text/html", "<html><script>alert(1)</script></html>"),
@@ -737,11 +747,13 @@ async fn phase0_http_sse_approval_tool_move_head_and_reconnect_e2e() {
     assert_eq!(done_snap["approvals"], json!([]));
     let nodes = done_snap["nodes"].as_array().unwrap();
     assert_eq!(nodes[0]["blobs"][0]["content_hash"], json!(png_hash));
-    assert!(nodes.last().unwrap()["body"].as_str().unwrap().contains("finished: wrote 9 bytes"));
-    let user_node_id = nodes
-        .iter()
-        .find(|n| n["kind"] == json!("user"))
-        .unwrap()["id"]
+    assert!(
+        nodes.last().unwrap()["body"]
+            .as_str()
+            .unwrap()
+            .contains("finished: wrote 9 bytes")
+    );
+    let user_node_id = nodes.iter().find(|n| n["kind"] == json!("user")).unwrap()["id"]
         .as_i64()
         .unwrap();
     let assistant_node_id = done_snap["head"].as_i64().unwrap();
@@ -888,11 +900,17 @@ async fn phase0_http_sse_approval_tool_move_head_and_reconnect_e2e() {
     let replayed_seqs: Vec<u64> = seen2.iter().filter_map(|r| r.env.seq).collect();
     for rec in seen2.iter().filter(|r| r.env.seq.is_some()) {
         let seq = rec.env.seq.unwrap();
-        assert!(seq > resume_seq, "received stale event {seq} <= {resume_seq}");
+        assert!(
+            seq > resume_seq,
+            "received stale event {seq} <= {resume_seq}"
+        );
         assert_eq!(rec.id.as_deref(), Some(seq.to_string().as_str()));
     }
     for pair in replayed_seqs.windows(2) {
-        assert!(pair[0] < pair[1], "non-monotonic or duplicate seq: {pair:?}");
+        assert!(
+            pair[0] < pair[1],
+            "non-monotonic or duplicate seq: {pair:?}"
+        );
     }
     assert_eq!(replayed_seqs.len(), expected_tail.len() + 2);
     assert_eq!(

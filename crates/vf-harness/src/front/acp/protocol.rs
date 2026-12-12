@@ -10,6 +10,7 @@ use vf_harness_proto::tree::{ExecStatus, Node, NodeKind, SessionAddr};
 
 use super::transport::{INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, SERVER_ERROR, rpc_error};
 use crate::kernel::KernelError;
+use crate::kernel::model::Usage;
 
 pub(super) fn config_options(model: Option<&str>) -> Vec<Value> {
     model
@@ -329,10 +330,7 @@ impl Turn {
                 NodeKind::ToolCall => {
                     self.text.clear();
                     self.reasoning.clear();
-                    self.open.insert(node.id);
-                    let mut call = tool_call(node.id, meta_text(node, "tool"), &call_args(node));
-                    call["sessionUpdate"] = json!("tool_call");
-                    vec![update(s, call)]
+                    self.start_call(node.id, meta_text(node, "tool"), &call_args(node))
                 }
                 NodeKind::ToolResult | NodeKind::SkippedToolResult => {
                     if let Some(call) = node.call_node_id {
@@ -342,11 +340,18 @@ impl Turn {
                 }
                 _ => Vec::new(),
             },
+            // A forwarded child approval arrives without the child's tool call node.
+            ServerEvent::ApprovalRequested {
+                approval,
+                tool,
+                args,
+                ..
+            } => self.start_call(approval.call_node_id, tool, args),
             ServerEvent::ToolCallUpdated {
                 call_node_id,
                 status,
                 ..
-            } => match exec_status(*status) {
+            } if self.open.contains(call_node_id) => match exec_status(*status) {
                 Some(acp) => {
                     let output = match status {
                         ExecStatus::Intent => None,
@@ -368,22 +373,17 @@ impl Turn {
                 cache_write_tokens,
                 ..
             } => {
-                let counts = [
-                    *input_tokens,
-                    *output_tokens,
-                    *cache_read_tokens,
-                    *cache_write_tokens,
-                ];
-                if counts.iter().any(Option::is_some) {
-                    let total = self.usage.get_or_insert([0; 4]);
-                    for (sum, count) in total.iter_mut().zip(counts) {
-                        *sum = sum.saturating_add(count.unwrap_or(0));
-                    }
-                }
+                self.add_usage(Usage {
+                    input: *input_tokens,
+                    output: *output_tokens,
+                    cache_read: *cache_read_tokens,
+                    cache_write: *cache_write_tokens,
+                    reasoning: None,
+                });
                 self.used = Some(*used);
                 match size {
                     Some(size) => vec![update(
-                        s,
+                        &self.session,
                         json!({ "sessionUpdate": "usage_update", "used": used, "size": size }),
                     )],
                     None => Vec::new(),
@@ -394,6 +394,31 @@ impl Turn {
                 Vec::new()
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn start_call(&mut self, call_node_id: i64, tool: &str, args: &Value) -> Vec<Value> {
+        if !self.open.insert(call_node_id) {
+            return Vec::new();
+        }
+        let mut call = tool_call(call_node_id, tool, args);
+        call["sessionUpdate"] = json!("tool_call");
+        vec![update(&self.session, call)]
+    }
+
+    /// Add generation counts without changing the branch's context usage.
+    pub(super) fn add_usage(&mut self, usage: Usage) {
+        let counts = [
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write,
+        ];
+        if counts.iter().any(Option::is_some) {
+            let total = self.usage.get_or_insert([0; 4]);
+            for (sum, count) in total.iter_mut().zip(counts) {
+                *sum = sum.saturating_add(count.unwrap_or(0));
+            }
         }
     }
 

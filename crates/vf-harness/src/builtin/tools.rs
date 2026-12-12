@@ -11,9 +11,9 @@ use vf_harness_proto::tree::ExecClass;
 
 use crate::ext::{BoxFuture, Tool, ToolCtx, ToolOutput, ToolSpec};
 use crate::sandbox::{
-    DenialEvidence, FailureKind, FileAccess, SandboxBackend, SandboxError, SandboxKind,
-    SandboxMode, SandboxPolicy, ToolSandbox, default_backend, resolve_existing_or_lexical,
-    with_default_denials, writable_roots,
+    DenialEvidence, FailureKind, FileAccess, PROVIDER_RUNNER_FAILURE_CODE, SandboxBackend,
+    SandboxError, SandboxKind, SandboxMode, SandboxPolicy, ToolSandbox, default_backend,
+    prepare_command, resolve_existing_or_lexical, with_default_denials, writable_roots,
 };
 
 /// Environment variables that carry harness credentials. `bash` never passes them on.
@@ -105,13 +105,22 @@ struct Finished {
 async fn finish(
     child: &mut tokio::process::Child,
     stdout_limit: usize,
+    provider_group: Option<&mut ProcessGroup>,
 ) -> std::io::Result<Finished> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let wait = async {
+        let status = child.wait().await?;
+        // Release the reaped runner's group ID even while its pipes are still draining.
+        if let Some(group) = provider_group {
+            group.0 = None;
+        }
+        Ok::<_, std::io::Error>(status)
+    };
     let (stdout, stderr, status) = tokio::join!(
         drain(stdout, stdout_limit),
         drain(stderr, STREAM_LIMIT),
-        child.wait()
+        wait,
     );
     Ok(Finished {
         status: status?,
@@ -126,6 +135,14 @@ pub fn core_tools() -> Vec<Arc<dyn Tool>> {
 
 /// Registers core tools with an optional policy supplied by trusted host configuration.
 pub fn core_tools_with_sandbox_policy(policy: Option<SandboxPolicy>) -> Vec<Arc<dyn Tool>> {
+    core_tools_with_sandbox_backend(policy, Arc::from(default_backend()))
+}
+
+/// Registers core tools with a shell backend selected by trusted host configuration.
+pub fn core_tools_with_sandbox_backend(
+    policy: Option<SandboxPolicy>,
+    backend: Arc<dyn SandboxBackend>,
+) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(Read(
             spec(
@@ -177,7 +194,7 @@ pub fn core_tools_with_sandbox_policy(policy: Option<SandboxPolicy>) -> Vec<Arc<
                     "required": ["command"]
                 }),
             ),
-            backend: default_backend(),
+            backend,
             policy,
         }),
     ]
@@ -281,11 +298,15 @@ fn sandbox_failure(
 }
 
 fn policy_error(err: SandboxError) -> ToolOutput {
+    backend_policy_error(default_backend().kind(), err)
+}
+
+fn backend_policy_error(kind: SandboxKind, err: SandboxError) -> ToolOutput {
     let error = err.failure_kind();
-    let backend = if error == FailureKind::Unavailable {
+    let backend = if !kind.is_provider() && error == FailureKind::Unavailable {
         SandboxKind::Unavailable
     } else {
-        default_backend().kind()
+        kind
     };
     sandbox_failure(backend, error, err.to_string())
 }
@@ -588,7 +609,7 @@ async fn confined_file(
         Ok::<(), std::io::Error>(())
     };
     // One byte over the limit is enough to tell an oversized file apart.
-    let (sent, output) = tokio::join!(send, finish(&mut child, FILE_LIMIT + 1));
+    let (sent, output) = tokio::join!(send, finish(&mut child, FILE_LIMIT + 1, None));
     let output =
         output.map_err(|err| runner_failure(format!("wait for confined file tool: {err}")))?;
     if !output.status.success() {
@@ -611,11 +632,11 @@ async fn confined_file(
 
 struct BashTool {
     spec: ToolSpec,
-    backend: Box<dyn SandboxBackend>,
+    backend: Arc<dyn SandboxBackend>,
     policy: Option<SandboxPolicy>,
 }
 
-/// Process group of one `bash` call, killed with `SIGKILL` on drop.
+/// Kills the command's process group on drop while a group ID is set.
 struct ProcessGroup(Option<u32>);
 
 #[cfg(unix)]
@@ -637,6 +658,64 @@ impl Drop for ProcessGroup {
     }
 }
 
+/// Collects a launched sandbox command under the core output and time limits.
+pub(crate) async fn collect_command(
+    mut child: tokio::process::Child,
+    timeout_ms: Option<u64>,
+    kind: SandboxKind,
+    policy: SandboxPolicy,
+) -> ToolOutput {
+    // Native commands keep group cleanup for background children. Provider runners reap their
+    // own helpers, so Core releases their group ID as soon as it reaps the runner.
+    let mut group = ProcessGroup(child.id());
+    let provider_group = kind.is_provider().then_some(&mut group);
+    let output = finish(&mut child, STREAM_LIMIT, provider_group);
+    let waited = match timeout_ms {
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), output).await {
+            Ok(waited) => waited,
+            Err(_) => return ToolOutput::error(format!("timed out after {ms} ms")),
+        },
+        None => output.await,
+    };
+    match waited {
+        Ok(output) => {
+            let mut text = output.stdout.text();
+            let stderr = output.stderr.text();
+            if !stderr.is_empty() {
+                text.push_str("\n[stderr]\n");
+                text.push_str(&stderr);
+            }
+            let exit_code = output.status.code();
+            let provider_failed = kind.is_provider()
+                && exit_code.is_none_or(|code| code == PROVIDER_RUNNER_FAILURE_CODE);
+            let seatbelt_failed = !output.status.success()
+                && policy.mode != SandboxMode::DangerFullAccess
+                && kind == SandboxKind::Seatbelt
+                && stderr.starts_with("sandbox-exec:");
+            if provider_failed || seatbelt_failed {
+                let reason = stderr.lines().next().unwrap_or("sandbox runner exited");
+                return sandbox_failure(kind, FailureKind::RunnerCrashed, reason);
+            }
+            let sandbox = DenialEvidence::classify(kind, policy.mode, exit_code, &stderr)
+                .map(|evidence| ToolSandbox::Denied {
+                    policy,
+                    evidence,
+                    access: None,
+                })
+                .map(Box::new);
+            let code = exit_code.map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            text.push_str(&format!("\n[exit {code}]"));
+            ToolOutput {
+                content: text,
+                is_error: !output.status.success(),
+                file_path: None,
+                sandbox,
+            }
+        }
+        Err(err) => sandbox_failure(kind, FailureKind::RunnerCrashed, format!("wait: {err}")),
+    }
+}
+
 impl Tool for BashTool {
     fn spec(&self) -> &ToolSpec {
         &self.spec
@@ -648,30 +727,30 @@ impl Tool for BashTool {
                 Ok(command) => command,
                 Err(out) => return out,
             };
+            let kind = self.backend.kind();
             let policy = match effective_policy(self.policy.as_ref(), ctx) {
                 Ok(policy) => policy,
-                Err(err) => return policy_error(err),
+                Err(err) => return backend_policy_error(kind, err),
             };
             let args_for_shell = ["-c".into(), command.into()];
-            let mut cmd = match self
-                .backend
-                .prepare(
-                    Path::new("/bin/sh"),
-                    &args_for_shell,
-                    &ctx.workspace,
-                    &CREDENTIAL_ENV,
-                    &policy,
-                )
-                .and_then(|prepared| prepared.into_command())
+            let mut cmd = match prepare_command(
+                self.backend.as_ref(),
+                Path::new("/bin/sh"),
+                &args_for_shell,
+                &ctx.workspace,
+                &CREDENTIAL_ENV,
+                &policy,
+            )
+            .and_then(|prepared| prepared.into_command())
             {
                 Ok(cmd) => cmd,
-                Err(err) => return policy_error(err),
+                Err(err) => return backend_policy_error(kind, err),
             };
-            let mut child = match cmd.spawn() {
+            let child = match cmd.spawn() {
                 Ok(child) => child,
-                Err(err) if policy.mode != SandboxMode::DangerFullAccess => {
+                Err(err) if kind.is_provider() || policy.mode != SandboxMode::DangerFullAccess => {
                     return sandbox_failure(
-                        self.backend.kind(),
+                        kind,
                         FailureKind::RunnerCrashed,
                         format!("start confined shell: {err}"),
                     );
@@ -679,63 +758,8 @@ impl Tool for BashTool {
                 Err(err) => return ToolOutput::error(format!("spawn: {err}")),
             };
             drop(cmd);
-            // Kills the whole process group when the call ends, times out or is cancelled, so
-            // no background grandchild outlives the call.
-            let _group = ProcessGroup(child.id());
-            let waited = match args.get("timeout_ms").and_then(Value::as_u64) {
-                Some(ms) => {
-                    match tokio::time::timeout(
-                        Duration::from_millis(ms),
-                        finish(&mut child, STREAM_LIMIT),
-                    )
-                    .await
-                    {
-                        Ok(waited) => waited,
-                        Err(_) => return ToolOutput::error(format!("timed out after {ms} ms")),
-                    }
-                }
-                None => finish(&mut child, STREAM_LIMIT).await,
-            };
-            match waited {
-                Ok(output) => {
-                    let mut text = output.stdout.text();
-                    let stderr = output.stderr.text();
-                    if !stderr.is_empty() {
-                        text.push_str("\n[stderr]\n");
-                        text.push_str(&stderr);
-                    }
-                    let exit_code = output.status.code();
-                    let kind = self.backend.kind();
-                    if !output.status.success()
-                        && policy.mode != SandboxMode::DangerFullAccess
-                        && kind == SandboxKind::Seatbelt
-                        && stderr.starts_with("sandbox-exec:")
-                    {
-                        let reason = stderr.lines().next().unwrap_or_default();
-                        return sandbox_failure(kind, FailureKind::RunnerCrashed, reason);
-                    }
-                    let sandbox = DenialEvidence::classify(kind, policy.mode, exit_code, &stderr)
-                        .map(|evidence| ToolSandbox::Denied {
-                            policy,
-                            evidence,
-                            access: None,
-                        })
-                        .map(Box::new);
-                    let code = exit_code.map_or_else(|| "signal".to_owned(), |c| c.to_string());
-                    text.push_str(&format!("\n[exit {code}]"));
-                    ToolOutput {
-                        content: text,
-                        is_error: !output.status.success(),
-                        file_path: None,
-                        sandbox,
-                    }
-                }
-                Err(err) => sandbox_failure(
-                    self.backend.kind(),
-                    FailureKind::RunnerCrashed,
-                    format!("wait: {err}"),
-                ),
-            }
+            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+            collect_command(child, timeout_ms, kind, policy).await
         })
     }
 }
@@ -748,6 +772,29 @@ mod tests {
         match core_tools().into_iter().find(|t| t.spec().name == name) {
             Some(tool) => tool,
             None => panic!("missing tool {name}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finish_disarms_the_supplied_group_after_wait() {
+        for disarm in [true, false] {
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "printf output"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Observe only the guard's state. Its destructor sends a signal when armed.
+            let mut group = std::mem::ManuallyDrop::new(ProcessGroup(child.id()));
+            let original_group = group.0;
+            assert!(original_group.is_some());
+            let provider_group = disarm.then_some(&mut *group);
+            let output = finish(&mut child, STREAM_LIMIT, provider_group)
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout.text(), "output");
+            assert_eq!(group.0, if disarm { None } else { original_group });
         }
     }
 

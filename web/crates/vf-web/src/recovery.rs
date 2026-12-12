@@ -37,7 +37,9 @@ pub fn validate_static_recovery_assets(html: &str, css: &str) -> Result<(), Stri
         "href=\"/recovery/diagnostics.json\"",
     ] {
         if !html.contains(required_action) {
-            return Err(format!("recovery.html missing required control: {required_action}"));
+            return Err(format!(
+                "recovery.html missing required control: {required_action}"
+            ));
         }
     }
     for required_var in [
@@ -51,7 +53,9 @@ pub fn validate_static_recovery_assets(html: &str, css: &str) -> Result<(), Stri
         "--status-error:",
     ] {
         if !css.contains(required_var) {
-            return Err(format!("recovery-theme.css missing required token: {required_var}"));
+            return Err(format!(
+                "recovery-theme.css missing required token: {required_var}"
+            ));
         }
     }
     Ok(())
