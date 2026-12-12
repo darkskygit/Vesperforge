@@ -1172,60 +1172,6 @@ int vf_inkling2_load_tensor(VfInkling2Model* model, const char* name,
     }
 }
 
-int vf_inkling2_load_expert_nvfp4(VfInkling2Model* model, int32_t layer, int32_t projection,
-                                  const vf::inkling2::TensorView* weight_u8,
-                                  const vf::inkling2::TensorView* scales_u8,
-                                  const vf::inkling2::TensorView* amax_f32,
-                                  float outer_scale_denominator) {
-    if (!model || !weight_u8 || !scales_u8 || !amax_f32) return -1;
-    try {
-        vf::inkling2::load_expert_nvfp4(
-            model->inner, layer, projection, *weight_u8, *scales_u8, *amax_f32,
-            outer_scale_denominator);
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}
-
-int vf_inkling2_load_expert_mxfp8(VfInkling2Model* model, int32_t layer, int32_t projection,
-                                  const vf::inkling2::TensorView* weight_u8,
-                                  const vf::inkling2::TensorView* scales_u8) {
-    if (!model || !weight_u8 || !scales_u8) return -1;
-    try {
-        vf::inkling2::load_expert_mxfp8(model->inner, layer, projection, *weight_u8, *scales_u8);
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}
-
-int vf_inkling2_load_mtp_tensor(VfInkling2Model* model, const char* name,
-                                const vf::inkling2::TensorView* tensor) {
-    if (!model || !name || !tensor) return -1;
-    try {
-        vf::inkling2::load_mtp_tensor(model->inner, name, *tensor);
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}
-
-int vf_inkling2_finish_weights(VfInkling2Model* model) {
-    if (!model) return -1;
-    try {
-        model->inner.prepare_derived_weights();
-        model->inner.validate();
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}
-
-uint64_t vf_inkling2_model_weight_bytes(const VfInkling2Model* model) {
-    return model ? model->inner.weight_bytes() : 0;
-}
-
 VfInkling2Session* vf_inkling2_session_create(const VfInkling2Model* model) {
     if (!model) return nullptr;
     try {
@@ -1237,18 +1183,6 @@ VfInkling2Session* vf_inkling2_session_create(const VfInkling2Model* model) {
 
 void vf_inkling2_session_destroy(VfInkling2Session* session) {
     delete session;
-}
-
-void vf_inkling2_session_reset(VfInkling2Session* session) {
-    if (session) session->inner.reset();
-}
-
-int32_t vf_inkling2_session_position(const VfInkling2Session* session) {
-    return session ? session->inner.position() : 0;
-}
-
-uint64_t vf_inkling2_session_state_bytes(const VfInkling2Session* session) {
-    return session ? static_cast<uint64_t>(session->inner.state_bytes()) : 0;
 }
 
 uint64_t vf_inkling2_session_savepoint(VfInkling2Session* session) {
@@ -1280,112 +1214,12 @@ int vf_inkling2_session_commit(VfInkling2Session* session, uint64_t id) {
     }
 }
 
-int vf_inkling2_prefill_cohort(const VfInkling2Model* model,
-                               const VfInkling2PrefillLane* lanes,
-                               size_t lane_count,
-                               uint32_t plan,
-                               float* logits_out,
-                               size_t logits_cap) {
-    if (!model || !lanes || lane_count == 0 || !logits_out) return -1;
-    try {
-        std::vector<vf::inkling2::PrefillLane> vec;
-        vec.reserve(lane_count);
-        for (size_t i = 0; i < lane_count; ++i) {
-            if (!lanes[i].session || !lanes[i].tokens || lanes[i].token_count == 0) return -1;
-            vec.push_back({&lanes[i].session->inner,
-                           std::span<const int32_t>(lanes[i].tokens, lanes[i].token_count)});
-        }
-        auto logits = vf::inkling2::forward_prefill_cohort(model->inner, vec, plan, false);
-        auto cont = mlx::core::contiguous(logits);
-        mlx::core::eval(cont);
-        const size_t count = cont.size();
-        if (count > logits_cap) return -1;
-        std::memcpy(logits_out, cont.data<float>(), count * sizeof(float));
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}
-
 void vf_inkling2_set_prefill_remaining(const int32_t* remaining, size_t count) {
     if (!remaining || count == 0) {
         vf::inkling2::g_prefill_remaining_hint.clear();
         return;
     }
     vf::inkling2::g_prefill_remaining_hint.assign(remaining, remaining + count);
-}
-
-int vf_inkling2_decode_batch(const VfInkling2Model* model,
-                             VfInkling2Session* const* sessions,
-                             const int32_t* tokens,
-                             size_t width,
-                             uint32_t plan,
-                             float* logits_out,
-                             size_t logits_cap) {
-    if (!model || !sessions || !tokens || width == 0 || !logits_out) return -1;
-    try {
-        std::vector<vf::inkling2::Inkling2Session*> vec;
-        vec.reserve(width);
-        for (size_t i = 0; i < width; ++i) {
-            if (!sessions[i]) return -1;
-            vec.push_back(&sessions[i]->inner);
-        }
-        auto logits = vf::inkling2::forward_decode_batch(
-            model->inner, vec, std::span<const int32_t>(tokens, width), plan);
-        auto cont = mlx::core::contiguous(logits);
-        mlx::core::eval(cont);
-        const size_t count = cont.size();
-        if (count > logits_cap) return -1;
-        std::memcpy(logits_out, cont.data<float>(), count * sizeof(float));
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}
-
-int vf_inkling2_mtp_propose(const VfInkling2Model* model,
-                            const VfInkling2Session* session,
-                            int32_t anchor_id,
-                            uint32_t plan,
-                            int32_t* draft_tokens_out,
-                            size_t draft_cap) {
-    if (!model || !session || !draft_tokens_out) return -1;
-    try {
-        auto res = vf::inkling2::forward_mtp_propose(model->inner, session->inner, anchor_id, plan);
-        if (res.draft_tokens.size() > draft_cap) return -1;
-        std::memcpy(draft_tokens_out, res.draft_tokens.data(),
-                    res.draft_tokens.size() * sizeof(int32_t));
-        return static_cast<int>(res.draft_tokens.size());
-    } catch (...) {
-        return -1;
-    }
-}
-
-int vf_inkling2_mtp_verify(const VfInkling2Model* model,
-                           VfInkling2Session* session,
-                           const int32_t* tokens,
-                           size_t token_count,
-                           uint32_t plan,
-                           const uint32_t* stop_ids,
-                           size_t stop_count,
-                           VfInkling2VerifyOut* out) {
-    if (!model || !session || !tokens || token_count < 2 || !out) return -1;
-    try {
-        auto res = vf::inkling2::forward_mtp_verify(
-            model->inner, session->inner,
-            std::span<const int32_t>(tokens, token_count), plan,
-            std::span<const uint32_t>(stop_ids, stop_count));
-        if (res.emitted.size() > 16) return -1;
-        std::memset(out, 0, sizeof(*out));
-        for (size_t i = 0; i < res.emitted.size(); ++i) {
-            out->emitted[i] = res.emitted[i];
-        }
-        out->accepted_drafts = res.accepted_drafts;
-        out->kept_inputs = res.kept_inputs;
-        return 0;
-    } catch (...) {
-        return -1;
-    }
 }
 
 }  // extern "C"

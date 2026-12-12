@@ -949,10 +949,6 @@ struct CFRef {
 
 }  // namespace
 
-extern "C" int vf_upscale_noop_probe(char* /*error*/, size_t /*capacity*/) noexcept {
-    return 0;
-}
-
 extern "C" VfUpscaler* vf_upscaler_new(const VfUpscaleDesc* desc, const VfTensor* tensors, size_t count, char* error,
                                        size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfUpscaler* {

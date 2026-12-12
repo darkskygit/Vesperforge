@@ -136,8 +136,6 @@ typedef void (*VfYield)(void* user);
 // Host element types for frame transfers.
 enum { VF_HOST_U8 = 0, VF_HOST_F16 = 1, VF_HOST_F32 = 2 };
 
-int vf_upscale_noop_probe(char* error, size_t capacity) noexcept;
-
 VfUpscaler* vf_upscaler_new(const VfUpscaleDesc* desc, const VfTensor* tensors, size_t count, char* error,
                             size_t capacity) noexcept;
 void vf_upscaler_free(VfUpscaler* model) noexcept;

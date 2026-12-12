@@ -77,76 +77,18 @@ extern "C" {
 struct VfInkling2Model;
 struct VfInkling2Session;
 
-struct VfInkling2PrefillLane {
-    VfInkling2Session* session;
-    const int32_t* tokens;
-    size_t token_count;
-};
-
-struct VfInkling2VerifyOut {
-    int32_t emitted[16];
-    int32_t accepted_drafts;
-    int32_t kept_inputs;
-};
-
 VfInkling2Model* vf_inkling2_model_create(const vf::inkling2::NativeConfig* cfg);
 void vf_inkling2_model_destroy(VfInkling2Model* model);
 
 int vf_inkling2_load_tensor(VfInkling2Model* model, const char* name,
                             const vf::inkling2::TensorView* tensor);
-int vf_inkling2_load_expert_nvfp4(VfInkling2Model* model, int32_t layer, int32_t projection,
-                                  const vf::inkling2::TensorView* weight_u8,
-                                  const vf::inkling2::TensorView* scales_u8,
-                                  const vf::inkling2::TensorView* amax_f32,
-                                  float outer_scale_denominator);
-int vf_inkling2_load_expert_mxfp8(VfInkling2Model* model, int32_t layer, int32_t projection,
-                                  const vf::inkling2::TensorView* weight_u8,
-                                  const vf::inkling2::TensorView* scales_u8);
-int vf_inkling2_load_mtp_tensor(VfInkling2Model* model, const char* name,
-                                const vf::inkling2::TensorView* tensor);
-int vf_inkling2_finish_weights(VfInkling2Model* model);
-uint64_t vf_inkling2_model_weight_bytes(const VfInkling2Model* model);
 
 VfInkling2Session* vf_inkling2_session_create(const VfInkling2Model* model);
 void vf_inkling2_session_destroy(VfInkling2Session* session);
-void vf_inkling2_session_reset(VfInkling2Session* session);
-int32_t vf_inkling2_session_position(const VfInkling2Session* session);
-uint64_t vf_inkling2_session_state_bytes(const VfInkling2Session* session);
 uint64_t vf_inkling2_session_savepoint(VfInkling2Session* session);
 int vf_inkling2_session_rollback(VfInkling2Session* session, uint64_t id);
 int vf_inkling2_session_commit(VfInkling2Session* session, uint64_t id);
 
-int vf_inkling2_prefill_cohort(const VfInkling2Model* model,
-                               const VfInkling2PrefillLane* lanes,
-                               size_t lane_count,
-                               uint32_t plan,
-                               float* logits_out,
-                               size_t logits_cap);
-
 void vf_inkling2_set_prefill_remaining(const int32_t* remaining, size_t count);
-
-int vf_inkling2_decode_batch(const VfInkling2Model* model,
-                             VfInkling2Session* const* sessions,
-                             const int32_t* tokens,
-                             size_t width,
-                             uint32_t plan,
-                             float* logits_out,
-                             size_t logits_cap);
-
-int vf_inkling2_mtp_propose(const VfInkling2Model* model,
-                            const VfInkling2Session* session,
-                            int32_t anchor_id,
-                            uint32_t plan,
-                            int32_t* draft_tokens_out,
-                            size_t draft_cap);
-
-int vf_inkling2_mtp_verify(const VfInkling2Model* model,
-                           VfInkling2Session* session,
-                           const int32_t* tokens,
-                           size_t token_count,
-                           uint32_t plan,
-                           const uint32_t* stop_ids,
-                           size_t stop_count,
-                           VfInkling2VerifyOut* out);
 
 }  // extern "C"

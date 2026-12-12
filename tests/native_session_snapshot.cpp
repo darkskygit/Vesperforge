@@ -166,9 +166,9 @@ Trace run(const Graph& g, void* session, int start, int anchor, Snapshot* snapsh
         const int count = std::min(g.chunk, n - first);
         const bool last = first + count == n;
         const auto pos = positions(first, count);
-        check(vf_text_forward(session, g.prompt.data() + first, pos.data(), count, nullptr, 0,
-                              last ? logits.data() : nullptr, g.vocab, last ? &token : nullptr,
-                              error, sizeof error), g.name + " prefill");
+        check(vf_text_forward_p(session, g.prompt.data() + first, pos.data(), count, nullptr, 0,
+                                last ? logits.data() : nullptr, g.vocab, last ? &token : nullptr,
+                                vf::precision::exact, 0, nullptr, error, sizeof error), g.name + " prefill");
     }
     trace.logits.push_back(logits);
     trace.tokens.push_back(token);
@@ -252,8 +252,9 @@ void test(const Graph& g, const Graph* other) {
 
             check(restore_paged(paged, snapshot, false), label + " failed-read import");
             const auto pos = positions(anchor, 1);
-            const int status = vf_text_forward(paged, g.prompt.data() + anchor, pos.data(), 1, nullptr, 0,
-                                               nullptr, g.vocab, nullptr, error, sizeof error);
+            const int status = vf_text_forward_p(paged, g.prompt.data() + anchor, pos.data(), 1, nullptr, 0,
+                                                 nullptr, g.vocab, nullptr, vf::precision::exact, 0, nullptr,
+                                                 error, sizeof error);
             require(status == -3 && std::string_view(error) == "QSA cold cell read failed",
                     label + ": a failed cold read did not reach the caller");
             check(vf_text_session_reset(paged, error, sizeof error), label + " reset after failed read");
@@ -388,8 +389,8 @@ struct Qwen27 {
 uint32_t text_decode(void* session, uint32_t token, int position, std::vector<float>& logits) {
     uint32_t next = 0;
     const auto pos = positions(position, 1);
-    check(vf_text_decode(session, &token, pos.data(), 1, nullptr, 0, logits.data(), logits.size(), &next,
-                         error, sizeof error), "decode");
+    check(vf_text_decode_p(session, &token, pos.data(), 1, nullptr, 0, logits.data(), logits.size(), &next,
+                           vf::precision::exact, nullptr, error, sizeof error), "decode");
     return next;
 }
 
@@ -434,7 +435,8 @@ void* glm_model() {
 
 uint32_t glm_decode(void* session, uint32_t token, int, std::vector<float>& logits) {
     uint32_t next = 0;
-    check(vf_glm_decode(session, token, logits.data(), logits.size(), &next, 0, 1, error, sizeof error),
+    check(vf_glm_decode_p(session, token, logits.data(), logits.size(), &next, 0, 1,
+                          vf::precision::exact, nullptr, error, sizeof error),
           "GLM decode");
     return next;
 }

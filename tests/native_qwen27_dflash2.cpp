@@ -986,8 +986,10 @@ void sampled_session_coupling_case() {
         uint32_t token = 0;
         vf_text_sampled_readout(&sample, nullptr, 0);
         const int rc = decode
-            ? vf_text_decode(&session, &input, positions, 1, nullptr, 0, nullptr, vocab, &token, error, sizeof(error))
-            : vf_text_forward(&session, &input, positions, 1, nullptr, 0, nullptr, vocab, &token, error, sizeof(error));
+            ? vf_text_decode_p(&session, &input, positions, 1, nullptr, 0, nullptr, vocab, &token,
+                               vf::precision::exact, nullptr, error, sizeof(error))
+            : vf_text_forward_p(&session, &input, positions, 1, nullptr, 0, nullptr, vocab, &token,
+                                vf::precision::exact, 0, nullptr, error, sizeof(error));
         vf_text_sampled_readout(nullptr, nullptr, 0);
         require(rc == 0, error);
         return token;

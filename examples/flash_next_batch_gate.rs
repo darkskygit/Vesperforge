@@ -2,11 +2,10 @@ use std::{env, fs, io, os::unix::fs::FileTypeExt, process::ExitCode, time::Insta
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vesperforge::text::TextModel;
+use vesperforge::{bench_memory::Memory, text::TextModel};
 
 unsafe extern "C" {
     fn vf_bench_set_cache_limit(bytes: u64) -> bool;
-    fn vf_bench_memory(out: *mut u64);
     fn vf_flash_batch_counts(out: *mut u64);
 }
 
@@ -20,12 +19,6 @@ struct Workload {
 fn counters() -> [u64; 15] {
     let mut values = [0; 15];
     unsafe { vf_flash_batch_counts(values.as_mut_ptr()) };
-    values
-}
-
-fn memory() -> [u64; 16] {
-    let mut values = [0; 16];
-    unsafe { vf_bench_memory(values.as_mut_ptr()) };
     values
 }
 
@@ -151,7 +144,7 @@ fn run() -> Result<Value, &'static str> {
         return Err("cache_limit");
     }
     let model = TextModel::load(path).map_err(|_| "model_load")?;
-    let baseline_memory = memory();
+    let baseline_memory = Memory::sample();
     let mut controls = Vec::with_capacity(data.prompts.len());
     let mut single = Vec::with_capacity(data.prompts.len());
     for lane in 0..data.prompts.len() {
@@ -172,7 +165,7 @@ fn run() -> Result<Value, &'static str> {
         result.stats["comparisons"] = json!(compare(&result, &controls));
         batch.push(result.stats);
     }
-    let peak = memory();
+    let peak = Memory::sample();
     Ok(json!({
         "status": "complete",
         "steps": data.steps,
@@ -180,10 +173,10 @@ fn run() -> Result<Value, &'static str> {
         "single": single,
         "batch": batch,
         "one_model_process": true,
-        "physical_peak_bytes": peak[3],
-        "mlx_peak_bytes": peak[6],
-        "swap_used_before_bytes": baseline_memory[13],
-        "swap_used_after_bytes": peak[13],
+        "physical_peak_bytes": peak.footprint_peak_bytes,
+        "mlx_peak_bytes": peak.mlx_peak_bytes,
+        "swap_used_before_bytes": baseline_memory.system_swap_used_bytes,
+        "swap_used_after_bytes": peak.system_swap_used_bytes,
     }))
 }
 

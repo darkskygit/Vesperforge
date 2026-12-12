@@ -7,8 +7,6 @@
 
 #include <mlx/compile.h>
 
-#if __has_include("image_text_encoder.hpp") && __has_include("image_vae_qwen16.hpp")
-#define VF_ANIMA_HAS_SHARED_STAGES 1
 #include "h3_image.hpp"
 #include "image_text_encoder.hpp"
 #include "image_vae_qwen16.hpp"
@@ -16,9 +14,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
-#else
-#define VF_ANIMA_HAS_SHARED_STAGES 0
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -764,7 +759,6 @@ std::string canonicalize_lora_target(std::string_view raw_target) {
     return {};
 }
 
-#if VF_ANIMA_HAS_SHARED_STAGES
 template <class T>
 using CFObject = std::unique_ptr<std::remove_pointer_t<T>, decltype(&CFRelease)>;
 
@@ -846,7 +840,6 @@ Array load_initial_noise(const char* noise_path, uint64_t seed, int c, int lat_h
     }
     return Array(buf.data(), expected, mx::float32);
 }
-#endif
 
 void write_error(char* error, size_t capacity, const char* msg) {
     if (error && capacity > 0) {
@@ -854,7 +847,6 @@ void write_error(char* error, size_t capacity, const char* msg) {
     }
 }
 
-#if VF_ANIMA_HAS_SHARED_STAGES
 vf::image_text::Qwen3TextConfig load_qwen3_text_config(const std::filesystem::path& path) {
     vf::image_text::Qwen3TextConfig qcfg{};
     qcfg.apply_final_norm = true;
@@ -1359,7 +1351,6 @@ private:
     std::unordered_map<std::string, Array> stage_dump_;
     std::vector<uint8_t> rgb8_host_;
 };
-#endif
 
 } // namespace
 
@@ -2042,13 +2033,6 @@ Array er_sde3_step(const Array& x, const Array& d0,
 extern "C" int vf_anima_run_new(const VfAnimaRequest* req, void** out_run,
                                 char* error, size_t error_cap) noexcept {
     using namespace vf::anima;
-#if !VF_ANIMA_HAS_SHARED_STAGES
-    (void)req;
-    if (out_run) *out_run = nullptr;
-    write_error(error, error_cap,
-                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
-    return -1;
-#else
     if (out_run) *out_run = nullptr;
     try {
         if (!req || !out_run) {
@@ -2122,19 +2106,11 @@ extern "C" int vf_anima_run_new(const VfAnimaRequest* req, void** out_run,
         write_error(error, error_cap, "Unknown non-standard exception creating Anima run");
         return -1;
     }
-#endif
 }
 
 extern "C" int vf_anima_run_step(void* run, VfAnimaRunStep* out_step,
                                  char* error, size_t error_cap) noexcept {
     using namespace vf::anima;
-#if !VF_ANIMA_HAS_SHARED_STAGES
-    (void)run;
-    (void)out_step;
-    write_error(error, error_cap,
-                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
-    return -1;
-#else
     try {
         if (!run) {
             write_error(error, error_cap, "Null Anima run handle");
@@ -2153,21 +2129,11 @@ extern "C" int vf_anima_run_step(void* run, VfAnimaRunStep* out_step,
         write_error(error, error_cap, "Unknown non-standard exception stepping Anima run");
         return -1;
     }
-#endif
 }
 
 extern "C" uint8_t* vf_anima_run_take_rgb8(void* run, uint32_t* out_width, uint32_t* out_height,
                                            size_t* out_len, char* error, size_t error_cap) noexcept {
     using namespace vf::anima;
-#if !VF_ANIMA_HAS_SHARED_STAGES
-    (void)run;
-    (void)out_width;
-    (void)out_height;
-    (void)out_len;
-    write_error(error, error_cap,
-                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
-    return nullptr;
-#else
     try {
         if (!run) {
             write_error(error, error_cap, "Null Anima run handle");
@@ -2192,7 +2158,6 @@ extern "C" uint8_t* vf_anima_run_take_rgb8(void* run, uint32_t* out_width, uint3
         write_error(error, error_cap, "Unknown non-standard exception reading Anima RGB8 frame");
         return nullptr;
     }
-#endif
 }
 
 extern "C" void vf_anima_free_u8_buf(uint8_t* ptr) noexcept {
@@ -2202,13 +2167,6 @@ extern "C" void vf_anima_free_u8_buf(uint8_t* ptr) noexcept {
 extern "C" int vf_anima_run_write_png(void* run, const char* output_path,
                                       char* error, size_t error_cap) noexcept {
     using namespace vf::anima;
-#if !VF_ANIMA_HAS_SHARED_STAGES
-    (void)run;
-    (void)output_path;
-    write_error(error, error_cap,
-                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
-    return -1;
-#else
     try {
         if (!run || !output_path || output_path[0] == '\0') {
             write_error(error, error_cap, "Null Anima run handle or empty output path");
@@ -2223,19 +2181,11 @@ extern "C" int vf_anima_run_write_png(void* run, const char* output_path,
         write_error(error, error_cap, "Unknown non-standard exception writing Anima PNG");
         return -1;
     }
-#endif
 }
 
 extern "C" int vf_anima_run_receipt(const void* run, VfAnimaReceipt* out_receipt,
                                     char* error, size_t error_cap) noexcept {
     using namespace vf::anima;
-#if !VF_ANIMA_HAS_SHARED_STAGES
-    (void)run;
-    (void)out_receipt;
-    write_error(error, error_cap,
-                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
-    return -1;
-#else
     try {
         if (!run || !out_receipt) {
             write_error(error, error_cap, "Null Anima run handle or receipt pointer");
@@ -2250,27 +2200,15 @@ extern "C" int vf_anima_run_receipt(const void* run, VfAnimaReceipt* out_receipt
         write_error(error, error_cap, "Unknown non-standard exception reading Anima receipt");
         return -1;
     }
-#endif
 }
 
 extern "C" void vf_anima_run_free(void* run) noexcept {
-#if VF_ANIMA_HAS_SHARED_STAGES
     delete static_cast<vf::anima::AnimaRun*>(run);
-#else
-    (void)run;
-#endif
 }
 
 extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
                                  char* error, size_t error_cap) noexcept {
     using namespace vf::anima;
-#if !VF_ANIMA_HAS_SHARED_STAGES
-    (void)req_ptr;
-    (void)receipt_ptr;
-    write_error(error, error_cap,
-                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
-    return -1;
-#else
     if (!req_ptr || !receipt_ptr) {
         write_error(error, error_cap, "Null request or receipt pointer");
         return -1;
@@ -2302,5 +2240,4 @@ extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
         return -1;
     }
     return 0;
-#endif
 }

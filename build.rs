@@ -76,12 +76,10 @@ fn main() {
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../lib");
 
-    // These entry points remain available to callers of the legacy C ABI.
+    // Keep native C entry points in the binaries that expose them.
     for (binary, symbol) in [
-        ("vesperforge", "_vf_glm_wired_limits"),
         ("vesperforge", "_vf_vision_encode"),
         ("vesperforge", "_vf_gguf_load_tensor"),
-        ("vesperforge-bench", "_vf_bench_memory"),
         ("vesperforge-check", "_vf_vision_encode"),
         ("vesperforge-lossy-gate", "_vf_text_session_set_preserve_dflash_on_savepoint"),
         ("vesperforge-lossy-gate", "_vf_text_session_qwen27_dflash2_dual_block"),
@@ -94,14 +92,13 @@ fn main() {
     }
     for binary in ["vesperforge", "vesperforge-bench", "vesperforge-check", "vesperforge-quality"] {
         for symbol in [
-            "_vf_text_decode",
+            "_vf_text_decode_p",
             "_vf_nax_verify_qmv_counts",
             "_vf_nax_verify_sdpa_counts",
             "_vf_text_model_has_nax_verify",
             "_vf_text_model_has_nax_sdpa",
-            "_vf_text_forward",
+            "_vf_text_forward_p",
             "_vf_text_session_new",
-            "_vf_glm_set_mmap_embedding",
             "_vf_text_wired_exchange",
             "_vf_text_wired_limit",
             "_vf_ernie55_model_new",
@@ -112,10 +109,6 @@ fn main() {
             "_vf_ernie55_dspark_step",
             "_vf_ernie55_dspark_stats",
             "_vf_inkling2_model_new",
-            "_vf_inkling2_load_tensor",
-            "_vf_inkling2_load_expert_nvfp4",
-            "_vf_inkling2_load_expert_mxfp8",
-            "_vf_inkling2_load_mtp_tensor",
             "_vf_inkling2_text_load_tensor",
             "_vf_inkling2_text_load_expert_nvfp4",
             "_vf_inkling2_text_load_expert_mxfp8",
@@ -135,7 +128,6 @@ fn main() {
             "_vf_dsv41_model_new",
             "_vf_dsv41_set_dspark",
             "_vf_dsv41_cohort_prefill_p",
-            "_vf_dsv41_verify_step",
             "_vf_dsv41_copy_step",
             "_vf_dsv41_copy_batch_step",
             "_vf_dsv41_copy_ready",

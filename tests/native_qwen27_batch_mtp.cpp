@@ -249,8 +249,8 @@ struct Run {
             }
             const auto pos = positions(0, length);
             uint32_t token = 0, draft = 0;
-            check(vf_text_forward(&session, prompt.data(), pos.data(), prompt.size(), nullptr, 0,
-                                  nullptr, vocab, &token, error, sizeof error));
+            check(vf_text_forward_p(&session, prompt.data(), pos.data(), prompt.size(), nullptr, 0,
+                                    nullptr, vocab, &token, vf::precision::exact, 0, nullptr, error, sizeof error));
             if (use_mtp) {
                 check(vf_text_mtp_draft(&session, token, &draft, error, sizeof error));
             }
@@ -411,10 +411,10 @@ void check_nonfinite_batch(vf::Model& model) {
             const auto pos = positions(lane.position + got.count, 1);
             std::vector<float> actual_logits(vocab), expected_logits(vocab);
             uint32_t actual_token = 0, expected_token = 0;
-            check(vf_text_forward(&observed, &input, pos.data(), 1, nullptr, 0,
-                                  actual_logits.data(), vocab, &actual_token, error, sizeof error));
-            check(vf_text_forward(&reference, &input, pos.data(), 1, nullptr, 0,
-                                  expected_logits.data(), vocab, &expected_token, error, sizeof error));
+            check(vf_text_forward_p(&observed, &input, pos.data(), 1, nullptr, 0, actual_logits.data(),
+                                    vocab, &actual_token, vf::precision::exact, 0, nullptr, error, sizeof error));
+            check(vf_text_forward_p(&reference, &input, pos.data(), 1, nullptr, 0, expected_logits.data(),
+                                    vocab, &expected_token, vf::precision::exact, 0, nullptr, error, sizeof error));
             require(actual_token == expected_token &&
                     std::memcmp(actual_logits.data(), expected_logits.data(), vocab * sizeof(float)) == 0,
                     label + " resumed logits");
@@ -537,8 +537,8 @@ int parity(const vf::Model& model, int width, bool pre_norm) {
     for (int n = 0; n < width; ++n) {
         const auto decode = [](const vf::MtpLane& lane, uint32_t& next, std::vector<float>& logits) {
             const auto pos = positions(lane.position, 1);
-            check(vf_text_decode(lane.session, &lane.tok0, pos.data(), 1, nullptr, 0, logits.data(),
-                                 logits.size(), &next, error, sizeof error));
+            check(vf_text_decode_p(lane.session, &lane.tok0, pos.data(), 1, nullptr, 0, logits.data(),
+                                   logits.size(), &next, vf::precision::exact, nullptr, error, sizeof error));
         };
         uint32_t a{}, b{};
         std::vector<float> logits(vocab), reference(vocab);

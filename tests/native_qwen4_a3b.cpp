@@ -654,9 +654,9 @@ uint32_t prefill(void* session, const std::vector<uint32_t>& ids, std::vector<fl
         const size_t count = std::min<size_t>(1024, ids.size() - start);
         const auto pos = positions(static_cast<int>(start), static_cast<int>(count));
         const bool last = start + count == ids.size();
-        ok(vf_text_forward(session, ids.data() + start, pos.data(), count, nullptr, 0,
-                           last ? logits.data() : nullptr, logits.size(), last ? &seed : nullptr,
-                           error_buffer, sizeof(error_buffer)), "prefill");
+        ok(vf_text_forward_p(session, ids.data() + start, pos.data(), count, nullptr, 0,
+                             last ? logits.data() : nullptr, logits.size(), last ? &seed : nullptr,
+                             vf::precision::exact, 0, nullptr, error_buffer, sizeof(error_buffer)), "prefill");
     }
     return seed;
 }
@@ -664,8 +664,8 @@ uint32_t prefill(void* session, const std::vector<uint32_t>& ids, std::vector<fl
 uint32_t decode(void* session, uint32_t token, int position, std::vector<float>& logits) {
     uint32_t next = 0;
     const auto pos = positions(position, 1);
-    ok(vf_text_decode(session, &token, pos.data(), 1, nullptr, 0, logits.data(), logits.size(), &next,
-                      error_buffer, sizeof(error_buffer)), "decode");
+    ok(vf_text_decode_p(session, &token, pos.data(), 1, nullptr, 0, logits.data(), logits.size(), &next,
+                        vf::precision::exact, nullptr, error_buffer, sizeof(error_buffer)), "decode");
     return next;
 }
 
@@ -821,8 +821,9 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
         }
         std::vector<uint32_t> next(lanes.size());
         std::vector<float> margins(lanes.size());
-        ok(vf_flash_decode_batch(lanes.data(), lanes.size(), next.data(), margins.data(), error_buffer,
-                                 sizeof(error_buffer)), "batch decode");
+        ok(vf_flash_decode_batch_p(lanes.data(), lanes.size(), next.data(), margins.data(),
+                                   vf::precision::exact, nullptr, error_buffer, sizeof(error_buffer)),
+           "batch decode");
         for (size_t i = 0; i < active.size(); ++i) {
             const int lane = active[i];
             const uint32_t expect = decode(singles[lane], tokens[lane], at[lane], logits);

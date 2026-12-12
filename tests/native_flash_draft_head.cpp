@@ -351,8 +351,8 @@ std::vector<int32_t> make_positions(int first, int count) {
 uint32_t prefill(void* session, const std::vector<uint32_t>& ids) {
     uint32_t seed = 0;
     const auto pos = make_positions(0, static_cast<int>(ids.size()));
-    ok(vf_text_forward(session, ids.data(), pos.data(), ids.size(), nullptr, 0, nullptr,
-                       vf::vocabulary, &seed, error_buffer, sizeof(error_buffer)),
+    ok(vf_text_forward_p(session, ids.data(), pos.data(), ids.size(), nullptr, 0, nullptr,
+                         vf::vocabulary, &seed, vf::precision::exact, 0, nullptr, error_buffer, sizeof(error_buffer)),
        "prefill");
     return seed;
 }
@@ -369,8 +369,8 @@ std::vector<uint32_t> decode_plain(void* model, const std::vector<uint32_t>& pro
     for (int i = 1; i < count; ++i) {
         const auto p = make_positions(pos, 1);
         uint32_t next = 0;
-        ok(vf_text_decode(session, &tok, p.data(), 1, nullptr, 0, nullptr, vf::vocabulary, &next,
-                          error_buffer, sizeof(error_buffer)),
+        ok(vf_text_decode_p(session, &tok, p.data(), 1, nullptr, 0, nullptr, vf::vocabulary, &next,
+                            vf::precision::exact, nullptr, error_buffer, sizeof(error_buffer)),
            "plain decode");
         out.push_back(next);
         tok = next;
@@ -409,8 +409,8 @@ std::vector<uint32_t> decode_mtp(void* model, const std::vector<uint32_t>& promp
         } else {
             const auto p = make_positions(pos, 1);
             uint32_t next = 0;
-            ok(vf_text_decode(session, &tok, p.data(), 1, nullptr, 0, nullptr, vf::vocabulary, &next,
-                              error_buffer, sizeof(error_buffer)),
+            ok(vf_text_decode_p(session, &tok, p.data(), 1, nullptr, 0, nullptr, vf::vocabulary, &next,
+                                vf::precision::exact, nullptr, error_buffer, sizeof(error_buffer)),
                "tail decode");
             out.push_back(next);
             ++pos;

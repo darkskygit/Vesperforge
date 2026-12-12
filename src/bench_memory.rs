@@ -42,7 +42,6 @@ const _: () = {
 };
 
 #[derive(Clone, Copy, Default, Serialize)]
-#[repr(C)]
 pub struct Memory {
     pub rss_bytes: u64,
     pub rss_peak_bytes: u64,
@@ -61,8 +60,6 @@ pub struct Memory {
     pub system_compressor_pages: u64,
     pub system_pressure_level: u64,
 }
-
-const _: () = assert!(size_of::<Memory>() == 16 * size_of::<u64>());
 
 impl Memory {
     pub fn sample() -> Self {
@@ -245,39 +242,6 @@ pub fn wired_limits() -> Option<[u64; 4]> {
     ])
 }
 
-/// C-ABI entry point preserved for native/mixed-ABI benchmark harnesses.
-///
-/// # Safety
-/// `out` must be either null or point to writable storage for one `Memory` struct.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vf_bench_memory(out: *mut Memory) {
-    if !out.is_null() {
-        // SAFETY: Caller supplies writable storage for one #[repr(C)] Memory value.
-        unsafe {
-            out.write(Memory::sample());
-        }
-    }
-}
-
-/// C-ABI entry point preserved for native/mixed-ABI GLM wired-memory probes.
-///
-/// # Safety
-/// `limits` must be either null or point to writable storage for four `u64` values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vf_glm_wired_limits(limits: *mut u64) -> bool {
-    if limits.is_null() {
-        return false;
-    }
-    let Some(values) = wired_limits() else {
-        return false;
-    };
-    // SAFETY: Caller supplies writable storage for 4 u64 elements.
-    unsafe {
-        ptr::copy_nonoverlapping(values.as_ptr(), limits, values.len());
-    }
-    true
-}
-
 unsafe extern "C" {
     static vm_kernel_page_size: libc::vm_size_t;
     fn MTLCreateSystemDefaultDevice() -> *mut c_void;
@@ -291,7 +255,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn darwin_memory_fields_use_task_vm_info_and_preserve_c_symbols() {
+    fn sample_uses_darwin_task_vm_info() {
         let baseline = Memory::sample();
         let (vm, count) = task_vm().expect("TASK_VM_INFO available");
         assert!(count >= TASK_VM_INFO_REV3_COUNT);
@@ -305,23 +269,64 @@ mod tests {
             libc::sysconf(libc::_SC_PAGESIZE) as u64
         });
 
-        let mut via_c = Memory::default();
-        unsafe { vf_bench_memory(&mut via_c) };
-        assert!(via_c.rss_bytes > 0);
-        assert!(via_c.footprint_peak_bytes >= baseline.footprint_peak_bytes);
+        let next = Memory::sample();
+        assert!(next.rss_bytes > 0);
+        assert!(next.footprint_peak_bytes >= baseline.footprint_peak_bytes);
+    }
 
-        let mut limits = [0_u64; 4];
-        if wired_limits().is_some() {
-            assert!(unsafe { vf_glm_wired_limits(limits.as_mut_ptr()) });
-            assert!(limits[0] > 0 && limits[1] > 0);
-        }
-        assert!(!unsafe { vf_glm_wired_limits(ptr::null_mut()) });
-
-        let fields = serde_json::to_value(baseline).unwrap();
-        assert_eq!(fields.as_object().unwrap().len(), 16);
+    #[test]
+    fn memory_serializes_all_counter_names_and_values() {
+        let memory = Memory {
+            rss_bytes: 1,
+            rss_peak_bytes: 2,
+            footprint_bytes: 3,
+            footprint_peak_bytes: 4,
+            metal_allocated_bytes: 5,
+            mlx_active_bytes: 6,
+            mlx_peak_bytes: 7,
+            mlx_cache_bytes: 8,
+            system_vm_page_size_bytes: 9,
+            system_page_ins: 10,
+            system_page_outs: 11,
+            system_swap_ins: 12,
+            system_swap_outs: 13,
+            system_swap_used_bytes: 14,
+            system_compressor_pages: 15,
+            system_pressure_level: 16,
+        };
         assert_eq!(
-            fields["footprint_peak_bytes"],
-            baseline.footprint_peak_bytes
+            serde_json::to_value(memory).unwrap(),
+            serde_json::json!({
+                "rss_bytes": 1,
+                "rss_peak_bytes": 2,
+                "footprint_bytes": 3,
+                "footprint_peak_bytes": 4,
+                "metal_allocated_bytes": 5,
+                "mlx_active_bytes": 6,
+                "mlx_peak_bytes": 7,
+                "mlx_cache_bytes": 8,
+                "system_vm_page_size_bytes": 9,
+                "system_page_ins": 10,
+                "system_page_outs": 11,
+                "system_swap_ins": 12,
+                "system_swap_outs": 13,
+                "system_swap_used_bytes": 14,
+                "system_compressor_pages": 15,
+                "system_pressure_level": 16,
+            })
         );
+    }
+
+    #[test]
+    fn wired_limits_report_valid_bytes_and_pressure_when_available() {
+        if let Some([recommended, available, pressure, override_bytes]) = wired_limits() {
+            let page = page_size();
+            assert!(recommended > 0);
+            assert!(available >= page);
+            assert_eq!(available % page, 0);
+            assert!(i32::try_from(pressure).is_ok());
+            assert_eq!(override_bytes % (1 << 20), 0);
+            assert!(override_bytes <= (i32::MAX as u64) << 20);
+        }
     }
 }

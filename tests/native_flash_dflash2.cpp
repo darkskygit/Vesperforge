@@ -1267,10 +1267,10 @@ void test_dflash2_c_ffi_smoke(void* model_handle) {
             uint32_t token = 0;
             vf_text_sampled_readout(&sample, nullptr, 0);
             const int rc = decode
-                ? vf_text_decode(&state, tokens.data(), model_pos, tokens.size(), nullptr, 0, nullptr,
-                                 vf::vocabulary, &token, err, sizeof(err))
-                : vf_text_forward(&state, tokens.data(), model_pos, tokens.size(), nullptr, 0, nullptr,
-                                  vf::vocabulary, &token, err, sizeof(err));
+                ? vf_text_decode_p(&state, tokens.data(), model_pos, tokens.size(), nullptr, 0, nullptr,
+                                   vf::vocabulary, &token, vf::precision::exact, nullptr, err, sizeof(err))
+                : vf_text_forward_p(&state, tokens.data(), model_pos, tokens.size(), nullptr, 0, nullptr,
+                                    vf::vocabulary, &token, vf::precision::exact, 0, nullptr, err, sizeof(err));
             vf_text_sampled_readout(nullptr, nullptr, 0);
             CHECK(rc == 0, "sampled reference: %s", err);
             return token;

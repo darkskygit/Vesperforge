@@ -11,6 +11,7 @@
 //!   teacher-force that trajectory with the exact plan: same-policy KL per step and the
 //!   relative Frobenius distance of the recurrent states every `probe_every` steps.
 //! - `width`: compare singleton decode with requested batch widths while rotating slot order.
+//!   At least one requested width must be two or greater.
 //! - `mtp`: compare greedy decode with and without the native draft head at each requested width.
 //! - `needles`: one prefill of a haystack, then every question from one savepoint.
 
@@ -662,6 +663,9 @@ impl Gate {
             return Err("width needs at least one step".into());
         }
         validate_widths(widths)?;
+        if !widths.iter().any(|&width| width >= 2) {
+            return Err("width needs at least one batch width of two or greater".into());
+        }
         let mut first_by_width = serde_json::Map::new();
         let mut seeds_equal = true;
         let mut distinct_by_width = serde_json::Map::new();
@@ -732,8 +736,7 @@ impl Gate {
             }
         }
         let token_match = seeds_equal && traces_match(&first_by_width) && traces_match(&distinct_by_width);
-        let legacy = first_by_width.get("2").cloned();
-        let mut row = json!({
+        Ok(json!({
             "id": id, "op": "width", "steps": steps, "widths": widths,
             "seeds_equal": seeds_equal, "first_divergence_by_width": first_by_width,
             "bit_exact_self_consistent": observed.then_some(bit_exact),
@@ -741,11 +744,7 @@ impl Gate {
             "nax_verify_calls_by_width": calls_by_width,
             "nax_verify_sdpa_calls_by_width": sdpa_calls_by_width,
             "distinct_divergence_by_width": distinct_by_width,
-        });
-        if let Some(legacy) = legacy {
-            row["first_divergence"] = legacy;
-        }
-        Ok(row)
+        }))
     }
 
     fn mtp_trajectories(&self, specs: &[(&[u32], usize)], require_shrink: bool) -> Result<(Vec<ProbeTrace>, usize, u64, u64)> {
@@ -1596,9 +1595,9 @@ mod tests {
     }
 
     #[test]
-    fn rollback_and_width_reject_zero_steps_before_loading() {
-        let gate = Gate {
-            model_path: PathBuf::new(),
+    fn probes_validate_steps_and_batch_width_before_loading() {
+        let mut gate = Gate {
+            model_path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
             sparse_nax: false,
             wired_limit: None,
             model: OnceCell::new(),
@@ -1610,6 +1609,17 @@ mod tests {
         };
         assert_eq!(gate.rollback("r", &[1], 0).unwrap_err().to_string(), "rollback needs at least one step");
         assert_eq!(gate.width("w", &[1], 0, &[1, 2]).unwrap_err().to_string(), "width needs at least one step");
+        assert_eq!(
+            gate.width("w", &[1], 1, &[1]).unwrap_err().to_string(),
+            "width needs at least one batch width of two or greater"
+        );
+        let config_error = format!("{}:", gate.model_path.join("config.json").display());
+        for widths in [&[1, 2][..], &[2], &[4]] {
+            let error = gate.width("w", &[1], 1, widths).unwrap_err();
+            assert!(error.to_string().starts_with(config_error.as_str()), "{error}");
+        }
+        let error = gate.mtp("m", &[1], 2, &[1]).unwrap_err();
+        assert!(error.to_string().starts_with(config_error.as_str()), "{error}");
         assert!(gate.model.get().is_none());
     }
 

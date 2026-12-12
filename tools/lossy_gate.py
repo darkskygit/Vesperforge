@@ -388,14 +388,11 @@ def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=Fals
         if not (type(steps) is int and steps >= (2 if mtp else 1) and type(seeds) is bool):
             invalid.append(rid)
             continue
-        if not mtp and "widths" not in record and "first_divergence_by_width" not in record:
-            widths = [2]
-            divergence = {"2": record.get("first_divergence")}
-        else:
-            widths = record.get("widths")
-            divergence = record.get("first_divergence_by_width")
+        widths = record.get("widths")
+        divergence = record.get("first_divergence_by_width")
         if not (isinstance(widths, list) and widths
                 and all(type(w) is int and 1 <= w <= 4 for w in widths)
+                and (mtp or any(w >= 2 for w in widths))
                 and len(set(widths)) == len(widths) and isinstance(divergence, dict)
                 and set(divergence) == {str(w) for w in widths}
                 and all(isinstance(divergence[str(w)], list) and len(divergence[str(w)]) == w

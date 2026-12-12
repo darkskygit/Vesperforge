@@ -36,7 +36,8 @@ def suite_records(kl=0.0, needle_hits=64, divergence=None, mismatches=0, fr_kls=
         teacher([kl] * 512),
         fr256(fr_kls if fr_kls is not None else [kl] * 256,
               fr_errors if fr_errors is not None else [1e-4] * 16),
-        {"id": "w", "op": "width", "steps": 256, "seeds_equal": True, "first_divergence": [divergence, None]},
+        {"id": "w", "op": "width", "steps": 256, "seeds_equal": True, "widths": [2],
+         "first_divergence_by_width": {"2": [divergence, None]}},
         {"id": "n", "op": "needles", "hits": [True] * needle_hits + [False] * (64 - needle_hits)},
     ]
 
@@ -443,8 +444,50 @@ class VerdictTest(unittest.TestCase):
                 records = dflash_suite_records(fr_committed=[8] * 31 + tail)
                 self.assertEqual(gate.receipt(0x80, "C", records)["pass"], expected)
 
+    def test_width_two_checks_both_lane_results(self):
+        for divergence in (None, 37):
+            with self.subTest(divergence=divergence):
+                record = width_record("width", widths=(2,))
+                record["first_divergence_by_width"]["2"][1] = divergence
+                result = gate.receipt(1, "C", [record], required=("width",))
+                self.assertEqual(result["summary"]["width"]["invalid"], [])
+                self.assertEqual(result["summary"]["width"]["divergent"], [] if divergence is None else ["width"])
+                self.assertEqual(result["pass"], divergence is None)
+
+    def test_width_requires_batched_evidence_and_mtp_accepts_one_lane(self):
+        for op, widths, passed in (
+            ("width", (1,), False),
+            ("width", (1, 2), True),
+            ("width", (2,), True),
+            ("width", (4,), True),
+            ("mtp", (1,), True),
+        ):
+            with self.subTest(op=op, widths=widths):
+                record = width_record(op, widths)
+                result = gate.receipt(1, "C", [record], required=(op,))
+                self.assertEqual(result["pass"], passed)
+                self.assertEqual(result["summary"][op]["invalid"], [] if passed else [op])
+
+    def test_width_and_mtp_divergence_steps_are_zero_based_integers(self):
+        for op in ("width", "mtp"):
+            for step, valid in ((0, True), (63, True), (-1, False), (64, False), (0.0, False)):
+                with self.subTest(op=op, step=step):
+                    record = width_record(op, widths=(2,))
+                    record["first_divergence_by_width"]["2"][1] = step
+                    result = gate.receipt(1, "C", [record], required=(op,))
+                    self.assertFalse(result["pass"])
+                    self.assertEqual(result["summary"][op]["invalid"], [] if valid else [op])
+                    self.assertEqual(result["summary"][op]["divergent"], [op] if valid else [])
+
+    def test_width_rejects_legacy_only_lane_evidence(self):
+        record = {"id": "w", "op": "width", "steps": 256, "seeds_equal": True,
+                  "first_divergence": [None, None]}
+        result = gate.receipt(1, "C", [record], required=("width",))
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["summary"]["width"]["invalid"], ["w"])
+
     def test_width_requires_two_lane_results_and_a_boolean_seed_comparison(self):
-        for fields in ({"first_divergence": []}, {"seeds_equal": 1}, {"seeds_equal": "true"}):
+        for fields in ({"first_divergence_by_width": {"2": []}}, {"seeds_equal": 1}, {"seeds_equal": "true"}):
             with self.subTest(fields=fields):
                 records = suite_records()
                 records[3].update(fields)
@@ -487,7 +530,15 @@ class VerdictTest(unittest.TestCase):
         for op in ("width", "mtp"):
             good = width_record(op)
             self.assertTrue(gate.receipt(1, "C", [good], required=(op,))["pass"])
+            for field in ("widths", "first_divergence_by_width"):
+                with self.subTest(op=op, missing=field):
+                    record = good.copy()
+                    del record[field]
+                    result = gate.receipt(1, "C", [record], required=(op,))
+                    self.assertFalse(result["pass"])
+                    self.assertEqual(result["summary"][op]["invalid"], [op])
             for change in (
+                {"widths": "2"}, {"first_divergence_by_width": [None, None]},
                 {"widths": [True, 2, 4]}, {"widths": [1, 2, 4, 4]},
                 {"first_divergence_by_width": {"1": [None], "2": [None, None]}},
                 {"first_divergence_by_width": good["first_divergence_by_width"] | {"4": [None]}},

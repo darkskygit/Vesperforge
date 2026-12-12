@@ -2,12 +2,9 @@
 // CosmosTransformer3DModel, native MLX softmax-sink cross-attention,
 // three-schema weight loader, dual-domain FP32 LoRA, and Euler / ER-SDE-3).
 //
-//   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
-//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_anima.cpp \
-//     native/image_projection.cpp native/image_text_encoder.cpp \
-//     native/image_vae_qwen16.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
-//     -lmlx -lobjc -o target/native_anima
-//   target/native_anima
+// The runner builds with -Werror and links native/image_projection.cpp,
+// native/image_text_encoder.cpp and native/image_vae_qwen16.cpp.
+//   python3 -B tools/run_native_tests.py --suite native_anima
 
 #include "anima.cpp"
 #include "weights_fixture.hpp"

@@ -16,6 +16,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vesperforge::{
+    bench_memory::Memory,
     dialect::{self, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions},
     gguf,
     grammar::{self, Constraint, Grammar, GrammarSpec, Vocabulary},
@@ -1143,7 +1144,6 @@ unsafe extern "C" {
     fn vf_flash_prefill_gate_up_usage(out: *mut u64);
     fn vf_flash_moe_route_counts(out: *mut u64);
     fn vf_flash_qsa_counts(out: *mut u64);
-    fn vf_bench_memory(out: *mut u64);
     fn vf_glm_hc_mix_dispatches(out: *mut u64);
     fn vf_flash_batch_counts(out: *mut u64);
     fn vf_flash_batch_hc_v2_counts(out: *mut u64);
@@ -1171,12 +1171,6 @@ unsafe extern "C" {
     fn vf_glm_conv_tail_counts(out: *mut u64);
     fn vf_batch_kernel_counts(out: *mut u64);
     fn vf_fused_kernel_counts(out: *mut u64);
-}
-
-fn memory() -> [u64; 16] {
-    let mut m = [0; 16];
-    unsafe { vf_bench_memory(m.as_mut_ptr()) };
-    m
 }
 
 fn emit_row(output: &mut dyn Write, row: &Value) -> CliResult<()> {
@@ -2950,7 +2944,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         Some(checkpoint) => Chat::from_gguf(&path, checkpoint)?,
         None => Chat::load(&path)?,
     };
-    let swap_before = memory()[13];
+    let swap_before = Memory::sample().system_swap_used_bytes;
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
     let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&path), Checkpoint::from_gguf);
@@ -3108,7 +3102,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     }
     let mut moe_route_start = [0u64; 3];
     unsafe { vf_flash_moe_route_counts(moe_route_start.as_mut_ptr()) };
-    let glm_post_load_memory = model.is_glm().then(vesperforge::bench_memory::Memory::sample);
+    let glm_post_load_memory = model.is_glm().then(Memory::sample);
     let started = Instant::now();
     let observe_margins = comparison.is_some()
         && std::env::var_os("VESPERFORGE_BATCH_COMPARE_MARGINS").is_some_and(|v| v == "1");
@@ -3337,7 +3331,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         drop(snapshot_scope);
         crate::finish_context_cache(context_cache, options.context_cache_max_gib, options.quiet)?;
     }
-    let m = memory();
+    let memory = Memory::sample();
     let m1_cache_restored = cache.restore()?;
     let mut native = [0u64; 15];
     unsafe { vf_flash_batch_counts(native.as_mut_ptr()) };
@@ -3402,8 +3396,10 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         "decode_steps":stats.decoded, "decode_seconds":stats.decode_seconds,
         "tg_active_seconds":stats.decode_seconds,
         "native_tg_active":token_rate(stats.decoded, stats.decode_seconds),
-        "wall_seconds":wall, "physical_peak_bytes":m[3], "mlx_peak_bytes":m[6],
-        "swap_increase_bytes":m[13].saturating_sub(swap_before),
+        "wall_seconds":wall,
+        "physical_peak_bytes":memory.footprint_peak_bytes,
+        "mlx_peak_bytes":memory.mlx_peak_bytes,
+        "swap_increase_bytes":memory.system_swap_used_bytes.saturating_sub(swap_before),
     });
     if let Some(routes) = moe_routes {
         let mut counts = [0u64; 3];

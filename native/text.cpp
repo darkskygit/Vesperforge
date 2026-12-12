@@ -27,12 +27,8 @@
 #include "glm_batch.hpp"
 #include "glm_mtp.hpp"
 #include "glm_mmap_embed.hpp"
-#if __has_include("glm_cohort_prefill.hpp")
 #include "glm_cohort_prefill.hpp"
-#endif
-#if __has_include("glm_batch_mtp.hpp")
 #include "glm_batch_mtp.hpp"
-#endif
 #include "vision.h"
 #include "moss_cache_limit.hpp"
 #include "mlx/config.h"
@@ -2520,7 +2516,6 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         glm_tf32_scope(tf32);
         glm_embedded.emplace(glm_embedding(model, tokens));
         glm_raw.resize(views.size());
-#if __has_include("glm_cohort_prefill.hpp")
         std::vector<glm53::GlmSegmentView> glm_views;
         glm_views.reserve(views.size());
         for (size_t i = 0; i < views.size(); ++i) {
@@ -2530,19 +2525,6 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
                                  head && head->valid ? &glm_raw[i] : nullptr});
         }
         auto terminal = glm53::forward_cohort(model.weights, *model.glm, *glm_embedded, glm_views);
-#else
-        std::vector<Array> terminal;
-        for (size_t i = 0; i < views.size(); ++i) {
-            const auto& view = views[i];
-            auto& head = view.session.glm_mtp_state;
-            auto last = glm53::forward(model.weights, *model.glm, view.session.glm,
-                                       view.slice(*glm_embedded), nullptr, false,
-                                       head && head->valid ? &glm_raw[i] : nullptr);
-            if (view.emit_seed) {
-                terminal.push_back(std::move(last));
-            }
-        }
-#endif
         if (terminal.size() != seed_slots.size()) {
             throw std::runtime_error("invalid GLM cohort readout");
         }
@@ -4590,24 +4572,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     ++mtp_batch_steps_by_width[width];
 }
 
-#if __has_include("qwen27_batch_mtp.inl")
 #include "qwen27_batch_mtp.inl"
-#else
-void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> results,
-                             float* probabilities) {
-    if (lanes.empty() || lanes.size() > 4 || results.size() != lanes.size()) {
-        throw std::invalid_argument("Qwen27 MTP batch requires 1 to 4 lanes");
-    }
-    for (size_t n = 0; n < lanes.size(); ++n) {
-        if (!lanes[n].session) {
-            throw std::invalid_argument("null Qwen27 MTP session");
-        }
-        verify_mtp2(*lanes[n].session, lanes[n].tok0, lanes[n].draft1, lanes[n].position,
-                    results[n], {}, probabilities ? probabilities + n * flash_mtp::max_verify_rows : nullptr);
-    }
-    ++mtp_batch_steps_by_width[lanes.size()];
-}
-#endif
 
 void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
                   std::span<float> margins, bool allow_fast_weights = true,
@@ -5608,11 +5573,6 @@ extern "C" void vf_flash_mtp_draft_head_stats(const void* handle, uint64_t* out)
         out[4] = dh.bytes;
     }
     out[5] = vf::flash_mtp::draft_head_calls;
-}
-
-void vf_glm_set_mmap_embedding(void* handle, const uint8_t* weight, const uint8_t* scales,
-                               const uint8_t* biases) noexcept {
-    static_cast<vf::Model*>(handle)->glm_embedding = {weight, scales, biases};
 }
 
 void vf_glm_set_stream_embedding(void* handle, const void* stream_tables,
@@ -6750,8 +6710,7 @@ void vf_text_model_set_routing(void* model, const vf::precision::Routing* routin
 }
 
 // `_p` entry points take the request's precision plan, the call phase (0 prefill, 1 decode)
-// where the entry serves both, and an optional health record per lane. The legacy symbols
-// below are thin wrappers with plan 0 and no health, so their behavior is unchanged.
+// where the entry serves both, and an optional health record per lane.
 int vf_flash_text_prefill_grouped_p(void* session, const uint32_t* ids, const int32_t* positions,
                                     size_t length, const vf::VisionSpan* spans, size_t span_count,
                                     float* logits, size_t vocab, uint32_t* token_id, uint32_t plan,
@@ -6766,15 +6725,6 @@ int vf_flash_text_prefill_grouped_p(void* session, const uint32_t* ids, const in
     });
 }
 
-int vf_flash_text_prefill_grouped(void* session, const uint32_t* ids, const int32_t* positions,
-                                  size_t length, const vf::VisionSpan* spans, size_t span_count,
-                                  float* logits, size_t vocab, uint32_t* token_id,
-                                  char* error, size_t capacity) noexcept {
-    return vf_flash_text_prefill_grouped_p(session, ids, positions, length, spans, span_count,
-                                           logits, vocab, token_id, vf::precision::exact, nullptr,
-                                           error, capacity);
-}
-
 int vf_text_forward_p(void* session, const uint32_t* ids, const int32_t* positions, size_t length,
                       const vf::VisionSpan* spans, size_t span_count, float* logits, size_t vocab,
                       uint32_t* token_id, uint32_t plan, uint32_t phase,
@@ -6786,13 +6736,6 @@ int vf_text_forward_p(void* session, const uint32_t* ids, const int32_t* positio
         vf::forward(state, {ids, length}, positions,
                     {spans, span_count}, {logits, logits ? vocab : 0}, vocab, token_id);
     });
-}
-
-int vf_text_forward(void* session, const uint32_t* ids, const int32_t* positions, size_t length,
-                    const vf::VisionSpan* spans, size_t span_count, float* logits, size_t vocab,
-                    uint32_t* token_id, char* error, size_t capacity) noexcept {
-    return vf_text_forward_p(session, ids, positions, length, spans, span_count, logits, vocab,
-                             token_id, vf::precision::exact, 0, nullptr, error, capacity);
 }
 }
 
@@ -6808,13 +6751,6 @@ extern "C" int vf_text_decode_p(void* session, const uint32_t* ids, const int32_
         vf::forward(state, {ids, length}, positions,
                     {spans, span_count}, {logits, logits ? vocab : 0}, vocab, token_id, true);
     });
-}
-
-extern "C" int vf_text_decode(void* session, const uint32_t* ids, const int32_t* positions, size_t length,
-                              const vf::VisionSpan* spans, size_t span_count, float* logits, size_t vocab,
-                              uint32_t* token_id, char* error, size_t capacity) noexcept {
-    return vf_text_decode_p(session, ids, positions, length, spans, span_count, logits, vocab,
-                            token_id, vf::precision::exact, nullptr, error, capacity);
 }
 
 // Route the single-lane readouts of this thread's next forward calls through the stateless
@@ -6897,10 +6833,6 @@ extern "C" int vf_sample_scores_f32(const float* scores, size_t vocab, const vf:
     });
 }
 
-extern "C" uint64_t vf_fast_hot_weight_calls() noexcept {
-    return vf::fast_hot_weight_calls;
-}
-
 extern "C" uint64_t vf_qwen27_decode_async_count() noexcept {
     return vf::qwen27_decode_async_submissions;
 }
@@ -6932,12 +6864,6 @@ extern "C" int vf_flash_decode_batch_p(const vf::DecodeLane* lanes, size_t count
                                                     vf::precision::Phase::decode, health, count));
         vf::decode_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0});
     });
-}
-
-extern "C" int vf_flash_decode_batch(const vf::DecodeLane* lanes, size_t count, uint32_t* next,
-                                     float* margins, char* error, size_t capacity) noexcept {
-    return vf_flash_decode_batch_p(lanes, count, next, margins, vf::precision::exact, nullptr,
-                                   error, capacity);
 }
 
 static void decode_text_lanes(std::span<const vf::DecodeLane> lanes, std::span<uint32_t> next,
@@ -6991,12 +6917,6 @@ extern "C" int vf_text_decode_sampled_batch(const vf::DecodeLane* lanes, size_t 
     });
 }
 
-extern "C" int vf_text_decode_batch(const vf::DecodeLane* lanes, size_t count, uint32_t* next,
-                                    float* margins, char* error, size_t capacity) noexcept {
-    return vf_text_decode_batch_p(lanes, count, next, margins, vf::precision::exact, nullptr,
-                                  error, capacity);
-}
-
 extern "C" int vf_text_cohort_prefill_p(const VfCohortSegment* segments, size_t count,
                                          uint32_t* seeds, uint32_t plan, char* error,
                                          size_t capacity) noexcept {
@@ -7024,59 +6944,6 @@ extern "C" int vf_dsv41_cohort_prefill_p(
         }
         vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::prefill, nullptr, 0));
         vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {lookahead, count});
-    });
-}
-
-extern "C" int vf_dsv41_verify_step(void* session_handle,
-                                    const uint32_t* tokens,
-                                    size_t count,
-                                    int32_t max_emit,
-                                    const uint32_t* stop_ids,
-                                    size_t stop_count,
-                                    uint32_t plan,
-                                    uint32_t* out_emitted,
-                                    size_t* out_emitted_count,
-                                    int32_t* out_accepted_drafts,
-                                    int32_t* out_kept_inputs,
-                                    char* error,
-                                    size_t capacity) noexcept {
-    return vf::call(error, capacity, [&] {
-        if (!session_handle || !tokens || count == 0 || count > 6 || !out_emitted || !out_emitted_count) {
-            throw std::invalid_argument("invalid DeepSeek verify step arguments");
-        }
-        auto& state = *static_cast<vf::Session*>(session_handle);
-        if (!state.model.deepseek || !state.deepseek) {
-            throw std::invalid_argument("DeepSeek verify step needs a DeepSeek session");
-        }
-        vf::deepseek_validate(state, {tokens, count}, nullptr, false);
-        std::vector<int32_t> ids(count);
-        for (size_t i = 0; i < count; ++i) {
-            ids[i] = static_cast<int32_t>(tokens[i]);
-        }
-        auto image_mask = vf::deepseek_image_mask(state.model, ids);
-        const auto lane = vf::deepseek_lane(*state.deepseek, ids);
-        const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
-        const std::span<const uint32_t> stops =
-            stop_ids != nullptr ? std::span<const uint32_t>{stop_ids, stop_count}
-                                : std::span<const uint32_t>{state.stop_ids};
-        vf::precision::Scope scope(vf::call_context(&state.model, plan, vf::precision::Phase::decode,
-                                                    nullptr, 1));
-        const bool maintain_dspark = vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0;
-        auto result = vf::dsv41::forward_verify_step(
-            *state.model.deepseek, *state.deepseek, ids,
-            image_mask.empty() ? nullptr : &image_mask, &engram, plan, max_emit, stops,
-            nullptr, maintain_dspark);
-        for (size_t i = 0; i < result.emitted.size(); ++i) {
-            out_emitted[i] = result.emitted[i];
-        }
-        *out_emitted_count = result.emitted.size();
-        state.copy_streak_active = false;
-        if (out_accepted_drafts != nullptr) {
-            *out_accepted_drafts = result.accepted_drafts;
-        }
-        if (out_kept_inputs != nullptr) {
-            *out_kept_inputs = result.kept_inputs;
-        }
     });
 }
 
@@ -7545,11 +7412,6 @@ extern "C" int vf_qwen27_prefill_batch_p(const vf::PrefillLane* lanes, size_t co
     });
 }
 
-extern "C" int vf_qwen27_prefill_batch(const vf::PrefillLane* lanes, size_t count, int32_t rows,
-                                       uint32_t* next, char* error, size_t capacity) noexcept {
-    return vf_qwen27_prefill_batch_p(lanes, count, rows, next, vf::precision::exact, error, capacity);
-}
-
 extern "C" void vf_qwen27_prefill_timing(uint64_t* out) noexcept {
     std::copy(vf::qwen27_prefill_phases.begin(), vf::qwen27_prefill_phases.end(), out);
     out[7] = vf::qwen27_prefill_async_submissions;
@@ -7622,13 +7484,6 @@ extern "C" int vf_glm_decode_batch_p(const vf::DecodeLane* lanes, size_t count, 
     });
 }
 
-extern "C" int vf_glm_decode_batch(const vf::DecodeLane* lanes, size_t count, uint32_t* next,
-                                   float* margins, uint32_t flags,
-                                   uint32_t async_interval, char* error, size_t capacity) noexcept {
-    return vf_glm_decode_batch_p(lanes, count, next, margins, flags, async_interval,
-                                 vf::precision::exact, nullptr, error, capacity);
-}
-
 extern "C" void vf_glm_decode_route_policy(uint64_t* out) noexcept {
     vf::precision::Scope scope(vf::precision::reporting_context());
     out[0] = vf::glm_decode_profile::router_widths();
@@ -7687,13 +7542,6 @@ extern "C" int vf_glm_decode_p(void* handle, uint32_t input, float* logits, size
         vf::forward(session, {&input, 1}, nullptr, {}, {logits, logits ? vocab : 0}, vocab,
                     next, true, false, &schedule);
     });
-}
-
-extern "C" int vf_glm_decode(void* handle, uint32_t input, float* logits, size_t vocab,
-                             uint32_t* next, uint32_t flags, uint32_t async_interval,
-                             char* error, size_t capacity) noexcept {
-    return vf_glm_decode_p(handle, input, logits, vocab, next, flags, async_interval,
-                           vf::precision::exact, nullptr, error, capacity);
 }
 
 extern "C" void vf_glm_indexed_prefill_counts(uint64_t* out) noexcept {
@@ -8245,7 +8093,6 @@ extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count
         const vf::DecodeHotWeightsScope hot(model.weights, true, 2 * count,
             std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr);
         vf::glm_schedule::Decode schedule(flags, interval);
-#if __has_include("glm_batch_mtp.hpp")
         std::vector<vf::glm_mtp::BatchVerifyLane> batch_lanes;
         batch_lanes.reserve(count);
         std::vector<std::vector<uint32_t>> lane_stops(count);
@@ -8263,18 +8110,6 @@ extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count
         for (size_t n = 0; n < count; ++n) {
             steps[n] = {{out[n].tokens[0], out[n].tokens[1]}, out[n].count, out[n].next_draft};
         }
-#else
-        for (size_t n = 0; n < count; ++n) {
-            auto& s = *lanes[n].session;
-            std::vector<uint32_t> stops = model.glm_mtp_eos;
-            stops.insert(stops.end(), s.stop_ids.begin(), s.stop_ids.end());
-            const auto step = vf::glm_mtp::verify_mtp2(
-                model.weights, *model.glm, *model.glm_nextn, s.glm, *s.glm_mtp_state,
-                lanes[n].tok0, lanes[n].draft1, lanes[n].position, s.context_len, stops,
-                schedule, [&](std::span<const uint32_t> ids) { return vf::glm_embedding(model, ids); });
-            steps[n] = {{step.tokens[0], step.tokens[1]}, step.count, step.next_draft};
-        }
-#endif
         ++vf::mtp_batch_steps_by_width[count];
     });
 }

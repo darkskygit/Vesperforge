@@ -11,13 +11,11 @@
 // rejection and alternating rejection through the draft argument, use the
 // head's own drafts, and stop at EOS at both rows of a pair.
 //
-// Build with the same MLX installation as the release binary:
-//   c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
-//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_qwen27_mtp_parity.cpp \
-//     native/text.cpp native/deepseek41.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
-//     -o target/native_qwen27_mtp_parity
-//   target/native_qwen27_mtp_parity WORK_DIR
-// Run once with VESPERFORGE_BATCH_ROW_EXACT_QMV=1 and once without it.
+// The runner links native/deepseek41.cpp and the text model dependencies.
+// It creates the work directories and runs both row-exact QMV modes.
+//   python3 -B tools/run_native_tests.py --suite native_qwen27_mtp_parity
+
+#include "precision.hpp"
 
 #include <mlx/mlx.h>
 #include <fcntl.h>
@@ -38,6 +36,10 @@
 
 namespace mx = mlx::core;
 
+namespace vf {
+struct VisionSpan;
+}
+
 struct MtpStep {
     uint32_t tokens[8];
     uint32_t count;
@@ -56,12 +58,14 @@ int vf_text_load_shard(void* model, int fd, const char* path, const char* const*
 int vf_text_model_check(void* model, char* error, size_t capacity) noexcept;
 int vf_text_session_new(const void* model, void** output, char* error, size_t capacity) noexcept;
 void vf_text_session_free(void* session) noexcept;
-int vf_text_forward(void* session, const uint32_t* ids, const int32_t* positions, size_t length,
-                    const void* spans, size_t span_count, float* logits, size_t vocab,
-                    uint32_t* token_id, char* error, size_t capacity) noexcept;
-int vf_text_decode(void* session, const uint32_t* ids, const int32_t* positions, size_t length,
-                   const void* spans, size_t span_count, float* logits, size_t vocab,
-                   uint32_t* token_id, char* error, size_t capacity) noexcept;
+int vf_text_forward_p(void* session, const uint32_t* ids, const int32_t* positions, size_t length,
+                      const vf::VisionSpan* spans, size_t span_count, float* logits, size_t vocab,
+                      uint32_t* token_id, uint32_t plan, uint32_t phase,
+                      vf::precision::Health* health, char* error, size_t capacity) noexcept;
+int vf_text_decode_p(void* session, const uint32_t* ids, const int32_t* positions, size_t length,
+                     const vf::VisionSpan* spans, size_t span_count, float* logits, size_t vocab,
+                     uint32_t* token_id, uint32_t plan, vf::precision::Health* health,
+                     char* error, size_t capacity) noexcept;
 int vf_text_mtp_request(void* model, char* error, size_t capacity) noexcept;
 int vf_text_mtp_enable(void* session, char* error, size_t capacity) noexcept;
 int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft, char* error,
@@ -242,10 +246,16 @@ struct Session {
             positions.insert(positions.end(), {p, p, p});
         }
         uint32_t token = 0;
-        auto call = decode ? vf_text_decode : vf_text_forward;
-        check(call(handle, ids.data() + first, positions.data(), end - first, nullptr, 0, logits,
-                   logits ? vocab : 0, logits ? &token : nullptr, error, sizeof error),
-              decode ? "decode" : "prefill");
+        const size_t readout_vocab = logits ? vocab : 0;
+        uint32_t* token_id = logits ? &token : nullptr;
+        const int status = decode
+            ? vf_text_decode_p(handle, ids.data() + first, positions.data(), end - first, nullptr, 0,
+                               logits, readout_vocab, token_id, vf::precision::exact, nullptr,
+                               error, sizeof error)
+            : vf_text_forward_p(handle, ids.data() + first, positions.data(), end - first, nullptr, 0,
+                                logits, readout_vocab, token_id, vf::precision::exact, 0, nullptr,
+                                error, sizeof error);
+        check(status, decode ? "decode" : "prefill");
         next_position += static_cast<int32_t>(end - first);
         return token;
     }

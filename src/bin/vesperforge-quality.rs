@@ -8,7 +8,7 @@ use std::{
 };
 
 use serde_json::json;
-use vesperforge::text::TextModel;
+use vesperforge::{bench_memory::Memory, text::TextModel};
 
 const MAX_OUTPUT_TOKENS: usize = 1408;
 const WIRED_USAGE: &str = "Use --wired-gib N to set the Metal wired budget in GiB.";
@@ -18,7 +18,6 @@ unsafe extern "C" {
     fn vf_bench_switch_cache_limit(bytes: u64) -> bool;
     fn vf_mlx_memory(active: *mut u64, peak: *mut u64, cache: *mut u64);
     fn vf_bench_flash_phase(decode: bool, begin: bool);
-    fn vf_bench_memory(out: *mut vesperforge::bench_memory::Memory);
     fn vf_flash_prefill_layer_eval_count() -> u64;
     fn vf_flash_prefill_pipeline_counts(out: *mut u64);
     fn vf_flash_prefill_gate_up_usage(out: *mut u64);
@@ -382,8 +381,7 @@ fn run() -> Result<(), &'static str> {
         result["gdn_prefill_prework_calls"] =
             json!(unsafe { vf_flash_gdn_prefill_prework_count() } - gdn_prefill_origin);
         result["first_eos_index"] = json!(first_eos);
-        let mut memory = vesperforge::bench_memory::Memory::default();
-        unsafe { vf_bench_memory(&mut memory) };
+        let memory = Memory::sample();
         result["physical_footprint_peak_bytes"] = json!(memory.footprint_peak_bytes);
         result["mlx_peak_bytes"] = json!(memory.mlx_peak_bytes);
         let mut moe = [0; 3];
