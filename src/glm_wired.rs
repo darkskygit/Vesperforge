@@ -17,13 +17,16 @@ pub enum Budget<'a> {
 impl<'a> Budget<'a> {
     pub fn for_checkpoint(
         budget_gib: u64, path: &Path, load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
+        gguf: Option<&vesperforge::gguf::Checkpoint>,
     ) -> CliResult<Self> {
         let requested = budget_gib
             .checked_mul(GIB)
             .ok_or("The wired budget is too large")?;
         let limits = vesperforge::bench_memory::wired_limits();
         let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
-        let checkpoint = load_policy::planned_resident_weight_bytes(path, load, target, streams, limits, host, requested)?;
+        let checkpoint = load_policy::planned_resident_weight_bytes_with_gguf(
+            path, load, target, streams, limits, host, requested, gguf,
+        )?;
         if requested < checkpoint {
             return Err(format!(
                 "The wired budget must cover {:.2} GiB of resident checkpoint weights",
@@ -36,8 +39,9 @@ impl<'a> Budget<'a> {
 
     pub fn default_for_checkpoint(
         path: &Path, candidates_gib: &'a [u64], load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
+        gguf: Option<&vesperforge::gguf::Checkpoint>,
     ) -> CliResult<Option<Self>> {
-        Ok(load_policy::default_wired_for_load(path, candidates_gib, load, target, streams)?
+        Ok(load_policy::default_wired_for_load_with_gguf(path, candidates_gib, load, target, streams, gguf)?
             .map(Self::Automatic))
     }
 
@@ -191,7 +195,7 @@ mod tests {
         // Only the header has payload. The planner must not read the sparse tensor.
         shard.set_len(8 + header.len() as u64 + bytes).unwrap();
         let budget = |gib| Budget::for_checkpoint(
-            gib, &dir, load_policy::ModelLoad::Plain, quant_convert::Target::Auto, 1,
+            gib, &dir, load_policy::ModelLoad::Plain, quant_convert::Target::Auto, 1, None,
         );
         let too_small = budget(1);
         let fits = budget(2);

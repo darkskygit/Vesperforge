@@ -288,7 +288,7 @@ pub enum Entry {
 pub struct LoadPolicyInput {
     pub entry: Entry,
     pub precision: PrecisionMode,
-    /// `--mtp` (or `--mtp-probe` / `VESPERFORGE_MTP` for a prompt run).
+    /// `--mtp` or `--mtp-file` (also `--mtp-probe` for a prompt run).
     pub mtp: bool,
     /// `--no-mtp`.
     pub no_mtp: bool,
@@ -1346,7 +1346,21 @@ pub fn planned_resident_weight_bytes(
     path: &Path, load: ModelLoad, target: crate::quant_convert::Target, streams: usize,
     limits: Option<[u64; 4]>, host: u64, wired: u64,
 ) -> Result<u64, TextError> {
-    let (total, table, mode) = crate::text::weight_stream_plan(path, load, target, host)?;
+    planned_resident_weight_bytes_with_gguf(path, load, target, streams, limits, host, wired, None)
+}
+
+/// Use the already parsed GGUF, including its external head, when supplied.
+pub fn planned_resident_weight_bytes_with_gguf(
+    path: &Path,
+    load: ModelLoad,
+    target: crate::quant_convert::Target,
+    streams: usize,
+    limits: Option<[u64; 4]>,
+    host: u64,
+    wired: u64,
+    gguf: Option<&crate::gguf::Checkpoint>,
+) -> Result<u64, TextError> {
+    let (total, table, mode) = crate::text::weight_stream_plan(path, load, target, host, gguf)?;
     Ok(resident_after_streaming(total, table, mode, streams, limits, wired))
 }
 
@@ -1489,11 +1503,23 @@ pub fn plan_text_wired(
 pub fn default_wired_for_load<'a>(
     path: &Path, candidates: &'a [u64], load: ModelLoad, target: crate::quant_convert::Target, streams: usize,
 ) -> Result<Option<AutomaticWiredPlan<'a>>, TextError> {
+    default_wired_for_load_with_gguf(path, candidates, load, target, streams, None)
+}
+
+/// Use the already parsed GGUF for automatic wired admission when supplied.
+pub fn default_wired_for_load_with_gguf<'a>(
+    path: &Path,
+    candidates: &'a [u64],
+    load: ModelLoad,
+    target: crate::quant_convert::Target,
+    streams: usize,
+    gguf: Option<&crate::gguf::Checkpoint>,
+) -> Result<Option<AutomaticWiredPlan<'a>>, TextError> {
     let limits = if candidates.is_empty() { None } else { crate::bench_memory::wired_limits() };
     let host = crate::text::host_memory_bytes().unwrap_or(0);
     wait_for_default_wired(
         candidates, limits, host, streams,
-        || crate::text::weight_stream_plan(path, load, target, host),
+        || crate::text::weight_stream_plan(path, load, target, host, gguf),
         || {
             std::thread::sleep(Duration::from_millis(250));
             crate::bench_memory::wired_limits()
@@ -1598,6 +1624,43 @@ pub fn exchange_cache_limit(bytes: u64) -> Result<u64, TextError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_policy_sizes_repacked_external_gguf_mtp() {
+        use crate::{gguf, quant_convert::Target};
+
+        let fixture = gguf::mtp_tests::Fixture::new();
+        let merged = gguf::Checkpoint::open_with_mtp(&fixture.main, &fixture.head).unwrap();
+        let checkpoint = Checkpoint::from_gguf(&merged);
+        let policy = resolve(
+            &LoadPolicyInput {
+                entry: Entry::Batch { streams: 1 },
+                mtp: true,
+                ..LoadPolicyInput::serve()
+            },
+            &checkpoint,
+            &EnvKnobs::default(),
+        );
+        assert_eq!(policy.load, ModelLoad::Mtp);
+        let planned = |load, gguf| {
+            planned_resident_weight_bytes_with_gguf(
+                &fixture.main,
+                load,
+                Target::Auto,
+                1,
+                None,
+                0,
+                0,
+                gguf,
+            )
+            .unwrap()
+        };
+        let trunk = planned(ModelLoad::Plain, None);
+        assert_eq!(planned(ModelLoad::Plain, Some(&merged)), trunk);
+        let total = planned(policy.load, Some(&merged));
+        assert_eq!(total, merged.resident_bytes_for(true).unwrap());
+        assert!(total > trunk);
+    }
 
     #[test]
     fn bailing_wired_cap_clamps_available_headroom() {

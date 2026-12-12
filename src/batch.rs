@@ -49,6 +49,7 @@ pub struct Options {
     pub glm_sparse_nax: bool,
     pub mtp: bool,
     pub no_mtp: bool,
+    pub mtp_file: Option<PathBuf>,
     pub draft_model: Option<PathBuf>,
     pub draft_quant: Option<vesperforge::dflash2::DraftQuant>,
     pub stream: bool,
@@ -831,6 +832,24 @@ fn lane_plan(
     Ok((plan_for_batch_lane(plan, use_external_draft), use_external_draft))
 }
 
+pub(crate) fn check_batch_mtp_file(
+    kind: precision::ModelKind,
+    plan: Plan,
+    max_width: usize,
+    can_prefill_mtp: bool,
+) -> Result<(), (&'static str, String)> {
+    if can_prefill_mtp && plan.for_decode_width(max_width).allows_mtp(kind) {
+        Ok(())
+    } else {
+        Err((
+            "mtp",
+            format!(
+                "--mtp-file requires greedy unconstrained decoding and a precision plan that supports MTP at width {max_width}"
+            ),
+        ))
+    }
+}
+
 fn admit<'model>(
     model: &'model TextModel,
     chat: &Chat,
@@ -844,6 +863,7 @@ fn admit<'model>(
     think: (Option<u32>, Option<u32>),
     context_length: Option<usize>,
     cache: Option<(&CacheScope, [u8; 32])>,
+    require_mtp: bool,
 ) -> Result<Lane<'model>, (&'static str, String)> {
     let line_no = request.line_no;
     let tools = dialect::canonical_tools(&request.tools)
@@ -967,6 +987,9 @@ fn admit<'model>(
     let mtp = !use_external_draft
         && !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
         && text_engine::session_mtp(model.kind(), model.mtp_loaded(), plan, !special);
+    if require_mtp {
+        check_batch_mtp_file(model.kind(), plan, max_width, mtp)?;
+    }
     if mtp {
         session.enable_mtp().map_err(|err| ("mtp", err.to_string()))?;
     }
@@ -3131,15 +3154,33 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     reclaim_telemetry::capture(|| run_batch(options, output))
 }
 
+pub(crate) fn comparison_margins(
+    attached: bool,
+    requested: Option<&OsStr>,
+    has_mtp_file: bool,
+) -> CliResult<bool> {
+    let observe = attached && requested == Some(OsStr::new("1"));
+    // Per-token margins require ordinary readouts instead of MTP verification.
+    if observe && has_mtp_file {
+        return Err("--mtp-file cannot be used with batch comparison margins".into());
+    }
+    Ok(observe)
+}
+
 fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     precision::candidate_plan_override()?;
     crate::quant_convert::set_quiet(options.quiet);
     let path = crate::model_path(options.model)?;
     crate::validate_model_path(&path)?;
+    let gguf = crate::open_cli_gguf(&path, options.mtp_file.as_deref())?;
     let comparison = private_pipe::open("VESPERFORGE_BATCH_COMPARE_FD")?;
+    let observe_margins = comparison_margins(
+        comparison.is_some(),
+        std::env::var_os("VESPERFORGE_BATCH_COMPARE_MARGINS").as_deref(),
+        options.mtp_file.is_some(),
+    )?;
     let token_sink = private_pipe::open("VESPERFORGE_BATCH_TOKEN_FD")?;
     let mut input = Input::open(&options.requests, options.streams)?;
-    let gguf = gguf::is_gguf(&path).then(|| gguf::Checkpoint::open(&path)).transpose()?;
     let gguf_config = gguf.as_ref().map(gguf::Checkpoint::config).transpose()?;
     let chat = match &gguf {
         Some(checkpoint) => Chat::from_gguf(&path, checkpoint)?,
@@ -3202,7 +3243,7 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     // Flash lossless MTP is on by default for one to four streams: W lanes verify their pairs
     // in one 2W-row trunk pass (M5 Ultra, Qwen4-35B-A3B 200K W=4: 210.2 tok/s with MTP vs
     // 178.9 batched one-row decode). VESPERFORGE_FLASH_MTP=0|1 decides explicitly.
-    let flash_mtp = policy.flash_mtp;
+    let flash_mtp = policy.flash_mtp || options.mtp_file.is_some();
     let mut configure_cache = |is_flash| {
         if (is_flash && m1_requested) || checkpoint.deepseek41 {
             cache.enter()?;
@@ -3215,11 +3256,21 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     };
     let wired_budget = match options.wired_gib.filter(|_| !checkpoint.manages_wired_budget()) {
         Some(gib) => Some(glm_wired::Budget::for_checkpoint(
-            gib, &path, policy.load, options.convert.target, options.streams,
+            gib,
+            &path,
+            policy.load,
+            options.convert.target,
+            options.streams,
+            gguf.as_ref(),
         )?),
         None if !policy.wired_candidates_gib.is_empty() => {
             glm_wired::Budget::default_for_checkpoint(
-                &path, policy.wired_candidates_gib, policy.load, options.convert.target, options.streams,
+                &path,
+                policy.wired_candidates_gib,
+                policy.load,
+                options.convert.target,
+                options.streams,
+                gguf.as_ref(),
             )?
         }
         None => None,
@@ -3277,6 +3328,15 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 TextModel::load_bailing_for_context(&path, options.streams, mtp, max_requested,
                     options.wired_gib.map(|gib| gib << 30))?
             }
+        } else if let Some(checkpoint) = gguf.as_ref().filter(|_| options.mtp_file.is_some()) {
+            TextModel::load_gguf_batch_with_options(
+                &path,
+                checkpoint,
+                options.streams,
+                load,
+                &options.convert,
+                configure_cache,
+            )?
         } else {
             load.load_batch_with_options(&path, options.streams, &options.convert, configure_cache)?
         };
@@ -3305,8 +3365,6 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     unsafe { vf_flash_moe_route_counts(moe_route_start.as_mut_ptr()) };
     let glm_post_load_memory = model.is_glm().then(Memory::sample);
     let started = Instant::now();
-    let observe_margins = comparison.is_some()
-        && std::env::var_os("VESPERFORGE_BATCH_COMPARE_MARGINS").is_some_and(|v| v == "1");
     let observe_seeds = comparison.is_some()
         && std::env::var_os("VESPERFORGE_BATCH_COMPARE_SEEDS").is_some_and(|v| v == "1");
     let mut run = Run {
@@ -3411,7 +3469,8 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 reclaim_telemetry::set_stage(Stage::SessionOpen);
                 let admission = admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
                             run.next_admit_seq, (requested, mode), options.streams, think,
-                            options.context_length, snapshot_scope.as_ref().map(|(scope, weights)| (scope, *weights)));
+                            options.context_length, snapshot_scope.as_ref().map(|(scope, weights)| (scope, *weights)),
+                            options.mtp_file.is_some());
                 reclaim_telemetry::set_stage(Stage::Decode);
                 match admission {
                     Ok(lane) => {
@@ -3994,6 +4053,7 @@ mod tests {
                     (None, None),
                     None,
                     None,
+                    false,
                 )
                 .unwrap();
                 assert!(!lane.session.is_decode_ready());
@@ -4122,7 +4182,7 @@ mod tests {
         };
         let request = serde_json::from_value(json!({"id": "rewind", "prompt_ids": [1, 3, 7]})).unwrap();
         let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None).unwrap();
+                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false).unwrap();
         assert!(lane.session.prefill_step_greedy().unwrap().is_some());
         lane.plan = Plan::C_QWEN_DFLASH_QMM;
         lane.session.set_plan(lane.plan).unwrap();
@@ -4173,7 +4233,7 @@ mod tests {
                 "id": "sample", "prompt_ids": [1, 3, 7], "sampling": {"temperature": 0.7},
             })).unwrap();
             let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                                 (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None).unwrap();
+                                 (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false).unwrap();
             assert!(lane.core.special);
             assert!(lane.session.prefill_step_greedy().unwrap().is_some());
             lane.plan = Plan::C_VERIFY_NAX_QMV;
@@ -4228,7 +4288,7 @@ mod tests {
         };
         let request = serde_json::from_value(json!({"id": "rewind", "prompt_ids": [1, 3, 7]})).unwrap();
         let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None).unwrap();
+                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false).unwrap();
         assert!(lane.session.prefill_step_greedy().unwrap().is_some());
         lane.plan = Plan::C_VERIFY_NAX_QMV;
         lane.session.set_plan(lane.plan).unwrap();

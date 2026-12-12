@@ -234,15 +234,48 @@ pub(crate) struct Shard {
 pub struct Checkpoint {
     metadata: BTreeMap<String, Value>,
     pub(crate) shards: Vec<Shard>,
+    external_mtp: Option<ExternalMtp>,
+}
+
+struct ExternalMtp {
+    path: PathBuf,
+    trunk_layers: i32,
 }
 
 fn is_qwen4_architecture(architecture: &str) -> bool {
     matches!(architecture, "qwen4exp" | "qwen4_exp" | "qwen4moe" | "qwen4_moe" | "qwen4")
 }
 
+fn rope_interleaved(value: &Value) -> Result<bool, TextError> {
+    if value.is_null() {
+        return Ok(false);
+    }
+    value
+        .as_bool()
+        .ok_or_else(|| TextError::other("GGUF rope.interleaved must be a boolean".into()))
+}
+
 impl Checkpoint {
     pub fn open(path: &Path) -> Result<Self, TextError> {
         Self::read(path).map_err(|error| TextError::other(format!("{}: {error}", path.display())))
+    }
+
+    /// Open the main GGUF and attach a standalone Flash or Qwen4 NextN head.
+    pub fn open_with_mtp(path: &Path, mtp: &Path) -> Result<Self, TextError> {
+        if !is_gguf(path) {
+            return Err(TextError::other(
+                "--mtp-file requires a GGUF --model".into(),
+            ));
+        }
+        let mut checkpoint = Self::open(path)?;
+        checkpoint
+            .attach_mtp(mtp)
+            .map_err(|error| TextError::other(format!("--mtp-file {}: {error}", mtp.display())))?;
+        Ok(checkpoint)
+    }
+
+    pub(crate) fn external_mtp_path(&self) -> Option<&Path> {
+        self.external_mtp.as_ref().map(|mtp| mtp.path.as_path())
     }
 
     pub fn get(&self, key: &str) -> &Value {
@@ -290,15 +323,12 @@ impl Checkpoint {
             }
             shards.push(shard);
         }
-        if !unsupported.is_empty() {
-            let types = unsupported
-                .into_iter()
-                .map(|(id, count)| format!("{id} ({}): {count}", unsupported_type_name(id)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(invalid(format!("unsupported GGUF tensor types (tensor counts): {types}")));
-        }
-        let checkpoint = Self { metadata, shards };
+        check_encodings(unsupported)?;
+        let checkpoint = Self {
+            metadata,
+            shards,
+            external_mtp: None,
+        };
         if checkpoint.architecture().is_empty() {
             return Err(invalid("GGUF has no architecture"));
         }
@@ -315,6 +345,20 @@ impl Checkpoint {
         }
         Ok(checkpoint)
     }
+}
+
+fn check_encodings(unsupported: BTreeMap<u32, usize>) -> io::Result<()> {
+    if unsupported.is_empty() {
+        return Ok(());
+    }
+    let types = unsupported
+        .into_iter()
+        .map(|(id, count)| format!("{id} ({}): {count}", unsupported_type_name(id)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(invalid(format!(
+        "unsupported GGUF tensor types (tensor counts): {types}"
+    )))
 }
 
 /// Return the complete ordered shard set for a GGUF checkpoint path.
@@ -549,6 +593,9 @@ impl Checkpoint {
     }
 
     fn trunk_layers(&self) -> Result<i32, TextError> {
+        if let Some(mtp) = &self.external_mtp {
+            return Ok(mtp.trunk_layers);
+        }
         let count = self.uint("block_count")?;
         let draft = self.uint_or("nextn_predict_layers", i32::from(self.has_mtp()))?;
         if count <= draft || draft > 1 {
@@ -557,6 +604,347 @@ impl Checkpoint {
             ));
         }
         Ok(count - draft)
+    }
+
+    fn attach_mtp(&mut self, path: &Path) -> Result<(), TextError> {
+        if !is_qwen4_architecture(self.architecture()) {
+            return Err(TextError::other(
+                "an external GGUF head requires Flash-Next or Qwen4 MoE".into(),
+            ));
+        }
+        let main_shapes: BTreeMap<_, _> = self
+            .shards
+            .iter()
+            .flat_map(|shard| &shard.tensors)
+            .map(|tensor| (tensor.name.as_str(), tensor.dims.as_slice()))
+            .collect();
+        if self.uint_or("nextn_predict_layers", 0)? != 0
+            || main_shapes
+                .keys()
+                .any(|name| name.starts_with("blk.") && name.contains(".nextn."))
+        {
+            return Err(TextError::other(
+                "the main GGUF already contains an MTP head".into(),
+            ));
+        }
+        let trunk_layers = self.trunk_layers()?;
+        let path = std::path::absolute(path).map_err(|err| TextError::other(err.to_string()))?;
+        let (mut shard, metadata) = (|| -> io::Result<_> {
+            let mut unsupported = BTreeMap::new();
+            let (shard, metadata) = read_shard(&path, &mut unsupported)?;
+            check_encodings(unsupported)?;
+            shard.pin.verify()?;
+            Ok((shard, metadata))
+        })()
+        .map_err(|err| TextError::other(err.to_string()))?;
+        if metadata
+            .get("split.no")
+            .is_some_and(|n| n.as_u64() != Some(0))
+            || metadata
+                .get("split.count")
+                .is_some_and(|n| n.as_u64() != Some(1))
+            || metadata
+                .get("split.tensors.count")
+                .is_some_and(|n| n.as_u64() != Some(shard.tensors.len() as u64))
+        {
+            return Err(TextError::other(
+                "the external GGUF head must be one complete file".into(),
+            ));
+        }
+        let architecture = metadata.get("general.architecture").unwrap_or(&Value::Null);
+        let arch = architecture.as_str().unwrap_or(self.architecture());
+        if (!architecture.is_null() && architecture.as_str().is_none())
+            || !is_qwen4_architecture(arch)
+        {
+            return Err(TextError::other(
+                "the external GGUF head declares an incompatible architecture".into(),
+            ));
+        }
+        for key in [
+            "embedding_length",
+            "attention.head_count",
+            "attention.head_count_kv",
+            "attention.key_length",
+            "attention.value_length",
+            "attention.indexer.head_count",
+            "attention.indexer.key_length",
+            "expert_count",
+            "expert_used_count",
+            "expert_feed_forward_length",
+            "expert_shared_feed_forward_length",
+            "hyper_connection.count",
+            "hyper_connection.low_rank",
+            "rope.dimension_count",
+        ] {
+            let base = self.arch(key);
+            if !base.is_null()
+                && metadata
+                    .get(&format!("{arch}.{key}"))
+                    .is_some_and(|v| v != base)
+            {
+                return Err(TextError::other(format!(
+                    "external GGUF head geometry differs at {key}"
+                )));
+            }
+        }
+        let external_rope = metadata
+            .get(&format!("{arch}.rope.interleaved"))
+            .unwrap_or(&Value::Null);
+        if rope_interleaved(self.arch("rope.interleaved"))? != rope_interleaved(external_rope)? {
+            return Err(TextError::other(
+                "external GGUF head geometry differs at rope.interleaved".into(),
+            ));
+        }
+
+        let prefix = format!("blk.{trunk_layers}.");
+        let eh_proj = format!("{prefix}nextn.eh_proj.weight");
+        let hidden = self.uint("embedding_length")?;
+        let combined = hidden
+            .checked_mul(2)
+            .ok_or_else(|| TextError::other("invalid GGUF MTP embedding width".into()))?;
+        let mut names = BTreeSet::new();
+        let mut imports = BTreeMap::new();
+        for tensor in &shard.tensors {
+            let name = tensor.name.as_str();
+            let shared = matches!(
+                name,
+                "token_embd.weight" | "output.weight" | "output_norm.weight"
+            );
+            if !names.insert(name) || (!shared && main_shapes.contains_key(name)) {
+                return Err(TextError::other(format!(
+                    "duplicate GGUF tensor {name}"
+                )));
+            }
+            if shared {
+                let main_shape = match main_shapes.get(name) {
+                    None if name == "output.weight" => main_shapes.get("token_embd.weight"),
+                    shape => shape,
+                }
+                .ok_or_else(|| {
+                    TextError::other(format!(
+                        "external GGUF shared tensor {name} has no main counterpart"
+                    ))
+                })?;
+                if tensor.dims.as_slice() != *main_shape {
+                    return Err(TextError::other(format!(
+                        "external GGUF shared tensor {name} has shape {:?}, expected {main_shape:?}",
+                        tensor.dims
+                    )));
+                }
+                continue;
+            }
+            if !name.starts_with(&prefix) {
+                return Err(TextError::other(format!(
+                    "external GGUF tensor {} must belong to layer {trunk_layers}",
+                    tensor.name
+                )));
+            }
+            if tensor.name == eh_proj && tensor.dims.as_slice() != [hidden, combined] {
+                return Err(TextError::other(format!(
+                    "invalid GGUF MTP geometry for {eh_proj}"
+                )));
+            }
+            let specs = self.import_specs(tensor, trunk_layers, true)?;
+            if specs.is_empty() {
+                return Err(TextError::other(format!(
+                    "unsupported external GGUF tensor {}",
+                    tensor.name
+                )));
+            }
+            for spec in specs {
+                if imports.insert(spec.name.clone(), spec.dims).is_some() {
+                    return Err(TextError::other(format!(
+                        "duplicate GGUF MTP weight {}",
+                        spec.name
+                    )));
+                }
+            }
+        }
+        if !names.contains(eh_proj.as_str()) {
+            return Err(TextError::other(format!(
+                "missing GGUF MTP tensor {eh_proj}"
+            )));
+        }
+        if main_shapes.keys().any(|name| name.starts_with(&prefix)) {
+            return Err(TextError::other(format!(
+                "the main GGUF already uses layer {trunk_layers}"
+            )));
+        }
+        self.check_external_mtp_shapes(imports)?;
+        shard
+            .tensors
+            .retain(|tensor| tensor.name.starts_with(&prefix));
+        self.shards.push(shard);
+        self.external_mtp = Some(ExternalMtp { path, trunk_layers });
+        Ok(())
+    }
+
+    fn check_external_mtp_shapes(
+        &self,
+        mut imports: BTreeMap<String, Vec<i32>>,
+    ) -> Result<(), TextError> {
+        let product = |a: i32, b: i32| {
+            a.checked_mul(b)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| TextError::other("invalid GGUF MTP geometry".into()))
+        };
+        let hidden = self.uint("embedding_length")?;
+        let hc = self.uint("hyper_connection.count")?;
+        let rank = self.uint("hyper_connection.low_rank")?;
+        let streams = product(hidden, hc)?;
+        let head = self.uint_or(
+            "attention.key_length",
+            self.uint("rope.dimension_count")?.saturating_mul(4),
+        )?;
+        let q = product(self.uint("attention.head_count")?, head)?;
+        let kv = product(self.uint("attention.head_count_kv")?, head)?;
+        let index = self.uint("attention.indexer.key_length")?;
+        let index_q = product(self.uint("attention.indexer.head_count")?, index)?;
+        let experts = self.uint("expert_count")?;
+        let inner = self.uint("expert_feed_forward_length")?;
+        let shared = self.uint_or("expert_shared_feed_forward_length", inner)?;
+        let split_index =
+            !imports.contains_key("mtp.layers.0.self_attn.indexer.index_qk_proj.weight");
+        let mut check = |name: &str,
+                         expected: &[i32],
+                         alternate: Option<&[i32]>,
+                         required: bool| {
+            let name = format!("mtp.{name}");
+            match imports.remove(&name) {
+                Some(shape)
+                    if shape.as_slice() == expected || alternate == Some(shape.as_slice()) =>
+                {
+                    Ok(())
+                }
+                Some(shape) => Err(TextError::other(format!(
+                    "invalid GGUF MTP geometry for {name}: expected {expected:?}, found {shape:?}"
+                ))),
+                None if !required => Ok(()),
+                None => Err(TextError::other(format!("missing GGUF MTP weight {name}"))),
+            }
+        };
+        let shapes: &[(&str, &[i32])] = &[
+            ("fc_embedding.weight", &[hidden, hidden]),
+            ("fc_hidden.weight", &[hidden, hidden]),
+            ("pre_fc_norm_embedding.weight", &[hidden]),
+            ("pre_fc_norm_hidden.weight", &[streams]),
+            (
+                "layers.0.self_attn.q_proj.weight",
+                &[product(q, 2)?, hidden],
+            ),
+            ("layers.0.self_attn.k_proj.weight", &[kv, hidden]),
+            ("layers.0.self_attn.v_proj.weight", &[kv, hidden]),
+            ("layers.0.self_attn.o_proj.weight", &[hidden, q]),
+            ("layers.0.self_attn.q_norm.weight", &[head]),
+            ("layers.0.self_attn.k_norm.weight", &[head]),
+            ("layers.0.self_attn.indexer.q_layernorm.weight", &[index]),
+            ("layers.0.self_attn.indexer.k_layernorm.weight", &[index]),
+            ("layers.0.mlp.gate.weight", &[experts, hidden]),
+            (
+                "layers.0.mlp.switch_mlp.gate_proj.weight",
+                &[experts, inner, hidden],
+            ),
+            (
+                "layers.0.mlp.switch_mlp.up_proj.weight",
+                &[experts, inner, hidden],
+            ),
+            (
+                "layers.0.mlp.switch_mlp.down_proj.weight",
+                &[experts, hidden, inner],
+            ),
+            (
+                "layers.0.mlp.shared_expert.gate_proj.weight",
+                &[shared, hidden],
+            ),
+            (
+                "layers.0.mlp.shared_expert.up_proj.weight",
+                &[shared, hidden],
+            ),
+            (
+                "layers.0.mlp.shared_expert.down_proj.weight",
+                &[hidden, shared],
+            ),
+            ("layers.0.mlp.shared_expert_gate.weight", &[1, hidden]),
+        ];
+        for &(name, shape) in shapes {
+            check(name, shape, None, true)?;
+        }
+        let indexer = "layers.0.self_attn.indexer";
+        if split_index {
+            check(
+                &format!("{indexer}.q_part.weight"),
+                &[index_q, hidden],
+                None,
+                true,
+            )?;
+            check(
+                &format!("{indexer}.k_part.weight"),
+                &[index, hidden],
+                None,
+                true,
+            )?;
+        } else {
+            let rows = index_q
+                .checked_add(index)
+                .ok_or_else(|| TextError::other("invalid GGUF MTP indexer width".into()))?;
+            check(
+                &format!("{indexer}.index_qk_proj.weight"),
+                &[rows, hidden],
+                None,
+                true,
+            )?;
+        }
+        for (site, inject) in [
+            ("hyper_connection_mixer", false),
+            ("layers.0.attn_hyper_connection", true),
+            ("layers.0.mlp_hyper_connection", true),
+        ] {
+            check(
+                &format!("{site}.hc_norm.weight"),
+                &[streams],
+                Some(&[hc, hidden]),
+                true,
+            )?;
+            check(
+                &format!("{site}.input_mix_weight_down.weight"),
+                &[rank, streams],
+                None,
+                true,
+            )?;
+            check(
+                &format!("{site}.input_mix_weight_up.weight"),
+                &[streams, rank],
+                None,
+                true,
+            )?;
+            if inject {
+                check(
+                    &format!("{site}.block_inject_weight.weight"),
+                    &[hc, streams],
+                    None,
+                    true,
+                )?;
+            }
+        }
+        for name in [
+            "norm.weight",
+            "layers.0.input_layernorm.weight",
+            "layers.0.post_attention_layernorm.weight",
+        ] {
+            check(name, &[hidden], None, false)?;
+        }
+        check(
+            "layers.0.mlp.gate.e_score_correction_bias",
+            &[experts],
+            None,
+            false,
+        )?;
+        if let Some((name, _)) = imports.first_key_value() {
+            return Err(TextError::other(format!(
+                "unexpected GGUF MTP weight {name}"
+            )));
+        }
+        Ok(())
     }
 
     fn layers(&self, count: i32, sparse: &'static str) -> Result<Vec<&'static str>, TextError> {
@@ -1343,6 +1731,18 @@ impl Checkpoint {
         ) {
             let low = self.uint("hyper_connection.low_rank")?;
             let hc = self.uint("hyper_connection.count")?;
+            if draft
+                && flash
+                && !low
+                    .checked_add(hc)
+                    .zip(hc.checked_mul(self.uint("embedding_length")?))
+                    .is_some_and(|(rows, width)| tensor.dims.as_slice() == [rows, width])
+            {
+                return Err(TextError::other(format!(
+                    "invalid GGUF MTP geometry for {}: expected low-rank plus inject rows and the full HC width",
+                    tensor.name
+                )));
+            }
             let site = if leaf.starts_with("hc_attn") {
                 "attn_hyper_connection"
             } else {
@@ -1465,7 +1865,7 @@ impl Checkpoint {
         {
             transform.flags |= CENTERED;
         }
-        if self.arch("rope.interleaved").as_bool() == Some(true) && name.contains(".self_attn.") {
+        if name.contains(".self_attn.") && rope_interleaved(self.arch("rope.interleaved"))? {
             let leaf = name.rsplit_once(".self_attn.").unwrap().1;
             let width = match leaf {
                 "q_proj.weight" | "k_proj.weight" | "q_norm.weight" | "k_norm.weight" => self
@@ -1790,11 +2190,16 @@ impl Checkpoint {
     }
 
     pub(crate) async fn cache_path_steps(&self, dir: &Path, mtp: bool) -> Result<PathBuf, TextError> {
+        let external_pin = self.external_mtp.as_ref().and_then(|_| self.shards.last())
+            .map(|shard| shard.pin.clone());
         let shards: Vec<_> = self.shards.iter()
             .map(|shard| (shard.pin.file.clone(), shard.data_offset))
             .collect();
         let cache = dir.to_path_buf();
         let (sizes, digests) = crate::text::load_io(crate::text::cooperative_load(), move |cancel| {
+            if let Some(pin) = &external_pin {
+                pin.verify()?;
+            }
             let mut regions = Vec::with_capacity(shards.len());
             let mut sizes = Vec::with_capacity(shards.len());
             for (file, data_offset) in &shards {
@@ -1803,6 +2208,9 @@ impl Checkpoint {
                 sizes.push((len, *data_offset));
             }
             let digests = crate::weight_digest::digest_files_cancellable(&regions, Some(&cache), cancel)?;
+            if let Some(pin) = &external_pin {
+                pin.verify()?;
+            }
             Ok((sizes, digests))
         })
         .await
@@ -1814,6 +2222,10 @@ impl Checkpoint {
             hash.update(&len.to_le_bytes());
             hash.update(&data_offset.to_le_bytes());
             hash.update(&digest);
+        }
+        if let Some(path) = self.external_mtp_path() {
+            hash.update(b"external-mtp\0");
+            hash.update(path.as_os_str().as_encoded_bytes());
         }
         let key = hash
             .finalize()
@@ -2011,6 +2423,453 @@ fn cache_filename(path: &Path) -> Result<CString, TextError> {
 }
 
 #[cfg(test)]
+pub(crate) mod mtp_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LAYERS: i32 = 2;
+    const ARCH: &str = "qwen4exp";
+
+    pub(crate) struct Fixture {
+        pub(crate) dir: PathBuf,
+        pub(crate) main: PathBuf,
+        pub(crate) head: PathBuf,
+    }
+
+    impl Fixture {
+        pub(crate) fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "vf-gguf-mtp-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            let fixture = Self {
+                main: dir.join("main.gguf"),
+                head: dir.join("head.gguf"),
+                dir,
+            };
+            write(
+                &fixture.main,
+                &main_metadata(),
+                &[("blk.0.attn_norm.weight".into(), vec![8])],
+                0,
+            );
+            fixture.write_head(&fixture.head, 0);
+            fixture
+        }
+
+        pub(crate) fn write_head(&self, path: &Path, marker: u8) {
+            write(
+                path,
+                &[("general.architecture".into(), json!(ARCH))],
+                &head_tensors(LAYERS),
+                marker,
+            );
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn main_metadata() -> Vec<(String, Value)> {
+        let mut metadata = [
+            ("block_count", LAYERS),
+            ("embedding_length", 8),
+            ("context_length", 64),
+            ("attention.head_count", 2),
+            ("attention.head_count_kv", 1),
+            ("attention.key_length", 4),
+            ("attention.indexer.head_count", 2),
+            ("attention.indexer.key_length", 2),
+            ("attention.indexer.top_k", 4),
+            ("rope.dimension_count", 2),
+            ("ssm.time_step_rank", 2),
+            ("ssm.group_count", 2),
+            ("ssm.state_size", 4),
+            ("ssm.inner_size", 8),
+            ("ssm.conv_kernel", 4),
+            ("expert_count", 4),
+            ("expert_used_count", 2),
+            ("expert_feed_forward_length", 4),
+            ("hyper_connection.count", 2),
+            ("hyper_connection.low_rank", 2),
+            ("ple.ngram_size", 2),
+            ("ple.heads_per_ngram", 2),
+            ("ple.conv_kernel", 4),
+        ]
+        .into_iter()
+        .map(|(key, value)| (format!("{ARCH}.{key}"), json!(value)))
+        .collect::<Vec<_>>();
+        metadata.extend([
+            ("general.architecture".into(), json!(ARCH)),
+            (
+                format!("{ARCH}.attention.layer_norm_rms_epsilon"),
+                json!(1e-6),
+            ),
+            ("tokenizer.ggml.tokens".into(), json!(["a", "b"])),
+            ("tokenizer.ggml.eos_token_id".into(), json!(1)),
+        ]);
+        metadata
+    }
+
+    fn head_tensors(layer: i32) -> Vec<(String, Vec<i32>)> {
+        let shapes: &[(&str, &[i32])] = &[
+            ("nextn.eh_proj.weight", &[8, 16]),
+            ("nextn.enorm.weight", &[8]),
+            ("nextn.hnorm.weight", &[16]),
+            ("nextn.hc_head_norm.weight", &[16]),
+            ("nextn.hc_head_down.weight", &[2, 16]),
+            ("nextn.hc_head_up.weight", &[16, 2]),
+            ("attn_q.weight", &[16, 8]),
+            ("attn_k.weight", &[4, 8]),
+            ("attn_v.weight", &[4, 8]),
+            ("attn_output.weight", &[8, 8]),
+            ("attn_q_norm.weight", &[4]),
+            ("attn_k_norm.weight", &[4]),
+            ("indexer.q_norm.weight", &[2]),
+            ("indexer.k_norm.weight", &[2]),
+            ("indexer.q_proj.weight", &[4, 8]),
+            ("indexer.k_proj.weight", &[2, 8]),
+            ("ffn_gate_inp.weight", &[4, 8]),
+            ("ffn_gate_up_exps.weight", &[4, 8, 8]),
+            ("ffn_down_exps.weight", &[4, 8, 4]),
+            ("ffn_gate_shexp.weight", &[4, 8]),
+            ("ffn_up_shexp.weight", &[4, 8]),
+            ("ffn_down_shexp.weight", &[8, 4]),
+            ("ffn_gate_inp_shexp.weight", &[8]),
+            ("hc_attn_norm.weight", &[2, 8]),
+            ("hc_attn_down_inject.weight", &[4, 16]),
+            ("hc_attn_up.weight", &[16, 2]),
+            ("hc_ffn_norm.weight", &[16]),
+            ("hc_ffn_down.weight", &[2, 16]),
+            ("hc_ffn_inject.weight", &[2, 16]),
+            ("hc_ffn_up.weight", &[16, 2]),
+        ];
+        shapes
+            .iter()
+            .map(|(leaf, shape)| (format!("blk.{layer}.{leaf}"), shape.to_vec()))
+            .collect()
+    }
+
+    fn write(
+        path: &Path,
+        metadata: &[(String, Value)],
+        tensors: &[(String, Vec<i32>)],
+        marker: u8,
+    ) {
+        fn string(bytes: &mut Vec<u8>, s: &str) {
+            bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(s.as_bytes());
+        }
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+        for (key, value) in metadata {
+            string(&mut bytes, key);
+            if let Some(n) = value.as_u64() {
+                bytes.extend_from_slice(&4u32.to_le_bytes());
+                bytes.extend_from_slice(&(n as u32).to_le_bytes());
+            } else if let Some(n) = value.as_f64() {
+                bytes.extend_from_slice(&12u32.to_le_bytes());
+                bytes.extend_from_slice(&n.to_le_bytes());
+            } else if let Some(s) = value.as_str() {
+                bytes.extend_from_slice(&8u32.to_le_bytes());
+                string(&mut bytes, s);
+            } else if let Some(flag) = value.as_bool() {
+                bytes.extend_from_slice(&7u32.to_le_bytes());
+                bytes.push(u8::from(flag));
+            } else {
+                let values = value.as_array().unwrap();
+                bytes.extend_from_slice(&9u32.to_le_bytes());
+                bytes.extend_from_slice(&8u32.to_le_bytes());
+                bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
+                for value in values {
+                    string(&mut bytes, value.as_str().unwrap());
+                }
+            }
+        }
+        let mut offset = 0usize;
+        for (name, shape) in tensors {
+            string(&mut bytes, name);
+            bytes.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+            for &dim in shape.iter().rev() {
+                bytes.extend_from_slice(&(dim as u64).to_le_bytes());
+            }
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(offset as u64).to_le_bytes());
+            let size = shape.iter().map(|&n| n as usize).product::<usize>() * 4;
+            offset += size.next_multiple_of(32);
+        }
+        bytes.resize(bytes.len().next_multiple_of(32) + offset, marker);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn gguf_external_mtp_keeps_main_layers_and_tokenizer() {
+        let fixture = Fixture::new();
+        let base = Checkpoint::open(&fixture.main).unwrap();
+        let side = Checkpoint::open(&fixture.head).unwrap();
+        assert!(side.get("tokenizer.ggml.tokens").is_null());
+        let merged = Checkpoint::open_with_mtp(&fixture.main, &fixture.head).unwrap();
+        assert!(base.arch("nextn_predict_layers").is_null());
+        assert!(!base.has_mtp());
+        assert!(merged.has_mtp());
+        assert_eq!(merged.trunk_layers().unwrap(), LAYERS);
+        assert_eq!(merged.config().unwrap(), base.config().unwrap());
+        assert_eq!(merged.strings("tokenizer.ggml.tokens").unwrap(), ["a", "b"]);
+        assert_eq!(
+            merged.file_bytes().unwrap(),
+            base.file_bytes().unwrap() + side.file_bytes().unwrap()
+        );
+        assert_eq!(
+            merged.resident_bytes_for(false).unwrap(),
+            base.resident_bytes_for(false).unwrap()
+        );
+        assert!(
+            merged.resident_bytes_for(true).unwrap() > merged.resident_bytes_for(false).unwrap()
+        );
+        let missing = fixture.dir.join("missing.gguf");
+        let err = Checkpoint::open_with_mtp(&fixture.main, &missing)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("--mtp-file") && err.contains("missing.gguf"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gguf_external_mtp_validates_but_does_not_import_shared_copies() {
+        let fixture = Fixture::new();
+        let embedding = ("token_embd.weight".to_owned(), vec![2, 8]);
+        let output = ("output.weight".to_owned(), vec![2, 8]);
+        let norm = ("output_norm.weight".to_owned(), vec![8]);
+        for tied in [false, true] {
+            let mut main = vec![embedding.clone(), norm.clone()];
+            if !tied {
+                main.push(output.clone());
+            }
+            write(&fixture.main, &main_metadata(), &main, 0);
+            fixture.write_head(&fixture.head, 0);
+            let head_only = Checkpoint::open_with_mtp(&fixture.main, &fixture.head).unwrap();
+            let old_bytes = head_only.file_bytes().unwrap();
+
+            let mut tensors = head_tensors(LAYERS);
+            tensors.extend([embedding.clone(), output.clone(), norm.clone()]);
+            write(&fixture.head, &[], &tensors, 1);
+            let merged = Checkpoint::open_with_mtp(&fixture.main, &fixture.head).unwrap();
+            assert!(
+                merged.shards[1]
+                    .tensors
+                    .iter()
+                    .all(|t| t.name.starts_with("blk.2."))
+            );
+            assert_eq!(
+                merged.shards[1].tensors.len(),
+                head_only.shards[1].tensors.len()
+            );
+            assert_eq!(merged.shards[0].tensors.len(), main.len());
+            assert!(
+                merged.shards[0]
+                    .tensors
+                    .iter()
+                    .any(|t| t.name == "token_embd.weight")
+            );
+            assert_eq!(merged.has("output.weight"), !tied);
+            assert_eq!(merged.config().unwrap(), head_only.config().unwrap());
+            assert_eq!(merged.resident_bytes(), head_only.resident_bytes());
+            assert_eq!(
+                merged.resident_bytes_for(true).unwrap(),
+                head_only.resident_bytes_for(true).unwrap()
+            );
+            assert!(merged.file_bytes().unwrap() > old_bytes);
+        }
+    }
+
+    #[test]
+    fn gguf_external_mtp_rejects_bad_or_repeated_shared_copies() {
+        let fixture = Fixture::new();
+        let embedding = ("token_embd.weight".to_owned(), vec![2, 8]);
+        let output = ("output.weight".to_owned(), vec![2, 8]);
+        write(
+            &fixture.main,
+            &main_metadata(),
+            &[embedding, output.clone()],
+            0,
+        );
+        for (extra, expected) in [
+            (
+                vec![("output.weight".to_owned(), vec![3, 8])],
+                "external GGUF shared tensor output.weight has shape [3, 8], expected [2, 8]",
+            ),
+            (
+                vec![output.clone(), output],
+                "duplicate GGUF tensor output.weight",
+            ),
+            (
+                vec![("output_norm.weight".to_owned(), vec![8])],
+                "external GGUF shared tensor output_norm.weight has no main counterpart",
+            ),
+            (
+                vec![("unknown.weight".to_owned(), vec![8])],
+                "external GGUF tensor unknown.weight must belong to layer 2",
+            ),
+        ] {
+            let mut tensors = head_tensors(LAYERS);
+            tensors.extend(extra);
+            write(&fixture.head, &[], &tensors, 0);
+            let err = Checkpoint::open_with_mtp(&fixture.main, &fixture.head)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn gguf_external_mtp_rejects_wrong_layer_duplicates_missing_and_mismatched_geometry() {
+        let fixture = Fixture::new();
+        let good = head_tensors(LAYERS);
+        let assert_error =
+            |metadata: &[(String, Value)], tensors: &[(String, Vec<i32>)], want: &str| {
+                write(&fixture.head, metadata, tensors, 0);
+                let err = Checkpoint::open_with_mtp(&fixture.main, &fixture.head)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(err.contains(want), "{err}");
+            };
+        assert_error(&[], &head_tensors(LAYERS - 1), "must belong to layer 2");
+        for tensor in [good[0].clone(), ("blk.0.attn_norm.weight".into(), vec![8])] {
+            let mut duplicate = good.clone();
+            duplicate.push(tensor);
+            assert_error(&[], &duplicate, "duplicate GGUF tensor");
+        }
+        assert_error(&[], &good[1..], "nextn.eh_proj.weight");
+        let mut missing = good.clone();
+        missing.pop();
+        assert_error(&[], &missing, "missing GGUF MTP weight");
+        for key in [
+            "nextn.eh_proj.weight",
+            "attn_q.weight",
+            "ffn_down_exps.weight",
+        ] {
+            let mut wrong = good.clone();
+            wrong
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(key))
+                .unwrap()
+                .1[0] += 1;
+            assert_error(&[], &wrong, "invalid GGUF MTP geometry");
+        }
+        assert_error(
+            &[(format!("{ARCH}.expert_count"), json!(8))],
+            &good,
+            "geometry differs at expert_count",
+        );
+        let mut mixed = good.clone();
+        mixed.push((
+            format!("blk.{LAYERS}.indexer.index_qk_proj.weight"),
+            vec![6, 8],
+        ));
+        assert_error(&[], &mixed, "unexpected GGUF MTP weight");
+        let mut embedded = main_metadata();
+        embedded.push((format!("{ARCH}.nextn_predict_layers"), json!(1)));
+        write(&fixture.main, &embedded, &good, 0);
+        let err = Checkpoint::open_with_mtp(&fixture.main, &fixture.head)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("already contains an MTP head"), "{err}");
+    }
+
+    #[test]
+    fn gguf_external_mtp_requires_matching_effective_rope_interleaving() {
+        let fixture = Fixture::new();
+        let rope = format!("{ARCH}.rope.interleaved");
+        for main_flag in [None, Some(false), Some(true)] {
+            let mut main = main_metadata();
+            main.extend(main_flag.map(|flag| (rope.clone(), json!(flag))));
+            write(
+                &fixture.main,
+                &main,
+                &[("blk.0.attn_norm.weight".into(), vec![8])],
+                0,
+            );
+            for head_flag in [None, Some(false), Some(true)] {
+                let head = head_flag.map(|flag| (rope.clone(), json!(flag)));
+                write(&fixture.head, head.as_slice(), &head_tensors(LAYERS), 0);
+                let result = Checkpoint::open_with_mtp(&fixture.main, &fixture.head);
+                if main_flag.unwrap_or(false) == head_flag.unwrap_or(false) {
+                    assert!(result.is_ok(), "{main_flag:?} / {head_flag:?}");
+                } else {
+                    let err = result.err().unwrap().to_string();
+                    assert!(
+                        err.contains("geometry differs at rope.interleaved"),
+                        "{err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gguf_external_mtp_checks_raw_hc_shapes_before_splitting() {
+        let fixture = Fixture::new();
+        let head_shapes = head_tensors(LAYERS);
+        let rejected = |tensors: &[(String, Vec<i32>)], label: &str| {
+            write(&fixture.head, &[], tensors, 0);
+            let err = Checkpoint::open_with_mtp(&fixture.main, &fixture.head)
+                .err()
+                .expect(label)
+                .to_string();
+            assert!(err.contains("invalid GGUF MTP geometry"), "{label}: {err}");
+        };
+        for site in ["attn", "ffn"] {
+            let mut tensors = head_shapes.clone();
+            let fused = format!("blk.{LAYERS}.hc_{site}_down_inject.weight");
+            if site == "ffn" {
+                tensors.retain(|(name, _)| {
+                    !name.ends_with("hc_ffn_down.weight") && !name.ends_with("hc_ffn_inject.weight")
+                });
+                tensors.push((fused.clone(), vec![4, 16]));
+            }
+            write(&fixture.head, &[], &tensors, 0);
+            assert!(Checkpoint::open_with_mtp(&fixture.main, &fixture.head).is_ok());
+            for shape in [vec![5, 16], vec![3, 16], vec![4, 17], vec![1, 4, 16]] {
+                tensors
+                    .iter_mut()
+                    .find(|(name, _)| name == &fused)
+                    .unwrap()
+                    .1 = shape;
+                rejected(&tensors, &fused);
+            }
+        }
+        for leaf in [
+            "hc_attn_up.weight",
+            "hc_ffn_down.weight",
+            "hc_ffn_up.weight",
+            "hc_ffn_inject.weight",
+        ] {
+            let mut tensors = head_shapes.clone();
+            tensors
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(leaf))
+                .unwrap()
+                .1[0] += 1;
+            rejected(&tensors, leaf);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -2022,7 +2881,11 @@ mod tests {
         metadata.insert(format!("{arch}.ssm.time_step_rank"), json!(32));
         metadata.insert(format!("{arch}.ssm.inner_size"), json!(4096));
         metadata.insert(format!("{arch}.ssm.state_size"), json!(128));
-        Checkpoint { shards: Vec::new(), metadata }
+        Checkpoint {
+            shards: Vec::new(),
+            metadata,
+            external_mtp: None,
+        }
     }
 
     fn mock_tensor(name: &str, dims: &[i32]) -> Tensor {

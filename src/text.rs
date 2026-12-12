@@ -1755,6 +1755,35 @@ impl TextModel {
         )
     }
 
+    /// Load the same parsed GGUF used for batch admission and tokenization.
+    pub fn load_gguf_batch_with_options(
+        path: &Path,
+        checkpoint: &gguf::Checkpoint,
+        streams: usize,
+        load: load_policy::ModelLoad,
+        convert: &quant_convert::Options,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        let (sparse_nax, mtp, auto_mtp) = Self::served_policy_flags(load);
+        let mode = if sparse_nax {
+            LoadMode::GlmSparseNax
+        } else {
+            LoadMode::Batch(streams)
+        };
+        Self::load_checkpoint_source_with_options(
+            path,
+            mode,
+            mtp,
+            auto_mtp,
+            TextLoadOptions::default(),
+            before_weights,
+            Some(checkpoint),
+            convert,
+            true,
+            Self::checkpoint_want_mtp(mtp, auto_mtp),
+        )
+    }
+
     fn load_checkpoint_source_with_options(
         path: &Path, mode: LoadMode, mtp: bool, auto_mtp: AutoMtp,
         options: TextLoadOptions,
@@ -6849,11 +6878,14 @@ fn read_indexed_shards(
 
 pub(crate) fn weight_stream_plan(
     path: &Path, load: load_policy::ModelLoad, target: quant_convert::Target, host: u64,
+    gguf: Option<&gguf::Checkpoint>,
 ) -> Result<(u64, u64, StreamMode), TextError> {
     let mode = StreamMode::from_env();
-    if gguf::is_gguf(path) {
-        let checkpoint = gguf::Checkpoint::open(path)?;
-        let mtp = resolves_mtp(path, &checkpoint.config()?, load, Some(&checkpoint));
+    let opened = (gguf.is_none() && gguf::is_gguf(path))
+        .then(|| gguf::Checkpoint::open(path))
+        .transpose()?;
+    if let Some(checkpoint) = gguf.or(opened.as_ref()) {
+        let mtp = resolves_mtp(path, &checkpoint.config()?, load, Some(checkpoint));
         return Ok((
             checkpoint.resident_bytes_for(mtp)?,
             checkpoint.streamable_table_bytes().resident,

@@ -58,6 +58,9 @@ Options:
       --mtp              Enable MTP, NextN or DSpark (overrides VESPERFORGE_MTP=0; default on
                          for DeepSeek-V4.1, Inkling 2 and ERNIE 5.5, and in batch runs)
       --no-mtp           Disable MTP, NextN or DSpark across all model families
+      --mtp-file PATH    Enable MTP from a standalone Flash-Next or Qwen4 MoE GGUF head
+                         Requires a GGUF --model without embedded MTP
+                         Conflicts with --no-mtp and --draft-model
       --mtp-probe        Qwen3.8-27B, Flash-Next or GLM-5.3-Flash: plain greedy decode that
                          reports the MTP head's top-1 hit rate (or VESPERFORGE_MTP=probe)
       --draft-model PATH Load an external Apache-2.0/MIT DFlash2 draft model directory
@@ -116,6 +119,7 @@ struct Options {
     mtp: MtpMode,
     mtp_override: Option<bool>,
     no_mtp: bool,
+    mtp_file: Option<PathBuf>,
     draft_model: Option<PathBuf>,
     draft_quant: Option<vesperforge::dflash2::DraftQuant>,
     convert: quant_convert::Options,
@@ -499,6 +503,7 @@ fn parse_args_with_env(
     let mut precision = PrecisionMode::default();
     let mut sentinel = None;
     let mut mtp = None;
+    let mut mtp_file = None;
     let mut draft_model = None;
     let mut draft_quant = None;
     let mut convert = quant_convert::Options::default();
@@ -656,6 +661,7 @@ fn parse_args_with_env(
                 }
                 mtp = Some(mode);
             }
+            "--mtp-file" => mtp_file = Some(PathBuf::from(value()?)),
             "--draft-model" => draft_model = Some(PathBuf::from(value()?)),
             "--draft-quant" => {
                 draft_quant = Some(text()?.parse::<vesperforge::dflash2::DraftQuant>()?);
@@ -696,6 +702,15 @@ fn parse_args_with_env(
         }
     }
 
+    if mtp_file.is_some() {
+        if mtp == Some(MtpMode::Off) {
+            return Err("--mtp-file cannot be combined with --no-mtp".into());
+        }
+        if draft_model.is_some() {
+            return Err("--mtp-file cannot be combined with --draft-model".into());
+        }
+        mtp.get_or_insert(MtpMode::Draft);
+    }
     if draft_quant.is_some() && draft_model.is_none() {
         return Err("--draft-quant requires --draft-model".into());
     }
@@ -733,6 +748,7 @@ fn parse_args_with_env(
             glm_sparse_nax,
             mtp: draft_model.is_none() && mtp == Some(MtpMode::Draft),
             no_mtp: mtp == Some(MtpMode::Off) || draft_model.is_some(),
+            mtp_file,
             draft_model,
             draft_quant,
             stream,
@@ -778,6 +794,9 @@ fn parse_args_with_env(
         }
     };
     let sampling_active = temperature.is_some_and(|t| t > 0.0) && top_p != Some(0.0);
+    if sampling_active && mtp_file.is_some() {
+        return Err("--mtp-file requires greedy decoding (temperature 0)".into());
+    }
     if sampling_active && mtp == MtpMode::Probe {
         return Err("--mtp-probe requires greedy decoding (temperature 0)".into());
     }
@@ -818,6 +837,7 @@ fn parse_args_with_env(
         mtp,
         mtp_override,
         no_mtp,
+        mtp_file,
         draft_model,
         draft_quant,
         convert,
@@ -989,6 +1009,19 @@ fn model_path(model: Option<PathBuf>) -> CliResult<PathBuf> {
         None => env::var_os("HOME")
             .map(|home| PathBuf::from(home).join(DEFAULT_MODEL))
             .ok_or_else(|| "Set HOME or pass --model".into()),
+    }
+}
+
+fn open_cli_gguf(
+    path: &Path,
+    mtp: Option<&Path>,
+) -> CliResult<Option<vesperforge::gguf::Checkpoint>> {
+    use vesperforge::gguf::{self, Checkpoint};
+    match mtp {
+        Some(mtp) => Ok(Some(Checkpoint::open_with_mtp(path, mtp)?)),
+        None => Ok(gguf::is_gguf(path)
+            .then(|| Checkpoint::open(path))
+            .transpose()?),
     }
 }
 
@@ -1407,8 +1440,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     }
     let model_path = model_path(options.model)?;
     validate_model_path(&model_path)?;
-    let gguf = vesperforge::gguf::is_gguf(&model_path)
-        .then(|| vesperforge::gguf::Checkpoint::open(&model_path)).transpose()?;
+    let gguf = open_cli_gguf(&model_path, options.mtp_file.as_deref())?;
     if gguf.is_some() && !options.images.is_empty() {
         return Err("GGUF text checkpoints do not accept --image".into());
     }
@@ -1544,11 +1576,21 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     );
     let wired = match options.wired_gib.filter(|_| !checkpoint.manages_wired_budget()) {
         Some(gib) => Some(glm_wired::Budget::for_checkpoint(
-            gib, &model_path, policy.load, options.convert.target, 1,
+            gib,
+            &model_path,
+            policy.load,
+            options.convert.target,
+            1,
+            gguf.as_ref(),
         )?),
         None if !policy.wired_candidates_gib.is_empty() => {
             glm_wired::Budget::default_for_checkpoint(
-                &model_path, policy.wired_candidates_gib, policy.load, options.convert.target, 1,
+                &model_path,
+                policy.wired_candidates_gib,
+                policy.load,
+                options.convert.target,
+                1,
+                gguf.as_ref(),
             )?
         }
         None => None,
@@ -1683,6 +1725,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     session.set_scheduled_plan(plan)?;
     let plan = session.plan();
     let mtp = prompt_mtp_for_plan(mtp, plan, model.kind());
+    if options.mtp_file.is_some() && mtp == MtpMode::Off {
+        return Err("--mtp-file requires a precision plan that supports MTP".into());
+    }
     session.set_stop_ids(&chat.eos_ids());
     if mtp != MtpMode::Off {
         session.enable_mtp()?;
@@ -2088,6 +2133,86 @@ mod batch_cli_tests {
         assert_eq!(MtpMode::from_env(Some("1".into())).unwrap(), MtpMode::Draft);
         assert_eq!(MtpMode::from_env(Some("probe".into())).unwrap(), MtpMode::Probe);
         assert!(MtpMode::from_env(Some("yes".into())).is_err());
+    }
+
+    #[test]
+    fn cli_mtp_file_enables_prompt_and_batch_mtp_and_rejects_conflicts() {
+        let head = Path::new("draft.gguf");
+        let Command::Run(prompt) =
+            parse(&["--prompt", "hello", "--mtp-file", "draft.gguf"]).unwrap()
+        else {
+            panic!("expected prompt");
+        };
+        assert_eq!(prompt.mtp_file.as_deref(), Some(head));
+        assert_eq!(prompt.mtp, MtpMode::Draft);
+        assert_eq!(prompt.mtp_override, Some(true));
+        let Command::Batch(batch) = parse(&["--requests", "-", "--mtp-file=draft.gguf"]).unwrap()
+        else {
+            panic!("expected batch");
+        };
+        assert_eq!(batch.mtp_file.as_deref(), Some(head));
+        assert!(batch.mtp && !batch.no_mtp);
+        for conflict in ["--no-mtp", "--draft-model=other", "--temperature=1"] {
+            let err = parse(&["--prompt", "hello", "--mtp-file", "draft.gguf", conflict])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("--mtp-file"), "{err}");
+            if conflict == "--no-mtp" {
+                assert!(err.contains(conflict), "{err}");
+            }
+        }
+        let err = open_cli_gguf(Path::new("safetensors"), Some(head))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("requires a GGUF --model"), "{err}");
+        assert!(HELP.contains("--mtp-file PATH"));
+    }
+
+    #[test]
+    fn cli_mtp_file_admission_checks_the_widest_effective_decode_plan() {
+        use vesperforge::precision::ModelKind::{FlashNext, Qwen4Moe35B};
+        use vesperforge::text_engine;
+
+        // The 0x2 candidate is stripped below width four.
+        let plan = Plan::C_QWEN_WIDE_M4;
+        for kind in [FlashNext, Qwen4Moe35B] {
+            let prefill_mtp = text_engine::session_mtp(kind, true, plan, true);
+            assert!(prefill_mtp);
+            for width in [1, 2, 4] {
+                let effective = precision::effective_decode_plans(&vec![plan; width]);
+                let supported = text_engine::lane_mtp(kind, true, effective[0], true);
+                let admission = batch::check_batch_mtp_file(kind, plan, width, prefill_mtp);
+                assert_eq!(admission.is_ok(), supported);
+                if width == 4 {
+                    assert!(admission.unwrap_err().1.contains("width 4"));
+                }
+            }
+            assert!(batch::check_batch_mtp_file(kind, Plan::EXACT, 4, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn cli_mtp_file_rejects_comparison_margins_only_when_enabled() {
+        let Command::Batch(options) = parse(&["--requests", "-", "--mtp-file=draft.gguf"]).unwrap()
+        else {
+            panic!("expected batch");
+        };
+        let enabled = Some(std::ffi::OsStr::new("1"));
+        let has_mtp_file = options.mtp_file.is_some();
+        let error = batch::comparison_margins(true, enabled, has_mtp_file).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--mtp-file cannot be used with batch comparison margins")
+        );
+        assert!(!batch::comparison_margins(false, enabled, has_mtp_file).unwrap());
+        assert!(
+            !batch::comparison_margins(true, Some(std::ffi::OsStr::new("0")), has_mtp_file)
+                .unwrap()
+        );
+        assert!(batch::comparison_margins(true, enabled, false).unwrap());
     }
 
     #[test]

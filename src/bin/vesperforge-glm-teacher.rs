@@ -72,6 +72,7 @@ fn run() -> Result<(), &'static str> {
         vesperforge::load_policy::ModelLoad::Plain,
         vesperforge::quant_convert::Target::Auto,
         1,
+        None,
     )
     .and_then(|budget| {
         budget.enter_observed(|admission| {

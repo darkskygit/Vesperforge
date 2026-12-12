@@ -898,8 +898,9 @@ impl PinnedSource {
     /// Pin the GGUF shards of `path`, reusing the descriptors of `checkpoint` when given.
     pub(crate) fn gguf(path: &Path, checkpoint: Option<&crate::gguf::Checkpoint>) -> io::Result<Self> {
         let paths = crate::gguf::shard_paths(path)?;
-        let files = match checkpoint {
-            Some(checkpoint) if checkpoint.shards.len() == paths.len() => {
+        let external = checkpoint.and_then(crate::gguf::Checkpoint::external_mtp_path);
+        let pins = match checkpoint {
+            Some(checkpoint) if checkpoint.shards.len() == paths.len() + usize::from(external.is_some()) => {
                 checkpoint.shards.iter().map(|shard| shard.pin.clone()).collect()
             }
             Some(_) => {
@@ -907,12 +908,15 @@ impl PinnedSource {
             }
             None => paths.iter().map(|path| PinnedShard::open(path)).collect::<io::Result<Vec<_>>>()?,
         };
-        let names = paths.iter().map(|path| PathBuf::from(path.file_name().unwrap_or_default()));
+        let names = paths
+            .iter()
+            .map(|path| PathBuf::from(path.file_name().unwrap_or_default()))
+            .chain(external.map(Path::to_path_buf));
         Ok(Self {
             root: path.parent().unwrap_or(Path::new("")).to_path_buf(),
             config: Vec::new(),
             index: None,
-            files: names.zip(files).collect(),
+            files: names.zip(pins).collect(),
             gguf: true,
             fingerprint: OnceLock::new(),
         })
@@ -1192,6 +1196,42 @@ fn hash_safetensors_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_cache_gguf_external_mtp_identity_includes_path_and_content() {
+        use crate::gguf::{Checkpoint, mtp_tests::Fixture};
+
+        let fixture = Fixture::new();
+        let other_dir = fixture.dir.join("other");
+        fs::create_dir(&other_dir).unwrap();
+        let other = other_dir.join(fixture.head.file_name().unwrap());
+        fs::copy(&fixture.head, &other).unwrap();
+        let cache = fixture.dir.join("cache");
+        let fingerprints = |head: &Path| {
+            let checkpoint = Checkpoint::open_with_mtp(&fixture.main, head).unwrap();
+            let source = PinnedSource::gguf(&fixture.main, Some(&checkpoint)).unwrap();
+            assert_eq!(source.files.len(), 2);
+            assert_eq!(source.files[1].0.as_path(), head);
+            let key = checkpoint.cache_path(&cache, true).unwrap();
+            (key, source.fingerprint(Some(&cache)).unwrap())
+        };
+        let first = fingerprints(&fixture.head);
+        assert_eq!(first, fingerprints(&fixture.head));
+        let moved = fingerprints(&other);
+        assert_ne!(first.0, moved.0);
+        assert_ne!(first.1, moved.1);
+
+        let replacement = fixture.dir.join("replacement.gguf");
+        fixture.write_head(&replacement, 1);
+        assert_eq!(
+            fs::metadata(&replacement).unwrap().len(),
+            fs::metadata(&other).unwrap().len()
+        );
+        fs::rename(replacement, &other).unwrap();
+        let changed = fingerprints(&other);
+        assert_ne!(moved.0, changed.0);
+        assert_ne!(moved.1, changed.1);
+    }
 
     #[test]
     fn paged_restore_reads_hot_regions_and_invalidates_failed_cells() {
