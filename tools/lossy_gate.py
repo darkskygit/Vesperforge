@@ -55,6 +55,7 @@ NEEDLES_REQUIRED = 64
 STAGES = ("rollback", "teacher", "fr256", "width", "needles")
 GATE_STAGES = STAGES + ("mtp",)
 PROBES = GATE_STAGES + ("session_prefix", "session_batch", "session_prefix_batch")
+DFLASH_QMV_WIDE_PROBES = frozenset({"width", "mtp", "session_batch", "session_prefix_batch"})
 
 
 def parse_plan(value):
@@ -166,12 +167,24 @@ def _valid_dflash_fr256_record(record, rows, verify_steps):
     return all(1 <= len(block) <= rows and block == list(range(len(block))) for block in blocks)
 
 
-def _dflash_probe_exercised(record):
+def _dflash_probe_exercised(record, *, qmv=False):
     rows = record.get("dflash_verify_rows")
     steps = record.get("dflash_verify_steps")
     if not (type(rows) is int and 2 <= rows <= 8 and type(steps) is int and steps > 0):
         return False
+    if qmv:
+        calls = record.get("dflash_nax_verify_calls")
+        if rows != 8 or type(calls) is not int or calls < steps * (2 if record.get("op") == "fr256" else 1):
+            return False
     op = record.get("op")
+    if qmv and op in DFLASH_QMV_WIDE_PROBES:
+        return False
+    if op == "rollback" and record.get("bit_mismatches") == 0:
+        tokens = record.get("steps")
+        if type(tokens) is not int or tokens <= 0:
+            return False
+        if steps % 2 or not 2 * ((tokens + rows - 1) // rows) <= steps <= 2 * tokens:
+            return False
     if op == "teacher":
         return _valid_dflash_teacher_record(record, rows, steps)
     if op == "fr256":
@@ -179,7 +192,7 @@ def _dflash_probe_exercised(record):
     return True
 
 
-def _dflash_sdpa_exercised(record):
+def _dflash_sdpa_exercised(record, *, stacked=False):
     if not _dflash_probe_exercised(record):
         return False
     rows = record["dflash_verify_rows"]
@@ -187,6 +200,8 @@ def _dflash_sdpa_exercised(record):
     if not (isinstance(calls, list) and len(calls) == 33
             and all(type(n) is int and n >= 0 for n in calls)):
         return False
+    if stacked:
+        return rows == 8 and calls[8] >= record["dflash_verify_steps"] * (2 if record.get("op") == "fr256" else 1)
     if record.get("op") == "width":
         widths = record.get("widths")
         measured = record.get("nax_verify_sdpa_calls_by_width")
@@ -514,14 +529,16 @@ def summarize(records, plan=0, external_draft=False):
             seen_keys.add(key)
             by_op[op].append(record)
     summary = {"errors": errors}
-    dflash_sdpa = plan == C_VERIFY_NAX_SDPA and (
-        external_draft or any("dflash_verify_rows" in r for r in records))
-    if plan & DFLASH_QMM or dflash_sdpa:
+    has_dflash = external_draft or any("dflash_verify_rows" in r for r in records)
+    dflash_sdpa = bool(plan & C_VERIFY_NAX_SDPA) and has_dflash
+    dflash_qmv = bool(plan & C_VERIFY_NAX_QMV) and has_dflash
+    if plan & DFLASH_QMM or dflash_sdpa or dflash_qmv:
         probes = [r for r in records if r.get("op") != "encode"]
-        exercised = _dflash_sdpa_exercised if dflash_sdpa else _dflash_probe_exercised
         summary["dflash_verify_exercised"] = {
             "probes": len(probes),
-            "missing": [r.get("id") for r in probes if not exercised(r)],
+            "missing": [r.get("id") for r in probes
+                        if not _dflash_probe_exercised(r, qmv=dflash_qmv)
+                        or (dflash_sdpa and not _dflash_sdpa_exercised(r, stacked=dflash_qmv))],
         }
     if by_op["rollback"]:
         summary["rollback"] = summarize_rollback(by_op["rollback"])
@@ -787,6 +804,12 @@ def main(argv=None):
             parser.error(str(error))
         if "mtp" not in required:
             probes = [probe for probe in probes if probe["op"] != "mtp"]
+        if args.draft_model is not None and plan & C_VERIFY_NAX_QMV:
+            if args.dflash_block_rows not in (None, 8) or args.draft_quant != "q4":
+                parser.error("DFlash2 NAX projection requires eight verify rows and --draft-quant q4")
+            if DFLASH_QMV_WIDE_PROBES.intersection(required):
+                parser.error("DFlash2 NAX projection requires single-session probes")
+            probes = [probe for probe in probes if probe["op"] not in DFLASH_QMV_WIDE_PROBES]
         extra = ["--glm-sparse-nax"] if args.glm_sparse_nax else []
         if args.wired_gib is not None:
             extra.extend(["--wired-gib", str(args.wired_gib)])

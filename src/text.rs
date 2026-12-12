@@ -1069,6 +1069,11 @@ impl TextModel {
         unsafe { vf_text_model_has_nax_sdpa(self.native.as_ptr()) }
     }
 
+    /// Whether this Qwen27 target and its loaded DFlash2 draft admit eight-row NAX projections.
+    pub fn has_qwen27_dflash2_nax_qmv(&self) -> bool {
+        unsafe { vf_text_model_has_qwen27_dflash2_nax_qmv(self.native.as_ptr()) }
+    }
+
     /// Check whether the native MTP verifier can return committed-row probabilities.
     pub fn supports_observed_mtp(&self) -> bool {
         !matches!(self.kind, ModelKind::Bailing | ModelKind::Glm53)
@@ -3688,7 +3693,7 @@ impl TextModel {
             ));
         }
         let glm_schedule = lanes[0].0.glm_decode_schedule;
-        let mut raw_plans: Vec<Plan> = lanes.iter().map(|(session, _)| session.plan).collect();
+        let mut raw_plans: Vec<Plan> = lanes.iter().map(|(session, _)| session.plain_decode_plan()).collect();
         let guard_nax = |i: usize| lanes[i].0.guard_nax_width;
         let plan = if let Some(sampling) = sampling {
             resolve_sampled_decode_batch_plan(&mut raw_plans, sampling, guard_nax)?
@@ -3905,7 +3910,9 @@ impl TextModel {
                     "Qwen27 DFlash2 batch lane requires a ready armed draft".into(),
                 ));
             }
-            if !session.plan.allows_dflash2(self.kind) {
+            if !(session.plan.allows_dflash2(self.kind)
+                || (lanes.len() == 1 && session.plan.allows_single_dflash2(self.kind)))
+            {
                 return Err(TextError::other(
                     "unsupported precision plan for Qwen27 DFlash2 verification".into(),
                 ));
@@ -3979,7 +3986,7 @@ impl TextModel {
             )
         });
         if let Err(err) = result {
-            if plan == Plan::C_VERIFY_NAX_SDPA && err.is_nonfinite_mtp_logits() {
+            if plan.intersects(Plan::DFLASH2_NAX_VERIFY) && err.is_nonfinite_mtp_logits() {
                 for (session, _, _, _) in lanes.iter_mut() {
                     session.ready = true;
                 }
@@ -4759,6 +4766,14 @@ impl TextSession<'_> {
 
     pub fn decode_plan_for_width(&self, width: usize) -> Plan {
         self.plan.for_active_decode_width(width, self.guard_nax_width)
+    }
+
+    fn plain_decode_plan(&self) -> Plan {
+        if self.plan.contains(Plan::C_VERIFY_NAX_QMV) && self.dflash2_active() {
+            Plan::EXACT
+        } else {
+            self.plan
+        }
     }
 
     /// Precision mode governing adaptive cohort scheduling defaults.
@@ -5799,7 +5814,7 @@ impl TextSession<'_> {
                 "the model was loaded without an external DFlash2 draft".into(),
             ));
         }
-        if !self.plan.allows_dflash2(self.model.kind) {
+        if !self.plan.allows_single_dflash2(self.model.kind) {
             return Err(TextError::other(
                 "unsupported precision plan for DFlash2 drafting".into(),
             ));
@@ -5863,7 +5878,7 @@ impl TextSession<'_> {
         spec: &SamplingSpec,
     ) -> Result<DFlash2Step, TextError> {
         validate_dflash2_sampling(spec)?;
-        if !self.plan.allows_dflash2(self.model.kind) {
+        if !self.plan.allows_single_dflash2(self.model.kind) {
             return Err(TextError::other(
                 "unsupported precision plan for DFlash2 verification".into(),
             ));
@@ -5910,7 +5925,7 @@ impl TextSession<'_> {
             )
         });
         if let Err(err) = result {
-            self.ready = plan == Plan::C_VERIFY_NAX_SDPA && err.is_dflash2_nonfinite();
+            self.ready = plan.intersects(Plan::DFLASH2_NAX_VERIFY) && err.is_dflash2_nonfinite();
             return Err(err);
         }
         self.consumed += count;
@@ -6126,7 +6141,7 @@ impl TextSession<'_> {
         let decoding = matches!(mode, ForwardMode::Decode);
         // Prefill drops decode-only knobs. Decode applies the current width to the stored plan.
         let plan = if decoding {
-            single_decode_plan(self.plan, self.guard_nax_width, sampled)
+            single_decode_plan(self.plain_decode_plan(), self.guard_nax_width, sampled)
         } else {
             self.plan.for_prefill()
         }
@@ -7542,6 +7557,13 @@ pub fn dsv41_nax_sparse_prefill_calls() -> u64 {
     unsafe { vf_dsv41_nax_sparse_prefill_calls() }
 }
 
+/// Read thread-local NAX verify projection launch counts indexed by total rows (1..=8).
+pub fn nax_verify_qmv_calls_by_width() -> [u64; 9] {
+    let mut calls = [0; 9];
+    unsafe { vf_nax_verify_qmv_counts(calls.as_mut_ptr()) };
+    calls
+}
+
 /// Read thread-local NAX decode SDPA launch counts indexed by total rows (1..=32).
 pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
     let mut calls = [0u64; 33];
@@ -7552,6 +7574,8 @@ pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
 unsafe extern "C" {
     fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;
     fn vf_text_model_has_nax_sdpa(model: *const c_void) -> bool;
+    fn vf_text_model_has_qwen27_dflash2_nax_qmv(model: *const c_void) -> bool;
+    fn vf_nax_verify_qmv_counts(out: *mut u64);
     fn vf_nax_verify_sdpa_counts(out: *mut u64, len: usize);
     fn vf_text_model_has_dflash2(model: *const c_void) -> bool;
     fn vf_text_model_load_dflash2(

@@ -97,7 +97,8 @@ def dflash_suite_records(rows=8, teacher_blocks=64, fr_committed=None):
     records.append({"op": "session_prefix_batch", "id": "prefix_batch"})
     for record in records:
         record.setdefault("dflash_verify_rows", rows)
-        record.setdefault("dflash_verify_steps", 3)
+        default_steps = 2 * ((record["steps"] + rows - 1) // rows) if record["op"] == "rollback" else 3
+        record.setdefault("dflash_verify_steps", default_steps)
     return records
 
 
@@ -808,6 +809,54 @@ class SuiteAndCliTest(unittest.TestCase):
                 self.assertFalse(result["pass"])
                 self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]],
                                  [f"{op}_bit_exact_inconsistent"])
+
+    def test_dflash_projection_requires_eight_rows_and_each_selected_kernel(self):
+        qmv = gate.C_VERIFY_NAX_QMV
+        stack = qmv | gate.C_VERIFY_NAX_SDPA
+        row = dict(id="r", op="rollback", steps=16, bit_mismatches=0,
+                   dflash_verify_rows=8, dflash_verify_steps=4, dflash_nax_verify_calls=4)
+        counts = [0] * 33
+        counts[8] = 4
+        stacked = row | {"dflash_nax_sdpa_calls_by_rows": counts}
+        for plan, record in ((qmv, row), (stack, stacked)):
+            self.assertTrue(gate.receipt(plan, "C", [record], required=("rollback",), external_draft=True)["pass"])
+            for bad in ({"dflash_verify_rows": 7}, {"dflash_nax_verify_calls": 0}, {"dflash_nax_verify_calls": True}):
+                self.assertFalse(gate.receipt(plan, "C", [record | bad], required=("rollback",),
+                                              external_draft=True)["pass"])
+            for count in (1, 2, 5, 34, 32):
+                replay = record | {"dflash_verify_steps": count, "dflash_nax_verify_calls": count}
+                if plan == stack:
+                    replay["dflash_nax_sdpa_calls_by_rows"] = [0] * 8 + [count] + [0] * 24
+                self.assertEqual(gate.receipt(plan, "C", [replay], required=("rollback",),
+                                              external_draft=True)["pass"], count == 32)
+            for op in ("width", "mtp", "session_batch", "session_prefix_batch"):
+                incompatible = record | {"op": op, "id": "wide"}
+                result = gate.receipt(plan, "C", [record, incompatible], required=("rollback",), external_draft=True)
+                self.assertIn("wide", result["summary"]["dflash_verify_exercised"]["missing"])
+                self.assertFalse(result["pass"])
+        self.assertFalse(gate.receipt(stack, "C", [row], required=("rollback",), external_draft=True)["pass"])
+        counts[7], counts[8] = counts[8], 0
+        self.assertFalse(gate.receipt(stack, "C", [stacked], required=("rollback",), external_draft=True)["pass"])
+
+    def test_stacked_dflash_sdpa_requires_a_hit_per_verify_step(self):
+        stack = gate.C_VERIFY_NAX_QMV | gate.C_VERIFY_NAX_SDPA
+        rollback = dict(id="r", op="rollback", steps=16, bit_mismatches=0,
+                        dflash_verify_rows=8, dflash_verify_steps=32, dflash_nax_verify_calls=32)
+        for hits in (4, 31, 32, 64):
+            row = rollback | {"dflash_nax_sdpa_calls_by_rows": [0] * 8 + [hits] + [0] * 24}
+            result = gate.receipt(stack, "C", [row], required=("rollback",), external_draft=True)
+            self.assertEqual(result["pass"], hits >= 32, result["checks"])
+
+    def test_stacked_dflash_fr256_counts_verify_and_dual_replay_for_each_kernel(self):
+        stack = gate.C_VERIFY_NAX_QMV | gate.C_VERIFY_NAX_SDPA
+        fr256 = dflash_suite_records()[2]
+        self.assertEqual(fr256["dflash_verify_steps"], 32)
+        for qmv_calls, sdpa_calls, passed in ((63, 64, False), (64, 63, False), (64, 64, True)):
+            with self.subTest(qmv_calls=qmv_calls, sdpa_calls=sdpa_calls):
+                row = fr256 | {"dflash_nax_verify_calls": qmv_calls,
+                               "dflash_nax_sdpa_calls_by_rows": [0] * 8 + [sdpa_calls] + [0] * 24}
+                result = gate.receipt(stack, "C", [row], required=("fr256",), external_draft=True)
+                self.assertEqual(result["pass"], passed, result["checks"])
 
     def test_dflash_sdpa_requires_full_verify_row_buckets(self):
         plan = gate.C_VERIFY_NAX_SDPA

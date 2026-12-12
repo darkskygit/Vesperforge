@@ -360,9 +360,12 @@ KNOWN_PLAN_MASK: int = sum(KNOWN_PLAN_BITS.values())
 W_HOT_PLAN_MASK: int = (
     KNOWN_PLAN_BITS["W_HOT_HI6"] | KNOWN_PLAN_BITS["W_HOT_HI4"] | KNOWN_PLAN_BITS["W_HOT_HI5"]
 )
-DFLASH2_LOSSY_VERIFY_PLANS: frozenset[int] = frozenset(
-    KNOWN_PLAN_BITS[name] for name in ("C_QWEN_DFLASH_QMM", "C_VERIFY_NAX_SDPA")
-)
+DFLASH2_LOSSY_VERIFY_PLANS: frozenset[int] = frozenset({
+    KNOWN_PLAN_BITS["C_QWEN_DFLASH_QMM"],
+    KNOWN_PLAN_BITS["C_VERIFY_NAX_SDPA"],
+    KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV"],
+    KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV"] | KNOWN_PLAN_BITS["C_VERIFY_NAX_SDPA"],
+})
 _HEX_LITERAL_PAT: str = r"0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*"
 _QWEN27_MODEL_RE = re.compile(r"(?<![a-z0-9])qwen(?:27b?|3(?:[._-]\d+)?[ ._-]+27b)(?![a-z0-9])")
 _SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
@@ -1353,6 +1356,65 @@ def _parse_verify_plan(value: Any) -> tuple[bool, int | None, str | None]:
     return (True, bits, None)
 
 
+def _dflash_qmv_evidence(receipt: Mapping[str, Any], ext: Mapping[str, Any], plan: int) -> list[str]:
+    violations: list[str] = []
+    if (type(receipt.get("max_active_sessions")) is not int or receipt["max_active_sessions"] != 1
+            or any(type(receipt[k]) is not int or receipt[k] != 1 for k in ("streams", "width") if k in receipt)):
+        violations.append("INVALID_EXTERNAL_DRAFT_NAX_WIDTH: QMV evidence requires one active session")
+    if (ext.get("resident_quant") != "oq4_g64_bf16_codebooks"
+            or type(ext.get("block_size")) is not int or ext["block_size"] < 8):
+        violations.append("INVALID_EXTERNAL_DRAFT_NAX_QUANT: QMV requires an eight-row Q4 draft")
+
+    def hits(key: str, size: int) -> int:
+        counts = receipt.get(key)
+        if isinstance(counts, list) and len(counts) == size and all(type(n) is int and n >= 0 for n in counts):
+            return counts[8]
+        return 0
+
+    qmv = hits("nax_verify_qmv_calls_by_width", 9)
+    scalar = receipt.get("nax_verify_qmv_calls_8", qmv)
+    if qmv == 0 or type(scalar) is not int or scalar != qmv:
+        violations.append("MISSING_EXTERNAL_DRAFT_NAX_QMV: expected matching positive eight-row QMV counts")
+    if plan & KNOWN_PLAN_BITS["C_VERIFY_NAX_SDPA"] and not hits("nax_verify_sdpa_calls_by_width", 33):
+        violations.append("MISSING_EXTERNAL_DRAFT_NAX_SDPA: expected a positive eight-row SDPA count")
+    return violations
+
+
+def _dflash_request_plan_violations(reqs: list[Mapping[str, Any]], plan: int) -> list[str]:
+    violations: list[str] = []
+    prefix = "EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH:"
+    if any("verify_plan_bits" in req for req in reqs):
+        union = 0
+        submitted_full_plan = False
+        for idx, req in enumerate(reqs):
+            if "verify_plan_bits" not in req:
+                if any(key in req for key in ("plan", "plan_bits", "final_plan_bits", "external_draft")):
+                    violations.append(f"{prefix} request {idx} has plan evidence without committed verify_plan_bits")
+                continue
+            bits = req["verify_plan_bits"]
+            if type(bits) is not int or (bits != 0 and bits not in DFLASH2_LOSSY_VERIFY_PLANS):
+                violations.append(f"{prefix} request {idx} has invalid verify_plan_bits={bits!r}")
+                continue
+            union |= bits
+            submitted_full_plan |= bits == plan
+            for key in ("plan", "plan_bits"):
+                if key in req and (type(req[key]) is not int or req[key] != bits):
+                    violations.append(f"{prefix} request {idx} {key}={req[key]!r} must match its committed bits {bits:#x}")
+        if union != plan:
+            violations.append(f"{prefix} committed request union {union:#x} must match verify_plan {plan:#x}")
+        stacked = KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV"] | KNOWN_PLAN_BITS["C_VERIFY_NAX_SDPA"]
+        if plan == stacked and not submitted_full_plan:
+            violations.append(f"{prefix} at least one request must commit the full stacked plan {stacked:#x}")
+    elif plan & KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV"]:
+        violations.append(f"{prefix} QMV request rows must supply actual verify_plan_bits")
+    elif plan:
+        for idx, req in enumerate(reqs):
+            for key in ("plan", "plan_bits"):
+                if key in req and (type(req[key]) is not int or req[key] != plan):
+                    violations.append(f"{prefix} request {idx} {key}={req[key]!r} must match verify_plan {plan:#x}")
+    return violations
+
+
 def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
     """Enforce license, provenance, and lossless hash parity for optional external drafts."""
     violations: list[str] = []
@@ -1405,13 +1467,13 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
             parsed_nums[key] = int(val)
 
     if {"block_size", "verify_steps", "committed_tokens"} <= parsed_nums.keys():
-        blk = parsed_nums["block_size"]
+        blk = min(parsed_nums["block_size"], 8)
         steps = parsed_nums["verify_steps"]
         committed = parsed_nums["committed_tokens"]
         if committed < steps or committed > steps * blk:
             violations.append(
                 f"INVALID_EXTERNAL_DRAFT_CONSERVATION: committed_tokens={committed} must satisfy "
-                f"verify_steps ({steps}) <= committed_tokens <= verify_steps * block_size ({steps * blk})"
+                f"verify_steps ({steps}) <= committed_tokens <= verify_steps * min(block_size, 8) ({steps * blk})"
             )
         if "mean_acceptance_length" in ext and ext.get("mean_acceptance_length") is not None:
             mal = ext.get("mean_acceptance_length")
@@ -1483,8 +1545,12 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
         elif plan_bits not in DFLASH2_LOSSY_VERIFY_PLANS:
             violations.append(
                 "MISSING_EXTERNAL_DRAFT_VERIFY_PLAN: DFlash2 lossy_plan_verify requires an isolated "
-                f"C_QWEN_DFLASH_QMM (0x80) or C_VERIFY_NAX_SDPA (0x200000), got {verify_plan!r}"
+                f"plan from 0x80, 0x100000, 0x200000, or 0x300000, got {verify_plan!r}"
             )
+        elif plan_bits & KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV"]:
+            if verify_plan_bits is None:
+                violations.append("EXTERNAL_DRAFT_VERIFY_PLAN_MISMATCH: QMV requires verify_plan_bits")
+            violations.extend(_dflash_qmv_evidence(receipt, ext, plan_bits))
         if any(_declares_exact_precision(receipt.get(field)) for field in ("precision", "precision_mode")):
             violations.append(
                 "LOSSY_EXTERNAL_DRAFT_ON_EXACT_TRACK: exact precision requires lossless verification"
@@ -1502,14 +1568,14 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
         except ValueError:
             reqs = None
         if reqs is not None and plan_ok and plan_bits in DFLASH2_LOSSY_VERIFY_PLANS:
-            for idx, req in enumerate(reqs):
-                for key in ("plan", "plan_bits"):
-                    if key in req and (type(req[key]) is not int or req[key] != plan_bits):
-                        violations.append(
-                            f"EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH: request {idx} {key}={req[key]!r} "
-                            f"must match verify_plan {plan_bits:#x}"
-                        )
+            violations.extend(_dflash_request_plan_violations(reqs, plan_bits))
     elif lossless_mode in ("greedy_0ulp_certified", "stochastic_unbiased_certified"):
+        try:
+            reqs = _successful_requests(receipt)
+        except ValueError:
+            reqs = None
+        if reqs is not None:
+            violations.extend(_dflash_request_plan_violations(reqs, 0))
         if verify_plan is not None and (not plan_ok or (plan_bits is not None and plan_bits != 0)):
             violations.append(
                 "LOSSY_EXTERNAL_DRAFT_VERIFY_PLAN_ON_CERTIFIED_MODE: certified verification requires an exact plan"

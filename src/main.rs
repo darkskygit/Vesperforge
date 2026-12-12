@@ -187,6 +187,7 @@ trait PromptSession {
     fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError>;
     fn dflash2_active(&self) -> bool;
     fn dflash2_verify_steps(&self) -> u64;
+    fn dflash2_qmv_calls(&self) -> u64;
     fn dflash2_verify_step(
         &mut self,
         token: u32,
@@ -276,6 +277,10 @@ impl PromptSession for TextSession<'_> {
         self.dflash2_stats().verify_steps
     }
 
+    fn dflash2_qmv_calls(&self) -> u64 {
+        vesperforge::text::nax_verify_qmv_calls_by_width()[8]
+    }
+
     fn dflash2_verify_step(
         &mut self,
         token: u32,
@@ -355,12 +360,14 @@ impl Decoder {
             return Ok(token);
         }
         if self.dflash2 && session.dflash2_active()
-            && (remaining >= 2 || session.decode_plan_for_width(1) == Plan::C_VERIFY_NAX_SDPA)
+            && (remaining >= 2 || session.decode_plan_for_width(1).intersects(Plan::DFLASH2_NAX_VERIFY))
         {
             let previous_verify_steps = session.dflash2_verify_steps();
+            let qmv_before = session.plan().contains(Plan::C_VERIFY_NAX_QMV)
+                .then(|| session.dflash2_qmv_calls());
             let result = session.dflash2_verify_step(last, remaining, &self.sampling);
             let step = match result {
-                Err(err) if session.decode_plan_for_width(1) == Plan::C_VERIFY_NAX_SDPA
+                Err(err) if session.decode_plan_for_width(1).intersects(Plan::DFLASH2_NAX_VERIFY)
                     && err.is_dflash2_nonfinite() =>
                 {
                     session.set_plan(Plan::EXACT)?;
@@ -369,7 +376,8 @@ impl Decoder {
                 result => result?,
             };
             if session.dflash2_verify_steps() > previous_verify_steps {
-                self.dflash2_verify_plan = self.dflash2_verify_plan | session.plan();
+                let qmv_hit = qmv_before.is_some_and(|before| session.dflash2_qmv_calls() > before);
+                self.dflash2_verify_plan = self.dflash2_verify_plan | session.plan().exercised_dflash2(qmv_hit);
             }
             self.queue.extend(&step.committed()[1..]);
             return Ok(step.tokens[0]);
@@ -1753,6 +1761,12 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         options.precision, model.kind(), plan_context, 1, loaded_dflash2.is_some(),
     )?;
     let plan = normalize_prompt_plan(plan, model.kind(), loaded_dflash2.is_some(), sampling_active)?;
+    if loaded_dflash2.is_some() && plan.contains(Plan::C_VERIFY_NAX_QMV)
+        && (!model.has_qwen27_dflash2_nax_qmv()
+            || (plan.contains(Plan::C_VERIFY_NAX_SDPA) && !model.has_nax_sdpa()))
+    {
+        return Err("DFlash2 NAX projection requires an eight-row Q4 draft and supported affine Q4 target on a NAX GPU".into());
+    }
     session.set_scheduled_plan(plan)?;
     let plan = session.plan();
     let mtp = prompt_mtp_for_plan(mtp, plan, model.kind());
@@ -1941,6 +1955,12 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             result["external_draft"] = json!(receipt);
             result["nax_verify_sdpa_calls_by_width"] =
                 json!(vesperforge::text::nax_verify_sdpa_calls_by_width().as_slice());
+            let qmv = vesperforge::text::nax_verify_qmv_calls_by_width();
+            if qmv[8] > 0 {
+                result["max_active_sessions"] = json!(1);
+                result["nax_verify_qmv_calls_by_width"] = json!(qmv);
+                result["nax_verify_qmv_calls_8"] = json!(qmv[8]);
+            }
         } else {
             result["output_tokens_sha256"] = json!(vesperforge::dflash2::output_streams_sha256(&[(0, &generated)]));
         }
@@ -2910,8 +2930,10 @@ fn normalize_prompt_plan(
         if sampling_active {
             plan = plan.for_sampled_decode();
         }
-    } else if !plan.allows_dflash2(kind) {
+    } else if !plan.allows_single_dflash2(kind) {
         return Err(format!("--draft-model does not support precision plan {plan:?} for {kind:?}"));
+    } else if sampling_active && plan.contains(Plan::C_VERIFY_NAX_QMV) {
+        return Err("DFlash2 NAX projection requires greedy unconstrained decoding".into());
     } else if sampling_active && plan == Plan::C_VERIFY_NAX_SDPA {
         return Ok(Plan::EXACT);
     }
@@ -2939,7 +2961,11 @@ fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
     assert_eq!(normalize_prompt_plan(Plan::C_QWEN_DFLASH_QMM, Qwen27, true, false), Ok(Plan::C_QWEN_DFLASH_QMM));
     assert_eq!(normalize_prompt_plan(sdpa, Qwen27, true, false), Ok(sdpa));
     assert_eq!(normalize_prompt_plan(sdpa, Qwen27, true, true), Ok(Plan::EXACT));
-    assert!(normalize_prompt_plan(combined, Qwen27, true, false).is_err());
+    for plan in [Plan::C_VERIFY_NAX_QMV, combined] {
+        assert_eq!(normalize_prompt_plan(plan, Qwen27, true, false), Ok(plan));
+        assert!(normalize_prompt_plan(plan, Qwen27, true, true).is_err());
+        assert!(normalize_prompt_plan(plan, precision::ModelKind::FlashNext, true, false).is_err());
+    }
     if precision::candidate_plan_override() == Ok(None) {
         let resolved = precision::try_resolve_for_draft(PrecisionMode::Auto, Qwen27, 8192, 1, true).unwrap();
         assert_eq!(normalize_prompt_plan(resolved, Qwen27, true, false), Ok(sdpa));
@@ -3044,6 +3070,8 @@ mod prompt_decoder_tests {
         mtp_verify_steps: VecDeque<MtpStep>,
         dflash_steps: VecDeque<Result<(DFlash2Step, bool), &'static str>>,
         dflash_verify_steps: u64,
+        dflash_qmv_calls: u64,
+        dflash_attempts: Vec<(Plan, u32, usize)>,
         calls: Vec<&'static str>,
     }
 
@@ -3058,6 +3086,8 @@ mod prompt_decoder_tests {
                 mtp_verify_steps: VecDeque::new(),
                 dflash_steps: VecDeque::new(),
                 dflash_verify_steps: 0,
+                dflash_qmv_calls: 0,
+                dflash_attempts: Vec::new(),
                 calls: Vec::new(),
             }
         }
@@ -3168,13 +3198,19 @@ mod prompt_decoder_tests {
             self.dflash_verify_steps
         }
 
+        fn dflash2_qmv_calls(&self) -> u64 {
+            self.dflash_qmv_calls
+        }
+
         fn dflash2_verify_step(
             &mut self,
-            _token: u32,
-            _max_rows: usize,
+            token: u32,
+            max_rows: usize,
             _spec: &SamplingSpec,
         ) -> Result<DFlash2Step, TextError> {
             self.calls.push("dflash2_verify");
+            self.dflash_attempts.push((self.plan, token, max_rows));
+            self.dflash_qmv_calls += u64::from(self.plan.contains(Plan::C_VERIFY_NAX_QMV) && max_rows == 8);
             let (step, verified) = self.dflash_steps
                 .pop_front()
                 .expect("queued DFlash2 step")
@@ -3206,6 +3242,31 @@ mod prompt_decoder_tests {
             assert_eq!(session.plan, Plan::EXACT);
             assert_eq!(decoder.dflash2_verify_plan(), Plan::EXACT);
             assert_eq!(session.calls, ["dflash2_verify", "set_plan", "dflash2_verify"]);
+        }
+    }
+
+    #[test]
+    fn prompt_plan_retries_same_dflash_qmv_input_and_only_reports_commits() {
+        use vesperforge::text::MTP_VERIFY_ROWS;
+        for plan in [Plan::C_VERIFY_NAX_QMV, Plan::DFLASH2_NAX_VERIFY] {
+            for committed_before_error in [false, true] {
+                let mut session = FakePromptSession::new(plan);
+                let mut decoder = Decoder::new(MtpMode::Off, true, SamplingSpec::default());
+                let mut tokens = [0; MTP_VERIFY_ROWS];
+                tokens[0] = 11;
+                let step = || Ok((DFlash2Step { tokens, count: 1, next_armed: false,
+                    stopped: false, nonfinite: false }, true));
+                if committed_before_error {
+                    session.dflash_steps.push_back(step());
+                    assert_eq!(decoder.next(&mut session, 3, 8).unwrap(), 11);
+                    assert_eq!(decoder.dflash2_verify_plan(), plan);
+                }
+                session.dflash_steps.extend([Err("non-finite MTP verification logits"), step()]);
+                assert_eq!(decoder.next(&mut session, 5, 8).unwrap(), 11);
+                assert!(session.dflash_attempts.ends_with(&[(plan, 5, 8), (Plan::EXACT, 5, 8)]));
+                assert_eq!(session.plan(), Plan::EXACT);
+                assert_eq!(decoder.dflash2_verify_plan(), if committed_before_error { plan } else { Plan::EXACT });
+            }
         }
     }
 

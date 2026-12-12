@@ -157,6 +157,20 @@ impl Plan {
                 && matches!(self, Self::C_QWEN_DFLASH_QMM | Self::C_VERIFY_NAX_SDPA))
     }
 
+    pub const DFLASH2_NAX_VERIFY: Self = Self::C_VERIFY_NAX_QMV.union(Self::C_VERIFY_NAX_SDPA);
+
+    /// The projection candidate accepts a single greedy Qwen27 lane.
+    pub fn allows_single_dflash2(self, kind: ModelKind) -> bool {
+        self.allows_dflash2(kind)
+            || (kind == ModelKind::Qwen27
+                && matches!(self, Self::C_VERIFY_NAX_QMV | Self::DFLASH2_NAX_VERIFY))
+    }
+
+    /// Attribute the projection bit only to committed blocks that launched the eight-row kernel.
+    pub fn exercised_dflash2(self, qmv_hit: bool) -> Self {
+        if qmv_hit { self } else { self.without(Self::C_VERIFY_NAX_QMV) }
+    }
+
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }

@@ -583,6 +583,7 @@ struct Lane<'model> {
     mode: PrecisionMode,
     plan: Plan,
     external_draft_enabled: bool,
+    dflash2_verify_plan: Plan,
     guard: Guard,
     session: TextSession<'model>,
     snapshot: Option<BatchSnapshot>,
@@ -611,10 +612,11 @@ impl Lane<'_> {
     }
 
     fn can_decode_dflash2(&self, observe_margins: bool) -> bool {
+        let min_rows = if self.plan.contains(Plan::C_VERIFY_NAX_QMV) { 1 } else { 2 };
         !observe_margins
-            && self.generation.limit - self.generation.ids.len() >= 2
-            && self.session.context_left() >= 2
-            && self.plan.allows_dflash2(self.session.model().kind())
+            && self.generation.limit - self.generation.ids.len() >= min_rows
+            && self.session.context_left() >= min_rows
+            && self.plan.allows_single_dflash2(self.session.model().kind())
             && self.session.dflash2_active()
     }
 
@@ -760,6 +762,12 @@ fn external_draft_plan(
     has_nax_sdpa: impl FnOnce() -> bool,
     plan: Plan,
 ) -> Result<(Plan, bool), (&'static str, String)> {
+    if plan.contains(Plan::C_VERIFY_NAX_QMV) {
+        if width != 1 || !plan.allows_single_dflash2(kind) {
+            return Err(("precision_plan", "DFlash2 NAX projection requires one Qwen27 lane".into()));
+        }
+        return Ok((plan, true));
+    }
     let draft_sdpa = kind == precision::ModelKind::Qwen27 && plan == Plan::C_VERIFY_NAX_SDPA;
     let mut wide = if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast)
         && (plan.is_exact() || draft_sdpa)
@@ -813,6 +821,9 @@ fn lane_plan(
     let (plan, use_external_draft) = if external_draft {
         let plan = precision::try_resolve_for_draft(mode, kind, budget, decode_width, true)
             .map_err(|err| ("precision_plan", err))?;
+        if special && plan.contains(Plan::C_VERIFY_NAX_QMV) {
+            return Err(("precision_plan", "DFlash2 NAX projection requires greedy unconstrained decoding".into()));
+        }
         let plan = if special && plan == Plan::C_VERIFY_NAX_SDPA { Plan::EXACT } else { plan };
         let override_set = precision::candidate_plan_override()
             .map_err(|err| ("precision_plan", err))?
@@ -841,6 +852,27 @@ fn lane_plan(
         plan
     };
     Ok((plan_for_batch_lane(plan, use_external_draft), use_external_draft))
+}
+
+fn validate_dflash2_admission(
+    plan: Plan,
+    use_draft: bool,
+    width: usize,
+    special: bool,
+    observe_margins: bool,
+    eligible_q4: impl FnOnce() -> bool,
+    has_nax_sdpa: impl FnOnce() -> bool,
+) -> Result<(), (&'static str, String)> {
+    if !use_draft || !plan.contains(Plan::C_VERIFY_NAX_QMV) {
+        return Ok(());
+    }
+    if width != 1 || special || observe_margins {
+        return Err(("precision_plan", "DFlash2 NAX projection requires one greedy unconstrained lane without margin capture".into()));
+    }
+    if !eligible_q4() || (plan.contains(Plan::C_VERIFY_NAX_SDPA) && !has_nax_sdpa()) {
+        return Err(("precision_plan", "DFlash2 NAX projection requires Qwen27, an eight-row Q4 draft and affine Q4 target projections on a NAX GPU".into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn check_batch_mtp_file(
@@ -875,6 +907,7 @@ fn admit<'model>(
     context_length: Option<usize>,
     cache: Option<(&CacheScope, [u8; 32])>,
     require_mtp: bool,
+    observe_margins: bool,
 ) -> Result<Lane<'model>, (&'static str, String)> {
     let line_no = request.line_no;
     let tools = dialect::canonical_tools(&request.tools)
@@ -968,21 +1001,30 @@ fn admit<'model>(
     };
     lane_core.restart(chat, &[])?;
 
+    let supports_dflash2 = lane_core.supports_dflash2();
+    if model.dflash2_loaded() && !supports_dflash2 && mode != PrecisionMode::Exact
+        && precision::candidate_plan_override().map_err(|err| ("precision_plan", err))?
+            .is_some_and(|plan| plan.contains(Plan::C_VERIFY_NAX_QMV))
+    {
+        return Err(("precision_plan", "DFlash2 NAX projection requires greedy unconstrained decoding".into()));
+    }
     let context = check_context_limit(input_tokens, limit, context_length)?;
-    let mut session = model
-        .session(context)
-        .map_err(|err| ("context_limit", err.to_string()))?;
     let (plan, use_external_draft) = lane_plan(
         model.kind(),
         mode,
         (input_tokens, limit),
         max_width,
         special,
-        model.dflash2_loaded() && lane_core.supports_dflash2(),
+        model.dflash2_loaded() && supports_dflash2,
         model.mtp_loaded(),
         || model.has_nax_verify(),
         || model.has_nax_sdpa(),
     )?;
+    validate_dflash2_admission(plan, use_external_draft, max_width, special, observe_margins,
+        || model.has_qwen27_dflash2_nax_qmv(), || model.has_nax_sdpa())?;
+    let mut session = model
+        .session(context)
+        .map_err(|err| ("context_limit", err.to_string()))?;
     session.set_precision_mode(mode);
     session
         .set_scheduled_plan(plan)
@@ -1052,6 +1094,7 @@ fn admit<'model>(
         mode,
         plan,
         external_draft_enabled: use_external_draft,
+        dflash2_verify_plan: Plan::EXACT,
         guard: Guard {
             contract: request.contract,
             visibility: Visibility::new(think.0, think.1, prompt_opens_think),
@@ -1185,7 +1228,6 @@ unsafe extern "C" {
     fn vf_bench_exchange_cache_limit(bytes: u64, previous: *mut u64) -> bool;
     fn vf_bench_switch_cache_limit(bytes: u64) -> bool;
     fn vf_flash_singleton_counts(out: *mut u64);
-    fn vf_nax_verify_qmv_counts(out: *mut u64);
     fn vf_flash_mtp_counts(out: *mut u64);
     fn vf_flash_qk_prep_count() -> u64;
     fn vf_flash_ple_packed_count() -> u64;
@@ -1377,6 +1419,7 @@ impl<'a, 'model> Run<'a, 'model> {
             mode,
             plan,
             external_draft_enabled,
+            dflash2_verify_plan,
             guard,
             session,
             snapshot,
@@ -1416,6 +1459,7 @@ impl<'a, 'model> Run<'a, 'model> {
             self.stats.deepseek_dspark_copy_short_circuits += dsv_dspark.copy_short_circuits;
             self.stats.record_dflash2(external_draft_enabled.then(|| session.dflash2_stats()),
                                       admit_seq, &generation.ids, core.spec.temperature > 0.0);
+            self.stats.dflash2_verify_plan = self.stats.dflash2_verify_plan | dflash2_verify_plan;
         }
         self.retire(session);
         let (first_token_s, last_token_s) = if let Some((first, last)) = token_window {
@@ -1453,9 +1497,14 @@ impl<'a, 'model> Run<'a, 'model> {
         if mode != requested {
             row["admitted_precision"] = json!(mode);
         }
-        if !plan.is_exact() {
-            row["plan"] = json!(plan);
-            row["plan_knobs"] = json!(plan.names());
+        if external_draft_enabled {
+            row["verify_plan_bits"] = json!(dflash2_verify_plan.bits());
+            row["final_plan_bits"] = json!(plan.bits());
+        }
+        let committed_plan = if external_draft_enabled { dflash2_verify_plan } else { plan };
+        if !committed_plan.is_exact() {
+            row["plan"] = json!(committed_plan);
+            row["plan_knobs"] = json!(committed_plan.names());
         }
         // Sentinel fields appear only when something happened, so clean receipts keep their shape.
         if !guard.triggers.is_empty() {
@@ -1764,6 +1813,7 @@ impl<'a, 'model> Run<'a, 'model> {
             return self.fail_lane(lane, "rewind", format!("line {line_no}: {err}"));
         }
         lane.plan = Plan::EXACT;
+        lane.dflash2_verify_plan = Plan::EXACT;
         lane.mtp_draft = None;
         lane.generation.ids.truncate(frontier.ids);
         lane.generation.margins.truncate(frontier.margins);
@@ -1901,7 +1951,7 @@ fn decode_tick<'model>(
     for slot in serial {
         decode_sampled(slots, slot, run)?;
     }
-    if model.dflash2_loaded() && plan.allows_dflash2(model.kind()) && !run.observe_margins {
+    if model.dflash2_loaded() && plan.allows_single_dflash2(model.kind()) && !run.observe_margins {
         let mut plain = Vec::new();
         let mut dflash = Vec::new();
         for slot in ready {
@@ -1917,7 +1967,10 @@ fn decode_tick<'model>(
             let mut fallback = Vec::new();
             for slot in dflash {
                 let lane = slots[slot].as_ref().expect("ready slot");
-                if lane.session.dflash2_has_draft() {
+                if lane.session.dflash2_has_draft()
+                    && lane.generation.limit - lane.generation.ids.len() >= 2
+                    && lane.session.context_left() >= 2
+                {
                     batch_ready.push(slot);
                 } else {
                     fallback.push(slot);
@@ -2028,8 +2081,10 @@ fn decode_dflash2_qwen27_batch<'model>(
     }
     let start = Instant::now();
     let mut plan = plan;
+    let qmv_before = plan.contains(Plan::C_VERIFY_NAX_QMV)
+        .then(|| vesperforge::text::nax_verify_qmv_calls_by_width()[8]);
     let mut result = model.dflash2_verify_qwen27_batch(&mut inputs);
-    let retry_exact = plan == Plan::C_VERIFY_NAX_SDPA
+    let retry_exact = plan.intersects(Plan::DFLASH2_NAX_VERIFY)
         && result.as_ref().is_err_and(|err| err.is_nonfinite_mtp_logits());
     if retry_exact {
         for (session, _, _, _) in &mut inputs {
@@ -2051,13 +2106,15 @@ fn decode_dflash2_qwen27_batch<'model>(
     let ready_at = finished - run.started;
     match result {
         Ok(steps) => {
+            let qmv_hit = qmv_before.is_some_and(|before| vesperforge::text::nax_verify_qmv_calls_by_width()[8] > before);
+            let committed_plan = plan.exercised_dflash2(qmv_hit);
             let timed = batch_slots
                 .iter()
                 .any(|&slot| !slots[slot].as_ref().expect("ready slot").warmup);
             run.stats.record_decode(width, elapsed, timed);
             for (&slot, step) in batch_slots.iter().zip(steps) {
                 let lane = slots[slot].as_mut().expect("ready slot");
-                lane.guard.decoded_lossy |= !plan.for_decode().is_exact();
+                lane.guard.decoded_lossy |= !committed_plan.for_decode().is_exact();
                 if step.nonfinite {
                     if !lane.plan.is_exact() && run.trigger(slots, slot, Trigger::NonFinite, ready_at)? {
                         continue;
@@ -2069,9 +2126,7 @@ fn decode_dflash2_qwen27_batch<'model>(
                 }
                 lane.record_decode(width, elapsed);
                 let warmup = lane.warmup;
-                if !warmup {
-                    run.stats.dflash2_verify_plan = run.stats.dflash2_verify_plan | plan;
-                }
+                lane.dflash2_verify_plan = lane.dflash2_verify_plan | committed_plan;
                 run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
             }
         }
@@ -2097,9 +2152,11 @@ fn decode_dflash2_step<'model>(
     let remaining = lane.generation.limit - lane.generation.ids.len();
     let lossy_plan = !lane.plan.for_decode().is_exact();
     let previous_verify_steps = lossy_plan.then(|| lane.session.dflash2_stats().verify_steps);
+    let qmv_before = lane.plan.contains(Plan::C_VERIFY_NAX_QMV)
+        .then(|| vesperforge::text::nax_verify_qmv_calls_by_width()[8]);
     let start = Instant::now();
     let result = lane.session.dflash2_verify_step(token, remaining, &lane.core.spec);
-    let result = if lane.plan == Plan::C_VERIFY_NAX_SDPA
+    let result = if lane.plan.intersects(Plan::DFLASH2_NAX_VERIFY)
         && result.as_ref().is_err_and(|err| err.is_dflash2_nonfinite())
     {
         lane.session.set_plan(Plan::EXACT)?;
@@ -2120,10 +2177,10 @@ fn decode_dflash2_step<'model>(
             if !lane.plan.for_decode().is_exact()
                 && previous_verify_steps.is_some_and(|steps| lane.session.dflash2_stats().verify_steps > steps)
             {
-                lane.guard.decoded_lossy = true;
-                if !warmup {
-                    run.stats.dflash2_verify_plan = run.stats.dflash2_verify_plan | lane.plan;
-                }
+                let qmv_hit = qmv_before.is_some_and(|before| vesperforge::text::nax_verify_qmv_calls_by_width()[8] > before);
+                let committed_plan = lane.plan.exercised_dflash2(qmv_hit);
+                lane.guard.decoded_lossy |= !committed_plan.is_exact();
+                lane.dflash2_verify_plan = lane.dflash2_verify_plan | committed_plan;
             }
             run.stats.record_decode(1, elapsed, !warmup);
             run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
@@ -3514,7 +3571,7 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 let admission = admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
                             run.next_admit_seq, (requested, mode), options.streams, think,
                             options.context_length, snapshot_scope.as_ref().map(|(scope, weights)| (scope, *weights)),
-                            options.mtp_file.is_some());
+                            options.mtp_file.is_some(), observe_margins);
                 reclaim_telemetry::set_stage(Stage::Decode);
                 match admission {
                     Ok(lane) => {
@@ -3847,9 +3904,11 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     summary["qwen27_shared_delta_layers"] = json!(qwen_attention[0]);
     summary["qwen27_shared_full_layers"] = json!(qwen_attention[1]);
     summary["row_exact_projection_calls_by_width"] = json!(row_exact);
-    let mut nax_verify = [0u64; 9];
-    unsafe { vf_nax_verify_qmv_counts(nax_verify.as_mut_ptr()) };
+    let nax_verify = vesperforge::text::nax_verify_qmv_calls_by_width();
     summary["nax_verify_qmv_calls_by_width"] = json!(nax_verify);
+    if nax_verify[8] > 0 {
+        summary["nax_verify_qmv_calls_8"] = json!(nax_verify[8]);
+    }
     summary["nax_verify_sdpa_calls_by_width"] = json!(vesperforge::text::nax_verify_sdpa_calls_by_width().as_slice());
     summary["qwen27_paired_four_projections"] = json!(qwen_modes[0]);
     summary["qwen27_stock_m4_layers"] = json!(qwen_modes[1]);
@@ -4104,6 +4163,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    false,
                 )
                 .unwrap();
                 assert!(!lane.session.is_decode_ready());
@@ -4232,7 +4292,7 @@ mod tests {
         };
         let request = serde_json::from_value(json!({"id": "rewind", "prompt_ids": [1, 3, 7]})).unwrap();
         let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false).unwrap();
+                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false).unwrap();
         assert!(lane.session.prefill_step_greedy().unwrap().is_some());
         lane.plan = Plan::C_QWEN_DFLASH_QMM;
         lane.session.set_plan(lane.plan).unwrap();
@@ -4283,7 +4343,7 @@ mod tests {
                 "id": "sample", "prompt_ids": [1, 3, 7], "sampling": {"temperature": 0.7},
             })).unwrap();
             let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                                 (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false).unwrap();
+                                 (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false).unwrap();
             assert!(lane.core.special);
             assert!(lane.session.prefill_step_greedy().unwrap().is_some());
             lane.plan = Plan::C_VERIFY_NAX_QMV;
@@ -4338,7 +4398,7 @@ mod tests {
         };
         let request = serde_json::from_value(json!({"id": "rewind", "prompt_ids": [1, 3, 7]})).unwrap();
         let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false).unwrap();
+                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false).unwrap();
         assert!(lane.session.prefill_step_greedy().unwrap().is_some());
         lane.plan = Plan::C_VERIFY_NAX_QMV;
         lane.session.set_plan(lane.plan).unwrap();
@@ -4593,6 +4653,29 @@ mod tests {
         assert_eq!(plan_for_batch_lane(qmm, false), Plan::EXACT);
         assert!(text_engine::session_mtp(kind, true, Plan::EXACT, true));
         assert!(text_engine::lane_mtp(kind, true, Plan::EXACT, true));
+    }
+
+    #[test]
+    fn dflash2_qmv_admission_uses_request_override_of_exact_default() {
+        let request: Request = serde_json::from_value(json!({"id":"qmv","prompt_ids":[1],"precision":"auto"})).unwrap();
+        let mode = request.precision.unwrap_or(PrecisionMode::Exact);
+        assert_eq!(mode, PrecisionMode::Auto);
+        let candidate = precision::parse_candidate_plan_override(Some("0x300000")).unwrap().unwrap();
+        let (plan, use_draft) = external_draft_plan(mode, precision::ModelKind::Qwen27, 64, 1,
+            false, false, || panic!("external QMV uses its dedicated check"), || true, candidate).unwrap();
+        for (q4, sdpa, width, special, margins, expected) in [
+            (true, true, 1, false, false, true),
+            (false, true, 1, false, false, false),
+            (true, false, 1, false, false, false),
+            (true, true, 2, false, false, false),
+            (true, true, 1, true, false, false),
+            (true, true, 1, false, true, false),
+        ] {
+            assert_eq!(validate_dflash2_admission(plan, use_draft, width, special, margins,
+                || q4, || sdpa).is_ok(), expected);
+        }
+        assert_eq!(plan.exercised_dflash2(false), Plan::C_VERIFY_NAX_SDPA);
+        assert_eq!(plan.exercised_dflash2(true), plan);
     }
 
     #[test]

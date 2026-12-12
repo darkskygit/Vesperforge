@@ -97,6 +97,7 @@ fn main() {
             "_vf_nax_verify_sdpa_counts",
             "_vf_text_model_has_nax_verify",
             "_vf_text_model_has_nax_sdpa",
+            "_vf_text_model_has_qwen27_dflash2_nax_qmv",
             "_vf_text_forward_p",
             "_vf_text_session_new",
             "_vf_text_wired_exchange",

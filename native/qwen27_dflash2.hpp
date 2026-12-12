@@ -279,6 +279,8 @@ inline bool valid_qwen27_vocab_hidden(const Weights& weights, const std::string&
     return w.shape(1) == hidden_size;
 }
 
+inline constexpr auto dflash2_nax_verify = precision::c_verify_nax_qmv | precision::c_verify_nax_sdpa;
+
 class Qwen27DFlash2Driver {
 public:
     using DenseLayerCaches = std::span<qwen35::Cache>;
@@ -288,6 +290,42 @@ public:
         std::string prefix;
         bool linear;
     };
+
+    static bool has_q4_nax_projections(const Weights& weights, std::span<const Layer> layers,
+                                       const std::string& head_name) {
+        if (layers.empty() || !weights.ensure_nax_verify_qmv_ready()) return false;
+        bool eligible = false;
+        const auto accepts = [&](const std::string& prefix) {
+            if (!weights.has(prefix + ".scales")) return true;
+            const auto params = weights.quant(prefix);
+            if (params.bits != 4 || weights.mode(prefix) != QuantMode::affine) return false;
+            const auto& weight = weights.get(prefix + ".weight");
+            const auto& scales = weights.get(prefix + ".scales");
+            eligible |= weights.has(prefix + ".biases") &&
+                nax_verify_qmv::supported_weights(weight, scales, weights.get(prefix + ".biases"),
+                                                  params.group_size, params.bits) &&
+                weights.nax_finite_affine_scales.contains(scales.id());
+            return true;
+        };
+        if (!accepts(head_name)) return false;
+        for (const auto& layer : layers) {
+            for (const char* suffix : {".mlp.gate_proj", ".mlp.up_proj", ".mlp.down_proj"}) {
+                if (!accepts(layer.prefix + suffix)) return false;
+            }
+            if (layer.linear) {
+                const auto name = layer.prefix + ".linear_attn";
+                for (const char* suffix : {".in_proj_qkv", ".in_proj_z", ".in_proj_a", ".in_proj_b", ".out_proj"}) {
+                    if (!accepts(name + suffix)) return false;
+                }
+            } else {
+                const auto name = layer.prefix + ".self_attn";
+                for (const char* suffix : {".q_proj", ".k_proj", ".v_proj", ".o_proj"}) {
+                    if (!accepts(name + suffix)) return false;
+                }
+            }
+        }
+        return eligible;
+    }
 
     struct Lane {
         DenseLayerCaches caches;
@@ -517,6 +555,9 @@ private:
         const size_t marks_per_layer = lanes.size() * (rows - 1);
         const bool exact_lanes = !precision::current().has(precision::c_qwen_dflash_qmm);
         auto context = precision::current();
+        if (lanes.size() != 1 || rows != 8) context.plan &= ~precision::c_verify_nax_qmv;
+        const bool nax = context.has(precision::c_verify_nax_qmv);
+        const auto nax_before = nax ? nax_verify_qmv::calls[8] : 0;
         context.default_row_exact_qmv = exact_lanes;
         const precision::Scope scope(context);
 
@@ -557,7 +598,11 @@ private:
             if (layers_.size() > eval_group) pending.submit(layer + 1, x);
         }
         auto scores = weights_.linear(qwen35::norm(weights_, x, qwen35::norm_name), head_name_, exact_lanes);
-        return finish(pending, scores);
+        auto result = finish(pending, scores);
+        if (nax && nax_verify_qmv::calls[8] <= nax_before) {
+            throw std::runtime_error("DFlash2 target did not use an eight-row NAX projection");
+        }
+        return result;
     }
 
 public:
@@ -645,7 +690,7 @@ private:
         Stats stats = stats_;
         for (size_t n = 0; n < lanes.size(); ++n) {
             results.push_back(decide(lanes[n], readout.data<uint32_t>() + 2 * n * rows, rows, stats));
-            if (results.back().nonfinite && precision::current().has(precision::c_verify_nax_sdpa)) {
+            if (results.back().nonfinite && (precision::current().effective() & dflash2_nax_verify)) {
                 throw NonFiniteMtpLogits();
             }
         }

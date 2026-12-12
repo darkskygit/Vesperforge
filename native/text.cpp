@@ -166,6 +166,23 @@ struct Model {
     std::optional<flash_mtp::Layout> flash_mtp;
     std::shared_ptr<const dflash2::DFlash2Model> dflash2_model;
     std::vector<Qwen27DFlash2Driver::Layer> dflash2_qwen27_layers;
+    mutable std::once_flag dflash2_q4_nax_once;
+    mutable bool dflash2_q4_nax_ready = false;
+
+    bool has_qwen27_dflash2_nax_qmv() const {
+        if (!dense_27b || !dflash2_model || dflash2_model->weights.fc.bits != 4 ||
+            dflash2_model->config.block_size < 8 || !nax_verify_qmv::available()) return false;
+        std::call_once(dflash2_q4_nax_once, [this] {
+            dflash2_q4_nax_ready = Qwen27DFlash2Driver::has_q4_nax_projections(weights, dflash2_qwen27_layers, head_name);
+        });
+        return dflash2_q4_nax_ready;
+    }
+
+    void validate_qwen27_dflash2_nax() const {
+        if (!has_qwen27_dflash2_nax_qmv()) {
+            throw std::invalid_argument("DFlash2 NAX projection requires a Q4 draft with at least eight rows and affine Q4 target projections on a NAX GPU");
+        }
+    }
     mutable std::optional<glm53::Parameters> glm;
     mutable std::optional<glm_mtp::Parameters> glm_nextn;
     std::vector<uint32_t> glm_mtp_eos;
@@ -3249,7 +3266,7 @@ void validate_dflash2_sampling(const sampling::Params& sample) {
 }
 
 uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
-                          const sampling::Params& sample, size_t vocab) {
+                          const sampling::Params& sample, size_t vocab, bool rollback_nonfinite = false) {
     const int32_t pos3[] = {position, position, position};
     const SampledReadout readout{sample, {}};
     struct RestoreReadout {
@@ -3258,7 +3275,8 @@ uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
     } restore{sampled_readout};
     sampled_readout = sample.temperature > 0.0f ? &readout : nullptr;
     uint32_t next = 0;
-    if (!session.qwen27_dflash2 || !precision::current().has(precision::c_verify_nax_sdpa)) {
+    if (!session.qwen27_dflash2 ||
+        (!rollback_nonfinite && !precision::current().has(precision::c_verify_nax_sdpa))) {
         forward(session, {&token, 1}, pos3, {}, {}, vocab, &next, true);
         return next;
     }
@@ -4017,6 +4035,10 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
         throw std::invalid_argument("Qwen27 DFlash2 verification requires Qwen3.8-27B on GPU");
     }
     const auto& dmodel = *model.dflash2_model;
+    if (precision::current().has(precision::c_verify_nax_qmv)) {
+        if (width != 1) throw std::invalid_argument("DFlash2 NAX projection requires one lane");
+        model.validate_qwen27_dflash2_nax();
+    }
     const auto vocab = static_cast<uint32_t>(dmodel.config.vocab_size);
     const size_t num_layers = model.layers.size();
     if (model.dflash2_qwen27_layers.size() != num_layers) {
@@ -4024,8 +4046,8 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
     }
     for (const auto& lane : lanes) {
         validate_dflash2_sampling(lane.sample);
-        if (precision::current().has(precision::c_verify_nax_sdpa) && lane.sample.temperature > 0.0f) {
-            throw std::invalid_argument("DFlash2 NAX SDPA requires greedy verification");
+        if ((precision::current().effective() & dflash2_nax_verify) && lane.sample.temperature > 0.0f) {
+            throw std::invalid_argument("DFlash2 NAX verification requires greedy decoding");
         }
     }
     int rows_per_lane = std::min(dmodel.config.block_size, flash_mtp::max_verify_rows);
@@ -4112,6 +4134,7 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
         auto& out = steps[n];
         out = {};
         if (results[n].nonfinite) {
+            if (precision::current().effective() & dflash2_nax_verify) throw NonFiniteMtpLogits();
             df.invalidate();
             out.nonfinite = true;
             continue;
@@ -4155,6 +4178,9 @@ void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t positio
     }
     auto& df = *session.qwen27_dflash2;
     const auto& dmodel = *df.model;
+    if (precision::current().has(precision::c_verify_nax_qmv)) {
+        session.model.validate_qwen27_dflash2_nax();
+    }
     const auto vocab = static_cast<uint32_t>(dmodel.config.vocab_size);
     if (tok0 >= vocab) {
         throw std::invalid_argument("Qwen27 DFlash2 verification token exceeds vocabulary");
@@ -4177,7 +4203,14 @@ void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t positio
                     flash_mtp::max_verify_rows})
         : 0;
     if (rows < 2) {
-        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocab);
+        std::optional<precision::Scope> exact_scope;
+        const bool exact_tail = precision::current().has(precision::c_verify_nax_qmv);
+        if (exact_tail) {
+            auto context = precision::current();
+            context.plan = precision::exact;
+            exact_scope.emplace(context);
+        }
+        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocab, exact_tail);
         df.clear_pending();
         if (!sentinel_allowed) {
             ++df.stats.sentinel_disabled_steps;
@@ -8076,6 +8109,15 @@ extern "C" bool vf_text_model_has_nax_sdpa(const void* handle) noexcept {
     }
 }
 
+extern "C" bool vf_text_model_has_qwen27_dflash2_nax_qmv(const void* handle) noexcept {
+    const auto* model = static_cast<const vf::Model*>(handle);
+    try {
+        return model && model->has_qwen27_dflash2_nax_qmv();
+    } catch (...) {
+        return false;
+    }
+}
+
 extern "C" void vf_nax_verify_qmv_counts(uint64_t* out) noexcept {
     std::copy_n(vf::nax_verify_qmv::calls.begin(), vf::nax_verify_qmv::calls.size(), out);
 }
@@ -8412,13 +8454,17 @@ extern "C" int vf_text_session_qwen27_dflash2_dual_block(
             throw std::invalid_argument("invalid Qwen27 DFlash2 dual block arguments");
         }
         if (candidate_plan != vf::precision::exact && candidate_plan != vf::precision::c_qwen_dflash_qmm &&
-            candidate_plan != vf::precision::c_verify_nax_sdpa) {
+            candidate_plan != vf::precision::c_verify_nax_sdpa &&
+            candidate_plan != vf::precision::c_verify_nax_qmv && candidate_plan != vf::dflash2_nax_verify) {
             throw std::invalid_argument("unsupported precision plan for Qwen27 DFlash2 dual block");
         }
         auto& session = *static_cast<vf::Session*>(handle);
         const auto& model = session.model;
         if (!model.dense_27b || !session.qwen27_dflash2 || !model.dflash2_model) {
             throw std::invalid_argument("dual block requires Qwen27 with a DFlash2 draft");
+        }
+        if (candidate_plan & vf::precision::c_verify_nax_qmv) {
+            model.validate_qwen27_dflash2_nax();
         }
         struct Caches {
             vf::Session& session;
@@ -8508,10 +8554,9 @@ extern "C" int vf_text_session_dflash2_verify_step(
         }
         vf::validate_dflash2_sampling(*sample);
         auto& session = *static_cast<vf::Session*>(handle);
+        const bool greedy_nax = (plan & ~vf::dflash2_nax_verify) == 0 && !(sample->temperature > 0.0f);
         if (plan != vf::precision::exact &&
-            (!session.model.dense_27b ||
-             (plan != vf::precision::c_qwen_dflash_qmm &&
-              (plan != vf::precision::c_verify_nax_sdpa || sample->temperature > 0.0f)))) {
+            (!session.model.dense_27b || (plan != vf::precision::c_qwen_dflash_qmm && !greedy_nax))) {
             throw std::invalid_argument("unsupported precision plan for DFlash2 verification");
         }
         vf::precision::Scope scope(vf::call_context(&session.model, plan,
@@ -8551,7 +8596,8 @@ extern "C" int vf_text_dflash2_verify_qwen27_batch(
         const auto* model = &lanes[0].session->model;
         if (plan != vf::precision::exact &&
             (!model->dense_27b ||
-             (plan != vf::precision::c_qwen_dflash_qmm && plan != vf::precision::c_verify_nax_sdpa))) {
+             (plan != vf::precision::c_qwen_dflash_qmm && plan != vf::precision::c_verify_nax_sdpa &&
+              (count != 1 || (plan != vf::precision::c_verify_nax_qmv && plan != vf::dflash2_nax_verify))))) {
             throw std::invalid_argument("unsupported precision plan for Qwen27 DFlash2 verification");
         }
         vf::precision::Scope scope(vf::call_context(model, plan,

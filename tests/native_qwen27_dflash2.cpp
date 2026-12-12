@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <tuple>
 
 const mlx::core::array& vf_vision_embedding_array(const void*) {
     throw std::logic_error("no vision embeddings in this test");
@@ -217,14 +218,16 @@ struct Fixture {
     }
 
     void proj(const std::string& key, int out, int in) {
-        auto q = mx::quantize(random_bf16({out, in}, seed++, 0.02f), 64, 4);
+        const auto bits = weights.defaults.bits;
+        auto q = mx::quantize(random_bf16({out, in}, seed++, 0.02f), 64, bits);
         weights.tensors.emplace(key + ".weight", q[0]);
         weights.tensors.emplace(key + ".scales", q[1]);
         weights.tensors.emplace(key + ".biases", q[2]);
-        weights.overrides.emplace(key, Quant{64, 4});
+        weights.overrides.emplace(key, Quant{64, bits});
     }
 
-    explicit Fixture(int vocab_size = vocab) : target_vocab(vocab_size) {
+    explicit Fixture(int vocab_size = vocab, int bits = 4) : target_vocab(vocab_size) {
+        weights.defaults = Quant{64, bits};
         const int vocab = target_vocab;
         auto embeddings = random_bf16({vocab, hidden}, seed++, 0.12f);
         embeddings = mx::slice_update(embeddings, mx::full({1, hidden}, NAN, mx::bfloat16),
@@ -262,7 +265,7 @@ struct Fixture {
         mx::eval(materialize);
     }
 
-    dflash2::DFlash2Model draft_model() {
+    dflash2::DFlash2Model draft_model(dflash2::DraftQuant quant = dflash2::DraftQuant::Bf16) {
         const int vocab = target_vocab;
         dflash2::DFlash2Config cfg;
         cfg.num_hidden_layers = 1;
@@ -279,8 +282,7 @@ struct Fixture {
         cfg.selector_rank = 16;
         dflash2::DFlash2Weights w;
         auto proj = [&](int out, int in) {
-            return dflash2::LinearProj::from_bf16(random_bf16({out, in}, seed++, 0.02f),
-                                                   dflash2::DraftQuant::Bf16);
+            return dflash2::LinearProj::from_bf16(random_bf16({out, in}, seed++, 0.02f), quant);
         };
         auto gamma = [](int dim) { return mx::ones({dim}, mx::bfloat16); };
         auto base = [&](int dim) { return random_bf16({2, 2, dim}, seed++, 0.4f); };
@@ -1064,6 +1066,133 @@ void nax_session_verify_and_rollback_case() {
     std::puts("PASS DFlash2 NAX batch verification and rollback");
 }
 
+void nax_projection_session_case() {
+    if (!sdpa::nax_available()) return;
+    Fixture fixture;
+    fixture.weights.defaults = Quant{64, 4};
+    vf::Model model(false, true);
+    model.dflash2_model = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model(dflash2::DraftQuant::Q4));
+    model.dflash2_qwen27_layers.assign(fixture.layers.begin(), fixture.layers.end());
+    for (const auto& layer : fixture.layers) model.layers.push_back({layer.prefix, layer.linear, false});
+    Fixture::Caches before;
+    const auto [anchor, tap] = fixture.serial(before, 2, 0);
+    model.weights = std::move(fixture.weights);
+    const auto prepare = [&](vf::Session& session, bool poison) {
+        for (size_t i = 0; i < before.size(); ++i) session.layers[i].dense = before[i];
+        session.qwen27_dflash2.emplace(model.dflash2_model, model.layers.size());
+        auto& df = *session.qwen27_dflash2;
+        model.dflash2_model->commit_context(df.state, tap, 0);
+        df.pending_draft.draft_tokens.assign(steps - 1, 2);
+        if (poison) df.pending_draft.draft_tokens.back() = vocab - 1;
+        df.pending_position = 1;
+        df.sentinel.bypass = true;
+    };
+    const auto sample = sample_params(0.f, 1, 2);
+    for (auto plan : {precision::c_verify_nax_qmv, dflash2_nax_verify}) {
+        for (uint32_t limit : {1u, 7u, 16u}) {
+            vf::Session session(model, 64);
+            prepare(session, false);
+            std::array<uint32_t, steps> tokens{};
+            size_t count = 0;
+            bool armed = false;
+            char error[512]{};
+            const auto qmv_before = nax_verify_qmv::calls;
+            const auto sdpa_before = sdpa::nax_calls;
+            require(vf_text_session_dflash2_verify_step(&session, anchor, 1, limit, plan, &sample,
+                tokens.data(), tokens.size(), &count, &armed, nullptr, error, sizeof(error)) == 0, error);
+            const auto verify_rows = std::min(limit, uint32_t(steps));
+            require(count > 0 && count <= verify_rows, "projection candidate must commit rows");
+            if (verify_rows == steps) {
+                require(nax_verify_qmv::calls[steps] > qmv_before[steps], "eight-row QMV must launch");
+                require(armed, "a full verify with remaining budget must arm the next proposal");
+            } else {
+                require(nax_verify_qmv::calls == qmv_before, "short verification must skip QMV");
+            }
+            require((sdpa::nax_calls[verify_rows] > sdpa_before[verify_rows]) ==
+                        (plan == dflash2_nax_verify && verify_rows > 1),
+                    "SDPA must follow the selected verify plan and leave a one-row tail exact");
+            if (armed) {
+                auto& df = *session.qwen27_dflash2;
+                auto actual = df.pending_draft.draft_tokens;
+                auto next_sample = sample;
+                next_sample.abs_pos += count;
+                require(propose_qwen27_dflash2(session, tokens[count - 1], 1 + int(count), next_sample),
+                        "exact proposal recomputation must arm");
+                require(actual == df.pending_draft.draft_tokens, "next proposal must match exact recomputation");
+            }
+        }
+
+        vf::Session replay(model, 64), exact(model, 64);
+        prepare(replay, true);
+        prepare(exact, false);
+        auto& df = *replay.qwen27_dflash2;
+        const auto state = df.state;
+        std::array<uint32_t, steps> out{}, reference{};
+        size_t count = 0, expected_count = 0;
+        char error[512]{};
+        require(vf_text_session_dflash2_verify_step(&replay, anchor, 1, steps, plan, &sample,
+            out.data(), out.size(), &count, nullptr, nullptr, error, sizeof(error)) != 0 &&
+            std::string_view(error) == "non-finite MTP verification logits", "projection failure must permit exact replay");
+        compare_cache({replay.layers[0].dense, replay.layers[1].dense}, before, "projection rollback cache");
+        compare_draft(df.state, state, "projection rollback draft");
+        require(df.has_pending_draft(1) && df.pending_draft.draft_tokens.back() == vocab - 1 &&
+                df.stats.verify_steps == 0 && count == 0, "projection rollback must preserve pending draft");
+
+        vf::Session unchanged(model, 64);
+        prepare(unchanged, true);
+        auto retry_plan = plan;
+        auto retry = [&] {
+            return vf_text_session_dflash2_verify_step(&unchanged, anchor, 1, steps, retry_plan, &sample,
+                out.data(), out.size(), &count, nullptr, nullptr, error, sizeof(error));
+        };
+        auto status = retry();
+        if (status != 0 && std::string_view(error) == "non-finite MTP verification logits") {
+            retry_plan = precision::exact;
+            status = retry();
+        }
+        require(retry_plan == precision::exact && status != 0 && count == 0 &&
+                std::string_view(error) == "non-finite MTP verification logits" &&
+                unchanged.qwen27_dflash2->stats.verify_steps == 0,
+                "unchanged nonfinite inputs must also fail the exact retry without a commit");
+        compare_cache({unchanged.layers[0].dense, unchanged.layers[1].dense}, before, "exact retry cache");
+
+        df.pending_draft.draft_tokens.back() = 2;
+        require(vf_text_session_dflash2_verify_step(&replay, anchor, 1, steps, precision::exact, &sample,
+            out.data(), out.size(), &count, nullptr, nullptr, error, sizeof(error)) == 0, error);
+        require(vf_text_session_dflash2_verify_step(&exact, anchor, 1, steps, precision::exact, &sample,
+            reference.data(), reference.size(), &expected_count, nullptr, nullptr, error, sizeof(error)) == 0, error);
+        require(count == expected_count && out == reference, "projection recovery must replay exact tokens");
+        compare_cache({replay.layers[0].dense, replay.layers[1].dense},
+                      {exact.layers[0].dense, exact.layers[1].dense}, "projection recovery cache");
+        compare_draft(df.state, exact.qwen27_dflash2->state, "projection recovery draft");
+    }
+    std::puts("PASS DFlash2 eight-row NAX projection and stacked attention");
+}
+
+void nax_projection_admission_case() {
+    if (!nax_verify_qmv::available()) return;
+    for (auto [bits, override_group, expected] : {std::tuple{8, 0, false}, std::tuple{4, 64, false},
+                                                 std::tuple{4, 32, false}, std::tuple{4, 0, true}}) {
+        Fixture fixture(vocab, bits);
+        if (override_group != 0) {
+            const std::string key = "layers.0.mlp.up_proj";
+            const auto q8 = mx::quantize(random_bf16({hidden, hidden}, 290, 0.02f), override_group, 8);
+            fixture.weights.tensors.at(key + ".weight") = q8[0];
+            fixture.weights.tensors.at(key + ".scales") = q8[1];
+            fixture.weights.tensors.at(key + ".biases") = q8[2];
+            fixture.weights.overrides.at(key) = Quant{override_group, 8};
+        }
+        if (expected) fixture.weights.defaults.bits = 8;
+        vf::Model model(false, true);
+        model.dflash2_model = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model(dflash2::DraftQuant::Q4));
+        model.dflash2_qwen27_layers.assign(fixture.layers.begin(), fixture.layers.end());
+        model.weights = std::move(fixture.weights);
+        require(vf_text_model_has_nax_verify(&model), "target must be eligible for generic NAX verification");
+        require(vf_text_model_has_qwen27_dflash2_nax_qmv(&model) == expected,
+                "DFlash2 must check effective projection quantization before prefill");
+    }
+}
+
 void sampled_session_coupling_case() {
     Fixture fixture;
     fixture.weights.tensors.at(std::string(embed_name) + ".weight") = random_bf16({vocab, hidden}, 990, 0.12f);
@@ -1160,6 +1289,8 @@ int main() {
         sampled_session_coupling_case();
         verify_projection_plan_case();
         nax_session_verify_and_rollback_case();
+        nax_projection_session_case();
+        nax_projection_admission_case();
         dual_block_and_savepoint_case();
         return 0;
     } catch (const std::exception& error) {

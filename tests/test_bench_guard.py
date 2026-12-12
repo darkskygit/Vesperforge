@@ -991,6 +991,56 @@ class ReceiptGuardrailTest(unittest.TestCase):
         ok, violations = bench_guard.check_external_draft(receipt)
         self.assertTrue(ok, violations)
 
+        for qmv_plan, name in ((0x100000, "C_VERIFY_NAX_QMV"),
+                               (0x300000, "C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA")):
+            variant = receipt | {
+                "external_draft": dict(draft, verify_plan=f"{qmv_plan:#x} ({name})", verify_plan_bits=qmv_plan),
+                "requests": [{"verify_plan_bits": qmv_plan}, {"verify_plan_bits": 0}],
+                "max_active_sessions": 1,
+                "nax_verify_qmv_calls_by_width": [0] * 8 + [4],
+                "nax_verify_qmv_calls_8": 4,
+                "nax_verify_sdpa_calls_by_width": [0] * 8 + [3] + [0] * 24,
+            }
+            ok, violations = bench_guard.check_external_draft(variant)
+            self.assertTrue(ok, violations)
+            for bad in ({"model": "example/Qwen4-27B"}, {"requests": [{"plan_bits": plan}]},
+                        {"requests": [{"verify_plan_bits": 0}]}, {"max_active_sessions": 2}, {"streams": 2},
+                        {"external_draft": dict(variant["external_draft"], verify_plan_bits=None)},
+                        {"external_draft": dict(variant["external_draft"], block_size=4)},
+                        {"external_draft": dict(variant["external_draft"], resident_quant="oq8_g64_bf16_codebooks")},
+                        {"nax_verify_qmv_calls_by_width": [0] * 9}, {"nax_verify_qmv_calls_8": 5}):
+                ok, violations = bench_guard.check_external_draft(variant | bad)
+                self.assertFalse(ok, violations)
+            if qmv_plan == 0x300000:
+                ok, violations = bench_guard.check_external_draft(variant | {
+                    "nax_verify_sdpa_calls_by_width": [0] * 33,
+                })
+                self.assertFalse(ok, violations)
+                ok, violations = bench_guard.check_external_draft(variant | {
+                    "requests": [{"verify_plan_bits": qmv_plan}, {"verify_plan_bits": plan, "plan": plan}],
+                })
+                self.assertTrue(ok, violations)
+                for bad_requests in (
+                    [{"verify_plan_bits": 0x100000}, {"verify_plan_bits": 0x200000}],
+                    [{"verify_plan_bits": qmv_plan}, {"plan": 0x80}],
+                ):
+                    ok, violations = bench_guard.check_external_draft(variant | {"requests": bad_requests})
+                    self.assertFalse(ok)
+                    self.assertTrue(any(v.startswith("EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH:")
+                                        for v in violations), violations)
+                for committed in (16, 17):
+                    expanded = dict(variant["external_draft"], block_size=16, committed_tokens=committed)
+                    ok, violations = bench_guard.check_external_draft(variant | {"external_draft": expanded})
+                    self.assertEqual(ok, committed == 16, violations)
+                    if not ok:
+                        self.assertTrue(any(v.startswith("INVALID_EXTERNAL_DRAFT_CONSERVATION:")
+                                            for v in violations), violations)
+        short_only = receipt | {
+            "requests": [{"verify_plan_bits": plan, "plan": plan, "final_plan_bits": 0x300000}],
+        }
+        ok, violations = bench_guard.check_external_draft(short_only)
+        self.assertTrue(ok, violations)
+
         combined = dict(draft, verify_plan="0x200080 (C_QWEN_DFLASH_QMM|C_VERIFY_NAX_SDPA)",
                         verify_plan_bits=0x200080)
         for override, code in (

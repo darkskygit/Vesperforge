@@ -34,11 +34,11 @@ use vesperforge::{
     load_policy,
     precision::{ModelKind, Plan, VfHealth},
     protocol::SamplingSpec,
-    text::{MTP_VERIFY_ROWS, TextModel, TextSession, nax_verify_sdpa_calls_by_width},
+    text::{MTP_VERIFY_ROWS, TextModel, TextSession, nax_verify_qmv_calls_by_width as nax_verify_calls_by_width,
+        nax_verify_sdpa_calls_by_width},
 };
 
 unsafe extern "C" {
-    fn vf_nax_verify_qmv_counts(out: *mut u64);
     fn vf_bench_set_cache_limit(bytes: u64) -> bool;
     fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
 }
@@ -232,12 +232,6 @@ fn encode_transitions(teacher_steps: usize, draft_rows: Option<usize>) -> Result
     }
 }
 
-fn nax_verify_calls_by_width() -> [u64; 9] {
-    let mut calls = [0; 9];
-    unsafe { vf_nax_verify_qmv_counts(calls.as_mut_ptr()) };
-    calls
-}
-
 #[derive(Default)]
 struct ProbeTrace {
     seed: u32,
@@ -295,6 +289,20 @@ struct Gate {
 }
 
 impl Gate {
+    fn dflash_qmv(&self) -> bool {
+        self.draft.is_some() && self.plan.contains(Plan::C_VERIFY_NAX_QMV)
+    }
+
+    fn with_stacked_dflash_block<T>(&self, verify: impl FnOnce() -> Result<T>) -> Result<T> {
+        let prior = (self.dflash_qmv() && self.plan.contains(Plan::C_VERIFY_NAX_SDPA))
+            .then(|| nax_verify_sdpa_calls_by_width()[MTP_VERIFY_ROWS]);
+        let result = verify()?;
+        if prior.is_some_and(|before| nax_verify_sdpa_calls_by_width()[MTP_VERIFY_ROWS] <= before) {
+            return Err("DFlash2 block did not exercise eight-row NAX SDPA".into());
+        }
+        Ok(result)
+    }
+
     fn model(&self) -> Result<&TextModel> {
         if let Some(m) = self.model.get() {
             return Ok(m);
@@ -311,10 +319,13 @@ impl Gate {
             TextModel::load(&self.model_path)?
         };
         if let Some((manifest, quant, target)) = &self.draft {
-            if self.plan == Plan::C_VERIFY_NAX_SDPA && !loaded.has_nax_sdpa() {
+            if self.plan.contains(Plan::C_VERIFY_NAX_SDPA) && !loaded.has_nax_sdpa() {
                 return Err("DFlash2 NAX SDPA probes require a NAX GPU".into());
             }
             loaded.load_dflash2(manifest.clone(), *quant, target)?;
+            if self.dflash_qmv() && !loaded.has_qwen27_dflash2_nax_qmv() {
+                return Err("DFlash2 NAX projection probes require a Q4 draft with eight rows and affine Q4 target projections on a NAX GPU".into());
+            }
         }
         let _ = self.model.set(loaded);
         Ok(self.model.get().expect("model initialized"))
@@ -346,7 +357,7 @@ impl Gate {
             before.push(session.dflash2_stats());
         }
         let steps = if let [lane] = lanes {
-            vec![lane.0.dflash2_verify_step(lane.1, self.rows, &greedy)?]
+            vec![self.with_stacked_dflash_block(|| Ok(lane.0.dflash2_verify_step(lane.1, self.rows, &greedy)?))?]
         } else {
             let mut inputs: Vec<_> = lanes
                 .iter_mut()
@@ -481,9 +492,9 @@ impl Gate {
         if self.draft.is_some() {
             for (block, ids) in targets[..requested_transitions].chunks_exact(self.rows).enumerate() {
                 let offset = block * self.rows;
-                let (_, stats) = session.qwen27_dflash2_dual_block(
+                let (_, stats) = self.with_stacked_dflash_block(|| Ok(session.qwen27_dflash2_dual_block(
                     ids, &targets[offset + 1..offset + 1 + self.rows], self.rows, self.plan,
-                )?;
+                )?))?;
                 self.verify_steps.set(self.verify_steps.get() + 1);
                 for (row_idx, stats) in stats.into_iter().enumerate() {
                     steps.push(json!({"depth": prompt.len() + offset + row_idx, "row_idx": row_idx, "stats": stats}));
@@ -559,7 +570,9 @@ impl Gate {
             session.set_plan(Plan::EXACT)?;
             let (mut records, mut distances, mut trajectory) = (Vec::new(), Vec::new(), vec![seed]);
             for (ids, committed) in &blocks {
-                let (_, stats) = session.qwen27_dflash2_dual_block(ids, committed, committed.len(), self.plan)?;
+                let (_, stats) = self.with_stacked_dflash_block(|| {
+                    Ok(session.qwen27_dflash2_dual_block(ids, committed, committed.len(), self.plan)?)
+                })?;
                 for (row_idx, stats) in stats.into_iter().enumerate() {
                     let mut row = serde_json::to_value(stats)?;
                     row["row_idx"] = json!(row_idx);
@@ -1481,14 +1494,18 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     }
     let draft = if let Some(path) = draft_path {
         let (kind, target) = TextModel::probe_dflash2_target(&model)?;
-        if kind != ModelKind::Qwen27 || !plan.allows_dflash2(kind) {
+        if kind != ModelKind::Qwen27 || !plan.allows_single_dflash2(kind) {
             return Err("DFlash2 probes require Qwen27 and a compatible precision plan".into());
         }
         let manifest = dflash2::load_and_validate_manifest(&path, true)?;
         dflash2::check_target_compatibility(&manifest.config, &target)?;
-        let rows = *rows.get_or_insert(manifest.config.block_size);
+        let qmv = plan.contains(Plan::C_VERIFY_NAX_QMV);
+        let rows = *rows.get_or_insert(if qmv { MTP_VERIFY_ROWS } else { manifest.config.block_size });
         if !(2..=8).contains(&rows) || rows > manifest.config.block_size {
             return Err("DFlash2 block rows must be 2 to 8 and fit the draft block size".into());
+        }
+        if qmv && (quant != DraftQuant::Q4 || rows != MTP_VERIFY_ROWS) {
+            return Err("DFlash2 NAX projection requires eight verify rows and a Q4 draft".into());
         }
         Some((manifest, quant, target))
     } else if rows.is_some() {
@@ -1537,10 +1554,14 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                 let op = probe.op_name();
                 gate.verify_steps.set(0);
                 let started = Instant::now();
-                let dflash_sdpa_before = (gate.draft.is_some() && gate.plan == Plan::C_VERIFY_NAX_SDPA)
+                let dflash_sdpa_before = (gate.draft.is_some() && gate.plan.contains(Plan::C_VERIFY_NAX_SDPA))
                     .then(nax_verify_sdpa_calls_by_width);
+                let dflash_qmv_before = gate.dflash_qmv().then(|| nax_verify_calls_by_width()[MTP_VERIFY_ROWS]);
                 let log_progress = !matches!(probe, Probe::Encode { teacher_steps: 0, .. });
                 let (id, result) = match &probe {
+                    Probe::Width { id, .. } | Probe::Mtp { id, .. } | Probe::SessionBatch { id, .. }
+                    | Probe::SessionPrefixBatch { id, .. } if gate.dflash_qmv() =>
+                        (id, Err("DFlash2 NAX projection requires single-session probes".into())),
                     Probe::Rollback { id, prompt_ids, steps } => (id, gate.rollback(id, prompt_ids, *steps)),
                     Probe::Teacher { id, prompt_ids, targets } => (id, gate.teacher(id, prompt_ids, targets)),
                     Probe::Fr256 { id, prompt_ids, steps, probe_every } => {
@@ -1574,9 +1595,19 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                         if steps == 0 { return Err("probe did not exercise DFlash2 verification".into()); }
                         row["dflash_verify_rows"] = json!(gate.rows);
                         row["dflash_verify_steps"] = json!(steps);
+                        if let Some(before) = dflash_qmv_before {
+                            let calls = nax_verify_calls_by_width()[MTP_VERIFY_ROWS] - before;
+                            if calls < steps {
+                                return Err("probe did not exercise the eight-row NAX projection".into());
+                            }
+                            row["dflash_nax_verify_calls"] = json!(calls);
+                        }
                         if let Some(before) = dflash_sdpa_before {
                             let after = nax_verify_sdpa_calls_by_width();
                             let deltas: Vec<_> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+                            if gate.dflash_qmv() && deltas[MTP_VERIFY_ROWS] < steps {
+                                return Err("probe did not exercise eight-row NAX SDPA on every verify step".into());
+                            }
                             row["dflash_nax_sdpa_calls_by_rows"] = json!(deltas);
                         }
                     }
