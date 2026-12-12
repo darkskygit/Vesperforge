@@ -2361,11 +2361,18 @@ fn prefill_tick<'model>(
     Ok(true)
 }
 
+fn report_air_pair_calls(summary: &mut Value, calls: [usize; 2]) {
+    if calls != [0, 0] {
+        summary["bailing_air_pair_calls"] = json!(calls);
+    }
+}
+
 fn prefill_cohort<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
     cursor: &mut usize,
     run: &mut Run<'_, 'model>,
+    pairs: &mut Option<vesperforge::text::AirPairs>,
 ) -> CliResult<bool> {
     let width = slots.len();
     let mut selected = Vec::with_capacity(width);
@@ -2389,6 +2396,28 @@ fn prefill_cohort<'model>(
             selected.push(slot);
         }
     }
+    let pair = pairs.as_mut().and_then(|probe| {
+        if selected.len() != 4
+            || selected.iter().any(|&slot| {
+                let lane = slots[slot].as_ref().expect("prefilling slot");
+                lane.requested != PrecisionMode::Auto
+                    || lane.mode != PrecisionMode::Auto
+                    || lane.external_draft_enabled
+                    || lane.snapshot.is_some()
+                    || lane.warmup
+            })
+        {
+            probe.cancel();
+            return None;
+        }
+        let ids = std::array::from_fn(|i| {
+            slots[selected[i]]
+                .as_ref()
+                .expect("prefilling slot")
+                .admit_seq
+        });
+        Some((probe, ids))
+    });
     if selected.is_empty() {
         return Ok(false);
     }
@@ -2401,7 +2430,10 @@ fn prefill_cohort<'model>(
     let shared = inputs.iter().filter(|session| session.precision_mode() != PrecisionMode::Exact).count() > 1;
     let hc_before = model.is_glm().then(|| unsafe { vf_glm_hc_mix_count() });
     let start = Instant::now();
-    let result = model.prefill_cohort(&mut inputs);
+    let result = match pair {
+        Some((probe, ids)) => probe.prefill(model, &mut inputs, ids),
+        None => model.prefill_cohort(&mut inputs),
+    };
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     drop(inputs);
@@ -3108,6 +3140,16 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     };
     let mut pending = VecDeque::new();
     let batch_prefill = model.prefill_batch_enabled() && !observe_margins;
+    let mut air_pairs = if batch_prefill
+        && matches!(input.source, InputSource::File(_))
+        && options.precision == PrecisionMode::Auto
+        && options.draft_model.is_none()
+        && snapshot_scope.is_none()
+    {
+        model.air_pairs()
+    } else {
+        None
+    };
     let mut seen = HashSet::new();
     let mut slots: Vec<Option<Lane<'_>>> = (0..options.streams).map(|_| None).collect();
     let mut cursor = 0;
@@ -3281,7 +3323,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         if has_prefill {
             run.retired.release("prefill");
             let start = Instant::now();
-            if !batch_prefill || !prefill_cohort(&model, &mut slots, &mut cursor, &mut run)? {
+            if !batch_prefill
+                || !prefill_cohort(&model, &mut slots, &mut cursor, &mut run, &mut air_pairs)?
+            {
                 prefill_tick(&mut slots, &mut cursor, &mut run, glm_hc_mix_origin.is_some())?;
             }
             last_prefill_step_s = start.elapsed().as_secs_f64();
@@ -3511,6 +3555,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if run.sentinel.enabled() {
         summary["sentinel"] = run.sentinel.summary(wall, None);
     }
+    if let Some(pairs) = air_pairs {
+        report_air_pair_calls(&mut summary, pairs.calls());
+    }
     summary["cohort_prefill_steps"] = json!(stats.cohort_prefill_steps);
     summary["cohort_prefill_seconds"] = json!(stats.cohort_prefill_seconds);
     if let Some((hc_origin, dispatch_origin)) = glm_hc_mix_origin {
@@ -3631,6 +3678,17 @@ mod bailing_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn air_pair_summary_reports_only_completed_calls() {
+        let mut summary = json!({});
+        report_air_pair_calls(&mut summary, [0, 0]);
+        assert!(summary.get("bailing_air_pair_calls").is_none());
+        for calls in [[1, 0], [5, 5]] {
+            report_air_pair_calls(&mut summary, calls);
+            assert_eq!(summary["bailing_air_pair_calls"], json!(calls));
+        }
+    }
 
     #[test]
     fn committed_block_stops_immediately_at_sentinel_rewind() {

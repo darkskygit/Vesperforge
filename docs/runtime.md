@@ -53,6 +53,25 @@ remaining tokens always for `DeepSeek-V4.1-Flash`, `Ling-3.2`, `Inkling-2-Mini`,
 Flash-Next and GLM without MTP). Lanes further apart than that window proceed
 without unbounded blocking.
 
+For regular `--requests` files, Ling-3.2-air pairs four greedy lanes by
+default with `--streams 4 --precision auto`, block-FP8 experts, BF16 KV,
+NextN enabled and a 4096-row schedule. All four lanes must run in `auto`
+and reach the same nonzero multiple of 2048 tokens with more than 4096
+tokens left in the shortest prompt. Prompt lengths may differ by any amount.
+The two oldest admissions each advance 2048 tokens. The other two advance
+on the next step only after a successful first call and only if all four
+admissions and cursors still match. A mismatch discards the pending pair.
+Lanes at different starting positions keep the usual layout. Warmup requests,
+`--no-mtp`, pipes and online serving keep their usual schedules.
+
+Each request's `prefill_seconds` sums the duration of the prefill steps that
+advance that request. It excludes time waiting for the other pair.
+
+The batch summary includes `bailing_air_pair_calls` only when at least one
+paired call succeeds. The two counts track the first and second calls
+separately. Set `VESPERFORGE_BAILING_AIR_PAIRS=0` to restore the standard
+1024-token segments for comparison. Only the exact value `0` disables pairing.
+
 - Decode takes the ready lanes of one precision plan, at most four per tick from
   a rotating cursor, so every lane advances when more than four are ready.
   Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass. The

@@ -223,6 +223,7 @@ impl TextModel {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
+            air_fp8_bf16: false,
             streams,
             mtp: with_dspark,
             source_weight_fingerprint: None,

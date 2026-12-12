@@ -77,8 +77,11 @@ use GPU-bucketed SIMD/NAX tiles (`0-ULP` for `M = 1..8`). MLA grows a paged
 latent cache on demand and pairs double-buffered paged Flash-MLA prefill
 (`<= 256 MiB` transient) with 2-pass fused paged decode (`0-ULP` across widths
 `1..8` and `W = 1..4`). Prefill uses `4,096`-token chunks on `>= 128 GiB`
-hosts (`1,024` below `128 GiB`) and converges `W <= 4` cohorts at `1,024`
-tokens per lane. The exact plan shares projections across up to four decode
+hosts (`1,024` below `128 GiB`). Multi-lane cohorts normally advance up to
+`1,024` tokens per lane. Eligible offline Air batches use two calls with two
+lanes of `2,048` tokens each, keeping the same `4,096` rows per call
+(see [Text scheduler](runtime.md#text-scheduler)).
+The exact plan shares projections across up to four decode
 lanes. NextN verifies two rows at width one and maintains its prefix across
 wider decode. Disk prompt snapshots are unavailable for Ling-3.2, Inkling-2-Mini and ERNIE 5.5 Flash Preview.
 

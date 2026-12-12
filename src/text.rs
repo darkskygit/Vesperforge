@@ -14,6 +14,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+#[path = "air_pairs.rs"]
+mod air_pairs;
+pub use air_pairs::AirPairs;
 #[path = "bailing_runtime.rs"]
 mod bailing_runtime;
 #[path = "ernie55_runtime.rs"]
@@ -911,6 +914,7 @@ pub struct TextModel {
     last_memory_probe_ns: AtomicU64,
     last_kv_probe_bucket: AtomicU64,
     glm_prefill_width: Option<usize>,
+    air_fp8_bf16: bool,
     streams: usize,
     mtp: bool,
     policy_cap_bytes: Option<u64>,
@@ -1172,12 +1176,7 @@ impl TextModel {
         sessions: &mut [&mut TextSession<'_>],
         order: CohortOrder,
     ) -> Result<Vec<CohortPrefill>, TextError> {
-        let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
-        if sessions.len() > 4 || sessions.iter().any(|s| {
-            !std::ptr::eq(s.model, self) || s.plan.for_prefill() != plan.for_prefill() || s.pending_prefill.is_none()
-        }) {
-            return Err(TextError::other("cohort prefill needs up to four pending sessions with one plan".into()));
-        }
+        self.validate_prefill_cohort(sessions)?;
         let exact = |s: &TextSession<'_>| s.precision_mode == PrecisionMode::Exact;
         if sessions.len() == 1 || !sessions.iter().any(|s| exact(s)) {
             return self.prefill_cohort_lanes(sessions, order);
@@ -1201,10 +1200,29 @@ impl TextModel {
         Ok(outcomes)
     }
 
+    fn validate_prefill_cohort(&self, sessions: &[&mut TextSession<'_>]) -> Result<(), TextError> {
+        let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
+        if sessions.len() > 4 || sessions.iter().any(|s| {
+            !std::ptr::eq(s.model, self) || s.plan.for_prefill() != plan.for_prefill() || s.pending_prefill.is_none()
+        }) {
+            return Err(TextError::other("cohort prefill needs up to four pending sessions with one plan".into()));
+        }
+        Ok(())
+    }
+
     fn prefill_cohort_lanes(
         &self,
         sessions: &mut [&mut TextSession<'_>],
         order: CohortOrder,
+    ) -> Result<Vec<CohortPrefill>, TextError> {
+        self.run_cohort(sessions, order, None)
+    }
+
+    fn run_cohort(
+        &self,
+        sessions: &mut [&mut TextSession<'_>],
+        order: CohortOrder,
+        pair: Option<[usize; 2]>,
     ) -> Result<Vec<CohortPrefill>, TextError> {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
@@ -1243,6 +1261,13 @@ impl TextModel {
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
         let mut layout = if order == CohortOrder::Fair {
             fair_cohort_layout(self.kind, &pending, rounds, rows, max_segment, self.is_flash_next())
+        } else if let Some(pair) = pair {
+            pair.into_iter()
+                .map(|lane| {
+                    let start = pending[lane].cursor;
+                    (lane, start..start + 2048)
+                })
+                .collect()
         } else if self.kind == ModelKind::DeepSeek41 {
             deepseek_cohort_layout(&pending)
         } else if matches!(
@@ -1911,6 +1936,7 @@ impl TextModel {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
+            air_fp8_bf16: false,
             streams: mode.streams(),
             mtp,
             policy_cap_bytes: options.policy_cap_bytes,
@@ -2243,6 +2269,7 @@ impl TextModel {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
+            air_fp8_bf16: false,
             streams,
             // TextModel::mtp is reserved for Qwen/Flash/GLM vf_text_mtp_* hooks.
             // DeepSeek DSpark runs through vf_dsv41_copy_step instead.
@@ -2492,6 +2519,7 @@ impl TextModel {
             mtp,
             policy_cap_bytes: None,
             glm_prefill_width: Some(width),
+            air_fp8_bf16: false,
             streams: 1,
             source_weight_fingerprint: None,
             source: None,
@@ -9597,6 +9625,7 @@ mod tests {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
+            air_fp8_bf16: false,
             streams: 1,
             mtp: false,
             policy_cap_bytes: None,
@@ -10097,6 +10126,7 @@ mod tests {
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
                 glm_prefill_width: None,
+                air_fp8_bf16: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -10553,6 +10583,7 @@ mod tests {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
+            air_fp8_bf16: false,
             streams: 1,
             mtp: true,
             policy_cap_bytes: None,
@@ -11544,6 +11575,7 @@ mod tests {
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
                 glm_prefill_width: None,
+                air_fp8_bf16: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -11810,6 +11842,7 @@ mod tests {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
+            air_fp8_bf16: false,
             streams: 1,
             mtp: false,
             policy_cap_bytes: None,
@@ -12007,6 +12040,7 @@ mod tests {
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
                 glm_prefill_width: None,
+                air_fp8_bf16: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -12164,6 +12198,7 @@ mod tests {
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
                 glm_prefill_width: None,
+                air_fp8_bf16: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
