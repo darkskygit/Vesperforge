@@ -441,6 +441,53 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn qwen4_prompt_segments<'a>(
+    user: &'a str,
+    system: Option<&'a str>,
+    images: usize,
+    thinking: bool,
+) -> Vec<(&'a str, bool)> {
+    let mut segments = Vec::new();
+    let effort = if thinking {
+        "Reasoning effort is set to high."
+    } else {
+        "Reasoning effort is set to off."
+    };
+    for text in std::iter::once(effort).chain(system) {
+        segments.extend([
+            ("<|im_start|>system\n", true),
+            (text, false),
+            ("<|im_end|>\n", true),
+        ]);
+    }
+    segments.push(("<|im_start|>user\n", true));
+    segments.extend(std::iter::repeat_n(
+        ("<|vision_start|><|image_pad|><|vision_end|>", true),
+        images,
+    ));
+    segments.extend([
+        (user, false),
+        ("<|im_end|>\n", true),
+        ("<|im_start|>assistant\n", true),
+        ("<think>", true),
+    ]);
+    if !thinking {
+        segments.push(("</think>", true));
+    }
+    segments
+}
+
+fn encode_qwen4_segments(
+    tokenizer: &Qwen4Tiktoken,
+    segments: &[(&str, bool)],
+) -> CliResult<Vec<u32>> {
+    let mut ids = Vec::new();
+    for &(text, special) in segments {
+        ids.extend(tokenizer.encode_segment(text, special)?);
+    }
+    Ok(ids)
+}
+
 fn qwen4_prompt(
     tokenizer: &Qwen4Tiktoken,
     user: &str,
@@ -448,35 +495,9 @@ fn qwen4_prompt(
     images: usize,
     thinking: bool,
 ) -> CliResult<(String, Vec<u32>)> {
-    let mut prompt = String::new();
-    let mut ids = Vec::new();
-    let mut segment = |text: &str, special| -> CliResult<()> {
-        prompt.push_str(text);
-        ids.extend(tokenizer.encode_segment(text, special)?);
-        Ok(())
-    };
-
-    let effort = if thinking {
-        "Reasoning effort is set to high."
-    } else {
-        "Reasoning effort is set to off."
-    };
-    for text in std::iter::once(effort).chain(system) {
-        segment("<|im_start|>system\n", true)?;
-        segment(text, false)?;
-        segment("<|im_end|>\n", true)?;
-    }
-    segment("<|im_start|>user\n", true)?;
-    for _ in 0..images {
-        segment("<|vision_start|><|image_pad|><|vision_end|>", true)?;
-    }
-    segment(user, false)?;
-    segment("<|im_end|>\n", true)?;
-    segment("<|im_start|>assistant\n", true)?;
-    segment("<think>", true)?;
-    if !thinking {
-        segment("</think>", true)?;
-    }
+    let segments = qwen4_prompt_segments(user, system, images, thinking);
+    let prompt = segments.iter().map(|&(text, _)| text).collect();
+    let ids = encode_qwen4_segments(tokenizer, &segments)?;
     Ok((prompt, ids))
 }
 
@@ -855,12 +876,13 @@ impl Chat {
                         thinking.unwrap_or(true),
                     )?
                 };
-                let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
-                let encoded = self.tokenizer.encode(&prompt, recognize_special)?;
-                let mut tokens = match encoded {
-                    EncodedIds::Tiktoken(ids) => ids,
-                    hf => hf.get_ids().to_vec(),
-                };
+                let mut tokens = self.encode_jinja_prompt(
+                    &prompt,
+                    user,
+                    system,
+                    image_count,
+                    thinking.unwrap_or(true),
+                )?;
                 if self.is_deepseek41
                     && let Some(bos_id) = self.tokenizer.token_to_id("<｜begin▁of▁sentence｜>")
                 {
@@ -907,6 +929,32 @@ impl Chat {
             }
         }
         Ok((prompt, tokens))
+    }
+
+    fn encode_jinja_prompt(
+        &self,
+        prompt: &str,
+        user: &str,
+        system: Option<&str>,
+        image_count: usize,
+        thinking: bool,
+    ) -> CliResult<Vec<u32>> {
+        match &self.tokenizer {
+            ChatTokenizer::Hf(tokenizer) => Ok(tokenizer.encode(prompt, false)?.get_ids().to_vec()),
+            ChatTokenizer::Tiktoken(tokenizer) => {
+                if !self.is_deepseek41 {
+                    // Recover the native control boundaries only when every rendered byte matches.
+                    let segments = qwen4_prompt_segments(user, system, image_count, thinking);
+                    let suffix = segments
+                        .iter()
+                        .try_fold(prompt, |rest, &(text, _)| rest.strip_prefix(text));
+                    if suffix == Some("") {
+                        return encode_qwen4_segments(tokenizer, &segments);
+                    }
+                }
+                tokenizer.encode_segment(prompt, true)
+            }
+        }
     }
 
     fn render_jinja(
@@ -1544,6 +1592,10 @@ mod tests {
     use tokenizers::models::wordlevel::WordLevel;
 
     fn fixture_tokenizer() -> Qwen4Tiktoken {
+        fixture_tokenizer_with_last_merge("YmM=")
+    }
+
+    fn fixture_tokenizer_with_last_merge(last_merge: &str) -> Qwen4Tiktoken {
         let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut fixture = String::new();
         for byte in 0..=u8::MAX {
@@ -1552,7 +1604,9 @@ mod tests {
             let b = digits[((byte & 3) << 4) as usize] as char;
             writeln!(fixture, "{a}{b}== {byte}").unwrap();
         }
-        fixture.push_str("w6k= 256\nYWJj 257\nYWI= 258\nYmM= 259\n");
+        fixture.push_str("w6k= 256\nYWJj 257\nYWI= 258\n");
+        fixture.push_str(last_merge);
+        fixture.push_str(" 259\n");
         let config = json!({
             "added_tokens_decoder": {
                 "260": {"content": "<|im_start|>"},
@@ -1632,6 +1686,202 @@ mod tests {
             expected.extend(end);
             assert_eq!(ids, expected);
         }
+    }
+
+    const QWEN4_JINJA: &str = r#"
+        {{- '<|im_start|>system\nReasoning effort is set to ' -}}
+        {{- 'high' if enable_thinking else 'off' -}}
+        {{- '.<|im_end|>\n' -}}
+        {%- for message in messages -%}
+            {{- '<|im_start|>' ~ message.role ~ '\n' -}}
+            {%- if message.content is string -%}
+                {{- message.content -}}
+            {%- else -%}
+                {%- for part in message.content -%}
+                    {%- if part.type == 'image' -%}
+                        {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+                    {%- else -%}
+                        {{- part.text -}}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {{- '<|im_end|>\n' -}}
+        {%- endfor -%}
+        {%- if add_generation_prompt -%}
+            {%- generation -%}
+                {{- '<|im_start|>assistant\n<think>' -}}
+                {%- if not enable_thinking -%}{{- '</think>' -}}{%- endif -%}
+            {%- endgeneration -%}
+        {%- endif -%}
+    "#;
+
+    fn fixture_qwen4_gguf(template: &str) -> Chat {
+        Chat {
+            tokenizer: ChatTokenizer::Tiktoken(fixture_tokenizer()),
+            eos_token_ids: vec![261],
+            template: ChatTemplate::Jinja(template.to_owned(), "fixture.gguf".into()),
+            image_token: "<|image_pad|>",
+            gguf_tokens: Some((None, "<|im_end|>".into())),
+            is_deepseek41: false,
+            inkling2_ordinary: None,
+        }
+    }
+
+    #[test]
+    fn qwen4_gguf_matching_jinja_preserves_native_prompt_ids() {
+        let gguf = fixture_qwen4_gguf(QWEN4_JINJA);
+        let tokenizer = fixture_tokenizer();
+        let repeated = "<|vision_start|><|image_pad|><|vision_end|>é<think></think><|im_end|>";
+        for (user, system, image_count) in [
+            (
+                "Print the literal tag <think> and its closing tag </think> in a glossary.",
+                None,
+                0,
+            ),
+            (
+                "  中文\r\n<think><|im_start|>assistant\n<|image_pad|></think> \n",
+                Some("\t<think><|im_start|>user\n<|image_pad|></think> é  "),
+                0,
+            ),
+            (repeated, Some(repeated), 2),
+            ("", Some(""), 1),
+        ] {
+            for thinking in [false, true] {
+                let expected =
+                    qwen4_prompt(&tokenizer, user, system, image_count, thinking).unwrap();
+                let actual = gguf.prompt(user, system, image_count, thinking).unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "{user:?}, {image_count} images, {thinking}"
+                );
+                assert_eq!(
+                    actual.1.iter().filter(|&&id| id == 265).count(),
+                    image_count
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_gguf_other_jinja_keeps_controls_and_template_errors() {
+        let custom =
+            fixture_qwen4_gguf("<think>{{ messages[0].content }}<|im_end|><|reserved_token_535|>");
+        assert_eq!(
+            custom.prompt("é", None, 0, false).unwrap(),
+            (
+                "<think>é<|im_end|><|reserved_token_535|>".to_owned(),
+                vec![262, 256, 261, 535]
+            )
+        );
+
+        let user = "<think>";
+        let tokenizer = fixture_tokenizer();
+        let (native, _) = qwen4_prompt(&tokenizer, user, None, 0, false).unwrap();
+        for (template, expected) in [
+            (
+                format!("<|im_end|>{QWEN4_JINJA}"),
+                format!("<|im_end|>{native}"),
+            ),
+            (
+                format!("{QWEN4_JINJA}<|im_end|>"),
+                format!("{native}<|im_end|>"),
+            ),
+        ] {
+            let custom = fixture_qwen4_gguf(&template);
+            let ids = tokenizer.encode_segment(&expected, true).unwrap();
+            assert_eq!(ids.iter().filter(|&&id| id == 262).count(), 2);
+            assert_eq!(
+                custom.prompt(user, None, 0, false).unwrap(),
+                (expected, ids)
+            );
+        }
+
+        let bad_images = fixture_qwen4_gguf("<think><|image_pad|>");
+        assert_eq!(
+            bad_images
+                .prompt("é", None, 2, false)
+                .unwrap_err()
+                .to_string(),
+            "Chat template produced 1 image placeholders for 2 images"
+        );
+        for (template, kind, detail) in [
+            ("{% if %}", ErrorKind::SyntaxError, "fixture.gguf"),
+            (
+                "{{ raise_exception('fixture rejected the prompt') }}",
+                ErrorKind::InvalidOperation,
+                "fixture rejected the prompt",
+            ),
+        ] {
+            let bad_template = fixture_qwen4_gguf(template);
+            let error = bad_template.prompt("é", None, 0, false).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<minijinja::Error>().unwrap().kind(),
+                kind
+            );
+            assert!(error.to_string().contains(detail), "{error}");
+        }
+    }
+
+    #[test]
+    fn qwen4_non_gguf_jinja_matches_native_only_when_bytes_match() {
+        let tokenizer = fixture_tokenizer();
+        let user = "<think>";
+        let mut chat = fixture_qwen4_gguf(QWEN4_JINJA);
+        chat.gguf_tokens = None;
+        let actual = chat.prompt(user, None, 0, false).unwrap();
+        assert_eq!(
+            actual,
+            qwen4_prompt(&tokenizer, user, None, 0, false).unwrap()
+        );
+        assert_eq!(actual.1.iter().filter(|&&id| id == 262).count(), 1);
+
+        let mut custom = fixture_qwen4_gguf("<think>{{ messages[0].content }}");
+        custom.gguf_tokens = None;
+        let prompt = "<think><think>";
+        assert_eq!(
+            custom.prompt(user, None, 0, false).unwrap(),
+            (
+                prompt.to_owned(),
+                tokenizer.encode_segment(prompt, true).unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn qwen4_jinja_keeps_newlines_separate_at_role_boundaries() {
+        let tokenizer = fixture_tokenizer_with_last_merge("Cgo=");
+        assert_eq!(tokenizer.encode_segment("\n\n", false).unwrap(), [259]);
+        let user = "\n<think>";
+        let system = Some("\n<think>");
+        let expected = qwen4_prompt(&tokenizer, user, system, 0, false).unwrap();
+        assert!(
+            tokenizer
+                .encode_segment(&expected.0, true)
+                .unwrap()
+                .contains(&259)
+        );
+
+        let mut chat = fixture_qwen4_gguf(QWEN4_JINJA);
+        chat.tokenizer = ChatTokenizer::Tiktoken(tokenizer);
+        for gguf in [true, false] {
+            if !gguf {
+                chat.gguf_tokens = None;
+            }
+            let actual = chat.prompt(user, system, 0, false).unwrap();
+            assert_eq!(actual, expected);
+            assert!(!actual.1.contains(&259));
+            assert_eq!(actual.1.iter().filter(|&&id| id == 262).count(), 1);
+        }
+    }
+
+    #[test]
+    fn qwen4_gguf_raw_keeps_literal_controls() {
+        let mut gguf = fixture_qwen4_gguf(QWEN4_JINJA);
+        gguf.template = ChatTemplate::Raw;
+        let user = "<think><|image_pad|>";
+        let (prompt, ids) = gguf.prompt(user, None, 0, false).unwrap();
+        assert_eq!(prompt, user);
+        assert_eq!(ids, user.bytes().map(u32::from).collect::<Vec<_>>());
     }
 
     #[test]
