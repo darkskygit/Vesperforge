@@ -977,6 +977,19 @@ class RunnerTests(unittest.TestCase):
         self.download.assert_not_called()
         self.engine.assert_not_called()
 
+    def test_model_content_keeps_receipts_from_buffered_hashes(self):
+        with mock.patch.object(cli, "sha256_model_file", release.sha256_file):
+            code, _, stderr = self.command()
+            self.assertEqual(code, 0, stderr)
+        original = self.output.read_bytes()
+
+        with mock.patch.object(cli, "sha256_model_file", wraps=release.sha256_model_file) as hash_model:
+            code, _, stderr = self.command()
+            self.assertEqual(code, 0, stderr)
+        hash_model.assert_called_once_with(self.model / "weights")
+        self.engine.assert_called_once()
+        self.assertEqual(self.output.read_bytes(), original)
+
     def test_resume_reuses_exact_content_and_refuses_modified_inputs_or_evidence(self):
         self.assertEqual(self.command()[0], 0)
         original = self.output.read_bytes()
@@ -1071,6 +1084,34 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
         self.assertTrue((self.root / ".cache/vesperforge-bench/host.lock").is_file())
         self.download.assert_not_called()
+
+
+class ModelDigestTests(unittest.TestCase):
+    def test_model_digest_hashes_empty_files_and_aligned_and_partial_blocks(self):
+        block = 1024 * 1024
+        payload = b"a" * block + b"b" * block + b"tail"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weights"
+            for size in (0, 4, block, block + 16 * 1024, len(payload)):
+                with self.subTest(size=size):
+                    data = payload[:size]
+                    path.write_bytes(data)
+                    self.assertEqual(release.sha256_model_file(path), hashlib.sha256(data).hexdigest())
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS F_NOCACHE")
+    def test_model_digest_fails_on_premature_short_reads_and_closes_the_file(self):
+        class ShortRead(io.FileIO):
+            def readinto(self, buffer):
+                return 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weights"
+            path.write_bytes(b"synthetic weights")
+            source = ShortRead(path, "r")
+            with mock.patch.object(Path, "open", return_value=source):
+                with self.assertRaisesRegex(OSError, "Short read while hashing a model file"):
+                    release.sha256_model_file(path)
+            self.assertTrue(source.closed)
 
 
 class HostAndArchiveTests(unittest.TestCase):

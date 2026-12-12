@@ -81,7 +81,7 @@ def check_public(value):
 class Content:
     """Read exact bytes once and verify that the input files stayed stable."""
 
-    def __init__(self, root, *shards):
+    def __init__(self, root, *shards, hash_file=sha256_file):
         self.root = root
         self.paths = (root, *shards)
         self.base = root.parent if shards else root
@@ -89,7 +89,7 @@ class Content:
         if not self.entries:
             raise ValueError("A benchmark input contains no files")
         self.fingerprint = digest([
-            (name, sha256_file(self.base / name))
+            (name, hash_file(self.base / name))
             for name in self.entries
         ])
         self.verify()

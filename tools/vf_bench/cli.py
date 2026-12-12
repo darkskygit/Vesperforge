@@ -19,7 +19,7 @@ if __package__ in (None, ""):
 
 from tools.vf_bench import host, measure
 from tools.vf_bench.receipt import Content, PUBLIC_ID, Receipt, digest
-from tools.vf_bench.release import fetch_release, owned_directory, validate_release
+from tools.vf_bench.release import fetch_release, owned_directory, sha256_model_file, validate_release
 
 
 MACHINES = ("auto", "m5-ultra", "m5-max", "m5-pro")
@@ -273,7 +273,8 @@ def run(args):
     with interruptible_run(), host.host_lock() as lock_fd:
         endpoint = host.online_omlx(args.omlx_url)
         host.require_idle(args.max_load, ignored_pid=host.omlx_pid(endpoint))
-        model_input, fixtures_input = Content(*models), Content(fixtures)
+        model_input = Content(*models, hash_file=sha256_model_file)
+        fixtures_input = Content(fixtures)
         with owned_directory(work, "release-", keep=not args.cleanup and release_cache is None) as download_dir:
             package = fetch_release(
                 args.release, args.expected_tar_sha256, download_dir, image=image, cache=release_cache,

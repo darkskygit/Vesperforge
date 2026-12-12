@@ -1,14 +1,17 @@
 """Download and check portable release archives."""
 
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 import errno
 import hashlib
+import mmap
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import uuid
@@ -32,6 +35,32 @@ def sha256_file(path):
     with path.open("rb") as source:
         for block in iter(lambda: source.read(2**20), b""):
             digest.update(block)
+    return digest.hexdigest()
+
+
+def sha256_model_file(path):
+    if sys.platform != "darwin":
+        return sha256_file(path)
+
+    import fcntl
+
+    digest = hashlib.sha256()
+    block_size = 1024 * 1024
+    alignment = 16 * 1024
+    with path.open("rb", buffering=0) as source, mmap.mmap(-1, block_size + alignment) as storage:
+        fd = source.fileno()
+        fcntl.fcntl(fd, getattr(fcntl, "F_NOCACHE", 48), 1)
+        remaining = os.fstat(fd).st_size
+        address = ctypes.addressof(ctypes.c_char.from_buffer(storage))
+        start = (-address) % alignment
+        with memoryview(storage)[start:start + block_size] as buffer:
+            while remaining:
+                # Keep the read size aligned at EOF and hash only the bytes returned.
+                count = source.readinto(buffer)
+                if count != min(block_size, remaining):
+                    raise OSError(errno.EIO, "Short read while hashing a model file", path)
+                digest.update(buffer[:count])
+                remaining -= count
     return digest.hexdigest()
 
 
