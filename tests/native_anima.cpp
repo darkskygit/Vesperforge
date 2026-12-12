@@ -10,6 +10,7 @@
 //   target/native_anima
 
 #include "anima.cpp"
+#include "weights_fixture.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -837,14 +838,14 @@ void test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass() {
     // Calling apply_lora_tensors on I8 layer without bypass table must fail closed.
     bool missing_bypass_rejected = false;
     try {
-        Weights w_copy = w_mixed;
+        auto w_copy = vf::test::make_weights_variant(w_mixed);
         apply_lora_tensors(w_copy, lora, 1.0f, LoraDomain::Dit, nullptr);
     } catch (const std::runtime_error&) {
         missing_bypass_rejected = true;
     }
     check(missing_bypass_rejected, "anima_i8_lora_without_bypasses_fail_closed");
 
-    Weights w_bf16_lora = w_bf16;
+    auto w_bf16_lora = vf::test::make_weights_variant(w_bf16);
     apply_lora_tensors(w_bf16_lora, lora, 1.0f, LoraDomain::Dit);
 
     AnimaLoraBypasses bypasses;

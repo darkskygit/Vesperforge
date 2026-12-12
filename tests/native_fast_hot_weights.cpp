@@ -1,4 +1,5 @@
 #include "glm_batch.hpp"
+#include "weights_fixture.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -70,7 +71,8 @@ void check_routing() {
                                                    mx::expand_dims(fast_pack[1], 0),
                                                    mx::expand_dims(fast_pack[2], 0), true, 64, bits);
             assert(mx::array_equal(result, mx::squeeze(reference, 1)).item<bool>());
-            Weights other = weights;
+            const auto other = vf::test::make_weights_variant(weights);
+            assert(other.has_fast_hot_weights && other.has("hot.fast.weight"));
             assert(!other.has_fast("hot"));
             {
                 const DecodeHotWeightsScope prefill(weights, false, 1, true);

@@ -12,6 +12,7 @@
 #include "deepseek41_reference.hpp"
 #include "flash_mtp.hpp"
 #include "text_readout.hpp"
+#include "weights_fixture.hpp"
 
 #include <algorithm>
 #include <array>
@@ -233,6 +234,12 @@ Model build_mini_model(const Config& cfg, uint32_t seed = 42u) {
     }
 
     return Model(cfg, std::move(w), pfx);
+}
+
+Model make_mini_model_variant(const Model& source) {
+    Model variant(source.config, vf::test::make_weights_variant(source.weights), source.prefix);
+    variant.woa8_policies = source.woa8_policies;
+    return variant;
 }
 
 // ============================================================================
@@ -1295,7 +1302,7 @@ void test_gate_b_mini_ced_parity() {
 
     // Nonterminal chunks can run without the vocabulary head or a logits fence.
     {
-        auto no_head = model;
+        auto no_head = make_mini_model_variant(model);
         no_head.weights.tensors.erase(model.key("head.weight"));
         for (bool use_cone : {false, true}) {
             Session s(cfg);
@@ -2664,9 +2671,9 @@ void test_woa8_model_lifecycle() {
 
     // 1. Partial adoption followed by early destruction (simulates mid-load failure).
     {
-        Model partial = ref_model;
+        Model partial = make_mini_model_variant(ref_model);
         for (int l = 0; l < cfg.num_layers; ++l) {
-            require_true(!partial.woa8_policy(l).has_value(), "copied stock model must have no woa8 policy");
+            require_true(!partial.woa8_policy(l).has_value(), "stock model variant must have no woa8 policy");
         }
         adopt_layers(partial, {0, 2});
         require_true(partial.woa8_policy(0).has_value() && !partial.woa8_policy(1).has_value() &&
@@ -2681,7 +2688,7 @@ void test_woa8_model_lifecycle() {
 
     // 2. Repeated full load/unload cycles with zero global state or manual unregistration.
     for (int cycle = 0; cycle < 3; ++cycle) {
-        Model loaded = ref_model;
+        Model loaded = make_mini_model_variant(ref_model);
         for (int l = 0; l < cfg.num_layers; ++l) {
             require_true(!loaded.woa8_policy(l).has_value(), "reloaded model must start with empty woa8 policies");
         }
@@ -3207,7 +3214,7 @@ void test_speculative_verify_zero_ulp() {
                 --poison;
             }
             inputs[c.bad_lane][c.bad_row] = poison;
-            poison_model = model;
+            poison_model.emplace(make_mini_model_variant(model));
             const auto embed_key = model.key("embed.weight");
             const auto nan = std::numeric_limits<float>::quiet_NaN();
             auto bad_embedding = mx::full({1, cfg.hidden_size}, nan, mx::bfloat16);

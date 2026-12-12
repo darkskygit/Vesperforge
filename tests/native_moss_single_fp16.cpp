@@ -16,6 +16,7 @@
 //      resident model serves a clean FP16 run after the replay.
 
 #include "moss_dit.hpp"
+#include "weights_fixture.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -266,7 +267,9 @@ DenoiseOptions options(bool fp16_proj, bool keep_o = false) {
 
 std::unique_ptr<MossModel> make_model(const HostCheckpoint& ckpt, const Weights& vae, DenoiseOptions opts,
                                       bool precast_f32, const HostLora* lora) {
-    auto model = std::make_unique<MossModel>(weights_from_host(ckpt), vae, "", opts, precast_f32, true);
+    auto model = std::make_unique<MossModel>(weights_from_host(ckpt),
+                                             std::make_optional(vf::test::make_weights_variant(vae)),
+                                             "", opts, precast_f32, true);
     if (lora) {
         apply_lora(*model, ckpt, *lora);
     }

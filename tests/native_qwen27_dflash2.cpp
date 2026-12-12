@@ -9,6 +9,7 @@
 //     -o target/native_qwen27_dflash2
 
 #include "text.cpp"
+#include "weights_fixture.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -533,7 +534,8 @@ void iq4_nl_embed_zero_copy_and_stop_first_draft_cases() {
 
     // Negative guards for IQ4_NL hidden geometry and head_name rejection.
     auto check_iq4_reject = [&](auto mutate, const char* label) {
-        Weights bad_w = iq4_fix.weights;
+        auto bad_w = vf::test::make_weights_variant(iq4_fix.weights);
+        require(bad_w.is_iq4_nl(embed_name), "IQ4_NL rejection requires a tagged embedding");
         mutate(bad_w);
         bool threw = false;
         try {
