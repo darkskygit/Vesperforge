@@ -91,6 +91,20 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
     auto v = mx::reshape(inputs.v, {rows, kv_heads, head_dim});
     const int past = cache.length;
     k = append_kv(cache.keys, mx::transpose(k, {1, 0, 2}), past, cache.max_capacity);
+    if (rows > 8 && cache.values) {
+        constexpr int tile_rows = 32;
+        const int end = k.shape(1);
+        const int padding = (tile_rows - end % tile_rows) % tile_rows;
+        if (padding > 0 && cache.values->shape(1) - end >= padding &&
+            cache.keys->shape(1) - end >= padding && qwen27_pair_sdpa::nax_available() &&
+            (mx::result_type(q, k, *cache.values) != mx::float32 || mx::env::enable_tf32())) {
+            // MLX can load a full 32-row V tile beyond the causal prefix.
+            // Clear that padding so a zero attention weight cannot multiply a stale NaN.
+            const auto zeros = mx::zeros({kv_heads, padding, head_dim}, cache.values->dtype());
+            cache.values = mx::slice_update(*cache.values, zeros, {0, end, 0},
+                                            {kv_heads, end + padding, head_dim});
+        }
+    }
     v = append_kv(cache.values, mx::transpose(v, {1, 0, 2}), past, cache.max_capacity);
     cache.length += rows;
 
@@ -104,7 +118,12 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
         }
     }
 
-    const bool force_fused = rows > 1 && mx::default_device() == mx::Device::gpu;
+    // MLX uses vector or split attention through eight query rows. The vector
+    // kernel fits 32 rows per KV head and the split kernel requires 128 keys.
+    // Keep larger GPU chunks fused to avoid a dense score matrix.
+    const bool short_fused_available = rows <= 32 / (query_heads / kv_heads) || k.shape(1) >= 128;
+    const bool force_fused = rows > 1 && mx::default_device() == mx::Device::gpu &&
+        (rows > 8 || short_fused_available);
     auto attended = mx::fast::scaled_dot_product_attention(
         mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(k, 0),
         mx::expand_dims(v, 0), 1.0f / 16.0f, -1, rows == 1 ? "" : "causal",

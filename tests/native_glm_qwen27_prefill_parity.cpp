@@ -7,12 +7,15 @@
 
 #include "glm_mtp.hpp"
 #include "qwen35.hpp"
+#include "session_transaction.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -461,6 +464,149 @@ Array position_ids(int start, int rows) {
     return mx::broadcast_to(col, {rows, 3});
 }
 
+void test_qwen_short_prefill(mx::Dtype dtype) {
+    const vf::precision::Scope scope({.phase = vf::precision::Phase::prefill});
+    constexpr int heads = qwen::query_heads;
+    constexpr int kv_heads = qwen::kv_heads;
+    constexpr int dim = qwen::head_dim;
+    const bool use_nax = vf::qwen27_pair_sdpa::nax_available() &&
+        (dtype != mx::float32 || mx::env::enable_tf32());
+    const std::string name = "self_attn";
+    const vf::attention_detail::RotaryEmbedding rotary;
+    const auto normal = [&](const mx::Shape& shape, uint64_t seed, float scale = 1.0f) {
+        return mx::astype(fp32_normal(shape, seed, scale), dtype);
+    };
+    Weights w;
+    w.tensors.emplace(name + ".q_norm.weight", normal({dim}, 33001, 0.5f));
+    w.tensors.emplace(name + ".k_norm.weight", normal({dim}, 33002, 0.5f));
+
+    for (int rows : {1, 5, 6, 7, 8, 9, 16, 32, 33}) {
+        const qwen::FullInputs inputs{
+            normal({rows, 2 * qwen::query_width}, 33100 + rows),
+            normal({rows, kv_heads * dim}, 33200 + rows),
+            normal({rows, kv_heads * dim}, 33300 + rows),
+        };
+        const auto qg = mx::reshape(inputs.qg, {rows, heads, 2 * dim});
+        const auto query = mx::slice(qg, {0, 0, 0}, {rows, heads, dim});
+        const auto keys = mx::reshape(inputs.k, {rows, kv_heads, dim});
+        const auto values = mx::transpose(mx::reshape(inputs.v, {rows, kv_heads, dim}), {1, 0, 2});
+
+        // Exercise 127 and 128 active keys at every query length.
+        for (int past : {0, 11, 127 - rows, 128 - rows, 4096}) {
+            const int end = past + rows;
+            const int capacity = end + 17;
+            const auto pos = position_ids(past, rows);
+            const auto project = [&](const Array& x, const std::string& norm) {
+                return mx::transpose(vf::attention_detail::rope(qwen::norm(w, x, norm), pos, rotary),
+                                     {1, 0, 2});
+            };
+            qwen::Cache cache;
+            const auto make_bank = [&](const Array& block, std::optional<Array>& bank, uint64_t seed) {
+                if (past == 0) return mx::contiguous(block);
+                const auto prefix = normal({kv_heads, past, dim}, seed);
+                const auto poison = mx::full({kv_heads, capacity, dim},
+                                             Array(std::numeric_limits<float>::quiet_NaN()), dtype);
+                bank = mx::slice_update(poison, prefix, {0, 0, 0}, prefix.shape());
+                return mx::concatenate({prefix, block}, 1);
+            };
+            const auto expected_keys = make_bank(project(keys, name + ".k_norm.weight"), cache.keys, 33401);
+            const auto expected_values = make_bank(values, cache.values, 33402);
+            cache.length = past;
+
+            // Compare with the original forced path wherever MLX supports it.
+            const bool fused_ref = rows > 1 && (rows * (heads / kv_heads) <= 32 || rows > 8 || end >= 128);
+            const auto attended = mx::fast::scaled_dot_product_attention(
+                mx::expand_dims(project(query, name + ".q_norm.weight"), 0),
+                mx::expand_dims(expected_keys, 0), mx::expand_dims(expected_values, 0),
+                1.0f / 16.0f, -1, rows == 1 ? "" : "causal", {}, {}, fused_ref);
+            const auto expected = qwen::full_gate_stock(mx::squeeze(attended, 0), inputs.qg);
+            const auto actual = qwen::full_state(w, name, inputs, pos, cache, rotary);
+            const auto label = std::string(dtype == mx::bfloat16 ? " bf16" : " fp32") +
+                " rows=" + std::to_string(rows) + " past=" + std::to_string(past);
+            check(mx::all(mx::isfinite(actual)).item<bool>() && diff_bits(actual, expected) == 0,
+                  "qwen35::full_state finite and 0-ULP" + label);
+            check(cache.length == end, "qwen35::full_state cache length" + label);
+            const auto check_bank = [&](const Array& bank, const Array& ref, const char* kind,
+                                        int poison_start) {
+                const auto active = mx::slice(bank, {0, 0, 0}, {kv_heads, end, dim});
+                check(diff_bits(active, ref) == 0, std::string("qwen35::full_state active ") + kind + label);
+                if (past != 0) {
+                    const auto bank_label = std::string("qwen35::full_state ") + kind + label;
+                    check(bank.shape(1) == capacity, bank_label + " capacity");
+                    if (poison_start < capacity) {
+                        const auto tail = mx::slice(bank, {0, poison_start, 0}, {kv_heads, capacity, dim});
+                        check(mx::all(mx::isnan(tail)).item<bool>(), bank_label + " poisoned tail");
+                    }
+                }
+            };
+            int value_poison_start = end;
+            const int remainder = end % 32;
+            if (past != 0 && rows > 8 && use_nax && remainder != 0 && capacity - end >= 32 - remainder) {
+                value_poison_start += 32 - remainder;
+                const auto padding = mx::slice(cache.values.value(), {0, end, 0},
+                                               {kv_heads, value_poison_start, dim});
+                check(diff_bits(padding, mx::zeros(padding.shape(), dtype)) == 0,
+                      "qwen35::full_state zero V padding" + label);
+            }
+            check_bank(cache.keys.value(), expected_keys, "K", end);
+            check_bank(cache.values.value(), expected_values, "V", value_poison_start);
+        }
+    }
+}
+
+void test_qwen_prefill_after_rollback() {
+    if (!vf::qwen27_pair_sdpa::nax_available()) return;
+    const vf::precision::Scope scope({.phase = vf::precision::Phase::prefill});
+    constexpr int past = 24;
+    constexpr int discarded_rows = 42;
+    constexpr int retry_rows = 9;
+    constexpr int end = past + retry_rows;
+    constexpr int discarded_end = past + discarded_rows;
+    constexpr int aligned_end = 64;
+    constexpr int dim = qwen::head_dim;
+    constexpr int kv_width = qwen::kv_heads * dim;
+    const std::string name = "self_attn";
+    const vf::attention_detail::RotaryEmbedding rotary;
+    Weights w;
+    w.tensors.emplace(name + ".q_norm.weight", mx::ones({dim}, mx::bfloat16));
+    w.tensors.emplace(name + ".k_norm.weight", mx::ones({dim}, mx::bfloat16));
+    const auto prefill = [&](qwen::Cache& cache, int rows, float value) {
+        const qwen::FullInputs inputs{
+            mx::zeros({rows, 2 * qwen::query_width}, mx::bfloat16),
+            mx::zeros({rows, kv_width}, mx::bfloat16),
+            mx::full({rows, kv_width}, Array(value), mx::bfloat16),
+        };
+        return qwen::full_state(w, name, inputs, position_ids(cache.length, rows), cache, rotary);
+    };
+    const auto value_rows = [](const qwen::Cache& cache, int start, int stop) {
+        return mx::slice(cache.values.value(), {0, start, 0}, {qwen::kv_heads, stop, qwen::head_dim});
+    };
+
+    qwen::Cache cache, clean;
+    cache.max_capacity = clean.max_capacity = 96;
+    mx::eval(prefill(cache, past, 0.25f));
+    mx::eval(prefill(clean, past, 0.25f));
+    const auto mark = vf::transaction::capture(cache);
+    mx::eval(prefill(cache, discarded_rows, std::numeric_limits<float>::quiet_NaN()));
+    const auto backing = vf::transaction::buffer_identity(cache.values);
+    vf::transaction::restore(cache, mark);
+    check(cache.length == past && vf::transaction::buffer_identity(cache.values) == backing,
+          "qwen35::full_state rollback keeps V storage");
+    check(mx::all(mx::isnan(value_rows(cache, end, discarded_end))).item<bool>(),
+          "qwen35::full_state rollback leaves discarded V rows");
+
+    const auto actual = prefill(cache, retry_rows, 0.75f);
+    const auto expected = prefill(clean, retry_rows, 0.75f);
+    check(mx::all(mx::isfinite(actual)).item<bool>() && diff_bits(actual, expected) == 0,
+          "qwen35::full_state prefill after rollback finite and 0-ULP");
+    check(cache.length == end && diff_bits(value_rows(cache, 0, end), value_rows(clean, 0, end)) == 0,
+          "qwen35::full_state prefill after rollback keeps active V");
+    const auto padding = value_rows(cache, end, aligned_end);
+    check(diff_bits(padding, mx::zeros(padding.shape(), mx::bfloat16)) == 0 &&
+              mx::all(mx::isnan(value_rows(cache, aligned_end, discarded_end))).item<bool>(),
+          "qwen35::full_state prefill after rollback clears only V padding");
+}
+
 void test_qwen_prefill_blocks() {
     constexpr int num_layers = 4;  // 3 GDN + 1 FullAttn
     Weights w = build_qwen_layers(num_layers);
@@ -585,6 +731,9 @@ int main() {
         return 1;
     }
     try {
+        test_qwen_short_prefill(mx::bfloat16);
+        test_qwen_short_prefill(mx::float32);
+        test_qwen_prefill_after_rollback();
         test_glm_mtp_fuse();
         test_glm_mtp_observe_sequence();
         test_glm_clamped_swiglu();
