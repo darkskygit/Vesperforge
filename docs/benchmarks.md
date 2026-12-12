@@ -23,11 +23,13 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
 
 ## Precision and fairness rules
 
-1. **Same checkpoint and greedy decoding:** Every compared runtime loads the
-   exact same weights where the format is shared, with greedy decoding
-   (`temperature = 0`, `top_p = 1`). When a runtime only accepts a different
-   weight or KV format (such as `GGUF` or quantized KV caches), that difference
-   is disclosed next to the table.
+1. **Matched inputs and greedy decoding:** For a direct comparison, match
+   weights and prompts where supported, match image resolution and step count,
+   and use greedy text decoding (`temperature = 0`, `top_p = 1`). Document any
+   weight or KV format differences next to the table. Cells can be refreshed
+   independently. A legacy format label gives only the format. A public
+   repository name identifies the declared source. Verify revisions,
+   quantization and prompts from the run records.
 2. **Default flags only:** Published Vesperforge rows run release binaries with
    default `--precision auto` and no `VESPERFORGE_*` environment overrides.
 3. **`AUTO_CERTIFIED` and approved `--precision auto` exceptions:** In
@@ -510,7 +512,7 @@ The tables below mirror language-model measurements from `benchmarks/results/` a
 | SGLang-MLX | Upstream MLX build | Default MLX HTTP server on the same 4-bit SafeTensors checkpoint |
 | mflux | `0.24.0` | Unscaled `BF16` with `--uncond-skip-layers` empty on MOSS-Image (all 84 layers), `8-bit` and `BF16` on Krea 2 and Anima |
 | stable-diffusion.cpp | `baf0da07+` (`-DSD_METAL=ON`) | `--attn-type flash --vae-on-cpu` on Anima and Krea 2 (`--attn-type flash` on M5 Pro Krea 2) |
-| ComfyUI / Diffusers MPS | ComfyUI / Diffusers `0.43.0` | Default `BF16` pipelines on the same checkpoints, prompts, resolutions and step counts |
+| ComfyUI / Diffusers MPS | ComfyUI / Diffusers `0.43.0` | Default `BF16` image pipelines |
 
 </details>
 
@@ -570,6 +572,12 @@ hostnames, credentials and prompts out of receipts and published data.
 From the repository root on a supported, idle Mac, set `release` to the official tag to measure.
 The examples assume a public checkpoint and prepared fixtures alongside the checkout. Omit
 `--cells` to run the whole curve. Use `run --dry-run` with the same arguments to list the selected cells.
+
+After you verify the Hugging Face source of the local weights, pass `--checkpoint` with
+the exact `owner/repo` entry approved for the selected panel and series in `publicCheckpoints`.
+Quote combined entries with names separated by ` + `. The runner checks the catalog and records
+the declared source in the receipt. Omit the flag if the source is unconfirmed. Repeat the value
+when resuming a receipt that records it.
 
 ```sh
 release=v0.0.35

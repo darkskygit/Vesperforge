@@ -34,6 +34,8 @@ export const defaultHardware = () => ({ id: machine.id ?? "default", memoryGiB: 
 /** True when a runtime id belongs to Vesperforge (including secondary format/precision series). */
 export const isSelf = (id) => Boolean(engines[id]?.self || id === "vf");
 
+export const chartStreams = (scaling) => ["1", "4"].filter((width) => scaling?.[width]?.vf);
+
 /** Ordered runtime ids present in a model's scaling data, primary `vf` first, other `self` next, then rivals. */
 export function seriesIds(scaling) {
   const seen = new Set();
@@ -62,6 +64,63 @@ export function seriesLabel(model, id, extraStop) {
 /** Measured checkpoint for a series, falling back to the model's main format. */
 export const seriesCheckpoint = (model, id) => model.seriesCheckpoint?.[id] ?? model.checkpoint;
 
+/** A cell can name its checkpoint only when it finished. */
+export const pointCheckpoint = (model, id, point) =>
+  isFinished(point) ? point.checkpoint ?? seriesCheckpoint(model, id) : undefined;
+
+/** Find stable labels and mixed sources for the panel's own visible series. */
+export function checkpointDisplay(model) {
+  const streams = chartStreams(model.scaling);
+  const readings = streams.length
+    ? streams.flatMap((width) => Object.entries(model.scaling[width]))
+    : Object.values(model.runs).flatMap((run) => Object.entries(run).map(([id, point]) => [id, [point]]));
+  const series = new Map();
+  let recorded = false;
+  for (const [id, points] of readings) {
+    if (!isSelf(id)) continue;
+    for (const point of points) {
+      if (!isFinished(point)) continue;
+      recorded ||= Boolean(point.checkpoint);
+      if (!series.has(id)) series.set(id, new Set());
+      series.get(id).add(pointCheckpoint(model, id, point));
+    }
+  }
+  const labels = new Map();
+  const mixed = new Set();
+  for (const [id, checkpoints] of series) {
+    if (checkpoints.size > 1) {
+      mixed.add(id);
+      continue;
+    }
+    const [checkpoint] = checkpoints;
+    if (!checkpoint) continue;
+    if (!labels.has(checkpoint)) labels.set(checkpoint, []);
+    labels.get(checkpoint).push(id);
+  }
+  const showSeries = recorded && [...labels.values()].some((ids) => ids.length !== series.size);
+  return { labels, mixed, showSeries };
+}
+
+/** Group adjacent stops by checkpoint within each visible series and stream count. */
+export function checkpointRanges(model, series = []) {
+  const { stops } = model.scaling;
+  return chartStreams(model.scaling).flatMap((width) => [...series].flatMap((id) => {
+    const groups = new Map();
+    for (const [index, point] of (model.scaling[width][id] ?? []).entries()) {
+      const checkpoint = pointCheckpoint(model, id, point);
+      if (!checkpoint) continue;
+      if (!groups.has(checkpoint)) groups.set(checkpoint, []);
+      const ranges = groups.get(checkpoint);
+      const last = ranges.at(-1);
+      if (last?.end === index - 1) last.end = index;
+      else ranges.push({ start: index, end: index });
+    }
+    return [...groups].map(([checkpoint, ranges]) => ({
+      width, id, checkpoint, ranges: ranges.map(({ start, end }) => [stops[start], stops[end]]),
+    }));
+  }));
+}
+
 /** Numeric semver comparison so `0.0.3` sorts before `0.0.14`. */
 export function compareSemver(a, b) {
   const pa = String(a).replace(/^v/, "").split(".").map((x) => Number.parseInt(x, 10) || 0);
@@ -89,27 +148,12 @@ export function pointVersion(model, id, point) {
   return raw ? String(raw).replace(/^v/, "") : null;
 }
 
-/** Version span across all measured points of one Vesperforge series in a model. */
-export function seriesVersionSpan(model, id) {
+/** Version span across finished points of one Vesperforge series in the displayed charts. */
+export function seriesVersionSpan(model, id, streams) {
   if (!isSelf(id)) return "";
-  const seen = [];
-  for (const w of ["1", "4"]) {
-    const pts = model?.scaling?.[w]?.[id];
-    if (Array.isArray(pts)) {
-      for (const p of pts) {
-        if (!p || p.aborted || p.stalled || p.timeout) continue;
-        const v = pointVersion(model, id, p);
-        if (v) seen.push(v);
-      }
-    }
-    const runPt = model?.runs?.[w]?.[id];
-    if (runPt && !runPt.aborted && !runPt.stalled && !runPt.timeout) {
-      const v = pointVersion(model, id, runPt);
-      if (v) seen.push(v);
-    }
-  }
-  if (!seen.length && model?.seriesVersion?.[id]) seen.push(model.seriesVersion[id]);
-  return formatVersionSpan(seen);
+  const versions = streams.flatMap((width) =>
+    (model.scaling[width]?.[id] ?? []).filter(isFinished).map((point) => pointVersion(model, id, point)));
+  return formatVersionSpan(versions);
 }
 
 /** Version span across every Vesperforge series and stop in a model. */
@@ -175,7 +219,7 @@ export const isFinished = (p) => Boolean(p && !p.aborted && !p.stalled && !p.tim
 
 /** The stop a panel opens on: configured `defaultStop` if finished, else last stop where `vf` ran in all available streams. */
 export function defaultAt(scaling) {
-  const streams = ["1", "4"].filter((w) => scaling[w]?.vf);
+  const streams = chartStreams(scaling);
   if (scaling.defaultStop) {
     const idx = scaling.stops.indexOf(scaling.defaultStop);
     if (idx >= 0 && streams.every((w) => isFinished(scaling[w].vf[idx]))) return idx;

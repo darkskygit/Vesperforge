@@ -1,6 +1,6 @@
 import { engines } from "../data/index.js";
 import { num } from "../format.js";
-import { abortLabel, defaultHardware, formatMetricCell, isFinished, isSelf, metricOf, metricsForScaling, pointVersion, seriesIds, seriesLabel, streamTitle, timeoutText, toneClass } from "../scaling.js";
+import { abortLabel, defaultHardware, formatMetricCell, isFinished, isSelf, metricOf, metricsForScaling, pointCheckpoint, pointVersion, seriesIds, seriesLabel, streamTitle, timeoutText, toneClass } from "../scaling.js";
 import { LeadTag } from "./Bar.jsx";
 
 function ReadoutFigure({ tone, variant, name, text, unit = "", status }) {
@@ -73,7 +73,22 @@ function OtherReadings({ model, metric, primary, points, secondarySelf, index })
   );
 }
 
-export function ScalingReadout({ model, streams, metricKey, index, hw = defaultHardware() }) {
+function SelectedCheckpoints({ model, checkpointSeries, points, index }) {
+  const groups = new Map();
+  for (const id of checkpointSeries) {
+    const checkpoint = pointCheckpoint(model, id, points[id]?.[index]);
+    if (!checkpoint) continue;
+    if (!groups.has(checkpoint)) groups.set(checkpoint, []);
+    groups.get(checkpoint).push(seriesLabel(model, id));
+  }
+  return [...groups].map(([checkpoint, labels]) => (
+    <span key={checkpoint} className="scale-checkpoint">
+      <span>{labels.join(", ")}</span>{" "}<span className="scale-also-num">{checkpoint}</span>
+    </span>
+  ));
+}
+
+export function ScalingReadout({ model, streams, metricKey, index, hw = defaultHardware(), checkpointSeries }) {
   const metric = metricOf(model, metricKey);
   const stop = model.scaling.stops[index];
   const points = model.scaling[streams];
@@ -101,6 +116,7 @@ export function ScalingReadout({ model, streams, metricKey, index, hw = defaultH
         {finished
           ? <OtherReadings model={model} metric={metric} primary={primary} points={points} secondarySelf={secondarySelf} index={index} />
           : <span className="scale-also-item">{model.image ? "Measured on single image only" : "Measured on single session only"}</span>}
+        {checkpointSeries?.size > 0 && <SelectedCheckpoints model={model} checkpointSeries={checkpointSeries} points={points} index={index} />}
       </span>
     </>
   );

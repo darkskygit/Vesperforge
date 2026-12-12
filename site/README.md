@@ -39,7 +39,17 @@ text models plot context lengths (`stops` with `{ ctx, prefill, decode, memory, 
 Models with multiple formats or precisions (such as SafeTensors and GGUF) share one panel via
 `self` engine variants (`vf_gguf`) and `seriesFormat` labels. Set `checkpoint` to the recorded
 public repository or the measured weight format and use `seriesCheckpoint` for runtime overrides.
-Each model stamps its measured Vesperforge release via `seriesVersion` with optional per-point `vfVersion` overrides for mixed-version cells. Charts draw one metric at a time
+For a successful cell with a recorded public checkpoint, the view supplies `point.checkpoint`.
+The site uses that label for the cell, then falls back to the series label and the model label.
+The table shares a label when all successful rows in the group use it. Failed rows carry no checkpoint.
+The panel heading groups stable labels by visible Vesperforge series, or by successful Vesperforge
+runs on bar panels. For a series with mixed sources, the chart readout names the checkpoint at the
+selected point. Run notes lists adjacent stop ranges by series and stream count. Older results keep
+their existing format labels.
+Each model stamps its measured Vesperforge release via `seriesVersion` with optional per-point
+`vfVersion` overrides for mixed-version cells. The chart legend spans finished points in the
+displayed curves. The release range in the heading covers both chart and table results.
+Charts draw one metric at a time
 (union generation, steady decode, prefill, batch E2E, TTFT and peak memory for text, or time per
 image and peak memory with a `Lower is better` direction indicator for images), one stream beside
 four (or a single centered chart when only `1` is present), faint dotted connectors across unmeasured

@@ -5,8 +5,10 @@ import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import worker, { CSP } from "../worker/index.js";
+import { machines } from "../src/data/index.js";
 import { ogReadouts } from "../src/data/preview.js";
 import { MARK, markPath } from "../src/brand.js";
+import { pageJargon } from "./page-jargon.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const failures = [];
@@ -78,12 +80,7 @@ const install = codes.get("cmd-install") ?? "";
 if (!/^brew tap darkskygit\/vesperforge https:\/\/github\.com\/darkskygit\/Vesperforge\nbrew install vesperforge$/.test(install)) fail("index.html: <code id=\"cmd-install\"> is not the brew tap and install");
 
 // The page speaks to people, not to kernel authors: no internal implementation names in what it says.
-const text = index
-  .replace(/<head>[\s\S]*?<\/head>/, " ")
-  .replace(/<(script|svg)\b[\s\S]*?<\/\1>/g, " ")
-  .replace(/<[^>]+>/g, " ");
-const JARGON = ["Sinkhorn", "seg_nax", "HC_BULK", "row_exact_qmv", "ULP", "KDA", "QSA", "GDN", "MLA", "F_NOCACHE", "NOCACHE", "MTP", "NAX", "Gumbel", "DiT", "SessionTransaction", "cohort", "QMV", "PLE", "minijinja", "oQ4e", "oQ4", "int8_convrot", "u32"];
-for (const term of JARGON) if (new RegExp(`(^|[^\\w-])${term}([^\\w-]|$)`).test(text)) fail(`index.html: internal term "${term}" in the page copy`);
+for (const term of pageJargon(index, machines)) fail(`index.html: internal term "${term}" in the page copy`);
 
 // Public files keep their fixed names and exact bytes.
 for (const source of files("public", [])) {
@@ -165,7 +162,7 @@ if (/\sstyle\s*=/.test(css)) fail("dist css: unexpected");
 if (/data:(?:font\/|application\/(?:font|x-font))/i.test(css)) fail("dist css: embedded font data");
 
 // ---------------------------------------------------------------- open-source hygiene
-const browserOnly = /["'`]node:[a-z][\w/.-]*["'`]|readFileSync|\/Users\/|provenance|tarballSha256|binarySha256|cellDigest/i;
+const browserOnly = /["'`]node:[a-z][\w/.-]*["'`]|readFileSync|\/Users\/|provenance|publicCheckpoints|tarballSha256|binarySha256|cellDigest/i;
 for (const file of files("dist/assets")) {
   if (file.endsWith(".js") && browserOnly.test(read(file))) fail(`${file}: includes server-only benchmark data or APIs`);
 }

@@ -232,6 +232,12 @@ class RunnerTests(unittest.TestCase):
     def read_receipt(self):
         return json.loads(self.output.read_text(encoding="utf-8"))
 
+    def set_public_checkpoints(self, model, checkpoints):
+        machine = next(row for row in self.catalog["machines"] if row["id"] == "m5-pro")
+        panel = next(row for row in machine["panels"] if row["id"] == model)
+        panel["publicCheckpoints"] = checkpoints
+        self.catalog_path.write_text(json.dumps(self.catalog))
+
     def test_preflight_rejects_64_gib_for_ultra_and_surfaces_load_and_processes(self):
         code, stdout, _ = self.invoke("preflight", "--repo", str(self.repo), "--machine", "m5-ultra")
         self.assertEqual(code, 1)
@@ -989,6 +995,71 @@ class RunnerTests(unittest.TestCase):
         hash_model.assert_called_once_with(self.model / "weights")
         self.engine.assert_called_once()
         self.assertEqual(self.output.read_bytes(), original)
+
+    def test_checkpoint_rejects_unapproved_inputs_before_host_checks(self):
+        approved = "Example/Model + Example/Adapter"
+        private = "Example/Uncensored-Model"
+        path = "/Users/example/weights"
+        self.set_public_checkpoints("q27", {
+            "vf": [approved, private, path, "Model"],
+            "vf_gguf": ["Example/GGUF"],
+        })
+        for value, options in (
+            ("", {"machine": "auto"}), (" ", {}), (approved.lower(), {}), (" " + approved, {}),
+            ("Example/Model", {}), ("Example/Adapter + Example/Model", {}),
+            ("Example/Model+Example/Adapter", {}), ("Example/GGUF", {}),
+            ("Model", {}), (private, {"machine": "auto"}), (path, {}),
+            ("https://huggingface.co/Example/Model", {}), ("lin@example.com", {}),
+            (approved, {"series": "vf_gguf"}), (approved, {"model": "moss"}),
+            (approved, {"machine": "m5-max"}),
+        ):
+            with self.subTest(value=value, options=options):
+                code, stdout, stderr = self.command(**options, extra=("--checkpoint", value))
+                self.assertEqual(code, 1, stderr)
+                self.assertEqual(stdout, "")
+                if value.strip():
+                    self.assertNotIn(value, stderr)
+        self.hardware.assert_not_called()
+        self.omlx_endpoint.assert_not_called()
+        self.download.assert_not_called()
+        self.engine.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_checkpoint_stays_with_measured_cells_and_binds_resume_fingerprint(self):
+        approved = "Example/Model + Example/Adapter"
+        other = "Example/Original"
+        self.set_public_checkpoints("q27", {"vf": [approved, other]})
+        code, _, stderr = self.command()
+        self.assertEqual(code, 0, stderr)
+        legacy = self.output.read_bytes()
+        self.assertNotIn("checkpoint", self.read_receipt())
+        code, _, stderr = self.command()
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(self.output.read_bytes(), legacy)
+
+        checkpoint = ("--checkpoint", approved)
+        self.assertEqual(self.command(extra=checkpoint)[0], 1)
+        self.assertEqual(self.output.read_bytes(), legacy)
+        self.engine.assert_called_once()
+        code, _, stderr = self.command(cells="4:8K", extra=(*checkpoint, "--overwrite"))
+        self.assertEqual(code, 0, stderr)
+        saved = self.output.read_bytes()
+        payload = self.read_receipt()
+        self.assertEqual(payload["checkpoint"], approved)
+        self.assertEqual([cell["streams"] for cell in payload["cells"]], [4])
+        self.assertNotIn("checkpoint", payload["cells"][0])
+
+        code, _, stderr = self.command(machine="auto", cells="4:8K", extra=checkpoint)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(self.output.read_bytes(), saved)
+        self.assertEqual(self.command(cells="4:8K")[0], 1)
+        self.assertEqual(self.output.read_bytes(), saved)
+        payload["checkpoint"] = other
+        self.output.write_text(json.dumps(payload))
+        code, _, stderr = self.command(cells="4:8K", extra=("--checkpoint", other))
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("Existing receipt failed validation", stderr)
+        self.assertEqual(self.engine.call_count, 2)
 
     def test_resume_reuses_exact_content_and_refuses_modified_inputs_or_evidence(self):
         self.assertEqual(self.command()[0], 0)

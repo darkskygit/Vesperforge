@@ -1,8 +1,8 @@
 import { Fragment, memo, useMemo, useState } from "react";
 import {
-  TICKS, VB, allRivalsStoppedAt, chartLayers, defaultAt, defaultHardware, dots, firstAbort,
+  TICKS, VB, allRivalsStoppedAt, chartLayers, chartStreams, checkpointRanges, defaultAt, defaultHardware, dots, firstAbort,
   firstStop, isSelf, metricsForScaling, r1, seriesIds, seriesLabel, seriesVersionSpan, shortStop,
-  stopAt, stopMarkerPath, tickText, toneClass, xAt,
+  stopAt, stopMarkerPath, streamTitle, tickText, toneClass, xAt,
 } from "../scaling.js";
 import { ChoiceButton } from "./ChoiceButton.jsx";
 import { ScalingReadout } from "./ScalingReadout.jsx";
@@ -54,7 +54,7 @@ function ChartLayer({ layer, drawOrder, rivals, points, stops, zoneStop, anyAbor
 
 export function ScalingChart({
   model, streams, hw = defaultHardware(), metricKey = metricsForScaling(model)[0].key,
-  shown = defaultAt(model.scaling), onHover, onPick,
+  shown = defaultAt(model.scaling), checkpointSeries, onHover, onPick,
 }) {
   const { stops } = model.scaling;
   const points = model.scaling[streams];
@@ -83,7 +83,7 @@ export function ScalingChart({
   return (
     <figure className="scale-chart" data-streams={streams}>
       <figcaption className="scale-readout" data-readout={streams}>
-        <ScalingReadout model={model} streams={streams} metricKey={metricKey} index={shown} hw={hw} />
+        <ScalingReadout model={model} streams={streams} metricKey={metricKey} index={shown} hw={hw} checkpointSeries={checkpointSeries} />
       </figcaption>
       <div className="scale-plot">
         <div className="scale-y" aria-hidden="true">
@@ -138,7 +138,7 @@ function Legend({ model, streams, hw }) {
   return (
     <ul className="scale-legend" aria-label="Legend">
       {ids.map((id) => {
-        const version = seriesVersionSpan(model, id);
+        const version = seriesVersionSpan(model, id, streams);
         const label = seriesLabel(model, id);
         return <li key={id} className={toneClass(id)}><span className="legend-line" aria-hidden="true"></span>{version ? `${label} ` : label}{version && <span className="legend-ver">{version}</span>}</li>;
       })}
@@ -148,10 +148,36 @@ function Legend({ model, streams, hw }) {
   );
 }
 
-export const ScalePanel = memo(function ScalePanel({ model, hw = defaultHardware() }) {
+function RunNotes({ model, note, checkpoints }) {
+  if (!note && !checkpoints.length) return null;
+  return (
+    <div className="scale-note">
+      {note?.summary && <p>{note.summary}</p>}
+      {(note?.details?.length > 0 || checkpoints.length > 0) && (
+        <details className="scale-details">
+          <summary>Run notes</summary>
+          <ul>
+            {note?.details?.map((item) => <li key={item}>{item}</li>)}
+            {checkpoints.map(({ width, id, checkpoint, ranges }) => {
+              const scope = ranges.map(([start, end]) => start === end ? start : `${start} to ${end}`).join(", ");
+              return (
+                <li key={`${width}-${id}-${checkpoint}`} className="scale-checkpoint">
+                  {`${seriesLabel(model, id)}, ${streamTitle(model, width)}, ${scope}`} <span className="scale-also-num">{checkpoint}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+export const ScalePanel = memo(function ScalePanel({ model, hw = defaultHardware(), checkpointSeries }) {
   const { stops, note } = model.scaling;
   const metrics = metricsForScaling(model);
-  const streams = ["1", "4"].filter((id) => model.scaling[id]?.vf);
+  const streams = chartStreams(model.scaling);
+  const checkpoints = useMemo(() => checkpointRanges(model, checkpointSeries), [model, checkpointSeries]);
   const [metric, setMetric] = useState(0);
   const [chosen, setChosen] = useState(() => defaultAt(model.scaling));
   const [hovered, setHovered] = useState(null);
@@ -186,14 +212,9 @@ export const ScalePanel = memo(function ScalePanel({ model, hw = defaultHardware
       <Legend model={model} streams={streams} hw={hw} />
       <div className={streams.length === 1 ? "scale-charts is-single" : "scale-charts"}>
         {streams.map((id) => <ScalingChart key={id} model={model} streams={id} hw={hw} metricKey={metrics[metric].key}
-          shown={shown} onHover={setHovered} onPick={pick} />)}
+          shown={shown} checkpointSeries={checkpointSeries} onHover={setHovered} onPick={pick} />)}
       </div>
-      {note && (
-        <div className="scale-note">
-          <p>{note.summary}</p>
-          {note.details?.length > 0 && <details className="scale-details"><summary>Run notes</summary><ul>{note.details.map((item) => <li key={item}>{item}</li>)}</ul></details>}
-        </div>
-      )}
+      <RunNotes model={model} note={note} checkpoints={checkpoints} />
     </div>
   );
 });

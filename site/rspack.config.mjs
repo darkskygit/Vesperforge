@@ -76,6 +76,13 @@ export default [
       rules: [
         jsx,
         {
+          test: (resource) => resource === join(context, "../benchmarks/catalog.json"),
+          type: "json",
+          parser: {
+            parse: (source) => JSON.parse(source, (key, value) => key === "publicCheckpoints" ? undefined : value),
+          },
+        },
+        {
           include: join(context, "../benchmarks/results"),
           test: /\.json$/,
           type: "json",

@@ -1,7 +1,7 @@
 import { Fragment } from "react";
 import { machines } from "../data/index.js";
 import { num } from "../format.js";
-import { abortLabel, isSelf, pointVersion, seriesCheckpoint, seriesLabel, timeoutText } from "../scaling.js";
+import { abortLabel, isFinished, isSelf, pointCheckpoint, pointVersion, seriesLabel, timeoutText } from "../scaling.js";
 
 function Cell({ value }) {
   return value == null ? <td className="na">n/a</td> : <td>{num(value)}</td>;
@@ -26,30 +26,29 @@ function ResultCells({ model, result, guard }) {
   );
 }
 
-function ResultRows({ model, streams, run, guard }) {
-  const ids = Object.keys(run);
-  const checkpoints = new Set(ids.map((id) => seriesCheckpoint(model, id)));
+export function ResultRows({ model, streams, run, guard }) {
+  const rows = Object.entries(run).map(([id, result]) => ({ id, result, checkpoint: pointCheckpoint(model, id, result) }));
+  const checkpoints = new Set(rows.filter(({ result }) => isFinished(result)).map(({ checkpoint }) => checkpoint));
   const sharedCheckpoint = checkpoints.size === 1 ? checkpoints.values().next().value : undefined;
   const context = model.contextByStream?.[streams] ?? model.context;
   const unit = model.image
     ? (streams === "1" ? "1 image" : `${streams}-image queue`)
     : (streams === "1" ? "1 session" : `${streams} sessions`);
-  return ids.map((id, index) => {
-    const result = run[id];
+  return rows.map(({ id, result, checkpoint }, index) => {
     const stop = result.ctx ?? result.res;
     const label = seriesLabel(model, id, stop && stop !== context ? stop : null);
     const version = pointVersion(model, id, result);
     return (
       <tr key={id} className={index === 0 ? "group-start" : undefined}>
         {index === 0 && (
-          <th scope="rowgroup" rowSpan={ids.length}>
+          <th scope="rowgroup" rowSpan={rows.length}>
             {model.name}<span className="t-sub">{`${context}, ${unit}`}</span>
-            {checkpoints.size === 1 && <span className="t-ckpt">{sharedCheckpoint}</span>}
+            {sharedCheckpoint && <span className="t-ckpt">{sharedCheckpoint}</span>}
           </th>
         )}
         <td className={isSelf(id) ? "t-engine is-self" : "t-engine"}>
           {version ? `${label} ` : label}{version && <span className="t-ver">{`v${version}`}</span>}
-          {checkpoints.size !== 1 && <span className="t-ckpt">{seriesCheckpoint(model, id)}</span>}
+          {checkpoints.size !== 1 && checkpoint && <span className="t-ckpt">{checkpoint}</span>}
         </td>
         <ResultCells model={model} result={result} guard={guard} />
       </tr>

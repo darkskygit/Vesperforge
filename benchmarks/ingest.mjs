@@ -3,13 +3,16 @@ import { join } from "node:path";
 import { defaultRepoRoot, engineFor, isMain, loadBenchmarkStore, readJson, resultFile, seriesStops } from "./project.mjs";
 import { planDocs } from "./sync-docs.mjs";
 import { replaceFiles, withRepositoryLock } from "./storage.mjs";
-import { checkPublicData, compareVersions, validateCatalog, validateCell, validateShape, validateSnapshot } from "./verify.mjs";
+import {
+  checkPublicData, compareVersions, validateCatalog, validateCell, validatePublicCheckpoint, validateShape, validateSnapshot,
+} from "./verify.mjs";
 
 function receiptCell(receipt, input) {
   const { series, streams, stop, inputTokens, outputTokens, swapDeltaMib, benchGuardOk, wallSeconds, measuredAt, cellDigest, ...result } = input;
   return {
     ...result,
     engineVersion: receipt.releaseTag.slice(1),
+    ...(receipt.checkpoint === undefined ? {} : { checkpoint: receipt.checkpoint }),
     provenance: {
       source: "measured",
       releaseTag: receipt.releaseTag,
@@ -23,7 +26,10 @@ function receiptCell(receipt, input) {
 
 function checkReplacement(current, next, expectedPrev, force, route) {
   const digest = current?.provenance.cellDigest;
-  if (isDeepStrictEqual(current, next)) return false;
+  // A replay of the original receipt preserves a later checkpoint annotation.
+  const replay = next.checkpoint === undefined && current?.checkpoint !== undefined
+    ? { ...next, checkpoint: current.checkpoint } : next;
+  if (isDeepStrictEqual(current, replay)) return false;
   if (digest === next.provenance.cellDigest) throw new Error(route + " reuses a digest for different evidence");
   if (expectedPrev !== undefined && digest !== expectedPrev) throw new Error(route + " changed since the expected digest");
   if (!current || force) return true;
@@ -54,6 +60,7 @@ export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedP
     if (!machine || !panel || !engine?.self || !targets) {
       throw new Error("Receipt must name a Vesperforge series supported by the panel");
     }
+    validatePublicCheckpoint(receipt.checkpoint, panel, receipt.series, "receipt.checkpoint");
 
     const file = resultFile(root, machine.id, panel.id);
     const snapshot = readJson(file);

@@ -16,7 +16,7 @@ import { defaultRepoRoot, formatNumber, loadBenchmarkStore, loadBenchmarkView, r
 import { withRepositoryLock } from "./storage.mjs";
 import { headlineRuns, summarize } from "./view.mjs";
 import { checkDocs, planDocs } from "./sync-docs.mjs";
-import { checkOg, checkPublicData, checkReleaseTags, readOgStamp, releaseGaps, validateCell, validateShape, verifyBenchmarks } from "./verify.mjs";
+import { checkOg, checkPublicData, checkReleaseTags, readOgStamp, releaseGaps, validateCatalog, validateCell, validateShape, validateSnapshot, verifyBenchmarks } from "./verify.mjs";
 
 const exec = promisify(execFile);
 const hash = (value) => createHash("sha256").update(value).digest("hex");
@@ -35,7 +35,7 @@ function fixture(t) {
 function receipt(stop = "8K", options = {}) {
   const {
     machine = "m5-pro", model = "q27", series = "vf", streams = 1,
-    releaseTag = "v1.2.3", prefill = 545.3, decode = 25.6,
+    releaseTag = "v1.2.3", prefill = 545.3, decode = 25.6, checkpoint,
   } = options;
   const image = stop.includes("×");
   const cell = {
@@ -49,8 +49,10 @@ function receipt(stop = "8K", options = {}) {
     cell.inputTokens = options.inputTokens ?? Array.from({ length: streams }, () => size);
     cell.outputTokens = options.outputTokens ?? Array.from({ length: streams }, () => 128);
   }
-  cell.cellDigest = hash(JSON.stringify([machine, model, series, releaseTag, cell]));
-  return { machine, model, series, releaseTag, tarballSha256: hash("archive"), binarySha256: hash("binary"), cells: [cell] };
+  const identity = { machine, model, series, releaseTag, tarballSha256: hash("archive"), binarySha256: hash("binary"),
+    ...(checkpoint === undefined ? {} : { checkpoint }) };
+  cell.cellDigest = hash(JSON.stringify([identity, cell]));
+  return { ...identity, cells: [cell] };
 }
 
 function seedLegacyTextCurve(root) {
@@ -161,8 +163,9 @@ test("format headlines use independent stops within each stream width", () => {
   const moss = view.machines[0].models.find((m) => m.id === "moss");
   const queue = results.get("m5-ultra/moss").series.vf.streams[4];
   const queueCell = queue[moss.scaling.defaultStop] ?? queue[moss.scaling.stops.findLast((stop) => queue[stop])];
-  const { vfVersion: queueVersion, ...queueMetrics } = moss.runs[4].vf;
+  const { vfVersion: queueVersion, checkpoint: queueCheckpoint, ...queueMetrics } = moss.runs[4].vf;
   assert.deepStrictEqual(queueMetrics, queueCell.metrics);
+  assert.equal(queueCheckpoint, queueCell.checkpoint);
   assert.equal(queueVersion ?? moss.seriesVersion.vf, queueCell.engineVersion);
   assert.equal(moss.scaling[4], undefined);
 });
@@ -292,6 +295,184 @@ test("ingest prevents downgrades, conflicts, cross-series writes and partial rec
   assert.deepStrictEqual(readFileSync(file), before);
   const sparse = receipt("32K", { machine: "m5-ultra", model: "qwen4", series: "vf_gguf" });
   await assert.rejects(ingestReceipt(sparse, { root }), /outside the series targets/);
+});
+
+const mossCheckpoint = "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT";
+const q27Checkpoints = ["Jundot/Qwen3.8-27B-oQ4e-mtp", "mlx-community/Qwen3.8-27B-4bit"];
+
+test("the catalog approves public checkpoints for specific release series", () => {
+  const catalog = readJson(join(defaultRepoRoot, "benchmarks", "catalog.json"));
+  const machine = catalog.machines.find(({ id }) => id === "m5-ultra");
+  const moss = machine.panels.find(({ id }) => id === "moss");
+  for (const id of ["m5-pro", "m5-max"]) {
+    const panel = catalog.machines.find((entry) => entry.id === id).panels.find((entry) => entry.id === "moss");
+    assert.deepStrictEqual(panel.publicCheckpoints.vf, moss.publicCheckpoints.vf);
+  }
+  const panel = { ...moss, publicCheckpoints: { vf: ["_Org.v1/Weights-2_x-oQ4e-MTP + A/_"] } };
+  const sample = { ...catalog, machines: [{ ...machine, panels: [panel] }] };
+  validateCatalog(sample);
+
+  for (const [allowed, error] of [
+    [{}, /must have more properties/],
+    [{ vf: [] }, /must have more items/],
+    [{ vf: [""] }, /invalid format/],
+    [{ vf: ["https://example.com/Owner/Weights"] }, /invalid format/],
+    [{ vf: ["Owner/Weights+Owner/Adapter"] }, /invalid format/],
+    [{ vf: ["Owner/Weights\n"] }, /invalid format/],
+    [{ vf: ["Owner/Weights."] }, /invalid format/],
+    [{ vf: ["Owner-/Weights"] }, /invalid format/],
+    [{ vf: ["Owner/-Weights"] }, /invalid format/],
+    [{ vf: ["Owner/Édition"] }, /invalid format/],
+    [{ vf: ["Owner/Weights", "Owner/Weights"] }, /must have unique items/],
+    [{ vf: ["Owner/Weights + Owner/Weights"] }, /repeats a checkpoint repository/],
+    [{ vf_bf16: ["Owner/Weights"] }, /must name a Vesperforge release series/],
+    [{ comfy: ["Owner/Weights"] }, /must name a Vesperforge release series/],
+  ]) {
+    panel.publicCheckpoints = allowed;
+    assert.throws(() => validateCatalog(sample), error);
+  }
+});
+
+test("a checkpoint receipt labels only its MOSS queue point", async (t) => {
+  const root = fixture(t);
+  const options = { machine: "m5-ultra", model: "moss", streams: 4 };
+  const stop = "1024×1024";
+  const file = resultFile(root, options.machine, options.model);
+  const before = readJson(file);
+  const previous = loadBenchmarkView(root);
+  const input = receipt(stop, { ...options, checkpoint: mossCheckpoint });
+  const oldFormat = receipt(stop, options);
+  assert.notEqual(input.cells[0].cellDigest, oldFormat.cells[0].cellDigest);
+  assert.equal(await ingestReceipt(input, { root, syncDocs: true }), 1);
+  assert.equal(await ingestReceipt(input, { root }), 0);
+
+  const store = verifyBenchmarks(root);
+  const { series } = store.results.get("m5-ultra/moss");
+  assert.equal(series.vf.streams[4][stop].checkpoint, mossCheckpoint);
+  assert.deepStrictEqual(series.vf.streams[1], before.series.vf.streams[1]);
+  assert.deepStrictEqual(series.comfy, before.series.comfy);
+  const after = loadBenchmarkView(root);
+  const oldPanel = previous.models.find(({ id }) => id === "moss");
+  const panel = after.models.find(({ id }) => id === "moss");
+  assert.equal(panel.runs[4].vf.checkpoint, mossCheckpoint);
+  assert.deepStrictEqual(panel.runs[4].comfy, oldPanel.runs[4].comfy);
+  assert.deepStrictEqual(panel.runs[1], oldPanel.runs[1]);
+  assert.deepStrictEqual(panel.scaling, oldPanel.scaling);
+  assert.equal(panel.checkpoint, oldPanel.checkpoint);
+  assert.deepStrictEqual(panel.seriesCheckpoint, oldPanel.seriesCheckpoint);
+  assert.deepStrictEqual(after.models.filter(({ id }) => id !== "moss"),
+    previous.models.filter(({ id }) => id !== "moss"));
+});
+
+test("a MOSS queue checkpoint requires measured evidence and preserves old receipt replay", async (t) => {
+  const root = fixture(t);
+  const options = { machine: "m5-ultra", model: "moss", streams: 4 };
+  const stop = "1024×1024";
+  const file = resultFile(root, options.machine, options.model);
+  const original = receipt(stop, options);
+  assert.equal(await ingestReceipt(original, { root }), 1);
+
+  const { catalog, results } = loadBenchmarkStore(root);
+  const machine = catalog.machines.find(({ id }) => id === options.machine);
+  const panel = machine.panels.find(({ id }) => id === options.model);
+  const snapshot = results.get(options.machine + "/" + options.model);
+  const queue = snapshot.series.vf.streams[4];
+  const measured = queue[stop];
+  queue[stop] = { ...measured, provenance: { source: "legacy_imported_0065b411" } };
+  validateSnapshot(snapshot, machine, panel, catalog);
+  queue[stop].checkpoint = mossCheckpoint;
+  assert.throws(() => validateSnapshot(snapshot, machine, panel, catalog), /provenance\.source must equal "measured"/);
+
+  queue[stop] = { ...measured, checkpoint: mossCheckpoint };
+  writeJson(file, snapshot);
+  const annotated = readFileSync(file);
+  assert.equal(await ingestReceipt(original, { root }), 0);
+  assert.deepStrictEqual(readFileSync(file), annotated);
+});
+
+test("mixed checkpoint evidence stays with the exact headline and full table points", async (t) => {
+  const root = fixture(t);
+  const projectQ27 = () => loadBenchmarkView(root).machines.find(({ id }) => id === "m5-pro")
+    .models.find(({ id }) => id === "q27");
+  const before = projectQ27();
+  const [jundot, community] = q27Checkpoints;
+  await ingestReceipt(receipt("8K", { checkpoint: jundot }), { root, syncDocs: true });
+  await ingestReceipt(receipt("200K", { checkpoint: community }), { root, syncDocs: true });
+  verifyBenchmarks(root);
+
+  const panel = projectQ27();
+  assert.equal(panel.runs[1].vf.checkpoint, community);
+  assert.equal(panel.runs[4].vf.checkpoint, before.runs[4].vf.checkpoint);
+  assert.equal(panel.checkpoint, before.checkpoint);
+  assert.deepStrictEqual(panel.seriesCheckpoint, before.seriesCheckpoint);
+  const checkpointsByStop = ({ scaling }) => Object.fromEntries(scaling[1].vf.filter(Boolean)
+    .map(({ ctx, checkpoint }) => [ctx, checkpoint]));
+  assert.deepStrictEqual(checkpointsByStop(panel), { ...checkpointsByStop(before), "8K": jundot, "200K": community });
+  assert.deepStrictEqual(panel.scaling[1].vf_gguf, before.scaling[1].vf_gguf);
+  assert.deepStrictEqual(panel.scaling[4].vf.map((point) => point?.checkpoint),
+    before.scaling[4].vf.map((point) => point?.checkpoint));
+  assert.doesNotMatch(JSON.stringify(panel), /publicCheckpoints|provenance|cellDigest/);
+});
+
+test("checkpoint annotations survive exact old receipt replay and diverging evidence is rejected", async (t) => {
+  const root = fixture(t);
+  const file = resultFile(root, "m5-pro", "q27");
+  const original = receipt();
+  const digest = original.cells[0].cellDigest;
+  assert.equal(await ingestReceipt(original, { root }), 1);
+
+  const snapshot = readJson(file);
+  snapshot.series.vf.streams[1]["8K"].checkpoint = q27Checkpoints[0];
+  writeJson(file, snapshot);
+  const annotated = readFileSync(file);
+  assert.equal(await ingestReceipt(original, { root }), 0);
+
+  const relabeled = { ...original, checkpoint: q27Checkpoints[1] };
+  await assert.rejects(ingestReceipt(relabeled, { root, force: true }), /reuses a digest for different evidence/);
+  const altered = structuredClone(original);
+  altered.cells[0].metrics.prefill++;
+  await assert.rejects(ingestReceipt(altered, { root, expectedPrev: digest }), /reuses a digest for different evidence/);
+  await assert.rejects(ingestReceipt(receipt("8K", { checkpoint: q27Checkpoints[1] }), { root }), /different evidence/);
+  assert.deepStrictEqual(readFileSync(file), annotated);
+
+  assert.equal(await ingestReceipt(receipt("8K", { releaseTag: "v1.2.4" }), { root }), 1);
+  assert.equal(Object.hasOwn(readJson(file).series.vf.streams[1]["8K"], "checkpoint"), false);
+});
+
+test("receipts and result cells reject checkpoint labels outside the series allowlist", async (t) => {
+  const root = fixture(t);
+  const file = resultFile(root, "m5-pro", "q27");
+  const before = readFileSync(file);
+  for (const [input, error] of [
+    [receipt("8K", { checkpoint: q27Checkpoints[0].toLowerCase() }), /not an approved public checkpoint/],
+    [receipt("8K", { checkpoint: mossCheckpoint }), /not an approved public checkpoint/],
+    [receipt("8K", { series: "vf_gguf", checkpoint: q27Checkpoints[0] }), /not an approved public checkpoint/],
+    [receipt("8K", { series: "omlx", checkpoint: q27Checkpoints[0] }), /must name a Vesperforge series/],
+    [receipt("8K", { checkpoint: "fixtures/weights" }), /not an approved public checkpoint/],
+    [receipt("8K", { checkpoint: "/Users/example/weights" }), /contains private or internal text/],
+  ]) {
+    await assert.rejects(ingestReceipt(input, { root }), error);
+  }
+  const nested = receipt();
+  nested.cells[0].checkpoint = q27Checkpoints[0];
+  await assert.rejects(ingestReceipt(nested, { root }), /checkpoint is not allowed/);
+  assert.deepStrictEqual(readFileSync(file), before);
+
+  await ingestReceipt(receipt(), { root });
+  const { catalog, results } = loadBenchmarkStore(root);
+  const machine = catalog.machines.find(({ id }) => id === "m5-pro");
+  const panel = machine.panels.find(({ id }) => id === "q27");
+  const snapshot = results.get("m5-pro/q27");
+  const measured = snapshot.series.vf.streams[1]["8K"];
+  measured.checkpoint = mossCheckpoint;
+  assert.throws(() => validateSnapshot(snapshot, machine, panel, catalog), /vf\/1\/8K\.checkpoint is not an approved/);
+  delete measured.checkpoint;
+  snapshot.series.omlx.streams[1]["8K"] = { ...measured, checkpoint: q27Checkpoints[0] };
+  assert.throws(() => validateSnapshot(snapshot, machine, panel, catalog), /omlx\/1\/8K\.checkpoint is not an approved/);
+  assert.throws(() => validateShape({
+    checkpoint: q27Checkpoints[0], status: "timeout", memory: null, timeoutSeconds: 900,
+    provenance: { source: "legacy_imported_0065b411" },
+  }, "cell", "fixture"), /checkpoint is not allowed/);
 });
 
 test("same-release measured evidence upgrades a legacy cell without weakening conflict checks", async (t) => {

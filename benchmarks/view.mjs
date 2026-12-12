@@ -120,6 +120,7 @@ function publicCell(cell, version) {
     case "timeout": return { timeout: cell.timeoutSeconds, ...memory };
     case "ok": return {
       ...cell.metrics,
+      ...(cell.checkpoint === undefined ? {} : { checkpoint: cell.checkpoint }),
       ...(version && cell.engineVersion !== version ? { vfVersion: cell.engineVersion } : {}),
     };
   }

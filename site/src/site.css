@@ -1437,12 +1437,18 @@ pre,
 }
 
 .panel-ckpt,
+.bar-ckpt,
 .t-ckpt {
   font-family: var(--mono);
   font-size: 11px;
   line-height: 16px;
   color: var(--ink-3);
   overflow-wrap: anywhere;
+}
+
+.bar-ckpt {
+  display: block;
+  white-space: normal;
 }
 
 .panel-ckpt {
@@ -2083,6 +2089,12 @@ pre,
 
 .scale-also-num {
   color: var(--ink-2);
+}
+
+.scale-checkpoint {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* The plot: value labels on the left, the canvas, the context stops under it. */

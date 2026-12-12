@@ -66,6 +66,9 @@ function validate(value, rule, path) {
   for (const key of rule.required ?? []) {
     if (!Object.hasOwn(value, key)) reject(path + "." + key, "is required");
   }
+  for (const [key, dependency] of Object.entries(rule.dependentSchemas ?? {})) {
+    if (Object.hasOwn(value, key)) validate(value, dependency, path);
+  }
   const entries = Object.entries(value);
   if (rule.minProperties && entries.length < rule.minProperties) reject(path, "must have more properties");
   for (const [key, entry] of entries) {
@@ -165,11 +168,33 @@ function validateTargets(panel, targets, path) {
   }
 }
 
+export function validatePublicCheckpoint(checkpoint, panel, id, path) {
+  if (checkpoint === undefined) return;
+  const allowed = panel.publicCheckpoints ?? {};
+  if (!Object.hasOwn(allowed, id) || !allowed[id].includes(checkpoint)) {
+    reject(path, "is not an approved public checkpoint for the series");
+  }
+}
+
 export function validateCatalog(catalog) {
   checkPublicData(catalog, "catalog.json");
   validateShape(catalog, "catalog", "catalog.json");
   for (const [stop, [min, max]] of Object.entries(catalog.promptTokenRanges)) {
     if (min > max) reject("catalog.json.promptTokenRanges." + stop, "has an inverted token range");
+  }
+  for (const machine of catalog.machines) {
+    for (const panel of machine.panels) {
+      for (const [id, checkpoints] of Object.entries(panel.publicCheckpoints ?? {})) {
+        const path = machine.id + "/" + panel.id + ".publicCheckpoints." + id;
+        if (!engineFor(panel, catalog.engines, id)?.self || id !== "vf" && !Object.hasOwn(panel.seriesTargets ?? {}, id)) {
+          reject(path, "must name a Vesperforge release series supported by the panel");
+        }
+        for (const checkpoint of checkpoints) {
+          const repositories = checkpoint.split(" + ");
+          if (new Set(repositories).size !== repositories.length) reject(path, "repeats a checkpoint repository");
+        }
+      }
+    }
   }
 }
 
@@ -230,6 +255,7 @@ export function validateSnapshot(snapshot, machine, panel, { engines, promptToke
           reject(cellPath, "falls outside the series targets");
         }
         validateCell(cell, machine, panel, engine, cellPath);
+        validatePublicCheckpoint(cell.checkpoint, panel, id, cellPath + ".checkpoint");
         if (panel.modality === "text" && cell.status === "ok" && cell.provenance.source === "measured") {
           const fixed = id === "vf" ? panel.fixedInputTokens?.[stop] : undefined;
           const range = fixed === undefined ? promptTokenRanges[stop] : [fixed, fixed];

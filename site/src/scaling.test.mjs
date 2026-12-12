@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { models, machines, abortGiB, machine, headlineRuns, engines } from "./data/index.js";
-import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesCheckpoint, seriesLabel, shortStop, isSelf, firstStop, defaultAt, compareSemver, formatVersionSpan, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
+import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesCheckpoint, seriesLabel, shortStop, isFinished, isSelf, firstStop, defaultAt, compareSemver, formatVersionSpan, checkpointDisplay, pointCheckpoint, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { gain, num } from "./format.js";
@@ -492,8 +492,8 @@ test("timeout state renders cleanly in readouts and the summary table for inferd
   assert.ok(fourMem.includes(">188.9 timeout<"));
 
   const table = fullTable();
-  assert.match(table, /inferd exact \(SafeTensors\)<span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/td><td class="na" colSpan="2">timeout \(1,800 s\)<\/td><td>188\.9<\/td>/);
-  assert.match(table, /inferd fast \(SafeTensors\)<span class="t-ckpt">4-bit MLX SafeTensors<\/span><\/td><td class="na" colSpan="2">timeout \(1,800 s\)<\/td><td>183\.4<\/td>/);
+  assert.match(table, /inferd exact \(SafeTensors\)<\/td><td class="na" colSpan="2">timeout \(1,800 s\)<\/td><td>188\.9<\/td>/);
+  assert.match(table, /inferd fast \(SafeTensors\)<\/td><td class="na" colSpan="2">timeout \(1,800 s\)<\/td><td>183\.4<\/td>/);
 });
 
 test("every machine and model stamps audited Vesperforge version metadata across panels, legends, readouts and table", () => {
@@ -541,10 +541,28 @@ test("every machine and model stamps audited Vesperforge version metadata across
   const mixed = synthetic(2);
   mixed.seriesVersion = { vf: "1.2.3" };
   mixed.scaling[1].vf[1].vfVersion = "1.2.4";
-  assert.equal(seriesVersionSpan(mixed, "vf"), "v1.2.3 to v1.2.4");
+  assert.equal(seriesVersionSpan(mixed, "vf", ["1", "4"]), "v1.2.3 to v1.2.4");
   assert.ok(scalePanel(mixed, machine).includes('class="legend-ver">v1.2.3 to v1.2.4<'));
   assert.ok(readout(mixed, "1", "decode", 0, machine).includes(">v1.2.3<"));
   assert.ok(readout(mixed, "1", "decode", 1, machine).includes(">v1.2.4<"));
+});
+
+test("the version legend covers finished curve points while the panel and table include table-only runs", () => {
+  const model = synthetic(3);
+  delete model.scaling[4];
+  model.checkpoint = "Legacy SafeTensors";
+  model.seriesVersion = { vf: "1.2.3" };
+  model.scaling[1].vf[1].vfVersion = "1.2.4";
+  model.scaling[1].vf[2] = { aborted: true, vfVersion: "1.2.6" };
+  model.runs = { ...headlineRuns(model.scaling), 4: { vf: { decode: 123, vfVersion: "1.2.5" } } };
+
+  assert.equal(seriesVersionSpan(model, "vf", ["1"]), "v1.2.3 to v1.2.4");
+  const panel = render(components.ModelPanel, { model, hw: machine, primary: true });
+  assert.match(panel, /class="panel-ver">Vesperforge v1\.2\.3 to v1\.2\.5<\/span>/);
+  assert.match(panel, /class="legend-ver">v1\.2\.3 to v1\.2\.4<\/span>/);
+  assert.match(readout(model, "1", "decode", 1, machine), /class="scale-also-num">v1\.2\.4<\/span>/);
+  const rows = render(components.ResultRows, { model, streams: "4", run: model.runs[4], guard: machine.abortGiB });
+  assert.match(rows, /class="t-ver">v1\.2\.5<\/span>/);
 });
 
 test("a chart caption renders its takeaway and optional native run notes", () => {
@@ -569,7 +587,7 @@ test("every measured curve has a brief takeaway and retains its run details", ()
   }
 });
 
-test("panel headers and table rows show the measured checkpoint for each format", () => {
+test("panel headers and table rows retain the legacy checkpoint labels", () => {
   const heads = [...benchmarks().matchAll(/<div class="panel-head-main">([\s\S]*?)<\/div>/g)].map((m) => m[1]);
   assert.equal(heads.length, machines.flatMap((hw) => hw.models).length);
   let i = 0;
@@ -577,7 +595,10 @@ test("panel headers and table rows show the measured checkpoint for each format"
     for (const model of hw.models) {
       assert.ok(model.checkpoint, `${hw.id}/${model.id} missing checkpoint`);
       const head = heads[i++];
-      const ids = new Set(Object.values(model.runs).flatMap(Object.keys));
+      const runs = Object.values(model.runs);
+      const curves = ["1", "4"].flatMap((width) => Object.values(model.scaling?.[width] ?? {}).flat());
+      if ([...runs.flatMap(Object.values), ...curves].some((point) => point?.checkpoint)) continue;
+      const ids = new Set(runs.flatMap(Object.keys));
       for (const id of ids) {
         if (!isSelf(id)) continue;
         const checkpoint = model.seriesCheckpoint?.[id] ?? model.checkpoint;
@@ -599,6 +620,133 @@ test("panel headers and table rows show the measured checkpoint for each format"
     assert.ok(table.includes(`${label} <span class="t-ver">v${version}</span>${checkpoint}`), `${pro.id}/${id}`);
   }
   assert.doesNotMatch(table, /table-note/);
+});
+
+test("a partial checkpoint refresh keeps stable badges and lists mixed sources at their own stops", () => {
+  const legacy = synthetic(6);
+  legacy.checkpoint = "Legacy SafeTensors";
+  legacy.seriesFormat = { vf: "SafeTensors", vf_gguf: "GGUF" };
+  legacy.seriesCheckpoint = { vf_gguf: "Legacy GGUF" };
+  for (const width of [1, 4]) legacy.scaling[width].vf_gguf = legacy.scaling[width].vf.map((point) => ({ ...point }));
+  legacy.runs = headlineRuns(legacy.scaling);
+  const renderPanel = (model) => render(components.ModelPanel, { model, hw: machine, primary: true });
+  const legacyPanel = renderPanel(legacy);
+  assert.match(legacyPanel, /class="panel-ckpt">Legacy SafeTensors<\/span><span class="panel-ckpt">Legacy GGUF<\/span>/);
+  assert.doesNotMatch(legacyPanel, /Run notes|scale-checkpoint/);
+
+  const first = "ExampleOrg/Model + ExampleTeam/Tuned";
+  const last = "ExampleTeam/Model-v2";
+  const model = { ...legacy, scaling: { ...legacy.scaling, 4: { ...legacy.scaling[4] } } };
+  const [early, next, halted, later, old, final] = model.scaling[4].vf;
+  model.scaling[4].vf = [
+    { ...early, checkpoint: first }, { ...next, checkpoint: first }, { ctx: halted.ctx, aborted: true },
+    { ...later, checkpoint: first }, old, { ...final, checkpoint: last },
+  ];
+  model.runs = headlineRuns(model.scaling);
+  const { mixed } = checkpointDisplay(model);
+  const override = { ...model, seriesCheckpoint: { vf: "Legacy MLX" } };
+  assert.equal(pointCheckpoint(override, "vf", old), "Legacy MLX");
+  assert.equal(pointCheckpoint(override, "vf", model.scaling[4].vf[0]), first);
+  assert.equal(pointCheckpoint(override, "vf", model.scaling[4].vf[2]), undefined);
+  const panel = renderPanel(model);
+  const [charts, notes] = panel.split('<details class="scale-details"><summary>Run notes</summary>');
+  assert.equal((panel.match(/class="panel-ckpt"/g) ?? []).length, 1);
+  assert.ok(panel.includes(`<span class="panel-ckpt"><span>${seriesLabel(model, "vf_gguf")}</span> <span>Legacy GGUF</span></span>`));
+  const displayed = (markup) => [...markup.matchAll(/class="scale-checkpoint"><span>([^<]*)<\/span> <span class="scale-also-num">([^<]*)</g)]
+    .map(([, labels, checkpoint]) => [labels, checkpoint]);
+  const own = seriesLabel(model, "vf");
+  assert.deepEqual(displayed(charts), [[own, model.checkpoint], [own, last]]);
+  assert.ok(!charts.includes(first));
+  assert.ok(notes.includes(`${own}, Four sessions at once, ${early.ctx} to ${next.ctx}, ${later.ctx} <span class="scale-also-num">${first}</span>`));
+  assert.ok(!notes.includes(halted.ctx));
+
+  const selected = (streams, shown, metricKey) => displayed(render(components.ScalingChart, {
+    model, hw: machine, streams, shown, metricKey, checkpointSeries: mixed,
+  }));
+  assert.deepEqual(selected("4", 0, "decode"), [[own, first]]);
+  assert.deepEqual(selected("4", 1, "memory"), [[own, first]]);
+  assert.deepEqual(selected("4", 2, "decode"), []);
+  assert.deepEqual(selected("4", 4, "decode"), [[own, model.checkpoint]]);
+  assert.deepEqual(selected("4", 5, "decode"), [[own, last]]);
+  assert.deepEqual(selected("1", 1, "decode"), [[own, model.checkpoint]]);
+});
+
+test("a checkpoint shared by all own curves survives rivals with different formats", () => {
+  const model = synthetic(2);
+  const checkpoint = "ExampleOrg/Model";
+  model.checkpoint = "Legacy SafeTensors";
+  model.seriesFormat = { vf: "SafeTensors", vf_gguf: "GGUF" };
+  delete model.scaling[4];
+  for (const point of model.scaling[1].vf) point.checkpoint = checkpoint;
+  model.scaling[1].vf_gguf = model.scaling[1].vf.map((point) => ({ ...point, checkpoint: undefined }));
+  model.seriesCheckpoint = { vf_gguf: checkpoint };
+  model.runs = headlineRuns(model.scaling);
+  model.context = model.scaling.stops.at(-1);
+  const panel = render(components.ModelPanel, { model, hw: machine, primary: true });
+  assert.match(panel, /class="panel-ckpt">ExampleOrg\/Model<\/span>/);
+  assert.equal((panel.match(/class="panel-ckpt"/g) ?? []).length, 1);
+  assert.doesNotMatch(panel, /scale-checkpoint|Legacy SafeTensors/);
+  const different = { ...model, seriesCheckpoint: { vf_gguf: "Legacy GGUF" } };
+  const distinctPanel = render(components.ModelPanel, { model: different, hw: machine, primary: true });
+  assert.ok(distinctPanel.includes(`<span class="panel-ckpt"><span>${seriesLabel(model, "vf")}</span> <span>${checkpoint}</span></span>`));
+  assert.ok(distinctPanel.includes(`<span class="panel-ckpt"><span>${seriesLabel(model, "vf_gguf")}</span> <span>Legacy GGUF</span></span>`));
+
+  const rowsFor = (run) => render(components.ResultRows, { model, streams: "1", run, guard: machine.abortGiB });
+  const split = rowsFor(model.runs[1]);
+  assert.match(split, /class="t-engine">[^<]+<span class="t-ckpt">Legacy SafeTensors<\/span>/);
+  assert.doesNotMatch(split, /class="t-ckpt">[^<]+<\/span><\/th>/);
+  const rows = rowsFor({ ...model.runs[1], omlx: { timeout: 30 } });
+  assert.match(rows, /class="t-ckpt">ExampleOrg\/Model<\/span><\/th>/);
+  assert.equal((rows.match(/class="t-ckpt"/g) ?? []).length, 1);
+  assert.doesNotMatch(rows, /Legacy SafeTensors/);
+  assert.doesNotMatch(rowsFor({ vf: { aborted: true } }), /class="t-ckpt"/);
+});
+
+test("the MOSS panel header follows the single-image checkpoint", () => {
+  const hw = machines.find(({ id }) => id === "m5-ultra");
+  const model = structuredClone(hw.models.find(({ id }) => id === "moss"));
+  const legacyCheckpoint = "Legacy SafeTensors";
+  const queueCheckpoint = "ExampleOrg/Queue + ExampleTeam/Adapter";
+  model.checkpoint = legacyCheckpoint;
+  model.seriesCheckpoint = { ...model.seriesCheckpoint, vf: legacyCheckpoint };
+  for (const point of model.scaling[1].vf) {
+    if (point) delete point.checkpoint;
+  }
+  delete model.runs[1].vf.checkpoint;
+  model.runs[4].vf.checkpoint = queueCheckpoint;
+
+  const renderPanel = (model) => render(components.ModelPanel, { model, hw, primary: true });
+  const panelLabels = (panel) => [...panel.matchAll(/class="panel-ckpt">(.*?)<\/span>/g)].map((match) => match[1]);
+  const panel = renderPanel(model);
+  assert.deepEqual(panelLabels(panel), [legacyCheckpoint]);
+  assert.ok(!panel.includes(queueCheckpoint));
+  const queue = render(components.ResultRows, { model, streams: "4", run: model.runs[4], guard: hw.abortGiB });
+  assert.ok(queue.includes(`<span class="t-ckpt">${queueCheckpoint}</span>`));
+
+  const refreshed = structuredClone(model);
+  for (const point of refreshed.scaling[1].vf.filter(isFinished)) point.checkpoint = queueCheckpoint;
+  refreshed.runs[1].vf.checkpoint = queueCheckpoint;
+  assert.deepEqual(panelLabels(renderPanel(refreshed)), [queueCheckpoint]);
+});
+
+test("bars attach a mixed checkpoint to its own runtime and stream once", () => {
+  const result = { prefill: 10, decode: 20, memory: 30 };
+  const first = "ExampleOrg/Model";
+  const last = "ExampleTeam/Model-v2";
+  const model = {
+    id: "bar-test", name: "Bar test", checkpoint: "Legacy SafeTensors",
+    seriesFormat: { vf: "SafeTensors", vf_gguf: "GGUF" },
+    seriesCheckpoint: { vf_gguf: "Legacy GGUF" },
+    runs: {
+      1: { vf: { ...result, checkpoint: first }, vf_gguf: result, omlx: result },
+      4: { vf: { ...result, checkpoint: last }, vf_gguf: { aborted: true }, omlx: result },
+    },
+  };
+  const panel = render(components.ModelPanel, { model, hw: machine, primary: true });
+  assert.ok(panel.includes(`<span class="panel-ckpt"><span>${seriesLabel(model, "vf_gguf")}</span> <span>Legacy GGUF</span></span>`));
+  assert.deepEqual([...panel.matchAll(/class="bar-name">([^<]+)<span class="bar-ckpt">([^<]+)/g)].map(([, label, checkpoint]) => [label, checkpoint]), [
+    [seriesLabel(model, "vf"), first], [seriesLabel(model, "vf"), last],
+  ]);
 });
 
 test("benchmark definitions fold under three visible lines of benchmark metadata", () => {

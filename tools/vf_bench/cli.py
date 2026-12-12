@@ -18,12 +18,13 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
 from tools.vf_bench import host, measure
-from tools.vf_bench.receipt import Content, PUBLIC_ID, Receipt, digest
+from tools.vf_bench.receipt import Content, PUBLIC_ID, Receipt, check_public, digest
 from tools.vf_bench.release import fetch_release, owned_directory, sha256_model_file, validate_release
 
 
 MACHINES = ("auto", "m5-ultra", "m5-max", "m5-pro")
 SERIES = ("vf", "vf_gguf", "vf_bf16")
+HF_REPO_ID = re.compile(r"\w(?:[\w.-]*\w)?/\w(?:[\w.-]*\w)?", re.ASCII)
 RELEASE_SCOPE = ("machine", "model", "series")
 LOAD_SETTLE_S = 90
 LOCAL_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError, tarfile.TarError)
@@ -222,14 +223,21 @@ def run(args):
         raise ValueError("--sync-docs and --allow-partial-ingest require --ingest-repo")
 
     catalog = catalog_at(args.repo)
-    if args.dry_run and args.machine != "auto":
-        machine = next(item for item in catalog["machines"] if item["id"] == args.machine)
-        hardware = None
-    else:
+    hardware = None
+    if args.machine == "auto":
         machine, hardware = host.detect_machine(catalog, args.machine)
+    else:
+        machine = next((item for item in catalog["machines"] if item["id"] == args.machine), None)
+        if machine is None:
+            raise ValueError("Machine is absent from the benchmark catalog")
     panel = next((item for item in machine["panels"] if item["id"] == args.model), None)
     if panel is None or not PUBLIC_ID.fullmatch(args.model):
         raise ValueError("Model is absent from the selected machine catalog")
+    if args.checkpoint is not None:
+        approved = panel.get("publicCheckpoints", {})
+        names = approved.get(args.series) if isinstance(approved, dict) else None
+        if not isinstance(names, list) or args.checkpoint not in names:
+            raise ValueError("--checkpoint is not approved for the selected model and series")
     image = panel["modality"] == "image"
     profile = measure.IMAGES.get(panel["id"]) if image else None
     if image and profile is None:
@@ -248,6 +256,8 @@ def run(args):
               "cells": [cell.name for cell in selected], "abortGiB": machine["abortGiB"]})
         return 0
 
+    if hardware is None:
+        _, hardware = host.detect_machine(catalog, args.machine)
     input_token_ranges = None if image else measure.text_token_ranges(catalog, panel, args.series, plan)
     work = args.repo.resolve() / "target" / "vf-bench"
     out = args.out or work / f"receipt-{machine['id']}-{args.model}-{args.series}-{args.release}.json"
@@ -284,6 +294,8 @@ def run(args):
                 "releaseTag": args.release, "tarballSha256": package.tarball_sha256,
                 "binarySha256": package.binary_sha256,
             }
+            if args.checkpoint is not None:
+                identity["checkpoint"] = args.checkpoint
             image_config = None
             if profile:
                 image_config = {
@@ -340,6 +352,16 @@ def token_limit(value):
     return tokens
 
 
+def checkpoint_name(value):
+    if not all(HF_REPO_ID.fullmatch(repo) for repo in value.split(" + ")):
+        raise argparse.ArgumentTypeError("Use full owner/repo names joined by ' + '")
+    try:
+        check_public(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+    return value
+
+
 def arguments(argv):
     parser = argparse.ArgumentParser(prog="tools/bench", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -360,6 +382,9 @@ def arguments(argv):
     run_parser = commands.choices["run"]
     run_parser.add_argument("--model", required=True)
     run_parser.add_argument("--series", choices=SERIES, default="vf")
+    run_parser.add_argument(
+        "--checkpoint", type=checkpoint_name, help="Approved public Hugging Face weight source for this run",
+    )
     run_parser.add_argument("--release")
     run_parser.add_argument("--expected-tar-sha256", type=str.lower)
     run_parser.add_argument("--release-cache", type=Path, help="Cache directory printed by fetch-release")

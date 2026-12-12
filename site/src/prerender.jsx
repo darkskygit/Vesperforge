@@ -3,8 +3,8 @@ import { App } from "./App.jsx";
 import { NotFound } from "./components/NotFound.jsx";
 import { ogReadouts } from "./data/preview.js";
 
-export { Benchmarks, BenchNote } from "./components/Benchmarks.jsx";
-export { FullTable } from "./components/FullTable.jsx";
+export { Benchmarks, BenchNote, ModelPanel } from "./components/Benchmarks.jsx";
+export { FullTable, ResultRows } from "./components/FullTable.jsx";
 export { ScalePanel, ScalingChart } from "./components/ScalingChart.jsx";
 export { ScalingReadout } from "./components/ScalingReadout.jsx";
 export { LeadTag } from "./components/Bar.jsx";

@@ -1,7 +1,7 @@
 import { memo, useState } from "react";
 import { engines, machines } from "../data/index.js";
 import { num } from "../format.js";
-import { abortLabel, isSelf, modelVersionSpan, seriesCheckpoint, seriesLabel, timeoutText } from "../scaling.js";
+import { abortLabel, chartStreams, checkpointDisplay, isSelf, modelVersionSpan, pointCheckpoint, seriesLabel, timeoutText } from "../scaling.js";
 import { Bar, LeadTag } from "./Bar.jsx";
 import { ChoiceButton } from "./ChoiceButton.jsx";
 import { ScalePanel } from "./ScalingChart.jsx";
@@ -29,7 +29,7 @@ function metricsFor(model, hw) {
 
 const stopped = (reading) => reading.aborted || reading.stalled || reading.timeout;
 
-function BarRow({ model, id, metric, hw, max, reading }) {
+function BarRow({ model, id, metric, hw, max, reading, checkpoint }) {
   const memory = metric.key === "memory";
   const halted = stopped(reading);
   let value = reading[metric.key];
@@ -44,14 +44,14 @@ function BarRow({ model, id, metric, hw, max, reading }) {
   const rowClass = halted ? "bar-row is-stopped" : (isSelf(id) ? "bar-row is-self" : "bar-row");
   return (
     <div className={rowClass}>
-      <span className="bar-name">{seriesLabel(model, id)}</span>
+      <span className="bar-name">{seriesLabel(model, id)}{checkpoint && <span className="bar-ckpt">{checkpoint}</span>}</span>
       <Bar value={value} max={max} stopped={Boolean(halted && value != null)} />
       <span className="bar-value">{label}</span>
     </div>
   );
 }
 
-function Metric({ model, metric, hw }) {
+function Metric({ model, metric, hw, checkpointSeries }) {
   const run = model.runs[metric.streams];
   const entries = Object.entries(run);
   const values = entries.map(([, p]) => p.aborted || (stopped(p) && metric.key !== "memory") ? null : p[metric.key]);
@@ -70,20 +70,25 @@ function Metric({ model, metric, hw }) {
         {value != null && comparisons.length > 0 && <LeadTag value={value} rival={best} lowerWins={metric.lowerWins} />}
         {value != null && !finished.length && rivals.length > 0 && <span className="lead-tag">Others stopped</span>}
       </figcaption>
-      <div className="bars">{entries.map(([id, reading]) => <BarRow key={id} model={model} id={id} metric={metric} hw={hw} max={max} reading={reading} />)}</div>
+      <div className="bars">{entries.map(([id, reading]) => (
+        <BarRow key={id} model={model} id={id} metric={metric} hw={hw} max={max} reading={reading}
+          checkpoint={checkpointSeries?.has(id) ? pointCheckpoint(model, id, reading) : undefined} />
+      ))}</div>
       {notes.length > 0 && <span className="metric-scale">{notes.join(". ")}</span>}
     </figure>
   );
 }
 
-function BarMetrics({ model, hw }) {
+function BarMetrics({ model, hw, checkpointSeries }) {
+  const metrics = metricsFor(model, hw).filter(({ streams }) => model.runs[streams]);
   const hitMemoryGuard = Object.values(model.runs).some((run) => Object.values(run).some((result) =>
     result.aborted && !abortLabel(result)));
   return (
     <>
       <div className="metrics">
-        {metricsFor(model, hw).filter(({ streams }) => model.runs[streams]).map((metric) => (
-          <Metric key={`${metric.key}-${metric.streams}`} model={model} metric={metric} hw={hw} />
+        {metrics.map((metric) => (
+          <Metric key={`${metric.key}-${metric.streams}`} model={model} metric={metric} hw={hw}
+            checkpointSeries={metric.key === metrics[0].key ? checkpointSeries : undefined} />
         ))}
       </div>
       {model.note && <p className="panel-note">{model.note}</p>}
@@ -92,10 +97,9 @@ function BarMetrics({ model, hw }) {
   );
 }
 
-const ModelPanel = memo(function ModelPanel({ model, hw, primary, hidden }) {
+export const ModelPanel = memo(function ModelPanel({ model, hw, primary, hidden }) {
   const version = modelVersionSpan(model);
-  const ids = new Set(Object.values(model.runs).flatMap(Object.keys));
-  const checkpoints = new Set([...ids].filter(isSelf).map((id) => seriesCheckpoint(model, id)));
+  const { labels, mixed, showSeries } = checkpointDisplay(model);
   return (
     <div className="bench-panel" role="tabpanel" id={domId(hw, model, "panel", primary)}
       aria-labelledby={domId(hw, model, "tab", primary)} tabIndex={0} hidden={hidden}>
@@ -103,11 +107,19 @@ const ModelPanel = memo(function ModelPanel({ model, hw, primary, hidden }) {
         <div className="panel-head-main">
           <h3 className="panel-title">{model.name}</h3>
           {version && <span className="panel-ver">{`Vesperforge ${version}`}</span>}
-          {[...checkpoints].map((checkpoint) => <span key={checkpoint} className="panel-ckpt">{checkpoint}</span>)}
+          {[...labels].map(([checkpoint, ids]) => (
+            <span key={checkpoint} className="panel-ckpt">
+              {showSeries
+                ? <><span>{ids.map((id) => seriesLabel(model, id)).join(", ")}</span>{" "}<span>{checkpoint}</span></>
+                : checkpoint}
+            </span>
+          ))}
         </div>
         <p className="panel-ctx">{model.contextNote}</p>
       </div>
-      {model.scaling ? <ScalePanel model={model} hw={hw} /> : <BarMetrics model={model} hw={hw} />}
+      {chartStreams(model.scaling).length > 0
+        ? <ScalePanel model={model} hw={hw} checkpointSeries={mixed} />
+        : <BarMetrics model={model} hw={hw} checkpointSeries={mixed} />}
     </div>
   );
 });

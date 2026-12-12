@@ -71,6 +71,7 @@
             },
             "status": "ok",
             "engineVersion": "0.0.35",
+            "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
               "source": "measured",
               "releaseTag": "v0.0.35",

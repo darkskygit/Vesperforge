@@ -293,6 +293,22 @@
           "type": "string",
           "minLength": 1
         },
+        "publicCheckpoints": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/$defs/publicCheckpoint"
+            }
+          }
+        },
         "seriesCheckpoint": {
           "type": "object",
           "propertyNames": {
@@ -880,6 +896,10 @@
         }
       ]
     },
+    "publicCheckpoint": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?/[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?(?: \\+ [A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?/[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?)*$"
+    },
     "cell": {
       "oneOf": [
         {
@@ -900,6 +920,9 @@
             "status": {
               "const": "ok"
             },
+            "checkpoint": {
+              "$ref": "#/$defs/publicCheckpoint"
+            },
             "metrics": {}
           },
           "required": [
@@ -909,6 +932,21 @@
             "metrics"
           ],
           "additionalProperties": false,
+          "dependentSchemas": {
+            "checkpoint": {
+              "type": "object",
+              "properties": {
+                "provenance": {
+                  "type": "object",
+                  "properties": {
+                    "source": {
+                      "const": "measured"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "oneOf": [
             {
               "type": "object",
@@ -1081,6 +1119,9 @@
         "releaseTag": {
           "type": "string",
           "pattern": "^v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/publicCheckpoint"
         },
         "tarballSha256": {
           "type": "string",
