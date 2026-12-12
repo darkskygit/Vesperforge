@@ -15,6 +15,7 @@
 #include <sys/sysctl.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -286,6 +287,22 @@ void test_memory_watermark_200k() {
     std::cout << "[PASS] test_memory_watermark_200k\n";
 }
 
+void check_state_bits(const std::vector<Array>& actual, const std::vector<Array>& expected,
+                      const std::string& name) {
+    constexpr std::array planes{"output", "max", "mass"};
+    check(actual.size() == planes.size() && expected.size() == planes.size(), name + " state size");
+    mx::eval(actual);
+    mx::eval(expected);
+    for (size_t i = 0; i < planes.size(); ++i) {
+        const auto& a = actual[i];
+        const auto& b = expected[i];
+        check(a.shape() == b.shape() && a.dtype() == mx::float32 && b.dtype() == mx::float32 &&
+                  a.flags().row_contiguous && b.flags().row_contiguous &&
+                  std::memcmp(a.data<float>(), b.data<float>(), a.nbytes()) == 0,
+              name + " " + planes[i] + " bits differ");
+    }
+}
+
 void test_v_tail_nan_regression() {
     constexpr int nope_dim = 128;
     constexpr int rope_dim = 64;
@@ -327,6 +344,12 @@ void test_v_tail_nan_regression() {
             auto res = vf::bailing::mla_prefill_detail::flash_mla_page_step(
                 q_nope_h, q_pe_h, kv_buf, kp_buf, z_o, z_m, z_l,
                 num_heads, seq_q, step, 0, 0, scale, 1);
+            if (mx::metal::is_nax_available()) {
+                const auto clean = vf::bailing::mla_prefill_detail::flash_mla_page_step(
+                    q_nope_h, q_pe_h, kv_valid, kp_valid, z_o, z_m, z_l,
+                    num_heads, seq_q, step, 0, 0, scale, 1);
+                check_state_bits(res, clean, "poisoned tail K=" + std::to_string(step));
+            }
             Array out_o = res[0];
             Array out_l = mx::maximum(mx::expand_dims(res[2], -1), Array(1e-30f, mx::float32));
             Array actual = mx::astype(out_o / out_l, mx::bfloat16);
@@ -414,6 +437,74 @@ void test_v_tail_nan_regression() {
         }
     }
     std::cout << "[PASS] test_v_tail_nan_regression\n";
+}
+
+void test_nax_prefill_nonfinite_and_page_chain() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "[SKIP] test_nax_prefill_nonfinite_and_page_chain requires NAX\n";
+        return;
+    }
+    constexpr int q_rows = 64;
+    constexpr int nope = 128;
+    constexpr int rope = 64;
+    constexpr int value = 128;
+    constexpr int page_rows = 64;
+    constexpr int start_pos = 127;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const auto qn = mx::contiguous(mx::full({1, q_rows, nope}, 1.0f, mx::bfloat16));
+    const auto qp = mx::contiguous(mx::zeros({1, q_rows, rope}, mx::bfloat16));
+    const auto kv = [](int rows, float v) {
+        return mx::contiguous(mx::concatenate({
+            mx::zeros({1, rows, nope}, mx::bfloat16), mx::full({1, rows, value}, v, mx::bfloat16),
+        }, -1));
+    };
+    const auto state = [](float sum, float mass) {
+        return std::vector<Array>{
+            mx::contiguous(mx::full({1, q_rows, value}, sum, mx::float32)),
+            mx::contiguous(mx::zeros({1, q_rows}, mx::float32)),
+            mx::contiguous(mx::full({1, q_rows}, mass, mx::float32)),
+        };
+    };
+    const auto step = [&](const Array& q, const Array& kv_rows, const std::vector<Array>& prior,
+                          int offset) {
+        const int rows = kv_rows.shape(1);
+        const auto kp = mx::contiguous(mx::zeros({rows, rope}, mx::bfloat16));
+        return mla_prefill_detail::flash_mla_page_step(
+            q, qp, kv_rows, kp, prior[0], prior[1], prior[2], 1, q_rows, rows, offset,
+            start_pos, 1.0f, offset == 0 ? 1 : 0);
+    };
+
+    // Zero scores make the online max, mass and weighted sum exact at every page.
+    const auto first = step(qn, kv(page_rows, 1.0f), state(0, 0), 0);
+    const auto second = step(qn, kv(33, 2.0f), first, page_rows);
+    const auto third = step(qn, kv(31, -1.0f), second, page_rows + 33);
+    check_state_bits(first, state(64, 64), "first page");
+    check_state_bits(second, state(130, 97), "K33 page");
+    check_state_bits(third, state(99, 128), "K31 page");
+
+    const auto clean = kv(page_rows, 2.0f);
+    const auto q_nan = mx::slice_update(qn, mx::full({1, 1, 1}, nan, mx::bfloat16),
+                                       {0, 0, 0}, {1, 1, 1});
+    auto expected_q = state(192, 128);
+    expected_q[0] = mx::slice_update(expected_q[0], mx::full({1, 1, value}, 64.0f, mx::float32),
+                                    {0, 0, 0}, {1, 1, value});
+    expected_q[2] = mx::slice_update(expected_q[2], mx::full({1, 1}, 64.0f, mx::float32),
+                                    {0, 0}, {1, 1});
+    check_state_bits(step(q_nan, clean, first, page_rows), expected_q, "Q NaN preserves prior row");
+
+    const auto k_nan = mx::slice_update(clean, mx::full({1, 1, 1}, nan, mx::bfloat16),
+                                       {0, 0, 0}, {1, 1, 1});
+    check_state_bits(step(qn, k_nan, first, page_rows), state(190, 127), "K NaN drops one score");
+
+    const std::array signed_inf{inf, -inf};
+    const Array v_inf = mx::slice_update(clean, mx::astype(
+        Array(signed_inf.data(), {1, 1, 2}, mx::float32), mx::bfloat16), {0, 0, nope}, {1, 1, nope + 2});
+    auto expected_v = state(192, 128);
+    expected_v[0] = mx::slice_update(expected_v[0], mx::broadcast_to(
+        Array(signed_inf.data(), {1, 1, 2}, mx::float32), {1, q_rows, 2}), {0, 0, 0}, {1, q_rows, 2});
+    check_state_bits(step(qn, v_inf, first, page_rows), expected_v, "signed V infinity");
+    std::cout << "[PASS] test_nax_prefill_nonfinite_and_page_chain (max_ulp=0)\n";
 }
 
 void run_ab_benchmark(int max_old_pages, int seq_q, const std::vector<int>& page_counts) {
@@ -563,6 +654,7 @@ int main(int argc, char** argv) {
         test_supported_predicate();
         test_parity_matrix();
         test_v_tail_nan_regression();
+        test_nax_prefill_nonfinite_and_page_chain();
         test_memory_watermark_200k();
     } else if (bench_seq_q > 0) {
         run_ab_benchmark(max_old_pages, bench_seq_q, {2, 16, 50});

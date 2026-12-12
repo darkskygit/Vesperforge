@@ -121,8 +121,6 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
     const device bfloat* kv_head =
         kv_exp + size_t(head) * size_t(sub_rows) * KV_STRIDE;
 
-    DevBf qn_dev((device bfloat*)qn_ptr, Extents(D_NOPE, max(q_valid, 1)), Strides{1, D_NOPE});
-    DevBf qp_dev((device bfloat*)qp_ptr, Extents(D_ROPE, max(q_valid, 1)), Strides{1, D_ROPE});
     DevBf kv_proto((device bfloat*)kv_head, Extents(KV_STRIDE, max(sub_rows, 1)), Strides{1, KV_STRIDE});
 
     using VSlice = decltype(kv_proto.template slice<64, BK>(0, 0));
@@ -177,9 +175,6 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
     const int q_pos0 = start_pos + q_sg + r0;
     const int q_pos1 = start_pos + q_sg + r1;
 
-    struct FullTile {};
-    struct TailTile {};
-
     for (int k_off = 0; k_off < k_limit; k_off += BK) {
         // Keep all 4 simdgroups lockstep on the same 32 KiB KV tile in L1 cache.
         threadgroup_barrier(mem_flags::mem_none);
@@ -188,8 +183,7 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
         const bool sg_work = sg_active && (sub_start + k_off <= sg_q_max_pos);
         const device bfloat* kv_tile_ptr = kv_head + size_t(k_off) * KV_STRIDE;
 
-        auto run_tile = [&](auto& cur_qk, auto& cur_pv, auto& cur_p, auto full_tag) {
-            constexpr bool ALLOW_FULL = metal::is_same_v<decltype(full_tag), FullTile>;
+        auto run_tile = [&](auto& cur_qk, auto& cur_pv, auto& cur_p) {
             if (sg_work) {
                 const device bfloat* kp_tile_ptr = k_pe + size_t(k_off) * D_ROPE;
 
@@ -200,69 +194,32 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
                     s_acc[i] = 0.0f;
                 }
 
-                auto run_qk_dynamic = [&]() {
-                    DevBf kn_lo((device bfloat*)kv_tile_ptr, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
-                    DevBf kn_hi((device bfloat*)kv_tile_ptr + 64, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
-                    DevBf kp_sl((device bfloat*)kp_tile_ptr, Extents(64, k_tile_valid), Strides{1, D_ROPE});
-                    DevBf qn_lo((device bfloat*)qn_ptr, Extents(64, q_valid), Strides{1, D_NOPE});
-                    DevBf qn_hi((device bfloat*)qn_ptr + 64, Extents(64, q_valid), Strides{1, D_NOPE});
-                    DevBf qp_sl((device bfloat*)qp_ptr, Extents(64, q_valid), Strides{1, D_ROPE});
-                    cur_qk.run(qn_lo, kn_lo, s_acc);
-                    cur_qk.run(qn_hi, kn_hi, s_acc);
-                    cur_qk.run(qp_sl, kp_sl, s_acc);
-                };
-
-                if constexpr (ALLOW_FULL) {
-                    if (q_valid == 16 && k_tile_valid == BK) {
-                        DevBf kv_t((device bfloat*)kv_tile_ptr, Extents(KV_STRIDE, BK), Strides{1, KV_STRIDE});
-                        DevBf kp_t((device bfloat*)kp_tile_ptr, Extents(D_ROPE, BK), Strides{1, D_ROPE});
-                        auto qn0 = qn_dev.template slice<64, 16>(0, 0);
-                        auto qn1 = qn_dev.template slice<64, 16>(64, 0);
-                        auto qp0 = qp_dev.template slice<64, 16>(0, 0);
-                        auto kn0 = kv_t.template slice<64, BK>(0, 0);
-                        auto kn1 = kv_t.template slice<64, BK>(64, 0);
-                        auto kp0 = kp_t.template slice<64, BK>(0, 0);
-                        cur_qk.run(qn0, kn0, s_acc);
-                        cur_qk.run(qn1, kn1, s_acc);
-                        cur_qk.run(qp0, kp0, s_acc);
-                    } else {
-                        run_qk_dynamic();
-                    }
-                } else {
-                    run_qk_dynamic();
-                }
+                DevBf kn_lo((device bfloat*)kv_tile_ptr, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
+                DevBf kn_hi((device bfloat*)kv_tile_ptr + 64, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
+                DevBf kp_sl((device bfloat*)kp_tile_ptr, Extents(64, k_tile_valid), Strides{1, D_ROPE});
+                DevBf qn_lo((device bfloat*)qn_ptr, Extents(64, q_valid), Strides{1, D_NOPE});
+                DevBf qn_hi((device bfloat*)qn_ptr + 64, Extents(64, q_valid), Strides{1, D_NOPE});
+                DevBf qp_sl((device bfloat*)qp_ptr, Extents(64, q_valid), Strides{1, D_ROPE});
+                cur_qk.run(qn_lo, kn_lo, s_acc);
+                cur_qk.run(qn_hi, kn_hi, s_acc);
+                cur_qk.run(qp_sl, kp_sl, s_acc);
 
                 // Register-level FP32 online softmax directly from s_acc into cur_p.
                 float m_tile[2] = {-INFINITY, -INFINITY};
-                const bool full_unmasked =
-                    ALLOW_FULL && (q_valid == 16) && (k_tile_valid == BK) &&
-                    (sub_start + k_off + BK - 1 <= start_pos + q_sg);
-
-                if (full_unmasked) {
-                    #pragma clang loop unroll(full)
-                    for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                        const auto idx = s_acc.get_multidimensional_index(i);
-                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                        const float val = s_acc[i] * scale_log2;
-                        s_acc[i] = val;
-                        m_tile[slot] = max(m_tile[slot], val);
-                    }
-                } else {
-                    #pragma clang loop unroll(full)
-                    for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                        const auto idx = s_acc.get_multidimensional_index(i);
-                        const int r = int(idx[1]);
-                        const int c = int(idx[0]);
-                        const int slot = (r >= 8) ? 1 : 0;
-                        const bool rv = (slot == 0) ? valid0 : valid1;
-                        const int q_pos = (slot == 0) ? q_pos0 : q_pos1;
-                        const int k_global = sub_start + k_off + c;
-                        const float val = (rv && c < k_tile_valid && k_global <= q_pos)
-                            ? (s_acc[i] * scale_log2)
-                            : -INFINITY;
-                        s_acc[i] = val;
-                        m_tile[slot] = max(m_tile[slot], val);
-                    }
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+                    const auto idx = s_acc.get_multidimensional_index(i);
+                    const int r = int(idx[1]);
+                    const int c = int(idx[0]);
+                    const int slot = (r >= 8) ? 1 : 0;
+                    const bool rv = (slot == 0) ? valid0 : valid1;
+                    const int q_pos = (slot == 0) ? q_pos0 : q_pos1;
+                    const int k_global = sub_start + k_off + c;
+                    const float val = (rv && c < k_tile_valid && k_global <= q_pos)
+                        ? (s_acc[i] * scale_log2)
+                        : -INFINITY;
+                    s_acc[i] = val;
+                    m_tile[slot] = max(m_tile[slot], val);
                 }
 
                 float safe_m[2];
@@ -283,25 +240,14 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
                 }
 
                 float l_tile[2] = {0.0f, 0.0f};
-                if (full_unmasked) {
-                    #pragma clang loop unroll(full)
-                    for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                        const auto idx = s_acc.get_multidimensional_index(i);
-                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                        const float p = fast::exp2(s_acc[i] - safe_m[slot]);
-                        l_tile[slot] += p;
-                        cur_p[i] = bfloat(p);
-                    }
-                } else {
-                    #pragma clang loop unroll(full)
-                    for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                        const auto idx = s_acc.get_multidimensional_index(i);
-                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                        const float val = s_acc[i];
-                        const float p = isfinite(val) ? fast::exp2(val - safe_m[slot]) : 0.0f;
-                        l_tile[slot] += p;
-                        cur_p[i] = bfloat(p);
-                    }
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+                    const auto idx = s_acc.get_multidimensional_index(i);
+                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                    const float val = s_acc[i];
+                    const float p = isfinite(val) ? fast::exp2(val - safe_m[slot]) : 0.0f;
+                    l_tile[slot] += p;
+                    cur_p[i] = bfloat(p);
                 }
 
                 #pragma clang loop unroll(full)
@@ -326,32 +272,17 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
             threadgroup_barrier(mem_flags::mem_none);
 
             if (sg_work) {
-                auto run_pv_dynamic = [&]() {
-                    DevBf v0((device bfloat*)kv_tile_ptr + D_NOPE, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
-                    DevBf v1((device bfloat*)kv_tile_ptr + D_NOPE + 64, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
-                    cur_pv.run(cur_p, v0, o0);
-                    cur_pv.run(cur_p, v1, o1);
-                };
-                if constexpr (ALLOW_FULL) {
-                    if (k_tile_valid == BK) {
-                        DevBf kv_t((device bfloat*)kv_tile_ptr, Extents(KV_STRIDE, BK), Strides{1, KV_STRIDE});
-                        auto v0 = kv_t.template slice<64, BK>(D_NOPE, 0);
-                        auto v1 = kv_t.template slice<64, BK>(D_NOPE + 64, 0);
-                        cur_pv.run(cur_p, v0, o0);
-                        cur_pv.run(cur_p, v1, o1);
-                    } else {
-                        run_pv_dynamic();
-                    }
-                } else {
-                    run_pv_dynamic();
-                }
+                DevBf v0((device bfloat*)kv_tile_ptr + D_NOPE, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
+                DevBf v1((device bfloat*)kv_tile_ptr + D_NOPE + 64, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
+                cur_pv.run(cur_p, v0, o0);
+                cur_pv.run(cur_p, v1, o1);
             }
         };
 
         if (k_tile_valid <= 32) {
-            run_tile(qk32_op, pv32_op, p32_reg, TailTile{});
+            run_tile(qk32_op, pv32_op, p32_reg);
         } else {
-            run_tile(qk_op, pv_op, p_reg, FullTile{});
+            run_tile(qk_op, pv_op, p_reg);
         }
     }
 
