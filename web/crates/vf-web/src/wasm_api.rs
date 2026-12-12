@@ -4,7 +4,7 @@ use vf_harness_proto::events::{ActionResponse, Envelope, ServerEventEnvelope};
 use wasm_bindgen::prelude::*;
 
 use crate::app::{UiEvent, VfWebApp};
-use crate::state::{PathSnapshot, SessionSnapshot};
+use crate::state::{ClientIntent, PathSnapshot, SessionSnapshot};
 
 /// Wasm-exported client facade bridging browser events and Canvas/DOM rendering.
 #[wasm_bindgen]
@@ -99,7 +99,7 @@ impl WasmClient {
         let event: UiEvent = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid ui event: {err}")))?;
         let intents = self.app.dispatch_ui_event(event);
-        serde_json::to_string(&intents)
+        serde_json::to_string(&self.project_intents(&intents)?)
             .map_err(|err| JsValue::from_str(&format!("serialize intents: {err}")))
     }
 
@@ -126,7 +126,7 @@ impl WasmClient {
         );
         serde_json::to_string(&serde_json::json!({
             "handled": handled,
-            "intents": intents,
+            "intents": self.project_intents(&intents)?,
         }))
         .map_err(|err| JsValue::from_str(&format!("serialize shortcut result: {err}")))
     }
@@ -237,11 +237,6 @@ impl WasmClient {
         self.app.composer_has_slash_matches()
     }
 
-    /// View revision as a JS number so `JSON.stringify` writes an integer.
-    pub fn view_revision(&self) -> f64 {
-        self.app.state.view_revision as f64
-    }
-
     /// Local wall clock in ms (UTC plus the browser time zone offset) and that offset.
     pub fn set_local_clock_ms(&mut self, local_ms: f64, offset_ms: f64) {
         let clamp = |v: f64| if v.is_finite() { v } else { 0.0 };
@@ -326,6 +321,19 @@ impl WasmClient {
             "safe_mode": self.app.state.safe_mode,
         });
         val.to_string()
+    }
+}
+
+impl WasmClient {
+    fn project_intents(&mut self, intents: &[ClientIntent]) -> Result<Vec<Value>, JsValue> {
+        intents
+            .iter()
+            .map(|intent| {
+                intent
+                    .project(&mut self.app.state)
+                    .map_err(|err| JsValue::from_str(&format!("project intent: {err}")))
+            })
+            .collect()
     }
 }
 

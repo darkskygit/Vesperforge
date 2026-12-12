@@ -297,8 +297,10 @@ The browser renders `ViewSpec` with the shared bounded expression evaluator. Loc
 as a collapsed card or typed filter stay in browser memory.
 The validator limits a view to 16 levels and 2,000 nodes and checks primitive placement by slot.
 The stage layout refers to the host transcript, composer and tree navigation by handle. Host
-actions carry a view revision and operation ID, and reject a stale revision as `stale_view`.
-Non-host actions return `unsupported`.
+actions use a fixed set of names and carry the exact branch address, view revision and
+operation ID. The Web client builds the full command before sending it to `POST /v1/commands`.
+The kernel checks for a prior receipt before it rejects a stale revision as `stale_view`.
+Other instances keep open action IDs and currently return `unsupported`.
 
 ## 6. Hooks, Tool Execution and Drivers
 

@@ -24,7 +24,6 @@ let reconnectSeconds = 1;
 let scheduledWidthCorrection = null;
 let imeComposing = false;
 let securityDialogOpen = false;
-let fallbackOpCounter = 1;
 const MAX_IFRAME_QUEUE = 64;
 const surfaceFrames = new Map();
 const measuredKeys = new Set();
@@ -54,12 +53,6 @@ console.assert(jsonBody({ rev: 7n, nested: [1n] }) === '{"rev":7,"nested":[1]}',
 function localClock() {
   const offsetMs = -new Date().getTimezoneOffset() * 60000;
   return { localMs: Date.now() + offsetMs, offsetMs };
-}
-
-function nextFallbackOpId() {
-  const id = fallbackOpCounter;
-  fallbackOpCounter += 1;
-  return `op-${instanceOpPrefix}-host-${id}`;
 }
 
 function recoveryUrl(session, branch) {
@@ -435,8 +428,9 @@ async function dispatchAndExecute(uiEvent) {
     return;
   }
   scheduleRender();
+  const generation = addressGeneration;
   for (const intent of intents) {
-    await executeIntent(intent);
+    await executeIntent(intent, generation);
   }
 }
 
@@ -575,10 +569,9 @@ async function loadBranchSnapshot(sessionUid, branchId) {
   return false;
 }
 
-async function executeIntent(intent) {
+async function executeIntent(intent, intentGeneration = addressGeneration) {
   const activeSid = client ? client.active_session_uid() : "";
   const activeBid = client ? client.active_branch_id() : "main";
-  const viewRev = client ? Number(client.view_revision()) : 1;
 
   switch (intent.kind) {
     case "focus_composer":
@@ -688,28 +681,25 @@ async function executeIntent(intent) {
         expected_rev: intent.expected_rev || 0,
       });
       break;
-    case "adopt_receipt":
-    case "run_tool_here":
-    case "mark_tool_skipped":
-    case "resolve_unknown_exec":
-    case "retry_plugin":
-    case "toggle_plugin_disabled":
-    case "trust_plugin":
-    case "cancel_plugin_trust":
-    case "reload_plugin":
-    case "sandbox_allow_once":
-    case "sandbox_keep_denied":
-      if (activeSid || intent.kind.includes("plugin")) {
-        await sendCommand({
-          type: "action",
-          addr: { session: intent.session_uid || activeSid || "", branch: intent.branch_id || activeBid || "main" },
-          op: intent.kind === "cancel_plugin_trust" ? nextFallbackOpId() : intent.op_id || nextFallbackOpId(),
-          instance: "host",
-          view_revision: viewRev,
-          action_id: intent.kind,
-          input: intent,
-        });
+    case "host_command": {
+      const command = intent.command;
+      if (command?.type !== "action" || command.instance !== "host"
+          || typeof command.action_id !== "string" || typeof command.op !== "string"
+          || !Number.isSafeInteger(command.view_revision) || command.view_revision < 1) {
+        break;
       }
+      if (intentGeneration !== addressGeneration || addressLoad || !activeSid
+          || command.addr?.session !== activeSid || command.addr?.branch !== activeBid) {
+        client.set_connection_error("This action belongs to an earlier view. Refresh and try again.");
+        scheduleRender();
+        break;
+      }
+      await sendCommand(command);
+      break;
+    }
+    case "stale_host_view":
+      client.set_connection_error("This action needs a current view. Refresh and try again.");
+      scheduleRender();
       break;
     case "set_stage_layout":
       await sendSettledCommand(
@@ -801,6 +791,7 @@ async function executeIntent(intent) {
       }
       break;
     case "dispatch_action":
+      if (intent.instance === "host") break;
       await sendCommand({
         type: "action",
         addr: { session: activeSid, branch: activeBid },
@@ -946,8 +937,9 @@ async function dispatchShortcutEvent(ev, modPrimary) {
     if (res.handled) {
       ev.preventDefault();
       scheduleRender();
+      const generation = addressGeneration;
       for (const intent of res.intents || []) {
-        await executeIntent(intent);
+        await executeIntent(intent, generation);
       }
       return true;
     }

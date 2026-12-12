@@ -354,13 +354,12 @@ impl SessionKernel {
     pub(super) fn settle_sandbox(
         &self,
         addr: &SessionAddr,
-        action: &str,
+        allow: bool,
         input: &Value,
     ) -> Result<Ack, KernelError> {
         let call = input["call_node_id"]
             .as_i64()
             .ok_or_else(|| KernelError::Invalid("missing call_node_id".to_owned()))?;
-        let allow = action == "sandbox_allow_once";
         let mut offers = lock(&self.inner.sandbox_offers);
         let offer = offers
             .get(&call)

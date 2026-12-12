@@ -28,6 +28,7 @@ toml = "0.9"
 uuid = { version = "1", features = ["v4", "v7"] }
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3"
 
 [[bin]]

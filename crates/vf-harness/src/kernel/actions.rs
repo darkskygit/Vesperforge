@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use vf_harness_proto::events::{Envelope, ServerEvent};
+use vf_harness_proto::events::{Envelope, HostAction, ServerEvent};
 use vf_harness_proto::ext::{Origin, PluginRunner, SandboxMode};
 use vf_harness_proto::theme::{
     ThemeDiagnosticSummary, ThemeOverrideRequest, project_theme_diagnostics,
@@ -922,23 +922,17 @@ impl SessionKernel {
             "host_action",
             json!({ "addr": addr, "revision": revision, "action": action, "input": input }),
         );
-        let transactional = matches!(
-            action,
-            "toggle_plugin_disabled"
-                | "adopt_receipt"
-                | "run_tool_here"
-                | "mark_tool_skipped"
-                | "resolve_unknown_exec"
-        );
+        let parsed = HostAction::parse(action);
         let (session, ack, envs, retry) = self.write(|tx| {
             let session = tree::session(tx, &addr.session)?;
             if let Some(receipt) = tree::find_op(tx, session.id, &op.0, &fingerprint)? {
                 return Ok((session.id, Some(receipt_ack(&receipt, true)), Vec::new(), None));
             }
             check_revision(tx, session.id, addr, revision)?;
-            if transactional {
-                tree::claim_op(tx, session.id, &op.0, &fingerprint)?;
-                let (ack, mut envs, retry) = if action == "toggle_plugin_disabled" {
+            use HostAction::*;
+            let result = match parsed {
+                Some(TogglePluginDisabled) => {
+                    tree::claim_op(tx, session.id, &op.0, &fingerprint)?;
                     let id = string(input, "plugin_id")?;
                     let disabled = input["disabled"].as_bool().ok_or_else(|| KernelError::Invalid("missing disabled flag".to_owned()))?;
                     let valid = plugin_registrations(tx, session.id, &addr.branch)?.into_iter()
@@ -955,10 +949,16 @@ impl SessionKernel {
                     } else {
                         Vec::new()
                     };
-                    (Ack::default(), events, None)
-                } else {
-                    self.tool_action(tx, addr, session.id, PathBuf::from(session.workspace_root), action, input)?
-                };
+                    Some((Ack::default(), events, None))
+                }
+                Some(tool @ (AdoptReceipt | RunToolHere | MarkToolSkipped | ResolveUnknownExec)) => {
+                    tree::claim_op(tx, session.id, &op.0, &fingerprint)?;
+                    Some(self.tool_action(tx, addr, session.id, PathBuf::from(session.workspace_root), tool, input)?)
+                }
+                Some(SandboxAllowOnce | SandboxKeepDenied | CancelPluginTrust | TrustPlugin | ReloadPlugin | RetryPlugin)
+                | None => None,
+            };
+            if let Some((ack, mut envs, retry)) = result {
                 let receipt = action_receipt(tx, session.id, addr, op, &ack)?;
                 let ack = receipt_ack(&receipt, false);
                 envs.push(receipt);
@@ -973,7 +973,7 @@ impl SessionKernel {
             self.start_tool_retry(addr.clone(), retry);
         }
         if let Some(ack) = ack {
-            if action == "toggle_plugin_disabled"
+            if parsed == Some(HostAction::TogglePluginDisabled)
                 && input["disabled"] == false
                 && let Err(err) = self.refresh_workspace_plugins(addr).await
             {
@@ -982,7 +982,13 @@ impl SessionKernel {
             return Ok(ack);
         }
 
-        let ack = match self.host_action(addr, op, action, input).await {
+        let result = match parsed {
+            Some(action) => self.host_action(addr, op, action, input).await,
+            None => Err(KernelError::Unsupported(format!(
+                "unknown host action {action}"
+            ))),
+        };
+        let ack = match result {
             Ok(ack) => ack,
             Err(err) => {
                 let error = format!("{}: {err}", err.code());
@@ -1010,18 +1016,18 @@ impl SessionKernel {
         Ok(ack)
     }
 
-    pub(super) async fn host_action(
+    async fn host_action(
         &self,
         addr: &SessionAddr,
         op: &OpId,
-        action: &str,
+        action: HostAction,
         input: &Value,
     ) -> Result<Ack, KernelError> {
+        use HostAction::*;
         match action {
-            "sandbox_allow_once" | "sandbox_keep_denied" => {
-                return self.settle_sandbox(addr, action, input);
-            }
-            "cancel_plugin_trust" => {
+            SandboxAllowOnce => return self.settle_sandbox(addr, true, input),
+            SandboxKeepDenied => return self.settle_sandbox(addr, false, input),
+            CancelPluginTrust => {
                 let id = string(input, "plugin_id")?;
                 let hash = string(input, "content_hash")?;
                 let workspace = self.workspace(addr)?.canonicalize()?;
@@ -1035,15 +1041,17 @@ impl SessionKernel {
                 }
                 return Ok(Ack::default());
             }
-            "trust_plugin" | "reload_plugin" | "retry_plugin" => {}
-            _ => {
+            TrustPlugin | ReloadPlugin | RetryPlugin => {}
+            TogglePluginDisabled | AdoptReceipt | RunToolHere | MarkToolSkipped
+            | ResolveUnknownExec => {
                 return Err(KernelError::Unsupported(format!(
-                    "unknown host action {action}"
+                    "invalid asynchronous host action {}",
+                    action.as_str()
                 )));
             }
         }
         let requested_id = string(input, "plugin_id")?;
-        let recovery_path = if action == "reload_plugin" && input["content_hash"] == "" {
+        let recovery_path = if action == ReloadPlugin && input["content_hash"] == "" {
             Some(self.with_db(|conn| {
                 let session = tree::session(conn, &addr.session)?;
                 plugin_registrations(conn, session.id, &addr.branch)?
@@ -1090,7 +1098,7 @@ impl SessionKernel {
         let registry = &self.inner.registry;
         let host = &self.inner.plugin_host;
         let published = registry.plugin_doc(&workspace, id);
-        if action == "retry_plugin" {
+        if action == RetryPlugin {
             let stale = || KernelError::Stale("plugin version is not active".to_owned());
             if published
                 .as_ref()
@@ -1114,7 +1122,7 @@ impl SessionKernel {
             self.report_reload_success(addr, id, &current.content_hash, Some(&current.manifest))?;
             return Ok(Ack::default());
         }
-        let trust = action == "trust_plugin";
+        let trust = action == TrustPlugin;
         let mut candidate = None;
         for path in paths {
             if let Ok(preview) = PluginPreview::read(&workspace, &path)

@@ -1066,3 +1066,121 @@ async fn browser_authentication_uses_a_derived_cookie_for_recovery_and_events() 
         );
     }
 }
+
+#[tokio::test]
+async fn host_command_validation_and_replay_use_the_original_revision_and_input() {
+    let data = tempfile::tempdir().unwrap();
+    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let addr = kernel
+        .open(data.path().to_path_buf(), Default::default())
+        .await
+        .unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let other_addr = kernel
+        .open(other.path().to_path_buf(), Default::default())
+        .await
+        .unwrap();
+    let app = serve_router(router(kernel.clone())).await;
+    let client = reqwest::Client::new();
+    let url = format!("{app}/v1/commands");
+    let rev = kernel.view_revision(&addr).unwrap();
+    let command = |op, instance, action, revision, input| {
+        json!({
+            "type": "action", "addr": addr, "instance": instance, "op": op,
+            "view_revision": revision, "action_id": action, "input": input,
+        })
+    };
+    let submit = |body| post_json(&client, url.clone(), body);
+    let assert_error = |response: reqwest::Response, status: u16, code: &'static str| async move {
+        assert_eq!(response.status(), status);
+        let data: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(data["code"], code);
+    };
+
+    let rejected = command("unknown", "host", "nonexistent", rev, json!({"extra":1}));
+    let failed = submit(rejected.clone()).await;
+    assert_error(failed, 409, "host_action_failed").await;
+    for (action, input, status, code) in [
+        (
+            "mark_tool_skipped",
+            json!({"call_node_id":"text"}),
+            400,
+            "invalid",
+        ),
+        (
+            "sandbox_keep_denied",
+            json!({"call_node_id":10}),
+            409,
+            "host_action_failed",
+        ),
+        (
+            "sandbox_allow_once",
+            json!({"call_node_id":10,"grant":{"adds":[]}}),
+            409,
+            "host_action_failed",
+        ),
+        (
+            "trust_plugin",
+            json!({"plugin_id":"missing","content_hash":"hash"}),
+            409,
+            "host_action_failed",
+        ),
+        (
+            "reload_plugin",
+            json!({"plugin_id":"missing","content_hash":""}),
+            409,
+            "host_action_failed",
+        ),
+    ] {
+        assert_error(
+            submit(command(action, "host", action, rev, input)).await,
+            status,
+            code,
+        )
+        .await;
+    }
+    assert_error(
+        submit(command(
+            "plugin",
+            "sample",
+            "cancel_plugin_trust",
+            rev,
+            json!({}),
+        ))
+        .await,
+        501,
+        "unsupported",
+    )
+    .await;
+
+    let cancel = command(
+        "cancel",
+        "host",
+        "cancel_plugin_trust",
+        rev,
+        json!({"plugin_id":"sample","content_hash":"hash","op_id":"original"}),
+    );
+    assert_eq!(submit(cancel.clone()).await.status(), 200);
+    let mut independent = cancel.clone();
+    independent["addr"] = json!(other_addr);
+    independent["view_revision"] = json!(kernel.view_revision(&other_addr).unwrap());
+    assert_eq!(submit(independent).await.status(), 200);
+    assert!(kernel.view_revision(&addr).unwrap() > rev);
+    assert_eq!(submit(cancel.clone()).await.status(), 200);
+    assert_error(submit(rejected).await, 409, "host_action_failed").await;
+
+    let mut conflict = cancel.clone();
+    conflict["input"]["extra"] = json!("changed");
+    assert_error(submit(conflict).await, 409, "conflict").await;
+    let mut stale = cancel;
+    stale["op"] = json!("new-op");
+    let response = submit(stale).await;
+    assert_eq!(response.status(), 409);
+    let reply: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(reply["status"], "stale_view");
+    assert_eq!(reply["expected_revision"], rev);
+    assert_eq!(
+        reply["current_revision"],
+        kernel.view_revision(&addr).unwrap()
+    );
+}

@@ -647,6 +647,123 @@ pub enum ClientIntent {
     },
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+impl ClientIntent {
+    pub(crate) fn project(&self, state: &mut ClientState) -> serde_json::Result<Value> {
+        use vf_harness_proto::events::{HostAction, KernelCommand};
+        use vf_harness_proto::tree::OpId;
+
+        let (action, target, op) = match self {
+            Self::AdoptReceipt {
+                session_uid,
+                branch_id,
+                op_id,
+                ..
+            } => (
+                HostAction::AdoptReceipt,
+                Some((session_uid, branch_id)),
+                Some(op_id),
+            ),
+            Self::RunToolHere {
+                session_uid,
+                branch_id,
+                op_id,
+                ..
+            } => (
+                HostAction::RunToolHere,
+                Some((session_uid, branch_id)),
+                Some(op_id),
+            ),
+            Self::MarkToolSkipped {
+                session_uid,
+                branch_id,
+                op_id,
+                ..
+            } => (
+                HostAction::MarkToolSkipped,
+                Some((session_uid, branch_id)),
+                Some(op_id),
+            ),
+            Self::ResolveUnknownExec {
+                session_uid,
+                branch_id,
+                op_id,
+                ..
+            } => (
+                HostAction::ResolveUnknownExec,
+                Some((session_uid, branch_id)),
+                Some(op_id),
+            ),
+            Self::SandboxAllowOnce {
+                session_uid,
+                branch_id,
+                op_id,
+                ..
+            } => (
+                HostAction::SandboxAllowOnce,
+                Some((session_uid, branch_id)),
+                Some(op_id),
+            ),
+            Self::SandboxKeepDenied {
+                session_uid,
+                branch_id,
+                op_id,
+                ..
+            } => (
+                HostAction::SandboxKeepDenied,
+                Some((session_uid, branch_id)),
+                Some(op_id),
+            ),
+            Self::TogglePluginDisabled { .. } => (HostAction::TogglePluginDisabled, None, None),
+            Self::RetryPlugin { .. } => (HostAction::RetryPlugin, None, None),
+            Self::TrustPlugin { op_id, .. } => (HostAction::TrustPlugin, None, Some(op_id)),
+            Self::CancelPluginTrust { .. } => (HostAction::CancelPluginTrust, None, None),
+            Self::ReloadPlugin { op_id, .. } => (HostAction::ReloadPlugin, None, Some(op_id)),
+            Self::FocusComposer
+            | Self::SendMessage { .. }
+            | Self::ResumeTurn { .. }
+            | Self::StopRun { .. }
+            | Self::CheckoutBranch { .. }
+            | Self::ForkBranch { .. }
+            | Self::MoveHead { .. }
+            | Self::ResolveApproval { .. }
+            | Self::DispatchAction(..)
+            | Self::OpenTarget { .. }
+            | Self::CopyText { .. }
+            | Self::NavigateUrl { .. }
+            | Self::SetStageLayout { .. }
+            | Self::FetchCompareSnapshot { .. }
+            | Self::RollbackPreflight { .. }
+            | Self::RollbackUndoPreflight { .. }
+            | Self::RollbackDiff { .. }
+            | Self::FileRollback { .. }
+            | Self::DownloadBlob { .. } => return serde_json::to_value(self),
+        };
+        let Some(session) = state.session.as_ref().filter(|session| {
+            !session.uid.is_empty()
+                && !session.active_branch.is_empty()
+                && target
+                    .is_none_or(|(sid, bid)| *sid == session.uid && *bid == session.active_branch)
+        }) else {
+            return Ok(json!({ "kind": "stale_host_view" }));
+        };
+        let addr = SessionAddr {
+            session: session.uid.clone(),
+            branch: session.active_branch.clone(),
+        };
+        let input = serde_json::to_value(self)?;
+        let command = KernelCommand::Action {
+            addr,
+            op: OpId(op.cloned().unwrap_or_else(|| state.next_op_id())),
+            instance: "host".to_owned(),
+            view_revision: state.view_revision,
+            action_id: action.as_str().to_owned(),
+            input,
+        };
+        Ok(json!({ "kind": "host_command", "command": command }))
+    }
+}
+
 /// Core client state machine synchronizing causal tree, runs, execs, and UI slots.
 #[derive(Clone, Debug)]
 pub struct ClientState {
@@ -2738,6 +2855,119 @@ pub fn format_fingerprint_16(hex: &str) -> String {
 mod tests {
     use super::*;
     use vf_harness_proto::view::ViewSpec;
+
+    #[test]
+    fn host_intents_keep_the_exact_command_and_original_input() {
+        use vf_harness_proto::events::HostAction;
+
+        let mut state = ClientState::new(false);
+        state.set_op_prefix("test-tab");
+        state.session = Some(SessionMeta {
+            uid: "session".to_owned(),
+            workspace_root: "/workspace".to_owned(),
+            title: "Sample workspace".to_owned(),
+            active_branch: "topic".to_owned(),
+            created_ms: 1,
+            archived: false,
+        });
+        state.view_revision = 42;
+        let cases = [
+            (
+                json!({"kind":"toggle_plugin_disabled", "plugin_id":"demo", "disabled":false}),
+                "op-test-tab-1",
+            ),
+            (
+                json!({"kind":"adopt_receipt", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "source_branch":"main", "op_id":"adopt"}),
+                "adopt",
+            ),
+            (
+                json!({"kind":"run_tool_here", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "op_id":"run"}),
+                "run",
+            ),
+            (
+                json!({"kind":"mark_tool_skipped", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "op_id":"skip"}),
+                "skip",
+            ),
+            (
+                json!({"kind":"resolve_unknown_exec", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "mark_done":true, "op_id":"resolve"}),
+                "resolve",
+            ),
+            (
+                json!({"kind":"sandbox_allow_once", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "grant":{"adds":[{"kind":"read_path","path":"notes.txt"}],"fingerprint":"example"}, "op_id":"allow"}),
+                "allow",
+            ),
+            (
+                json!({"kind":"sandbox_keep_denied", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "op_id":"deny"}),
+                "deny",
+            ),
+            (
+                json!({"kind":"cancel_plugin_trust", "plugin_id":"demo", "content_hash":"hash", "op_id":"trust"}),
+                "op-test-tab-2",
+            ),
+            (
+                json!({"kind":"trust_plugin", "plugin_id":"demo", "content_hash":"hash", "op_id":"trust"}),
+                "trust",
+            ),
+            (
+                json!({"kind":"reload_plugin", "plugin_id":"demo", "content_hash":"", "op_id":"reload"}),
+                "reload",
+            ),
+            (
+                json!({"kind":"retry_plugin", "plugin_id":"demo", "content_hash":"hash"}),
+                "op-test-tab-3",
+            ),
+        ];
+        let mut covered = BTreeSet::new();
+        for (input, op) in cases {
+            let name = input.get("kind").and_then(Value::as_str).unwrap();
+            assert!(covered.insert(name.to_owned()));
+            let intent: ClientIntent = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(
+                intent.project(&mut state).unwrap(),
+                json!({
+                    "kind":"host_command",
+                    "command":{
+                        "type":"action", "addr":{"session":"session","branch":"topic"},
+                        "op":op, "instance":"host", "view_revision":42,
+                        "action_id":name, "input":input,
+                    },
+                })
+            );
+        }
+        assert_eq!(
+            covered,
+            HostAction::ALL
+                .iter()
+                .map(|action| action.as_str().to_owned())
+                .collect()
+        );
+
+        let old_address = ClientIntent::RunToolHere {
+            session_uid: "session".to_owned(),
+            branch_id: "main".to_owned(),
+            call_node_id: 8,
+            op_id: "old".to_owned(),
+        };
+        assert_eq!(
+            old_address.project(&mut state).unwrap(),
+            json!({"kind":"stale_host_view"})
+        );
+        state.session = None;
+        let retry = ClientIntent::RetryPlugin {
+            plugin_id: "demo".to_owned(),
+            content_hash: "hash".to_owned(),
+        };
+        assert_eq!(
+            retry.project(&mut state).unwrap(),
+            json!({"kind":"stale_host_view"})
+        );
+        let plugin_action = json!({
+            "kind":"dispatch_action", "instance":"demo", "view_revision":42,
+            "action_id":"trust_plugin", "op_id":"plugin-action", "input":{"value":1},
+        });
+        let intent: ClientIntent = serde_json::from_value(plugin_action.clone()).unwrap();
+        assert_eq!(intent.project(&mut state).unwrap(), plugin_action);
+    }
 
     fn sample_node(id: i64, parent_id: Option<i64>, kind: NodeKind, body: &str) -> Node {
         Node {

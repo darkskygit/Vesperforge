@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-use vf_harness_proto::events::Envelope;
+use vf_harness_proto::events::{Envelope, HostAction};
 use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
 
 use super::driver::RunStart;
@@ -150,9 +150,17 @@ impl SessionKernel {
         addr: &SessionAddr,
         session: i64,
         workspace: PathBuf,
-        action: &str,
+        action: HostAction,
         input: &Value,
     ) -> Result<(Ack, Vec<Envelope>, Option<ToolRetry>), KernelError> {
+        use HostAction::*;
+        match action {
+            AdoptReceipt | RunToolHere | MarkToolSkipped | ResolveUnknownExec => {}
+            TogglePluginDisabled | SandboxAllowOnce | SandboxKeepDenied | CancelPluginTrust
+            | TrustPlugin | ReloadPlugin | RetryPlugin => {
+                return Err(KernelError::Unsupported("invalid tool action".to_owned()));
+            }
+        }
         if active_run(tx, session, &addr.branch)?.is_some() {
             return Err(KernelError::Busy("the branch is running a turn".to_owned()));
         }
@@ -169,17 +177,17 @@ impl SessionKernel {
             })?;
         let result = path.iter().rev().find(|node| is_result(node, call_id));
         let state = exec_state(tx, call_id)?;
-        let mark_done = if action == "resolve_unknown_exec" {
+        let mark_done = if action == ResolveUnknownExec {
             input["mark_done"]
                 .as_bool()
                 .ok_or_else(|| KernelError::Invalid("missing mark_done flag".to_owned()))?
         } else {
             false
         };
-        let rerun = action == "run_tool_here" || action == "resolve_unknown_exec" && !mark_done;
+        let rerun = action == RunToolHere || action == ResolveUnknownExec && !mark_done;
         if result.is_some_and(|node| !failed(node))
-            || action == "mark_tool_skipped" && result.is_some()
-            || action == "resolve_unknown_exec"
+            || action == MarkToolSkipped && result.is_some()
+            || action == ResolveUnknownExec
                 && (result.is_some() || state.as_deref() != Some("unknown"))
         {
             return Err(KernelError::Stale(
@@ -206,8 +214,8 @@ impl SessionKernel {
         let mut parent = branch.head;
         let mut envs = Vec::new();
         let mut start = None;
-        if action == "adopt_receipt" || !rerun || result.is_none() {
-            let (kind, body, meta, source_id) = if action == "adopt_receipt" {
+        if action == AdoptReceipt || !rerun || result.is_none() {
+            let (kind, body, meta, source_id) = if action == AdoptReceipt {
                 let source = input["source_branch"]
                     .as_str()
                     .ok_or_else(|| KernelError::Invalid("missing source_branch".to_owned()))?;

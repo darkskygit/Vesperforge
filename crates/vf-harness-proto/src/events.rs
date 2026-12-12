@@ -142,6 +142,47 @@ pub enum ContentPart {
     Blob { hash: String, mime: String },
 }
 
+macro_rules! host_actions {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// Action names reserved for the host instance.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub enum HostAction {
+            $($variant),+
+        }
+
+        impl HostAction {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+
+            pub fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+host_actions! {
+    TogglePluginDisabled => "toggle_plugin_disabled",
+    AdoptReceipt => "adopt_receipt",
+    RunToolHere => "run_tool_here",
+    MarkToolSkipped => "mark_tool_skipped",
+    ResolveUnknownExec => "resolve_unknown_exec",
+    SandboxAllowOnce => "sandbox_allow_once",
+    SandboxKeepDenied => "sandbox_keep_denied",
+    CancelPluginTrust => "cancel_plugin_trust",
+    TrustPlugin => "trust_plugin",
+    ReloadPlugin => "reload_plugin",
+    RetryPlugin => "retry_plugin",
+}
+
 /// Transport independent command accepted by the session kernel. It carries no credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -266,6 +307,22 @@ mod tests {
     use super::*;
     use crate::tree::NodeKind;
     use serde_json::json;
+
+    #[test]
+    fn host_actions_have_unique_exact_wire_names() {
+        let mut names = std::collections::BTreeSet::new();
+        for &action in HostAction::ALL {
+            let name = action.as_str();
+            assert!(names.insert(name));
+            assert_eq!(HostAction::parse(name), Some(action));
+            assert_eq!(HostAction::parse(&name.to_uppercase()), None);
+            assert_eq!(HostAction::parse(&format!(" {name}")), None);
+            assert_eq!(HostAction::parse(&format!("{name} ")), None);
+        }
+        for name in ["", "unknown"] {
+            assert_eq!(HostAction::parse(name), None);
+        }
+    }
 
     fn must<T, E: std::fmt::Display>(res: Result<T, E>) -> T {
         match res {
