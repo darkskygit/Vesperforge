@@ -188,22 +188,49 @@ fn default_system_tool(name: &str) -> bool {
 }
 
 #[cfg(unix)]
+fn is_system_target(canonical: &std::path::Path, requested_name: &str) -> bool {
+    let Some(raw) = canonical.to_str() else {
+        return false;
+    };
+    let in_system_dir = is_system_path(raw)
+        || raw.starts_with("/usr/lib/")
+        || raw.starts_with("/usr/libexec/");
+    if !in_system_dir {
+        return false;
+    }
+    let Some(file_name) = canonical.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    file_name == requested_name
+        || matches!(file_name, "coreutils" | "gnu-coreutils" | "uutils-coreutils")
+        || file_name.strip_prefix("uu-") == Some(requested_name)
+        || file_name.strip_prefix("gnu-") == Some(requested_name)
+}
+
+#[cfg(unix)]
 fn system_program(program: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
     let path = Path::new(program);
-    let canonical = path
-        .canonicalize()
-        .map_err(|err| format!("resolve CLI program: {err}"))?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    if !default_system_tool(name)
-        || !canonical.to_str().is_some_and(is_system_path)
-        || canonical.file_name() != path.file_name()
-    {
+    if !is_system_path(program) || !default_system_tool(name) {
+        return Err("CLI program is outside the supported system tools".to_owned());
+    }
+    for component in path.ancestors() {
+        let meta = std::fs::symlink_metadata(component)
+            .map_err(|err| format!("inspect CLI program: {err}"))?;
+        if meta.uid() != 0 || (!meta.file_type().is_symlink() && meta.mode() & 0o022 != 0) {
+            return Err("CLI program is in a path writable by non-root users".to_owned());
+        }
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|err| format!("resolve CLI program: {err}"))?;
+    if !is_system_target(&canonical, name) {
         return Err("CLI program is outside the supported system tools".to_owned());
     }
     for component in canonical.ancestors() {
@@ -219,7 +246,11 @@ fn system_program(program: &str) -> Result<PathBuf, String> {
             return Err("CLI program must be an executable file without set-id bits".to_owned());
         }
     }
-    Ok(canonical)
+    if canonical.file_name() == path.file_name() {
+        Ok(canonical)
+    } else {
+        Ok(path.to_path_buf())
+    }
 }
 
 #[cfg(not(unix))]
@@ -474,6 +505,24 @@ mod tests {
     fn system_selection_rejects_shell_and_command_dispatchers() {
         for name in ["sh", "bash", "env", "xargs", "find", "awk", "python3"] {
             assert!(!default_system_tool(name), "{name}");
+        }
+        assert!(is_system_target(std::path::Path::new("/usr/bin/printf"), "printf"));
+        assert!(is_system_target(
+            std::path::Path::new("/usr/lib/cargo/bin/coreutils/printf"),
+            "printf"
+        ));
+        assert!(is_system_target(std::path::Path::new("/usr/bin/coreutils"), "printf"));
+        assert!(is_system_target(
+            std::path::Path::new("/usr/lib/cargo/bin/coreutils/uu-uniq"),
+            "uniq"
+        ));
+        for bad in [
+            "/usr/bin/sh",
+            "/usr/bin/busybox",
+            "/usr/local/bin/printf",
+            "/tmp/printf",
+        ] {
+            assert!(!is_system_target(std::path::Path::new(bad), "printf"), "{bad}");
         }
     }
 }
