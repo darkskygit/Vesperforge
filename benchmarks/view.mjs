@@ -12,6 +12,19 @@ export function engineFor(panel, engines, id) {
   return Object.hasOwn(engines, key) ? engines[key] : undefined;
 }
 
+export function recordedRuntimeNames(panel, snapshot, engines) {
+  const names = new Map();
+  if (panel.modality !== "text") return names;
+  for (const [id, series] of Object.entries(snapshot.series)) {
+    const engine = engineFor(panel, engines, id);
+    if (!engine.self && Object.values(series.streams).some((points) =>
+      Object.values(points).some((cell) => cell.checkpoint && (cell.status === "ok" || cell.status === "aborted")))) {
+      names.set(id, engine.name);
+    }
+  }
+  return names;
+}
+
 const seriesFormat = (panel, id) => panel.seriesFormat[id] ?? panel.seriesFormat.vf ?? "";
 export function seriesStops(panel, id, width) {
   const selected = panel.seriesStops?.[id]?.[width];
@@ -217,6 +230,14 @@ function projectPanel(panel, machine, snapshot, engines) {
     .filter(([id]) => engineFor(panel, engines, id)?.self)
     .map(([id, series]) => [id, representativeVersion(series)])
     .filter(([, version]) => version !== undefined));
+  const recordedNames = recordedRuntimeNames(panel, snapshot, engines);
+  const projectCell = (id, cell, table = false) => {
+    const point = publicCell(cell, versions[id]);
+    if (recordedNames.has(id) && cell.engineVersion != null && (table || cell.status === "ok")) {
+      point.runtimeVersion = cell.engineVersion;
+    }
+    return point;
+  };
   const headlines = selectHeadline(panel, snapshot, engines);
   const { summary, details: readouts } = summarize(panel, machine, headlines, engines);
   const details = [...panel.methodologyNotes, ...readouts];
@@ -236,13 +257,13 @@ function projectPanel(panel, machine, snapshot, engines) {
     if (!curves.length) continue;
     scaling[width] = Object.fromEntries(curves.map(([id, series]) => [id, panel.stops.map((stop) => {
       const cell = series.streams[width][stop];
-      return cell ? { [stopKey]: stop, ...publicCell(cell, versions[id]) } : null;
+      return cell ? { [stopKey]: stop, ...projectCell(id, cell) } : null;
     })]));
   }
   const runs = {};
   for (const [width, bucket] of Object.entries(headlines)) {
     runs[width] = Object.fromEntries(Object.entries(bucket).map(([id, { cell, stop, fallback }]) => [
-      id, { ...publicCell(cell, versions[id]), ...(fallback ? { [stopKey]: stop } : {}) },
+      id, { ...projectCell(id, cell, true), ...(fallback ? { [stopKey]: stop } : {}) },
     ]));
   }
   return {
@@ -262,6 +283,7 @@ function projectOg(models, machine, engines, hero, families, { mark = "a", ogThe
   const model = models.find((entry) => entry.id === hero.model);
   const one = model.runs[hero.streams];
   const four = model.runs[4];
+  const fourOmlx = four.omlx;
   const batchRatios = models.flatMap((entry) => {
     const runs = entry.runs[4];
     return !entry.image && runs?.omlx?.decode > 0 && runs.vf?.decode > 0
@@ -282,8 +304,9 @@ function projectOg(models, machine, engines, hero, families, { mark = "a", ogThe
     fourDecode: formatNumber(four.vf.decode),
     maxSpeedup: formatNumber(maxBatch.ratio) + "×",
     speedupNote: formatNumber(minBatch.ratio) + "× " + families.get(minBatch.model.id) + ", " + formatNumber(maxBatch.ratio) + "× " + families.get(maxBatch.model.id) + " at " + maxBatch.model.context,
-    fourNote: four.omlx?.aborted ? engines.omlx.name + " stopped at " + machine.abortGiB + " GiB"
-      : engines.omlx.name + " " + formatNumber(four.omlx.decode),
+    fourNote: engines.omlx.name + " " + (fourOmlx?.abortReason
+      ? stoppedDescription({ ...fourOmlx, status: "aborted" }, machine)
+      : fourOmlx?.aborted ? "stopped at " + machine.abortGiB + " GiB" : formatNumber(fourOmlx.decode)),
     memory: formatNumber(one.vf.memory),
     machine: [machine.name, machine.chip, machine.memoryGiB + " GB"].join(", "),
     chip: machine.chip.replace(/^Apple /, ""),
@@ -300,10 +323,67 @@ function freeze(value) {
   return value;
 }
 
+export function compareDottedVersions(one, other) {
+  const left = one.split(/\.|rc/).map(BigInt);
+  const right = other.split(/\.|rc/).map(BigInt);
+  for (const index of [0, 1, 2]) {
+    if (left[index] !== right[index]) return left[index] < right[index] ? -1 : 1;
+  }
+  if (left.length !== right.length) return right.length - left.length;
+  return left[3] === right[3] ? 0 : left[3] < right[3] ? -1 : 1;
+}
+
+function compareBuildVersions(one, other) {
+  const left = BigInt(one.slice(1));
+  const right = BigInt(other.slice(1));
+  return left === right ? 0 : left < right ? -1 : 1;
+}
+
+function versionRange(versions) {
+  if (versions.length < 2) return versions[0];
+  const compare = versions.every((version) => /^\d+\.\d+\.\d+(?:rc\d+)?$/.test(version)) ? compareDottedVersions
+    : versions.every((version) => /^b\d+$/.test(version)) ? compareBuildVersions : undefined;
+  if (!compare) return versions.sort().join(", ");
+  versions.sort(compare);
+  return versions[0] + " to " + versions.at(-1);
+}
+
+function projectTextVersions(machines, results, engines) {
+  const groupOf = (engine) => engine.family ?? engine;
+  const versionsByGroup = new Map();
+  for (const { id: machine, panels } of machines) {
+    for (const panel of panels) {
+      if (panel.modality !== "text") continue;
+      const { series } = results.get(machine + "/" + panel.id);
+      for (const [id, { streams }] of Object.entries(series)) {
+        const engine = engineFor(panel, engines, id);
+        if (!engine || engine.self) continue;
+        const group = groupOf(engine);
+        if (!versionsByGroup.has(group)) versionsByGroup.set(group, new Set());
+        const versions = versionsByGroup.get(group);
+        for (const points of Object.values(streams)) {
+          for (const { engineVersion } of Object.values(points)) {
+            if (typeof engineVersion === "string" && engineVersion.trim()) versions.add(engineVersion);
+          }
+        }
+      }
+    }
+  }
+  const ranges = new Map([...versionsByGroup].map(([group, versions]) => [group, versionRange([...versions])]));
+  for (const engine of Object.values(engines)) {
+    const group = groupOf(engine);
+    if (engine.self || !ranges.has(group)) continue;
+    const version = ranges.get(group);
+    if (version === undefined) delete engine.version;
+    else engine.version = version;
+  }
+}
+
 export function projectBenchmarkView({ catalog, results }) {
   const { hero, catalogExtras, engines } = structuredClone({
     hero: catalog.hero, catalogExtras: catalog.catalogExtras, engines: catalog.engines,
   });
+  projectTextVersions(catalog.machines, results, engines);
   for (const { panels } of catalog.machines) {
     for (const panel of panels) {
       for (const [alias, id] of Object.entries(panel.seriesEngines ?? {})) engines[alias] = engines[id];

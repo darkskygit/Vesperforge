@@ -18,8 +18,8 @@ Every published Vesperforge cell verifies zero host swap increase (`<= 0.0 MiB`
 delta in `vm.swapusage` before and after each cell). No Vesperforge run is
 accepted if host swap increases. On the 64 GiB M5 Max host, every Vesperforge
 cell recorded zero host swap increase (`<= 0.0 MiB` delta, including `-16.0 MiB`
-swap reclaimed in `Qwen3.8-27B 200K W=1`), while the baseline `oMLX 0.8.5`
-default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
+swap reclaimed in `Qwen3.8-27B 200K W=1`). The historical `oMLX 0.8.5`
+default `8K W=1` run recorded `+0.50 MiB` host swap delta.
 
 ## Precision and fairness rules
 
@@ -119,13 +119,8 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    The original v0.0.22 `Inkling-2-Mini` `1M W=1` run used DSpark.
    Since v0.0.33, Inkling uses DSpark at `W=1` when eligible and skips it for
    prompts of 262,144 tokens or more.
-5. **oMLX baseline configuration:** The main `oMLX` (`0.8.6rc1` on M5 Ultra `1M`
-   and M5 Pro `Qwen4-35B-A3B`, `0.8.5` on M5 Max, M5 Pro `Qwen3.8-27B`, M5 Ultra
-   `Qwen3.8-27B` `8K` to `128K` and M5 Ultra `GLM-5.3-Flash` `8K/32K/64K W=1`
-   and `128K W=4`, and `0.8.4` on M5 Ultra `200K` `GLM-5.3-Flash` and
-   `Qwen3.8-27B` plus `GLM-5.3-Flash` `8K/32K/64K W=4` and `128K W=1`) columns
-   run oMLX with its default server settings (Lightning MTP disabled). Notes
-   below record the separate comparison with oMLX Lightning MTP enabled.
+5. **Historical oMLX baselines:** The default server runs disabled Lightning
+   MTP. The separate oMLX Lightning runs enabled it.
 
 ## Metric definitions
 
@@ -135,11 +130,10 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
   alignment (`docs/runtime.md`). Multi-turn continuous-batch HTTP serving via
   `vesperforge-serve` (no sibling hold window) is documented in the
   [daemon batching results in the benchmark history](benchmark-history.md#daemon-batching-and-exact-width-invariance-004).
-  Competitor HTTP servers (`oMLX`, `inferd`, `llama-server`,
-  `vllm-metal 0.34.0`, `SGLang-MLX`) and image pipelines (`mflux`,
-  `stable-diffusion.cpp`, `ComfyUI`, `Diffusers MPS`) use the exact versions
-  and configurations listed in the "Exact runtime commands and flags" table
-  below. Text runs use greedy decoding and image runs use fixed seeds.
+  The "Historical runtime versions and settings" table below records the versions
+  and settings for the historical competitor HTTP servers and image pipelines.
+  oMLX can also be measured through its release's in-process batching engine.
+  Text runs use greedy decoding and image runs use fixed seeds.
   Checkpoints and prompt cuts follow the rules above. The historical M5 Ultra
   Qwen4 competitor rows at shorter contexts use different prompt lengths from
   the Vesperforge v0.0.35 refresh.
@@ -152,16 +146,17 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
   of per-stream `[first_token, last_token]` decode intervals with idle gaps
   excluded (`tools/bench_guard.py: decode_union_seconds`,
   `decode_union_tok_s`). The first token of each stream comes from its prefill
-  and does not count. On continuous-batch HTTP servers that release an earlier
+  and does not count. On continuous-batching runtimes that release an earlier
   stream into decode while sibling prefill still runs, `TG union` spans one
   decoding lane alongside much heavier concurrent prefill compute, which
   lowers `TG union` relative to right-aligned CLI cohorts even when steady
   per-step decode rate is high, in exchange for earlier first-lane TTFT on
   heterogeneous prompts (the TTFT versus TPOT scheduling tradeoff).
-- **Steady Decode (`tg_active`, `tok/s`):** Sum of generated tokens (`out - 1`)
-  divided by GPU decode-step time while decode steps are executing
-  (`timed_native_tg_active`, or `tg_active_tok_s` on continuous-batch servers),
-  excluding prefill and convergence waits (`TG union <= tg_active`).
+- **Steady Decode (`tg_active`, `tok/s`)** divides all tokens after each stream's
+  first token in the same run by the wall time of the native decode steps that
+  produced them. Count overlapping batch time once and exclude prefill, convergence
+  waits and warm-up. Compute one rate across all streams from these totals
+  (`timed_native_tg_active`, or `tg_active_tok_s` on continuous-batch servers).
 - **Batch Wall Time (`E2E`, `s`) and TTFT (`Min / Max`, `s`):** Elapsed time
   from batch admission to final token completion (`E2E`) and time to first
   token of the earliest (`TTFT Min`) and latest (`TTFT Max`) stream. Where
@@ -180,7 +175,7 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
   [benchmark history](benchmark-history.md)), while
   earlier pre-`0.0.12` CLI `native_tg_active` measurements without warm-up
   isolation are omitted from steady `tg_active` summaries (`n/a` / `null`).
-  Later measurements use `timed_native_tg_active`.
+  Later Vesperforge measurements use `timed_native_tg_active`.
 - **Peak memory (`GiB`):** Maximum process `phys_footprint` (`task_vm_info`)
   observed over the full lifetime of the run, in binary gibibytes (`1024^3`).
 - **Memory safety abort (`>218 GiB`):** On the 256 GiB Mac Studio, a benchmark
@@ -196,10 +191,22 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
 
 ## Per-machine TTFT and E2E tables
 
-The tables below mirror language-model measurements from `benchmarks/results/` across all three reference hosts, stream widths (`W=1` and `W=4`), context depths and runtimes.
+The tables below mirror language-model measurements from `benchmarks/results/` across all three
+reference hosts, stream widths (`W=1` and `W=4`), context depths and runtimes. For series with new
+external receipts, rows show the version where known. See the
+[benchmark site](https://vesperforge.dev/#benchmarks) for the version at each measured Vesperforge
+curve point and the collapsed **Historical runtime versions and settings** below for imported
+baselines. Each cell's `engineVersion` in [`benchmarks/results/`](../benchmarks/results/) gives the
+recorded version when known.
 
-- Missing `n/a` values in `TTFT min (s)` and `Batch E2E (s)` come from historical `W=4` competitor runs and a small set of earlier receipts that logged aggregate throughput and `TTFT max` without per-stream first-token or completion timestamps. Missing `Steady Decode (TG_active)` cells mark earlier receipts without warm-up-isolated active-step counters or external runtimes that do not report active-step decode separately.
-- Future idle-host reruns refresh every field together in one same-run pass (`PP`, `TG`, `Peak Memory`, `TTFT min/max` and `Batch E2E`) with all lossless acceleration flags enabled on the latest competitor releases, and never splice metrics across separate runs.
+- In completed historical runs, missing `TTFT min (s)` and `Batch E2E (s)` values reflect receipts
+  with aggregate throughput and `TTFT max` but no per-stream first-token or completion timestamps.
+  New external receipts report `Steady Decode (TG_active)` only with complete
+  native decode-step timing that excludes warm-up. Historical imports retain
+  upstream values. Missing step timings prevent independent recalculation of
+  some of those values.
+- Idle-host reruns use the latest competitor releases with lossless acceleration enabled.
+  Each refreshed cell uses one run for its metrics or guard-stop evidence.
 
 <!-- benchmarks:per-machine-ttft-e2e -->
 ### Apple M5 Ultra (256 GB)
@@ -514,7 +521,9 @@ The tables below mirror language-model measurements from `benchmarks/results/` a
 <!-- /benchmarks:per-machine-ttft-e2e -->
 
 <details>
-<summary>Exact runtime commands and flags</summary>
+<summary>Historical runtime versions and settings</summary>
+
+The competitor versions and flags below describe the historical imported baselines.
 
 | Runtime | Version / build | Key flags and configuration |
 | --- | --- | --- |
@@ -670,6 +679,31 @@ The runner saves each successful cell to the receipt. After an interruption or g
 inputs and `--out` to skip saved cells. Use a fresh output for changed inputs. `--overwrite` reruns the
 selected cells and replaces the receipt when the first cell succeeds. Ingest can take a receipt with a subset of cells.
 For a failed same-machine run, `--allow-partial-ingest` opts in to importing cells already saved.
+
+To refresh an existing competitor text cell, use `tools/bench ingest <receipt.json> --sync-docs`
+with an `externalText` receipt. Record the engine version, the panel and series' approved checkpoint,
+clock, measurement time, `wallNs` and `peakBytes` from one run. Include `artifactSha256`,
+`modelSha256`, `fixtureSha256` and `configSha256`.
+
+For a successful run, set `benchGuardOk` to `true` and `swapDeltaMib` to `0`. Record each lane's
+admission, first and last token times in nanoseconds from the earliest admission. Admit every lane
+before any produces a token. Each lane must report a prompt count in the catalog range, 128 output
+tokens and zero cached tokens.
+
+Use `clock: "engine"` for engine-side times. Use `clock: "sse"` for client-side times, marking token
+arrival when the client receives a complete event carrying generated tokens. This includes transport
+time. For SSE, discard a run if any lane's first token-bearing event contains multiple generated
+tokens. Ingest derives TTFT, E2E and throughput from the lane evidence.
+
+Successful engine-clock receipts may include `evidence.activeDecodeNs`. This must be a positive
+integer no greater than the union of the lanes' first-to-last token intervals. Ingest computes
+`tg_active` as `127 * W` divided by active decode time in seconds. Without native timing evidence,
+`tg_active` stays `null`.
+
+For a guard stop, keep the same receipt kind, identity and run evidence. Set `benchGuardOk` to
+`false` and record the observed `swapDeltaMib`. Peak footprint must exceed the host's memory cap
+or swap growth must be positive. Omit `lanes` and `activeDecodeNs`. If both limits are exceeded,
+ingest records `swap_guard`. Guard stops show peak footprint and leave timing and throughput blank.
 
 Ingest skips identical evidence and rejects older releases or conflicting measurements for the same release.
 Review the stored cell before replacing it. For an intentional single-cell replacement use

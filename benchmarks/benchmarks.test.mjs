@@ -325,8 +325,8 @@ test("the catalog approves public checkpoints for specific release series", () =
     [{ vf: ["Owner/Édition"] }, /invalid format/],
     [{ vf: ["Owner/Weights", "Owner/Weights"] }, /must have unique items/],
     [{ vf: ["Owner/Weights + Owner/Weights"] }, /repeats a checkpoint repository/],
-    [{ vf_bf16: ["Owner/Weights"] }, /must name a Vesperforge release series/],
-    [{ comfy: ["Owner/Weights"] }, /must name a Vesperforge release series/],
+    [{ vf_bf16: ["Owner/Weights"] }, /must name a supported Vesperforge release series/],
+    [{ comfy: ["Owner/Weights"] }, /must name a supported Vesperforge release series/],
   ]) {
     panel.publicCheckpoints = allowed;
     assert.throws(() => validateCatalog(sample), error);
@@ -468,11 +468,333 @@ test("receipts and result cells reject checkpoint labels outside the series allo
   assert.throws(() => validateSnapshot(snapshot, machine, panel, catalog), /vf\/1\/8K\.checkpoint is not an approved/);
   delete measured.checkpoint;
   snapshot.series.omlx.streams[1]["8K"] = { ...measured, checkpoint: q27Checkpoints[0] };
-  assert.throws(() => validateSnapshot(snapshot, machine, panel, catalog), /omlx\/1\/8K\.checkpoint is not an approved/);
+  assert.throws(() => validateSnapshot(snapshot, machine, panel, catalog), /omlx\/1\/8K measured provenance requires a Vesperforge series/);
   assert.throws(() => validateShape({
     checkpoint: q27Checkpoints[0], status: "timeout", memory: null, timeoutSeconds: 900,
     provenance: { source: "legacy_imported_0065b411" },
   }, "cell", "fixture"), /checkpoint is not allowed/);
+});
+
+const externalCheckpoint = "Example/Weights";
+const externalRoutes = {
+  qwen4: { omlx: ["8K", "32K", "128K"], omlx_spec: ["8K", "32K"] },
+  q27: { omlx: ["8K", "64K"], inferd: ["8K", "64K"], inferd_fast: ["8K"] },
+};
+
+function seedExternalLegacyCell(points, stop) {
+  const { checkpoint, ...cell } = points[stop];
+  points[stop] = { ...cell, engineVersion: "0.1.0", provenance: { source: "legacy_imported_0065b411" } };
+}
+
+function externalFixture(t) {
+  const root = fixture(t);
+  const file = join(root, "benchmarks", "catalog.json");
+  const catalog = readJson(file);
+  const max = catalog.machines.find(({ id }) => id === "m5-max");
+  for (const [model, series] of Object.entries(externalRoutes)) {
+    const panel = max.panels.find(({ id }) => id === model);
+    const resultPath = resultFile(root, max.id, model);
+    const snapshot = readJson(resultPath);
+    panel.publicCheckpoints ??= {};
+    for (const [id, stops] of Object.entries(series)) {
+      panel.publicCheckpoints[id] = [...new Set([...(panel.publicCheckpoints[id] ?? []), externalCheckpoint])];
+      for (const stop of stops) seedExternalLegacyCell(snapshot.series[id].streams[4], stop);
+    }
+    writeJson(resultPath, snapshot);
+  }
+  writeJson(file, catalog);
+  return root;
+}
+
+function externalReceipt(overrides = {}) {
+  const identity = {
+    kind: "externalText", machine: "m5-max", model: "qwen4", series: "omlx",
+    engineVersion: "0.8.6rc1", checkpoint: externalCheckpoint, streams: 4, stop: "8K", ...overrides,
+  };
+  const lanes = [[0, 2, 5], [0.25, 1.5, 3], [0.5, 6, 8], [0.75, 3.5, 4]].slice(0, identity.streams);
+  return { ...identity, evidence: {
+    artifactSha256: hash("external artifact"), modelSha256: hash("external model"),
+    fixtureSha256: hash("external fixture"), configSha256: hash("external config"),
+    clock: "sse", measuredAt: "2026-01-02T03:04:05.123456789Z", wallNs: 9e9,
+    peakBytes: 16 * 2 ** 30 + 1024, benchGuardOk: true, swapDeltaMib: 0,
+    lanes: lanes.map(([admitted, first, last], index) => ({
+      admittedNs: admitted * 1e9, firstNs: first * 1e9, lastNs: last * 1e9,
+      inputTokens: Number.parseInt(identity.stop, 10) * 1000 + index * 100, outputTokens: 128, cachedTokens: 0,
+    })),
+  } };
+}
+
+test("external text receipts refresh ten existing W=4 cells and sync exact metrics", async (t) => {
+  const root = externalFixture(t);
+  const before = loadBenchmarkStore(root);
+  const input = externalReceipt();
+  const file = join(root, "external.json");
+  writeJson(file, input);
+  const { stdout } = await exec(process.execPath, [join(root, "benchmarks", "ingest.mjs"), file, "--sync-docs"]);
+  assert.match(stdout, /Updated 1 benchmark cells/);
+  const unordered = JSON.parse(JSON.stringify(input, (_, value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).reverse()) : value));
+  assert.equal(await ingestReceipt(unordered, { root }), 0);
+  const initial = verifyBenchmarks(root).results.get("m5-max/qwen4").series.omlx.streams[4]["8K"];
+  assert.deepStrictEqual(initial.metrics, {
+    prefill: 32600 / 6, decode: 508 / 5.5, memory: 16 + 1024 / 2 ** 30, tg_active: null,
+    ttft_min: 1.5, ttft_max: 6, e2e: 8,
+  });
+  assert.equal(initial.engineVersion, input.engineVersion);
+  assert.equal(initial.checkpoint, externalCheckpoint);
+  assert.deepStrictEqual(initial.provenance, { source: "external", cellDigest: initial.provenance.cellDigest, ...input.evidence });
+  assert.match(initial.provenance.cellDigest, /^[a-f0-9]{64}$/);
+
+  let changed = 1;
+  for (const [model, series] of Object.entries(externalRoutes)) {
+    for (const [id, stops] of Object.entries(series)) {
+      for (const stop of stops) {
+        if (model === input.model && id === input.series && stop === input.stop) continue;
+        changed += await ingestReceipt(externalReceipt({ model, series: id, stop }), { root, syncDocs: true });
+      }
+    }
+  }
+  assert.equal(changed, 10);
+  const after = verifyBenchmarks(root);
+  assert.doesNotMatch(JSON.stringify(loadBenchmarkView(root)), /artifactSha256|wallNs|cellDigest/);
+  for (const [key, snapshot] of before.results) {
+    const previous = structuredClone(snapshot);
+    const current = after.results.get(key);
+    const allowed = key.startsWith("m5-max/") ? externalRoutes[snapshot.model] : undefined;
+    for (const [id, stops] of Object.entries(allowed ?? {})) {
+      for (const stop of stops) {
+        const measured = current.series[id].streams[4][stop];
+        assert.equal(measured.provenance.source, "external");
+        assert.equal(measured.status, "ok");
+        previous.series[id].streams[4][stop] = measured;
+      }
+    }
+    assert.deepStrictEqual(current, previous);
+  }
+});
+
+function guardedExternalReceipt(overrides, identity = {}) {
+  const input = externalReceipt(identity);
+  const { lanes, ...evidence } = input.evidence;
+  return { ...input, evidence: { ...evidence, benchGuardOk: false, ...overrides } };
+}
+
+test("external engine receipts derive active decode only with measured active time", async (t) => {
+  const root = externalFixture(t);
+  const input = externalReceipt();
+  input.evidence.clock = "engine";
+  input.evidence.activeDecodeNs = 4e9;
+  assert.equal(await ingestReceipt(input, { root, syncDocs: true }), 1);
+  assert.equal(await ingestReceipt(input, { root }), 0);
+
+  const { catalog, results } = verifyBenchmarks(root);
+  const machine = catalog.machines.find(({ id }) => id === "m5-max");
+  const panel = machine.panels.find(({ id }) => id === "qwen4");
+  const snapshot = results.get("m5-max/qwen4");
+  const point = snapshot.series.omlx.streams[4]["8K"];
+  assert.equal(point.metrics.decode, 508 / 5.5);
+  assert.equal(point.metrics.tg_active, 127);
+  assert.equal(point.provenance.activeDecodeNs, 4e9);
+
+  point.provenance.activeDecodeNs = 5e9;
+  assert.throws(() => validateSnapshot(snapshot, machine, panel, catalog), /metrics that differ/);
+  point.metrics.tg_active = 508 / 5;
+  assert.throws(() => validateSnapshot(snapshot, machine, panel, catalog), /digest that differs/);
+});
+
+test("external guard receipts verify and display measured peaks for proven aborts", async (t) => {
+  const root = externalFixture(t);
+  const { catalog } = loadBenchmarkStore(root);
+  const machine = catalog.machines.find(({ id }) => id === "m5-max");
+  const panel = machine.panels.find(({ id }) => id === "qwen4");
+  const cases = [
+    ["8K", 48.5, 0.5, "swap_guard", "48.5 (swap guard)"],
+    ["32K", 53.4, 0, "memory_guard", "53.4 (aborted)"],
+    ["128K", 53.4, 1, "swap_guard", "53.4 (swap guard)"],
+  ];
+  const file = resultFile(root, machine.id, panel.id);
+  for (const [stop, peakGiB, swapDeltaMib, abortReason] of cases) {
+    const peakBytes = Math.round(peakGiB * 2 ** 30);
+    const input = guardedExternalReceipt({ peakBytes, swapDeltaMib }, { stop });
+    assert.equal(await ingestReceipt(input, { root, syncDocs: true }), 1);
+    const saved = readFileSync(file);
+    assert.equal(await ingestReceipt(input, { root }), 0);
+    assert.deepStrictEqual(readFileSync(file), saved);
+    const cell = readJson(file).series.omlx.streams[4][stop];
+    assert.deepStrictEqual(cell, {
+      status: "aborted", engineVersion: input.engineVersion, checkpoint: input.checkpoint, abortReason,
+      memory: peakBytes / 2 ** 30,
+      provenance: { source: "external", cellDigest: cell.provenance.cellDigest, ...input.evidence },
+    });
+  }
+
+  const snapshot = verifyBenchmarks(root).results.get("m5-max/qwen4");
+  const view = loadBenchmarkView(root);
+  const model = view.machines.find(({ id }) => id === machine.id).models.find(({ id }) => id === panel.id);
+  const guide = readFileSync(join(root, "docs", "benchmarks.md"), "utf8").split("\n");
+  for (const [stop, , , abortReason, label] of cases) {
+    const point = model.scaling[4].omlx[model.scaling.stops.indexOf(stop)];
+    assert.deepStrictEqual(point, {
+      ctx: stop, aborted: true, memory: snapshot.series.omlx.streams[4][stop].memory,
+      ...(abortReason === "swap_guard" ? { abortReason } : {}),
+    });
+    assert.ok(guide.includes("| " + stop + " | 4 | oMLX `0.8.6rc1` | n/a | n/a | n/a | n/a | n/a | " + label + " |"));
+  }
+  assert.deepStrictEqual(model.runs[4].omlx, {
+    aborted: true, abortReason: "swap_guard", memory: snapshot.series.omlx.streams[4]["128K"].memory, runtimeVersion: "0.8.6rc1",
+  });
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  assert.ok(readme.includes("| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX `0.8.6rc1` | n/a | n/a | n/a | n/a | 53.4 (swap guard) |"));
+
+  for (const [mutate, error] of [
+    [(cell) => { cell.abortReason = "memory_guard"; }, /abort reason that differs/],
+    [(cell) => { cell.abortReason = "engine_error"; }, /abortReason is outside the allowed values/],
+    [(cell) => { delete cell.memory; }, /memory is required/],
+    [(cell) => { cell.memory = null; }, /memory must have type number/],
+    [(cell) => { cell.memory += 1 / 2 ** 30; }, /memory that differs from external evidence/],
+    [(cell) => { cell.provenance.peakBytes++; }, /memory that differs from external evidence/],
+    [(cell) => { cell.metrics = receipt("32K").cells[0].metrics; }, /metrics is not allowed/],
+    [(cell) => {
+      cell.status = "ok";
+      delete cell.abortReason;
+      delete cell.memory;
+      cell.metrics = receipt("32K").cells[0].metrics;
+    }, /benchGuardOk must equal true/],
+    [(cell) => { cell.checkpoint = "Example/Other"; }, /not an approved public checkpoint/],
+    [(cell) => { cell.provenance.swapDeltaMib = 0; }, /no memory or swap guard violation/],
+    [(cell) => { cell.provenance.configSha256 = hash("different config"); }, /digest that differs/],
+  ]) {
+    const invalid = structuredClone(snapshot);
+    mutate(invalid.series.omlx.streams[4]["8K"]);
+    assert.throws(() => validateSnapshot(invalid, machine, panel, catalog), error);
+  }
+
+  const moved = structuredClone(snapshot);
+  moved.series.omlx_spec.streams[4]["32K"] = moved.series.omlx.streams[4]["32K"];
+  assert.throws(() => validateSnapshot(moved, machine, panel, catalog), /digest that differs/);
+  moved.series.vf.streams[4]["32K"] = moved.series.omlx.streams[4]["32K"];
+  assert.throws(() => validateSnapshot(moved, machine, panel, catalog), /vf.*status must equal "ok"/);
+
+  const legacy = { status: "aborted", abortReason: "memory_guard", memory: 53.4,
+    provenance: { source: "legacy_imported_0065b411" } };
+  assert.throws(() => validateCell(legacy, machine, panel, catalog.engines.omlx, "legacy fixture"), /exceeds the host memory guard/);
+  const own = structuredClone(snapshot.series.vf.streams[4]["8K"]);
+  own.metrics.memory = 53.4;
+  assert.throws(() => validateCell(own, machine, panel, catalog.engines.vf, "self fixture"), /exceeds the host memory guard/);
+});
+
+test("external receipts reject invalid scopes, timing, hashes and guards before writing", async (t) => {
+  const root = externalFixture(t);
+  const file = resultFile(root, "m5-max", "qwen4");
+  const before = readFileSync(file);
+  const cases = [
+    [{ series: "vf" }, /must name a text rival series/],
+    [{ model: "moss", series: "mflux" }, /must name a text rival series/],
+    [{ stop: "256K" }, /must match an existing result cell/],
+    [{ checkpoint: "Example/Other" }, /not an approved public checkpoint/],
+    [{ engineVersion: "0.8.6-beta1" }, /engineVersion has an invalid format/],
+    [{ streams: "4" }, /streams is outside/],
+    [{ cells: [] }, /cells is not allowed/],
+    [(x) => { x.evidence.lanes.pop(); }, /must contain 4 lanes/],
+    [(x) => { x.evidence.lanes[0].admittedNs = 1; }, /earliest admission to zero/],
+    [(x) => { x.evidence.lanes[0].admittedNs = x.evidence.lanes[0].firstNs;
+      x.evidence.lanes[1].admittedNs = 0; }, /has invalid timing/],
+    [(x) => { x.evidence.lanes[0].lastNs = x.evidence.lanes[0].firstNs; }, /has invalid timing/],
+    [(x) => { x.evidence.lanes[2].admittedNs = x.evidence.lanes[1].firstNs; }, /admit every lane before the first token/],
+    [(x) => { x.evidence.lanes = x.evidence.lanes.map((lane, index) => ({ ...lane,
+      admittedNs: index * 2e9, firstNs: index * 2e9 + 1, lastNs: index * 2e9 + 2,
+    })); }, /admit every lane before the first token/],
+    [(x) => { x.evidence.wallNs = 7e9; }, /has invalid timing/],
+    [(x) => { x.evidence.wallNs = Number.MAX_SAFE_INTEGER + 1; }, /wallNs must have type integer/],
+    [(x) => { x.evidence.lanes[0].inputTokens = 24000; }, /must contain 6000 to 12000 prompt tokens/],
+    [(x) => { x.evidence.lanes[1].cachedTokens = 1; }, /cachedTokens must equal 0/],
+    [(x) => { x.evidence.lanes[0].outputTokens = 127; }, /outputTokens must equal 128/],
+    [(x) => { x.evidence.lanes[0].request = "example"; }, /request is not allowed/],
+    [(x) => { x.evidence.benchGuardOk = false; }, /benchGuardOk must equal true/],
+    [(x) => { x.evidence.swapDeltaMib = 1; }, /swapDeltaMib must equal 0/],
+    [(x) => { x.evidence.peakBytes = 0; }, /peakBytes is below its minimum/],
+    [(x) => { x.evidence.peakBytes = 64 * 2 ** 30; }, /exceeds the host memory guard/],
+    [(x) => { x.evidence.clock = "host"; }, /clock is outside the allowed values/],
+    [(x) => { x.evidence.activeDecodeNs = 4e9; }, /clock must equal "engine"/],
+    [(x) => { x.evidence.clock = "engine"; x.evidence.activeDecodeNs = 0; }, /activeDecodeNs is below its minimum/],
+    [(x) => { x.evidence.clock = "engine"; x.evidence.activeDecodeNs = 1.5; }, /activeDecodeNs must have type integer/],
+    [(x) => { x.evidence.clock = "engine"; x.evidence.activeDecodeNs = 5.5e9 + 1; }, /above the interval union/],
+    [(x) => { x.evidence.measuredAt = "2026-02-30T03:04:05Z"; }, /valid UTC/],
+    [(x) => { x.evidence.configSha256 = "A".repeat(64); }, /configSha256 has an invalid format/],
+    [(x) => { x.evidence.cellDigest = hash("fake"); }, /cellDigest is not allowed/],
+  ];
+  for (const [change, error] of cases) {
+    const input = externalReceipt(typeof change === "function" ? {} : change);
+    if (typeof change === "function") change(input);
+    await assert.rejects(ingestReceipt(input, { root }), error);
+  }
+  for (const [evidence, error] of [
+    [{}, /no memory or swap guard violation/],
+    [{ swapDeltaMib: -0.5 }, /swapDeltaMib is below its minimum/],
+    [{ swapDeltaMib: 1, lanes: [] }, /lanes is not allowed/],
+    [{ swapDeltaMib: 1, clock: "engine", activeDecodeNs: 1 }, /activeDecodeNs is not allowed/],
+    [{ swapDeltaMib: 1, abortReason: "engine_error" }, /abortReason is not allowed/],
+  ]) {
+    await assert.rejects(ingestReceipt(guardedExternalReceipt(evidence), { root }), error);
+  }
+  assert.deepStrictEqual(readFileSync(file), before);
+});
+
+test("external snapshot validation checks provenance roles, metrics and digest", async (t) => {
+  const root = externalFixture(t);
+  assert.equal(await ingestReceipt(externalReceipt(), { root }), 1);
+  const { catalog, results } = loadBenchmarkStore(root);
+  const machine = catalog.machines.find(({ id }) => id === "m5-max");
+  const panel = machine.panels.find(({ id }) => id === "qwen4");
+  const snapshot = results.get("m5-max/qwen4");
+  const check = (result) => validateSnapshot(result, machine, panel, catalog);
+  for (const [mutate, error] of [
+    [(cell) => { cell.memory = cell.metrics.memory; }, /memory is not allowed/],
+    [(cell) => { cell.metrics.memory = 53.4; }, /exceeds the host memory guard/],
+    [(cell) => { cell.metrics.prefill++; }, /metrics that differ/],
+    [(cell) => { cell.provenance.clock = "engine"; }, /digest that differs/],
+    [(cell) => { cell.provenance.benchGuardOk = false; }, /benchGuardOk must equal true/],
+    [(cell) => { cell.provenance.lanes[1].inputTokens = 24000; }, /prompt tokens/],
+    [(cell) => { cell.provenance.lanes[2].admittedNs = 1.5e9; }, /admit every lane before the first token/],
+    [(cell) => { cell.provenance.peakBytes = 0; }, /peakBytes is below its minimum/],
+    [(cell) => { cell.checkpoint = "Example/Other"; }, /not an approved public checkpoint/],
+  ]) {
+    const invalid = structuredClone(snapshot);
+    mutate(invalid.series.omlx.streams[4]["8K"]);
+    assert.throws(() => check(invalid), error);
+  }
+
+  const moved = structuredClone(snapshot);
+  moved.series.omlx_spec.streams[4]["8K"] = moved.series.omlx.streams[4]["8K"];
+  assert.throws(() => check(moved), /digest that differs/);
+  moved.series.vf.streams[4]["8K"] = { ...moved.series.omlx.streams[4]["8K"], engineVersion: "0.8.6" };
+  assert.throws(() => check(moved), /m5-max\/qwen4\.series\.vf.*provenance/);
+  const absent = structuredClone(snapshot);
+  delete absent.series.omlx_spec;
+  assert.throws(() => check(absent), /public checkpoints require an existing text rival series/);
+});
+
+test("external receipt replacement checks release candidates and requires explicit conflict resolution", async (t) => {
+  const root = externalFixture(t);
+  const file = resultFile(root, "m5-max", "qwen4");
+  const previous = readJson(file);
+  seedExternalLegacyCell(previous.series.omlx.streams[1], "8K");
+  writeJson(file, previous);
+  const original = externalReceipt({ streams: 1 });
+  assert.equal(await ingestReceipt(original, { root }), 1);
+  const updated = structuredClone(original);
+  updated.evidence.configSha256 = hash("new config");
+  await assert.rejects(ingestReceipt(updated, { root }), /different evidence/);
+  await assert.rejects(ingestReceipt(updated, { root, expectedPrev: hash("wrong"), force: true }), /changed since/);
+  const digest = readJson(file).series.omlx.streams[1]["8K"].provenance.cellDigest;
+  assert.equal(await ingestReceipt(updated, { root, expectedPrev: digest }), 1);
+  const release = (engineVersion) => externalReceipt({ streams: 1, engineVersion });
+  assert.equal(await ingestReceipt(release("0.8.6rc10"), { root }), 1);
+  await assert.rejects(ingestReceipt(release("0.8.6rc2"), { root }), /would downgrade/);
+  assert.equal(await ingestReceipt(release("0.8.6"), { root }), 1);
+  await assert.rejects(ingestReceipt(release("0.8.6rc10"), { root }), /would downgrade/);
+  assert.equal(await ingestReceipt(release("0.8.6rc10"), { root, force: true }), 1);
+  assert.equal(await ingestReceipt(release("0.8.6rc10"), { root }), 0);
 });
 
 test("same-release measured evidence upgrades a legacy cell without weakening conflict checks", async (t) => {
@@ -809,4 +1131,172 @@ test("online release verification checks multiple pages and fails closed on an e
   });
   assert.deepStrictEqual(pages, ["1", "2"]);
   await assert.rejects(checkReleaseTags(store, async () => Response.json([])), /no releases/);
+});
+
+test("external Markdown uses each cell's runtime version once the series records a checkpoint", () => {
+  const store = loadBenchmarkStore();
+  const machine = store.catalog.machines.find(({ id }) => id === "m5-max");
+  const panel = machine.panels.find(({ id }) => id === "q27");
+  const { series: results } = store.results.get("m5-max/q27");
+  panel.defaultStop = "64K";
+  const legacy = {
+    inferd: "Old exact label",
+    "4:inferd": "Old exact width-four label",
+    inferd_fast: "Old fast label",
+  };
+  panel.readme.readmeRuntime = legacy;
+  const provenance = { source: "legacy_imported_0065b411" };
+  const finished = (engineVersion) => ({
+    status: "ok", engineVersion, provenance,
+    metrics: { prefill: 200, decode: 40, memory: 12, tg_active: 39, e2e: 6, ttft_min: 2, ttft_max: 3 },
+  });
+  results.vf.streams = { 1: { "64K": finished("1.2.3") }, 4: { "64K": finished("1.2.3") } };
+  // Seed both rivals from scratch so the comparison starts without published checkpoint labels.
+  const exact = { display: "curve_and_table", streams: { 1: {}, 4: {} } };
+  const fast = { display: "curve_and_table", streams: { 1: {}, 4: {} } };
+  results.inferd = exact;
+  results.inferd_fast = fast;
+  const cases = [
+    { series: exact, name: "inferd exact", width: "1", stop: "8K", version: "6.1.0" },
+    { series: exact, name: "inferd exact", width: "1", stop: "64K", version: "6.1.1", readme: legacy.inferd },
+    { series: exact, name: "inferd exact", width: "4", stop: "8K", version: "6.2.1", tagged: true },
+    { series: exact, name: "inferd exact", width: "4", stop: "64K", version: "6.2.3", readme: legacy["4:inferd"] },
+    { series: fast, name: "inferd fast", width: "1", stop: "8K", version: "6.0.1", tagged: true },
+    { series: fast, name: "inferd fast", width: "1", stop: "64K", version: "6.0.2", readme: legacy.inferd_fast },
+    { series: fast, name: "inferd fast", width: "4", stop: "8K", version: "6.0.3" },
+    { series: fast, name: "inferd fast", width: "4", stop: "64K", version: null, stopped: true, readme: legacy.inferd_fast },
+  ];
+  for (const { series, width, stop, version, stopped } of cases) {
+    series.streams[width][stop] = stopped
+      ? { status: "aborted", engineVersion: version, abortReason: "memory_guard", memory: 51, provenance }
+      : finished(version);
+  }
+
+  const project = () => {
+    const changed = new Map(planDocs(defaultRepoRoot, store));
+    return new Map(["README.md", "docs/benchmarks.md"].map((name) => {
+      const file = join(defaultRepoRoot, name);
+      return [file, changed.get(file) ?? readFileSync(file, "utf8")];
+    }));
+  };
+  const original = project();
+  for (const { series, width, stop, tagged } of cases) {
+    if (tagged) series.streams[width][stop].checkpoint = "ExampleOrg/External-Weights";
+  }
+  const updated = project();
+  for (const [file, markdown] of original) {
+    const readme = file === join(defaultRepoRoot, "README.md");
+    const start = markdown.indexOf("### Apple M5 Max");
+    const end = markdown.indexOf("### Apple M5 Pro", start);
+    assert.ok(start >= 0 && end > start);
+    let section = markdown.slice(start, end);
+    for (const { name, width, stop, version, readme: oldRuntime } of cases) {
+      if (readme && !oldRuntime) continue;
+      const prefix = readme ? "| " + panel.name + " | SafeTensors | " : "| ";
+      const route = prefix + stop + " | " + width + " | ";
+      const previous = route + (readme ? oldRuntime : name) + " |";
+      const next = route + name + (version ? " `" + version + "`" : "") + " |";
+      assert.equal(section.split(previous).length, 2, previous);
+      section = section.replace(previous, next);
+    }
+    assert.equal(updated.get(file), markdown.slice(0, start) + section + markdown.slice(end));
+  }
+});
+
+test("external text engine version ranges use raw cells from every machine and family", async () => {
+  const { projectBenchmarkView } = await import("./view.mjs");
+  const engines = {
+    vf: { name: "Primary", self: true },
+    omlx: { name: "oMLX", version: "0.8.4 to 0.8.6rc1" },
+    inferd: { name: "inferd exact", family: "inferd" },
+    inferd_fast: { name: "inferd fast", family: "inferd" },
+    llama: { name: "llama.cpp" },
+    unknown: { name: "Unknown", version: "old catalog label" },
+    image: { name: "Image runner", version: "2.0.0" },
+  };
+  const panel = (modality, seriesEngines) => ({
+    id: modality, modality, seriesEngines, stops: ["8K", "64K"], seriesFormat: {},
+    seriesCheckpoint: {}, methodologyNotes: [],
+  });
+  const catalog = {
+    engines,
+    machines: [
+      { id: "first", panels: [panel("text"), panel("image")] },
+      { id: "second", panels: [panel("text", { exact: "inferd" })] },
+    ],
+  };
+  const cell = (engineVersion, status = "ok") => ({ engineVersion, status });
+  const series = (streams) => ({ display: "table_only", streams });
+  const snapshot = (rivals) => ({ series: { vf: series({}), ...rivals } });
+  const measured = { "8K": cell("0.8.6rc10"), "64K": cell("0.8.6rc2", "aborted") };
+  const results = new Map([
+    ["first/text", snapshot({
+      omlx: series({ 1: { "8K": cell("0.8.4") } }),
+      inferd_fast: series({ 4: { "64K": cell("0.7.0", "timeout") } }),
+      llama: series({ 1: { "8K": cell("b999", "stalled"), "64K": cell("b1000") } }),
+      unknown: series({ 1: { "8K": cell(null), "64K": { status: "aborted" } }, 4: { "8K": cell("") } }),
+    })],
+    ["first/image", snapshot({
+      image: series({ 1: { "1024×1024": cell("8.0.0") } }),
+      omlx: series({ 1: { "1024×1024": cell("9.0.0") } }),
+    })],
+    ["second/text", snapshot({
+      omlx: series({ 4: measured }),
+      exact: series({ 4: { "8K": cell("0.7.3") } }),
+    })],
+  ]);
+
+  const versions = ({ engines }) => Object.fromEntries(Object.entries(engines)
+    .filter(([, engine]) => engine.version).map(([id, engine]) => [id, engine.version]));
+  const before = projectBenchmarkView({ catalog, results });
+  assert.deepEqual(versions(before), {
+    omlx: "0.8.4 to 0.8.6rc10",
+    inferd: "0.7.0 to 0.7.3",
+    inferd_fast: "0.7.0 to 0.7.3",
+    llama: "b999 to b1000",
+    image: "2.0.0",
+    exact: "0.7.0 to 0.7.3",
+  });
+  measured["8K"] = cell("0.8.6");
+  const after = projectBenchmarkView({ catalog, results });
+  assert.deepEqual(versions(after), { ...versions(before), omlx: "0.8.4 to 0.8.6" });
+  assert.equal(catalog.engines.omlx.version, "0.8.4 to 0.8.6rc1");
+  assert.equal(catalog.engines.inferd.version, undefined);
+});
+
+test("external engine version comparison preserves numeric release ordering and validation", async () => {
+  const { compareExternalVersions } = await import("./verify.mjs");
+  const path = "example/text/engine/4/8K";
+  for (const [one, other, expected] of [
+    ["0.8.6", null, 1],
+    ["0.8.6", "0.8.6rc10", 1],
+    ["0.8.6rc2", "0.8.6rc10", -1],
+    ["0.8.6rc2", "0.8.6rc2", 0],
+    ["0.10.0rc1", "0.9.10", 1],
+  ]) assert.equal(compareExternalVersions(one, other, path), expected);
+  assert.throws(() => compareExternalVersions("0.8.6", "b13132", path),
+    /example\/text\/engine\/4\/8K has an incomparable previous engine version\. Use --force to replace it/);
+});
+
+test("OG fourNote describes each oMLX abort reason", async () => {
+  const { projectBenchmarkView, selectHeadline } = await import("./view.mjs");
+  const store = loadBenchmarkStore();
+  const { catalog, results } = store;
+  const [machine] = catalog.machines;
+  const panel = machine.panels.find(({ id }) => id === catalog.hero.model);
+  const snapshot = results.get(machine.id + "/" + panel.id);
+  const { stop } = selectHeadline(panel, snapshot, catalog.engines)[4].omlx;
+  const points = snapshot.series.omlx.streams[4];
+  const provenance = { source: "legacy_imported_0065b411" };
+
+  for (const [abortReason, memory, expected] of [
+    ["memory_guard", null, "oMLX stopped at " + machine.abortGiB + " GiB"],
+    ["swap_guard", null, "oMLX hit the swap guard"],
+    ["swap_guard", 48.5, "oMLX hit the swap guard at 48.5 GiB"],
+    ["engine_error", 48.5, "oMLX stopped after an engine error"],
+  ]) {
+    points[stop] = { status: "aborted", abortReason, memory, provenance };
+    validateSnapshot(snapshot, machine, panel, catalog);
+    assert.equal(projectBenchmarkView(store).ogReadouts().fourNote, expected);
+  }
 });

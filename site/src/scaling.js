@@ -62,7 +62,18 @@ export function seriesLabel(model, id, extraStop) {
 }
 
 /** Measured checkpoint for a series, falling back to the model's main format. */
-export const seriesCheckpoint = (model, id) => model.seriesCheckpoint?.[id] ?? model.checkpoint;
+export function seriesCheckpoint(model, id) {
+  const label = model.seriesCheckpoint?.[id];
+  if (label != null) return label;
+  const { checkpoint } = model;
+  if (model.image || isSelf(id) || !checkpoint) return checkpoint;
+  const matches = (point) => isFinished(point) && point.checkpoint === checkpoint;
+  const recordedElsewhere = ["1", "4"].some((width) =>
+    Object.entries(model.runs?.[width] ?? {}).some(([series, point]) => series !== id && matches(point)) ||
+    Object.entries(model.scaling?.[width] ?? {}).some(([series, points]) =>
+      series !== id && points.some(matches)));
+  return recordedElsewhere ? model.seriesFormat?.[id] : checkpoint;
+}
 
 /** A cell can name its checkpoint only when it finished. */
 export const pointCheckpoint = (model, id, point) =>
@@ -101,22 +112,30 @@ export function checkpointDisplay(model) {
   return { labels, mixed, showSeries };
 }
 
-/** Group adjacent stops by checkpoint within each visible series and stream count. */
+/** Group adjacent stops by checkpoint and recorded runtime version. */
 export function checkpointRanges(model, series = []) {
-  const { stops } = model.scaling;
-  return chartStreams(model.scaling).flatMap((width) => [...series].flatMap((id) => {
+  const { scaling } = model;
+  const { stops } = scaling;
+  const streams = chartStreams(scaling);
+  const rivals = seriesIds(scaling).filter((id) => !isSelf(id) && streams.some((width) =>
+    scaling[width][id]?.some((point) => isFinished(point) && (point.checkpoint || point.runtimeVersion))));
+  const ids = [...series, ...rivals];
+  return streams.flatMap((width) => ids.flatMap((id) => {
     const groups = new Map();
-    for (const [index, point] of (model.scaling[width][id] ?? []).entries()) {
+    for (const [index, point] of (scaling[width][id] ?? []).entries()) {
+      if (!isFinished(point)) continue;
       const checkpoint = pointCheckpoint(model, id, point);
-      if (!checkpoint) continue;
-      if (!groups.has(checkpoint)) groups.set(checkpoint, []);
-      const ranges = groups.get(checkpoint);
+      const runtimeVersion = point.runtimeVersion;
+      if (!checkpoint && !runtimeVersion) continue;
+      const key = JSON.stringify([checkpoint, runtimeVersion]);
+      if (!groups.has(key)) groups.set(key, { checkpoint, runtimeVersion, ranges: [] });
+      const { ranges } = groups.get(key);
       const last = ranges.at(-1);
       if (last?.end === index - 1) last.end = index;
       else ranges.push({ start: index, end: index });
     }
-    return [...groups].map(([checkpoint, ranges]) => ({
-      width, id, checkpoint, ranges: ranges.map(({ start, end }) => [stops[start], stops[end]]),
+    return [...groups.values()].map(({ checkpoint, runtimeVersion, ranges }) => ({
+      width, id, checkpoint, runtimeVersion, ranges: ranges.map(({ start, end }) => [stops[start], stops[end]]),
     }));
   }));
 }
@@ -294,11 +313,11 @@ export function series(points, key, top) {
   return { coords, line, solid, gap, area };
 }
 
-/** The first stop a runtime aborted, stalled or timed out at, or -1. */
-export const firstStop = (points) => points.findIndex((p) => Boolean(p && (p.aborted || p.stalled || p.timeout)));
+const isStopped = (point) => Boolean(point && (point.aborted || point.stalled || point.timeout));
+const isMemoryGuard = (point) => point.aborted && (point.abortReason == null || point.abortReason === "memory_guard");
 
-/** The first stop where a runtime aborted on the memory guard, or -1. */
-export const firstAbort = (points) => points.findIndex((p) => Boolean(p?.aborted));
+/** The first stop a runtime aborted, stalled or timed out at, or -1. */
+export const firstStop = (points) => points.findIndex(isStopped);
 
 /**
  * First trailing stop where every rival present at that stop failed (aborted, stalled or timed out)
@@ -312,10 +331,30 @@ export function allRivalsStoppedAt(pts, stopsLen) {
   for (let i = stopsLen - 1; i >= 0; i--) {
     const entries = rivals.map((id) => pts[id]?.[i]).filter(Boolean);
     if (!entries.length) break;
-    if (entries.every((p) => p.aborted || p.stalled || p.timeout)) zoneStart = i;
+    if (entries.every(isStopped)) zoneStart = i;
     else break;
   }
   return zoneStart;
+}
+
+/** Derive the stop marks and the kind of trailing zone from the rival results. */
+export function rivalStops(points, stopsLen) {
+  const zone = allRivalsStoppedAt(points, stopsLen);
+  const stopped = Object.entries(points).filter(([id]) => !isSelf(id)).flatMap(([id, series]) =>
+    series.flatMap((point, index) => isStopped(point) ? [{ id, index, point }] : []));
+  const inZone = zone < 0 ? [] : stopped.filter(({ index }) => index >= zone);
+  const memoryGuard = stopped.some(({ point }) => isMemoryGuard(point));
+  const memoryZone = inZone.length > 0 && inZone.every(({ point }) => isMemoryGuard(point));
+  const mixedZone = !memoryZone && inZone.some(({ point }) => isMemoryGuard(point));
+  const marks = zone < 0 || mixedZone ? stopped : stopped.filter(({ index }) => index < zone);
+  return { zone, memoryGuard, memoryZone, marks };
+}
+
+/** Find the y coordinate of a stop mark. On the memory axis the mark needs a peak or guard value. */
+export function stopMarkerY(point, metric, top, abortGiB) {
+  if (metric.key !== "memory") return metric.lowerWins ? 10 : VB.h - 10;
+  const memory = point.memory ?? (isMemoryGuard(point) ? abortGiB : null);
+  return memory == null ? null : r1(VB.h - (Math.min(memory, top) / top) * VB.h);
 }
 
 /** A dot at each point: zero-length subpaths, drawn as round caps. */

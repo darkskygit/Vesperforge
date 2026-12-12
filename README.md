@@ -152,13 +152,17 @@ layouts match. Pass `--quant-cache DIR` (or `quant_cache_dir` in
 
 Primary text tables below report **Offline CLI Microbench** runs (`vesperforge
 --streams W`) alongside HTTP and CLI baselines. Text runs use greedy
-decoding and share checkpoints where supported. The baselines include
-`oMLX` (`0.8.6rc1` on M5 Ultra `1M` and M5 Pro `Qwen4-35B-A3B`,
-`0.8.5` on M5 Max and M5 Pro `Qwen3.8-27B`, `0.8.4` at `200K`), `oMLX Lightning`
-`0.8.6rc1` on M5 Ultra and M5 Pro / `0.8.5` on M5 Max, `inferd 0.7.3` on M5
-Ultra / `0.7.0` on M5 Max, `llama.cpp` `b13132` with `-kvu` unified KV on M5
-Ultra and M5 Pro / `b13019` `1M W=4` stall, `vllm-metal 0.34.0`, `SGLang-MLX`
-and ComfyUI.
+decoding and share checkpoints where supported. When a series includes new
+external receipts, its table rows show known versions.
+See the [benchmark site](https://vesperforge.dev/#benchmarks) for the version at
+each measured Vesperforge curve point and the collapsed
+[historical runtime settings](docs/benchmarks.md#per-machine-ttft-and-e2e-tables)
+for imported baselines such as oMLX, oMLX Lightning and inferd. Each cell's
+`engineVersion` in [`benchmarks/results/`](benchmarks/results/) gives the
+recorded version when known. The tables also cover vllm-metal, SGLang-MLX and ComfyUI.
+Historical `llama.cpp b13132` runs on M5 Ultra and M5
+Pro used `-kvu` for unified KV, and the [M5 Ultra `1M W=4` stall](docs/benchmark-history.md#additional-runtimes-on-apple-m5-ultra-256-gib)
+was recorded with `b13019`.
 
 On M5 Ultra, the Vesperforge v0.0.35 SafeTensors sweep for Qwen4-35B-A3B cuts
 prompts at natural conversation boundaries from `8K` to `512K` and uses
@@ -169,8 +173,7 @@ for the other models and hosts.
 
 `W` is the number of submitted concurrent streams. The active decode width
 can vary with runtime scheduling. `TG` is generated tokens (`out - 1`) over the union of
-active `[first_token, last_token]` decode intervals (with steady-state
-`tg_active` in parentheses where clean post-warmup isolation exists), `E2E` is
+active `[first_token, last_token]` decode intervals, `E2E` is
 batch wall time from admission to last token, `TTFT` is `min / max` time to
 first token (`n/a` when upstream receipts omitted per-stream first tokens), and
 memory is peak process physical footprint (`0.0 MiB` host swap delta across every
@@ -179,6 +182,13 @@ Vesperforge cell). See [`docs/benchmarks.md`](docs/benchmarks.md) for the full
 (with collapsed runtime commands and flags),
 continuous-batching tradeoffs, reproduction commands and full `8K` to `1M`
 scaling curves.
+
+Engine timing is measured inside the runtime, while SSE timing uses the first
+and last token-bearing events received by the client and includes transport.
+For new external receipts, steady decode (`tg_active`) appears in parentheses
+only with complete native decode-step timing that excludes warm-up. Historical
+imports retain upstream values. Missing step timings prevent independent
+recalculation of some of those values.
 
 ### Apple M5 Ultra (256 GiB): language models
 

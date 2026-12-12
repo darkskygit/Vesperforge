@@ -1,22 +1,22 @@
 import { Fragment, memo, useMemo, useState } from "react";
 import {
-  TICKS, VB, allRivalsStoppedAt, chartLayers, chartStreams, checkpointRanges, defaultAt, defaultHardware, dots, firstAbort,
-  firstStop, isSelf, metricsForScaling, r1, seriesIds, seriesLabel, seriesVersionSpan, shortStop,
-  stopAt, stopMarkerPath, streamTitle, tickText, toneClass, xAt,
+  TICKS, VB, chartLayers, chartStreams, checkpointRanges, defaultAt, defaultHardware, dots,
+  isSelf, metricsForScaling, r1, rivalStops, seriesIds, seriesLabel, seriesVersionSpan, shortStop,
+  stopAt, stopMarkerPath, stopMarkerY, streamTitle, tickText, toneClass, xAt,
 } from "../scaling.js";
 import { ChoiceButton } from "./ChoiceButton.jsx";
 import { ScalingReadout } from "./ScalingReadout.jsx";
 
 const at = (i, shown) => i === shown ? " is-at" : "";
 
-function ChartLayer({ layer, drawOrder, rivals, points, stops, zoneStop, anyAbort, hw, shown }) {
+function ChartLayer({ layer, drawOrder, stops, marks, memoryGuard, hw, shown }) {
   const { metric, top, paths } = layer;
   const limitY = r1(VB.h - (hw.abortGiB / top) * VB.h);
   const n = stops.length;
   return (
     <g className="scale-layer" data-metric={metric.key}>
       {!metric.lowerWins && paths.vf?.area && <path className="scale-area" d={paths.vf.area} />}
-      {metric.key === "memory" && anyAbort && <line className="scale-limit" x1="0" x2={VB.w} y1={limitY} y2={limitY} />}
+      {metric.key === "memory" && memoryGuard && <line className="scale-limit" x1="0" x2={VB.w} y1={limitY} y2={limitY} />}
       {drawOrder.map((id) => {
         const { gap, solid } = paths[id];
         const tone = toneClass(id);
@@ -31,12 +31,12 @@ function ChartLayer({ layer, drawOrder, rivals, points, stops, zoneStop, anyAbor
         const d = dots(paths[id].coords);
         return d ? <path key={id} className={`scale-dots ${toneClass(id)}`} d={d} /> : null;
       })}
-      {rivals.flatMap((id) => (points[id] ?? []).map((point, index) => {
-        if ((!point?.aborted && !point?.stalled && !point?.timeout) || (zoneStop >= 0 && index >= zoneStop)) return null;
+      {marks.map(({ id, point, index }) => {
+        const y = stopMarkerY(point, metric, top, hw.abortGiB);
+        if (y == null) return null;
         const x = r1(xAt(index, n));
-        const y = metric.key === "memory" ? r1(VB.h - ((point.memory ?? hw.abortGiB) / top) * VB.h) : (metric.lowerWins ? 10 : VB.h - 10);
         return <path key={`${id}-${index}`} className={`scale-stop-mark ${toneClass(id)}`} d={stopMarkerPath(x, y)} />;
-      }))}
+      })}
       {stops.map((stop, index) => (
         <g key={stop} className={`scale-ring${at(index, shown)}`} data-i={index}>
           {drawOrder.map((id) => {
@@ -58,15 +58,13 @@ export function ScalingChart({
 }) {
   const { stops } = model.scaling;
   const points = model.scaling[streams];
-  const { rivals, drawOrder, layers } = useMemo(() => {
+  const n = stops.length;
+  const { rivals, drawOrder, layers, zone: zoneStop, memoryGuard, marks } = useMemo(() => {
     const ids = seriesIds(model.scaling);
     const rivals = ids.filter((id) => !isSelf(id));
     const order = [...rivals.slice().reverse(), ...ids.filter(isSelf).reverse()];
-    return { rivals, drawOrder: order, layers: chartLayers(model, streams, hw, order) };
-  }, [model, streams, hw]);
-  const n = stops.length;
-  const zoneStop = allRivalsStoppedAt(points, n);
-  const anyAbort = rivals.some((id) => firstAbort(points[id] ?? []) >= 0);
+    return { rivals, drawOrder: order, layers: chartLayers(model, streams, hw, order), ...rivalStops(points, n) };
+  }, [model, streams, hw, points, n]);
   const zoneX = zoneStop > 0 ? r1((xAt(zoneStop - 1, n) + xAt(zoneStop, n)) / 2) : 0;
   let zoneWord;
   if (zoneStop >= 0) {
@@ -105,8 +103,8 @@ export function ScalingChart({
               const x = r1(xAt(index, n));
               return <line key={stop} className={`scale-cursor${at(index, shown)}`} data-i={index} x1={x} x2={x} y1="0" y2={VB.h} />;
             })}
-            {layers.map((layer) => <ChartLayer key={layer.metric.key} layer={layer} drawOrder={drawOrder} rivals={rivals} points={points}
-              stops={stops} zoneStop={zoneStop} anyAbort={anyAbort} hw={hw} shown={shown} />)}
+            {layers.map((layer) => <ChartLayer key={layer.metric.key} layer={layer} drawOrder={drawOrder}
+              stops={stops} marks={marks} memoryGuard={memoryGuard} hw={hw} shown={shown} />)}
           </svg>
           {zoneWord && <span className="scale-zone-label">{zoneWord}</span>}
         </div>
@@ -120,20 +118,16 @@ export function ScalingChart({
 
 function Legend({ model, streams, hw }) {
   const ids = seriesIds(model.scaling);
-  const rivals = ids.filter((id) => !isSelf(id));
-  let anyAbort = false;
-  let anyZone = false;
+  let anyMemoryGuard = false;
+  let anyMemoryZone = false;
+  let anyOtherZone = false;
   let anyStopMark = false;
   for (const stream of streams) {
-    const points = model.scaling[stream];
-    const zone = allRivalsStoppedAt(points, model.scaling.stops.length);
-    anyZone ||= zone >= 0;
-    for (const id of rivals) {
-      const runtime = points[id] ?? [];
-      const stopped = firstStop(runtime);
-      anyAbort ||= firstAbort(runtime) >= 0;
-      anyStopMark ||= stopped >= 0 && (zone < 0 || stopped < zone);
-    }
+    const { zone, memoryZone, memoryGuard, marks } = rivalStops(model.scaling[stream], model.scaling.stops.length);
+    anyMemoryGuard ||= memoryGuard;
+    anyMemoryZone ||= memoryZone;
+    anyOtherZone ||= zone >= 0 && !memoryZone;
+    anyStopMark ||= marks.length > 0;
   }
   return (
     <ul className="scale-legend" aria-label="Legend">
@@ -142,8 +136,14 @@ function Legend({ model, streams, hw }) {
         const label = seriesLabel(model, id);
         return <li key={id} className={toneClass(id)}><span className="legend-line" aria-hidden="true"></span>{version ? `${label} ` : label}{version && <span className="legend-ver">{version}</span>}</li>;
       })}
-      {anyAbort && <li><span className={anyZone ? "legend-zone" : "legend-limit"} aria-hidden="true"></span>{`Memory guard (${hw.abortGiB} GiB)`}</li>}
-      {anyStopMark && <li><span className="legend-stop" aria-hidden="true">×</span>Stopped</li>}
+      {anyMemoryGuard && <li><span className={anyMemoryZone && !anyOtherZone ? "legend-zone" : "legend-limit"} aria-hidden="true"></span>{`Memory guard (${hw.abortGiB} GiB)`}</li>}
+      {(anyOtherZone || anyStopMark) && (
+        <li>
+          {anyOtherZone && <span className="legend-zone" aria-hidden="true"></span>}
+          {anyStopMark && <span className="legend-stop" aria-hidden="true">×</span>}
+          Stopped
+        </li>
+      )}
     </ul>
   );
 }
@@ -158,11 +158,12 @@ function RunNotes({ model, note, checkpoints }) {
           <summary>Run notes</summary>
           <ul>
             {note?.details?.map((item) => <li key={item}>{item}</li>)}
-            {checkpoints.map(({ width, id, checkpoint, ranges }) => {
+            {checkpoints.map(({ width, id, checkpoint, runtimeVersion, ranges }) => {
               const scope = ranges.map(([start, end]) => start === end ? start : `${start} to ${end}`).join(", ");
               return (
-                <li key={`${width}-${id}-${checkpoint}`} className="scale-checkpoint">
-                  {`${seriesLabel(model, id)}, ${streamTitle(model, width)}, ${scope}`} <span className="scale-also-num">{checkpoint}</span>
+                <li key={JSON.stringify([width, id, checkpoint, runtimeVersion])} className="scale-checkpoint">
+                  {`${seriesLabel(model, id)}, ${streamTitle(model, width)}, ${scope}`} {runtimeVersion && <span className="scale-also-num">{runtimeVersion}</span>}
+                  {runtimeVersion && checkpoint && " "}{checkpoint && <span className="scale-also-num">{checkpoint}</span>}
                 </li>
               );
             })}

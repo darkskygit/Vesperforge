@@ -41,6 +41,8 @@ Models with multiple formats or precisions (such as SafeTensors and GGUF) share 
 public repository or the measured weight format and use `seriesCheckpoint` for runtime overrides.
 For a successful cell with a recorded public checkpoint, the view supplies `point.checkpoint`.
 The site uses that label for the cell, then falls back to the series label and the model label.
+When another text runtime recorded the model label as its checkpoint, the site uses the comparison
+series' format if there is no recorded checkpoint or series label for that result.
 The table shares a label when all successful rows in the group use it. Failed rows carry no checkpoint.
 The panel heading groups stable labels by visible Vesperforge series, or by successful Vesperforge
 runs on bar panels. For a series with mixed sources, the chart readout names the checkpoint at the
@@ -49,6 +51,9 @@ their existing format labels.
 Each model stamps its measured Vesperforge release via `seriesVersion` with optional per-point
 `vfVersion` overrides for mixed-version cells. The chart legend spans finished points in the
 displayed curves. The release range in the heading covers both chart and table results.
+When a comparison runtime records a public checkpoint for a text series, the table shows each row's
+recorded `runtimeVersion` when available, including stopped runs. Run notes groups successful chart
+points by runtime, stream count, and adjacent stops that share the same version and checkpoint label.
 Charts draw one metric at a time
 (union generation, steady decode, prefill, batch E2E, TTFT and peak memory for text, or time per
 image and peak memory with a `Lower is better` direction indicator for images), one stream beside

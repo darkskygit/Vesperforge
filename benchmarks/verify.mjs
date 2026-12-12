@@ -1,4 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -6,7 +7,9 @@ import { crc32 } from "node:zlib";
 import {
   defaultRepoRoot, engineFor, isMain, loadBenchmarkStore, projectBenchmarkView, readJson, selectHeadline, seriesStops, summaryLimit,
 } from "./project.mjs";
+import { externalTextCell } from "./external-text.mjs";
 import { checkDocs } from "./sync-docs.mjs";
+import { compareDottedVersions } from "./view.mjs";
 import { MARK, OG_THEME } from "../site/src/brand.js";
 
 const schema = readJson(join(defaultRepoRoot, "benchmarks", "schema.json"));
@@ -142,16 +145,29 @@ export function compareVersions(one, other) {
   return 0;
 }
 
+const externalVersion = new RegExp(schema.$defs.externalVersion.pattern);
+
+export function compareExternalVersions(one, other, path) {
+  if (other === null) return 1;
+  if (!externalVersion.test(other)) reject(path, "has an incomparable previous engine version. Use --force to replace it");
+  return compareDottedVersions(one, other);
+}
+
 export function validateCell(cell, machine, panel, engine, path) {
   validateShape(cell, engine.self ? "selfCell" : "cell", path);
   checkPublicData(cell, path);
-  if (engine.self) {
-    if (cell.provenance.source === "measured" && "v" + cell.engineVersion !== cell.provenance.releaseTag) {
-      reject(path, "has conflicting engine and release versions");
-    }
+  const { source, releaseTag } = cell.provenance;
+  if (source === "measured") {
+    if (!engine.self) reject(path, "measured provenance requires a Vesperforge series");
+    if ("v" + cell.engineVersion !== releaseTag) reject(path, "has conflicting engine and release versions");
   }
+  if (source === "external" && panel.modality !== "text") reject(path, "external provenance requires a text series");
   const metrics = cell.metrics;
-  if ((metrics?.memory ?? cell.memory) > machine.abortGiB) reject(path, "exceeds the host memory guard");
+  if (source === "external" && cell.status === "aborted") {
+    if (cell.memory !== cell.provenance.peakBytes / 2 ** 30) reject(path, "has memory that differs from external evidence");
+  } else if ((metrics?.memory ?? cell.memory) > machine.abortGiB) {
+    reject(path, "exceeds the host memory guard");
+  }
   if (cell.status !== "ok") return;
   validateShape(metrics, panel.modality === "text" ? "textMetrics" : "imageMetrics", path + ".metrics");
   if (panel.modality !== "text") return;
@@ -186,8 +202,9 @@ export function validateCatalog(catalog) {
     for (const panel of machine.panels) {
       for (const [id, checkpoints] of Object.entries(panel.publicCheckpoints ?? {})) {
         const path = machine.id + "/" + panel.id + ".publicCheckpoints." + id;
-        if (!engineFor(panel, catalog.engines, id)?.self || id !== "vf" && !Object.hasOwn(panel.seriesTargets ?? {}, id)) {
-          reject(path, "must name a Vesperforge release series supported by the panel");
+        const engine = engineFor(panel, catalog.engines, id);
+        if (!engine || (engine.self ? id !== "vf" && !Object.hasOwn(panel.seriesTargets ?? {}, id) : panel.modality !== "text")) {
+          reject(path, "must name a supported Vesperforge release series or a text rival");
         }
         for (const checkpoint of checkpoints) {
           const repositories = checkpoint.split(" + ");
@@ -234,6 +251,11 @@ export function validateSnapshot(snapshot, machine, panel, { engines, promptToke
   validatePromptStops(panel, promptTokenRanges, path);
   const ids = Object.keys(snapshot.series);
   if (ids[0] !== "vf") reject(path, "must list vf first");
+  for (const id of Object.keys(panel.publicCheckpoints ?? {})) {
+    if (!engineFor(panel, engines, id)?.self && !Object.hasOwn(snapshot.series, id)) {
+      reject(path + "/" + id, "public checkpoints require an existing text rival series");
+    }
+  }
   let rivalSeen = false;
   for (const [id, series] of Object.entries(snapshot.series)) {
     const at = path + "/" + id;
@@ -256,6 +278,18 @@ export function validateSnapshot(snapshot, machine, panel, { engines, promptToke
         }
         validateCell(cell, machine, panel, engine, cellPath);
         validatePublicCheckpoint(cell.checkpoint, panel, id, cellPath + ".checkpoint");
+        if (cell.provenance.source === "external") {
+          const { cellDigest, source, ...evidence } = cell.provenance;
+          const { engineVersion, checkpoint } = cell;
+          const receipt = { kind: "externalText", machine: machine.id, model: panel.id, series: id,
+            engineVersion, checkpoint, streams: Number(width), stop, evidence };
+          const expected = externalTextCell(receipt, promptTokenRanges[stop], machine.abortGiB, cellPath);
+          if (cell.status !== expected.status || cell.abortReason !== expected.abortReason) {
+            reject(cellPath, "has a status or abort reason that differs from external evidence");
+          }
+          if (!isDeepStrictEqual(cell.metrics, expected.metrics)) reject(cellPath, "has metrics that differ from external evidence");
+          if (cellDigest !== expected.provenance.cellDigest) reject(cellPath, "has a digest that differs from external evidence");
+        }
         if (panel.modality === "text" && cell.status === "ok" && cell.provenance.source === "measured") {
           const fixed = id === "vf" ? panel.fixedInputTokens?.[stop] : undefined;
           const range = fixed === undefined ? promptTokenRanges[stop] : [fixed, fixed];

@@ -55,34 +55,28 @@
     },
     "omlx": {
       "name": "oMLX",
-      "version": "0.8.4 to 0.8.6rc1",
       "tone": "tone-1"
     },
     "omlx_spec": {
       "name": "oMLX Lightning",
-      "version": "0.8.5 to 0.8.6rc1",
       "tone": "tone-2"
     },
     "inferd": {
       "name": "inferd exact",
       "family": "inferd",
-      "version": "0.7.0 to 0.7.3",
       "tone": "tone-3"
     },
     "inferd_fast": {
       "name": "inferd fast",
       "family": "inferd",
-      "version": "0.7.0 to 0.7.3",
       "tone": "tone-4"
     },
     "llama": {
       "name": "llama.cpp",
-      "version": "b13019 to b13132",
       "tone": "tone-4"
     },
     "vllm": {
       "name": "vllm-metal",
-      "version": "0.34.0",
       "tone": "tone-2"
     },
     "sglang": {
@@ -714,6 +708,12 @@
           "publicCheckpoints": {
             "vf": [
               "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+            ],
+            "omlx": [
+              "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+            ],
+            "omlx_spec": [
+              "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
             ]
           },
           "seriesCheckpoint": {
@@ -793,6 +793,15 @@
             "vf": [
               "Jundot/Qwen3.8-27B-oQ4e-mtp",
               "mlx-community/Qwen3.8-27B-4bit"
+            ],
+            "omlx": [
+              "mlx-community/Qwen3.8-27B-4bit"
+            ],
+            "inferd": [
+              "mlx-community/Qwen3.8-27B-4bit + incoai/Qwen3.8-27B-DFlash2"
+            ],
+            "inferd_fast": [
+              "mlx-community/Qwen3.8-27B-4bit + incoai/Qwen3.8-27B-DFlash2"
             ]
           },
           "seriesCheckpoint": {},

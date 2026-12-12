@@ -37,7 +37,8 @@ export function ResultRows({ model, streams, run, guard }) {
   return rows.map(({ id, result, checkpoint }, index) => {
     const stop = result.ctx ?? result.res;
     const label = seriesLabel(model, id, stop && stop !== context ? stop : null);
-    const version = pointVersion(model, id, result);
+    const vfVersion = pointVersion(model, id, result);
+    const version = vfVersion ? `v${vfVersion}` : result.runtimeVersion;
     return (
       <tr key={id} className={index === 0 ? "group-start" : undefined}>
         {index === 0 && (
@@ -47,7 +48,7 @@ export function ResultRows({ model, streams, run, guard }) {
           </th>
         )}
         <td className={isSelf(id) ? "t-engine is-self" : "t-engine"}>
-          {version ? `${label} ` : label}{version && <span className="t-ver">{`v${version}`}</span>}
+          {version ? `${label} ` : label}{version && <span className="t-ver">{version}</span>}
           {checkpoints.size !== 1 && checkpoint && <span className="t-ckpt">{checkpoint}</span>}
         </td>
         <ResultCells model={model} result={result} guard={guard} />

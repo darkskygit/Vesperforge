@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { defaultRepoRoot, engineFor, formatNumber, isMain, loadBenchmarkStore, selectHeadline, streamWidths } from "./project.mjs";
+import {
+  defaultRepoRoot, engineFor, formatNumber, isMain, loadBenchmarkStore, recordedRuntimeNames, selectHeadline, streamWidths,
+} from "./project.mjs";
 import { replaceFiles, withRepositoryLock } from "./storage.mjs";
 
 const textHeader = [
@@ -53,6 +55,11 @@ function readmeRuntime(panel, engines, id, width) {
   }[panel.seriesEngines?.[id] ?? id] ?? engineFor(panel, engines, id).name);
 }
 
+function recordedRuntime(names, id, cell) {
+  const name = names.get(id);
+  return name && cell.engineVersion ? name + " `" + cell.engineVersion + "`" : name;
+}
+
 function textMetrics(cell, width, activePolicy) {
   const { prefill, decode, tg_active: active, e2e, ttft_min: min, ttft_max: max } = cell.metrics ?? {};
   if (cell.status === "stalled") return ["stalled", "stalled", "n/a", "n/a"];
@@ -62,7 +69,7 @@ function textMetrics(cell, width, activePolicy) {
   return [num(prefill), tg, num(e2e), ttft];
 }
 
-function readmeRows(machine, panel, snapshot, engines) {
+function readmeRows(machine, panel, snapshot, engines, recordedNames) {
   const image = panel.modality === "image";
   const runs = selectHeadline(panel, snapshot, engines);
   const groups = panel.readme.formatGroups ?? [null];
@@ -76,7 +83,8 @@ function readmeRows(machine, panel, snapshot, engines) {
         if (group && !group.includes(id) || panel.readme.omitRows?.[width]?.includes(id)) continue;
         const { stop, cell } = bucket[id];
         const format = readmeFormat(panel, id);
-        const prefix = [model, format, stop, width, readmeRuntime(panel, engines, id, width)];
+        const runtime = recordedRuntime(recordedNames, id, cell) ?? readmeRuntime(panel, engines, id, width);
+        const prefix = [model, format, stop, width, runtime];
         const memory = displayMemory(cell, machine, true);
         const metrics = image ? [num(cell.metrics?.seconds)] : textMetrics(cell, width, panel.readme.active?.[width + ":" + id]);
         lines.push(row([...(image ? [machine.readmeHost] : []), ...prefix, ...metrics, memory]));
@@ -86,7 +94,7 @@ function readmeRows(machine, panel, snapshot, engines) {
   return lines;
 }
 
-function docRows(machine, panel, snapshot, engines) {
+function docRows(machine, panel, snapshot, engines, recordedNames) {
   const lines = [];
   const ids = sortedIds(Object.keys(snapshot.series), panel.docs?.seriesOrder);
   for (const width of streamWidths) {
@@ -96,7 +104,8 @@ function docRows(machine, panel, snapshot, engines) {
         if (!cell || panel.docs?.omitCells?.includes([width, stop, id].join(":"))) continue;
         const engine = engineFor(panel, engines, id);
         const format = engine.self || id === "llama" ? panel.seriesFormat[id] : null;
-        const name = engine.name + (format ? " (" + format + ")" : "");
+        const runtime = recordedRuntime(recordedNames, id, cell) ?? engine.name;
+        const name = runtime + (format ? " (" + format + ")" : "");
         const { ttft_min, ttft_max, e2e, tg_active, decode } = cell.metrics ?? {};
         const stalled = cell.status === "stalled";
         lines.push(row([
@@ -202,8 +211,9 @@ function generate(store) {
     for (const panel of machine.panels) {
       const result = results.get(machine.id + "/" + panel.id);
       const image = panel.modality === "image";
-      (image ? images : text).push(...readmeRows(machine, panel, result, engines));
-      if (!image) docs.push("", "#### " + panel.name, "", ...docsHeader, ...docRows(machine, panel, result, engines));
+      const recordedNames = recordedRuntimeNames(panel, result, engines);
+      (image ? images : text).push(...readmeRows(machine, panel, result, engines, recordedNames));
+      if (!image) docs.push("", "#### " + panel.name, "", ...docsHeader, ...docRows(machine, panel, result, engines, recordedNames));
     }
     docs.push("");
     readme[machine.id + "-text"] = text;

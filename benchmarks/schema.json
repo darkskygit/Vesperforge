@@ -1098,6 +1098,316 @@
             "memory"
           ],
           "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/externalCell"
+        }
+      ]
+    },
+    "externalVersion": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:rc(?:0|[1-9][0-9]*))?$"
+    },
+    "externalLane": {
+      "type": "object",
+      "properties": {
+        "admittedNs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "firstNs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lastNs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "outputTokens": {
+          "const": 128
+        },
+        "cachedTokens": {
+          "const": 0
+        }
+      },
+      "required": [
+        "admittedNs",
+        "firstNs",
+        "lastNs",
+        "inputTokens",
+        "outputTokens",
+        "cachedTokens"
+      ],
+      "additionalProperties": false
+    },
+    "externalEvidence": {
+      "type": "object",
+      "properties": {
+        "artifactSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "modelSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "fixtureSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "configSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "clock": {
+          "enum": [
+            "engine",
+            "sse"
+          ]
+        },
+        "measuredAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?Z$"
+        },
+        "wallNs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "peakBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "benchGuardOk": {
+          "type": "boolean"
+        },
+        "swapDeltaMib": {
+          "type": "number",
+          "minimum": 0
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/externalLane"
+          },
+          "minItems": 1,
+          "maxItems": 4
+        },
+        "activeDecodeNs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "const": "external"
+        },
+        "cellDigest": {
+          "$ref": "#/$defs/hash"
+        }
+      },
+      "required": [
+        "artifactSha256",
+        "modelSha256",
+        "fixtureSha256",
+        "configSha256",
+        "clock",
+        "measuredAt",
+        "wallNs",
+        "peakBytes",
+        "benchGuardOk",
+        "swapDeltaMib"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "benchGuardOk": {
+              "const": true
+            },
+            "swapDeltaMib": {
+              "const": 0
+            }
+          },
+          "required": [
+            "lanes"
+          ],
+          "dependentSchemas": {
+            "activeDecodeNs": {
+              "type": "object",
+              "properties": {
+                "clock": {
+                  "const": "engine"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "benchGuardOk": {
+              "const": false
+            },
+            "lanes": false,
+            "activeDecodeNs": false
+          }
+        }
+      ]
+    },
+    "externalReceipt": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "externalText"
+        },
+        "machine": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "series": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "engineVersion": {
+          "$ref": "#/$defs/externalVersion"
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/publicCheckpoint"
+        },
+        "streams": {
+          "enum": [
+            1,
+            4
+          ]
+        },
+        "stop": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*[KM]$"
+        },
+        "evidence": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/externalEvidence"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "source": false,
+                "cellDigest": false
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "machine",
+        "model",
+        "series",
+        "engineVersion",
+        "checkpoint",
+        "streams",
+        "stop",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "externalCell": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "ok",
+            "aborted"
+          ]
+        },
+        "engineVersion": {
+          "$ref": "#/$defs/externalVersion"
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/publicCheckpoint"
+        },
+        "metrics": {
+          "$ref": "#/$defs/textMetrics"
+        },
+        "memory": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "provenance": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/externalEvidence"
+            },
+            {
+              "type": "object",
+              "required": [
+                "source",
+                "cellDigest"
+              ]
+            }
+          ]
+        },
+        "abortReason": {
+          "enum": [
+            "memory_guard",
+            "swap_guard"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "engineVersion",
+        "checkpoint",
+        "provenance"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "ok"
+            },
+            "abortReason": false,
+            "memory": false,
+            "provenance": {
+              "type": "object",
+              "properties": {
+                "benchGuardOk": {
+                  "const": true
+                }
+              }
+            }
+          },
+          "required": [
+            "metrics"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "aborted"
+            },
+            "metrics": false,
+            "provenance": {
+              "type": "object",
+              "properties": {
+                "benchGuardOk": {
+                  "const": false
+                }
+              }
+            }
+          },
+          "required": [
+            "abortReason",
+            "memory"
+          ]
         }
       ]
     },
@@ -1317,6 +1627,9 @@
             },
             "status": {
               "const": "ok"
+            },
+            "provenance": {
+              "$ref": "#/$defs/provenance"
             }
           },
           "required": [

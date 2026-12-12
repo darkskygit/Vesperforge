@@ -3,8 +3,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
+import { engineFor, projectBenchmarkView, recordedRuntimeNames } from "../../benchmarks/view.mjs";
 import { models, machines, abortGiB, machine, headlineRuns, engines } from "./data/index.js";
-import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesCheckpoint, seriesLabel, shortStop, isFinished, isSelf, firstStop, defaultAt, compareSemver, formatVersionSpan, checkpointDisplay, pointCheckpoint, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
+import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, r1, xAt, stopAt, stopMarkerPath, stopMarkerY, rivalStops, series, seriesIds, seriesCheckpoint, seriesLabel, shortStop, isFinished, isSelf, firstStop, defaultAt, compareSemver, formatVersionSpan, checkpointDisplay, pointCheckpoint, pointVersion, seriesVersionSpan, modelVersionSpan } from "./scaling.js";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { gain, num } from "./format.js";
@@ -219,6 +220,90 @@ for (const n of [2, 3, 5, 6, 9]) {
     assert.doesNotMatch(scaleChart(m, 1, machine), /class="scale-zone"/, "no zone when nothing stopped");
   });
 }
+
+test("swap and engine stops only mark the memory axis when they recorded a peak", () => {
+  const hw = machines.find(({ id }) => id === "m5-max");
+  const model = synthetic(4);
+  const { scaling } = model;
+  scaling[4].omlx = [...scaling[1].omlx];
+  const swap = { aborted: true, abortReason: "swap_guard" };
+  const error = { aborted: true, abortReason: "engine_error", memory: hw.abortGiB - 4 };
+  scaling[4].omlx[1] = swap;
+  scaling[4].omlx[2] = error;
+  const memory = METRICS.find(({ key }) => key === "memory");
+  const chart = scaleChart(model, 4, hw);
+  const layer = chart.match(/<g class="scale-layer" data-metric="memory">[\s\S]*?<\/g>/)?.[0] ?? "";
+  const mark = stopMarkerPath(r1(xAt(2, scaling.stops.length)), r1(VB.h - (error.memory / hw.memoryGiB) * VB.h));
+  assert.equal(stopMarkerY(swap, memory, hw.memoryGiB, hw.abortGiB), null);
+  assert.ok(layer.includes(`d="${mark}"`));
+  assert.equal((layer.match(/class="scale-stop-mark /g) ?? []).length, 1);
+  assert.doesNotMatch(chart, /class="scale-limit"/);
+  assert.doesNotMatch(scalePanel(model, hw), /Memory guard/);
+  assert.match(readout(model, "4", "memory", 1, hw), />Swap guard</);
+  assert.match(readout(model, "4", "decode", 2, hw), />Engine error</);
+});
+
+test("swap marks clamp to the memory axis while readouts keep the measured peak and reason", () => {
+  const hw = machines.find(({ id }) => id === "m5-max");
+  const model = synthetic(4);
+  const { scaling } = model;
+  const measured = { aborted: true, abortReason: "swap_guard", memory: 48.5 };
+  const aboveCapacity = { ...measured, memory: hw.memoryGiB + 24 };
+  scaling[4].omlx = [scaling[1].omlx[0], measured, aboveCapacity, scaling[1].omlx[3]];
+  const memory = METRICS.find(({ key }) => key === "memory");
+  const measuredY = r1(VB.h - (measured.memory / hw.memoryGiB) * VB.h);
+  const guardY = r1(VB.h - (hw.abortGiB / hw.memoryGiB) * VB.h);
+  assert.notEqual(measuredY, guardY);
+  assert.equal(stopMarkerY(measured, memory, hw.memoryGiB, hw.abortGiB), measuredY);
+  assert.equal(stopMarkerY(aboveCapacity, memory, hw.memoryGiB, hw.abortGiB), 0);
+
+  const chart = scaleChart(model, 4, hw);
+  const layer = chart.match(/<g class="scale-layer" data-metric="memory">[\s\S]*?<\/g>/)?.[0] ?? "";
+  const measuredMark = stopMarkerPath(r1(xAt(1, scaling.stops.length)), measuredY);
+  const clampedMark = stopMarkerPath(r1(xAt(2, scaling.stops.length)), 0);
+  assert.ok(layer.includes(`d="${measuredMark}"`));
+  assert.ok(layer.includes(`d="${clampedMark}"`));
+  assert.doesNotMatch(chart, /class="scale-limit"/);
+  assert.doesNotMatch(scalePanel(model, hw), /Memory guard/);
+
+  for (const [index, point] of [[1, measured], [2, aboveCapacity]]) {
+    assert.ok(readout(model, "4", "memory", index, hw).includes(`>${num(point.memory)} stopped</span><span class="scale-fig-unit">GiB</span>`));
+    assert.match(readout(model, "4", "decode", index, hw), />Swap guard</);
+  }
+  const rows = render(components.ResultRows, { model, streams: "4", guard: hw.abortGiB,
+    run: { vf: scaling[4].vf[1], omlx: measured } });
+  assert.ok(rows.includes(`Swap guard at ${num(measured.memory)} GiB`));
+});
+
+test("mixed trailing stops preserve memory marks and give the shaded zone a neutral legend", () => {
+  const hw = machines.find(({ id }) => id === "m5-max");
+  const model = synthetic(3);
+  const { scaling } = model;
+  const memoryStop = { aborted: true };
+  const swapStop = { aborted: true, abortReason: "swap_guard" };
+  scaling[4].omlx[2] = memoryStop;
+  scaling[4].inferd = [scaling[1].omlx[0], scaling[1].omlx[1], swapStop];
+  const { zone, memoryGuard, memoryZone } = rivalStops(scaling[4], scaling.stops.length);
+  assert.equal(zone, 2);
+  assert.equal(memoryGuard, true);
+  assert.equal(memoryZone, false);
+  const chart = scaleChart(model, 4, hw);
+  const layer = chart.match(/<g class="scale-layer" data-metric="memory">[\s\S]*?<\/g>/)?.[0] ?? "";
+  const limitY = r1(VB.h - (hw.abortGiB / hw.memoryGiB) * VB.h);
+  const mark = stopMarkerPath(VB.w, limitY);
+  assert.ok(layer.includes(`class="scale-limit" x1="0" x2="${VB.w}" y1="${limitY}" y2="${limitY}"`));
+  assert.ok(layer.includes(`d="${mark}"`));
+  assert.equal((layer.match(/class="scale-stop-mark /g) ?? []).length, 1);
+  const panel = scalePanel(model, hw);
+  assert.match(panel, /class="legend-limit" aria-hidden="true"><\/span>Memory guard/);
+  assert.match(panel, /class="legend-zone" aria-hidden="true"><\/span><span class="legend-stop" aria-hidden="true">×<\/span>Stopped/);
+
+  scaling[4].omlx[2] = swapStop;
+  const pure = scalePanel(model, hw);
+  assert.match(pure, /class="legend-zone" aria-hidden="true"><\/span>Stopped/);
+  assert.doesNotMatch(pure, /class="scale-limit"|Memory guard/);
+  assert.match(scalePanel(synthetic(3), hw), /class="legend-zone" aria-hidden="true"><\/span>Memory guard/);
+});
 
 test("the chart code names no model and counts no stops", () => {
   const allIds = new Set(machines.flatMap((hw) => hw.models.map((m) => m.id)));
@@ -516,7 +601,10 @@ test("every machine and model stamps audited Vesperforge version metadata across
       panelVersions.push("Vesperforge " + panelVersion);
       for (const run of Object.values(m.runs)) {
         for (const [id, point] of Object.entries(run)) {
-          if (!isSelf(id)) continue;
+          if (!isSelf(id)) {
+            if (point.runtimeVersion) tableVersions.push(point.runtimeVersion);
+            continue;
+          }
           const version = point.vfVersion ?? m.seriesVersion[id];
           assert.match(version ?? "", semverRe);
           tableVersions.push("v" + version);
@@ -563,6 +651,137 @@ test("the version legend covers finished curve points while the panel and table 
   assert.match(readout(model, "1", "decode", 1, machine), /class="scale-also-num">v1\.2\.4<\/span>/);
   const rows = render(components.ResultRows, { model, streams: "4", run: model.runs[4], guard: machine.abortGiB });
   assert.match(rows, /class="t-ver">v1\.2\.5<\/span>/);
+});
+
+test("partial rival refreshes keep stopped versions in the table and successful sources in static run notes", () => {
+  const readJson = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
+  const catalog = readJson("../../benchmarks/catalog.json");
+  const hardware = catalog.machines.find(({ id }) => id === "m5-max");
+  const panel = hardware.panels.find(({ id }) => id === "qwen4");
+  const snapshot = readJson("../../benchmarks/results/m5-max/qwen4.json");
+  const [early, middle, headline] = panel.stops;
+  panel.defaultStop = headline;
+  const legacyCheckpoint = "ExampleOrg/Legacy";
+  const legacyFormat = "NVFP4/MXFP8";
+  panel.seriesCheckpoint = { ...panel.seriesCheckpoint, omlx: legacyCheckpoint, omlx_spec: legacyFormat };
+  const primary = snapshot.series.omlx.streams;
+  const variant = snapshot.series.omlx_spec.streams;
+  const legacyVersion = "8.0.0";
+  for (const streams of [primary, variant]) {
+    for (const points of Object.values(streams)) {
+      for (const point of Object.values(points)) delete point.checkpoint;
+    }
+    for (const point of Object.values(streams[1])) point.engineVersion = legacyVersion;
+  }
+  variant[1][early].engineVersion = null;
+  variant[4][headline] = { status: "aborted", abortReason: "memory_guard", engineVersion: "9.9.9" };
+
+  const project = () => projectBenchmarkView({
+    catalog: { ...catalog, machines: [{ ...hardware, panels: [panel] }] },
+    results: new Map([[`${hardware.id}/${panel.id}`, snapshot]]),
+  }).models[0];
+  const legacy = project();
+  assert.equal(recordedRuntimeNames(panel, snapshot, catalog.engines).size, 0);
+  assert.equal(legacy.runs[1].omlx.runtimeVersion, undefined);
+  const stoppedCheckpoint = "ExampleOrg/Stopped";
+  const stoppedVersion = "9.9.9";
+  const oldStoppedVersion = "7.9.0";
+  variant[4][headline].checkpoint = stoppedCheckpoint;
+  const oldVariant = variant[1][headline];
+  variant[1][headline] = { status: "timeout", timeoutSeconds: 30, engineVersion: oldStoppedVersion };
+  assert.deepEqual([...recordedRuntimeNames(panel, snapshot, catalog.engines).keys()], ["omlx_spec"]);
+  const stopped = project();
+  assert.deepEqual(stopped.runs[1].omlx_spec, { timeout: 30, runtimeVersion: oldStoppedVersion });
+  assert.deepEqual(stopped.runs[4].omlx_spec, { aborted: true, runtimeVersion: stoppedVersion });
+  assert.deepEqual(stopped.scaling[4].omlx_spec.find((point) => point?.ctx === headline), { ctx: headline, aborted: true });
+  const stoppedRows = (streams) => render(components.ResultRows, {
+    model: stopped, streams, run: stopped.runs[streams], guard: hardware.abortGiB,
+  });
+  assert.ok(stoppedRows("1").includes(`<span class="t-ver">${oldStoppedVersion}</span></td>`));
+  assert.ok(stoppedRows("4").includes(`<span class="t-ver">${stoppedVersion}</span></td>`));
+  const stoppedPanel = render(components.ModelPanel, { model: stopped, hw: hardware, primary: true });
+  for (const value of [stoppedCheckpoint, stoppedVersion, oldStoppedVersion]) assert.ok(!stoppedPanel.includes(value));
+  variant[1][headline] = oldVariant;
+
+  const firstVersion = "v9.1.0-rc.1";
+  const lastVersion = "9.2.0";
+  const firstCheckpoint = "ExampleOrg/Model + ExampleTeam/Adapter";
+  const lastCheckpoint = "ExampleTeam/Model-v2";
+  const variantCheckpoint = "ExampleOrg/Variant";
+  for (const stop of [early, middle, headline]) {
+    primary[4][stop] = { ...primary[1][stop], engineVersion: stop === headline ? lastVersion : firstVersion,
+      checkpoint: stop === headline ? lastCheckpoint : firstCheckpoint };
+  }
+  variant[4][early] = { ...variant[1][early], engineVersion: firstVersion, checkpoint: variantCheckpoint };
+  variant[4][middle] = { ...variant[1][middle], engineVersion: lastVersion, checkpoint: variantCheckpoint };
+  assert.deepEqual(recordedRuntimeNames(panel, snapshot, catalog.engines), new Map([
+    ["omlx", engineFor(panel, catalog.engines, "omlx").name],
+    ["omlx_spec", engineFor(panel, catalog.engines, "omlx_spec").name],
+  ]));
+  assert.equal(recordedRuntimeNames({ ...panel, modality: "image" }, snapshot, catalog.engines).size, 0);
+
+  const model = project();
+  assert.deepEqual(model.seriesVersion, legacy.seriesVersion);
+  assert.deepEqual(model.runs[4].vf, legacy.runs[4].vf);
+  assert.deepEqual(model.scaling[4].vf, legacy.scaling[4].vf);
+  assert.equal(model.runs[1].omlx.runtimeVersion, legacyVersion);
+  assert.equal(model.runs[1].omlx.checkpoint, undefined);
+  assert.equal(model.runs[4].omlx.runtimeVersion, lastVersion);
+  assert.equal(model.runs[4].omlx.checkpoint, lastCheckpoint);
+  assert.equal(model.scaling[4].omlx[0].runtimeVersion, firstVersion);
+  assert.equal(model.scaling[4].omlx[0].checkpoint, firstCheckpoint);
+  assert.equal(model.scaling[1].omlx_spec[0].runtimeVersion, undefined);
+  assert.deepEqual(model.runs[4].omlx_spec, { aborted: true, runtimeVersion: stoppedVersion });
+
+  const html = render(components.ModelPanel, { model, hw: hardware, primary: true });
+  const [charts, notes] = html.split('<details class="scale-details"><summary>Run notes</summary>');
+  for (const value of [firstCheckpoint, lastCheckpoint, variantCheckpoint, firstVersion, lastVersion]) {
+    assert.ok(!charts.includes(value), value);
+  }
+  const metadata = (version, checkpoint) => `<span class="scale-also-num">${version}</span> <span class="scale-also-num">${checkpoint}</span>`;
+  const label = seriesLabel(model, "omlx");
+  const variantLabel = seriesLabel(model, "omlx_spec");
+  assert.ok(notes.includes(`${label}, One session, ${early} to ${panel.stops.at(-1)} ${metadata(legacyVersion, legacyCheckpoint)}`));
+  assert.ok(notes.includes(`${label}, Four sessions at once, ${early} to ${middle} ${metadata(firstVersion, firstCheckpoint)}`));
+  assert.ok(notes.includes(`${label}, Four sessions at once, ${headline} ${metadata(lastVersion, lastCheckpoint)}`));
+  assert.ok(notes.includes(`${variantLabel}, One session, ${early} <span class="scale-also-num">${legacyFormat}</span>`));
+  assert.ok(notes.includes(`${variantLabel}, Four sessions at once, ${early} ${metadata(firstVersion, variantCheckpoint)}`));
+  assert.ok(notes.includes(`${variantLabel}, Four sessions at once, ${middle} ${metadata(lastVersion, variantCheckpoint)}`));
+  assert.ok(!notes.includes(stoppedVersion) && !notes.includes(stoppedCheckpoint));
+
+  const rows = (streams) => render(components.ResultRows, { model, streams, run: model.runs[streams], guard: hardware.abortGiB });
+  assert.ok(rows("1").includes(`<span class="t-ver">${legacyVersion}</span><span class="t-ckpt">${legacyCheckpoint}</span>`));
+  assert.ok(rows("1").includes(`<span class="t-ver">${legacyVersion}</span><span class="t-ckpt">${legacyFormat}</span>`));
+  assert.ok(!rows("1").includes(firstCheckpoint) && !rows("1").includes(lastCheckpoint));
+  const queue = rows("4");
+  assert.ok(queue.includes(`<span class="t-ver">${lastVersion}</span><span class="t-ckpt">${lastCheckpoint}</span>`));
+  assert.ok(queue.includes(`<span class="t-ver">${stoppedVersion}</span></td>`));
+  assert.ok(!queue.includes(variantCheckpoint) && !queue.includes(stoppedCheckpoint));
+});
+
+test("old rival rows keep format and shared labels when only Vesperforge records a new repository", () => {
+  const model = synthetic(2);
+  const ownCheckpoint = "ExampleOrg/Released";
+  const historicCheckpoint = "ExampleOrg/Shared";
+  const format = "NVFP4/MXFP8";
+  model.checkpoint = historicCheckpoint;
+  const rival = model.scaling[1].omlx.at(-1);
+  assert.equal(pointCheckpoint(model, "omlx", rival), historicCheckpoint);
+  model.checkpoint = format;
+  assert.equal(pointCheckpoint(model, "omlx", rival), format);
+
+  model.checkpoint = ownCheckpoint;
+  model.scaling[1].vf[0].checkpoint = ownCheckpoint;
+  assert.equal(pointCheckpoint(model, "omlx", rival), undefined);
+  model.seriesFormat = { omlx: format };
+  assert.equal(pointCheckpoint(model, "omlx", rival), format);
+  const run = headlineRuns(model.scaling)[1];
+  const rows = (model) => render(components.ResultRows, { model, streams: "1", run, guard: machine.abortGiB });
+  assert.ok(rows(model).includes(`${seriesLabel(model, "omlx")}<span class="t-ckpt">${format}</span>`));
+
+  const shared = { ...model, seriesCheckpoint: { omlx: historicCheckpoint } };
+  assert.equal(pointCheckpoint(shared, "omlx", rival), historicCheckpoint);
+  assert.ok(rows(shared).includes(`${seriesLabel(shared, "omlx")}<span class="t-ckpt">${historicCheckpoint}</span>`));
 });
 
 test("a chart caption renders its takeaway and optional native run notes", () => {
