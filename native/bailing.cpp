@@ -30,11 +30,7 @@ inline Array kda_layer_decode_batch(const Array& x, const KdaLayerWeights& weigh
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     // Read each weight matrix once across all W lanes with row-exact reduction order.
-    Array q_raw = linear_project(x, weights.q_proj, exact_lanes);
-    Array k_raw = linear_project(x, weights.k_proj, exact_lanes);
-    Array v_raw = linear_project(x, weights.v_proj, exact_lanes);
-    Array f_raw = linear_project(x, weights.f_proj, exact_lanes);
-    Array g_raw = linear_project(x, weights.g_proj, exact_lanes);
+    auto [q_raw, k_raw, v_raw, f_raw, g_raw] = kda_project_inputs(x, weights, exact_lanes);
     Array b_raw = linear_project(x, weights.b_proj, exact_lanes);
 
     std::vector<Array> gated_lanes;
@@ -169,11 +165,7 @@ inline Array kda_layer_prefill_cohort(const Array& x, const KdaLayerWeights& wei
     const bool single = lanes.size() == 1;
 
     // Share all six input projections across the full ragged cohort once per layer.
-    Array q_raw = linear_project(x, weights.q_proj, exact_lanes);
-    Array k_raw = linear_project(x, weights.k_proj, exact_lanes);
-    Array v_raw = linear_project(x, weights.v_proj, exact_lanes);
-    Array f_raw = linear_project(x, weights.f_proj, exact_lanes);
-    Array g_raw = linear_project(x, weights.g_proj, exact_lanes);
+    auto [q_raw, k_raw, v_raw, f_raw, g_raw] = kda_project_inputs(x, weights, exact_lanes);
     Array b_raw = linear_project(x, weights.b_proj, exact_lanes);
 
     std::vector<Array> gated_lanes;

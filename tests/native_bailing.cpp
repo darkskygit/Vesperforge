@@ -762,6 +762,82 @@ void test_mtp_shifted_embeddings_and_verify_rollback() {
     std::cout << "PASS test_mtp_shifted_embeddings_and_verify_rollback\n";
 }
 
+void test_packed_kda_prefill_and_decode() {
+    auto cfg = BailingV3Config::mini_air();
+    cfg.num_hidden_layers = 1;
+    cfg.first_k_dense_replace = 0;
+    cfg.num_nextn_layers = 0;
+    auto model = build_synth_model(cfg, 803, false);
+    const std::vector<std::vector<int32_t>> prompts = {
+        {3, 11, 27, 9, 4, 21, 6, 7, 12, 2, 41, 35, 19, 8, 15, 1, 5},
+        {5, 13, 29, 41, 59}, {2, 8}, {9, 17, 25, 33},
+    };
+
+    // Both widths reach the 16-row MLX prefill path in auto. Save all logits
+    // and each lane's FP32 recurrence, convolution tails and last hidden row.
+    const auto run = [&](precision::Plan plan, size_t width) {
+        std::vector<BailingSession> sessions;
+        sessions.reserve(width);
+        std::vector<PrefillLane> lanes;
+        std::vector<BailingSession*> batch;
+        std::vector<int32_t> tokens;
+        for (size_t i = 0; i < width; ++i) {
+            auto* session = &sessions.emplace_back(cfg);
+            lanes.push_back({session, prompts[i]});
+            batch.push_back(session);
+            tokens.push_back(static_cast<int32_t>(10 + i));
+        }
+        std::vector<Array> results;
+        results.push_back(width == 1
+            ? forward_prefill(model, sessions.front(), prompts.front(), plan, true)
+            : forward_prefill_cohort(model, lanes, plan, true));
+        check(results.front().shape(0) >= 16 && mx::default_device() == mx::Device::gpu,
+              "exercise the wide GPU prefill path in auto");
+        for (const auto& session : sessions) session.collect_state_roots(results);
+        results.push_back(forward_decode_batch(model, batch, tokens, plan));
+        for (const auto& session : sessions) session.collect_state_roots(results);
+        for (size_t i = 0; i < width; ++i) {
+            check(sessions[i].position() == static_cast<int>(prompts[i].size()) + 1,
+                  "packed KDA must advance each lane by its own length and one decode row");
+        }
+        return results;
+    };
+
+    struct Case {
+        precision::Plan plan;
+        size_t width;
+        std::vector<Array> reference;
+    };
+    Case cases[] = {
+        {precision::exact, 1, {}}, {precision::exact, 4, {}},
+        {precision::c_bailing_prefill, 1, {}}, {precision::c_bailing_prefill, 4, {}},
+    };
+    for (auto& c : cases) c.reference = run(c.plan, c.width);
+
+    const auto bytes = model.weight_bytes();
+    finish_weights(model, cfg.moe_inter_size);
+    const auto& kda = *model.layers.front().kda;
+    const auto& moe = *model.layers.front().moe;
+    check(kda.qkvfg_proj.out_dim == 5 * cfg.kda_proj_dim() && kda.b_proj.out_dim == cfg.num_heads,
+          "finish_weights must pack Q/K/V/F/G and keep beta separate");
+    check(moe.shared_gate_up.out_dim == 2 * cfg.moe_inter_size, "shared gate and up must pack");
+    for (const auto* part : {&kda.q_proj, &kda.k_proj, &kda.v_proj, &kda.f_proj, &kda.g_proj,
+                             &moe.shared_gate, &moe.shared_up}) {
+        check(part->nbytes() == 0 && part->weight.ndim() == 0, "packed source must be empty");
+    }
+    check(model.weight_bytes() == bytes, "packing must preserve model weight bytes");
+    for (const auto& c : cases) {
+        auto packed = run(c.plan, c.width);
+        check(packed.size() == c.reference.size(), "packed KDA result count");
+        for (size_t i = 0; i < packed.size(); ++i) {
+            check(bits_equal(packed[i], c.reference[i]),
+                  "packed KDA must match unpacked at 0 ULP, plan " + std::to_string(c.plan) +
+                  " width " + std::to_string(c.width) + " result " + std::to_string(i));
+        }
+    }
+    std::cout << "PASS test_packed_kda_prefill_and_decode\n";
+}
+
 void test_full_graph_w1_vs_w4_parity(const std::string& label, const BailingV3Config& cfg,
                                      uint32_t seed, bool use_affine_experts) {
     auto model = build_synth_model(cfg, seed, use_affine_experts, 4);
@@ -960,6 +1036,7 @@ int main() {
     test_mla_multipage_streaming_online_softmax();
     test_paged_latent_kv_pools();
     test_mtp_shifted_embeddings_and_verify_rollback();
+    test_packed_kda_prefill_and_decode();
     test_full_graph_w1_vs_w4_parity("air-fp8", BailingV3Config::mini_air(), 801, false);
     test_full_graph_w1_vs_w4_parity("flash-qlora-affine4", BailingV3Config::mini_flash(), 802, true);
     test_mla_bf16_nax_prefill_and_cohort_parity();
