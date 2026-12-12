@@ -1070,6 +1070,10 @@ All rows verified on Apple M5 Ultra (`256 GiB`), Apple M5 Max (`64 GiB`) and App
 | `200K` | 4 | `2,804.1` | `51.0 (51.0)` | `47.5` |
 | `1M` | 1 | `980.3` | `6.7 (6.7)` | `58.2` |
 
+The v0.0.22 `200K` runs used 199,744 input tokens per stream after concatenation
+and truncation. At `W=1`, TTFT was 78.4 s and batch E2E was 80.7 s. At `W=4`,
+the earliest and latest TTFT were both 284.9 s, and batch E2E was 294.9 s.
+
 - **Apple M5 Ultra (`256 GiB`) 5-stop image scaling (`512^2` to `2048^2`, `0.0 MiB` host swap across every published cell):**
   - **`MOSS-Image-SFT` (`50` steps, `CFG=3`, all `84` layers per step):**
     - Vesperforge (`--precision auto`): `16.3 / 34.7 / 63.9 / 177.8 / 394.8 s` (`16.0 / 16.0 / 16.0 / 31.6 / 43.9 GiB`, saving `21%` to `38%` memory across all five stops while leading `mflux` in speed at `512^2` to `1024^2` and tying at `1536^2`).

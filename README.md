@@ -235,7 +235,7 @@ fixed-length prompts. The retained `512K` and `1M` points use 4× YaRN, with
 | Ling-3.2-air | SafeTensors (`FP8`) | 1M | 1 | Vesperforge | 746.8 | 19.0 (19.0) | 1,345.5 | 1,338.8 | 132.7 |
 | Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 652.0 | 28.1 (28.1) | 6,151.6 | 6,133.6 / 6,133.6 | 152.2 |
 | Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 980.3 | 6.7 (6.7) | 1,038.9 | 1,019.9 | 58.2 |
-| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 200K | 4 | Vesperforge | 2,804.1 | 51.0 (51.0) | 294.9 | 284.9 / 284.9 | 47.5 |
+| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 200K | 4 | Vesperforge | 3,002.7 | 59.5 (59.5) | 264.7 | 256.2 / 256.2 | 48.7 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 867.9 | 46.8 (46.8) | 233.6 | 230.9 | 33.1 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 862.0 | 26.6 | 237.3 | 232.5 | 34.0 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | `vllm-metal 0.34.0` | 646.5 | 27.4 | 314.6 | 310.0 | 71.7 |
@@ -355,6 +355,9 @@ native 3-layer DSpark speculative drafter at `W=1` (`0 ULP` verification). The o
 (`120.4 GiB`) with its `NextN` speculative head at `W=1`. The original v0.0.22
 `Inkling-2-Mini` runs used `thinkingmachines/Inkling-2-Mini` in native `NVFP4`/`MXFP8`
 SafeTensors (`18.3 GiB`) with its 3-layer DSpark speculative head at `W=1`.
+On M5 Ultra, the v0.0.36 `Inkling-2-Mini` `200K` runs at `W=1` and `W=4`
+cut prompts at natural conversation boundaries. The v0.0.35 `8K` runs and
+the v0.0.22 `1M` run used concatenation and truncation.
 Since v0.0.33, Inkling uses DSpark at `W=1` when eligible and skips it for prompts
 of 262,144 tokens or more.
 `Qwen3.8-27B` GGUF rows run

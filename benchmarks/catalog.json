@@ -461,7 +461,6 @@
           ],
           "fixedInputTokens": {
             "8K": 7936,
-            "200K": 199744,
             "1M": 999744
           },
           "streamTargets": {
@@ -469,7 +468,8 @@
             "4": "200K"
           },
           "methodologyNotes": [
-            "Shorter transcripts are concatenated before truncation to the prompt budget.",
+            "The refreshed mid-length prompts end at natural conversation boundaries, for both one and four sessions.",
+            "The short-context refresh and original runs concatenate shorter transcripts before truncation.",
             "Single-stream runs use DSpark when eligible. Newer releases skip it for long prompts. Concurrent runs decode without drafting."
           ],
           "readme": {

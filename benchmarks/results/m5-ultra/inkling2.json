@@ -39,19 +39,34 @@
             }
           },
           "200K": {
-            "status": "ok",
-            "engineVersion": "0.0.22",
             "metrics": {
-              "prefill": 2548.6,
-              "decode": 54.8,
-              "memory": 30,
-              "tg_active": 54.8,
-              "e2e": 80.7,
-              "ttft_min": 78.4,
-              "ttft_max": 78.4
+              "prefill": 2712.8341302635044,
+              "decode": 73.98476124105088,
+              "memory": 29.697752974927425,
+              "tg_active": 73.99966433635723,
+              "e2e": 73.771472667,
+              "ttft_min": 72.054902959,
+              "ttft_max": 72.054902959
             },
+            "status": "ok",
+            "engineVersion": "0.0.36",
+            "checkpoint": "thinkingmachines/Inkling-2-Mini",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.36",
+              "tarballSha256": "dbc6bf068f5aa376d91faa1ae593dfc02364bf985b6f75bec03194f6555bd416",
+              "binarySha256": "76d88fe02bc2e941fd8247f02c36a49dd77868fb3609c9cc10373ee32aa5344d",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 85.90179949998856,
+              "measuredAt": "2026-12-12T13:51:37.032469Z",
+              "cellDigest": "b3e0c485a2bb6323e409eb44fb3e8e51e89808ee84cb94da9cb52564dcf91e3b",
+              "inputTokens": [
+                195473
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "1M": {
@@ -110,19 +125,40 @@
             }
           },
           "200K": {
-            "status": "ok",
-            "engineVersion": "0.0.22",
             "metrics": {
-              "prefill": 2804.1,
-              "decode": 51,
-              "memory": 47.5,
-              "tg_active": 51,
-              "e2e": 294.9,
-              "ttft_min": 284.9,
-              "ttft_max": 284.9
+              "prefill": 3002.7447340422677,
+              "decode": 59.47182289712586,
+              "memory": 48.690749146044254,
+              "tg_active": 59.48113541938563,
+              "e2e": 264.732801584,
+              "ttft_min": 256.190941334,
+              "ttft_max": 256.190941334
             },
+            "status": "ok",
+            "engineVersion": "0.0.36",
+            "checkpoint": "thinkingmachines/Inkling-2-Mini",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.36",
+              "tarballSha256": "dbc6bf068f5aa376d91faa1ae593dfc02364bf985b6f75bec03194f6555bd416",
+              "binarySha256": "76d88fe02bc2e941fd8247f02c36a49dd77868fb3609c9cc10373ee32aa5344d",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 268.3400454998482,
+              "measuredAt": "2026-12-12T13:57:42.539892Z",
+              "cellDigest": "82d5c8cfe659302e5cfc2e5246dbeb164caf29c1ca6e33b8fd283e1b91a2ae9f",
+              "inputTokens": [
+                195473,
+                186250,
+                194393,
+                193160
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           }
         }

@@ -106,7 +106,13 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
 
    On M5 Ultra, the v0.0.35 `Inkling-2-Mini` `8K` runs at `W=1` and `W=4`
    use the same concatenation and truncation, with 7,936 input tokens and
-   128 output tokens per stream. The `200K` and `1M` results remain from v0.0.22.
+   128 output tokens per stream. The v0.0.36 `200K` runs end at natural
+   conversation boundaries. The single stream uses 195,473 input tokens.
+   The four streams use 195,473, 186,250, 194,393 and 193,160 input tokens,
+   respectively. Both runs generate 128 output tokens per stream. The `1M`
+   point uses the original v0.0.22 prompt cut. The
+   [v0.0.22 results](benchmark-history.md#0022-verification-ling-32-air-inkling-2-mini-and-m5-ultra--m5-max--m5-pro-5-stop-image-scaling)
+   record the earlier `200K` measurements on concatenated prompts.
 
    On M5 Ultra, both v0.0.35 diagnostics with native block-`FP8`
    `inclusionAI/Ling-3.2-air` failed at the first prefill step before decoding.
@@ -370,10 +376,10 @@ recorded version when known.
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
 | 8K | 1 | Vesperforge | 2.3 | 2.3 | 4.2 | 66.5 | 66.5 | 23.9 |
-| 200K | 1 | Vesperforge | 78.4 | 78.4 | 80.7 | 54.8 | 54.8 | 30.0 |
+| 200K | 1 | Vesperforge | 72.1 | 72.1 | 73.8 | 74.0 | 74.0 | 29.7 |
 | 1M | 1 | Vesperforge | 1,019.9 | 1,019.9 | 1,038.9 | 6.7 | 6.7 | 58.2 |
 | 8K | 4 | Vesperforge | 6.5 | 6.5 | 12.0 | 93.4 | 93.4 | 25.9 |
-| 200K | 4 | Vesperforge | 284.9 | 284.9 | 294.9 | 51.0 | 51.0 | 47.5 |
+| 200K | 4 | Vesperforge | 256.2 | 256.2 | 264.7 | 59.5 | 59.5 | 48.7 |
 
 #### Qwen3.8-27B
 
