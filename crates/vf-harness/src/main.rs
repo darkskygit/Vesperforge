@@ -32,8 +32,8 @@ serve options:
 js-worker --timeout-ms MS -- ENTRY runs a classic plugin script over stdio JSON-RPC.
 acp speaks the Agent Client Protocol on stdin and stdout.
 The model API key is read from VF_HARNESS_API_KEY.
-serve reads a bearer token from VF_HARNESS_TOKEN. With it every request must send
-Authorization: Bearer <token>. Without it serve listens only on a loopback address.";
+With VF_HARNESS_TOKEN, API clients send Authorization: Bearer <token> and browsers sign in.
+Without a token, serve listens only on a loopback address.";
 
 /// Buffer between the stdio threads and the `acp` front end.
 const PIPE_BYTES: usize = 64 * 1024;

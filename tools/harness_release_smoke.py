@@ -268,7 +268,16 @@ def check_token(address, token, stage):
     check(hashlib.sha256(page).hexdigest() == sha256(stage / "index.html"),
           "session cookie did not authorize the embedded index")
     check_recovery(address, **credentials)
-    print("PASS token guard, sign-in, bearer, cookie and authenticated 304")
+    cleared, _ = request(
+        address, "/auth/logout", method="POST", status=303,
+        Origin=f"http://{address[0]}:{address[1]}", **credentials,
+    )
+    check(cleared["Location"] == "/recovery" and
+          cleared["Set-Cookie"] == "vf_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+          "sign-out did not clear the session cookie")
+    request(address, "/pkg/vf_web_bg.wasm", status=401, **credentials, **{"If-None-Match": "*"})
+    request(address, "/pkg/vf_web_bg.wasm", status=304, **bearer, **{"If-None-Match": "*"})
+    print("PASS token guard, sign-in, bearer, cookie, sign-out and authenticated 304")
 
 
 def main():

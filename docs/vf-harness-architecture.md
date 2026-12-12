@@ -615,8 +615,17 @@ bin/vesperforge-harness serve --base-url http://127.0.0.1:8080/v1 --model defaul
 
 The default listen address is `127.0.0.1:7878`. Set `VF_HARNESS_TOKEN` for a
 non-loopback listener. API clients then send `Authorization: Bearer <token>`.
-In a browser, enter the token in the sign-in form to obtain an `HttpOnly`,
-`SameSite=Strict` cookie for the app, live events and Recovery.
+The browser sign-in form sets an `HttpOnly`, `SameSite=Strict` session cookie
+for the app, live events and Recovery. Each protected listener keeps up to 128
+browser sessions. A session expires one hour after sign-in, and a restart
+requires sign-in again. Signing in with a current cookie replaces that session.
+
+In Recovery, **Sign out** ends the current browser session. **Revoke all
+sessions** ends all browser sessions on the listener and asks each browser to
+sign in again. Both actions close the affected event streams. Session revocation
+preserves workspaces, conversations, root Bearer access and plugin asset tickets.
+Use a trusted HTTPS entry point for remote browsers. A listener without a token
+accepts only loopback connections and omits the browser session controls.
 
 `serve` uses an explicit `--web-dir DIR` when supplied. It reads that
 directory live and returns 404 for missing files. Without an override, an

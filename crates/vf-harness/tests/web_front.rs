@@ -284,6 +284,19 @@ async fn off_loopback_listener_needs_a_token_and_every_route_checks_it() {
         .await
         .unwrap();
     assert_eq!(page.status(), 200, "loopback without a token stays open");
+    let html = page.text().await.unwrap();
+    assert!(!html.contains("Sign out") && !html.contains("Revoke all sessions"));
+    for path in ["/auth/logout", "/recovery/sessions/revoke-all"] {
+        assert_eq!(
+            client
+                .post(format!("{open_base}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -807,9 +820,12 @@ async fn trusted_surface_and_session_disable_share_the_durable_workspace_policy(
         "href=\"/?safe=1&amp;session={session}&amp;branch={branch}\""
     )));
     let nonce = page
-        .split("name=\"nonce\" value=\"")
-        .nth(1)
+        .split_once(r#"action="/recovery/plugins/disable-all"#)
         .unwrap()
+        .1
+        .split_once("name=\"nonce\" value=\"")
+        .unwrap()
+        .1
         .split('"')
         .next()
         .unwrap();
@@ -1001,70 +1017,601 @@ async fn http_restart_restores_the_system_prompt_without_appending_configuration
     }
 }
 
+const BROWSER_TOKEN: &str = "fictional-browser-token";
+const REVOKE_SESSIONS: &str = "/recovery/sessions/revoke-all";
+
+async fn protected_browser_listener(kernel: SessionKernel) -> String {
+    serve_router(
+        guard(
+            router(kernel),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(AccessToken::new(Secret::new(BROWSER_TOKEN.to_owned())).unwrap()),
+        )
+        .unwrap(),
+    )
+    .await
+}
+
+fn browser_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+fn browser_form(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: String,
+) -> reqwest::RequestBuilder {
+    client
+        .post(format!("{base}{path}"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+}
+
+fn login_form(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    next: &str,
+) -> reqwest::RequestBuilder {
+    browser_form(
+        client,
+        base,
+        "/auth/token",
+        format!("token={token}&next={next}"),
+    )
+}
+
+fn login_cookie(response: reqwest::Response, next: &str) -> String {
+    assert_eq!(response.status(), 303);
+    assert_eq!(response.headers()["location"], next);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let set_cookie = response.headers()["set-cookie"].to_str().unwrap();
+    let (cookie, attributes) = set_cookie.split_once(';').unwrap();
+    assert!(matches!(
+        attributes,
+        " HttpOnly; SameSite=Strict; Path=/" | " HttpOnly; SameSite=Strict; Path=/; Secure"
+    ));
+    let ticket = cookie.strip_prefix("vf_session=").unwrap();
+    assert_eq!(ticket.len(), 64);
+    assert!(
+        ticket
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert!(!set_cookie.contains(BROWSER_TOKEN));
+    cookie.to_owned()
+}
+
+async fn browser_login(client: &reqwest::Client, base: &str) -> String {
+    login_cookie(
+        login_form(client, base, BROWSER_TOKEN, "%2Frecovery")
+            .header("origin", base)
+            .send()
+            .await
+            .unwrap(),
+        "/recovery",
+    )
+}
+
+async fn recovery_html(request: reqwest::RequestBuilder) -> String {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let html = response.text().await.unwrap();
+    assert!(!html.contains("<script") && !html.contains(BROWSER_TOKEN));
+    html
+}
+
+fn session_nonce(html: &str) -> &str {
+    html.split_once(&format!(r#"action="{REVOKE_SESSIONS}""#))
+        .unwrap()
+        .1
+        .split_once("</form>")
+        .unwrap()
+        .0
+        .split_once(r#"name="nonce" value=""#)
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+}
+
+fn assert_cleared(response: reqwest::Response, secure: bool) {
+    assert_eq!(response.status(), 303);
+    assert_eq!(response.headers()["location"], "/recovery");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let secure = if secure { "; Secure" } else { "" };
+    assert_eq!(
+        response.headers()["set-cookie"].to_str().unwrap(),
+        format!("vf_session=; HttpOnly; SameSite=Strict; Path=/{secure}; Max-Age=0")
+    );
+}
+
 #[tokio::test]
-async fn browser_authentication_uses_a_derived_cookie_for_recovery_and_events() {
+async fn browser_authentication_issues_distinct_listener_local_tickets() {
+    use sha2::{Digest, Sha256};
+
+    let data = tempfile::tempdir().unwrap();
+    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let base = protected_browser_listener(kernel.clone()).await;
+    let independent = protected_browser_listener(kernel).await;
+    let client = browser_client();
+    let other_client = browser_client();
+    let recover = format!("{base}/recovery");
+    let page = client
+        .get(&recover)
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 401);
+    let page = page.text().await.unwrap();
+    assert!(page.contains("action=\"/auth/token\"") && !page.contains(BROWSER_TOKEN));
+    for (site, token, status) in [
+        ("cross-site", BROWSER_TOKEN, 403),
+        ("same-origin", "wrong", 401),
+    ] {
+        let failure = login_form(&client, &base, token, "%2Frecovery")
+            .header("sec-fetch-site", site)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failure.status(), status);
+        assert!(!failure.headers().contains_key("set-cookie"));
+        assert_eq!(failure.headers()["cache-control"], "no-store");
+    }
+    let first = browser_login(&client, &base).await;
+    let second = browser_login(&other_client, &base).await;
+    assert_ne!(first, second);
+    let html = recovery_html(client.get(&recover).header("cookie", &first)).await;
+    assert!(
+        html.contains("Sign out") && html.contains("Revoke all sessions") && !html.contains(&first)
+    );
+    let bearer_page = recovery_html(
+        client
+            .get(&recover)
+            .bearer_auth(BROWSER_TOKEN)
+            .header("cookie", &first),
+    )
+    .await;
+    assert!(!bearer_page.contains("Sign out") && bearer_page.contains("Revoke all sessions"));
+
+    let mut legacy = Sha256::new();
+    legacy.update(b"vf-harness browser session\0");
+    legacy.update(BROWSER_TOKEN.as_bytes());
+    let old = format!("vf_session={:x}", legacy.finalize());
+    for cookies in [
+        vec!["vf_session=bad".to_owned()],
+        vec![format!("vf_session={}", "A".repeat(64))],
+        vec![format!("vf_session={}", "z".repeat(64))],
+        vec![format!("{first}; {first}")],
+        vec![first.clone(), first.clone()],
+        vec![first.clone(), "vf_session".to_owned()],
+        vec![old],
+    ] {
+        let mut request = client.get(&recover);
+        for cookie in cookies {
+            request = request.header("cookie", cookie);
+        }
+        let denied = request.send().await.unwrap();
+        assert_eq!(denied.status(), 401);
+        assert!(!denied.headers().contains_key("set-cookie"));
+    }
+    assert_eq!(
+        client
+            .get(&recover)
+            .bearer_auth(BROWSER_TOKEN)
+            .header("cookie", "vf_session=bad")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{independent}/recovery"))
+            .header("cookie", &first)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    for next in [
+        "%2F%2Fevil.example",
+        "https%3A%2F%2Fevil.example",
+        "%2F%5Cevil.example",
+        "%2F%0A",
+    ] {
+        login_cookie(
+            login_form(&client, &base, BROWSER_TOKEN, next)
+                .header("origin", &base)
+                .send()
+                .await
+                .unwrap(),
+            "/",
+        );
+    }
+
+    let wrong_relogin = login_form(&client, &base, "wrong", "%2Frecovery")
+        .header("origin", &base)
+        .header("cookie", &first)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_relogin.status(), 401);
+    assert!(!wrong_relogin.headers().contains_key("set-cookie"));
+    assert_eq!(
+        client
+            .get(&recover)
+            .header("cookie", &first)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let secure_origin = base.replacen("http://", "https://", 1);
+    let response = login_form(&client, &base, BROWSER_TOKEN, "%2Frecovery")
+        .header("sec-fetch-site", "same-origin")
+        .header("origin", &secure_origin)
+        .header("cookie", &first)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .ends_with("; Secure")
+    );
+    let replacement = login_cookie(response, "/recovery");
+    assert_ne!(replacement, first);
+    assert_eq!(
+        client
+            .get(&recover)
+            .header("cookie", &first)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(&recover)
+            .header("cookie", &replacement)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(&recover)
+            .header("cookie", &second)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let logout = |site| {
+        client
+            .post(format!("{base}/auth/logout"))
+            .header("sec-fetch-site", site)
+            .header("origin", &secure_origin)
+            .bearer_auth(BROWSER_TOKEN)
+    };
+    assert_eq!(logout("same-origin").send().await.unwrap().status(), 401);
+    assert_eq!(
+        logout("cross-site")
+            .header("cookie", &replacement)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_cleared(
+        logout("same-origin")
+            .header("cookie", &replacement)
+            .send()
+            .await
+            .unwrap(),
+        true,
+    );
+    assert_eq!(
+        client
+            .get(&recover)
+            .header("cookie", &replacement)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(&recover)
+            .header("cookie", &second)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+async fn assert_event(stream: &mut reqwest::Response, marker: &str) {
+    assert_eq!(stream.status(), 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut body = Vec::new();
+        while let Some(bytes) = stream.chunk().await.unwrap() {
+            body.extend_from_slice(&bytes);
+            if String::from_utf8_lossy(&body).contains(marker) {
+                return;
+            }
+        }
+        panic!("event stream ended before {marker}");
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_event_stream_closed(stream: &mut reqwest::Response) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Frames already written before the revocation may still be in flight.
+        while stream.chunk().await.unwrap().is_some() {}
+    })
+    .await
+    .expect("event stream should terminate after revocation");
+}
+
+#[tokio::test]
+async fn logout_and_full_revocation_close_only_the_affected_event_streams() {
+    use vf_harness_proto::events::KernelCommand;
+    use vf_harness_proto::tree::OpId;
+
     let data = tempfile::tempdir().unwrap();
     let kernel = web_kernel(data.path(), Arc::new(Echo));
     let addr = kernel
         .open(data.path().to_path_buf(), Default::default())
         .await
         .unwrap();
-    let token = "fictional-browser-token";
-    let app = guard(
-        router(kernel),
-        "127.0.0.1:0".parse().unwrap(),
-        Some(AccessToken::new(Secret::new(token.to_owned())).unwrap()),
-    )
-    .unwrap();
-    let base = serve_router(app).await;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let page = client
-        .get(format!("{base}/recovery"))
-        .header("accept", "text/html")
+    let base = protected_browser_listener(kernel.clone()).await;
+    let client = browser_client();
+    let first = browser_login(&client, &base).await;
+    let second = browser_login(&client, &base).await;
+    let events = format!(
+        "{base}/v1/sessions/{}/branches/{}/events",
+        addr.session, addr.branch
+    );
+    let recover = format!("{base}/recovery");
+    let mut stream_a = client
+        .get(&events)
+        .header("cookie", &first)
         .send()
         .await
         .unwrap();
-    assert_eq!(page.status(), 401);
-    assert!(
-        page.text()
+    let mut stream_b = client
+        .get(&events)
+        .header("cookie", &second)
+        .send()
+        .await
+        .unwrap();
+    let mut bearer = client
+        .get(&events)
+        .bearer_auth(BROWSER_TOKEN)
+        .header("cookie", &first)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_a.status(), 200);
+    assert_eq!(stream_b.status(), 200);
+    assert_eq!(bearer.status(), 200);
+
+    let emit = |marker: &str| {
+        kernel.dispatch(KernelCommand::SetConfig {
+            addr: addr.clone(),
+            op: OpId(marker.to_owned()),
+            key: "sample".to_owned(),
+            value: json!(marker),
+        })
+    };
+    let logout = client
+        .post(format!("{base}/auth/logout"))
+        .header("cookie", &first)
+        .header("origin", &base)
+        .send()
+        .await
+        .unwrap();
+    assert_cleared(logout, false);
+    assert_event_stream_closed(&mut stream_a).await;
+    assert_eq!(
+        client
+            .get(&events)
+            .header("cookie", &first)
+            .send()
             .await
             .unwrap()
-            .contains("action=\"/auth/token\"")
+            .status(),
+        401
     );
-    let login = |site: &str, value: &str| {
-        client
-            .post(format!("{base}/auth/token"))
-            .header("sec-fetch-site", site)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(format!("token={value}&next=%2Frecovery"))
-            .send()
+    emit("after-sign-out").await.unwrap();
+    tokio::join!(
+        assert_event(&mut stream_b, "after-sign-out"),
+        assert_event(&mut bearer, "after-sign-out")
+    );
+
+    let new_first = browser_login(&client, &base).await;
+    let mut stream_a = client
+        .get(&events)
+        .header("cookie", &new_first)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_a.status(), 200);
+    let html = recovery_html(client.get(&recover).header("cookie", &second)).await;
+    let nonce = session_nonce(&html);
+    let revoke = |value: &str, cookie: &str| {
+        browser_form(&client, &base, REVOKE_SESSIONS, format!("nonce={value}"))
+            .header("cookie", cookie)
     };
-    assert_eq!(login("cross-site", token).await.unwrap().status(), 403);
-    assert_eq!(login("same-origin", "wrong").await.unwrap().status(), 401);
-    let response = login("same-origin", token).await.unwrap();
-    assert_eq!(response.status(), 303);
-    assert_eq!(response.headers()["location"], "/recovery");
-    let cookie = response.headers()["set-cookie"].to_str().unwrap();
-    assert!(cookie.contains("HttpOnly; SameSite=Strict; Path=/") && !cookie.contains(token));
-    let cookie = cookie.split(';').next().unwrap();
-    for path in [
-        "/recovery".to_owned(),
-        format!("/v1/sessions/{}/branches/main/events", addr.session),
-    ] {
+    assert_eq!(
+        revoke(nonce, &second)
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        revoke(nonce, &new_first)
+            .header("origin", &base)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        revoke("wrong", &second)
+            .header("origin", &base)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}{REVOKE_SESSIONS}"))
+            .header("origin", &base)
+            .header("cookie", &second)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        browser_form(&client, &base, REVOKE_SESSIONS, format!("nonce={nonce}"))
+            .bearer_auth(BROWSER_TOKEN)
+            .header("origin", &base)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_cleared(
+        revoke(nonce, &second)
+            .header("origin", &base)
+            .send()
+            .await
+            .unwrap(),
+        false,
+    );
+
+    tokio::join!(
+        assert_event_stream_closed(&mut stream_a),
+        assert_event_stream_closed(&mut stream_b)
+    );
+    for old in [&new_first, &second] {
         assert_eq!(
             client
-                .get(format!("{base}{path}"))
-                .header("cookie", cookie)
+                .get(&recover)
+                .header("cookie", old)
                 .send()
                 .await
                 .unwrap()
                 .status(),
-            200
+            401
+        );
+        assert_eq!(
+            client
+                .get(&events)
+                .header("cookie", old)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
         );
     }
+    emit("after-revoke-all").await.unwrap();
+    assert_event(&mut bearer, "after-revoke-all").await;
+    let bearer_html = recovery_html(client.get(&recover).bearer_auth(BROWSER_TOKEN)).await;
+    let fresh = browser_login(&client, &base).await;
+    assert_eq!(
+        client
+            .get(&recover)
+            .header("cookie", &fresh)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        revoke(nonce, &fresh)
+            .header("origin", &base)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let root_nonce = session_nonce(&bearer_html);
+    let revoke_as_root = |site| {
+        browser_form(
+            &client,
+            &base,
+            REVOKE_SESSIONS,
+            format!("nonce={root_nonce}"),
+        )
+        .header("sec-fetch-site", site)
+        .bearer_auth(BROWSER_TOKEN)
+    };
+    assert_eq!(
+        revoke_as_root("cross-site").send().await.unwrap().status(),
+        403
+    );
+    assert_cleared(revoke_as_root("same-origin").send().await.unwrap(), false);
+    assert_eq!(
+        revoke_as_root("same-origin").send().await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        client
+            .get(&recover)
+            .header("cookie", &fresh)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(&recover)
+            .bearer_auth(BROWSER_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
 }
 
 #[tokio::test]

@@ -438,6 +438,13 @@ function branchPath(sessionUid, branchId) {
   return `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branchId || "main")}`;
 }
 
+function requireSignIn(generation) {
+  if (!client || generation !== addressGeneration) return;
+  closeEventStream();
+  client.set_connection_error("Sign in through Recovery. Copy your draft first.");
+  scheduleRender();
+}
+
 async function getText(url) {
   try {
     const res = await fetch(url);
@@ -457,6 +464,7 @@ function errorMessage(text, status) {
 
 // Sends a command whose answer a dedicated handler settles instead of the action response path.
 async function sendSettledCommand(command, settle) {
+  const generation = addressGeneration;
   const { status, data } = await postJsonWithStatus("/v1/commands", command);
   const ok = Boolean(data) && status >= 200 && status < 300 && !data.code && data.status !== "rejected";
   const body = data ? jsonBody(data) : jsonBody({ code: "transport", message: "Request failed" });
@@ -465,6 +473,7 @@ async function sendSettledCommand(command, settle) {
   } catch (err) {
     console.error("settle command failed", err);
   }
+  if (status === 401) requireSignIn(generation);
   scheduleRender();
 }
 
@@ -502,6 +511,7 @@ async function sendCommand(command) {
       } catch (err) {
         console.error("handle_prompt_response failed", err);
       }
+      if (status === 401) requireSignIn(sentFrom);
       return resp;
     }
     const effective = resp || {
@@ -521,6 +531,7 @@ async function sendCommand(command) {
       console.error("handle_action_response failed", err);
     }
   }
+  if (status === 401) requireSignIn(sentFrom);
   return resp;
 }
 
@@ -557,7 +568,11 @@ async function loadBranchSnapshot(sessionUid, branchId) {
       scheduleRender();
       return true;
     }
-    client.set_connection_error(`HTTP ${resp.status}`);
+    if (resp.status === 401) {
+      requireSignIn(addressGeneration);
+    } else {
+      client.set_connection_error(`HTTP ${resp.status}`);
+    }
   } catch (err) {
     if (addressLoad !== load) return false;
     console.error("loadBranchSnapshot failed", err);
@@ -746,6 +761,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       } catch (err) {
         client.handle_rollback_preflight_error(String(err));
       }
+      if (res.status === 401) requireSignIn(intentGeneration);
       scheduleRender();
       break;
     }
@@ -762,6 +778,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       } catch (err) {
         console.error("rollback diff failed", err);
       }
+      if (res.status === 401) requireSignIn(intentGeneration);
       scheduleRender();
       break;
     }
@@ -776,6 +793,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       } catch (err) {
         client.handle_compare_snapshot_error(intent.branch_id, String(err));
       }
+      if (res.status === 401) requireSignIn(intentGeneration);
       scheduleRender();
       break;
     }
@@ -838,11 +856,6 @@ async function postJsonWithStatus(url, body) {
   }
 }
 
-async function postJson(url, body) {
-  const { data } = await postJsonWithStatus(url, body);
-  return data;
-}
-
 function closeEventStream() {
   window.clearTimeout(reconnectTimer);
   reconnectTimer = null;
@@ -856,6 +869,7 @@ function connectEventStream(sessionUid, branchId, minAfter = 0) {
   const clientSeq = client ? Number(client.last_seq()) : 0;
   const after = clientSeq > 0 ? clientSeq : minAfter;
   const url = `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branch)}/events?after=${after}`;
+  const generation = addressGeneration;
   const source = new EventSource(url);
   eventSource = source;
   source.onopen = () => {
@@ -894,14 +908,31 @@ function connectEventStream(sessionUid, branchId, minAfter = 0) {
   };
   source.onerror = () => {
     if (eventSource !== source) return;
-    closeEventStream();
+    source.close();
     if (!client) return;
     client.set_connection_reconnecting(reconnectSeconds);
     scheduleRender();
     const waitMs = reconnectSeconds * 1000;
     reconnectSeconds = Math.min(reconnectSeconds * 2, 16);
     window.clearTimeout(reconnectTimer);
-    reconnectTimer = window.setTimeout(() => connectEventStream(sessionUid, branch), waitMs);
+    reconnectTimer = window.setTimeout(async () => {
+      if (eventSource !== source || generation !== addressGeneration) return;
+      let status = 0;
+      try {
+        const response = await fetch("/recovery/theme.css", {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: AbortSignal.timeout(5000),
+        });
+        status = response.status;
+      } catch (_) {}
+      if (eventSource !== source || generation !== addressGeneration) return;
+      if (status === 401) {
+        requireSignIn(generation);
+        return;
+      }
+      connectEventStream(sessionUid, branch);
+    }, waitMs);
   };
 }
 
@@ -1075,6 +1106,7 @@ async function uploadAndAttachFiles(files, eventType) {
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     const meta = metas[i];
+    const generation = addressGeneration;
     try {
       const res = await fetch("/blob", {
         method: "POST",
@@ -1090,6 +1122,7 @@ async function uploadAndAttachFiles(files, eventType) {
           id: meta.id,
           state: { status: "failed", message: `HTTP ${res.status}` },
         });
+        if (res.status === 401) requireSignIn(generation);
         continue;
       }
       const data = await res.json();
@@ -1124,9 +1157,14 @@ async function boot() {
     let sessionParam = params.get("session");
     let branchParam = params.get("branch") || "main";
     if (!sessionParam) {
-      const opened = await postJson("/v1/sessions", {
+      const generation = addressGeneration;
+      const { status, data: opened } = await postJsonWithStatus("/v1/sessions", {
         cwd: params.get("cwd") || ".",
       });
+      if (status === 401 && generation === addressGeneration) {
+        requireSignIn(generation);
+        return;
+      }
       if (opened && opened.session) {
         sessionParam = opened.session;
         branchParam = opened.branch || branchParam;

@@ -1,10 +1,11 @@
 //! Thin HTTP front end: POST commands, Server-Sent Events, blobs and the zero-Wasm recovery page.
-//! It owns short-lived browser tickets. A loopback listener is open to
-//! local clients. Any other listener requires a bearer token on every route.
+//! It owns short-lived browser tickets. A listener without a token only accepts
+//! loopback connections.
 
 mod assets;
 mod plugin_data;
 mod recovery;
+mod session;
 mod surface;
 
 use std::convert::Infallible;
@@ -12,14 +13,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Form, OriginalUri, Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -29,6 +30,7 @@ use vf_harness_proto::rollback::{
 };
 use vf_harness_proto::tree::SessionAddr;
 
+use self::session::{AuthSource, COOKIE_NAME, Sessions};
 use crate::kernel::{Cursor, HostInjection, KernelError, Secret, SessionKernel};
 
 /// Largest accepted upload.
@@ -52,7 +54,6 @@ struct AppState {
 #[derive(Clone)]
 pub struct AccessToken {
     bearer: [u8; 32],
-    cookie: String,
     surface_key: [u8; 32],
 }
 
@@ -63,16 +64,12 @@ impl AccessToken {
             return Err("the access token is empty".to_owned());
         }
         let bearer = Sha256::digest(token.expose().as_bytes()).into();
-        let mut cookie = Sha256::new();
-        cookie.update(b"vf-harness browser session\0");
-        cookie.update(token.expose().as_bytes());
         let mut surface_key = Sha256::new();
         surface_key.update(b"vf-harness surface key\0");
         surface_key.update(token.expose().as_bytes());
         Ok(Self {
             bearer,
             surface_key: surface_key.finalize().into(),
-            cookie: format!("{:x}", cookie.finalize()),
         })
     }
 
@@ -80,16 +77,6 @@ impl AccessToken {
     fn admits(&self, presented: &[u8]) -> bool {
         let digest = Sha256::digest(presented);
         constant_time_eq(&self.bearer, &digest)
-    }
-
-    fn admits_cookie(&self, headers: &HeaderMap) -> bool {
-        headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .filter_map(|pair| pair.trim().strip_prefix("vf_session="))
-            .any(|cookie| constant_time_eq(self.cookie.as_bytes(), cookie.as_bytes()))
     }
 }
 
@@ -123,15 +110,24 @@ fn login_page(next: &str, invalid: bool) -> Response {
     ))).into_response()
 }
 
+#[derive(Clone)]
+struct Authentication {
+    token: AccessToken,
+    sessions: Sessions,
+}
+
 async fn login(
-    State(token): State<AccessToken>,
+    State(auth): State<Authentication>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-    Form(form): Form<LoginForm>,
+    form: Result<Form<LoginForm>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     if !recovery::same_origin(&uri, &headers) {
-        return StatusCode::FORBIDDEN.into_response();
+        return auth_status(StatusCode::FORBIDDEN);
     }
+    let Ok(Form(form)) = form else {
+        return auth_status(StatusCode::FORBIDDEN);
+    };
     let next = if form.next.starts_with('/')
         && !form.next.starts_with("//")
         && !form.next.contains('\\')
@@ -141,9 +137,31 @@ async fn login(
     } else {
         "/"
     };
-    if !token.admits(form.token.as_bytes()) {
+    if !auth.token.admits(form.token.as_bytes()) {
         return login_page(next, true);
     }
+    match auth.sessions.issue(&headers) {
+        Ok(ticket) => cookie_redirect(next, Some(&ticket), &uri, &headers),
+        Err(status) => auth_status(status),
+    }
+}
+
+fn auth_status(status: StatusCode) -> Response {
+    if status == StatusCode::UNAUTHORIZED {
+        return (
+            status,
+            [
+                (header::WWW_AUTHENTICATE, "Bearer"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            Json(json!({ "code": "unauthorized", "message": "missing or wrong bearer token" })),
+        )
+            .into_response();
+    }
+    (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
+}
+
+fn cookie_redirect(next: &str, ticket: Option<&str>, uri: &Uri, headers: &HeaderMap) -> Response {
     let secure = if uri.scheme_str() == Some("https")
         || headers
             .get(header::ORIGIN)
@@ -153,6 +171,8 @@ async fn login(
     } else {
         ""
     };
+    let value = ticket.unwrap_or_default();
+    let expiry = if ticket.is_none() { "; Max-Age=0" } else { "" };
     (
         StatusCode::SEE_OTHER,
         [
@@ -160,14 +180,25 @@ async fn login(
             (header::CACHE_CONTROL, "no-store".to_owned()),
             (
                 header::SET_COOKIE,
-                format!(
-                    "vf_session={}; HttpOnly; SameSite=Strict; Path=/{secure}",
-                    token.cookie
-                ),
+                format!("{COOKIE_NAME}={value}; HttpOnly; SameSite=Strict; Path=/{secure}{expiry}"),
             ),
         ],
     )
         .into_response()
+}
+
+async fn logout(
+    Extension(sessions): Extension<Sessions>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    if !recovery::same_origin(&uri, &headers) {
+        return auth_status(StatusCode::FORBIDDEN);
+    }
+    match sessions.revoke(&headers) {
+        Ok(()) => cookie_redirect("/recovery", None, &uri, &headers),
+        Err(status) => auth_status(status),
+    }
 }
 
 /// Protects the router with bearer or browser session authentication. Without a token
@@ -175,13 +206,20 @@ async fn login(
 /// the routes run prompts, settle approvals and read the workspace.
 pub fn guard(app: Router, addr: SocketAddr, token: Option<AccessToken>) -> Result<Router, String> {
     match token {
-        Some(token) => Ok(app
-            .layer(middleware::from_fn_with_state(token.clone(), require_token))
-            .merge(
-                Router::new()
-                    .route("/auth/token", post(login))
-                    .with_state(token),
-            )),
+        Some(token) => {
+            let auth = Authentication {
+                token,
+                sessions: Sessions::default(),
+            };
+            Ok(app
+                .route("/auth/logout", post(logout))
+                .layer(middleware::from_fn_with_state(auth.clone(), require_token))
+                .merge(
+                    Router::new()
+                        .route("/auth/token", post(login))
+                        .with_state(auth),
+                ))
+        }
         None if addr.ip().is_loopback() => Ok(app),
         None => Err(format!(
             "{addr} is not a loopback address. Set VF_HARNESS_TOKEN to serve on it"
@@ -190,7 +228,7 @@ pub fn guard(app: Router, addr: SocketAddr, token: Option<AccessToken>) -> Resul
 }
 
 async fn require_token(
-    State(token): State<AccessToken>,
+    State(auth): State<Authentication>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -199,23 +237,35 @@ async fn require_token(
         .get::<axum::extract::MatchedPath>()
         .is_some_and(|path| path.as_str() == surface::ASSET_ROUTE)
     {
-        request.extensions_mut().insert(token);
+        request.extensions_mut().insert(auth.token);
         return next.run(request).await;
     }
-    let admitted = request
+    let bearer = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-        .is_some_and(|presented| token.admits(presented));
-    if admitted {
-        request.extensions_mut().insert(token);
-        return next.run(request).await;
-    }
-    if token.admits_cookie(request.headers()) {
-        if !request.method().is_safe() && !recovery::same_origin(request.uri(), request.headers()) {
-            return StatusCode::FORBIDDEN.into_response();
+        .is_some_and(|presented| auth.token.admits(presented));
+    let source = if bearer {
+        Some(AuthSource::Bearer)
+    } else {
+        match auth.sessions.verify(request.headers()) {
+            Ok(Some(lease)) => {
+                if !request.method().is_safe()
+                    && !recovery::same_origin(request.uri(), request.headers())
+                {
+                    return auth_status(StatusCode::FORBIDDEN);
+                }
+                Some(AuthSource::Browser(lease))
+            }
+            Ok(None) => None,
+            Err(status) => return auth_status(status),
         }
-        request.extensions_mut().insert(token);
+    };
+    if let Some(source) = source {
+        let extensions = request.extensions_mut();
+        extensions.insert(auth.token);
+        extensions.insert(auth.sessions);
+        extensions.insert(source);
         return next.run(request).await;
     }
     if request.method() == axum::http::Method::GET
@@ -237,12 +287,7 @@ async fn require_token(
             false,
         );
     }
-    (
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
-        Json(json!({ "code": "unauthorized", "message": "missing or wrong bearer token" })),
-    )
-        .into_response()
+    auth_status(StatusCode::UNAUTHORIZED)
 }
 
 /// Builds the router without static web shell assets.
@@ -287,6 +332,10 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
         .route(
             "/recovery/plugins/disable-all",
             post(recovery::disable_plugins),
+        )
+        .route(
+            "/recovery/sessions/revoke-all",
+            post(recovery::revoke_sessions),
         )
         .merge(surface::routes())
         .merge(plugin_data::routes())
@@ -484,6 +533,7 @@ async fn events(
     Path((session, branch)): Path<(String, String)>,
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
+    auth: Option<Extension<AuthSource>>,
 ) -> Response {
     let resume = headers
         .get("last-event-id")
@@ -500,14 +550,27 @@ async fn events(
         Ok(stream) => stream,
         Err(err) => return error(err),
     };
-    let body = futures_util::stream::unfold(stream, |mut stream| async move {
-        let env = stream.next().await?;
-        let mut event = Event::default().data(serde_json::to_string(&env).unwrap_or_default());
-        if let Some(seq) = env.seq {
-            event = event.id(seq.to_string());
-        }
-        Some((Ok::<Event, Infallible>(event), stream))
-    });
+    let lease = match auth {
+        Some(Extension(AuthSource::Browser(lease))) => Some(lease),
+        Some(Extension(AuthSource::Bearer)) | None => None,
+    };
+    let body =
+        futures_util::stream::unfold((stream, lease), |(mut stream, mut lease)| async move {
+            let next_event = async {
+                let env = stream.next().await?;
+                let mut event =
+                    Event::default().data(serde_json::to_string(&env).unwrap_or_default());
+                if let Some(seq) = env.seq {
+                    event = event.id(seq.to_string());
+                }
+                Some(event)
+            };
+            let event = match lease.as_mut() {
+                Some(lease) => lease.next(next_event).await?,
+                None => next_event.await?,
+            };
+            Some((Ok::<Event, Infallible>(event), (stream, lease)))
+        });
     Sse::new(body)
         .keep_alive(KeepAlive::default())
         .into_response()

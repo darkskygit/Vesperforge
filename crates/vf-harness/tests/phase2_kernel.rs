@@ -1723,8 +1723,12 @@ spec = { slot = { slot = "stage_main" }, root = { kind = "text", value = "Board"
         .unwrap();
     assert!(listing.contains("Review workspace") && listing.contains("repo.layouts"));
     assert!(!listing.contains("<script") && !listing.contains(".wasm"));
+    let layout_form = listing
+        .split_once(r#"action="/recovery/stage-layout/reset""#)
+        .unwrap()
+        .1;
     let read_form = |field: &str| {
-        listing
+        layout_form
             .split_once(&format!("name=\"{field}\" value=\""))
             .unwrap()
             .1

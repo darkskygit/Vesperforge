@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
+use axum::Extension;
 use axum::extract::{Form, OriginalUri, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -13,33 +14,55 @@ use serde::Deserialize;
 use serde_json::Value;
 use vf_harness_proto::layout::StageLayoutRef;
 
-use super::{AppState, error};
+use super::session::{AuthSource, Identity, Sessions};
+use super::{AppState, auth_status, cookie_redirect, error};
 
 const NONCE_TTL: Duration = Duration::from_secs(600);
 const MAX_NONCES: usize = 1024;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Purpose {
+    Layout,
+    Plugins,
+    Sessions(Identity),
+}
+
+struct Nonce {
+    value: String,
+    issued: Instant,
+    purpose: Purpose,
+}
+
 #[derive(Default)]
-pub(super) struct Nonces(VecDeque<(String, Instant)>);
+pub(super) struct Nonces(VecDeque<Nonce>);
 
 impl Nonces {
-    fn issue(&mut self, now: Instant) -> String {
-        while self.0.front().is_some_and(|(_, issued)| {
-            self.0.len() >= MAX_NONCES || now.duration_since(*issued) >= NONCE_TTL
+    fn issue(&mut self, purpose: Purpose, now: Instant) -> String {
+        while self.0.front().is_some_and(|entry| {
+            self.0.len() >= MAX_NONCES || now.duration_since(entry.issued) >= NONCE_TTL
         }) {
             self.0.pop_front();
         }
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        self.0.push_back((nonce.clone(), now));
-        nonce
+        let value = uuid::Uuid::new_v4().simple().to_string();
+        self.0.push_back(Nonce {
+            value: value.clone(),
+            issued: now,
+            purpose,
+        });
+        value
     }
 
-    fn consume(&mut self, nonce: &str, now: Instant) -> bool {
-        let Some(index) = self.0.iter().position(|(id, _)| id == nonce) else {
+    fn consume(&mut self, value: &str, purpose: Purpose, now: Instant) -> bool {
+        let Some(index) = self
+            .0
+            .iter()
+            .position(|entry| entry.value == value && entry.purpose == purpose)
+        else {
             return false;
         };
         self.0
             .remove(index)
-            .is_some_and(|(_, issued)| now.duration_since(issued) < NONCE_TTL)
+            .is_some_and(|entry| now.duration_since(entry.issued) < NONCE_TTL)
     }
 }
 
@@ -123,24 +146,54 @@ impl Target {
     }
 }
 
-fn issue_nonce(state: &AppState) -> String {
+fn issue_nonce(state: &AppState, purpose: Purpose) -> String {
     state
         .recovery_nonces
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .issue(Instant::now())
+        .issue(purpose, Instant::now())
 }
 
-fn valid_form(state: &AppState, uri: &Uri, headers: &HeaderMap, nonce: &str) -> bool {
+fn valid_form(
+    nonces: &std::sync::Mutex<Nonces>,
+    uri: &Uri,
+    headers: &HeaderMap,
+    nonce: &str,
+    purpose: Purpose,
+    now: Instant,
+) -> bool {
     same_origin(uri, headers)
-        && state
-            .recovery_nonces
+        && nonces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .consume(nonce, Instant::now())
+            .consume(nonce, purpose, now)
 }
 
-pub(super) async fn page(State(state): State<AppState>, Query(target): Query<Target>) -> Response {
+fn browser_sessions(state: &AppState, auth: Option<Extension<AuthSource>>) -> String {
+    let Some(Extension(source)) = auth else {
+        return String::new();
+    };
+    let sign_out = if matches!(source, AuthSource::Browser(_)) {
+        r#"<form method="post" action="/auth/logout"><button type="submit">Sign out</button></form>"#
+    } else {
+        ""
+    };
+    let nonce = issue_nonce(state, Purpose::Sessions(source.identity()));
+    format!(
+        r#"<section>
+<h2>Browser sessions</h2>
+{sign_out}
+<p>Revoke all sessions to make every browser sign in again. Workspaces and conversations are kept.</p>
+<form method="post" action="/recovery/sessions/revoke-all"><input type="hidden" name="nonce" value="{nonce}"><button type="submit">Revoke all sessions</button></form>
+</section>"#
+    )
+}
+
+pub(super) async fn page(
+    State(state): State<AppState>,
+    Query(target): Query<Target>,
+    auth: Option<Extension<AuthSource>>,
+) -> Response {
     let version = env!("CARGO_PKG_VERSION");
     let up = uptime(state.started.elapsed().as_secs());
     let database = match state.kernel.health() {
@@ -153,6 +206,7 @@ pub(super) async fn page(State(state): State<AppState>, Query(target): Query<Tar
             escape(&err.to_string())
         ),
     };
+    let sessions = browser_sessions(&state, auth);
     let layouts = stage_layouts(&state, &target);
     let (projects, breaker_log) = project_plugin_sections(&state, &target);
     let open_app = escape(&target.url("/"));
@@ -178,6 +232,7 @@ pub(super) async fn page(State(state): State<AppState>, Query(target): Query<Tar
 <div class="row"><span class="label">Core</span><span><span class="ok">running</span> <span class="muted">v{version}, uptime {up}</span></span></div>
 <div class="row"><span class="label">Database</span><span>{database}</span></div>
 </section>
+{sessions}
 {projects}
 {breaker_log}
 <section>
@@ -223,7 +278,7 @@ fn project_plugin_sections(state: &AppState, target: &Target) -> (String, String
         }
         let target = Target { session: Some(addr.session), branch: target.branch.clone() };
         let action = escape(&target.url("/recovery/plugins/disable-all"));
-        let nonce = issue_nonce(state);
+        let nonce = issue_nonce(state, Purpose::Plugins);
         content.push_str(&format!(r#"</ul><form method="post" action="{action}"><input type="hidden" name="nonce" value="{nonce}"><button type="submit">Disable all project plugins</button></form>"#));
         Ok::<_, crate::kernel::KernelError>(content)
     })().unwrap_or_else(|err| format!(r#"<p class="err">{}</p>"#, escape(&err.to_string())));
@@ -305,7 +360,7 @@ fn stage_layouts(state: &AppState, target: &Target) -> String {
     let content = match state.kernel.saved_stage_layouts() {
         Ok(rows) if rows.is_empty() => "<p>No saved stage layouts.</p>".to_owned(),
         Ok(rows) => {
-            let nonce = issue_nonce(state);
+            let nonce = issue_nonce(state, Purpose::Layout);
             let mut content = String::new();
             for row in rows {
                 let plugin = match &row.layout {
@@ -365,7 +420,14 @@ pub(super) async fn reset_layout(
     let Ok(Form(form)) = form else {
         return forbidden();
     };
-    if !valid_form(&state, &uri, &headers, &form.nonce) {
+    if !valid_form(
+        &state.recovery_nonces,
+        &uri,
+        &headers,
+        &form.nonce,
+        Purpose::Layout,
+        Instant::now(),
+    ) {
         return forbidden();
     }
     let id = if form.row_id == "all" {
@@ -386,7 +448,7 @@ pub(super) async fn reset_layout(
 }
 
 #[derive(Deserialize)]
-pub(super) struct DisableForm {
+pub(super) struct NonceForm {
     nonce: String,
 }
 
@@ -395,12 +457,19 @@ pub(super) async fn disable_plugins(
     OriginalUri(uri): OriginalUri,
     Query(target): Query<Target>,
     headers: HeaderMap,
-    form: Result<Form<DisableForm>, axum::extract::rejection::FormRejection>,
+    form: Result<Form<NonceForm>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     let Ok(Form(form)) = form else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if !valid_form(&state, &uri, &headers, &form.nonce) {
+    if !valid_form(
+        &state.recovery_nonces,
+        &uri,
+        &headers,
+        &form.nonce,
+        Purpose::Plugins,
+        Instant::now(),
+    ) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let result = (|| {
@@ -415,6 +484,37 @@ pub(super) async fn disable_plugins(
     match result {
         Ok(()) => redirect(&target),
         Err(err) => error(err),
+    }
+}
+
+pub(super) async fn revoke_sessions(
+    State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    sessions: Option<Extension<Sessions>>,
+    auth: Option<Extension<AuthSource>>,
+    form: Result<Form<NonceForm>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    let (Some(Extension(sessions)), Some(Extension(source))) = (sessions, auth) else {
+        return auth_status(StatusCode::NOT_FOUND);
+    };
+    let Ok(Form(form)) = form else {
+        return auth_status(StatusCode::FORBIDDEN);
+    };
+    let identity = source.identity();
+    if !valid_form(
+        &state.recovery_nonces,
+        &uri,
+        &headers,
+        &form.nonce,
+        Purpose::Sessions(identity),
+        Instant::now(),
+    ) {
+        return auth_status(StatusCode::FORBIDDEN);
+    }
+    match sessions.revoke_all(identity) {
+        Ok(()) => cookie_redirect("/recovery", None, &uri, &headers),
+        Err(status) => auth_status(status),
     }
 }
 
@@ -466,9 +566,8 @@ pub(super) fn escape(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NONCES, NONCE_TTL, Nonces, project_plugin, render_breaker_log};
+    use super::*;
     use serde_json::json;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn plugin_theme_diagnostics_escape_fields_and_omit_request_values() {
@@ -543,24 +642,62 @@ mod tests {
     fn nonce_expires_after_ten_minutes_and_can_only_be_consumed_once() {
         let start = Instant::now();
         let mut nonces = Nonces::default();
-        let valid = nonces.issue(start);
-        let expired = nonces.issue(start);
-        assert!(nonces.consume(&valid, start + NONCE_TTL - Duration::from_secs(1)));
-        assert!(!nonces.consume(&valid, start + NONCE_TTL - Duration::from_secs(1)));
-        assert!(!nonces.consume(&expired, start + NONCE_TTL));
+        let valid = nonces.issue(Purpose::Layout, start);
+        let expired = nonces.issue(Purpose::Layout, start);
+        assert!(nonces.consume(
+            &valid,
+            Purpose::Layout,
+            start + NONCE_TTL - Duration::from_secs(1)
+        ));
+        assert!(!nonces.consume(
+            &valid,
+            Purpose::Layout,
+            start + NONCE_TTL - Duration::from_secs(1)
+        ));
+        assert!(!nonces.consume(&expired, Purpose::Layout, start + NONCE_TTL));
     }
 
     #[test]
     fn nonce_capacity_evicts_the_first_issued_entry() {
         let now = Instant::now();
         let mut nonces = Nonces::default();
-        let first = nonces.issue(now);
+        let first = nonces.issue(Purpose::Plugins, now);
         for _ in 0..MAX_NONCES - 1 {
-            nonces.issue(now);
+            nonces.issue(Purpose::Plugins, now);
         }
-        let last = nonces.issue(now);
+        let last = nonces.issue(Purpose::Plugins, now);
         assert_eq!(nonces.0.len(), MAX_NONCES);
-        assert!(!nonces.consume(&first, now));
-        assert!(nonces.consume(&last, now));
+        assert!(!nonces.consume(&first, Purpose::Plugins, now));
+        assert!(nonces.consume(&last, Purpose::Plugins, now));
+    }
+    #[test]
+    fn session_nonce_requires_matching_purpose_and_identity_after_same_origin() {
+        let sessions = Sessions::default();
+        let mut cookie = HeaderMap::new();
+        let ticket = sessions.issue(&cookie).unwrap();
+        cookie.insert(
+            header::COOKIE,
+            format!("vf_session={ticket}").parse().unwrap(),
+        );
+        let browser = AuthSource::Browser(sessions.verify(&cookie).unwrap().unwrap());
+        let purpose = Purpose::Sessions(browser.identity());
+        let now = Instant::now();
+        let mut nonces = Nonces::default();
+        let nonce = nonces.issue(purpose, now);
+        let nonces = std::sync::Mutex::new(nonces);
+        let uri = "/recovery/sessions/revoke-all".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(!valid_form(&nonces, &uri, &headers, &nonce, purpose, now));
+        headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        for wrong in [
+            Purpose::Layout,
+            Purpose::Plugins,
+            Purpose::Sessions(Identity::Bearer),
+        ] {
+            assert!(!valid_form(&nonces, &uri, &headers, &nonce, wrong, now));
+        }
+        assert!(valid_form(&nonces, &uri, &headers, &nonce, purpose, now));
+        assert!(!valid_form(&nonces, &uri, &headers, &nonce, purpose, now));
     }
 }

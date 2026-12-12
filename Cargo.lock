@@ -2303,6 +2303,7 @@ dependencies = [
  "assetpack-core",
  "axum",
  "futures-util",
+ "getrandom 0.4.3",
  "libc",
  "llm_adapter",
  "reqwest",

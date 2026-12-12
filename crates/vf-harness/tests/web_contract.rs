@@ -48,6 +48,22 @@ const ROUTES: &[ExpectedRoute] = routes![
     (
         "mod",
         "POST",
+        "/auth/logout",
+        "logout",
+        "/auth/logout",
+        Protected
+    ),
+    (
+        "mod",
+        "POST",
+        "/recovery/sessions/revoke-all",
+        "recovery::revoke_sessions",
+        "/recovery/sessions/revoke-all",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
         "/auth/token",
         "login",
         "/auth/token",

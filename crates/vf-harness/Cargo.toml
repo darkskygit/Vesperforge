@@ -15,6 +15,7 @@ vf-harness-proto = { path = "../vf-harness-proto" }
 assetpack = { package = "assetpack-core", git = "https://github.com/darkskygit/assetpack.git", branch = "master", default-features = false, features = ["rusqlite-store"] }
 axum = "0.8"
 futures-util = "0.3"
+getrandom = "0.4"
 libc = "0.2"
 llm_adapter = { git = "https://github.com/darkskygit/llm_adapter.git", branch = "vf-harness", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

@@ -344,19 +344,23 @@ try {
     return JSON.parse(request.body);
   }
 
+  async function focusComposer() {
+    await until("interactive composer", () => evaluate(`(() => {
+      const frame = globalThis.harnessObservations?.frame;
+      const composer = document.getElementById("vf-composer");
+      return Boolean(frame && !frame.composer_disabled && !frame.security_dialog_open &&
+        composer && !composer.disabled && composer.getClientRects().length);
+    })()`));
+    assert(await evaluate(`(() => {
+      const composer = document.getElementById("vf-composer");
+      composer.focus();
+      return document.activeElement === composer;
+    })()`), "composer did not receive focus");
+  }
+
   async function prompt(text, answer) {
     await commandTriggered("prompt", async () => {
-      await until("interactive composer", () => evaluate(`(() => {
-        const frame = globalThis.harnessObservations?.frame;
-        const composer = document.getElementById("vf-composer");
-        return Boolean(frame && !frame.composer_disabled && !frame.security_dialog_open &&
-          composer && !composer.disabled && composer.getClientRects().length);
-      })()`));
-      assert(await evaluate(`(() => {
-        const composer = document.getElementById("vf-composer");
-        composer.focus();
-        return document.activeElement === composer;
-      })()`), "composer did not receive focus");
+      await focusComposer();
       await cdp.send("Input.insertText", { text });
       await click("composer:send");
     });
@@ -367,10 +371,14 @@ try {
     });
   }
 
-  await navigate("/recovery");
-  assert.equal(await evaluate("document.querySelector('form').getAttribute('action')"), "/auth/token");
-  await evaluate(`document.querySelector('input[name=token]').value = ${JSON.stringify(token)}; document.querySelector('form').requestSubmit(); true`);
-  await until("authenticated recovery", () => evaluate("Boolean(document.querySelector('h1')?.textContent === 'Recovery')"));
+  async function browserLogin(path = "/recovery") {
+    await navigate(path);
+    assert.equal(await evaluate("document.querySelector('form').getAttribute('action')"), "/auth/token");
+    await evaluate(`document.querySelector('input[name=token]').value = ${JSON.stringify(token)}; document.querySelector('form').requestSubmit(); true`);
+    await until("authenticated recovery", () => evaluate("document.querySelector('h1')?.textContent === 'Recovery'"));
+  }
+
+  await browserLogin();
   const addr = await api("/v1/sessions", { cwd: workspace, system_prompt: system });
   const otherWorkspace = join(tmp, "other-workspace");
   await mkdir(otherWorkspace);
@@ -478,10 +486,20 @@ spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_i
   }
   assert.equal((await readBranch()).plugins.find(entry => entry.plugin_id === "demo-surface").disabled, true);
 
-  await navigate("/recovery?" + new URLSearchParams(addr));
+  await click("ring0:toggle_health_popover");
+  await focusComposer();
+  await cdp.send("Input.insertText", { text: "Draft kept through sign-in" });
+  await until("unsent draft", () =>
+    evaluate("document.getElementById('vf-composer').value === 'Draft kept through sign-in'"));
   const listen = new URL(base).host;
   await stop(server);
   assert.equal(await startHarness(listen), base);
+  assert.equal((await pageApi(branchPath())).status, 401, "restart must invalidate the browser ticket");
+  await until("session probe rejected after restart", () =>
+    responses("/recovery/theme.css").some(record => record.status === 401));
+  await until("sign-in guidance", () => canvasText("Sign in through Recovery"));
+  assert.equal(await evaluate("document.getElementById('vf-composer').value"), "Draft kept through sign-in");
+  await browserLogin("/recovery?" + new URLSearchParams(addr));
   await navigate(appQuery());
   await until("context usage retained after restart", () => canvasText("ctx: 40"));
   const afterRestart = await readBranch();
@@ -582,6 +600,21 @@ spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_i
     const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
     await writeFile(join(directory, "harness-session.png"), Buffer.from(data, "base64"));
   }
+  await navigate(recoveryPath);
+  const revokeForm = 'form[action="/recovery/sessions/revoke-all"]';
+  assert.equal(await evaluate("Boolean(document.querySelector('script'))"), false);
+  assert(
+    await evaluate(`Boolean(document.querySelector(${JSON.stringify(revokeForm)}))`),
+    "revoke-all form must appear on Recovery",
+  );
+  await evaluate(`document.querySelector(${JSON.stringify(revokeForm)}).requestSubmit(); true`);
+  await until("sign-in after session revocation", () =>
+    evaluate("document.querySelector('h1')?.textContent === 'Sign in'"));
+  assert(responses("/recovery/sessions/revoke-all").some(record => record.status === 303));
+  assert.equal((await pageApi(branchPath())).status, 401);
+  await browserLogin(recoveryPath);
+  assert.equal((await pageApi(branchPath())).status, 200);
+
   assert.deepEqual(mockErrors, []);
   assert.deepEqual(consoleErrors, [], "browser console.error calls");
   assert.deepEqual(pageErrors, [], "unhandled page errors");
