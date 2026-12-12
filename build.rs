@@ -60,6 +60,7 @@ fn main() {
             "native/h3_vae.cpp",
             "native/h3_image.cpp",
             "native/upscale.cpp",
+            "native/probe.cpp",
         ]);
     if env::var_os("CARGO_FEATURE_FLASH_DECODE_EVAL").is_some() {
         build.define("VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL", None);
@@ -80,6 +81,8 @@ fn main() {
     for (binary, symbol) in [
         ("vesperforge", "_vf_vision_encode"),
         ("vesperforge", "_vf_gguf_load_tensor"),
+        ("vesperforge", "_vf_probe_device"),
+        ("vesperforge", "_vf_probe_run"),
         ("vesperforge-check", "_vf_vision_encode"),
         ("vesperforge-lossy-gate", "_vf_text_session_set_preserve_dflash_on_savepoint"),
         ("vesperforge-lossy-gate", "_vf_text_session_qwen27_dflash2_dual_block"),

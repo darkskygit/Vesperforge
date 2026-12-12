@@ -1,6 +1,7 @@
 mod batch;
 mod chat;
 mod private_pipe;
+mod probe;
 mod glm_wired;
 
 use std::collections::VecDeque;
@@ -33,6 +34,7 @@ const MAX_STOP_SEQUENCES: usize = 4;
 const MAX_STOP_BYTES: usize = 4096;
 const HELP: &str = "Usage: vesperforge (--prompt TEXT | --prompt-file PATH) [OPTIONS]
        vesperforge --requests PATH [--streams 1|2|4] [OPTIONS]
+       vesperforge probe [--help]   Measure this Mac's kernels without a model
 
 Options:
   -p, --prompt TEXT      User message (reads stdin automatically when piped)
@@ -2037,8 +2039,12 @@ fn cached_prefill(
 }
 
 fn main() -> ExitCode {
+    let mut args: Vec<OsString> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "probe") {
+        return probe::main(args.split_off(1));
+    }
     vesperforge::signal::install();
-    let result = parse_args(env::args_os().skip(1)).and_then(|command| {
+    let result = parse_args(args).and_then(|command| {
         let mut output = io::stdout().lock();
         match command {
             Command::Run(options) => run(options, &mut output)?,

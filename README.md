@@ -618,6 +618,20 @@ for the wire contract and daemon configuration.
   confirm verification at each requested width. MTP probes default to 64 steps
   at widths `[1, 2, 4]`.
 
+## Measure your Mac
+
+`vesperforge probe` measures memory bandwidth, GEMM, quantized, MoE and
+attention kernels on synthetic data and writes one JSON result. It needs no
+model and checks every kernel's output before it times it.
+
+```sh
+vesperforge probe
+vesperforge probe compare before.json after.json
+```
+
+See [`docs/probe.md`](docs/probe.md) for the cases, the timing protocol and the
+result fields.
+
 ## Repository layout
 
 | Path | Contents |
@@ -627,7 +641,7 @@ for the wire contract and daemon configuration.
 | `crates/vf-serve/` | `vesperforge-serve` HTTP/SSE + WebSocket `Responses API` and image-job daemon |
 | `native/` | C++20 model graphs and Metal kernels behind a small C ABI |
 | `native/vendor/` | Adapted third-party Metal kernels (Apache-2.0) |
-| `docs/` | Subsystem architecture, benchmark methodology and protocol specifications (`architecture.md`, `benchmarks.md`, `text-api.md`, `context-store.md`, `images.md`, `runtime.md`, `operations.md`) |
+| `docs/` | Subsystem architecture, benchmark methodology and protocol specifications (`architecture.md`, `benchmarks.md`, `probe.md`, `text-api.md`, `context-store.md`, `images.md`, `runtime.md`, `operations.md`) |
 | `tests/` | Native operator parity suites, Rust integration tests and Python harness tests |
 | `tools/` | Validation, quality and benchmark harnesses; `release.sh` release packaging |
 | `Formula/` | Homebrew formula for the prebuilt release |

@@ -840,6 +840,13 @@ DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test --workspace --lib --bins --tests --
 python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
+### Kernel probe
+
+`vesperforge probe` times the memory system, stock MLX operators and the
+engine's kernels with synthetic inputs and no model. Use it to compare a kernel
+change across releases or one release across Macs. It does not produce the
+published model numbers. See [`probe.md`](probe.md).
+
 ## Multi-context scaling policy
 
 Fast-prefill models (`Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`) are measured

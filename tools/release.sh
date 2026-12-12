@@ -124,6 +124,14 @@ smoke() {
   for binary in vesperforge vesperforge-serve vesperforge-image vesperforge-upscale vesperforge-bench; do
     "$root/bin/$binary" --version >/dev/null || die "$binary --version failed"
   done
+  "$root/bin/vesperforge" probe --list >/dev/null || die "vesperforge probe --list failed"
+  # One small case runs a worker through the check and the report.
+  local probe_dir
+  probe_dir=$(mktemp -d)
+  "$root/bin/vesperforge" probe --only hw.sched.sync.v1 --out "$probe_dir/probe.json" >/dev/null \
+    || die "vesperforge probe --only hw.sched.sync.v1 failed"
+  grep -F '"status": "ok"' "$probe_dir/probe.json" >/dev/null || die "the probe smoke case did not pass"
+  rm -rf "$probe_dir"
   DYLD_PRINT_LIBRARIES=1 "$root/bin/vesperforge" --version 2>&1 \
     | grep -F "lib/libmlx.dylib" || die "vesperforge did not load bundled libmlx.dylib"
   echo "smoke ok"
