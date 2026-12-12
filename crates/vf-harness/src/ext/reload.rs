@@ -75,23 +75,7 @@ impl PluginHost {
     fn js_worker_exe(&self) -> io::Result<PathBuf> {
         let path = match &self.js_worker {
             Some(path) => path.clone(),
-            None => {
-                let exe = std::env::current_exe()?;
-                let name = "vesperforge-harness";
-                if exe.file_name().is_some_and(|file| file == name) {
-                    exe
-                } else {
-                    let directory = exe.parent().ok_or_else(|| {
-                        io::Error::other("cannot resolve the JavaScript worker executable")
-                    })?;
-                    let directory = if directory.ends_with("deps") {
-                        directory.parent().unwrap_or(directory)
-                    } else {
-                        directory
-                    };
-                    directory.join(name)
-                }
-            }
+            None => resolve_js_worker_exe(&std::env::current_exe()?)?,
         };
         let path = path.canonicalize().map_err(|err| {
             io::Error::other(format!(
@@ -812,4 +796,58 @@ async fn self_test(plugin: &PublishedPlugin, process: Option<&Process>) -> Resul
         }
     }
     Ok(())
+}
+
+fn resolve_js_worker_exe(exe: &Path) -> io::Result<PathBuf> {
+    const NAME: &str = "vesperforge-harness";
+    if exe.file_name().is_some_and(|file| file == NAME) {
+        return Ok(exe.to_path_buf());
+    }
+    let directory = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("cannot resolve the JavaScript worker executable"))?;
+    let directory = if directory.ends_with("deps") {
+        directory.parent().unwrap_or(directory)
+    } else if directory.ends_with("out")
+        && let Some(profile_dir) = directory
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .filter(|dir| dir.ends_with("build"))
+            .and_then(Path::parent)
+    {
+        profile_dir
+    } else {
+        directory
+    };
+    Ok(directory.join(NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_js_worker_exe;
+    use std::path::Path;
+
+    #[test]
+    fn resolves_worker_across_cargo_layouts() {
+        assert_eq!(
+            resolve_js_worker_exe(Path::new("/tmp/bin/vesperforge-harness")).unwrap(),
+            Path::new("/tmp/bin/vesperforge-harness")
+        );
+        assert_eq!(
+            resolve_js_worker_exe(Path::new("/tmp/bin/other-bin")).unwrap(),
+            Path::new("/tmp/bin/vesperforge-harness")
+        );
+        assert_eq!(
+            resolve_js_worker_exe(Path::new("/tmp/target/debug/deps/hook_lifecycle-1234")).unwrap(),
+            Path::new("/tmp/target/debug/vesperforge-harness")
+        );
+        assert_eq!(
+            resolve_js_worker_exe(Path::new(
+                "/tmp/target/release/build/vf-harness/7700c738e3ffdd29/out/hook_lifecycle-7700c738e3ffdd29"
+            ))
+            .unwrap(),
+            Path::new("/tmp/target/release/vesperforge-harness")
+        );
+    }
 }
