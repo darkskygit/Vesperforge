@@ -104,6 +104,10 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    distinct session so prefix caching cannot collapse the four prompts into
    one.
 
+   On M5 Ultra, the v0.0.35 `Inkling-2-Mini` `8K` runs at `W=1` and `W=4`
+   use the same concatenation and truncation, with 7,936 input tokens and
+   128 output tokens per stream. The `200K` and `1M` results remain from v0.0.22.
+
    On M5 Ultra, both v0.0.35 diagnostics with native block-`FP8`
    `inclusionAI/Ling-3.2-air` failed at the first prefill step before decoding.
    They used nominal `8K` inputs, `max_tokens: 8` and `--requests --precision auto`
@@ -353,10 +357,10 @@ The tables below mirror language-model measurements from `benchmarks/results/` a
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge | 2.8 | 2.8 | 4.5 | 71.1 | 71.1 | 23.9 |
+| 8K | 1 | Vesperforge | 2.3 | 2.3 | 4.2 | 66.5 | 66.5 | 23.9 |
 | 200K | 1 | Vesperforge | 78.4 | 78.4 | 80.7 | 54.8 | 54.8 | 30.0 |
 | 1M | 1 | Vesperforge | 1,019.9 | 1,019.9 | 1,038.9 | 6.7 | 6.7 | 58.2 |
-| 8K | 4 | Vesperforge | 6.5 | 6.5 | 12.1 | 90.8 | 90.7 | 24.8 |
+| 8K | 4 | Vesperforge | 6.5 | 6.5 | 12.0 | 93.4 | 93.4 | 25.9 |
 | 200K | 4 | Vesperforge | 284.9 | 284.9 | 294.9 | 51.0 | 51.0 | 47.5 |
 
 #### Qwen3.8-27B

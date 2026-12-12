@@ -423,12 +423,12 @@
           "inputs": "Text",
           "weights": "SafeTensors",
           "context": "200K / 1M",
-          "contextNote": "8K to 1M engineering sessions",
+          "contextNote": "8K to 1M engineering sessions with NVFP4/MXFP8 weights",
           "contextByStream": {
             "1": "1M",
             "4": "200K"
           },
-          "checkpoint": "thinkingmachines/Inkling-2-Mini (NVFP4/MXFP8)",
+          "checkpoint": "thinkingmachines/Inkling-2-Mini",
           "publicCheckpoints": {
             "vf": [
               "thinkingmachines/Inkling-2-Mini"
