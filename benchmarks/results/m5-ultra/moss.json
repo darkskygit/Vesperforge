@@ -65,14 +65,22 @@
         },
         "4": {
           "1024×1024": {
-            "status": "ok",
-            "engineVersion": "0.0.17",
             "metrics": {
-              "seconds": 64.2,
-              "memory": 23.3
+              "seconds": 57.47275720825,
+              "memory": 20.55191855877638
             },
+            "status": "ok",
+            "engineVersion": "0.0.35",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.35",
+              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
+              "binarySha256": "3b45208af9626014e87c3a3487ac978a14bc6989fc7341bac19666d0ff469911",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 230.65487279114313,
+              "measuredAt": "2026-12-12T00:44:59.790024Z",
+              "cellDigest": "12771be4b8f1c0ee836483241185a43a80c4f1c042757bb3d96d162bdbe3e87a"
             }
           }
         }

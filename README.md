@@ -284,7 +284,7 @@ oMLX Lightning).
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 58.4 | 16.0 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 64.8 | 25.6 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | ComfyUI | 90.1 | 33.0 |
-| M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 4 | Vesperforge | 64.2 | 23.3 |
+| M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 4 | Vesperforge | 57.5 | 20.6 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 4 | ComfyUI | 90.2 | 34.8 |
 | M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 9.3 | 14.8 |
 | M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 12.6 | 25.8 |
@@ -342,7 +342,8 @@ uses `thinkingmachines/Inkling-2-Mini` in native `NVFP4`/`MXFP8` SafeTensors (`1
 speculative head at `82.6%` to `87.4%` acceptance). `Qwen4-35B-A3B` GGUF rows run
 `ggml-org/Qwen4-35B-A3B-GGUF` in three-shard `Q4_K_M` without a speculative head.
 With the speculative head in `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL`), Vesperforge reaches `194.9 tok/s` (`W=1`,
-`69.0 GiB`) and `234.6 tok/s` (`W=4`, `136.7 GiB`) at `1M` context. `inferd 0.7.3` ran a fresh server per cell (`186.7` to `187.2 GiB` exact, `181.2` to `181.7 GiB` fast) and exceeded its default `1,800 s` `INFERD_EVENT_TIMEOUT` on the fourth stream at `1M W=4` (`188.9 GiB` exact, `183.4 GiB` fast). `MOSS-Image` runs native `BF16` block projections with an `FP32` residual trunk and direct Diffusers compact VAE loading, leading `mflux 0.24.0` across all measured resolutions on both M5 Ultra (`-7.4%` to `-12.7%` time, `-21%` to `-38%` memory across `512×512` to `2048×2048`, with the `W=4` queue row keeping its prior baseline) and M5 Pro (`-9.7%` to `-12.3%` time, `-36.9%` to `-41.9%` memory across `512×512` to `1536×1536`). Full [per-machine TTFT and E2E tables](docs/benchmarks.md#per-machine-ttft-and-e2e-tables), `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL` GGUF results
+`69.0 GiB`) and `234.6 tok/s` (`W=4`, `136.7 GiB`) at `1M` context. `inferd 0.7.3` ran a fresh server per cell (`186.7` to `187.2 GiB` exact, `181.2` to `181.7 GiB` fast) and exceeded its default `1,800 s` `INFERD_EVENT_TIMEOUT` on the fourth stream at `1M W=4` (`188.9 GiB` exact, `183.4 GiB` fast). `MOSS-Image` runs native `BF16` block projections with an `FP32` residual trunk and direct Diffusers compact VAE loading, leading `mflux 0.24.0` across all measured single-image resolutions on both M5 Ultra (`-7.4%` to `-12.7%` time, `-21%` to `-38%` memory across `512×512` to `2048×2048`) and M5 Pro (`-9.7%` to `-12.3%` time, `-36.9%` to `-41.9%` memory across `512×512` to `1536×1536`).
+The M5 Ultra `W=4` row reports a separate four-image queue. Full [per-machine TTFT and E2E tables](docs/benchmarks.md#per-machine-ttft-and-e2e-tables), `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL` GGUF results
 and reproduction steps live in [`docs/benchmarks.md`](docs/benchmarks.md) and
 interactively on [vesperforge.dev](https://vesperforge.dev/).
 

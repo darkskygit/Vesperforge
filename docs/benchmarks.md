@@ -535,7 +535,7 @@ Four-image queue baseline (W=4).
 
 | Resolution | Vesperforge (s/image) | Vesperforge (GiB) | ComfyUI (s/image) | ComfyUI (GiB) |
 | --- | --: | --: | --: | --: |
-| 1024×1024 | 64.2 | 23.3 | 90.2 | 34.8 |
+| 1024×1024 | 57.5 | 20.6 | 90.2 | 34.8 |
 
 ### Apple M5 Pro (64 GB)
 
@@ -629,7 +629,9 @@ working directory. Pass `--expected-tar-sha256` to pin a known archive digest.
   One process renders images serially with seeds 42 through 45 and reuses the loaded weights.
   Use the same top-level CLI `seconds` field as in the single-image run. Divide the queue total,
   including the first image, by four for seconds per image. Record peak physical memory for the
-  whole queue.
+  whole queue. The Vesperforge `v0.0.35` queue measurement uses the `BF16` transformer and
+  text encoder from `Comfy-Org/MOSS-Image` and the tokenizer and compact Diffusers VAE
+  from `OpenMOSS-Team/MOSS-Image-SFT`.
 - Runs use the official release with a clean engine environment. The guard requires zero host swap growth
   and peak physical memory within the catalog limit. Preflight checks host load and competing processes.
   During measurement, the runner pauses and restores an idle oMLX launch agent it can identify. A
