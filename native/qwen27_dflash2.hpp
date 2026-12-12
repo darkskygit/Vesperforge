@@ -291,14 +291,14 @@ public:
         bool linear;
     };
 
-    static bool has_q4_nax_projections(const Weights& weights, std::span<const Layer> layers,
-                                       const std::string& head_name) {
+    static bool has_affine_nax_projections(const Weights& weights, std::span<const Layer> layers,
+                                           const std::string& head_name) {
         if (layers.empty() || !weights.ensure_nax_verify_qmv_ready()) return false;
         bool eligible = false;
         const auto accepts = [&](const std::string& prefix) {
             if (!weights.has(prefix + ".scales")) return true;
             const auto params = weights.quant(prefix);
-            if (params.bits != 4 || weights.mode(prefix) != QuantMode::affine) return false;
+            if (!nax_verify_qmv::supported_bits(params.bits) || weights.mode(prefix) != QuantMode::affine) return false;
             const auto& weight = weights.get(prefix + ".weight");
             const auto& scales = weights.get(prefix + ".scales");
             eligible |= weights.has(prefix + ".biases") &&

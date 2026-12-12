@@ -1765,7 +1765,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         && (!model.has_qwen27_dflash2_nax_qmv()
             || (plan.contains(Plan::C_VERIFY_NAX_SDPA) && !model.has_nax_sdpa()))
     {
-        return Err("DFlash2 NAX projection requires an eight-row Q4 draft and supported affine Q4 target on a NAX GPU".into());
+        return Err("DFlash2 NAX projection requires an eight-row Q4 draft and supported affine target projections on a NAX GPU".into());
     }
     session.set_scheduled_plan(plan)?;
     let plan = session.plan();

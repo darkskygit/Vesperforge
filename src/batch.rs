@@ -870,7 +870,7 @@ fn validate_dflash2_admission(
         return Err(("precision_plan", "DFlash2 NAX projection requires one greedy unconstrained lane without margin capture".into()));
     }
     if !eligible_q4() || (plan.contains(Plan::C_VERIFY_NAX_SDPA) && !has_nax_sdpa()) {
-        return Err(("precision_plan", "DFlash2 NAX projection requires Qwen27, an eight-row Q4 draft and affine Q4 target projections on a NAX GPU".into()));
+        return Err(("precision_plan", "DFlash2 NAX projection requires Qwen27, an eight-row Q4 draft and supported affine target projections on a NAX GPU".into()));
     }
     Ok(())
 }

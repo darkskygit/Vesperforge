@@ -57,7 +57,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
   attention. Target projections and draft proposals stay exact. A non-finite readout restores the
   affected verification step to its previous frontier and replays it with the exact plan.
   Single-prompt JSON with `--draft-model` reports the same launch counts.
-  Qwen3.8-27B with an external Q4 draft and affine Q4 target weights also accepts explicit
+  Qwen3.8-27B with an external Q4 draft and supported affine target projections also accepts explicit
   `0x100000` for NAX verification projections or `0x300000` for both projections and SDPA.
   These plans require one greedy lane. NAX projections run only for eight-row verification blocks.
   Draft proposals and single-row fallback use the exact plan. The automatic plan still selects SDPA alone.

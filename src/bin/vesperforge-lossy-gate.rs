@@ -324,7 +324,7 @@ impl Gate {
             }
             loaded.load_dflash2(manifest.clone(), *quant, target)?;
             if self.dflash_qmv() && !loaded.has_qwen27_dflash2_nax_qmv() {
-                return Err("DFlash2 NAX projection probes require a Q4 draft with eight rows and affine Q4 target projections on a NAX GPU".into());
+                return Err("DFlash2 NAX projection probes require a Q4 draft with eight rows and supported affine target projections on a NAX GPU".into());
             }
         }
         let _ = self.model.set(loaded);

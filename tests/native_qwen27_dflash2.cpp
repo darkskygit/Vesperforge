@@ -217,17 +217,20 @@ struct Fixture {
         weights.tensors.emplace(key, value);
     }
 
-    void proj(const std::string& key, int out, int in) {
-        const auto bits = weights.defaults.bits;
-        auto q = mx::quantize(random_bf16({out, in}, seed++, 0.02f), 64, bits);
-        weights.tensors.emplace(key + ".weight", q[0]);
-        weights.tensors.emplace(key + ".scales", q[1]);
-        weights.tensors.emplace(key + ".biases", q[2]);
-        weights.overrides.emplace(key, Quant{64, bits});
+    void proj(const std::string& key, int out, int in, Quant quant) {
+        auto q = mx::quantize(random_bf16({out, in}, seed++, 0.02f), quant.group_size, quant.bits);
+        weights.tensors.insert_or_assign(key + ".weight", q[0]);
+        weights.tensors.insert_or_assign(key + ".scales", q[1]);
+        weights.tensors.insert_or_assign(key + ".biases", q[2]);
+        weights.overrides.insert_or_assign(key, quant);
     }
 
-    explicit Fixture(int vocab_size = vocab, int bits = 4) : target_vocab(vocab_size) {
-        weights.defaults = Quant{64, bits};
+    void proj(const std::string& key, int out, int in) {
+        proj(key, out, in, weights.defaults);
+    }
+
+    explicit Fixture(int vocab_size = vocab, Quant defaults = {64, 4}) : target_vocab(vocab_size) {
+        weights.defaults = defaults;
         const int vocab = target_vocab;
         auto embeddings = random_bf16({vocab, hidden}, seed++, 0.12f);
         embeddings = mx::slice_update(embeddings, mx::full({1, hidden}, NAN, mx::bfloat16),
@@ -1069,7 +1072,10 @@ void nax_session_verify_and_rollback_case() {
 void nax_projection_session_case() {
     if (!sdpa::nax_available()) return;
     Fixture fixture;
-    fixture.weights.defaults = Quant{64, 4};
+    const std::string up = "layers.0.mlp.up_proj";
+    const std::string value = "layers.1.self_attn.v_proj";
+    fixture.proj(up, hidden, hidden, Quant{64, 5});
+    fixture.proj(value, qwen35::kv_heads * qwen35::head_dim, hidden, Quant{64, 6});
     vf::Model model(false, true);
     model.dflash2_model = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model(dflash2::DraftQuant::Q4));
     model.dflash2_qwen27_layers.assign(fixture.layers.begin(), fixture.layers.end());
@@ -1077,6 +1083,18 @@ void nax_projection_session_case() {
     Fixture::Caches before;
     const auto [anchor, tap] = fixture.serial(before, 2, 0);
     model.weights = std::move(fixture.weights);
+    require(vf_text_model_has_qwen27_dflash2_nax_qmv(&model), "mixed affine 4/5/6-bit target must admit NAX");
+    {
+        precision::Context context;
+        context.plan = precision::c_verify_nax_qmv;
+        const precision::Scope scope(context);
+        const auto input = mx::ones({steps, hidden}, mx::bfloat16);
+        for (const auto& prefix : {up, value}) {
+            const auto calls = nax_verify_qmv::calls[steps];
+            mx::eval(model.weights.linear(input, prefix, true));
+            require(nax_verify_qmv::calls[steps] == calls + 1, prefix + " must use NAX");
+        }
+    }
     const auto prepare = [&](vf::Session& session, bool poison) {
         for (size_t i = 0; i < before.size(); ++i) session.layers[i].dense = before[i];
         session.qwen27_dflash2.emplace(model.dflash2_model, model.layers.size());
@@ -1171,23 +1189,32 @@ void nax_projection_session_case() {
 
 void nax_projection_admission_case() {
     if (!nax_verify_qmv::available()) return;
-    for (auto [bits, override_group, expected] : {std::tuple{8, 0, false}, std::tuple{4, 64, false},
-                                                 std::tuple{4, 32, false}, std::tuple{4, 0, true}}) {
-        Fixture fixture(vocab, bits);
-        if (override_group != 0) {
-            const std::string key = "layers.0.mlp.up_proj";
-            const auto q8 = mx::quantize(random_bf16({hidden, hidden}, 290, 0.02f), override_group, 8);
-            fixture.weights.tensors.at(key + ".weight") = q8[0];
-            fixture.weights.tensors.at(key + ".scales") = q8[1];
-            fixture.weights.tensors.at(key + ".biases") = q8[2];
-            fixture.weights.overrides.at(key) = Quant{override_group, 8};
+    for (const auto& [defaults, override_bits, mxfp4, expected] : {
+             std::tuple{Quant{64, 8}, 0, false, true},
+             std::tuple{Quant{64, 4}, 2, false, false},
+             std::tuple{Quant{64, 4}, 3, false, false},
+             std::tuple{Quant{64, 4}, 0, true, false},
+             std::tuple{Quant{32, 4}, 0, false, false},
+         }) {
+        Fixture fixture(vocab, defaults);
+        const std::string key = "layers.0.mlp.up_proj";
+        if (override_bits != 0) {
+            fixture.proj(key, hidden, hidden, Quant{64, override_bits});
         }
-        if (expected) fixture.weights.defaults.bits = 8;
+        if (mxfp4) {
+            const auto packed = mx::quantize(random_bf16({hidden, hidden}, 290, 0.02f), 32, 4, "mxfp4");
+            fixture.weights.tensors.at(key + ".weight") = packed[0];
+            fixture.weights.tensors.at(key + ".scales") = packed[1];
+            fixture.weights.tensors.erase(key + ".biases");
+            fixture.weights.overrides.at(key) = Quant{32, 4};
+            fixture.weights.modes.emplace(key, QuantMode::mxfp4);
+        }
         vf::Model model(false, true);
         model.dflash2_model = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model(dflash2::DraftQuant::Q4));
         model.dflash2_qwen27_layers.assign(fixture.layers.begin(), fixture.layers.end());
         model.weights = std::move(fixture.weights);
-        require(vf_text_model_has_nax_verify(&model), "target must be eligible for generic NAX verification");
+        require(vf_text_model_has_nax_verify(&model) == (defaults.group_size != 32),
+                "fixture must distinguish unsupported projections from a target with no NAX geometry");
         require(vf_text_model_has_qwen27_dflash2_nax_qmv(&model) == expected,
                 "DFlash2 must check effective projection quantization before prefill");
     }

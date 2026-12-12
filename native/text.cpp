@@ -166,21 +166,22 @@ struct Model {
     std::optional<flash_mtp::Layout> flash_mtp;
     std::shared_ptr<const dflash2::DFlash2Model> dflash2_model;
     std::vector<Qwen27DFlash2Driver::Layer> dflash2_qwen27_layers;
-    mutable std::once_flag dflash2_q4_nax_once;
-    mutable bool dflash2_q4_nax_ready = false;
+    mutable std::once_flag dflash2_affine_nax_once;
+    mutable bool dflash2_affine_nax_ready = false;
 
     bool has_qwen27_dflash2_nax_qmv() const {
         if (!dense_27b || !dflash2_model || dflash2_model->weights.fc.bits != 4 ||
             dflash2_model->config.block_size < 8 || !nax_verify_qmv::available()) return false;
-        std::call_once(dflash2_q4_nax_once, [this] {
-            dflash2_q4_nax_ready = Qwen27DFlash2Driver::has_q4_nax_projections(weights, dflash2_qwen27_layers, head_name);
+        std::call_once(dflash2_affine_nax_once, [this] {
+            dflash2_affine_nax_ready = Qwen27DFlash2Driver::has_affine_nax_projections(
+                weights, dflash2_qwen27_layers, head_name);
         });
-        return dflash2_q4_nax_ready;
+        return dflash2_affine_nax_ready;
     }
 
     void validate_qwen27_dflash2_nax() const {
         if (!has_qwen27_dflash2_nax_qmv()) {
-            throw std::invalid_argument("DFlash2 NAX projection requires a Q4 draft with at least eight rows and affine Q4 target projections on a NAX GPU");
+            throw std::invalid_argument("DFlash2 NAX projection requires a Q4 draft with at least eight rows and supported affine target projections on a NAX GPU");
         }
     }
     mutable std::optional<glm53::Parameters> glm;
