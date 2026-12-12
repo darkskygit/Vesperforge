@@ -129,8 +129,10 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 - A change in `native/` runs the `tests/native_*.cpp` suites for the operators it touches. The build command is in the
   header of each file.
-- `tools/run_native_tests.py` builds the suites with `-Werror` and runs them: `--suite NAME` for the touched ones,
-  `--all-synthetic` for all synthetic modes and `--compile-only` for the suites that need external weights.
+- `tools/run_native_tests.py` builds suites with `-Werror`. Use `--suite NAME` to select by name. To run synthetic
+  modes and only compile suites that require external weights, use `--all-synthetic` for all suites or repeat
+  `--affected PATH` with existing source paths relative to the repository root to select by dependency.
+  Use `--compile-only` to build any selection without running it.
 - A new native translation unit goes into the file list in `build.rs`. A new C ABI entry point that a binary must keep
   goes into the `-Wl,-u` list in `build.rs`.
 - Keep tests deterministic with fixed seeds and synthetic weights. Never add sleeps, retries or longer timeouts to hide

@@ -9,11 +9,17 @@ header comment and from the test files it includes. Link sources build once per 
   python3 tools/run_native_tests.py --compile-only
   python3 tools/run_native_tests.py --all-synthetic
   python3 tools/run_native_tests.py --suite native_glm_kda --suite native_metal_kernel
+  python3 tools/run_native_tests.py --affected native/text_weights.hpp --list
 
 A suite marked needs_weights reads an external checkpoint or fixture in its default mode.
 `--all-synthetic` builds every suite, runs synthetic modes where present, and reports
 suites without synthetic modes as COMPILE_ONLY. Explicit `--suite NAME` without
 `--compile-only` fails when the selected suite has no synthetic modes.
+
+Pass existing tracked source files relative to the repository root with `--affected PATH`.
+It selects suites that use any of those paths and applies the same synthetic run
+policy as `--all-synthetic`. Add `--compile-only` to build them without running.
+Discovery follows literal includes in all branches of the test and its link sources.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -106,6 +113,7 @@ NEEDS_WEIGHTS: dict[str, str] = {
 
 NATIVE_SOURCE = re.compile(r"\bnative/([A-Za-z0-9_]+\.cpp)\b")
 LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+\.cpp)"', re.M)
+INCLUDE_DIRECTIVE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*(?:"([^"\n]+)"|<([^>\n]+)>)', re.M)
 
 
 @dataclass
@@ -172,6 +180,37 @@ def discover() -> list[Suite]:
             needs_weights=NEEDS_WEIGHTS.get(name, ""),
         ))
     return suites
+
+
+def affected_suites(suites: list[Suite], changed: set[Path]) -> list[Suite]:
+    @cache
+    def local_includes(path: Path) -> list[Path]:
+        includes = []
+        text = path.read_text().replace("\\\n", "")
+        for quoted, angled in INCLUDE_DIRECTIVE.findall(text):
+            search = (path.parent, NATIVE, TESTS) if quoted else (NATIVE, TESTS)
+            for directory in search:
+                candidate = directory / (quoted or angled)
+                if candidate.is_file():
+                    target = candidate.resolve()
+                    if target.is_relative_to(ROOT):
+                        includes.append(target)
+                    break
+        return includes
+
+    selected = []
+    for suite in suites:
+        pending = [suite.path.resolve(), *((NATIVE / name).resolve() for name in suite.sources)]
+        seen = set()
+        while pending:
+            path = pending.pop()
+            if path in changed:
+                selected.append(suite)
+                break
+            if path not in seen:
+                seen.add(path)
+                pending.extend(local_includes(path))
+    return selected
 
 
 def mlx_flags(mlx_root: Path) -> tuple[list[str], list[str]]:
@@ -288,6 +327,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--list", action="store_true", help="print the suites and how each builds and runs")
     parser.add_argument("--compile-only", action="store_true", help="build the selected suites without running")
     parser.add_argument("--suite", action="append", default=[], help="select one suite (repeatable)")
+    parser.add_argument("--affected", action="append", default=[], metavar="PATH",
+                        help="select suites that use a tracked repository-relative source path (repeatable)")
     parser.add_argument("--all-synthetic", action="store_true",
                         help="build every suite and run each synthetic mode")
     parser.add_argument("--mlx-root", type=Path, default=os.environ.get("MLX_ROOT"))
@@ -300,7 +341,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     suites = discover()
-    if args.suite:
+    if args.affected:
+        if args.suite or args.all_synthetic:
+            parser.error("--affected cannot be combined with --suite or --all-synthetic")
+        changed = set()
+        for value in args.affected:
+            path = Path(value)
+            if path.is_absolute() or ".." in path.parts:
+                parser.error(f"--affected requires a repository-relative path: {value}")
+            target = (ROOT / path).resolve()
+            if not target.is_relative_to(ROOT) or not target.is_file():
+                parser.error(f"--affected requires an existing source file in the repository: {value}")
+            changed.add(target)
+        suites = affected_suites(suites, changed)
+        if not suites:
+            parser.error(f"no native suites depend on the given paths: {', '.join(args.affected)}")
+    elif args.suite:
         known = {s.name: s for s in suites}
         names = [n if n in known or n.startswith("native_") else "native_" + n for n in args.suite]
         unknown = [n for n in names if n not in known]
@@ -308,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"unknown suite: {', '.join(unknown)}")
         suites = [known[n] for n in names]
     elif not (args.all_synthetic or args.compile_only or args.list):
-        parser.error("select --list, --compile-only, --all-synthetic or --suite")
+        parser.error("select --list, --compile-only, --all-synthetic, --suite or --affected")
 
     if args.list:
         for s in suites:
