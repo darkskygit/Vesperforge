@@ -480,12 +480,14 @@ impl TextError {
         self.interrupted
     }
 
+    /// A failed speculative readout leaves the verification frontier intact.
+    pub fn is_nonfinite_mtp_logits(&self) -> bool {
+        self.message == "non-finite MTP verification logits"
+    }
+
     /// A DFlash2 step can fail in the verify trunk or its plain decode path.
     pub fn is_dflash2_nonfinite(&self) -> bool {
-        matches!(
-            self.message.as_str(),
-            "non-finite MTP verification logits" | "non-finite text logits"
-        )
+        self.is_nonfinite_mtp_logits() || self.message == "non-finite text logits"
     }
 
     pub fn is_snapshot_fault(&self) -> bool {
@@ -996,11 +998,8 @@ fn validate_dflash2_sampling(spec: &SamplingSpec) -> Result<(), TextError> {
 }
 
 fn dflash2_batch_plan(mut plans: impl Iterator<Item = Plan>) -> Plan {
-    if plans.any(Plan::is_exact) {
-        Plan::EXACT
-    } else {
-        Plan::C_QWEN_DFLASH_QMM
-    }
+    let plan = plans.next().unwrap_or(Plan::EXACT);
+    if plans.all(|other| other == plan) { plan } else { Plan::EXACT }
 }
 
 impl TextModel {
@@ -3969,7 +3968,7 @@ impl TextModel {
         for (session, _, _, _) in lanes.iter_mut() {
             session.ready = false;
         }
-        native_call(|err, cap| unsafe {
+        let result = native_call(|err, cap| unsafe {
             vf_text_dflash2_verify_qwen27_batch(
                 inputs.as_ptr(),
                 inputs.len(),
@@ -3978,7 +3977,15 @@ impl TextModel {
                 err,
                 cap,
             )
-        })?;
+        });
+        if let Err(err) = result {
+            if plan == Plan::C_VERIFY_NAX_SDPA && err.is_nonfinite_mtp_logits() {
+                for (session, _, _, _) in lanes.iter_mut() {
+                    session.ready = true;
+                }
+            }
+            return Err(err);
+        }
         Ok(lanes
             .iter_mut()
             .zip(steps)
@@ -4738,10 +4745,7 @@ impl TextSession<'_> {
             plan = plan.without(Plan::C_VERIFY_NAX_QMV);
             guard = false;
         }
-        let scheduled_sdpa = plan.contains(Plan::C_VERIFY_NAX_SDPA)
-            && override_plan
-                .is_none_or(|candidate| !candidate.contains(Plan::C_VERIFY_NAX_SDPA));
-        if scheduled_sdpa && !self.model.has_nax_sdpa() {
+        if plan.contains(Plan::C_VERIFY_NAX_SDPA) && !self.model.has_nax_sdpa() {
             plan = plan.without(Plan::C_VERIFY_NAX_SDPA);
         }
         self.plan = plan;
@@ -5886,14 +5890,15 @@ impl TextSession<'_> {
         let mut next_armed = false;
         let mut stopped = false;
         let sample = SampleParams::new(spec, self.consumed as u64 + 1);
+        let plan = self.plan.for_decode();
         self.ready = false;
-        native_call(|err, cap| unsafe {
+        let result = native_call(|err, cap| unsafe {
             vf_text_session_dflash2_verify_step(
                 self.native.as_ptr(),
                 token,
                 self.next_position,
                 budget as u32,
-                self.plan.for_decode().bits(),
+                plan.bits(),
                 &sample,
                 tokens.as_mut_ptr(),
                 MTP_VERIFY_ROWS,
@@ -5903,7 +5908,11 @@ impl TextSession<'_> {
                 err,
                 cap,
             )
-        })?;
+        });
+        if let Err(err) = result {
+            self.ready = plan == Plan::C_VERIFY_NAX_SDPA && err.is_dflash2_nonfinite();
+            return Err(err);
+        }
         self.consumed += count;
         self.next_position += count as i32;
         self.ready = true;
@@ -7528,9 +7537,9 @@ fn cohort_ple_lookahead<'a>(
         .collect()
 }
 
-/// Read thread-local NAX decode SDPA launch counts indexed by total rows (1..=8).
-pub fn nax_verify_sdpa_calls_by_width() -> [u64; 9] {
-    let mut calls = [0u64; 9];
+/// Read thread-local NAX decode SDPA launch counts indexed by total rows (1..=32).
+pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
+    let mut calls = [0u64; 33];
     unsafe { vf_nax_verify_sdpa_counts(calls.as_mut_ptr(), calls.len()) };
     calls
 }
@@ -8182,6 +8191,7 @@ mod tests {
     fn dflash2_batch_plan_protects_exact_sessions() {
         let exact = Plan::EXACT;
         let qmm = Plan::C_QWEN_DFLASH_QMM;
+        let sdpa = Plan::C_VERIFY_NAX_SDPA;
         for (plans, expected) in [
             (&[exact][..], exact),
             (&[exact, exact][..], exact),
@@ -8189,6 +8199,9 @@ mod tests {
             (&[qmm, exact, qmm][..], exact),
             (&[qmm][..], qmm),
             (&[qmm, qmm][..], qmm),
+            (&[sdpa, sdpa][..], sdpa),
+            (&[sdpa, qmm][..], exact),
+            (&[sdpa, exact][..], exact),
         ] {
             assert_eq!(dflash2_batch_plan(plans.iter().copied()), expected);
         }

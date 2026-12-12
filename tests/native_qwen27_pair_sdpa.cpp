@@ -326,6 +326,59 @@ int count_non_finite(const mx::array& x) {
     return mx::sum(mx::logical_not(mx::isfinite(mx::astype(x, mx::float32)))).item<int>();
 }
 
+bool check_nax_dflash_rows() {
+    constexpr int block = pair_sdpa::nax_block_k;
+    const std::array<int, 4> pasts{block - 4, block + 1, 2 * block - 2, 15};
+    const auto seed = mx::random::key(0x27d002u);
+    const auto parts = mx::random::split(seed, 10);
+    std::vector<mx::array> keys, values;
+    std::array<const mx::array*, 4> ks{}, vs{};
+    for (int lane = 0; lane < 4; ++lane) {
+        keys.push_back(evaluated_kv(pasts[lane] + 8, parts, 2 * lane));
+        values.push_back(evaluated_kv(pasts[lane] + 8, parts, 2 * lane + 1));
+    }
+    for (int lane = 0; lane < 4; ++lane) {
+        ks[lane] = &keys[lane];
+        vs[lane] = &values[lane];
+    }
+
+    vf::precision::Context context;
+    context.phase = vf::precision::Phase::decode;
+    context.plan = vf::precision::c_verify_nax_sdpa;
+    const vf::precision::Scope scope(context);
+    for (const int rows : {3, 4, 5, 6, 7, 8}) {
+        for (const size_t width : {size_t{1}, size_t{4}}) {
+            const int total = static_cast<int>(width) * rows;
+            auto q = mx::astype(mx::random::normal({total, heads, dim}, mx::float32,
+                0.f, 0.5f, mx::take(parts, mx::array(8), 0)), mx::bfloat16);
+            auto qg = mx::astype(mx::random::normal({total, 2 * query_width}, mx::float32,
+                0.f, 0.5f, mx::take(parts, mx::array(9), 0)), mx::bfloat16);
+            const auto before = pair_sdpa::nax_calls[total];
+            auto out = pair_sdpa::attend_gated_rows_batch(q, qg, {ks.data(), width}, {vs.data(), width},
+                                                         {pasts.data(), width}, rows);
+            if (!out || pair_sdpa::nax_calls[total] != before + 1 || count_non_finite(*out) != 0) {
+                return false;
+            }
+            for (size_t lane = 0; lane < width; ++lane) {
+                const int first = static_cast<int>(lane) * rows;
+                auto q_lane = mx::slice(q, {first, 0, 0}, {first + rows, heads, dim});
+                auto qg_lane = mx::slice(qg, {first, 0}, {first + rows, 2 * query_width});
+                auto out_lane = mx::slice(*out, {first, 0}, {first + rows, query_width});
+                auto ref = fp32_split_gated(q_lane, qg_lane, keys[lane], values[lane], pasts[lane], rows);
+                auto error = mx::astype(out_lane, mx::float32) - mx::astype(ref, mx::float32);
+                const auto max_abs = mx::max(mx::abs(error)).item<float>();
+                const auto rms = mx::sqrt(mx::mean(mx::square(error))).item<float>();
+                if (!(max_abs <= 0.01f && rms <= 0.001f)) return false;
+                auto single = pair_sdpa::attend_gated_nax_batch(q_lane, qg_lane,
+                    {ks.data() + lane, 1}, {vs.data() + lane, 1}, {pasts.data() + lane, 1}, rows);
+                if (!single || count_diff_bits(out_lane, *single) != 0) return false;
+            }
+        }
+    }
+    std::puts("PASS DFlash2 NAX SDPA rows, width parity and FP32 tolerance");
+    return true;
+}
+
 bool check_nax_suite() {
     bool all_ok = true;
 
@@ -512,27 +565,27 @@ bool check_nax_suite() {
         constexpr int cap = 600;
         auto clean_k = evaluated_kv(cap, parts, 0);
         auto clean_v = evaluated_kv(cap, parts, 1);
-        auto q2 = mx::astype(
-            mx::random::normal({2, heads, dim}, mx::float32, 0.f, 1.f,
+        auto q8 = mx::astype(
+            mx::random::normal({8, heads, dim}, mx::float32, 0.f, 1.f,
                                mx::take(parts, mx::array(2), 0)),
             mx::bfloat16);
-        auto qg2 = mx::astype(
-            mx::random::normal({2, 2 * query_width}, mx::float32, 0.f, 2.5f,
+        auto qg8 = mx::astype(
+            mx::random::normal({8, 2 * query_width}, mx::float32, 0.f, 2.5f,
                                mx::take(parts, mx::array(3), 0)),
             mx::bfloat16);
-        mx::eval(q2, qg2);
+        mx::eval(q8, qg8);
         const float qnan = std::numeric_limits<float>::quiet_NaN();
         int total_nf = 0;
         int total_diff = 0;
         for (int past : {0, 1, 30, 31, 32, 511, 512}) {
-            for (int rows : {1, 2}) {
+            for (int rows : {1, 2, 8}) {
                 const int end = past + rows;
                 auto nan_tail = mx::full({kv_heads, cap - end, dim}, qnan, mx::bfloat16);
                 auto pk = mx::slice_update(clean_k, nan_tail, {0, end, 0}, {kv_heads, cap, dim});
                 auto pv = mx::slice_update(clean_v, nan_tail, {0, end, 0}, {kv_heads, cap, dim});
                 mx::eval(pk, pv);
-                auto q_in = mx::slice(q2, {0, 0, 0}, {rows, heads, dim});
-                auto qg_in = mx::slice(qg2, {0, 0}, {rows, 2 * query_width});
+                auto q_in = mx::slice(q8, {0, 0, 0}, {rows, heads, dim});
+                auto qg_in = mx::slice(qg8, {0, 0}, {rows, 2 * query_width});
                 const std::array<const mx::array*, 1> cks{&clean_k}, cvs{&clean_v};
                 const std::array<const mx::array*, 1> pks{&pk}, pvs{&pv};
                 const std::array<int, 1> p{past};
@@ -664,7 +717,7 @@ int main(int argc, char** argv) {
     mx::clear_cache();
     const bool multi_ok = check_multi_stream(full);
     const bool nax_avail = pair_sdpa::nax_available();
-    const bool nax_ok = !nax_avail || check_nax_suite();
+    const bool nax_ok = !nax_avail || (check_nax_suite() && check_nax_dflash_rows());
     const bool all_ok = w1_ok && multi_ok && nax_ok;
     std::printf("{\"status\":\"%s\",\"kernel_calls\":%llu,\"batch_calls\":%llu,\"lanes\":%llu,\"nax_available\":%s}\n",
                 all_ok ? "equal" : "different",

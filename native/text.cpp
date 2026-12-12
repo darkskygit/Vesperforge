@@ -2848,10 +2848,6 @@ struct MtpStep {
     uint32_t draft;      // Head proposal for the token after tokens[count - 1].
 };
 
-struct NonFiniteMtpLogits : std::runtime_error {
-    NonFiniteMtpLogits() : std::runtime_error("non-finite MTP verification logits") {}
-};
-
 // The observed layout adds the top-token probability to the usual finite flag and argmax.
 Array mtp_readout(const Array& scores, bool observed) {
     if (!observed) {
@@ -3262,7 +3258,31 @@ uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
     } restore{sampled_readout};
     sampled_readout = sample.temperature > 0.0f ? &readout : nullptr;
     uint32_t next = 0;
-    forward(session, {&token, 1}, pos3, {}, {}, vocab, &next, true);
+    if (!session.qwen27_dflash2 || !precision::current().has(precision::c_verify_nax_sdpa)) {
+        forward(session, {&token, 1}, pos3, {}, {}, vocab, &next, true);
+        return next;
+    }
+
+    // Forward writes the trunk before reading logits. It flushes draft taps only after a
+    // finite readout, and its unwind guard clears taps from a failed row.
+    std::vector<transaction::DenseMark> before;
+    before.reserve(session.layers.size());
+    for (const auto& layer : session.layers) before.push_back(transaction::capture(layer.dense));
+    auto& df = *session.qwen27_dflash2;
+    const bool valid = df.valid;
+    const auto pending_position = df.pending_position;
+    auto pending = std::move(df.pending_draft);
+    try {
+        forward(session, {&token, 1}, pos3, {}, {}, vocab, &next, true);
+    } catch (const NonFiniteTextLogits&) {
+        for (size_t i = 0; i < before.size(); ++i) {
+            transaction::restore(session.layers[i].dense, before[i]);
+        }
+        df.valid = valid;
+        df.pending_position = pending_position;
+        df.pending_draft = std::move(pending);
+        throw;
+    }
     return next;
 }
 
@@ -4002,7 +4022,12 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
     if (model.dflash2_qwen27_layers.size() != num_layers) {
         throw std::logic_error("Qwen27 DFlash2 layer metadata uninitialized");
     }
-    for (const auto& lane : lanes) validate_dflash2_sampling(lane.sample);
+    for (const auto& lane : lanes) {
+        validate_dflash2_sampling(lane.sample);
+        if (precision::current().has(precision::c_verify_nax_sdpa) && lane.sample.temperature > 0.0f) {
+            throw std::invalid_argument("DFlash2 NAX SDPA requires greedy verification");
+        }
+    }
     int rows_per_lane = std::min(dmodel.config.block_size, flash_mtp::max_verify_rows);
     for (size_t n = 0; n < width; ++n) {
         const auto& lane = lanes[n];
@@ -4152,11 +4177,11 @@ void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t positio
                     flash_mtp::max_verify_rows})
         : 0;
     if (rows < 2) {
+        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocab);
+        df.clear_pending();
         if (!sentinel_allowed) {
             ++df.stats.sentinel_disabled_steps;
         }
-        df.clear_pending();
-        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocab);
         committed_out.push_back(next_tok);
         ++df.stats.committed;
         if (!sentinel_allowed && df.sentinel.disabled) {
@@ -4165,6 +4190,9 @@ void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t positio
         if (remaining_budget > 1 && !session.stops(next_tok) && df.sentinel.should_use_draft()) {
             auto next_sample = sample;
             ++next_sample.abs_pos;
+            auto context = precision::current();
+            context.plan = precision::exact;
+            const precision::Scope exact(context);
             const bool armed = propose_qwen27_dflash2(session, next_tok, position + 1, next_sample);
             if (out_next_armed) {
                 *out_next_armed = armed;
@@ -8379,7 +8407,8 @@ extern "C" int vf_text_session_qwen27_dflash2_dual_block(
             position < 0 || position > std::numeric_limits<int32_t>::max() - static_cast<int32_t>(rows)) {
             throw std::invalid_argument("invalid Qwen27 DFlash2 dual block arguments");
         }
-        if (candidate_plan != vf::precision::exact && candidate_plan != vf::precision::c_qwen_dflash_qmm) {
+        if (candidate_plan != vf::precision::exact && candidate_plan != vf::precision::c_qwen_dflash_qmm &&
+            candidate_plan != vf::precision::c_verify_nax_sdpa) {
             throw std::invalid_argument("unsupported precision plan for Qwen27 DFlash2 dual block");
         }
         auto& session = *static_cast<vf::Session*>(handle);
@@ -8476,7 +8505,9 @@ extern "C" int vf_text_session_dflash2_verify_step(
         vf::validate_dflash2_sampling(*sample);
         auto& session = *static_cast<vf::Session*>(handle);
         if (plan != vf::precision::exact &&
-            (!session.model.dense_27b || plan != vf::precision::c_qwen_dflash_qmm)) {
+            (!session.model.dense_27b ||
+             (plan != vf::precision::c_qwen_dflash_qmm &&
+              (plan != vf::precision::c_verify_nax_sdpa || sample->temperature > 0.0f)))) {
             throw std::invalid_argument("unsupported precision plan for DFlash2 verification");
         }
         vf::precision::Scope scope(vf::call_context(&session.model, plan,
@@ -8514,7 +8545,9 @@ extern "C" int vf_text_dflash2_verify_qwen27_batch(
             throw std::invalid_argument("invalid Qwen27 DFlash2 batch arguments");
         }
         const auto* model = &lanes[0].session->model;
-        if (plan != vf::precision::exact && plan != vf::precision::c_qwen_dflash_qmm) {
+        if (plan != vf::precision::exact &&
+            (!model->dense_27b ||
+             (plan != vf::precision::c_qwen_dflash_qmm && plan != vf::precision::c_verify_nax_sdpa))) {
             throw std::invalid_argument("unsupported precision plan for Qwen27 DFlash2 verification");
         }
         vf::precision::Scope scope(vf::call_context(model, plan,

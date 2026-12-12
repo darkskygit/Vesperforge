@@ -52,7 +52,7 @@ struct Counts {
     uint64_t lanes = 0;
 };
 inline thread_local Counts counts;
-inline thread_local std::array<uint64_t, 9> nax_calls{};
+inline thread_local std::array<uint64_t, 33> nax_calls{};
 
 inline bool nax_available() {
     return mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
@@ -181,6 +181,7 @@ inline constexpr auto nax_partials_source = R"metal(
     constexpr int BD = 64;
     constexpr int QK_K = 32;
     constexpr int ACTIVE_ROWS = ROWS * 6;
+    constexpr int M_TILES = (ACTIVE_ROWS + H - 1) / H;
     constexpr auto accumulate = matmul2d_descriptor::mode::multiply_accumulate;
     constexpr auto qk_desc = matmul2d_descriptor(H, BK, QK_K, false, true, false, accumulate);
     constexpr auto pv_desc = matmul2d_descriptor(H, BD, BK, false, false, false, accumulate);
@@ -189,8 +190,10 @@ inline constexpr auto nax_partials_source = R"metal(
 
     const int block = int(threadgroup_position_in_grid.x);
     const int z = int(threadgroup_position_in_grid.z);
-    const int stream = (LANES > 1) ? (z / 4) : 0;
-    const int kv_head = (LANES > 1) ? (z % 4) : z;
+    const int group_z = (M_TILES > 1) ? (z / M_TILES) : z;
+    const int first_m = (M_TILES > 1) ? (z % M_TILES) : 0;
+    const int stream = (LANES > 1) ? (group_z / 4) : 0;
+    const int kv_head = (LANES > 1) ? (group_z % 4) : group_z;
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
     const int d_base = sg * BD;
@@ -198,7 +201,6 @@ inline constexpr auto nax_partials_source = R"metal(
     const int past = int(params[stream]);
     const int blocks = int(params[4]);
     const int length = past + ROWS;
-    const int len0 = past + 1;
     const int block_start = block * BLOCK_K;
 
     const int r = int(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
@@ -206,7 +208,7 @@ inline constexpr auto nax_partials_source = R"metal(
         if (sg == 0 && (lane & 9u) == 0u) {
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const int row = r + i * 8;
+                const int row = first_m * H + r + i * 8;
                 if (row < ACTIVE_ROWS) {
                     const int mtp_row = row / 6;
                     const int head = kv_head * 6 + (row % 6);
@@ -232,7 +234,7 @@ inline constexpr auto nax_partials_source = R"metal(
         for (uint16_t e = 0; e < dst.get_capacity(); ++e) {
             if (dst.is_valid_element(e)) {
                 const auto xy = dst.get_multidimensional_index(e);
-                const int row = int(xy[1]);
+                const int row = first_m * H + int(xy[1]);
                 const int d = int(xy[0]);
                 if (row < ACTIVE_ROWS) {
                     const int mtp_row = row / 6;
@@ -312,14 +314,15 @@ inline constexpr auto nax_partials_source = R"metal(
             for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
                 if (s_acc.is_valid_element(e)) {
                     const auto xy = s_acc.get_multidimensional_index(e);
-                    const int row = int(xy[1]);
+                    const int local_row = int(xy[1]);
+                    const int row = first_m * H + local_row;
                     const int t = int(xy[0]);
                     const int slot = tile_start + t;
-                    const bool valid = (t < tc) && (row < ACTIVE_ROWS) && !(ROWS == 2 && row < 6 && slot == len0);
-                    const float s = (s_acc[e] + partial_scores[0][row][t]) +
-                                    (partial_scores[1][row][t] + partial_scores[2][row][t]);
+                    const bool valid = t < tc && row < ACTIVE_ROWS && slot <= past + row / 6;
+                    const float s = (s_acc[e] + partial_scores[0][local_row][t]) +
+                                    (partial_scores[1][local_row][t] + partial_scores[2][local_row][t]);
                     s_acc[e] = valid ? (s * 0.0625f) : -INFINITY;
-                    next[row >> 3] = max(next[row >> 3], s_acc[e]);
+                    next[local_row >> 3] = max(next[local_row >> 3], s_acc[e]);
                 }
             }
             next = max(next, simd_shuffle_xor(next, ushort(1)));
@@ -365,7 +368,7 @@ inline constexpr auto nax_partials_source = R"metal(
     if (sg == 0 && (lane & 9u) == 0u) {
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int row = r + i * 8;
+            const int row = first_m * H + r + i * 8;
             if (row < ACTIVE_ROWS) {
                 const int mtp_row = row / 6;
                 const int head = kv_head * 6 + (row % 6);
@@ -381,7 +384,7 @@ inline constexpr auto nax_partials_source = R"metal(
     for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
         if (o_acc.is_valid_element(e)) {
             const auto xy = o_acc.get_multidimensional_index(e);
-            const int row = int(xy[1]);
+            const int row = first_m * H + int(xy[1]);
             if (row < ACTIVE_ROWS) {
                 const int mtp_row = row / 6;
                 const int head = kv_head * 6 + (row % 6);
@@ -765,7 +768,7 @@ inline Array launch_gated_nax(const Array& q, const Array& qg,
         {q_c, k0, v0, k1, v1, k2, v2, k3, v3, params},
         {{total_q, blocks, head_dim}, {total_q, blocks}, {total_q, blocks}},
         {mx::bfloat16, mx::float32, mx::float32},
-        {32 * blocks, 4, width * kv_heads}, {32, 4, 1},
+        {32 * blocks, 4, width * kv_heads * ((rows * gqa_factor + 15) / 16)}, {32, 4, 1},
         {{"ROWS", rows}, {"LANES", width}, {"BLOCK_K", nax_block_k}},
         std::nullopt, false, stream);
     const std::array<int32_t, 2> rparam_buf{blocks, 0};
@@ -782,7 +785,7 @@ inline std::optional<Array> attend_gated_nax_batch(const Array& q, const Array& 
                                                    std::span<const Array* const> vs,
                                                    std::span<const int> pasts, int rows) {
     const int width = static_cast<int>(ks.size());
-    if ((rows != 1 && rows != 2) || width < 1 || width > max_lanes ||
+    if ((rows < 1 || rows > 8) || width < 1 || width > max_lanes ||
         static_cast<int>(vs.size()) != width || static_cast<int>(pasts.size()) != width) {
         return std::nullopt;
     }
@@ -798,7 +801,9 @@ inline std::optional<Array> attend_gated_nax_batch(const Array& q, const Array& 
             return std::nullopt;
         }
     }
-    ++nax_calls[static_cast<size_t>(total_rows)];
+    if (total_rows >= 0 && static_cast<size_t>(total_rows) < nax_calls.size()) {
+        ++nax_calls[static_cast<size_t>(total_rows)];
+    }
     return launch_gated_nax(q, qg, ks, vs, pasts, rows);
 }
 
@@ -1135,6 +1140,12 @@ inline std::optional<Array> attend_gated_rows_batch(
     if (rows_per_lane < 2 || rows_per_lane > 8 || width < 1 || width > max_lanes ||
         ks.size() != vs.size() || ks.size() != pasts.size()) {
         return std::nullopt;
+    }
+    const auto& context = precision::current();
+    if (context.phase == precision::Phase::decode && context.has(precision::c_verify_nax_sdpa)) {
+        if (auto fused = attend_gated_nax_batch(q, qg, ks, vs, pasts, rows_per_lane)) {
+            return fused;
+        }
     }
     const int total_rows = width * rows_per_lane;
     if (q.dtype() != mx::bfloat16 || qg.dtype() != mx::bfloat16 ||

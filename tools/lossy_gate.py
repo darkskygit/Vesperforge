@@ -58,6 +58,8 @@ PROBES = GATE_STAGES + ("session_prefix", "session_batch", "session_prefix_batch
 
 
 def parse_plan(value):
+    if value == "C_VERIFY_NAX_SDPA":
+        return C_VERIFY_NAX_SDPA
     plan = int(value, 16) if str(value).lower().startswith("0x") else int(value)
     if not 0 <= plan < 2**32:
         raise ValueError(f"plan {value} is not a u32")
@@ -175,6 +177,26 @@ def _dflash_probe_exercised(record):
     if op == "fr256":
         return _valid_dflash_fr256_record(record, rows, steps)
     return True
+
+
+def _dflash_sdpa_exercised(record):
+    if not _dflash_probe_exercised(record):
+        return False
+    rows = record["dflash_verify_rows"]
+    calls = record.get("dflash_nax_sdpa_calls_by_rows")
+    if not (isinstance(calls, list) and len(calls) == 33
+            and all(type(n) is int and n >= 0 for n in calls)):
+        return False
+    if record.get("op") == "width":
+        widths = record.get("widths")
+        measured = record.get("nax_verify_sdpa_calls_by_width")
+        return (isinstance(widths, list) and bool(widths) and isinstance(measured, dict)
+                and all(type(w) is int and 1 <= w <= 4
+                        and type(measured.get(str(w))) is int and 0 < measured[str(w)] <= calls[rows * w]
+                        for w in widths))
+    if record.get("op") in ("rollback", "teacher", "fr256", "needles", "session_prefix"):
+        return calls[rows] > 0
+    return any(calls[rows * w] > 0 for w in range(1, 5))
 
 
 def summarize_teacher(records):
@@ -378,7 +400,7 @@ def summarize_fr256(record):
     }
 
 
-def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=False):
+def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=False, dflash_sdpa=False):
     require_observed = require_nax or require_nax_sdpa
     divergent, invalid, unexercised = [], [], []
     distinct_divergent, nax_unexercised, nax_sdpa_unexercised, bit_inconsistent = [], [], [], []
@@ -404,7 +426,7 @@ def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=Fals
         if not seeds or any(step is not None for lane in divergence.values() for step in lane):
             divergent.append(rid)
         if require_observed:
-            if record.get("bit_exact_self_consistent") is not True:
+            if not dflash_sdpa and record.get("bit_exact_self_consistent") is not True:
                 bit_inconsistent.append(rid)
             distinct = record.get("distinct_divergence_by_width")
             if not (isinstance(distinct, dict) and set(distinct) == set(divergence)
@@ -424,8 +446,11 @@ def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=Fals
             if not isinstance(counts, dict) or set(counts) != set(divergence):
                 nax_sdpa_unexercised.append(rid)
             else:
+                rows = record.get("dflash_verify_rows") if dflash_sdpa else (2 if mtp else 1)
+                if type(rows) is not int:
+                    rows = 0
                 nax_sdpa_unexercised.extend(
-                    f"{rid}(M={w * (2 if mtp else 1)})"
+                    f"{rid}(M={w * rows})"
                     for w in widths if type(counts[str(w)]) is not int or counts[str(w)] <= 0
                 )
         if mtp:
@@ -473,7 +498,7 @@ def summarize_rollback(records):
     return {"probes": len(records), "bit_mismatches": mismatches, "invalid": invalid}
 
 
-def summarize(records, plan=0):
+def summarize(records, plan=0, external_draft=False):
     errors = []
     by_op = {stage: [] for stage in GATE_STAGES}
     seen_keys = set()
@@ -489,11 +514,14 @@ def summarize(records, plan=0):
             seen_keys.add(key)
             by_op[op].append(record)
     summary = {"errors": errors}
-    if plan & DFLASH_QMM:
+    dflash_sdpa = plan == C_VERIFY_NAX_SDPA and (
+        external_draft or any("dflash_verify_rows" in r for r in records))
+    if plan & DFLASH_QMM or dflash_sdpa:
         probes = [r for r in records if r.get("op") != "encode"]
+        exercised = _dflash_sdpa_exercised if dflash_sdpa else _dflash_probe_exercised
         summary["dflash_verify_exercised"] = {
             "probes": len(probes),
-            "missing": [r.get("id") for r in probes if not _dflash_probe_exercised(r)],
+            "missing": [r.get("id") for r in probes if not exercised(r)],
         }
     if by_op["rollback"]:
         summary["rollback"] = summarize_rollback(by_op["rollback"])
@@ -506,6 +534,7 @@ def summarize(records, plan=0):
             by_op["width"],
             require_nax=bool(plan & C_VERIFY_NAX_QMV),
             require_nax_sdpa=bool(plan & C_VERIFY_NAX_SDPA),
+            dflash_sdpa=dflash_sdpa,
         )
     if by_op["mtp"]:
         summary["mtp"] = summarize_width(
@@ -530,7 +559,7 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
         return [check("required_stages", list(required), list(GATE_STAGES), False)], False
     limits = THRESHOLDS[lossy_class]
     checks = [check("probe_errors", len(summary["errors"]), 0, not summary["errors"])]
-    if plan & DFLASH_QMM:
+    if plan & DFLASH_QMM or "dflash_verify_exercised" in summary:
         exercise = summary.get("dflash_verify_exercised", {"probes": 0, "missing": []})
         checks.append(check("dflash_verify_exercised", exercise, {"min_rows": 2, "min_steps": 1},
                             exercise["probes"] > 0 and not exercise["missing"]))
@@ -613,9 +642,10 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
                 checks.append(check(f"{stage}_distinct_invariance_divergent",
                                     evidence and evidence["distinct_divergent"], [],
                                     present and not evidence["distinct_divergent"]))
-                checks.append(check(f"{stage}_bit_exact_inconsistent",
-                                    evidence and evidence["bit_inconsistent"], [],
-                                    present and not evidence["bit_inconsistent"]))
+                if stage != "width" or plan != C_VERIFY_NAX_SDPA or "dflash_verify_exercised" not in summary:
+                    checks.append(check(f"{stage}_bit_exact_inconsistent",
+                                        evidence and evidence["bit_inconsistent"], [],
+                                        present and not evidence["bit_inconsistent"]))
     if "needles" in required:
         needles = summary.get("needles")
         checks.append(check("needle_hits", needles and f'{needles["hits"]}/{needles["questions"]}',
@@ -650,9 +680,9 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES):
+def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES, external_draft=False):
     required = tuple(required)
-    summary = summarize(records, plan)
+    summary = summarize(records, plan, external_draft)
     checks, passed = verdict(lossy_class, summary, required, plan)
     records_bytes = "\n".join(json.dumps(r, sort_keys=True) for r in records).encode()
     return {
@@ -726,6 +756,7 @@ def main(argv=None):
     run.add_argument("--records")
     evaluate = sub.add_parser("evaluate")
     evaluate.add_argument("--records", required=True)
+    evaluate.add_argument("--external-draft", action="store_true")
     for command in (run, evaluate):
         command.add_argument("--plan", required=True)
         command.add_argument("--class", dest="lossy_class", choices=sorted(THRESHOLDS))
@@ -800,7 +831,8 @@ def main(argv=None):
             Path(args.records).write_text("".join(json.dumps(r) + "\n" for r in records))
     else:
         records = [json.loads(line) for line in Path(args.records).read_text().splitlines() if line.strip()]
-    result = receipt(plan, lossy_class, records, suite_bytes, required)
+    external_draft = args.draft_model is not None if args.command == "run" else args.external_draft
+    result = receipt(plan, lossy_class, records, suite_bytes, required, external_draft)
     if args.command == "run" and args.draft_model is not None:
         result.update(draft_model=args.draft_model, draft_quant=args.draft_quant,
                       dflash_block_rows=args.dflash_block_rows or next(

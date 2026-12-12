@@ -15,6 +15,15 @@
 #include <mlx/mlx.h>
 
 namespace vf {
+
+struct NonFiniteMtpLogits : std::runtime_error {
+    NonFiniteMtpLogits() : std::runtime_error("non-finite MTP verification logits") {}
+};
+
+struct NonFiniteTextLogits : std::runtime_error {
+    NonFiniteTextLogits() : std::runtime_error("non-finite text logits") {}
+};
+
 inline float top_two_margin(std::span<const float> scores) {
     float first = -std::numeric_limits<float>::infinity();
     float second = first;
@@ -417,7 +426,7 @@ inline uint32_t read_text_scores(const mlx::core::array& scores, std::span<float
         auto finite = mx::all(mx::isfinite(scores));
         eval(best, finite);
         if (!finite.item<bool>()) {
-            throw std::runtime_error("non-finite text logits");
+            throw NonFiniteTextLogits();
         }
         return best.item<uint32_t>();
     }
@@ -433,7 +442,7 @@ inline uint32_t read_text_scores(const mlx::core::array& scores, std::span<float
     std::copy_n(host_scores.data<float>(), logits.size(), logits.data());
     if (!observe &&
         !std::all_of(logits.begin(), logits.end(), [](float value) { return std::isfinite(value); })) {
-        throw std::runtime_error("non-finite text logits");
+        throw NonFiniteTextLogits();
     }
     return static_cast<uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
 }

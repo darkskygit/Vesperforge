@@ -966,6 +966,104 @@ void driver_cases() {
     iq4_nl_embed_zero_copy_and_stop_first_draft_cases();
 }
 
+void nax_session_verify_and_rollback_case() {
+    if (!sdpa::nax_available()) return;
+    Fixture fixture;
+    vf::Model model(false, true);
+    model.dflash2_model = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model());
+    model.dflash2_qwen27_layers.assign(fixture.layers.begin(), fixture.layers.end());
+    for (const auto& layer : fixture.layers) model.layers.push_back({layer.prefix, layer.linear, false});
+
+    std::array<Fixture::Caches, 2> before;
+    const std::array seeds{fixture.serial(before[0], 2, 0), fixture.serial(before[1], 3, 0)};
+    model.weights = std::move(fixture.weights);
+    std::array<vf::Session, 2> sessions{vf::Session(model, 64), vf::Session(model, 64)};
+    std::array<vf::DFlash2BatchLane, 2> lanes{};
+    std::vector<dflash2::DFlash2State> draft_before;
+    for (size_t n = 0; n < lanes.size(); ++n) {
+        auto& session = sessions[n];
+        session.qwen27_dflash2.emplace(model.dflash2_model, model.layers.size());
+        const auto& [anchor, tap] = seeds[n];
+        for (size_t i = 0; i < before[n].size(); ++i) session.layers[i].dense = before[n][i];
+        auto& df = *session.qwen27_dflash2;
+        model.dflash2_model->commit_context(df.state, tap, 0);
+        df.pending_draft.draft_tokens.assign(steps - 1, 2);
+        df.pending_position = 1;
+        draft_before.push_back(df.state);
+        lanes[n] = {&session, anchor, 1, steps, sample_params(0.f, 1, 2)};
+    }
+
+    auto& poisoned = *sessions.back().qwen27_dflash2;
+    poisoned.pending_draft.draft_tokens.back() = vocab - 1;
+    const auto prior = sdpa::nax_calls[2 * steps];
+    std::array<vf::DFlash2BatchStep, 2> out{};
+    char error[512]{};
+    const auto verify = [&](uint32_t plan) {
+        return vf_text_dflash2_verify_qwen27_batch(lanes.data(), lanes.size(), plan,
+                                                   out.data(), error, sizeof(error));
+    };
+    const int rejected = verify(precision::c_verify_nax_sdpa);
+    require(rejected != 0 && std::string_view(error) == "non-finite MTP verification logits",
+            "non-finite candidate must reject the entire batch");
+    require(sdpa::nax_calls[2 * steps] == prior + 1, "rejected block must launch NAX SDPA");
+    for (size_t n = 0; n < lanes.size(); ++n) {
+        const auto& session = sessions[n];
+        const auto& df = *session.qwen27_dflash2;
+        compare_cache({session.layers[0].dense, session.layers[1].dense}, before[n], "NAX rollback caches");
+        compare_draft(df.state, draft_before[n], "NAX rollback draft state");
+        require(df.has_pending_draft(1) && df.stats.verify_steps == 0 &&
+                df.pending_draft.draft_tokens.size() == steps - 1 &&
+                df.pending_draft.draft_tokens.back() == (n == 0 ? 2u : uint32_t(vocab - 1)),
+                "NAX rollback must preserve the armed proposal and counters");
+    }
+
+    poisoned.pending_draft.draft_tokens.back() = 2;
+    require(verify(precision::c_verify_nax_sdpa) == 0, error);
+    require(sdpa::nax_calls[2 * steps] == prior + 2, "finite W2 R8 block must launch NAX SDPA");
+    for (size_t n = 0; n < lanes.size(); ++n) {
+        require(out[n].count > 0 && !out[n].nonfinite &&
+                sessions[n].qwen27_dflash2->stats.verify_steps == 1 &&
+                sessions[n].layers[1].dense.length == 1 + static_cast<int>(out[n].count),
+                "NAX verify must commit each selected prefix");
+    }
+    auto& single = sessions.front();
+    auto& df = *single.qwen27_dflash2;
+    const int position = single.layers[1].dense.length;
+    const Fixture::Caches row_before{single.layers[0].dense, single.layers[1].dense};
+    const auto draft_row_before = df.state;
+    const auto stats_before = df.stats;
+    df.pending_position = position;
+    df.pending_draft.draft_tokens.assign(steps - 1, 2);
+    df.sentinel.disabled = true;
+    df.sentinel.cooldown_tokens = 0;
+    uint32_t next = 0;
+    size_t count = 0;
+    const auto sample = sample_params(0.f, 1, position + 1);
+    const auto verify_single = [&](uint32_t token) {
+        return vf_text_session_dflash2_verify_step(&single, token, position, 1, precision::c_verify_nax_sdpa,
+            &sample, &next, 1, &count, nullptr, nullptr, error, sizeof(error));
+    };
+
+    const auto before_single = sdpa::nax_calls[1];
+    require(verify_single(vocab - 1) != 0 && std::string_view(error) == "non-finite text logits",
+            "non-finite single-row fallback must report a readout failure");
+    require(sdpa::nax_calls[1] > before_single, "failed single-row fallback must launch NAX SDPA");
+    compare_cache({single.layers[0].dense, single.layers[1].dense}, row_before, "NAX fallback rollback caches");
+    compare_draft(df.state, draft_row_before, "NAX fallback rollback draft state");
+    require(df.has_pending_draft(position) && df.pending_draft.draft_tokens == std::vector<uint32_t>(steps - 1, 2) &&
+            df.sentinel.cooldown_tokens == 0 && df.stats.sentinel_disabled_steps == stats_before.sentinel_disabled_steps &&
+            df.stats.committed == stats_before.committed && count == 0,
+            "failed single-row fallback must preserve the proposal and counters");
+    df.sentinel.disabled = false;
+    const auto before_final = sdpa::nax_calls[1];
+    require(verify_single(2) == 0, error);
+    require(count == 1 && sdpa::nax_calls[1] > before_final && single.layers[1].dense.length == position + 1 &&
+            df.state.committed_length() == position + 1 && df.stats.committed == stats_before.committed + 1,
+            "one-token budget must commit a NAX SDPA fallback row");
+    std::puts("PASS DFlash2 NAX single-row fallback and rollback");
+    std::puts("PASS DFlash2 NAX batch verification and rollback");
+}
+
 void sampled_session_coupling_case() {
     Fixture fixture;
     fixture.weights.tensors.at(std::string(embed_name) + ".weight") = random_bf16({vocab, hidden}, 990, 0.12f);
@@ -1061,6 +1159,7 @@ int main() {
         sampled_coupling_case();
         sampled_session_coupling_case();
         verify_projection_plan_case();
+        nax_session_verify_and_rollback_case();
         dual_block_and_savepoint_case();
         return 0;
     } catch (const std::exception& error) {

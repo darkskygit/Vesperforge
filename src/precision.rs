@@ -148,9 +148,11 @@ impl Plan {
         }
     }
 
-    /// DFlash2 accepts exact verification and the dedicated Qwen27 projection experiment.
+    /// DFlash2 accepts exact verification and isolated Qwen27 candidates.
     pub fn allows_dflash2(self, kind: ModelKind) -> bool {
-        self.is_exact() || (kind == ModelKind::Qwen27 && self == Self::C_QWEN_DFLASH_QMM)
+        self.is_exact()
+            || (kind == ModelKind::Qwen27
+                && matches!(self, Self::C_QWEN_DFLASH_QMM | Self::C_VERIFY_NAX_SDPA))
     }
 
     pub const fn contains(self, other: Self) -> bool {
@@ -814,7 +816,8 @@ mod tests {
         for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
             assert_eq!(sdpa.allows_mtp(kind), kind == Qwen27);
             assert_eq!(combined.allows_mtp(kind), kind == Qwen27);
-            assert!(!sdpa.allows_dflash2(kind));
+            assert_eq!(sdpa.allows_dflash2(kind), kind == Qwen27);
+            assert!(!combined.allows_dflash2(kind));
         }
         assert_eq!(sdpa.for_sampled_decode(), Plan::EXACT);
         assert_eq!(combined.for_sampled_decode(), Plan::EXACT);

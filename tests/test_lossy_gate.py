@@ -809,6 +809,25 @@ class SuiteAndCliTest(unittest.TestCase):
                 self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]],
                                  [f"{op}_bit_exact_inconsistent"])
 
+    def test_dflash_sdpa_requires_full_verify_row_buckets(self):
+        plan = gate.C_VERIFY_NAX_SDPA
+        row = width_record("width", widths=(1, 4),
+                           dflash_verify_rows=8, dflash_verify_steps=40,
+                           distinct_divergence_by_width={"1": [None], "4": [None] * 4},
+                           nax_verify_sdpa_calls_by_width={"1": 16, "4": 16})
+        counts = [0] * 33
+        counts[8] = counts[32] = 16
+        row["dflash_nax_sdpa_calls_by_rows"] = counts
+        self.assertTrue(gate.receipt(plan, "C", [row], required=("width",), external_draft=True)["pass"])
+        for bucket in (8, 32):
+            bad_counts = counts.copy()
+            bad_counts[bucket] = 0
+            bad_counts[bucket // 8] = 16
+            bad = row | {"dflash_nax_sdpa_calls_by_rows": bad_counts}
+            self.assertFalse(gate.receipt(plan, "C", [bad], required=("width",), external_draft=True)["pass"])
+        unarmed = {"id": "r", "op": "rollback", "steps": 32, "bit_mismatches": 0}
+        self.assertFalse(gate.receipt(plan, "C", [unarmed], required=("rollback",), external_draft=True)["pass"])
+
     def test_run_forwards_dflash_options_and_records_effective_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)

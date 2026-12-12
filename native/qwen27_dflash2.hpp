@@ -645,6 +645,9 @@ private:
         Stats stats = stats_;
         for (size_t n = 0; n < lanes.size(); ++n) {
             results.push_back(decide(lanes[n], readout.data<uint32_t>() + 2 * n * rows, rows, stats));
+            if (results.back().nonfinite && precision::current().has(precision::c_verify_nax_sdpa)) {
+                throw NonFiniteMtpLogits();
+            }
         }
 
         // Keep only the selected recurrent states as evaluation roots.
@@ -703,6 +706,9 @@ private:
                     Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
                     auto sample = lane.sample;
                     sample.abs_pos += result.tokens.size();
+                    auto context = precision::current();
+                    context.plan = precision::exact;
+                    const precision::Scope exact(context);
                     result.next_draft = draft_.propose_block_with_embeddings(
                         draft_state, anchor, blk_embeds,
                         [&](const Array& hidden) { return weights_.linear(hidden, head_name_, false); },

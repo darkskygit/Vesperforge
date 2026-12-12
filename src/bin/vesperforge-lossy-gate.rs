@@ -311,6 +311,9 @@ impl Gate {
             TextModel::load(&self.model_path)?
         };
         if let Some((manifest, quant, target)) = &self.draft {
+            if self.plan == Plan::C_VERIFY_NAX_SDPA && !loaded.has_nax_sdpa() {
+                return Err("DFlash2 NAX SDPA probes require a NAX GPU".into());
+            }
             loaded.load_dflash2(manifest.clone(), *quant, target)?;
         }
         let _ = self.model.set(loaded);
@@ -624,7 +627,8 @@ impl Gate {
 
     fn width_trajectories(&self, specs: &[(&[u32], usize)]) -> Result<Vec<ProbeTrace>> {
         let mut lanes = Vec::with_capacity(specs.len());
-        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
+        let observed = self.draft.is_none()
+            && self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
         for (slot, &(prompt, steps)) in specs.iter().enumerate() {
             let mut session = self.session(probe_context(prompt, steps)?, self.plan)?;
             let seed = session.prefill(prompt)?.token_id;
@@ -690,6 +694,8 @@ impl Gate {
                 }
                 let mut divergence = vec![None; width];
                 let mut offset = 0;
+                let bucket = width * self.rows;
+                let sdpa_before = nax_verify_sdpa_calls_by_width()[bucket];
                 for expected in &plain {
                     let mut inputs: Vec<_> = lanes.iter_mut()
                         .map(|(_, session, token)| (session, *token, self.rows)).collect();
@@ -707,6 +713,30 @@ impl Gate {
                     lanes.rotate_left(1);
                 }
                 first_by_width.insert(width.to_string(), json!(divergence));
+                if self.plan == Plan::C_VERIFY_NAX_SDPA {
+                    let hits = nax_verify_sdpa_calls_by_width()[bucket] - sdpa_before;
+                    sdpa_calls_by_width.insert(width.to_string(), json!(hits));
+                    let specs = shrinking_inputs(prompt, steps, width, true)?;
+                    let mut distinct = Vec::with_capacity(width);
+                    let mut expected = Vec::with_capacity(width);
+                    for (ids, count) in specs {
+                        let context = probe_context(ids, count.max(steps))?;
+                        let mut single = self.session(context, self.plan)?;
+                        let seed = single.prefill(ids)?.token_id;
+                        expected.push(self.draft_generate(&mut [(&mut single, seed, self.rows)], steps + 1, &[])?.remove(0));
+                        drop(single);
+                        let mut session = self.session(context, self.plan)?;
+                        let seed = session.prefill(ids)?.token_id;
+                        distinct.push((session, seed));
+                    }
+                    let mut inputs: Vec<_> = distinct.iter_mut()
+                        .map(|(session, seed)| (session, *seed, self.rows)).collect();
+                    let generated = self.draft_generate(&mut inputs, steps + 1, &[])?;
+                    let divergence: Vec<_> = generated.iter().zip(expected).map(|(actual, expected)| {
+                        first_divergence(&expected, actual).map(|step| step.saturating_sub(1))
+                    }).collect();
+                    distinct_by_width.insert(width.to_string(), json!(divergence));
+                }
             }
         } else {
             let reference = self.width_trajectories(&[(prompt, steps)])?.remove(0);
@@ -1422,11 +1452,15 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             "--model" => model = iter.next().map(PathBuf::from),
             "--plan" => {
                 let value = iter.next().ok_or("--plan requires a value")?;
-                let bits = match value.strip_prefix("0x") {
-                    Some(hex) => u32::from_str_radix(hex, 16)?,
-                    None => value.parse()?,
-                };
-                plan = Some(Plan(bits).validate()?);
+                plan = Some(if let Some(&(named, _)) = Plan::KNOWN.iter().find(|(_, name)| *name == value.as_str()) {
+                    named
+                } else {
+                    let bits = match value.strip_prefix("0x") {
+                        Some(hex) => u32::from_str_radix(hex, 16)?,
+                        None => value.parse()?,
+                    };
+                    Plan(bits).validate()?
+                });
             }
             "--draft-model" => draft_path = Some(PathBuf::from(iter.next().ok_or("--draft-model requires a path")?)),
             "--draft-quant" => quant = iter.next().ok_or("--draft-quant requires a value")?.parse()?,
@@ -1503,6 +1537,8 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                 let op = probe.op_name();
                 gate.verify_steps.set(0);
                 let started = Instant::now();
+                let dflash_sdpa_before = (gate.draft.is_some() && gate.plan == Plan::C_VERIFY_NAX_SDPA)
+                    .then(nax_verify_sdpa_calls_by_width);
                 let log_progress = !matches!(probe, Probe::Encode { teacher_steps: 0, .. });
                 let (id, result) = match &probe {
                     Probe::Rollback { id, prompt_ids, steps } => (id, gate.rollback(id, prompt_ids, *steps)),
@@ -1538,6 +1574,11 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                         if steps == 0 { return Err("probe did not exercise DFlash2 verification".into()); }
                         row["dflash_verify_rows"] = json!(gate.rows);
                         row["dflash_verify_steps"] = json!(steps);
+                        if let Some(before) = dflash_sdpa_before {
+                            let after = nax_verify_sdpa_calls_by_width();
+                            let deltas: Vec<_> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+                            row["dflash_nax_sdpa_calls_by_rows"] = json!(deltas);
+                        }
                     }
                     Ok(row)
                 }).unwrap_or_else(|error| json!({"id": id, "op": op, "error": error.to_string()}))
