@@ -963,6 +963,52 @@ class ReceiptGuardrailTest(unittest.TestCase):
             )
             self.assertEqual(res_missing.returncode, 2)
 
+    def test_external_draft_sdpa_requires_isolated_qwen27_plan(self) -> None:
+        plan = 0x200000
+        draft = {
+            "enabled": True,
+            "kind": "dflash2",
+            "architecture": "DFlash2DraftModel",
+            "repo_or_path": "example/qwen27-dflash",
+            "safetensors_sha256": "a" * 64,
+            "license_spdx": "MIT",
+            "disk_bytes": 20,
+            "resident_quant": "oq4_g64_bf16_codebooks",
+            "resident_bytes": 10,
+            "block_size": 8,
+            "verify_steps": 2,
+            "committed_tokens": 5,
+            "lossless_mode": "lossy_plan_verify",
+            "verify_plan": "0x200000 (C_VERIFY_NAX_SDPA)",
+            "verify_plan_bits": plan,
+        }
+        receipt = {
+            "model": "example/Qwen3.8-27B",
+            "precision": "auto",
+            "external_draft": draft,
+            "requests": [{"plan": plan}, {"plan_bits": plan}],
+        }
+        ok, violations = bench_guard.check_external_draft(receipt)
+        self.assertTrue(ok, violations)
+
+        combined = dict(draft, verify_plan="0x200080 (C_QWEN_DFLASH_QMM|C_VERIFY_NAX_SDPA)",
+                        verify_plan_bits=0x200080)
+        for override, code in (
+            (dict(external_draft=combined), "MISSING_EXTERNAL_DRAFT_VERIFY_PLAN"),
+            (dict(external_draft=dict(draft, verify_plan_bits=0x80)), "EXTERNAL_DRAFT_VERIFY_PLAN_MISMATCH"),
+            (dict(model="example/Qwen3.8-9B"), "INCOMPATIBLE_EXTERNAL_DRAFT_MODEL"),
+            (dict(target_repo="example/Gemma-27B"), "INCOMPATIBLE_EXTERNAL_DRAFT_MODEL"),
+            (dict(model_id="example/Qwen4-27B"), "INCOMPATIBLE_EXTERNAL_DRAFT_MODEL"),
+            (dict(precision="exact"), "LOSSY_EXTERNAL_DRAFT_ON_EXACT_TRACK"),
+            (dict(requests=[{"plan": 0x200080}]), "EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH"),
+            (dict(requests=[{"plan": plan, "plan_bits": 0x80}]), "EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH"),
+            (dict(requests=[{"plan_bits": "0x200000"}]), "EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH"),
+        ):
+            with self.subTest(override=override):
+                ok, violations = bench_guard.check_external_draft(receipt | override)
+                self.assertFalse(ok)
+                self.assertTrue(any(v.startswith(code + ":") for v in violations), violations)
+
     def test_guardrail_9_external_draft_license_and_lossless_hash_gate(self) -> None:
         base_ext = {
             "enabled": True,

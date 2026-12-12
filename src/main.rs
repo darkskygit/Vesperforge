@@ -160,6 +160,7 @@ impl MtpMode {
 trait PromptSession {
     type Savepoint: Copy;
 
+    fn plan(&self) -> Plan;
     fn decode_plan_for_width(&self, width: usize) -> Plan;
     fn set_plan(&mut self, plan: Plan) -> Result<(), TextError>;
     fn savepoint(&mut self) -> Result<Self::Savepoint, TextError>;
@@ -185,6 +186,7 @@ trait PromptSession {
     fn copy_ready(&self) -> bool;
     fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError>;
     fn dflash2_active(&self) -> bool;
+    fn dflash2_verify_steps(&self) -> u64;
     fn dflash2_verify_step(
         &mut self,
         token: u32,
@@ -195,6 +197,10 @@ trait PromptSession {
 
 impl PromptSession for TextSession<'_> {
     type Savepoint = SavepointId;
+
+    fn plan(&self) -> Plan {
+        TextSession::plan(self)
+    }
 
     fn decode_plan_for_width(&self, width: usize) -> Plan {
         TextSession::decode_plan_for_width(self, width)
@@ -266,6 +272,10 @@ impl PromptSession for TextSession<'_> {
         TextSession::dflash2_active(self)
     }
 
+    fn dflash2_verify_steps(&self) -> u64 {
+        self.dflash2_stats().verify_steps
+    }
+
     fn dflash2_verify_step(
         &mut self,
         token: u32,
@@ -315,6 +325,7 @@ fn decode_greedy_step<S: PromptSession>(session: &mut S, last: u32) -> Result<u3
 struct Decoder {
     mode: MtpMode,
     dflash2: bool,
+    dflash2_verify_plan: Plan,
     sampling: SamplingSpec,
     queue: VecDeque<u32>,
     draft: Option<u32>,
@@ -327,6 +338,7 @@ impl Decoder {
         Self {
             mode,
             dflash2: dflash2 && sampling.supports_dflash2(),
+            dflash2_verify_plan: Plan::EXACT,
             sampling,
             queue: VecDeque::new(),
             draft: None,
@@ -345,6 +357,7 @@ impl Decoder {
         if self.dflash2 && session.dflash2_active()
             && (remaining >= 2 || session.decode_plan_for_width(1) == Plan::C_VERIFY_NAX_SDPA)
         {
+            let previous_verify_steps = session.dflash2_verify_steps();
             let result = session.dflash2_verify_step(last, remaining, &self.sampling);
             let step = match result {
                 Err(err) if session.decode_plan_for_width(1) == Plan::C_VERIFY_NAX_SDPA
@@ -355,6 +368,9 @@ impl Decoder {
                 }
                 result => result?,
             };
+            if session.dflash2_verify_steps() > previous_verify_steps {
+                self.dflash2_verify_plan = self.dflash2_verify_plan | session.plan();
+            }
             self.queue.extend(&step.committed()[1..]);
             return Ok(step.tokens[0]);
         }
@@ -405,6 +421,10 @@ impl Decoder {
                 decode_greedy_step(session, last)
             }
         }
+    }
+
+    fn dflash2_verify_plan(&self) -> Plan {
+        self.dflash2_verify_plan
     }
 
     fn report(&self, session: &TextSession<'_>) -> serde_json::Value {
@@ -1879,7 +1899,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             stats.sentinel_disabled_steps,
             &[(0, &generated)],
             stats.verify_steps > 0 && sampling_active,
-            if stats.verify_steps > 0 { plan } else { Plan::EXACT },
+            decoder.dflash2_verify_plan(),
         )
     });
     let generation_seconds = start.elapsed().as_secs_f64();
@@ -1919,6 +1939,10 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
         if let Some(receipt) = &dflash2_receipt {
             result["external_draft"] = json!(receipt);
+            result["nax_verify_sdpa_calls_by_width"] =
+                json!(vesperforge::text::nax_verify_sdpa_calls_by_width().as_slice());
+        } else {
+            result["output_tokens_sha256"] = json!(vesperforge::dflash2::output_streams_sha256(&[(0, &generated)]));
         }
         writeln!(output, "{result}")?;
     } else if !options.quiet {
@@ -2916,6 +2940,11 @@ fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
     assert_eq!(normalize_prompt_plan(sdpa, Qwen27, true, false), Ok(sdpa));
     assert_eq!(normalize_prompt_plan(sdpa, Qwen27, true, true), Ok(Plan::EXACT));
     assert!(normalize_prompt_plan(combined, Qwen27, true, false).is_err());
+    if precision::candidate_plan_override() == Ok(None) {
+        let resolved = precision::try_resolve_for_draft(PrecisionMode::Auto, Qwen27, 8192, 1, true).unwrap();
+        assert_eq!(normalize_prompt_plan(resolved, Qwen27, true, false), Ok(sdpa));
+        assert_eq!(normalize_prompt_plan(resolved, Qwen27, true, true), Ok(Plan::EXACT));
+    }
 
     assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, sdpa, Qwen27), MtpMode::Draft);
     assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, combined, Qwen27), MtpMode::Draft);
@@ -3013,7 +3042,8 @@ mod prompt_decoder_tests {
         greedy_tokens: VecDeque<u32>,
         observed_outcomes: VecDeque<Result<(u32, bool), &'static str>>,
         mtp_verify_steps: VecDeque<MtpStep>,
-        dflash_steps: VecDeque<Result<DFlash2Step, &'static str>>,
+        dflash_steps: VecDeque<Result<(DFlash2Step, bool), &'static str>>,
+        dflash_verify_steps: u64,
         calls: Vec<&'static str>,
     }
 
@@ -3027,6 +3057,7 @@ mod prompt_decoder_tests {
                 observed_outcomes: VecDeque::new(),
                 mtp_verify_steps: VecDeque::new(),
                 dflash_steps: VecDeque::new(),
+                dflash_verify_steps: 0,
                 calls: Vec::new(),
             }
         }
@@ -3034,6 +3065,10 @@ mod prompt_decoder_tests {
 
     impl PromptSession for FakePromptSession {
         type Savepoint = u8;
+
+        fn plan(&self) -> Plan {
+            self.plan
+        }
 
         fn decode_plan_for_width(&self, _width: usize) -> Plan {
             self.plan
@@ -3129,6 +3164,10 @@ mod prompt_decoder_tests {
             !self.dflash_steps.is_empty()
         }
 
+        fn dflash2_verify_steps(&self) -> u64 {
+            self.dflash_verify_steps
+        }
+
         fn dflash2_verify_step(
             &mut self,
             _token: u32,
@@ -3136,7 +3175,12 @@ mod prompt_decoder_tests {
             _spec: &SamplingSpec,
         ) -> Result<DFlash2Step, TextError> {
             self.calls.push("dflash2_verify");
-            self.dflash_steps.pop_front().expect("queued DFlash2 step").map_err(TextError::from)
+            let (step, verified) = self.dflash_steps
+                .pop_front()
+                .expect("queued DFlash2 step")
+                .map_err(TextError::from)?;
+            self.dflash_verify_steps += u64::from(verified);
+            Ok(step)
         }
     }
 
@@ -3151,16 +3195,42 @@ mod prompt_decoder_tests {
             let mut tokens = [0; vesperforge::text::MTP_VERIFY_ROWS];
             tokens[..2].copy_from_slice(&[11, 12]);
             session.dflash_steps.push_back(Err(error));
-            session.dflash_steps.push_back(Ok(DFlash2Step {
-                tokens, count, next_armed: false, stopped: false, nonfinite: false,
-            }));
+            session.dflash_steps.push_back(Ok((
+                DFlash2Step { tokens, count, next_armed: false, stopped: false, nonfinite: false },
+                count > 1,
+            )));
             assert_eq!(decoder.next(&mut session, 1, remaining).unwrap(), 11);
             if count == 2 {
                 assert_eq!(decoder.next(&mut session, 11, remaining - 1).unwrap(), 12);
             }
             assert_eq!(session.plan, Plan::EXACT);
+            assert_eq!(decoder.dflash2_verify_plan(), Plan::EXACT);
             assert_eq!(session.calls, ["dflash2_verify", "set_plan", "dflash2_verify"]);
         }
+    }
+
+    #[test]
+    fn prompt_plan_reports_only_committed_dflash_verifications() {
+        let sdpa = Plan::C_VERIFY_NAX_SDPA;
+        let mut session = FakePromptSession::new(sdpa);
+        let mut decoder = Decoder::new(MtpMode::Off, true, SamplingSpec::default());
+        let mut tokens = [0; MTP_VERIFY_ROWS];
+        tokens[0] = 11;
+        let step = || DFlash2Step { tokens, count: 1, next_armed: false, stopped: false, nonfinite: false };
+        session.dflash_steps.extend([
+            Ok((step(), false)),
+            Ok((step(), true)),
+            Err("non-finite MTP verification logits"),
+            Ok((step(), true)),
+        ]);
+
+        assert_eq!(decoder.next(&mut session, 1, 4).unwrap(), 11);
+        assert_eq!(decoder.dflash2_verify_plan(), Plan::EXACT);
+        assert_eq!(decoder.next(&mut session, 11, 4).unwrap(), 11);
+        assert_eq!(decoder.dflash2_verify_plan(), sdpa);
+        assert_eq!(decoder.next(&mut session, 11, 4).unwrap(), 11);
+        assert_eq!(session.plan, Plan::EXACT);
+        assert_eq!(decoder.dflash2_verify_plan(), sdpa);
     }
 
     #[test]

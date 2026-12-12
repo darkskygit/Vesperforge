@@ -742,8 +742,8 @@ fn plan_for_batch_lane(plan: Plan, use_external_draft: bool) -> Plan {
 /// Choose between a certified plan and `--draft-model` for one lane.
 ///
 /// Certified multi-lane plans (`width >= 2`) displace `--draft-model` only when the native MTP
-/// head is loaded and the GPU supports NAX. One-lane runs always keep `--draft-model`, and the
-/// NAX probes run only when a multi-lane plan is eligible.
+/// head is loaded and the GPU supports NAX. Greedy Qwen27 lanes that keep their draft model can
+/// use NAX SDPA without a native MTP head.
 #[allow(clippy::too_many_arguments)]
 fn external_draft_plan(
     mode: PrecisionMode,
@@ -756,29 +756,31 @@ fn external_draft_plan(
     has_nax_sdpa: impl FnOnce() -> bool,
     plan: Plan,
 ) -> Result<(Plan, bool), (&'static str, String)> {
-    if kind == precision::ModelKind::Qwen27 && plan == Plan::C_VERIFY_NAX_SDPA {
-        return Ok((if has_nax_sdpa() { plan } else { Plan::EXACT }, true));
-    }
-    if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast)
-        && plan.is_exact()
+    let draft_sdpa = kind == precision::ModelKind::Qwen27 && plan == Plan::C_VERIFY_NAX_SDPA;
+    let mut wide = if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast)
+        && (plan.is_exact() || draft_sdpa)
         && prefer_wide
         && width >= 2
+        && mtp_loaded
     {
-        let mut wide = precision::try_resolve(mode, kind, context, width).map_err(|err| ("precision_plan", err))?;
-        if wide.contains(Plan::C_VERIFY_NAX_QMV) && !(mtp_loaded && has_nax_verify()) {
-            wide = wide.without(Plan::C_VERIFY_NAX_QMV);
-        }
-        if wide.contains(Plan::C_VERIFY_NAX_SDPA) && !(mtp_loaded && has_nax_sdpa()) {
-            wide = wide.without(Plan::C_VERIFY_NAX_SDPA);
-        }
-        if !wide.for_decode().is_exact() {
-            return Ok((wide, false));
-        }
+        precision::try_resolve(mode, kind, context, width).map_err(|err| ("precision_plan", err))?
+    } else {
+        Plan::EXACT
+    };
+    if wide.contains(Plan::C_VERIFY_NAX_QMV) && !has_nax_verify() {
+        wide = wide.without(Plan::C_VERIFY_NAX_QMV);
+    }
+    let nax_sdpa = (draft_sdpa || wide.contains(Plan::C_VERIFY_NAX_SDPA)) && has_nax_sdpa();
+    if !nax_sdpa {
+        wide = wide.without(Plan::C_VERIFY_NAX_SDPA);
+    }
+    if !wide.for_decode().is_exact() {
+        return Ok((wide, false));
     }
     if !plan.allows_dflash2(kind) {
         return Err(("precision_plan", format!("--draft-model does not support precision plan {plan:?} for {kind:?}")));
     }
-    Ok((plan, true))
+    Ok((if draft_sdpa && !nax_sdpa { Plan::EXACT } else { plan }, true))
 }
 
 /// Resolve the precision plan of one admitted lane.
@@ -4492,13 +4494,11 @@ mod tests {
                 // Without a draft model the lane never probes NAX. The scheduled plan strips the bits there.
                 let expected = if multi { combined } else { sdpa };
                 assert_eq!(resolve(input, width, false, true, None), (expected, false), "input {input} width {width}");
-                // The CLI loads no MTP head with a draft model, so the draft model stays without a probe.
-                assert_eq!(resolve(input, width, true, false, None), (Plan::EXACT, true), "draft input {input} width {width}");
-                let drafted = if multi { (combined, false) } else { (Plan::EXACT, true) };
-                let probed = if multi { Some(true) } else { None };
-                assert_eq!(resolve(input, width, true, true, probed), drafted, "mtp draft input {input} width {width}");
-                let probed = if multi { Some(false) } else { None };
-                assert_eq!(resolve(input, width, true, true, probed), (Plan::EXACT, true), "mtp draft input {input} width {width}");
+                assert_eq!(resolve(input, width, true, false, Some(true)), (sdpa, true), "draft input {input} width {width}");
+                assert_eq!(resolve(input, width, true, false, Some(false)), (Plan::EXACT, true), "draft input {input} width {width}");
+                let drafted = if multi { (combined, false) } else { (sdpa, true) };
+                assert_eq!(resolve(input, width, true, true, Some(true)), drafted, "mtp draft input {input} width {width}");
+                assert_eq!(resolve(input, width, true, true, Some(false)), (Plan::EXACT, true), "mtp draft input {input} width {width}");
             }
         }
         // KV capacity keeps the one token shorter context.
@@ -4509,6 +4509,10 @@ mod tests {
             (Plan::EXACT, false)
         );
         assert_eq!(
+            lane_plan(kind, PrecisionMode::Auto, (1_024, 128), 4, true, true, true, no_probe, no_probe).unwrap(),
+            (Plan::EXACT, true)
+        );
+        assert_eq!(
             lane_plan(kind, PrecisionMode::Auto, (usize::MAX, 1), 4, false, false, true, no_probe, no_probe).unwrap_err().0,
             "context_limit"
         );
@@ -4516,54 +4520,64 @@ mod tests {
 
     #[test]
     fn qwen27_draft_yields_to_certified_width_without_an_override() {
+        if precision::candidate_plan_override() != Ok(None) {
+            return;
+        }
         let kind = precision::ModelKind::Qwen27;
         let qmm = Plan::C_QWEN_DFLASH_QMM;
-        let combined = Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA;
-        for width in [1, 2, 4] {
-            for (mtp, has_nax) in [(false, false), (false, true), (true, false), (true, true)] {
-                let expected = if width >= 2 && mtp && has_nax {
-                    (combined, false)
-                } else {
-                    (Plan::EXACT, true)
-                };
-                for (mode, raw, plan, expected) in [
-                    (PrecisionMode::Auto, None, Plan::EXACT, expected),
-                    (PrecisionMode::Auto, Some(""), Plan::EXACT, expected),
-                    (PrecisionMode::Fast, Some("   "), Plan::EXACT, expected),
-                    (PrecisionMode::Auto, Some("0x80"), qmm, (qmm, true)),
-                    (PrecisionMode::Fast, Some("0x80"), qmm, (qmm, true)),
-                    (PrecisionMode::Exact, None, Plan::EXACT, (Plan::EXACT, true)),
-                    (PrecisionMode::Exact, Some("0x80"), Plan::EXACT, (Plan::EXACT, true)),
-                ] {
-                    let override_set = precision::parse_candidate_plan_override(raw)
-                        .unwrap()
-                        .is_some();
-                    let verify_probes = std::cell::Cell::new(0);
-                    let sdpa_probes = std::cell::Cell::new(0);
-                    let verify_probe = || {
-                        verify_probes.set(verify_probes.get() + 1);
-                        has_nax
-                    };
-                    let sdpa_probe = || {
-                        sdpa_probes.set(sdpa_probes.get() + 1);
-                        has_nax
-                    };
-                    assert_eq!(
-                        external_draft_plan(mode, kind, 8192, width, !override_set, mtp, verify_probe, sdpa_probe, plan).unwrap(),
-                        expected,
-                        "width {width} mtp {mtp} nax {has_nax} mode {mode:?} raw {raw:?}"
-                    );
-                    // Only a certified multi-lane NAX plan with a loaded MTP head probes the GPU.
-                    let certified = width >= 2 && mode != PrecisionMode::Exact && !override_set;
-                    assert_eq!(verify_probes.get(), usize::from(certified && mtp), "width {width} mtp {mtp} mode {mode:?}");
-                    assert_eq!(sdpa_probes.get(), usize::from(certified && mtp), "width {width} mtp {mtp} mode {mode:?}");
-                    let bare = plan_for_batch_lane(plan, false);
-                    assert_eq!(bare, Plan::EXACT);
-                    assert!(text_engine::session_mtp(precision::ModelKind::Qwen27, true, bare, true));
-                    assert!(text_engine::lane_mtp(precision::ModelKind::Qwen27, true, bare, true));
+        let qmv = Plan::C_VERIFY_NAX_QMV;
+        let sdpa = Plan::C_VERIFY_NAX_SDPA;
+        for width in 1..=4 {
+            for mtp in [false, true] {
+                for (has_qmv, has_sdpa) in [(false, false), (false, true), (true, false), (true, true)] {
+                    for (mode, raw) in [
+                        (PrecisionMode::Auto, None),
+                        (PrecisionMode::Fast, Some("   ")),
+                        (PrecisionMode::Auto, Some("0x80")),
+                        (PrecisionMode::Auto, Some("C_VERIFY_NAX_SDPA")),
+                        (PrecisionMode::Exact, None),
+                        (PrecisionMode::Exact, Some("0x80")),
+                    ] {
+                        let candidate = precision::parse_candidate_plan_override(raw).unwrap();
+                        let plan = if mode == PrecisionMode::Exact { Plan::EXACT } else { candidate.unwrap_or(sdpa) };
+                        let wide_eligible = width >= 2 && mtp && mode != PrecisionMode::Exact && candidate.is_none();
+                        let wide = if wide_eligible {
+                            (if has_qmv { qmv } else { Plan::EXACT }) | (if has_sdpa { sdpa } else { Plan::EXACT })
+                        } else {
+                            Plan::EXACT
+                        };
+                        let expected = if !wide.is_exact() {
+                            (wide, false)
+                        } else if plan == sdpa && !has_sdpa {
+                            (Plan::EXACT, true)
+                        } else {
+                            (plan, true)
+                        };
+                        let verify_probes = std::cell::Cell::new(0);
+                        let sdpa_probes = std::cell::Cell::new(0);
+                        let verify_probe = || {
+                            verify_probes.set(verify_probes.get() + 1);
+                            has_qmv
+                        };
+                        let sdpa_probe = || {
+                            sdpa_probes.set(sdpa_probes.get() + 1);
+                            has_sdpa
+                        };
+                        assert_eq!(
+                            external_draft_plan(mode, kind, 8192, width, candidate.is_none(), mtp, verify_probe, sdpa_probe, plan)
+                                .unwrap(),
+                            expected,
+                            "width {width} mtp {mtp} qmv {has_qmv} sdpa {has_sdpa} mode {mode:?} raw {raw:?}"
+                        );
+                        assert_eq!(verify_probes.get(), usize::from(wide_eligible));
+                        assert_eq!(sdpa_probes.get(), usize::from(plan == sdpa));
+                    }
                 }
             }
         }
+        assert_eq!(plan_for_batch_lane(qmm, false), Plan::EXACT);
+        assert!(text_engine::session_mtp(kind, true, Plan::EXACT, true));
+        assert!(text_engine::lane_mtp(kind, true, Plan::EXACT, true));
     }
 
     #[test]

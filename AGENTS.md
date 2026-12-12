@@ -55,10 +55,10 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. The exceptions
   are the `AUTO_CERTIFIED` plans `C_VERIFY_NAX_QMV` and `C_VERIFY_NAX_SDPA`. Two to four greedy lanes on Qwen3.8-27B
   or Qwen4-35B-A3B use affine NAX decode projections (`C_VERIFY_NAX_QMV`), and one to four greedy lanes on Qwen3.8-27B
-  use Metal 4 NAX 4-SG Split-D BF16 decode SDPA (`C_VERIFY_NAX_SDPA`), at every context length on NAX GPUs while
-  keeping `2W` MTP verification active (`docs/runtime.md`). A fused kernel enters the `exact` or `auto` path only
-  after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph,
-  with six approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
+  use Metal 4 NAX 4-SG Split-D BF16 decode SDPA (`C_VERIFY_NAX_SDPA`) at every context length on NAX GPUs.
+  Native `2W` MTP and external DFlash2 verification both support this attention route (`docs/runtime.md`).
+  A fused kernel enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows
+  `0 ULP` against the stock MLX graph, with six approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
   bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
   stock reference within tolerance, `MOSS-Image` `--precision auto` defaults to native `BF16` block projections with an
   `FP32` residual trunk (while `--precision exact` keeps `TF32`/`FP32` and `VESPERFORGE_MOSS_FP16_PROJ=1` or
@@ -74,19 +74,19 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   `C_VERIFY_NAX_QMV` on both models verifies projections against the FP32 reference within tolerance, with structural
   rollback, width and MTP parity and a paired session benchmark without accuracy loss. `C_VERIFY_NAX_SDPA` on
   Qwen3.8-27B runs for one to four greedy lanes at every context length on NAX GPUs and verifies decode attention
-  against the FP32 reference within tolerance, with structural rollback, width and MTP parity and a paired session
-  benchmark without accuracy loss. `--precision exact`, sampled or constrained lanes, external `--draft-model` at
-  `W = 1`, Qwen4-35B-A3B at `W = 1` and GPUs without NAX keep bit-exact paths. Flash-Next uses `C_VERIFY_NAX_QMV` only
-  with an explicit candidate plan.
+  against the FP32 reference within tolerance, with structural rollback and width parity, native MTP parity or
+  external DFlash2 verification, and a paired session benchmark without accuracy loss. `--precision exact`,
+  sampled or constrained lanes, Qwen4-35B-A3B at `W = 1` and GPUs without NAX keep bit-exact paths.
+  Flash-Next uses `C_VERIFY_NAX_QMV` only with an explicit candidate plan.
 - Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
   `native/precision_env.hpp`. That header is for test and probe harnesses only.
 - Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated
   from lossy requests.
 - A lossy plan is an explicit `Plan` bit. It enters `AUTO_CERTIFIED` only after `tools/lossy_gate.py` (which drives
   `vesperforge-lossy-gate`) and the paired real-session check `tools/session_bench_eval.py` both pass, or as a named
-  FP32 reference tolerance exception above with an all-green structural rollback, width and MTP receipt and a paired
-  session benchmark without accuracy loss. Never relax the `tools/lossy_gate.py` thresholds to admit a plan. A lossy lane
-  must roll back to the exact plan through `SessionTransaction` (`native/session_transaction.hpp`) without a copy.
+  FP32 reference tolerance exception above with an all-green structural rollback and width receipt, speculative
+  verification evidence where applicable, and a paired session benchmark without accuracy loss. Never relax the
+  `tools/lossy_gate.py` thresholds to admit a plan. A lossy lane must roll back to the exact plan through `SessionTransaction` (`native/session_transaction.hpp`) without a copy.
 - `VESPERFORGE_*` variables select the stock control in an A/B run. The default is the qualified path. Document each
   one next to the code that reads it.
 

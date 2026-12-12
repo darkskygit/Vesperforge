@@ -360,11 +360,11 @@ KNOWN_PLAN_MASK: int = sum(KNOWN_PLAN_BITS.values())
 W_HOT_PLAN_MASK: int = (
     KNOWN_PLAN_BITS["W_HOT_HI6"] | KNOWN_PLAN_BITS["W_HOT_HI4"] | KNOWN_PLAN_BITS["W_HOT_HI5"]
 )
-DFLASH2_LOSSY_VERIFY_MASK: int = KNOWN_PLAN_BITS["C_QWEN_DFLASH_QMM"]
-_HEX_LITERAL_PAT: str = r"0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*"
-_NON_QWEN27_MODEL_RE = re.compile(
-    r"(?:^|[^a-z0-9])(?:qwen4|flash[-_]?next|glm|deepseek|ernie|ling|inkling|bailing)(?=$|[^a-z])"
+DFLASH2_LOSSY_VERIFY_PLANS: frozenset[int] = frozenset(
+    KNOWN_PLAN_BITS[name] for name in ("C_QWEN_DFLASH_QMM", "C_VERIFY_NAX_SDPA")
 )
+_HEX_LITERAL_PAT: str = r"0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*"
+_QWEN27_MODEL_RE = re.compile(r"(?<![a-z0-9])qwen(?:27b?|3(?:[._-]\d+)?[ ._-]+27b)(?![a-z0-9])")
 _SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 CONSERVATION_REL_TOL: float = 0.001
@@ -1464,12 +1464,10 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
                 "must be a non-negative integer"
             )
         elif lossless_mode == "lossy_plan_verify":
-            if verify_plan_bits != DFLASH2_LOSSY_VERIFY_MASK or (
-                plan_ok and plan_bits is not None and verify_plan_bits != plan_bits
-            ):
+            if verify_plan_bits not in DFLASH2_LOSSY_VERIFY_PLANS or verify_plan_bits != plan_bits:
                 violations.append(
                     f"EXTERNAL_DRAFT_VERIFY_PLAN_MISMATCH: verify_plan_bits={verify_plan_bits:#x} "
-                    f"must match C_QWEN_DFLASH_QMM ({DFLASH2_LOSSY_VERIFY_MASK:#x})"
+                    f"must match the isolated verify_plan {verify_plan!r}"
                 )
         elif lossless_mode in ("greedy_0ulp_certified", "stochastic_unbiased_certified"):
             if verify_plan_bits != 0:
@@ -1482,10 +1480,10 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
         if not plan_ok or plan_bits is None or plan_bits == 0:
             detail = plan_err or "lossy_plan_verify requires a non-exact verify_plan"
             violations.append(f"MISSING_EXTERNAL_DRAFT_VERIFY_PLAN: {detail}")
-        elif plan_bits != DFLASH2_LOSSY_VERIFY_MASK:
+        elif plan_bits not in DFLASH2_LOSSY_VERIFY_PLANS:
             violations.append(
-                "MISSING_EXTERNAL_DRAFT_VERIFY_PLAN: "
-                f"DFlash2 lossy_plan_verify requires C_QWEN_DFLASH_QMM (0x80), got {verify_plan!r}"
+                "MISSING_EXTERNAL_DRAFT_VERIFY_PLAN: DFlash2 lossy_plan_verify requires an isolated "
+                f"C_QWEN_DFLASH_QMM (0x80) or C_VERIFY_NAX_SDPA (0x200000), got {verify_plan!r}"
             )
         if any(_declares_exact_precision(receipt.get(field)) for field in ("precision", "precision_mode")):
             violations.append(
@@ -1493,29 +1491,23 @@ def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
             )
         for field in ("model", "target_repo", "model_id"):
             model_val = receipt.get(field)
-            if isinstance(model_val, str):
-                lowered_model = model_val.lower()
-                if (
-                    "qwen27" not in lowered_model
-                    and "27b" not in lowered_model
-                    and _NON_QWEN27_MODEL_RE.search(lowered_model)
-                ):
-                    violations.append(
-                        f"INCOMPATIBLE_EXTERNAL_DRAFT_MODEL: {field}={model_val!r} "
-                        "does not support C_QWEN_DFLASH_QMM (0x80)"
-                    )
+            if model_val is not None and (
+                not isinstance(model_val, str) or not _QWEN27_MODEL_RE.search(model_val.lower())
+            ):
+                violations.append(
+                    f"INCOMPATIBLE_EXTERNAL_DRAFT_MODEL: {field}={model_val!r} must identify Qwen27"
+                )
         try:
             reqs = _successful_requests(receipt)
         except ValueError:
             reqs = None
-        if reqs is not None:
+        if reqs is not None and plan_ok and plan_bits in DFLASH2_LOSSY_VERIFY_PLANS:
             for idx, req in enumerate(reqs):
                 for key in ("plan", "plan_bits"):
-                    req_plan = req.get(key)
-                    if type(req_plan) is int and (req_plan & DFLASH2_LOSSY_VERIFY_MASK) == 0:
+                    if key in req and (type(req[key]) is not int or req[key] != plan_bits):
                         violations.append(
-                            f"EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH: request {idx} {key}={req_plan:#x} "
-                            "lacks C_QWEN_DFLASH_QMM (0x80)"
+                            f"EXTERNAL_DRAFT_REQUEST_PLAN_MISMATCH: request {idx} {key}={req[key]!r} "
+                            f"must match verify_plan {plan_bits:#x}"
                         )
     elif lossless_mode in ("greedy_0ulp_certified", "stochastic_unbiased_certified"):
         if verify_plan is not None and (not plan_ok or (plan_bits is not None and plan_bits != 0)):

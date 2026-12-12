@@ -83,10 +83,11 @@ separately. Set `VESPERFORGE_BAILING_AIR_PAIRS=0` to restore the standard
   `C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA` at width two to four) while keeping
   MTP pair verification active. Sampled or constrained lanes, Qwen4-35B-A3B at
   width one, GPUs without NAX and `--precision exact` use the exact plan on
-  these models. Certified multi-lane plans (`width >= 2`) displace
-  `--draft-model` only when the native MTP head is loaded and the GPU has NAX.
-  At width one, `--draft-model` always stays active. The batch CLI loads no MTP
-  head with `--draft-model`, so the draft model stays there at every width.
+  these models. In `auto`, one to four greedy Qwen3.8-27B lanes with
+  `--draft-model` also use `C_VERIFY_NAX_SDPA` on NAX GPUs. At width two or
+  more, certified native MTP takes priority when the head is loaded and no
+  explicit candidate override is set. The batch CLI loads no native MTP head
+  with `--draft-model`, so it keeps the external draft at every width.
   The scheduler requires at least two matching lanes to use a
   scheduler-selected `C_VERIFY_NAX_QMV` plan on a device call. When a
   multi-lane Qwen3.8-27B cohort shrinks to one lane, the scheduler strips

@@ -37,16 +37,16 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    four greedy streams on `Qwen3.8-27B` or `Qwen4-35B-A3B` and enables
    `C_VERIFY_NAX_SDPA` for one to four greedy streams on `Qwen3.8-27B`
    (combining `C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA` at `W = 2..4`) at every
-   context length on NAX GPUs. Both keep `2W` MTP verification active. Under
-   `--precision auto`, concurrent streams (`W > 1`) also share ragged cohort
-   prefill tails while keeping batched decode row-exact outside these
-   certified routes. Sampled or constrained streams, external `--draft-model`
-   at `W = 1`, `Qwen4-35B-A3B` at `W = 1` and GPUs without NAX use
-   `Plan::EXACT` on these models. Flash-Next keeps exact decode by
-   default and uses `C_VERIFY_NAX_QMV` only as an explicit candidate. Exact
-   width-invariance across `W=1` and `W > 1` is only guaranteed under
-   `--precision exact`. Every other model, context length and batch width runs
-   bit-exact (`0 ULP`) fused kernels under `--precision auto`, with six
+   context length on NAX GPUs. Both plans keep native `2W` MTP verification
+   active. On NAX GPUs, one to four greedy Qwen27 streams with `--draft-model`
+   use `C_VERIFY_NAX_SDPA` for external DFlash2 verification. Under
+   `--precision auto`, concurrent streams (`W > 1`) share ragged cohort
+   prefill tails and preserve exact batched decode outside these routes.
+   Sampled or constrained streams, Qwen4 MoE at width one and GPUs without
+   NAX use `Plan::EXACT` on these models. Flash Next uses exact decode by
+   default and uses `C_VERIFY_NAX_QMV` only as an explicit candidate.
+   Use `--precision exact` to guarantee identical output across widths. Every
+   other model, context length and batch width runs bit-exact (`0 ULP`) fused kernels under `--precision auto`, with six
    approved exceptions: QSA
    sparse prefill attention on NAX and non-NAX GPUs keeps bit-exact block
    selection and chunk/cohort self-consistency while verifying attention output

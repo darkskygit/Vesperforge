@@ -286,17 +286,18 @@ pub struct Certification {
 }
 
 /// Version of the certification table. Bump it when certification changes.
-pub const CERTIFICATION_VERSION: u32 = 6;
+pub const CERTIFICATION_VERSION: u32 = 7;
 
 /// Certified `auto` promotions. An entry qualifies in one of two ways. It passes the full
 /// offline lossy gate and the un-truncated paired session benchmark blind holdout. Or it is a
 /// named FP32 reference tolerance exception in `AGENTS.md` with an all-green structural
-/// rollback, width and MTP receipt and a paired session benchmark without accuracy loss. The
-/// lossy gate thresholds stay the same for both.
+/// rollback and width receipt, native MTP parity or external draft verification, and a paired
+/// session benchmark without accuracy loss. The lossy gate thresholds stay the same for both.
 ///
 /// `C_VERIFY_NAX_QMV` qualifies as such an exception for two to four greedy lanes on Qwen3.8-27B
 /// and Qwen4-35B-A3B at every context length on NAX GPUs. `C_VERIFY_NAX_SDPA` qualifies as such
-/// an exception for one to four greedy lanes on Qwen3.8-27B at every context length on NAX GPUs.
+/// an exception for one to four greedy lanes on Qwen3.8-27B at every context length on NAX GPUs,
+/// including external DFlash2 verification.
 /// `--precision exact`, sampled or constrained lanes and GPUs without NAX keep `Plan::EXACT`.
 pub const AUTO_CERTIFIED: &[Certification] = &[
     Certification {
@@ -322,6 +323,14 @@ pub const AUTO_CERTIFIED: &[Certification] = &[
         external_draft: false,
         plan: Plan::C_VERIFY_NAX_SDPA,
         receipt_sha256: "96edf7e2453839233ff1f3dafd80608eac935f27f2481e960a7e55a30c9b7ac8",
+    },
+    Certification {
+        model: ModelKind::Qwen27,
+        buckets: (0, 5),
+        widths: (1, 4),
+        external_draft: true,
+        plan: Plan::C_VERIFY_NAX_SDPA,
+        receipt_sha256: "1f4acc9fa28d2704fb7cebfb22e76b64e5a0d9a1977d515ad8fbebe62579acfa",
     },
 ];
 
@@ -605,11 +614,9 @@ mod tests {
     #[test]
     fn qwen27_certification_is_partitioned_by_draft_and_width() {
         let qmm = parse_candidate_plan_override(Some("0x80")).unwrap();
-        for width in [1, 2, 4] {
+        for width in 1..=4 {
             for draft in [false, true] {
-                let auto = if draft {
-                    Plan::EXACT
-                } else if width >= 2 {
+                let auto = if !draft && width >= 2 {
                     Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA
                 } else {
                     Plan::C_VERIFY_NAX_SDPA
@@ -638,7 +645,7 @@ mod tests {
                 for width in 1..=5 {
                     for external_draft in [false, true] {
                         let auto = match (model, external_draft, width) {
-                            (Qwen27, false, 1) => Plan::C_VERIFY_NAX_SDPA,
+                            (Qwen27, false, 1) | (Qwen27, true, 1..=4) => Plan::C_VERIFY_NAX_SDPA,
                             (Qwen27, false, 2..=4) => Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA,
                             (Qwen4Moe35B, false, 2..=4) => Plan::C_VERIFY_NAX_QMV,
                             _ => Plan::EXACT,
@@ -795,12 +802,13 @@ mod tests {
         assert_eq!(parse_candidate_plan_override(Some("0x200000")), Ok(Some(sdpa)));
         assert_eq!(parse_candidate_plan_override(Some("0x300000")), Ok(Some(combined)));
         let certified: Vec<_> = AUTO_CERTIFIED.iter().filter(|entry| entry.plan.contains(sdpa)).collect();
-        assert_eq!(certified.len(), 1);
-        let entry = certified[0];
-        assert_eq!(
-            (entry.model, entry.buckets, entry.widths, entry.external_draft, entry.plan),
-            (Qwen27, (0, CONTEXT_BUCKETS.len() - 1), (1, 4), false, sdpa)
-        );
+        assert_eq!(certified.len(), 2);
+        for (entry, external_draft) in certified.into_iter().zip([false, true]) {
+            assert_eq!(
+                (entry.model, entry.buckets, entry.widths, entry.external_draft, entry.plan),
+                (Qwen27, (0, CONTEXT_BUCKETS.len() - 1), (1, 4), external_draft, sdpa)
+            );
+        }
         for context in [1, 8192, 65_536, 1_048_576] {
             assert_eq!(auto_plan_for(Qwen27, context, 1), sdpa);
             for width in 2..=4 {
@@ -810,7 +818,7 @@ mod tests {
             assert_eq!(auto_plan_for(Qwen4Moe35B, context, 1), Plan::EXACT);
             for width in 1..=4 {
                 assert_eq!(auto_plan_for(FlashNext, context, width), Plan::EXACT);
-                assert_eq!(auto_plan_for_draft(Qwen27, context, width, true), Plan::EXACT);
+                assert_eq!(auto_plan_for_draft(Qwen27, context, width, true), sdpa);
             }
         }
         for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
@@ -899,18 +907,19 @@ mod tests {
     #[test]
     fn certified_tables_match_gate_receipts() {
         use ModelKind::*;
-        assert_eq!(CERTIFICATION_VERSION, 6);
+        assert_eq!(CERTIFICATION_VERSION, 7);
         let receipts = [
-            (Qwen27, Plan::C_VERIFY_NAX_QMV, "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e"),
-            (Qwen4Moe35B, Plan::C_VERIFY_NAX_QMV, "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c"),
-            (Qwen27, Plan::C_VERIFY_NAX_SDPA, "96edf7e2453839233ff1f3dafd80608eac935f27f2481e960a7e55a30c9b7ac8"),
+            (Qwen27, false, Plan::C_VERIFY_NAX_QMV, "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e"),
+            (Qwen4Moe35B, false, Plan::C_VERIFY_NAX_QMV, "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c"),
+            (Qwen27, false, Plan::C_VERIFY_NAX_SDPA, "96edf7e2453839233ff1f3dafd80608eac935f27f2481e960a7e55a30c9b7ac8"),
+            (Qwen27, true, Plan::C_VERIFY_NAX_SDPA, "1f4acc9fa28d2704fb7cebfb22e76b64e5a0d9a1977d515ad8fbebe62579acfa"),
         ];
         assert_eq!(AUTO_CERTIFIED.len(), receipts.len());
         assert!(FAST_CERTIFIED.is_empty());
-        for (entry, (model, plan, sha256)) in AUTO_CERTIFIED.iter().zip(receipts) {
+        for (entry, (model, external_draft, plan, sha256)) in AUTO_CERTIFIED.iter().zip(receipts) {
             assert_eq!(
-                (entry.model, entry.plan, entry.receipt_sha256),
-                (model, plan, sha256)
+                (entry.model, entry.external_draft, entry.plan, entry.receipt_sha256),
+                (model, external_draft, plan, sha256)
             );
             assert!(entry.plan.validate().is_ok());
             assert!(!entry.plan.is_exact());
