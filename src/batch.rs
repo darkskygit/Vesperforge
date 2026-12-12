@@ -23,6 +23,7 @@ use vesperforge::{
     load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput},
     precision::{self, Plan, PrecisionMode, VfHealth},
     protocol::{EventCreditBudget, OutputContract, SamplingSpec, SemanticEvent, StopReason},
+    reclaim_telemetry::{self, Stage},
     scheduler::{self, Rotation},
     session_cache::CacheScope,
     sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, Visibility},
@@ -548,6 +549,24 @@ impl DecodeShare {
     }
 }
 
+#[derive(Default)]
+struct PrefillTrace(Vec<(usize, f64)>);
+
+impl PrefillTrace {
+    fn record(&mut self, chunks: impl IntoIterator<Item = usize>, elapsed: f64) {
+        self.0.extend(chunks.into_iter().map(|chunk| (chunk, elapsed)));
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn report(&self, row: &mut Value) {
+        row["prefill_chunks"] = Value::Array(self.0.iter().map(|&(chunk, _)| json!(chunk)).collect());
+        row["prefill_chunk_seconds"] = Value::Array(self.0.iter().map(|&(_, seconds)| json!(seconds)).collect());
+    }
+}
+
 struct Lane<'model> {
     id: String,
     line_no: usize,
@@ -566,7 +585,7 @@ struct Lane<'model> {
     admitted_at: Duration,
     generation: Generation,
     prefill_seconds: f64,
-    prefill_chunks: Vec<usize>,
+    prefill_trace: PrefillTrace,
     decode_seconds: f64,
     decode_share: DecodeShare,
     mtp_draft: Option<u32>,
@@ -609,7 +628,7 @@ impl Lane<'_> {
         snapshot.capture.restart();
         snapshot.cached_tokens = 0;
         snapshot.ragged = false;
-        self.prefill_chunks.clear();
+        self.prefill_trace.clear();
         Ok(())
     }
 
@@ -1023,7 +1042,7 @@ fn admit<'model>(
             stops: lane_core.spec.stop_token_ids.clone(),
         },
         prefill_seconds: 0.0,
-        prefill_chunks: Vec::new(),
+        prefill_trace: PrefillTrace::default(),
         decode_seconds: 0.0,
         decode_share: DecodeShare::default(),
         mtp_draft: None,
@@ -1219,14 +1238,22 @@ impl<'a, 'model> Run<'a, 'model> {
     }
 
     fn fail(&mut self, id: Option<&str>, reason: &'static str, detail: impl Into<String>) -> CliResult<()> {
+        self.fail_with_prefill(id, reason, detail, &PrefillTrace::default())
+    }
+
+    fn fail_with_prefill(
+        &mut self, id: Option<&str>, reason: &'static str, detail: impl Into<String>, prefill: &PrefillTrace,
+    ) -> CliResult<()> {
         self.stats.failed += 1;
-        self.emit(json!({
+        let mut row = json!({
             "type":"request",
             "id":id,
             "status":"error",
             "stop_reason":reason,
             "error_detail":detail.into(),
-        }))
+        });
+        prefill.report(&mut row);
+        self.emit(row)
     }
 
     /// Report a failed lane and take its session out of the run.
@@ -1236,7 +1263,7 @@ impl<'a, 'model> Run<'a, 'model> {
         reason: &'static str,
         detail: impl Into<String>,
     ) -> CliResult<()> {
-        self.fail(Some(&lane.id), reason, detail)?;
+        self.fail_with_prefill(Some(&lane.id), reason, detail, &lane.prefill_trace)?;
         if !lane.generation.ids.is_empty() {
             self.retire(lane.session);
         }
@@ -1321,7 +1348,7 @@ impl<'a, 'model> Run<'a, 'model> {
             admitted_at,
             generation,
             prefill_seconds,
-            prefill_chunks,
+            prefill_trace,
             decode_seconds,
             decode_share,
             mtp_draft: _,
@@ -1367,10 +1394,10 @@ impl<'a, 'model> Run<'a, 'model> {
             "prefill_seconds":prefill_seconds, "decode_seconds":decode_seconds,
             "decode_ticks_by_width":decode_share.ticks_by_width,
             "decode_seconds_by_width":decode_share.seconds_by_width,
-            "prefill_chunks":prefill_chunks,
             "first_token_s":first_token_s, "last_token_s":last_token_s,
             "admitted_s":admitted_at.as_secs_f64(),
         });
+        prefill_trace.report(&mut row);
         if warmup {
             row["warmup"] = json!(true);
         }
@@ -2449,10 +2476,11 @@ fn prefill_tick<'model>(
     if let Some(before) = hc_before {
         run.stats.glm_hc_mix_prefill_calls += unsafe { vf_glm_hc_mix_count() } - before;
     }
-    lane.prefill_seconds += (finished - start).as_secs_f64();
+    let elapsed = (finished - start).as_secs_f64();
+    lane.prefill_seconds += elapsed;
     match result {
         Ok(seed) => {
-            lane.prefill_chunks.push(chunk);
+            lane.prefill_trace.record([chunk], elapsed);
             if let Some((token, margin)) = seed {
                 run.accept(slots, slot, token, margin, finished - run.started)?;
                 arm_dflash2_after_prefill(slots, slot, token, run)?;
@@ -2467,6 +2495,66 @@ fn report_air_pair_calls(summary: &mut Value, calls: [usize; 2]) {
     if calls != [0, 0] {
         summary["bailing_air_pair_calls"] = json!(calls);
     }
+}
+
+fn report_reclaim_summary(summary: &mut Value, gpu_cores: usize, report: reclaim_telemetry::Report) {
+    summary["gpu_cores"] = json!(gpu_cores);
+    summary["ple_evict_stage"] = json!(report.ple_evict_stage.to_string());
+    summary["reclaim_clear_cache_calls"] = json!(report.total.calls);
+    summary["reclaim_clear_cache_ms"] = json!(report.total.elapsed.as_secs_f64() * 1000.0);
+    summary["prefill_reclaim_clear_cache_calls"] = json!(report.prefill.calls);
+    summary["prefill_reclaim_clear_cache_ms"] = json!(report.prefill.elapsed.as_secs_f64() * 1000.0);
+    summary["decode_reclaim_clear_cache_calls"] = json!(report.decode.calls);
+    summary["decode_reclaim_clear_cache_ms"] = json!(report.decode.elapsed.as_secs_f64() * 1000.0);
+}
+
+#[cfg(test)]
+#[test]
+fn prefill_telemetry_serializes_default_summary_and_request_fields() {
+    let mut summary = json!({"type": "summary", "cohort_prefill_steps": 0});
+    report_reclaim_summary(&mut summary, 0, reclaim_telemetry::Report::default());
+    assert_eq!(summary, json!({
+        "type": "summary", "cohort_prefill_steps": 0, "gpu_cores": 0, "ple_evict_stage": "none",
+        "reclaim_clear_cache_calls": 0, "reclaim_clear_cache_ms": 0.0,
+        "prefill_reclaim_clear_cache_calls": 0, "prefill_reclaim_clear_cache_ms": 0.0,
+        "decode_reclaim_clear_cache_calls": 0, "decode_reclaim_clear_cache_ms": 0.0,
+    }));
+    let mut row = json!({"type": "request", "prefill_seconds": 0.0});
+    PrefillTrace::default().report(&mut row);
+    assert_eq!(row, json!({
+        "type": "request", "prefill_seconds": 0.0, "prefill_chunks": [], "prefill_chunk_seconds": [],
+    }));
+}
+
+#[cfg(test)]
+#[test]
+fn prefill_telemetry_reports_shared_dispatch_time_for_each_chunk() {
+    let mut trace = PrefillTrace::default();
+    trace.record([1024, 512], 0.125);
+    trace.record([64], 0.25);
+    let mut row = json!({"type": "request", "prefill_seconds": 0.375});
+    trace.report(&mut row);
+    assert_eq!(row["prefill_seconds"], 0.375);
+    assert_eq!(row["prefill_chunks"], json!([1024, 512, 64]));
+    assert_eq!(row["prefill_chunk_seconds"], json!([0.125, 0.125, 0.25]));
+    trace.clear();
+    trace.report(&mut row);
+    assert_eq!(row["prefill_chunks"], json!([]));
+    assert_eq!(row["prefill_chunk_seconds"], json!([]));
+
+    let mut summary = json!({"type": "summary"});
+    report_reclaim_summary(&mut summary, 48, reclaim_telemetry::Report {
+        ple_evict_stage: Stage::PrefillStep(8),
+        total: reclaim_telemetry::Reclaim { calls: 3, elapsed: Duration::from_millis(500) },
+        prefill: reclaim_telemetry::Reclaim { calls: 1, elapsed: Duration::from_millis(125) },
+        decode: reclaim_telemetry::Reclaim { calls: 1, elapsed: Duration::from_millis(250) },
+    });
+    assert_eq!(summary, json!({
+        "type": "summary", "gpu_cores": 48, "ple_evict_stage": "prefill_step_8",
+        "reclaim_clear_cache_calls": 3, "reclaim_clear_cache_ms": 500.0,
+        "prefill_reclaim_clear_cache_calls": 1, "prefill_reclaim_clear_cache_ms": 125.0,
+        "decode_reclaim_clear_cache_calls": 1, "decode_reclaim_clear_cache_ms": 250.0,
+    }));
 }
 
 fn prefill_cohort<'model>(
@@ -2553,7 +2641,8 @@ fn prefill_cohort<'model>(
                     if shared && lane.mode != PrecisionMode::Exact && let Some(snapshot) = &mut lane.snapshot {
                         snapshot.ragged = true;
                     }
-                    lane.prefill_chunks.extend(outcome.chunks);
+                    // Every segment in this dispatch shares the observed wall time.
+                    lane.prefill_trace.record(outcome.chunks, elapsed);
                     lane.prefill_seconds += elapsed;
                 }
                 if let Some(token) = outcome.seed {
@@ -3011,7 +3100,7 @@ impl BatchPhaseCache {
 
     fn decode(&mut self) -> io::Result<()> {
         if self.previous_limit.is_some() && !self.decoding {
-            if !unsafe { vf_bench_switch_cache_limit(self.decode_limit) } {
+            if !reclaim_telemetry::measure(|| unsafe { vf_bench_switch_cache_limit(self.decode_limit) }) {
                 return Err(io::Error::other("Could not set the batch decode cache limit"));
             }
             self.decoding = true;
@@ -3039,6 +3128,10 @@ impl Drop for BatchPhaseCache {
 }
 
 pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
+    reclaim_telemetry::capture(|| run_batch(options, output))
+}
+
+fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     precision::candidate_plan_override()?;
     crate::quant_convert::set_quiet(options.quiet);
     let path = crate::model_path(options.model)?;
@@ -3256,6 +3349,8 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let mut slots: Vec<Option<Lane<'_>>> = (0..options.streams).map(|_| None).collect();
     let mut cursor = 0;
     let mut exhausted = false;
+    reclaim_telemetry::set_stage(Stage::Decode);
+    let mut prefill_step = 0;
     let mut last_prefill_step_s = 0.0;
     let mut last_decode_tick_s = 0.0;
     let glm_hc_mix_origin = model.is_glm().then(|| {
@@ -3313,9 +3408,12 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 // An auto request joins the exact plan of an active exact lane.
                 let requested = mode_of(&request);
                 let mode = scheduler::admitted_mode(requested, slots.iter().flatten().map(|lane| lane.mode));
-                match admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
+                reclaim_telemetry::set_stage(Stage::SessionOpen);
+                let admission = admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
                             run.next_admit_seq, (requested, mode), options.streams, think,
-                            options.context_length, snapshot_scope.as_ref().map(|(scope, weights)| (scope, *weights))) {
+                            options.context_length, snapshot_scope.as_ref().map(|(scope, weights)| (scope, *weights)));
+                reclaim_telemetry::set_stage(Stage::Decode);
+                match admission {
                     Ok(lane) => {
                         let draft_yielded = model.dflash2_loaded()
                             && !lane.session.dflash2_active()
@@ -3423,6 +3521,8 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             last_decode_tick_s = start.elapsed().as_secs_f64();
         }
         if has_prefill {
+            prefill_step += 1;
+            reclaim_telemetry::set_stage(Stage::PrefillStep(prefill_step));
             run.retired.release("prefill");
             let start = Instant::now();
             if !batch_prefill
@@ -3431,6 +3531,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 prefill_tick(&mut slots, &mut cursor, &mut run, glm_hc_mix_origin.is_some())?;
             }
             last_prefill_step_s = start.elapsed().as_secs_f64();
+            reclaim_telemetry::set_stage(Stage::Decode);
         }
     }
     let wall = started.elapsed().as_secs_f64();
@@ -3664,6 +3765,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     }
     summary["cohort_prefill_steps"] = json!(stats.cohort_prefill_steps);
     summary["cohort_prefill_seconds"] = json!(stats.cohort_prefill_seconds);
+    report_reclaim_summary(&mut summary, vesperforge::text::device_gpu_cores(), reclaim_telemetry::report());
     if let Some((hc_origin, dispatch_origin)) = glm_hc_mix_origin {
         summary["glm_hc_mix_calls"] = json!(unsafe { vf_glm_hc_mix_count() } - hc_origin);
         summary["glm_hc_mix_prefill_calls"] = json!(stats.glm_hc_mix_prefill_calls);

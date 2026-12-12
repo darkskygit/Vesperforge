@@ -35,7 +35,7 @@ use crate::{
     oqh,
     ple,
     quant_config::{QuantSpec, Quantization},
-    quant_convert,
+    quant_convert, reclaim_telemetry,
     session_cache::{PagedFaultContext, PinnedSource, fault_snapshot_cells, drop_snapshot_context},
     precision::{KernelRouting, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
@@ -365,7 +365,8 @@ fn prefill_schedule_for_cores(kind: ModelKind, gpu_cores: usize) -> PrefillChunk
     }
 }
 
-fn device_gpu_cores() -> usize {
+/// The selected Metal device's reported GPU core count, or zero when unavailable.
+pub fn device_gpu_cores() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CORES.get_or_init(|| {
         let cores = unsafe { vf_device_gpu_cores() };
@@ -374,7 +375,7 @@ fn device_gpu_cores() -> usize {
 }
 
 fn mlx_synchronize_and_clear_cache() {
-    unsafe { vf_mlx_synchronize_and_clear_cache() };
+    reclaim_telemetry::measure(|| unsafe { vf_mlx_synchronize_and_clear_cache() });
 }
 
 fn flash_cohort_limits(
@@ -3147,6 +3148,9 @@ impl TextModel {
                 );
             }
         }
+        if active {
+            reclaim_telemetry::record_ple_eviction();
+        }
         self.ple_tables = Some(engine);
     }
 
@@ -3320,9 +3324,9 @@ impl TextModel {
             return Ok(0);
         }
         let mut evicted = 0u64;
-        let result = native_call(|err, cap| unsafe {
+        let result = reclaim_telemetry::measure(|| native_call(|err, cap| unsafe {
             vf_text_evict_resident_tables(self.native.as_ptr(), &mut evicted, err, cap)
-        });
+        }));
         self.evicted_table_bytes.fetch_add(evicted, Ordering::Release);
         if let Err(err) = result {
             self.resident_tables_evicted.store(false, Ordering::Release);
@@ -3330,6 +3334,9 @@ impl TextModel {
         }
         // Native eviction releases the resident tables before the host cache allocates.
         if let Some(ref ple) = self.ple_tables {
+            if evicted > 0 {
+                reclaim_telemetry::record_ple_eviction();
+            }
             ple.activate();
         }
         if let Some(ref glm) = self.glm_embedding {

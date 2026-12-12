@@ -139,6 +139,21 @@ served through the stream and `resident_table_bytes` counts repacked table
 bytes retained in Metal. `cache_limit_bytes`, `cache_allocated_bytes`,
 `hits` and `misses` describe the hot-row cache.
 
+The `--requests` summary reports Metal's `gpu_cores`, or zero when
+unavailable. `ple_evict_stage` records the first switch to PLE streaming
+as `load`, `session_open`, `prefill_step_N` (numbered from one across the
+batch), or `decode`. It reports `none` if the table never switches.
+`reclaim_clear_cache_calls` and `reclaim_clear_cache_ms` count and time the
+existing memory-pressure reclaims, resident table evictions and decode
+cache limit switches that clear the MLX cache. The `prefill_` and `decode_`
+fields report those phases individually. The totals include setup and
+session admission.
+
+Each request's `prefill_chunk_seconds` is ordered like `prefill_chunks`.
+Chunks issued in one cohort share that dispatch's host wall time. Use
+`prefill_seconds` for per-request elapsed time when a dispatch serves
+multiple chunks of the same request.
+
 Measure lane costs through prefill and decode at the deployment’s context sizes.
 A lane reserves its prompt and up to `lane_reserve_tokens` (default 4096) more.
 The native KV capacity follows that reservation on every growth step. This
