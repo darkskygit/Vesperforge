@@ -3,7 +3,7 @@ members = ["crates/vf-gpui", "crates/vf-web"]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.35"
+version = "0.0.36"
 edition = "2024"
 rust-version = "1.92"
 license = "AGPL-3.0-only"
