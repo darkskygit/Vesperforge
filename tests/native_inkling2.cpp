@@ -943,6 +943,29 @@ void test_sorted_indices_prefill_parity() {
     std::cout << "PASS: sorted_indices_prefill_parity\n";
 }
 
+void test_w1_page_binding_in_trunk() {
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.kv_page_rows = 256;
+    cfg.has_mtp = false;
+    const auto model = build_synthetic_model(cfg, 912);
+    const int prefix_len = 2 * cfg.kv_page_rows + cfg.rel_extent;
+    std::vector<int32_t> prefix(prefix_len);
+    for (int i = 0; i < prefix_len; ++i) prefix[i] = (13 * i + 5) % cfg.unpadded_vocab_size;
+    Inkling2Session base(cfg);
+    (void)forward_prefill(model, base, prefix, vf::precision::exact);
+    auto decode = base;
+    auto prefill = base;
+    std::vector<Inkling2Session*> lanes{&decode};
+    constexpr int32_t token = 11;
+    // A one-token prefill uses the same trunk with per-page global attention.
+    const auto control = forward_prefill(model, prefill, {&token, 1}, vf::precision::exact);
+    const auto actual = forward_decode_batch(model, lanes, {&token, 1}, vf::precision::exact);
+    check(bits_equal(actual, control), "W1 page binding changed trunk logits");
+    check(decode.position() == prefix_len + 1 && prefill.position() == decode.position(),
+          "W1 page binding changed session position");
+    std::cout << "PASS: w1_page_binding_in_trunk (max_ulp=0)\n";
+}
+
 void test_verify_retains_exact_prefix_across_ring_and_page_boundaries() {
     Inkling2Config cfg = Inkling2Config::mini_synthetic();
     cfg.sliding_window_size = 1024;
@@ -1367,6 +1390,7 @@ int main() {
     test_swa_1040_wraparound_and_4096_paging_rollback();
     test_batch_w4_mtp_and_c_abi();
     test_sorted_indices_prefill_parity();
+    test_w1_page_binding_in_trunk();
     test_verify_retains_exact_prefix_across_ring_and_page_boundaries();
     test_rejects_tokens_outside_unpadded_vocab();
     test_turn_savepoint_restores_swa_after_wrap();

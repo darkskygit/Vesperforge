@@ -149,10 +149,15 @@ with strided SConv/QKVR/gate consumers, and crops the readout to 200,058 tokens.
 Relative attention runs without RoPE across 40 sliding windows in 1,040 row
 rings and eight global caches in 4,096 row pages using tiled FlashAttention
 prefill (Metal 4 NAX and Metal 3 SIMD fallback) and 1-simdgroup Split-K GQA
-decode/verify (including batched multi-lane SWA and Global decode), with
-distant global pages skipping relative logits. The exact path uses per-row
-projections through 16 rows and wider prefill uses `matmul`, sorted expert
-gathers, linear-time fused route reduction, final-visit double-FIR-4
+decode/verify, including batched multi-lane SWA and global decode.
+Single-stream, single-token global decode binds up to eight pages per first-pass
+dispatch, with groups split at the relative-bias boundary. Multi-token verify
+builds and concatenates partials per page. Single-stream, verify and batched
+global merges fold 256-row partials in ascending order. For 128-wide heads
+they prefetch eight partials at a time. The batched merge keeps that order
+when it carries the running state across launches. Distant
+global pages skip relative logits. The exact path uses per-row projections
+through 16 rows. Wider prefill uses `matmul`, sorted expert gathers, linear-time fused route reduction, final-visit double-FIR-4
 light-cone pruning, and intermediate chunk unembed skipping. The optional three
 layer DSpark head uses Split-K non-causal BF16 attention with a fixed
 16,384-token Pre-RoPE L1 sliding-window ring, a zero-sync rank 256 Markov RNN,

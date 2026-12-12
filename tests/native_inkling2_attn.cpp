@@ -16,6 +16,7 @@
 #include "inkling2_mtp.hpp"
 
 #include <mlx/config.h>
+#include <mlx/fast_primitives.h>
 
 #include <algorithm>
 #include <chrono>
@@ -28,6 +29,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -604,6 +606,154 @@ void test_prefill_v_tail_nan_regression() {
     }
 }
 
+void test_split_merge_prefetch() {
+    constexpr int heads = 6;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    std::mt19937 rng(2005);
+    std::uniform_real_distribution<float> value(-4.0f, 4.0f);
+    for (int t : {1, 8}) {
+        const auto sink = rand_f32({t, heads}, rng, 2.0f);
+        for (int n : {0, 1, 7, 8, 9, 15, 16, 17}) {
+            constexpr int hd = 128;
+            // Pad with positive mass and poisoned values to expose a read past the logical end.
+            const int stored = n + 8;
+            const int rows = stored * t * heads;
+            std::vector<float> m(rows, nan), l(rows, 1.0f), acc(rows * hd, nan);
+            for (int i = 0; i < n * t * heads; ++i) {
+                const int s = i / (t * heads);
+                const int h = i % heads;
+                if (h == 0 || (h == 1 && s != n - 1) || (h == 2 && s == n / 2)
+                    || (h == 3 && s >= 4 && s < 12)) {
+                    l[i] = s % 3 == 0 ? 0.0f : (s % 3 == 1 ? -1.0f : -inf);
+                    continue;
+                }
+                m[i] = value(rng);
+                l[i] = 1.0f + std::abs(value(rng));
+                for (int d = 0; d < hd; ++d) acc[i * hd + d] = value(rng);
+            }
+            const auto compare = [&](bool finite) {
+                const Array maxima(m.data(), {stored, t, heads}, mx::float32);
+                const Array mass(l.data(), {stored, t, heads}, mx::float32);
+                const Array partials(acc.data(), {stored, t, heads, hd}, mx::float32);
+                for (bool has_sink : {false, true}) {
+                    const auto stock = attn_decode_detail::decode_split_pass2_metal(
+                        maxima, mass, partials, sink, n, t, heads, hd, has_sink);
+                    const auto prefetched = attn_decode_detail::decode_split_pass2_metal<true>(
+                        maxima, mass, partials, sink, n, t, heads, hd, has_sink);
+                    const auto label = "splits=" + std::to_string(n) + " t=" + std::to_string(t)
+                                     + " sink=" + std::to_string(has_sink);
+                    check(bits_equal(stock, prefetched), "split merge changed bits at " + label);
+                    if (finite) {
+                        check(mx::all(mx::isfinite(prefetched)).item<bool>(), "empty split leaked at " + label);
+                    } else {
+                        const auto live = mx::slice(prefetched, {0, 2, 0}, {1, 3, 1});
+                        check(mx::isnan(live).item<bool>(), "live NaN missing at " + label);
+                    }
+                }
+            };
+            compare(true);
+            if (n == 17) {
+                // Preserve the original <= 0 test for unordered and infinite mass.
+                l[4] = nan;
+                l[5] = inf;
+                acc[(7 * t * heads + 2) * hd] = nan;
+                compare(false);
+            }
+        }
+    }
+    std::cout << "PASS: split_merge_prefetch (max_ulp=0)\n";
+}
+
+void test_bound_merge_prefetch() {
+    constexpr int heads = 6, padding = 8;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    std::mt19937 rng(2007);
+    std::uniform_real_distribution<float> value(-4.0f, 4.0f);
+    const std::array counts{8, 1, 7, 9, 15, 16, 17, 32};
+    std::vector<int> mixed;
+    for (size_t i = 0; i < 30; ++i) mixed.push_back(counts[i % counts.size()]);
+    struct Case {
+        std::vector<int> sizes;
+        bool empty = false;
+        bool nonfinite = false;
+    };
+    const std::vector<Case> cases{
+        {{1}}, {{7}}, {{8}}, {{9}}, {{17}}, {{7, 9}}, {mixed}, {mixed, true}, {mixed, false, true},
+    };
+    for (int hd : {32, 128}) {
+        const int stride = hd + 4;
+        for (int t : {1, 4}) {
+            const auto sink = rand_f32({t, heads}, rng, 2.0f);
+            for (size_t trial = 0; trial < cases.size(); ++trial) {
+                const auto& fixture = cases[trial];
+                std::vector<Array> parts;
+                std::vector<float> maxima, mass, acc;
+                int total = 0;
+                for (size_t part = 0; part < fixture.sizes.size(); ++part) {
+                    const int n = fixture.sizes[part];
+                    const int stored = n + padding;
+                    std::vector<float> data(size_t(stored) * t * heads * stride, nan);
+                    for (int s = 0; s < stored; ++s) {
+                        for (int row = 0; row < t * heads; ++row) {
+                            auto* slot = data.data() + (size_t(s) * t * heads + row) * stride;
+                            slot[hd + 1] = 1.0f;
+                            if (s >= n) continue;
+                            const int h = row % heads;
+                            const bool skip = fixture.empty || h == 0 || (h == 3 && s % 3 != 0);
+                            if (skip) {
+                                slot[hd + 1] = !fixture.empty && s % 2 ? -1.0f : 0.0f;
+                            } else {
+                                slot[hd] = value(rng);
+                                slot[hd + 1] = 1.0f + std::abs(value(rng));
+                                for (int d = 0; d < hd; ++d) slot[d] = value(rng);
+                                if (fixture.nonfinite && ((part == 0 && s == 2) || (part == 26 && s == 0))) {
+                                    if (h == 2) slot[0] = nan;
+                                    if (h == 4) slot[hd + 1] = nan;
+                                    if (h == 5) slot[hd + 1] = inf;
+                                }
+                            }
+                            maxima.push_back(slot[hd]);
+                            mass.push_back(slot[hd + 1]);
+                            acc.insert(acc.end(), slot, slot + hd);
+                        }
+                    }
+                    const Array backing(data.data(), {stored, t, heads, stride}, mx::float32);
+                    Array live({n, t, heads, stride}, mx::float32, nullptr, {});
+                    live.copy_shared_buffer(backing, backing.strides(), backing.flags(), live.size());
+                    live.set_status(Array::available);
+                    check(live.data_shared_ptr() == backing.data_shared_ptr() && live.offset() == 0,
+                          "bound merge poison suffix lost its physical backing");
+                    parts.push_back(std::move(live));
+                    total += n;
+                }
+                const Array m(maxima.data(), {total, t, heads}, mx::float32);
+                const Array l(mass.data(), {total, t, heads}, mx::float32);
+                const Array a(acc.data(), {total, t, heads, hd}, mx::float32);
+                for (bool has_sink : {false, true}) {
+                    const auto scalar = attn_decode_detail::decode_split_pass2_metal(
+                        m, l, a, sink, total, t, heads, hd, has_sink);
+                    const auto bound = attn_decode_detail::merge_bound_partials(parts, sink, t, heads, hd, has_sink);
+                    const auto label = "case=" + std::to_string(trial) + " t=" + std::to_string(t)
+                                     + " hd=" + std::to_string(hd) + " sink=" + std::to_string(has_sink);
+                    check(bits_equal(bound, scalar), "bound merge differs from scalar at " + label);
+                    if (fixture.empty) {
+                        check(bits_equal(bound, mx::zeros({t, heads, hd}, mx::bfloat16)),
+                              "empty bound merge returned live values at " + label);
+                    } else if (fixture.nonfinite) {
+                        const auto live_nan = mx::slice(bound, {0, 2, 0}, {t, 3, 1});
+                        check(mx::all(mx::isnan(live_nan)).item<bool>(), "bound merge lost a live NaN at " + label);
+                    } else {
+                        check(mx::all(mx::isfinite(bound)).item<bool>(), "bound merge read poisoned values at " + label);
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "PASS: bound_merge_prefetch (max_ulp=0)\n";
+}
+
 void test_global_4096_real_geometry() {
     std::mt19937 rng(2002);
     const int num_q = 24;
@@ -746,6 +896,177 @@ void test_global_decode_boundaries() {
     check(attn_decode_detail::global_block_rows(1048576 * 4, 8, 64) == 512,
           "global block scheduling must remain capped on a 64-core GPU");
     std::cout << "PASS: global_decode_boundaries (max_ulp=0)\n";
+}
+
+void test_w1_global_page_binding() {
+    constexpr int hd = 128, heads = 24, kv_heads = 8, d_rel = 16, extent = 1024;
+    constexpr int page_rows = kDefaultKvPageRows;
+    constexpr int live_rows = 9 * page_rows + 257;
+    constexpr int poison_rows = 16;
+    constexpr int pool_rows = live_rows + poison_rows;
+    std::mt19937 rng(2005);
+    PagedKvPool pool(kv_heads, hd, page_rows, pool_rows);
+    for (int first = 0; first < live_rows; first += page_rows) {
+        const int n = std::min(page_rows, live_rows - first);
+        const auto k = rand_bf16({n, kv_heads, hd}, rng);
+        const auto v = rand_bf16({n, kv_heads, hd}, rng);
+        pool.append(k, v);
+        const auto& page = pool.raw_page(first / page_rows);
+        mx::eval({page.k, page.v});
+    }
+
+    const auto q = rand_bf16({1, heads, hd}, rng);
+    const auto r = rand_bf16({1, heads, d_rel}, rng);
+    const auto sink = rand_f32({1, heads}, rng);
+    const auto rel = rand_bf16({extent, d_rel}, rng);
+    const auto run = [&](int start, int length) {
+        const auto actual = inkling2_global_attention_decode<true>(
+            q, r, sink, rel, pool, start, length, extent, hd, d_rel);
+        const auto control = inkling2_global_attention_decode(
+            q, r, sink, rel, pool, start, length, extent, hd, d_rel);
+        check(bits_equal(actual, control),
+              "W1 page binding differs at position " + std::to_string(start)
+              + " and KV length " + std::to_string(length));
+        return actual;
+    };
+    for (int length : {255, 256, 257, page_rows, page_rows + 1, page_rows + extent - 1,
+                       page_rows + extent, page_rows + extent + 1, 8 * page_rows + 1, live_rows}) {
+        check(mx::all(mx::isfinite(run(length - 1, length))).item<bool>(),
+              "W1 page binding returned non-finite attention for finite inputs");
+    }
+
+    const int start = live_rows - 1;
+    for (const auto& [first, pages, rows, relative] :
+         {std::tuple{0, 8, 8 * page_rows, false}, std::tuple{8, 2, page_rows + 257, true}}) {
+        const int splits = (rows + kDecodeSplitBlockK - 1) / kDecodeSplitBlockK;
+        const auto bound = attn_decode_detail::paged_decode_split_pass1(
+            q, r, sink, rel, pool, first, pages, rows, start, extent, splits, hd, d_rel,
+            heads / kv_heads, relative);
+        std::array<std::vector<Array>, 3> parts;
+        for (int i = 0; i < pages; ++i) {
+            const int page = first + i;
+            const int base = page * page_rows;
+            const int valid = pool.page_valid_rows(page, live_rows);
+            const int page_splits = (valid + kDecodeSplitBlockK - 1) / kDecodeSplitBlockK;
+            const auto& kv = pool.raw_page(page);
+            const auto stock = attn_decode_detail::decode_split_pass1_metal(
+                q, r, sink, rel, kv.k, kv.v, start, base, base, valid, 0, 0, extent, page_splits,
+                hd, d_rel, heads / kv_heads, false, true, relative, true, false);
+            for (size_t j = 0; j < parts.size(); ++j) parts[j].push_back(stock[j]);
+        }
+        for (size_t j = 0; j < parts.size(); ++j) {
+            check(bits_equal(bound[j], mx::concatenate(parts[j], 0)), "W1 binding changed FP32 split partials");
+        }
+    }
+
+    const auto clean = run(live_rows - 1, live_rows);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto poison = mx::full({poison_rows, kv_heads, hd}, nan, mx::bfloat16);
+    pool.append(poison, poison);
+    check(bits_equal(run(live_rows - 1, pool.length()), clean), "W1 page binding read the poisoned causal tail");
+
+    pool.truncate(live_rows - 1);
+    const auto k = rand_bf16({1, kv_heads, hd}, rng);
+    const auto v = rand_bf16({1, kv_heads, hd}, rng);
+    pool.append(k, mx::slice_update(v, mx::full({1, 1, 1}, nan, mx::bfloat16), {0, 0, 0}, {1, 1, 1}));
+    const auto live_nan = run(live_rows - 1, live_rows);
+    const auto nan_mask = mx::isnan(live_nan);
+    const auto expected_heads = mx::less(mx::arange(heads), Array(heads / kv_heads));
+    const auto expected_dims = mx::equal(mx::arange(hd), Array(0));
+    const auto expected_nan = mx::logical_and(mx::reshape(expected_heads, {1, heads, 1}),
+                                             mx::reshape(expected_dims, {1, 1, hd}));
+    check(mx::array_equal(nan_mask, expected_nan).item<bool>(),
+          "W1 page binding lost a live NaN or propagated it to unrelated coordinates");
+    std::cout << "PASS: w1_global_page_binding (max_ulp=0)\n";
+}
+
+void test_global_decode_merge_routes() {
+    constexpr int page_rows = 4096, heads = 6, kv_heads = 2, extent = 1024;
+    constexpr int start = page_rows - 1, live = start + 8, poison_rows = 16;
+    std::mt19937 rng(2006);
+    for (int hd : {32, 128}) {
+        const int d_rel = hd == 32 ? 8 : 16;
+        PagedKvPool pool(kv_heads, hd, page_rows, live + poison_rows);
+        pool.append(rand_bf16({live, kv_heads, hd}, rng), rand_bf16({live, kv_heads, hd}, rng));
+        const auto r = rand_bf16({8, heads, d_rel}, rng);
+        const auto q = rand_bf16({8, heads, hd}, rng);
+        const auto sink = rand_f32({8, heads}, rng);
+        const auto rel = rand_bf16({extent, d_rel}, rng);
+        const auto run = [&](int t, int offset, int limit, bool bind) {
+            const auto qt = mx::slice(q, {offset, 0, 0}, {offset + t, heads, hd});
+            const auto rt = mx::slice(r, {offset, 0, 0}, {offset + t, heads, d_rel});
+            const auto st = mx::slice(sink, {offset, 0}, {offset + t, heads});
+            if (bind) {
+                return inkling2_global_attention_decode<true>(
+                    qt, rt, st, rel, pool, start + offset, limit, extent, hd, d_rel);
+            }
+            return inkling2_global_attention_paged(
+                qt, rt, st, rel, pool, start + offset, limit, extent, hd, d_rel, true);
+        };
+        const auto kernel_name = [](const Array& out) {
+            check(out.primitive().name() == std::string("CustomKernel"), "expected a custom Metal kernel");
+            return std::get<0>(static_cast<const mx::fast::CustomKernel&>(out.primitive()).state());
+        };
+        const auto check_merge = [&](const Array& out, int splits, size_t partial_inputs) {
+            const auto& in = out.inputs();
+            check(in.size() == 5 && in[0].shape(0) == splits &&
+                  in[0].inputs().size() == partial_inputs, "unexpected global split graph");
+            const auto scalar = attn_decode_detail::decode_split_pass2_metal(
+                in[0], in[1], in[2], in[3], splits, out.shape(0), heads, hd, true);
+            const auto prefetch = attn_decode_detail::decode_split_pass2_metal<true>(
+                in[0], in[1], in[2], in[3], splits, out.shape(0), heads, hd, true);
+            const auto scalar_name = kernel_name(scalar);
+            const auto prefetch_name = kernel_name(prefetch);
+            check((prefetch_name != scalar_name) == (hd == 128) &&
+                  kernel_name(out) == prefetch_name, "unexpected global P2 specialization");
+            check(bits_equal(out, scalar), "global merge differs from scalar P2");
+        };
+
+        std::vector<Array> rows;
+        for (int offset = 0; offset < 8; ++offset) {
+            auto out = run(1, offset, live, true);
+            // Seven inputs for one page, nine for a dispatch binding two pages.
+            check_merge(out, offset == 0 ? 16 : 17, offset == 0 ? 7 : 9);
+            rows.push_back(std::move(out));
+        }
+        const auto expected = mx::concatenate(rows, 0);
+        std::vector<Array> verify;
+        for (int t = 2; t <= 8; ++t) {
+            auto out = run(t, 0, live, false);
+            // Two inputs to the per-page partial concatenation.
+            check_merge(out, 17, 2);
+            check(bits_equal(out, mx::slice(expected, {0, 0, 0}, {t, heads, hd})),
+                  "verify differs from W1 across the page boundary");
+            verify.push_back(std::move(out));
+        }
+        // Even when the caller requests binding, a multi-token query uses per-page partials.
+        check_merge(run(8, 0, live, true), 17, 2);
+        const std::array<const PagedKvPool*, 4> pools{&pool, &pool, &pool, &pool};
+        const std::array starts{start, start + 1, start + 2, start + 3};
+        const std::array ends{live, live, live, live};
+        for (int width : {2, 3, 4}) {
+            const auto batch = inkling2_global_attention_batch(
+                mx::slice(q, {0, 0, 0}, {width, heads, hd}), mx::slice(r, {0, 0, 0}, {width, heads, d_rel}),
+                mx::slice(sink, {0, 0}, {width, heads}), rel,
+                std::span(pools).first(width), std::span(starts).first(width), std::span(ends).first(width),
+                extent, hd, d_rel);
+            check(bits_equal(batch, verify[width - 2]),
+                  "W" + std::to_string(width) + " differs from W1 and verify across the page boundary");
+        }
+
+        const auto poison = mx::full({poison_rows, kv_heads, hd},
+                                     std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        pool.append(poison, poison);
+        for (int offset = 0; offset < 8; ++offset) {
+            check(bits_equal(run(1, offset, pool.length(), true), rows[offset]),
+                  "W1 read the poisoned causal tail");
+        }
+        for (int t = 2; t <= 8; ++t) {
+            check(bits_equal(run(t, 0, pool.length(), false), verify[t - 2]),
+                  "verify read the poisoned causal tail");
+        }
+    }
+    std::cout << "PASS: global_decode_merge_routes (max_ulp=0)\n";
 }
 
 void test_global_merge_carry() {
@@ -1287,8 +1608,12 @@ int main(int argc, char** argv) {
     }
     test_swa_1040_real_geometry();
     test_prefill_v_tail_nan_regression();
+    test_split_merge_prefetch();
+    test_bound_merge_prefetch();
     test_global_4096_real_geometry();
     test_global_decode_boundaries();
+    test_w1_global_page_binding();
+    test_global_decode_merge_routes();
     test_global_merge_carry();
     test_mtp_ring_wrap_and_rope();
     test_mtp_noncausal_and_fused_markov_argmax();

@@ -138,7 +138,8 @@ inline void run_logical_visit(const Inkling2Model& model,
                               std::vector<Array>& captured_targets,
                               bool exact_lanes,
                               std::vector<Array>& pending_roots,
-                              std::span<std::optional<VerifySconvInputs>> verify_sconv_inputs) {
+                              std::span<std::optional<VerifySconvInputs>> verify_sconv_inputs,
+                              bool single_stream_decode) {
     const auto& cfg = model.config;
     const auto& lw = model.layers[static_cast<size_t>(phys_layer)];
     const int cid = cfg.cache_id(phys_layer, pass_idx);
@@ -359,13 +360,19 @@ inline void run_logical_visit(const Inkling2Model& model,
                 kv_slot.retain_roots(start_pos, pending_roots);
                 const int total_len = start_pos + lane_len;
 
-                attn_h = is_global
-                    ? inkling2_global_attention_paged(q_h, r_h, sink_l, aw.rel_logits_proj_t,
-                                                      kv_slot.global_pool, start_pos, total_len,
-                                                      cfg.rel_extent, hd, cfg.d_rel, exact_lanes)
-                    : inkling2_swa_attention_metal(q_h, r_h, sink_l, aw.rel_logits_proj_t,
-                                                   kv_slot.swa_ring, start_pos, cfg.sliding_window_size,
-                                                   cfg.rel_extent, hd, cfg.d_rel, exact_lanes);
+                if (is_global && single_stream_decode) {
+                    attn_h = inkling2_global_attention_decode<true>(
+                        q_h, r_h, sink_l, aw.rel_logits_proj_t, kv_slot.global_pool,
+                        start_pos, total_len, cfg.rel_extent, hd, cfg.d_rel);
+                } else {
+                    attn_h = is_global
+                        ? inkling2_global_attention_paged(q_h, r_h, sink_l, aw.rel_logits_proj_t,
+                                                          kv_slot.global_pool, start_pos, total_len,
+                                                          cfg.rel_extent, hd, cfg.d_rel, exact_lanes)
+                        : inkling2_swa_attention_metal(q_h, r_h, sink_l, aw.rel_logits_proj_t,
+                                                       kv_slot.swa_ring, start_pos, cfg.sliding_window_size,
+                                                       cfg.rel_extent, hd, cfg.d_rel, exact_lanes);
+                }
             }
 
             attention.push_back(mx::reshape(attn_h, {lane_len, num_q * hd}));
@@ -683,7 +690,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                                     bool exact_lanes,
                                     bool full_logits,
                                     bool update_positions_and_mtp,
-                                    bool capture_sconv_inputs = false) {
+                                    bool capture_sconv_inputs = false,
+                                    bool single_stream_decode = false) {
     const auto& cfg = model.config;
     std::vector<int32_t> flat_tokens;
     std::vector<int> ends;
@@ -730,7 +738,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     // 1. Prelude: physical L0 .. core_start - 1 (pass_idx = 0).
     for (int l = 0; l < cfg.core_start; ++l) {
         run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
-                          blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
+                          blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
+                          single_stream_decode);
     }
 
     // Save prelude snapshot for loop passes 1..num_passes-1.
@@ -740,7 +749,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     // 2. Core Pass 0: physical core_start .. core_end - 1 (pass_idx = 0, no messages).
     for (int l = cfg.core_start; l < cfg.core_end; ++l) {
         run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
-                          blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
+                          blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
+                          single_stream_decode);
     }
 
     // 3. Core Passes 1 .. num_passes - 1.
@@ -777,7 +787,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                 mx::squeeze(mx::slice(msgs, {0, 3, 0}, {total_rows, 4, d}), 1),
             };
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, p, cpm,
-                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
+                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
+                              single_stream_decode);
         }
     }
 
@@ -788,7 +799,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         const int last_layer = cfg.num_hidden_layers - 1;
         for (int l = cfg.core_end; l < last_layer; ++l) {
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
-                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
+                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
+                              single_stream_decode);
         }
 
         // Check Visit 47 (final global visit) double-FIR-4 light-cone pruning.
@@ -841,7 +853,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             }
         } else {
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, last_layer, 0, std::nullopt,
-                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
+                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
+                              single_stream_decode);
             // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
             Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
             h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
@@ -1033,6 +1046,10 @@ Array forward_decode_batch(const Inkling2Model& model,
         lanes.push_back({sessions[i], tokens.subspan(i, 1)});
     }
     // Decode always uses row-exact kernels for 0-ULP W=1 vs W=4 parity.
+    if (lanes.size() == 1) {
+        return run_trunk_cohort(model, lanes, true, false, true,
+                                /*capture_sconv_inputs=*/false, /*single_stream_decode=*/true).logits;
+    }
     return run_trunk_lanes(model, lanes, true, false);
 }
 
