@@ -1624,7 +1624,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             1,
             gguf.as_ref(),
         )?),
-        None if !policy.wired_candidates_gib.is_empty() => {
+        None => {
             glm_wired::Budget::default_for_checkpoint(
                 &model_path,
                 policy.wired_candidates_gib,
@@ -1632,9 +1632,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
                 options.convert.target,
                 1,
                 gguf.as_ref(),
+                draft_setup.as_ref().map(|(manifest, quant, _)| (&manifest.config, *quant)),
             )?
         }
-        None => None,
     };
     let wired = wired.map(glm_wired::Budget::enter).transpose()?;
     if checkpoint.deepseek41 && options.wired_gib.is_none() {
@@ -1675,7 +1675,14 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         )?,
     };
     let mut model = load_policy::with_cli_mtp_override(effective_mtp_override, || -> CliResult<_> {
-        let model = if let Some(checkpoint) = &gguf {
+        let model_limit = wired.as_ref().and_then(glm_wired::Scope::model_limit_bytes);
+        let model = if model_limit.is_some() {
+            vesperforge::text::TextModel::load_cli_target_with_options(
+                &model_path, gguf.as_ref(), 1, policy.load, &options.convert,
+                vesperforge::text::TextLoadOptions { wired_model_limit_bytes: model_limit, ..Default::default() },
+                |_| Ok(()),
+            )?
+        } else if let Some(checkpoint) = &gguf {
             let sparse_nax = matches!(policy.load, load_policy::ModelLoad::GlmSparseNax { .. });
             vesperforge::text::TextModel::load_gguf_prompt_with_options(
                 &model_path,

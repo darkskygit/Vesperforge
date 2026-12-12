@@ -133,6 +133,8 @@ pub struct Checkpoint {
     pub glm: bool,
     /// `model_type == "qwen4_exp"`.
     pub flash_next: bool,
+    /// Qwen4 MoE with hidden width 2048.
+    pub qwen4_moe: bool,
     /// GLM with the NextN (`layers.45.eh_proj`) head in its weight index.
     pub glm_nextn: bool,
     pub deepseek41: bool,
@@ -173,7 +175,8 @@ impl Checkpoint {
                 .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
             });
         Self {
-            glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41, bailing,
+            glm, flash_next: model_type == Some("qwen4_exp"), qwen4_moe: model_type == Some("qwen4_moe"),
+            glm_nextn, deepseek41, bailing,
             inkling2: false, ernie55: false,
         }
     }
@@ -201,6 +204,7 @@ impl Checkpoint {
         Self {
             glm,
             flash_next: checkpoint.is_flash_next(),
+            qwen4_moe: checkpoint.is_qwen4_moe(),
             glm_nextn: glm && checkpoint.has_mtp(),
             deepseek41: false,
             bailing: false,
@@ -456,8 +460,8 @@ pub struct ResolvedLoadPolicy {
     /// GLM long indexed NAX prefill.
     pub glm_sparse_nax: bool,
     pub load: ModelLoad,
-    /// Default Metal wired budgets in GiB, best first (empty: leave the limit alone).
-    pub wired_candidates_gib: &'static [u64],
+    /// Default Metal wired budgets in GiB, best first. An empty ladder uses dynamic sizing.
+    pub wired_candidates_gib: Option<&'static [u64]>,
     /// Default MLX buffer-cache limit (`None`: leave the limit alone). Batch Flash runs may
     /// still switch to their phase-aware prefill/decode pool.
     pub cache_limit_bytes: Option<u64>,
@@ -472,7 +476,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             glm_mtp: false,
             glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
-            wired_candidates_gib: &[],
+            wired_candidates_gib: None,
             cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
         };
     }
@@ -484,7 +488,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             glm_mtp: false,
             glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
-            wired_candidates_gib: &[],
+            wired_candidates_gib: None,
             cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
         };
     }
@@ -500,7 +504,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             glm_mtp: false,
             glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
-            wired_candidates_gib: &[],
+            wired_candidates_gib: None,
             cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
         };
     }
@@ -524,7 +528,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             glm_mtp: false,
             glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
-            wired_candidates_gib: &[],
+            wired_candidates_gib: None,
             cache_limit_bytes: Some(DEEPSEEK41_PREFILL_CACHE_BYTES),
         };
     }
@@ -572,16 +576,18 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
     } else {
         ModelLoad::Plain
     };
-    let wired_candidates_gib: &'static [u64] = if checkpoint.glm && matches!(input.entry, Entry::Prompt) && !defaults {
-        &[]
+    let wired_candidates_gib: Option<&'static [u64]> = if checkpoint.glm && matches!(input.entry, Entry::Prompt) && !defaults {
+        None
     } else if checkpoint.glm && load_mtp && checkpoint.glm_nextn {
-        GLM_NEXTN_WIRED_GIB
+        Some(GLM_NEXTN_WIRED_GIB)
     } else if checkpoint.glm {
-        GLM_WIRED_GIB
+        Some(GLM_WIRED_GIB)
     } else if checkpoint.flash_next {
-        FLASH_NEXT_WIRED_GIB
+        Some(FLASH_NEXT_WIRED_GIB)
+    } else if checkpoint.qwen4_moe {
+        Some(&[])
     } else {
-        &[]
+        None
     };
     let family_cache = if checkpoint.glm { GLM_CACHE_LIMIT_BYTES } else { TEXT_CACHE_LIMIT_BYTES };
     let cache_limit_bytes = match input.entry {
@@ -1379,6 +1385,23 @@ pub(crate) fn resident_after_streaming(
     }
 }
 
+/// Leave space in an adopted pool for the external draft and its buffers.
+fn wired_model_limit(pool: u64, reserved_bytes: u64) -> u64 {
+    // A zero limit means that no wired budget was adopted.
+    if pool == 0 { 0 } else { pool.saturating_sub(reserved_bytes).max(1) }
+}
+
+/// Resident DFlash2 weights and fixed lane buffers that follow the target load.
+pub fn dflash2_wired_reserve(
+    config: &crate::dflash2::DFlash2Config, quant: crate::dflash2::DraftQuant, streams: usize,
+) -> Result<u64, String> {
+    let budget = crate::dflash2::estimate_memory_budget(config, quant)?;
+    Ok(budget.weights_bytes.saturating_add(
+        budget.ring_kv_bytes_per_stream.saturating_add(budget.tap_buf_bytes)
+            .saturating_mul(streams as u64),
+    ))
+}
+
 /// Preserve the family ladder and size a smaller pool when no rung fits.
 pub fn plan_wired_bytes(
     candidates_gib: &[u64], limits: [u64; 4], host_total: u64, floor: u64,
@@ -1417,7 +1440,7 @@ fn wired_pool_choices(
 }
 
 fn dynamic_wired_ceiling(candidates_gib: &[u64], limits: [u64; 4], host_total: u64) -> Option<u64> {
-    let top = candidates_gib.first()?.checked_mul(GIB)?;
+    let top = candidates_gib.first().map_or(Some(u64::MAX), |gib| gib.checked_mul(GIB))?;
     let ceiling = top.min(static_wired_cap(limits).saturating_sub(1));
     let ceiling = if host_total > 0 {
         ceiling.min(host_total.saturating_mul(13) / 16)
@@ -1448,19 +1471,35 @@ struct WiredCheckpoint<'a> {
     weights: (u64, u64, crate::engram_stream::StreamMode),
     host: u64,
     streams: usize,
+    extra_resident: u64,
 }
 
 impl WiredCheckpoint<'_> {
     fn floor(&self, limits: [u64; 4], max_requested: u64) -> u64 {
-        let (total, table, mode) = self.weights;
         let ceiling = planning_wired_ceiling(self.candidates, limits, self.host).min(max_requested);
-        resident_after_streaming(total, table, mode, self.streams, Some(limits), ceiling)
+        self.floor_at_pool(limits, ceiling)
+    }
+
+    fn floor_at_pool(&self, limits: [u64; 4], pool: u64) -> u64 {
+        let (total, table, mode) = self.weights;
+        let wired = wired_model_limit(pool, self.extra_resident);
+        resident_after_streaming(total, table, mode, self.streams, Some(limits), wired)
+            .saturating_add(self.extra_resident)
     }
 
     fn select(&self, limits: [u64; 4], max_requested: u64) -> Result<(u64, u64), TextError> {
-        let floor = self.floor(limits, max_requested);
+        let floor_ceiling = if self.extra_resident > 0 {
+            let (rung, ceiling, reclaimable) = wired_pool_choices(self.candidates, limits, self.host, 1, max_requested);
+            rung.unwrap_or(0).max(ceiling.min(reclaimable))
+        } else {
+            max_requested
+        };
+        let floor = self.floor(limits, floor_ceiling);
         plan_wired_bytes_up_to(self.candidates, limits, self.host, floor, max_requested)
-            .map(|requested| (requested, floor))
+            .map(|requested| {
+                let floor = if self.extra_resident > 0 { self.floor_at_pool(limits, requested) } else { floor };
+                (requested, floor)
+            })
             .ok_or_else(|| default_wired_admission_error(self.candidates, limits, self.host, floor, max_requested))
     }
 }
@@ -1482,6 +1521,12 @@ impl AutomaticWiredPlan<'_> {
     pub fn reselect(&self, limits: [u64; 4]) -> Result<(u64, u64), TextError> {
         self.checkpoint.select(limits, self.selected.0)
     }
+
+    /// Limit for loading the target when the pool also covers an external draft.
+    pub fn reserved_model_limit(&self, adopted_pool: u64) -> Option<u64> {
+        (self.checkpoint.extra_resident > 0)
+            .then(|| wired_model_limit(adopted_pool, self.checkpoint.extra_resident))
+    }
 }
 
 /// Select a wired pool from already inspected model weights and a live host sample.
@@ -1491,6 +1536,7 @@ pub fn plan_text_wired(
 ) -> Option<AutomaticWiredPlan<'_>> {
     let checkpoint = WiredCheckpoint {
         candidates, weights: (total, table, crate::engram_stream::StreamMode::from_env()), host, streams,
+        extra_resident: 0,
     };
     let floor = checkpoint.floor(limits, u64::MAX);
     let requested = plan_wired_bytes(candidates, limits, host, floor)?;
@@ -1501,24 +1547,25 @@ pub fn plan_text_wired(
 /// Skip automatic admission when the policy has no candidates or the host sample is unavailable.
 /// A sampled host must admit a pool that covers the resident weights.
 pub fn default_wired_for_load<'a>(
-    path: &Path, candidates: &'a [u64], load: ModelLoad, target: crate::quant_convert::Target, streams: usize,
+    path: &Path, candidates: Option<&'a [u64]>, load: ModelLoad, target: crate::quant_convert::Target, streams: usize,
 ) -> Result<Option<AutomaticWiredPlan<'a>>, TextError> {
-    default_wired_for_load_with_gguf(path, candidates, load, target, streams, None)
+    default_wired_for_load_with_gguf(path, candidates, load, target, streams, None, 0)
 }
 
 /// Use the already parsed GGUF for automatic wired admission when supplied.
 pub fn default_wired_for_load_with_gguf<'a>(
     path: &Path,
-    candidates: &'a [u64],
+    candidates: Option<&'a [u64]>,
     load: ModelLoad,
     target: crate::quant_convert::Target,
     streams: usize,
     gguf: Option<&crate::gguf::Checkpoint>,
+    extra_resident: u64,
 ) -> Result<Option<AutomaticWiredPlan<'a>>, TextError> {
-    let limits = if candidates.is_empty() { None } else { crate::bench_memory::wired_limits() };
+    let limits = candidates.and_then(|_| crate::bench_memory::wired_limits());
     let host = crate::text::host_memory_bytes().unwrap_or(0);
     wait_for_default_wired(
-        candidates, limits, host, streams,
+        candidates, limits, host, streams, extra_resident,
         || crate::text::weight_stream_plan(path, load, target, host, gguf),
         || {
             std::thread::sleep(Duration::from_millis(250));
@@ -1528,17 +1575,14 @@ pub fn default_wired_for_load_with_gguf<'a>(
 }
 
 fn wait_for_default_wired(
-    candidates: &[u64], limits: Option<[u64; 4]>, host: u64, streams: usize,
+    candidates: Option<&[u64]>, limits: Option<[u64; 4]>, host: u64, streams: usize, extra_resident: u64,
     weights: impl FnOnce() -> Result<(u64, u64, crate::engram_stream::StreamMode), TextError>,
     mut resample: impl FnMut() -> Option<[u64; 4]>,
 ) -> Result<Option<AutomaticWiredPlan<'_>>, TextError> {
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let Some(mut limits) = limits else {
+    let (Some(candidates), Some(mut limits)) = (candidates, limits) else {
         return Ok(None);
     };
-    let checkpoint = WiredCheckpoint { candidates, weights: weights()?, host, streams };
+    let checkpoint = WiredCheckpoint { candidates, weights: weights()?, host, streams, extra_resident };
     let floor = checkpoint.floor(limits, u64::MAX);
     let reserve = scaled_host_reserve(limits[0]);
     let target = candidates.iter().filter_map(|gib| gib.checked_mul(GIB))
@@ -1673,10 +1717,10 @@ mod tests {
         assert_eq!(bailing_wired_bytes(floor, limits, Some(12 * gib)), None);
     }
 
-    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: true, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
-    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
-    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
-    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
+    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: true, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
+    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
+    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, qwen4_moe: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
+    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
 
     fn input(entry: Entry) -> LoadPolicyInput {
         LoadPolicyInput {
@@ -1719,7 +1763,7 @@ mod tests {
         let glm = resolve(&quad, &GLM, &env);
         assert!(glm.auto_mtp && glm.glm_mtp && glm.glm_sparse_nax);
         assert_eq!(glm.load, ModelLoad::GlmSparseNax { mtp: true });
-        assert_eq!(glm.wired_candidates_gib, GLM_NEXTN_WIRED_GIB);
+        assert_eq!(glm.wired_candidates_gib, Some(GLM_NEXTN_WIRED_GIB));
         assert_eq!(glm.cache_limit_bytes, Some(GLM_CACHE_LIMIT_BYTES));
         let single = resolve(&input(Entry::Batch { streams: 1 }), &GLM, &env);
         assert!(single.glm_mtp);
@@ -1727,7 +1771,7 @@ mod tests {
         let plain = resolve(&quad, &GLM_NO_NEXTN, &env);
         assert!(!plain.glm_mtp && plain.glm_sparse_nax);
         assert_eq!(plain.load, ModelLoad::GlmSparseNax { mtp: false });
-        assert_eq!(plain.wired_candidates_gib, GLM_WIRED_GIB);
+        assert_eq!(plain.wired_candidates_gib, Some(GLM_WIRED_GIB));
         // Exact precision, a comparison harness or a candidate plan turn the defaults off;
         // the wired budget stays.
         for (precision, comparison, candidate_plan) in
@@ -1737,7 +1781,7 @@ mod tests {
             let off = resolve(&LoadPolicyInput { precision, comparison, ..quad }, &GLM, &env);
             assert!(!off.auto_mtp && !off.glm_mtp && !off.glm_sparse_nax && !off.flash_mtp);
             assert_eq!(off.load, ModelLoad::Plain);
-            assert_eq!(off.wired_candidates_gib, GLM_WIRED_GIB);
+            assert_eq!(off.wired_candidates_gib, Some(GLM_WIRED_GIB));
         }
         // Explicit flags still apply under exact.
         let explicit = resolve(
@@ -1746,7 +1790,7 @@ mod tests {
             &env,
         );
         assert_eq!(explicit.load, ModelLoad::GlmSparseNax { mtp: true });
-        assert_eq!(explicit.wired_candidates_gib, GLM_NEXTN_WIRED_GIB);
+        assert_eq!(explicit.wired_candidates_gib, Some(GLM_NEXTN_WIRED_GIB));
         // Environment switches win over defaults.
         let env_off = EnvKnobs { glm_mtp: os("0"), glm_sparse_nax: os("0"), ..EnvKnobs::default() };
         assert_eq!(resolve(&quad, &GLM, &env_off).load, ModelLoad::AutoMtp { dense: true, flash: true });
@@ -1766,7 +1810,7 @@ mod tests {
         for streams in [1, 2, 4] {
             let flash = resolve(&input(Entry::Batch { streams }), &FLASH, &env);
             assert_eq!(flash.load, ModelLoad::AutoMtp { dense: true, flash: true });
-            assert_eq!(flash.wired_candidates_gib, FLASH_NEXT_WIRED_GIB);
+            assert_eq!(flash.wired_candidates_gib, Some(FLASH_NEXT_WIRED_GIB));
             assert_eq!(flash.cache_limit_bytes, Some(TEXT_CACHE_LIMIT_BYTES));
         }
         let flash_off = EnvKnobs { flash_mtp: os("0"), ..EnvKnobs::default() };
@@ -1778,7 +1822,7 @@ mod tests {
         let flash_on = EnvKnobs { flash_mtp: os("1"), ..EnvKnobs::default() };
         assert_eq!(resolve(&exact, &FLASH, &flash_on).load, ModelLoad::AutoMtp { dense: false, flash: true });
         let dense = resolve(&input(Entry::Batch { streams: 4 }), &DENSE, &env);
-        assert!(dense.wired_candidates_gib.is_empty());
+        assert!(dense.wired_candidates_gib.is_none());
         assert_eq!(resolve(&LoadPolicyInput { mtp: true, ..exact }, &DENSE, &env).load, ModelLoad::Mtp);
     }
 
@@ -1787,14 +1831,14 @@ mod tests {
         let env = EnvKnobs::default();
         let auto = resolve(&input(Entry::Prompt), &GLM, &env);
         assert_eq!(auto.load, ModelLoad::GlmSparseNax { mtp: false });
-        assert_eq!(auto.wired_candidates_gib, GLM_WIRED_GIB);
+        assert_eq!(auto.wired_candidates_gib, Some(GLM_WIRED_GIB));
         assert_eq!(auto.cache_limit_bytes, Some(GLM_CACHE_LIMIT_BYTES));
         let draft = resolve(&LoadPolicyInput { mtp: true, ..input(Entry::Prompt) }, &GLM, &env);
         assert_eq!(draft.load, ModelLoad::GlmSparseNax { mtp: true });
-        assert_eq!(draft.wired_candidates_gib, GLM_NEXTN_WIRED_GIB);
+        assert_eq!(draft.wired_candidates_gib, Some(GLM_NEXTN_WIRED_GIB));
         let exact = resolve(&LoadPolicyInput { precision: PrecisionMode::Exact, ..input(Entry::Prompt) }, &GLM, &env);
         assert_eq!(exact.load, ModelLoad::Plain);
-        assert!(exact.wired_candidates_gib.is_empty());
+        assert!(exact.wired_candidates_gib.is_none());
         assert_eq!(exact.cache_limit_bytes, None);
         let exact_nax = LoadPolicyInput { precision: PrecisionMode::Exact, glm_sparse_nax: true, ..input(Entry::Prompt) };
         assert_eq!(resolve(&exact_nax, &GLM, &env).load, ModelLoad::GlmSparseNax { mtp: false });
@@ -1802,23 +1846,27 @@ mod tests {
         let flash = resolve(&input(Entry::Prompt), &FLASH, &env);
         assert_eq!(flash.load, ModelLoad::Plain);
         assert_eq!(flash.cache_limit_bytes, Some(TEXT_CACHE_LIMIT_BYTES));
-        assert_eq!(flash.wired_candidates_gib, FLASH_NEXT_WIRED_GIB);
+        assert_eq!(flash.wired_candidates_gib, Some(FLASH_NEXT_WIRED_GIB));
         let exact_flash = resolve(&LoadPolicyInput { precision: PrecisionMode::Exact, ..input(Entry::Prompt) }, &FLASH, &env);
-        assert_eq!(exact_flash.wired_candidates_gib, FLASH_NEXT_WIRED_GIB);
+        assert_eq!(exact_flash.wired_candidates_gib, Some(FLASH_NEXT_WIRED_GIB));
         let mtp = resolve(&LoadPolicyInput { mtp: true, ..input(Entry::Prompt) }, &DENSE, &env);
         assert_eq!(mtp.load, ModelLoad::Mtp);
     }
 
     #[test]
-    fn qwen4_moe_keeps_opt_in_wired_budget() {
-        let dir = std::env::temp_dir().join(format!("vf-wired-qwen4-moe-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe"}"#).unwrap();
-        let checkpoint = Checkpoint::probe(&dir);
-        std::fs::remove_dir_all(dir).unwrap();
-        for entry in [Entry::Prompt, Entry::Batch { streams: 4 }, Entry::Serve] {
-            let policy = resolve(&input(entry), &checkpoint, &EnvKnobs::default());
-            assert!(policy.wired_candidates_gib.is_empty());
+    fn qwen4_moe_probe_selects_dynamic_wired_for_safetensors_and_gguf() {
+        let fixture = crate::gguf::mtp_tests::Fixture::new();
+        std::fs::write(fixture.dir.join("config.json"), r#"{"model_type":"qwen4_moe"}"#).unwrap();
+        for (path, candidates) in [
+            (fixture.dir.clone(), Some(&[][..])),
+            (fixture.write_wired_probe(2048), Some(&[][..])),
+            (fixture.write_wired_probe(2560), Some(FLASH_NEXT_WIRED_GIB)),
+        ] {
+            let checkpoint = Checkpoint::probe(&path);
+            for entry in [Entry::Prompt, Entry::Batch { streams: 4 }, Entry::Serve] {
+                let policy = resolve(&input(entry), &checkpoint, &EnvKnobs::default());
+                assert_eq!(policy.wired_candidates_gib, candidates, "{path:?} {entry:?}");
+            }
         }
     }
 
@@ -1827,7 +1875,7 @@ mod tests {
         let env = EnvKnobs::default();
         let glm = resolve(&LoadPolicyInput::serve(), &GLM, &env);
         assert_eq!(glm.load, ModelLoad::GlmSparseNax { mtp: true });
-        assert_eq!(glm.wired_candidates_gib, GLM_NEXTN_WIRED_GIB);
+        assert_eq!(glm.wired_candidates_gib, Some(GLM_NEXTN_WIRED_GIB));
         assert_eq!(glm.cache_limit_bytes, Some(GLM_CACHE_LIMIT_BYTES));
         let no_head = resolve(&LoadPolicyInput::serve(), &GLM_NO_NEXTN, &env);
         assert_eq!(no_head.load, ModelLoad::GlmSparseNax { mtp: false });
@@ -1836,10 +1884,10 @@ mod tests {
         let flash = resolve(&LoadPolicyInput::serve(), &FLASH, &env);
         assert_eq!(flash.load, ModelLoad::Mtp);
         assert_eq!(flash.cache_limit_bytes, Some(TEXT_CACHE_LIMIT_BYTES));
-        assert_eq!(flash.wired_candidates_gib, FLASH_NEXT_WIRED_GIB);
+        assert_eq!(flash.wired_candidates_gib, Some(FLASH_NEXT_WIRED_GIB));
         let dense = resolve(&LoadPolicyInput::serve(), &DENSE, &env);
         assert_eq!(dense.load, ModelLoad::Mtp);
-        assert!(dense.wired_candidates_gib.is_empty());
+        assert!(dense.wired_candidates_gib.is_none());
         assert_eq!(resolve_serve_cache_limit(&GLM, None, &glm), Some(GLM_CACHE_LIMIT_BYTES));
         assert_eq!(resolve_serve_cache_limit(&GLM, Some(8 * GIB), &glm), Some(GLM_MAX_CACHE_LIMIT_BYTES));
         assert_eq!(resolve_serve_cache_limit(&GLM, Some(1 * GIB), &glm), Some(1 * GIB));
@@ -1977,20 +2025,20 @@ mod tests {
             panic!("skipping wired admission must not read checkpoint weights");
         };
         let no_wait = || -> Option<[u64; 4]> { panic!("this wired plan must not wait") };
-        assert!(wait_for_default_wired(&[], Some(limits), host, 1, unused, no_wait).unwrap().is_none());
-        assert!(wait_for_default_wired(FLASH_NEXT_WIRED_GIB, None, host, 1, unused, no_wait).unwrap().is_none());
+        assert!(wait_for_default_wired(None, Some(limits), host, 1, 0, unused, no_wait).unwrap().is_none());
+        assert!(wait_for_default_wired(Some(FLASH_NEXT_WIRED_GIB), None, host, 1, 0, unused, no_wait).unwrap().is_none());
 
         let trunk = 82 * GIB + 7 * GIB / 100;
         let table = 29 * GIB;
         let weights = || Ok((trunk + table, table, crate::engram_stream::StreamMode::Auto));
-        let err = wait_for_default_wired(FLASH_NEXT_WIRED_GIB, Some(limits), host, 1, weights, || Some(limits))
+        let err = wait_for_default_wired(Some(FLASH_NEXT_WIRED_GIB), Some(limits), host, 1, 0, weights, || Some(limits))
             .unwrap_err().to_string();
         assert!(err.contains("82.07 GiB"), "{err}");
         assert!(err.contains("62.00 GiB"), "{err}");
 
         let recovered = [120 * GIB, 103 * GIB, 1, 0];
         assert_eq!(
-            wait_for_default_wired(FLASH_NEXT_WIRED_GIB, Some(limits), host, 1, weights, || Some(recovered))
+            wait_for_default_wired(Some(FLASH_NEXT_WIRED_GIB), Some(limits), host, 1, 0, weights, || Some(recovered))
                 .unwrap().unwrap().selected(),
             (92 * GIB, trunk),
         );
@@ -2003,16 +2051,81 @@ mod tests {
         let tight = [192 * GIB, 108 * GIB + 62 * GIB / 100, 1, 0];
         let no_wait = || panic!("both samples can immediately cover the selected rung");
         let candidates = &[104, 88];
-        let initial = wait_for_default_wired(candidates, Some(roomy), 128 * GIB, 1, weights, no_wait)
+        let initial = wait_for_default_wired(Some(candidates), Some(roomy), 128 * GIB, 1, 0, weights, no_wait)
             .unwrap().unwrap();
         assert_eq!(initial.selected(), (104 * GIB, 104 * GIB));
         assert_eq!(initial.reselect(tight).unwrap(), (88 * GIB, 84 * GIB));
 
         let tight = [tight[0], tight[1], tight[2], 100 * GIB];
-        let smaller = wait_for_default_wired(candidates, Some(tight), 128 * GIB, 1, weights, no_wait)
+        let smaller = wait_for_default_wired(Some(candidates), Some(tight), 128 * GIB, 1, 0, weights, no_wait)
             .unwrap().unwrap();
         assert_eq!(smaller.selected(), (88 * GIB, 84 * GIB));
         assert_eq!(smaller.reselect(roomy).unwrap(), smaller.selected());
+    }
+
+    #[test]
+    fn qwen4_moe_wired_uses_dynamic_capacity_and_preserves_headroom() {
+        let checkpoint = Checkpoint { qwen4_moe: true, ..DENSE };
+        let no_wait = || panic!("the initial sample can admit the checkpoint");
+        // The total includes the loaded native head. The optional external draft is a
+        // separate reserve like a draft attached after loading the target.
+        let weights = || Ok((89 * GIB, 21 * GIB, crate::engram_stream::StreamMode::Auto));
+        for (entry, streams, host, limits, draft, expected_pool, expected_floor) in [
+            (Entry::Prompt, 1, 128, [120 * GIB, 103 * GIB, 1, 120 * GIB], 3, 92, 71),
+            (Entry::Batch { streams: 1 }, 1, 128, [120 * GIB, 119 * GIB, 1, 120 * GIB], 0, 104, 89),
+            (Entry::Batch { streams: 4 }, 4, 128, [120 * GIB, 119 * GIB, 1, 120 * GIB], 0, 104, 68),
+            (Entry::Serve, 1, 256, [224 * GIB, 232 * GIB, 1, 0], 0, 208, 89),
+        ] {
+            let policy = resolve(&input(entry), &checkpoint, &EnvKnobs::default());
+            assert_eq!(policy.wired_candidates_gib, Some(&[][..]));
+            let plan = wait_for_default_wired(
+                policy.wired_candidates_gib, Some(limits), host * GIB, streams, draft * GIB, weights, no_wait,
+            ).unwrap().unwrap();
+            assert_eq!(plan.selected(), (expected_pool * GIB, expected_floor * GIB));
+            assert_eq!(default_ple_cache_mib(host * GIB, plan.selected().0, 68 * GIB), 1024);
+            assert!(wired_admits(plan.selected().0, limits));
+            if host == 128 {
+                let tight = [120 * GIB, 100 * GIB, 1, 120 * GIB];
+                assert_eq!(plan.reselect(tight).unwrap(), (89 * GIB, (68 + draft) * GIB));
+                assert_eq!(plan.reselect([120 * GIB, 127 * GIB, 1, 120 * GIB]).unwrap().0, plan.selected().0);
+                assert!(plan.reselect([120 * GIB, 77 * GIB, 1, 120 * GIB]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_draft_reserve_survives_memory_recovery_at_both_samples() {
+        use crate::{dflash2, engram_stream::StreamMode};
+        let fixture = crate::gguf::mtp_tests::Fixture::new();
+        let checkpoint = Checkpoint::probe(&fixture.write_wired_probe(2048));
+        let policy = resolve(&input(Entry::Prompt), &checkpoint, &EnvKnobs::default());
+        assert_eq!(policy.wired_candidates_gib, Some(&[][..]));
+        let draft = dflash2::DFlash2Config::from_json(&dflash2::tests::qwen4_sample_config_json()).unwrap();
+        let estimated = dflash2_wired_reserve(&draft, dflash2::DraftQuant::Q4, 1).unwrap();
+        assert!(estimated > 0 && estimated <= 3 * GIB);
+
+        let tight = [120 * GIB, 100 * GIB, 1, 120 * GIB];
+        let improved = [120 * GIB, 104 * GIB, 1, 120 * GIB];
+        let weights = || Ok((89 * GIB, 21 * GIB, StreamMode::Auto));
+        for reserve in [estimated, 3 * GIB] {
+            let plan = wait_for_default_wired(
+                policy.wired_candidates_gib, Some(tight), 128 * GIB, 1, reserve, weights,
+                || panic!("the initial sample can admit the streamed checkpoint"),
+            ).unwrap().unwrap();
+            assert_eq!(plan.selected(), (89 * GIB, 68 * GIB + reserve));
+            // Recover at admission, or first recover while placing the loaded target.
+            for admission_sample in [improved, tight] {
+                let (pool, floor) = plan.reselect(admission_sample).unwrap();
+                let model_limit = plan.reserved_model_limit(pool).unwrap();
+                assert_eq!(model_limit, 89 * GIB - reserve);
+                let placed = resident_after_streaming(
+                    89 * GIB, 21 * GIB, StreamMode::Auto, 1, Some(improved), model_limit,
+                );
+                assert_eq!(placed, 68 * GIB);
+                assert_eq!(placed + reserve, floor);
+                assert!(placed + reserve <= pool);
+            }
+        }
     }
 
     #[test]

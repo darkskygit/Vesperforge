@@ -947,6 +947,8 @@ impl AutoMtp {
 pub struct TextLoadOptions {
     /// Tighter resident-weight cap from the caller policy or device wired limit.
     pub policy_cap_bytes: Option<u64>,
+    /// The adopted wired pool less the space reserved for an external draft.
+    pub wired_model_limit_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1759,13 +1761,14 @@ impl TextModel {
         )
     }
 
-    /// Load the same parsed GGUF used for batch admission and tokenization.
-    pub fn load_gguf_batch_with_options(
+    /// Load a CLI target with its inspected GGUF and the adopted model budget, when present.
+    pub fn load_cli_target_with_options(
         path: &Path,
-        checkpoint: &gguf::Checkpoint,
+        checkpoint: Option<&gguf::Checkpoint>,
         streams: usize,
         load: load_policy::ModelLoad,
         convert: &quant_convert::Options,
+        options: TextLoadOptions,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
         let (sparse_nax, mtp, auto_mtp) = Self::served_policy_flags(load);
@@ -1779,9 +1782,9 @@ impl TextModel {
             mode,
             mtp,
             auto_mtp,
-            TextLoadOptions::default(),
+            options,
             before_weights,
-            Some(checkpoint),
+            checkpoint,
             convert,
             true,
             Self::checkpoint_want_mtp(mtp, auto_mtp),
@@ -2024,7 +2027,7 @@ impl TextModel {
         }
         if let Some(checkpoint) = gguf {
             return model
-                .finish_gguf_steps(source, checkpoint, convert.cache.as_deref(), true)
+                .finish_gguf_steps(source, checkpoint, convert.cache.as_deref(), true, options.wired_model_limit_bytes)
                 .await;
         }
         let accepts = non_glm_accepts(mtp);
@@ -2032,7 +2035,7 @@ impl TextModel {
             && !flash.ple_layer_ids.is_empty())
         .then_some((plan.as_slice(), flash.ple_head_width()));
         model
-            .finish_load(source, quant, accepts, false, ple_spec, convert)
+            .finish_load(source, quant, accepts, false, ple_spec, convert, options.wired_model_limit_bytes)
             .await
     }
 
@@ -2598,7 +2601,7 @@ impl TextModel {
         }
         if let Some(checkpoint) = gguf {
             return model
-                .finish_gguf_steps(source, checkpoint, convert.cache.as_deref(), true)
+                .finish_gguf_steps(source, checkpoint, convert.cache.as_deref(), true, None)
                 .await;
         }
         if mtp {
@@ -2610,6 +2613,7 @@ impl TextModel {
                     true,
                     None,
                     convert,
+                    None,
                 )
                 .await
         } else {
@@ -2621,6 +2625,7 @@ impl TextModel {
                     true,
                     None,
                     convert,
+                    None,
                 )
                 .await
         }
@@ -2634,7 +2639,7 @@ impl TextModel {
         dir: Option<&Path>,
         check_model: bool,
     ) -> Result<Self, TextError> {
-        finish_steps(self.finish_gguf_steps(source, checkpoint, dir, check_model))
+        finish_steps(self.finish_gguf_steps(source, checkpoint, dir, check_model, None))
     }
 
     async fn finish_gguf_steps(
@@ -2643,6 +2648,7 @@ impl TextModel {
         checkpoint: &gguf::Checkpoint,
         dir: Option<&Path>,
         check_model: bool,
+        model_limit: Option<u64>,
     ) -> Result<Self, TextError> {
         let model = self.native.as_ptr();
         unsafe { vf_text_model_set_routing(model, &self.routing) };
@@ -2653,7 +2659,8 @@ impl TextModel {
         let host = host_memory_bytes().unwrap_or(0);
         let wired = load_policy::current_wired_limit();
         let expected = load_policy::resident_after_streaming(
-            total_weight_bytes, streamable.resident, self.stream_mode, self.streams, limits, wired,
+            total_weight_bytes, streamable.resident, self.stream_mode, self.streams, limits,
+            model_limit.unwrap_or(wired),
         );
         let stream_at_load = expected < total_weight_bytes;
         if let Some(tensor) = table {
@@ -2674,7 +2681,7 @@ impl TextModel {
             ));
         }
         let cache_limit = standby.as_ref().map_or(0, |(engine, _)| engine.cache_limit() as u64);
-        check_startup_weights(expected, if stream_at_load { cache_limit } else { 0 }, host, limits)?;
+        check_startup_weights(expected, if stream_at_load { cache_limit } else { 0 }, host, limits, model_limit)?;
 
         let full_cache = match dir {
             Some(dir) => Some(checkpoint.cache_path_steps(dir, self.mtp).await?),
@@ -2783,6 +2790,7 @@ impl TextModel {
         needs_index: bool,
         ple: Option<(&[u8], usize)>,
         convert: &quant_convert::Options,
+        model_limit: Option<u64>,
     ) -> Result<Self, TextError> {
         let mut model = self;
         // Native kernels read exact-preserving routes from the model, never from getenv.
@@ -2903,7 +2911,7 @@ impl TextModel {
             let ple_streamable = engram_standby.as_ref().map_or(0, |(_, _, b)| b.resident);
             let table_bytes = glm_standby.as_ref().map_or(0, |(_, b)| b.resident) + ple_streamable;
             let expected = load_policy::resident_after_streaming(
-                total_bytes, table_bytes, model.stream_mode, model.streams, limits, wired,
+                total_bytes, table_bytes, model.stream_mode, model.streams, limits, model_limit.unwrap_or(wired),
             );
             let stream_at_load = expected < total_bytes;
             model.ple_table_meta = record_ple_load(
@@ -2921,7 +2929,7 @@ impl TextModel {
             } else {
                 0
             };
-            check_startup_weights(expected, cache_limit, host, limits)?;
+            check_startup_weights(expected, cache_limit, host, limits, model_limit)?;
             if stream_at_load {
                 model.streamed_table_bytes = table_bytes;
             }
@@ -3004,7 +3012,7 @@ impl TextModel {
                 .map_err(|err| file_error(&shard, err))?;
             let streamable = standby.as_ref().map_or(0, |(_, _, _, bytes)| bytes.resident);
             let expected = load_policy::resident_after_streaming(
-                single_total_bytes, streamable, model.stream_mode, model.streams, limits, wired,
+                single_total_bytes, streamable, model.stream_mode, model.streams, limits, model_limit.unwrap_or(wired),
             );
             let stream_at_load = expected < single_total_bytes;
             model.ple_table_meta = record_ple_load(
@@ -3017,7 +3025,7 @@ impl TextModel {
                 ));
             }
             let cache_limit = standby.as_ref().map_or(0, |(engine, _, _, _)| engine.cache_limit() as u64);
-            check_startup_weights(expected, if stream_at_load { cache_limit } else { 0 }, host, limits)?;
+            check_startup_weights(expected, if stream_at_load { cache_limit } else { 0 }, host, limits, model_limit)?;
             if let Some((engine, engram_prefixes, file_keys, ple_bytes)) = standby
                 && model.stream_mode != StreamMode::Never
             {
@@ -6956,8 +6964,15 @@ fn record_ple_load(
 }
 
 fn check_startup_weights(
-    resident: u64, cache: u64, host: u64, limits: Option<[u64; 4]>,
+    resident: u64, cache: u64, host: u64, limits: Option<[u64; 4]>, model_limit: Option<u64>,
 ) -> Result<(), TextError> {
+    if let Some(limit) = model_limit && resident > limit {
+        let gib = (1u64 << 30) as f64;
+        return Err(TextError::other(format!(
+            "The checkpoint needs {:.2} GiB of resident weights. The wired pool leaves {:.2} GiB after reserving the external draft",
+            resident as f64 / gib, limit as f64 / gib,
+        )));
+    }
     check_resident_fits_host(resident, host, limits)?;
     let available = limits.map(|sample| sample[1].saturating_sub(resident));
     check_stream_cache_fits_host(resident, cache, host, available)
@@ -10328,14 +10343,15 @@ mod tests {
         let host = 128 * gib;
         let trunk = 82 * gib + 7 * gib / 100;
         let limits = Some([120 * gib, 110 * gib, 1, 0]);
-        let err = check_startup_weights(trunk, 48 * gib, host, limits).unwrap_err().to_string();
+        let err = check_startup_weights(trunk, 48 * gib, host, limits, None).unwrap_err().to_string();
         assert!(err.contains("130.07 GiB host peak"), "{err}");
-        assert!(check_startup_weights(trunk, 48 * gib, host, None).is_err());
-        assert!(check_startup_weights(trunk, 30 * gib, host, limits).is_err());
-        assert!(check_startup_weights(trunk, gib, host, limits).is_ok());
+        assert!(check_startup_weights(trunk, 48 * gib, host, None, None).is_err());
+        assert!(check_startup_weights(trunk, 30 * gib, host, limits, None).is_err());
+        assert!(check_startup_weights(trunk, gib, host, limits, None).is_ok());
+        assert!(check_startup_weights(trunk, gib, host, limits, Some(trunk - 1)).is_err());
 
         let limits = Some([64 * gib, host, 1, 0]);
-        assert!(check_startup_weights(trunk, 30 * gib, host, limits).is_ok());
+        assert!(check_startup_weights(trunk, 30 * gib, host, limits, None).is_ok());
     }
 
     #[test]

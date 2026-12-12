@@ -1,7 +1,7 @@
 use crate::chat::CliResult;
 use serde::Serialize;
 use std::path::Path;
-use vesperforge::{load_policy, quant_convert};
+use vesperforge::{dflash2, load_policy, quant_convert};
 
 const GIB: u64 = 1 << 30;
 
@@ -38,11 +38,21 @@ impl<'a> Budget<'a> {
     }
 
     pub fn default_for_checkpoint(
-        path: &Path, candidates_gib: &'a [u64], load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
+        path: &Path, candidates_gib: Option<&'a [u64]>, load: load_policy::ModelLoad,
+        target: quant_convert::Target, streams: usize,
         gguf: Option<&vesperforge::gguf::Checkpoint>,
+        draft: Option<(&dflash2::DFlash2Config, dflash2::DraftQuant)>,
     ) -> CliResult<Option<Self>> {
-        Ok(load_policy::default_wired_for_load_with_gguf(path, candidates_gib, load, target, streams, gguf)?
-            .map(Self::Automatic))
+        let extra_resident = if let Some((config, quant)) =
+            draft.filter(|_| candidates_gib.is_some_and(|rungs| rungs.is_empty()))
+        {
+            load_policy::dflash2_wired_reserve(config, quant, streams)?
+        } else {
+            0
+        };
+        Ok(load_policy::default_wired_for_load_with_gguf(
+            path, candidates_gib, load, target, streams, gguf, extra_resident,
+        )?.map(Self::Automatic))
     }
 
     pub fn enter(self) -> CliResult<Scope> {
@@ -84,6 +94,10 @@ impl<'a> Budget<'a> {
         }
         let admission = self.admission(limits, observe)?;
         let requested = admission.requested_bytes;
+        let model_limit_bytes = match &self {
+            Self::Automatic(plan) => plan.reserved_model_limit(requested),
+            Self::Explicit { .. } => None,
+        };
         let mut previous = 0;
         if !unsafe { vf_glm_wired_exchange(requested, &mut previous) } {
             return Err("Could not apply the wired budget".into());
@@ -97,6 +111,7 @@ impl<'a> Budget<'a> {
                 restored_bytes: previous,
                 metal_recommended_bytes: admission.recommended_bytes,
                 host_reclaimable_estimate_bytes: admission.reclaimable_bytes,
+                model_limit_bytes,
             },
         })
     }
@@ -279,6 +294,8 @@ pub struct Receipt {
     restored_bytes: u64,
     metal_recommended_bytes: u64,
     host_reclaimable_estimate_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_limit_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -297,6 +314,10 @@ pub struct Scope {
 }
 
 impl Scope {
+    pub fn model_limit_bytes(&self) -> Option<u64> {
+        self.receipt.model_limit_bytes
+    }
+
     fn restore(&mut self) -> CliResult<()> {
         if let Some(previous) = self.previous {
             let mut applied = 0;

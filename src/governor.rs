@@ -649,6 +649,40 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_moe_automatic_wired_pool_is_shared_and_respects_a_device_cap() {
+        use crate::{engram_stream::StreamMode, load_policy};
+        let gib = 1u64 << 30;
+        let limits = [224 * gib, 232 * gib, 1, 0];
+        let plan = load_policy::plan_text_wired(&[], limits, 256 * gib, 35 * gib, 0, 1).unwrap();
+        let target = plan.selected().0;
+        assert_eq!(target, 208 * gib);
+        for (cap, shared, second_resident) in [(None, 208, 80), (Some(75 * gib), 75, 30)] {
+            let arbiter = WiredLimitArbiter::with_backend(MockBackend::new(10 * gib, 8 * gib), cap, None);
+            let first = arbiter.acquire_slot(WiredDemand {
+                resident_wired_bytes: 35 * gib, target_wired_bytes: Some(target), cache_limit_bytes: None,
+            }).unwrap();
+            let second = arbiter.acquire_slot(WiredDemand {
+                resident_wired_bytes: 30 * gib, target_wired_bytes: None, cache_limit_bytes: None,
+            }).unwrap();
+            let pool = arbiter.current_limits().0.unwrap();
+            assert_eq!(pool, shared * gib);
+            let placed = load_policy::resident_after_streaming(
+                80 * gib, 50 * gib, StreamMode::Auto, 1, Some(limits), pool,
+            );
+            assert_eq!(placed, second_resident * gib);
+            arbiter.update_slot(second, WiredDemand {
+                resident_wired_bytes: placed, target_wired_bytes: None, cache_limit_bytes: None,
+            }).unwrap();
+            assert_eq!(arbiter.current_limits().0, Some(pool));
+            arbiter.complete_unload_barrier(first).unwrap();
+            assert_eq!(arbiter.current_limits().0, Some(placed));
+            arbiter.complete_unload_barrier(second).unwrap();
+            assert_eq!(arbiter.active_slot_count(), 0);
+            assert_eq!(*arbiter.backend.wired.lock().unwrap(), 10 * gib);
+        }
+    }
+
+    #[test]
     fn wired_arbiter_removes_slot_without_lowering_when_barrier_sync_fails() {
         let gib = 1_u64 << 30;
         let backend = MockBackend::new(8 * gib, 8 * gib);

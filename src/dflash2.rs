@@ -1074,7 +1074,7 @@ pub fn estimate_memory_budget(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -1090,7 +1090,7 @@ mod tests {
         p
     }
 
-    fn qwen4_sample_config_json() -> Value {
+    pub(crate) fn qwen4_sample_config_json() -> Value {
         json!({
             "architectures": ["DFlash2DraftModel"],
             "num_hidden_layers": 5,

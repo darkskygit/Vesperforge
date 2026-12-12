@@ -511,6 +511,11 @@ impl Checkpoint {
             && self.arch("embedding_length").as_u64() == Some(2560)
     }
 
+    pub(crate) fn is_qwen4_moe(&self) -> bool {
+        is_qwen4_architecture(self.architecture())
+            && self.arch("embedding_length").as_u64() == Some(2048)
+    }
+
     pub fn strings(&self, key: &str) -> Result<Vec<&str>, TextError> {
         self.get(key)
             .as_array()
@@ -2467,6 +2472,18 @@ pub(crate) mod mtp_tests {
                 &head_tensors(LAYERS),
                 marker,
             );
+        }
+
+        pub(crate) fn write_wired_probe(&self, width: u32) -> PathBuf {
+            let path = self.dir.join(format!("width-{width}.gguf"));
+            write(
+                &path,
+                &[("general.architecture".into(), json!(ARCH)),
+                  (format!("{ARCH}.embedding_length"), json!(width))],
+                &[],
+                0,
+            );
+            path
         }
     }
 

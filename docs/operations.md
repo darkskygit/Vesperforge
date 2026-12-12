@@ -114,6 +114,14 @@ text models. Automatic sizing accounts
 for resident weights after streaming and keeps the family defaults when
 they fit. The smaller-host fallback caps the wired pool at 13/16 of
 physical RAM and leaves a host reserve based on the Metal working set.
+The Qwen4 35B CLI uses that dynamic sizing for its automatic pool.
+It reserves space for a requested DFlash2 draft and its per-stream
+buffers in both planning and target loading. It skips automatic sizing
+when the initial memory sample is unavailable. With a sample, the CLI
+can wait for memory to settle, shrink the budget at admission, or reject
+the load if the weights do not fit or the admission sample is unavailable.
+On the server, co-resident models share the process pool within the
+configured device cap. Its size can affect table placement at load time.
 When live host memory is available, the CLI requires the automatic pool to
 cover the resident weights. For Hugging Face conversions, the CLI uses
 `--convert-target` to estimate the converted weight size.

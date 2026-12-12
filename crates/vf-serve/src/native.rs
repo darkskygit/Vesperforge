@@ -840,7 +840,7 @@ impl NativeText {
         let limits = hardware_limits();
         let planned_wired = limits.and_then(|limits| {
             load_policy::plan_text_wired(
-                policy.wired_candidates_gib, limits, host, checkpoint_bytes,
+                policy.wired_candidates_gib?, limits, host, checkpoint_bytes,
                 streamable_table_bytes, streams,
             ).map(|plan| plan.selected().0)
         }).unwrap_or(0);
@@ -1079,7 +1079,7 @@ impl NativeText {
                 let limits = pre_load_limits?;
                 let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
                 load_policy::plan_text_wired(
-                    policy.wired_candidates_gib, limits, host, self.checkpoint_bytes,
+                    policy.wired_candidates_gib?, limits, host, self.checkpoint_bytes,
                     self.streamable_table_bytes, streams,
                 ).map(|plan| plan.selected().0)
             })
@@ -1134,6 +1134,7 @@ impl NativeText {
                     &self.convert_options,
                     vesperforge::text::TextLoadOptions {
                         policy_cap_bytes: self.draft_head_cap_bytes(planned_wired.or(wired_limit)),
+                        ..Default::default()
                     },
                 )
             };
@@ -1194,11 +1195,10 @@ impl NativeText {
                 load_policy::ModelLoad::GlmSparseNax { mtp: true }
                     if checkpoint.glm && checkpoint.glm_nextn =>
                 {
-                    load_policy::GLM_NEXTN_WIRED_GIB
+                    Some(load_policy::GLM_NEXTN_WIRED_GIB)
                 }
-                _ if checkpoint.glm => load_policy::GLM_WIRED_GIB,
-                _ if checkpoint.flash_next => load_policy::FLASH_NEXT_WIRED_GIB,
-                _ => &[],
+                _ if checkpoint.glm => Some(load_policy::GLM_WIRED_GIB),
+                _ => policy.wired_candidates_gib,
             };
             let limits = pre_load_limits.or_else(|| {
                 let mut limits = vesperforge::bench_memory::wired_limits()?;
@@ -1207,7 +1207,7 @@ impl NativeText {
             });
             limits.and_then(|limits| {
                 let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
-                load_policy::plan_wired_bytes(candidates, limits, host, resident)
+                load_policy::plan_wired_bytes(candidates?, limits, host, resident)
             })
         } else {
             planned_wired

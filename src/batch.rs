@@ -3388,7 +3388,7 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
             options.streams,
             gguf.as_ref(),
         )?),
-        None if !policy.wired_candidates_gib.is_empty() => {
+        None => {
             glm_wired::Budget::default_for_checkpoint(
                 &path,
                 policy.wired_candidates_gib,
@@ -3396,9 +3396,9 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 options.convert.target,
                 options.streams,
                 gguf.as_ref(),
+                draft_setup.as_ref().map(|(manifest, quant, _)| (&manifest.config, *quant)),
             )?
         }
-        None => None,
     };
     let wired = wired_budget
         .map(|budget| {
@@ -3421,6 +3421,7 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     }
     let load = policy.load;
     let mut model = load_policy::with_cli_mtp_override(want_mtp, || -> CliResult<_> {
+        let model_limit = wired.as_ref().and_then(glm_wired::Scope::model_limit_bytes);
         let model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
             // A seekable request file has a known horizon, whereas a pipe prefetches the first valid
             // request unless `--context-length` was passed explicitly.
@@ -3453,13 +3454,14 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 TextModel::load_bailing_for_context(&path, options.streams, mtp, max_requested,
                     options.wired_gib.map(|gib| gib << 30))?
             }
-        } else if let Some(checkpoint) = gguf.as_ref().filter(|_| options.mtp_file.is_some()) {
-            TextModel::load_gguf_batch_with_options(
+        } else if options.mtp_file.is_some() || model_limit.is_some() {
+            TextModel::load_cli_target_with_options(
                 &path,
-                checkpoint,
+                gguf.as_ref(),
                 options.streams,
                 load,
                 &options.convert,
+                vesperforge::text::TextLoadOptions { wired_model_limit_bytes: model_limit, ..Default::default() },
                 configure_cache,
             )?
         } else {
