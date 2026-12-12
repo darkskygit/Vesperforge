@@ -4792,6 +4792,14 @@ impl TextSession<'_> {
         self.consumed
     }
 
+    /// Whether this session can accept another decode step.
+    pub fn is_decode_ready(&self) -> bool {
+        self.ready
+            && self.pending_prefill.is_none()
+            && self.consumed < self.context_len
+            && self.next_position < i32::MAX
+    }
+
     /// Context slots left for decoded tokens.
     pub fn context_left(&self) -> usize {
         self.context_len - self.consumed
@@ -7974,6 +7982,32 @@ mod tests {
         assert!(session.dual_decode(u32::MAX, Plan::EXACT, None).is_err());
         assert_eq!(session.plan(), Plan::C_VERIFY_NAX_QMV);
         assert!(session.guards_nax_width());
+    }
+
+    #[test]
+    fn sampled_batch_native_error_leaves_all_sessions_not_decode_ready() {
+        let fixture = bailing_fixture::session_fixture("sampled-native-error", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let mut first = model.session(64).unwrap();
+        let mut second = model.session(64).unwrap();
+        let first_seed = first.prefill(&[1, 3, 7]).unwrap().token_id;
+        let second_seed = second.prefill(&[1, 3, 7, 1]).unwrap().token_id;
+        assert!(first.is_decode_ready() && second.is_decode_ready());
+        // Only the native session checks that this position matches the cache.
+        second.next_position += 1;
+        let spec = SamplingSpec {
+            temperature: 0.7,
+            ..SamplingSpec::default()
+        };
+        let err = model
+            .decode_sampled_batch(
+                &mut [(&mut first, first_seed), (&mut second, second_seed)],
+                &[(&spec, None); 2],
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid Bailing token or position");
+        assert!(!first.is_decode_ready() && !second.is_decode_ready());
+        assert_eq!((first.consumed(), second.consumed()), (3, 4));
     }
 
     #[test]

@@ -1781,6 +1781,18 @@ fn select_decode_tick_slots(
     Some((plan, sampled, ready))
 }
 
+fn can_batch_sampled(kind: precision::ModelKind, plan: Plan, external_draft: bool) -> bool {
+    // The sampled batch API uses serial decode for non-exact plans on these models.
+    !external_draft
+        && (plan.for_decode().is_exact()
+            || !matches!(
+                kind,
+                precision::ModelKind::Inkling2
+                    | precision::ModelKind::Ernie55
+                    | precision::ModelKind::Bailing
+            ))
+}
+
 fn decode_tick<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
@@ -1802,8 +1814,25 @@ fn decode_tick<'model>(
     let Some((plan, sampled, mut ready)) = selected else {
         return Ok(false);
     };
-    // Sampled lanes without external drafting and grammar lanes read one row each.
-    for slot in sampled {
+    let (batched, serial): (Vec<_>, Vec<_>) = sampled.into_iter().partition(|&slot| {
+        let lane = slots[slot].as_ref().expect("ready slot");
+        can_batch_sampled(
+            model.kind(),
+            lane.session.plan(),
+            lane.external_draft_enabled || lane.session.dflash2_active(),
+        )
+    });
+    let mut batch = batched.as_slice();
+    for &width in text_engine::decode_widths(batch.len()) {
+        let (group, rest) = batch.split_at(width);
+        if let [slot] = group {
+            decode_sampled(slots, *slot, run)?;
+        } else {
+            decode_sampled_group(model, slots, group, run)?;
+        }
+        batch = rest;
+    }
+    for slot in serial {
         decode_sampled(slots, slot, run)?;
     }
     if model.dflash2_loaded() && plan.allows_dflash2(model.kind()) && !run.observe_margins {
@@ -2220,6 +2249,85 @@ fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: 
         }
         Err(err) => run.fail_sampled_decode(slots, slot, err, lossy_step, finished - run.started),
     }
+}
+
+fn decode_sampled_group<'model>(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'model>>],
+    group: &[usize],
+    run: &mut Run<'_, 'model>,
+) -> CliResult<()> {
+    let mut batch_slots = Vec::with_capacity(group.len());
+    let mut inputs = Vec::with_capacity(group.len());
+    let mut readouts = Vec::with_capacity(group.len());
+    for (slot, lane) in slots.iter_mut().enumerate() {
+        if !group.contains(&slot) {
+            continue;
+        }
+        let lane = lane.as_mut().expect("ready slot");
+        let token = *lane.generation.ids.last().expect("decode input token");
+        batch_slots.push(slot);
+        inputs.push((&mut lane.session, token));
+        readouts.push((&lane.core.spec, lane.core.mask()));
+    }
+    let sampling: Vec<_> = readouts
+        .iter()
+        .map(|(spec, mask)| (*spec, mask.as_ref().map(|mask| mask.words.as_slice())))
+        .collect();
+    let width = inputs.len();
+    let plan = inputs[0]
+        .0
+        .decode_plan_for_width(width)
+        .for_sampled_decode();
+    let lossy_step = !plan.for_decode().is_exact();
+    let start = Instant::now();
+    let result = model.decode_sampled_batch(&mut inputs, &sampling);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    let ready_at = finished - run.started;
+    drop(inputs);
+    drop(sampling);
+    drop(readouts);
+
+    match result {
+        Ok(outcomes) => {
+            let timed = batch_slots
+                .iter()
+                .any(|&slot| !slots[slot].as_ref().expect("ready slot").warmup);
+            run.stats.record_decode(width, elapsed, timed);
+            for (slot, outcome) in batch_slots.into_iter().zip(outcomes) {
+                match outcome {
+                    Ok(next) => {
+                        let lane = slots[slot].as_mut().expect("ready slot");
+                        lane.guard.decoded_lossy |= lossy_step;
+                        lane.record_decode(width, elapsed);
+                        run.stats.record_token(lane.warmup);
+                        run.accept(slots, slot, next, None, ready_at)?;
+                    }
+                    Err(err) => run.fail_sampled_decode(slots, slot, err, lossy_step, ready_at)?,
+                }
+            }
+        }
+        Err(err) => {
+            // The batch API clears readiness before entering native decode.
+            let can_retry = !err.is_interrupted()
+                && batch_slots.iter().all(|&slot| {
+                    slots[slot]
+                        .as_ref()
+                        .expect("ready slot")
+                        .session
+                        .is_decode_ready()
+                });
+            for slot in batch_slots {
+                if can_retry && !vesperforge::signal::interrupted() {
+                    decode_sampled(slots, slot, run)?;
+                } else {
+                    run.fail_sampled_decode(slots, slot, err.clone(), lossy_step, ready_at)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_group<'model>(
@@ -3674,6 +3782,215 @@ mod bailing_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_batch_eligibility_excludes_serial_plans_and_external_draft_tails() {
+        use precision::ModelKind::{Bailing, Ernie55, Inkling2, Qwen27};
+
+        for (kind, plan, external_draft, expected) in [
+            (Bailing, Plan::C_BAILING_PREFILL, false, true),
+            (Ernie55, Plan::C_ERNIE55_PREFILL, false, true),
+            (Inkling2, Plan::EXACT, false, true),
+            (Bailing, Plan::C_VERIFY_NAX_QMV, false, false),
+            (Ernie55, Plan::C_VERIFY_NAX_QMV, false, false),
+            (Inkling2, Plan::C_VERIFY_NAX_QMV, false, false),
+            (Qwen27, Plan::EXACT, false, true),
+            (Qwen27, Plan::EXACT, true, false),
+            (Qwen27, Plan::C_QWEN_DFLASH_QMM, true, false),
+        ] {
+            assert_eq!(can_batch_sampled(kind, plan, external_draft), expected);
+        }
+    }
+
+    #[test]
+    fn sampled_decode_tick_matches_serial_and_isolates_errors() {
+        let fixture = bailing_fixture::session_fixture("batch-sampled-decode", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let chat = Chat::load(fixture.root()).unwrap();
+        let grammar = |allowed| {
+            let mut bytes = vec![None; model.vocab_size()];
+            if allowed {
+                bytes[4] = Some(b"{}".to_vec());
+            }
+            Arc::new(
+                Grammar::compile(
+                    &GrammarSpec::Json {
+                        schema: None,
+                        strict: true,
+                    },
+                    None,
+                    Arc::new(Vocabulary::new(bytes)),
+                    &chat.eos_token_ids,
+                )
+                .unwrap(),
+            )
+        };
+        let masked = grammar(true);
+        let empty = grammar(false);
+
+        #[derive(PartialEq)]
+        enum Scenario {
+            Tick,
+            EmptyMask,
+            BadInput,
+            Reversed,
+            FailedSession,
+        }
+        for (width, greedy_peer, scenario) in [
+            (2, true, Scenario::Tick),
+            (3, true, Scenario::EmptyMask),
+            (4, false, Scenario::Tick),
+            (2, false, Scenario::BadInput),
+            (2, false, Scenario::Reversed),
+            (2, false, Scenario::FailedSession),
+        ] {
+            let bad_input = scenario == Scenario::BadInput;
+            let empty_mask = scenario == Scenario::EmptyMask;
+            let mut output = Vec::new();
+            let mut run = Run {
+                chat: &chat,
+                core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
+                output: &mut output,
+                comparison: None,
+                token_sink: None,
+                observe_margins: false,
+                observe_seeds: false,
+                glm_terminal_requires_eos: false,
+                started: Instant::now(),
+                next_admit_seq: 0,
+                stats: Stats::default(),
+                sentinel: Sentinel::new(SentinelMode::Off),
+                rotation: Rotation::default(),
+                retired: Retired::default(),
+                noted_lane_draft_disabled: false,
+                noted_wide_draft: false,
+            };
+            let prepare = |slot: usize| {
+                let sampling = if slot < width {
+                    json!({"temperature": 0.7, "seed": 73 + slot})
+                } else {
+                    Value::Null
+                };
+                let request = serde_json::from_value(json!({
+                    "id": format!("lane-{slot}"),
+                    "prompt_ids": vec![1; 3 + slot],
+                    "ignore_eos": true,
+                    "sampling": sampling,
+                    "warmup": slot == 0,
+                }))
+                .unwrap();
+                let mut lane = admit(
+                    &model,
+                    &chat,
+                    &run.core,
+                    request,
+                    64,
+                    Duration::ZERO,
+                    slot as u64,
+                    (PrecisionMode::Exact, PrecisionMode::Exact),
+                    4,
+                    (None, None),
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert!(!lane.session.is_decode_ready());
+                let seed = lane.session.prefill_step_greedy().unwrap().unwrap();
+                assert!(lane.session.is_decode_ready());
+                let input = if bad_input && slot == 1 {
+                    u32::MAX
+                } else {
+                    seed
+                };
+                lane.generation.ids.push(input);
+                if slot == 1 || (empty_mask && slot == width - 1) {
+                    let grammar = if slot == 1 { &masked } else { &empty };
+                    lane.core.spec.temperature = 0.0;
+                    lane.core.grammar = Some(grammar.clone());
+                    lane.core.constraint = Some(Constraint::new(grammar.clone()));
+                    assert_eq!(lane.core.mask().unwrap().count(), usize::from(slot == 1));
+                }
+                lane
+            };
+            let count = width + usize::from(greedy_peer);
+            let mut slots: Vec<_> = (0..count).map(|slot| Some(prepare(slot))).collect();
+            let expected: Vec<_> = (0..count)
+                .map(|slot| {
+                    let mut lane = prepare(slot);
+                    let input = lane.generation.ids[0];
+                    let mask = lane.core.mask();
+                    lane.session.decode_sampled(
+                        input,
+                        &lane.core.spec,
+                        mask.as_ref().map(|mask| mask.words.as_slice()),
+                        None,
+                    )
+                })
+                .collect();
+
+            if scenario == Scenario::FailedSession {
+                let lane = slots[1].as_mut().unwrap();
+                let input = lane.generation.ids[0];
+                let mask = grammar::TokenMask::empty(model.vocab_size());
+                let err = lane
+                    .session
+                    .decode_sampled(input, &lane.core.spec, Some(&mask.words), None)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), "sampling found no finite allowed token");
+                assert!(!lane.session.is_decode_ready());
+
+                decode_sampled_group(&model, &mut slots, &[1, 0], &mut run).unwrap();
+                assert!(slots.iter().all(Option::is_none));
+                assert_eq!(run.stats.ticks, [0; 5]);
+                assert_eq!(run.stats.decoded, 0);
+                assert_eq!(run.stats.failed, 2);
+                let output = std::str::from_utf8(&output).unwrap();
+                assert_eq!(
+                    output
+                        .matches("decode lanes must be ready sessions of one model")
+                        .count(),
+                    2
+                );
+                continue;
+            }
+            if scenario == Scenario::Reversed {
+                decode_sampled_group(&model, &mut slots, &[1, 0], &mut run).unwrap();
+            } else {
+                assert!(decode_tick(&model, &mut slots, &mut run).unwrap());
+            }
+            let mut ticks = [0; 5];
+            let mut timed_ticks = [0; 5];
+            if bad_input {
+                ticks[1] = 1;
+            } else {
+                ticks[width] = 1;
+                timed_ticks[width] = 1;
+                ticks[1] = usize::from(greedy_peer);
+                timed_ticks[1] = usize::from(greedy_peer);
+            }
+            assert_eq!(run.stats.ticks, ticks);
+            assert_eq!(run.stats.timed_ticks, timed_ticks);
+            let decoded = count - usize::from(bad_input || empty_mask);
+            assert_eq!(run.stats.decoded, decoded);
+            assert_eq!(run.stats.timed_decoded, decoded - 1);
+            assert_eq!(run.stats.failed, count - decoded);
+            for (slot, (lane, expected)) in slots.iter().zip(expected).enumerate() {
+                match expected {
+                    Ok(token) => {
+                        let lane = lane.as_ref().unwrap();
+                        assert_eq!(&lane.generation.ids[1..], &[token]);
+                        assert_eq!(lane.session.consumed(), 4 + slot);
+                        assert!(lane.session.is_decode_ready());
+                        assert_eq!(lane.session.savepoint_depth(), 0);
+                        if slot == 1 {
+                            assert_eq!(token, 4);
+                        }
+                    }
+                    Err(_) => assert!(lane.is_none()),
+                }
+            }
+        }
+    }
 
     #[test]
     fn air_pair_summary_reports_only_completed_calls() {
