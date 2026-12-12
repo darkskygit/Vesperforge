@@ -621,11 +621,13 @@ for the wire contract and daemon configuration.
 ## Measure your Mac
 
 `vesperforge probe` measures memory bandwidth, GEMM, quantized, MoE and
-attention kernels on synthetic data and writes one JSON result. It needs no
-model and checks every kernel's output before it times it.
+attention kernels on synthetic data and writes one JSON result. Pass
+`--model PATH` to measure a local checkpoint through the single-stream CLI batch
+path with the same report schema.
 
 ```sh
 vesperforge probe
+vesperforge probe --model /path/to/model
 vesperforge probe compare before.json after.json
 ```
 

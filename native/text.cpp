@@ -6528,6 +6528,43 @@ extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
     return total;
 }
 
+bool vf_text_visit_weight_layout(
+    const void* handle, void* state,
+    void (*visit)(void*, const char*, const char*, const int32_t*, size_t, uint64_t, int32_t, int32_t)
+) noexcept {
+    if (!handle || !visit) return false;
+    try {
+        const auto& model = *static_cast<const vf::Model*>(handle);
+        if (model.inkling2 || model.ernie55 || model.bailing) return false;
+        const auto& weights = model.deepseek ? model.deepseek->weights : model.weights;
+        for (const auto& [name, tensor] : weights.tensors) {
+            const auto dtype = tensor.dtype();
+            const char* encoding = dtype == vf::mx::bfloat16 ? "BF16"
+                : dtype == vf::mx::float16 ? "F16"
+                : dtype == vf::mx::float32 ? "F32"
+                : dtype == vf::mx::uint32 ? "U32"
+                : dtype == vf::mx::uint8 ? "U8"
+                : dtype == vf::mx::int32 ? "I32" : "other";
+            vf::Quant quant{0, 0};
+            if (name.ends_with(".weight")) {
+                const std::string prefix = name.substr(0, name.size() - 7);
+                if (weights.is_iq4_nl(prefix)) {
+                    encoding = "IQ4_NL";
+                    quant = {32, 4};
+                } else if (weights.has(prefix + ".scales")) {
+                    encoding = vf::mode_name(weights.mode(prefix));
+                    quant = weights.quant(prefix);
+                }
+            }
+            visit(state, name.c_str(), encoding, tensor.shape().data(), tensor.ndim(),
+                  tensor.nbytes(), quant.group_size, quant.bits);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& model = *static_cast<vf::Model*>(handle);

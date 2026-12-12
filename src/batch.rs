@@ -61,6 +61,26 @@ pub struct Options {
     pub context_cache_max_gib: Option<u64>,
 }
 
+/// An optional observer for the fixed model probe. Normal batches use the unit observer.
+pub(crate) trait Observer {
+    const PROVIDES_INPUT: bool = false;
+    fn input(
+        &mut self,
+        _max_context: Option<usize>,
+        _render: impl FnMut(&str) -> CliResult<Vec<u32>>,
+    ) -> CliResult<Option<(Vec<String>, usize)>> { Ok(None) }
+    fn wired_candidate(&mut self, _source: &'static str, _candidates_gib: &[u64]) {}
+    fn wired_admission(&mut self, _admission: glm_wired::Admission) {}
+    fn wired_rejected(&mut self, _reason: &'static str) {}
+    fn wired_applied(&mut self, _receipt: Option<glm_wired::Receipt>) {}
+    fn load_start(&mut self) {}
+    fn loaded(&mut self, _model: &TextModel, _load: load_policy::ModelLoad, _flash_mtp: bool) {}
+    fn admit(&mut self, _id: &str, _plan: Plan) {}
+    fn finish(&mut self, _plan: Plan, _session: &TextSession<'_>) {}
+    fn row(&mut self, _row: &Value) {}
+}
+impl Observer for () {}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -184,6 +204,7 @@ enum Arrival {
 enum InputSource {
     File(io::Lines<BufReader<File>>),
     Pipe(Receiver<io::Result<String>>),
+    Memory(std::vec::IntoIter<String>),
 }
 
 struct Input {
@@ -193,6 +214,14 @@ struct Input {
 }
 
 impl Input {
+    fn memory(lines: Vec<String>) -> Self {
+        Self {
+            prefetched: VecDeque::new(),
+            line_no: 0,
+            source: InputSource::Memory(lines.into_iter()),
+        }
+    }
+
     fn open(path: &Path, depth: usize) -> io::Result<Self> {
         if path == Path::new("-") {
             return Ok(Self::pipe(depth, || io::stdin().lock()));
@@ -232,6 +261,7 @@ impl Input {
         }
         let item = match &mut self.source {
             InputSource::File(lines) => lines.next(),
+            InputSource::Memory(lines) => lines.next().map(Ok),
             InputSource::Pipe(lines) if can_wait => lines.recv().ok(),
             InputSource::Pipe(lines) => match lines.try_recv() {
                 Ok(line) => Some(line),
@@ -1255,7 +1285,8 @@ fn emit_row(output: &mut dyn Write, row: &Value) -> CliResult<()> {
     Ok(())
 }
 
-struct Run<'a, 'model> {
+struct Run<'a, 'model, O> {
+    observer: &'a mut O,
     chat: &'a Chat,
     core: TextCore,
     output: &'a mut dyn Write,
@@ -1275,13 +1306,14 @@ struct Run<'a, 'model> {
     noted_wide_draft: bool,
 }
 
-impl<'a, 'model> Run<'a, 'model> {
+impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
     /// End the run, with any session it still holds.
-    fn into_output(self) -> &'a mut dyn Write {
-        self.output
+    fn into_output(self) -> (&'a mut dyn Write, &'a mut O) {
+        (self.output, self.observer)
     }
 
     fn emit(&mut self, row: Value) -> CliResult<()> {
+        self.observer.row(&row);
         emit_row(self.output, &row)
     }
 
@@ -1441,6 +1473,7 @@ impl<'a, 'model> Run<'a, 'model> {
                                       admit_seq, &generation.ids, core.spec.temperature > 0.0);
             self.stats.dflash2_verify_plan = self.stats.dflash2_verify_plan | dflash2_verify_plan;
         }
+        self.observer.finish(plan, &session);
         self.retire(session);
         let (first_token_s, last_token_s) = if let Some((first, last)) = token_window {
             (Some(first.as_secs_f64()), Some(last.as_secs_f64()))
@@ -1630,8 +1663,8 @@ impl<'a, 'model> Run<'a, 'model> {
             }
             if let Some(parser) = &mut lane.core.parser {
                 // Non-streamed lanes only keep the final outcome.
-                if parser.hit_literal_stop() {
-                    stop = Some("stop");
+                if let Some(reason) = literal_stop_reason(lane.generation.ignore_eos, parser.hit_literal_stop()) {
+                    stop = Some(reason);
                 }
                 let events = parser.take_events();
                 if lane.core.stream {
@@ -1824,7 +1857,7 @@ enum Read {
 fn read_request(
     input: &mut Input,
     can_wait: bool,
-    run: &mut Run<'_, '_>,
+    run: &mut Run<'_, '_, impl Observer>,
     seen: &mut HashSet<String>,
 ) -> CliResult<Read> {
     loop {
@@ -1898,7 +1931,7 @@ fn can_batch_sampled(kind: precision::ModelKind, plan: Plan, external_draft: boo
 fn decode_tick<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<bool> {
     // Lanes with different plans decode in plan groups that alternate 1:1 per tick.
     let active: Vec<(usize, Plan, bool)> = slots
@@ -2057,7 +2090,7 @@ fn decode_dflash2_qwen27_batch<'model>(
     slots: &mut [Option<Lane<'model>>],
     ready: &[usize],
     plan: Plan,
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<()> {
     let mut batch_slots = Vec::with_capacity(ready.len());
     let mut inputs = Vec::with_capacity(ready.len());
@@ -2141,7 +2174,7 @@ fn decode_dflash2_qwen27_batch<'model>(
 fn decode_dflash2_step<'model>(
     slots: &mut [Option<Lane<'model>>],
     slot: usize,
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
@@ -2201,7 +2234,7 @@ fn decode_mtp_batch<'model>(
     slots: &mut [Option<Lane<'model>>],
     verify: &[usize],
     effective_plan: Plan,
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<()> {
     let start = Instant::now();
     // A lane drafts on its own only on its first step; later drafts come from verification.
@@ -2268,7 +2301,7 @@ fn decode_mtp_batch<'model>(
 fn decode_mtp_greedy<'model>(
     slots: &mut [Option<Lane<'model>>],
     slot: usize,
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
@@ -2303,7 +2336,7 @@ fn decode_mtp_greedy<'model>(
 fn decode_copy<'model>(
     slots: &mut [Option<Lane<'model>>],
     slot: usize,
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
@@ -2332,7 +2365,7 @@ fn decode_copy_batch<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
     ready: &[usize],
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<()> {
     let mut batch_slots = Vec::with_capacity(ready.len());
     let mut inputs = Vec::with_capacity(ready.len());
@@ -2377,7 +2410,7 @@ fn decode_copy_batch<'model>(
     Ok(())
 }
 
-fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: &mut Run<'_, 'model>) -> CliResult<()> {
+fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: &mut Run<'_, 'model, impl Observer>) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
     let lossy_step = !lane.session.decode_plan_for_width(1).for_sampled_decode().for_decode().is_exact();
@@ -2402,7 +2435,7 @@ fn decode_sampled_group<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
     group: &[usize],
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<()> {
     let mut batch_slots = Vec::with_capacity(group.len());
     let mut inputs = Vec::with_capacity(group.len());
@@ -2482,7 +2515,7 @@ fn decode_group<'model>(
     slots: &mut [Option<Lane<'model>>],
     ready: &[usize],
     effective_plan: Plan,
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<()> {
     let observe_history = ready.iter().any(|&slot| {
         let lane = slots[slot].as_ref().expect("ready slot");
@@ -2559,7 +2592,7 @@ fn decode_group<'model>(
 fn prefill_tick<'model>(
     slots: &mut [Option<Lane<'model>>],
     cursor: &mut usize,
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
     observe_glm_hc: bool,
 ) -> CliResult<bool> {
     let width = slots.len();
@@ -2681,7 +2714,7 @@ fn prefill_cohort<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
     cursor: &mut usize,
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
     pairs: &mut Option<vesperforge::text::AirPairs>,
 ) -> CliResult<bool> {
     let width = slots.len();
@@ -2790,7 +2823,7 @@ fn arm_dflash2_after_prefill<'model>(
     slots: &mut [Option<Lane<'model>>],
     slot: usize,
     seed: u32,
-    run: &mut Run<'_, 'model>,
+    run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<()> {
     let needs_propose = slots[slot].as_ref().is_some_and(|lane| {
         lane.session.dflash2_active() && lane.generation.limit - lane.generation.ids.len() >= 2
@@ -3276,7 +3309,7 @@ impl Drop for BatchPhaseCache {
 }
 
 pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
-    reclaim_telemetry::capture(|| run_batch(options, output))
+    run_observed(options, output, &mut ())
 }
 
 pub(crate) fn comparison_margins(
@@ -3292,7 +3325,11 @@ pub(crate) fn comparison_margins(
     Ok(observe)
 }
 
-fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
+pub(crate) fn run_observed(options: Options, output: &mut dyn Write, observer: &mut impl Observer) -> CliResult<()> {
+    reclaim_telemetry::capture(|| run_batch(options, output, observer))
+}
+
+fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer: &mut O) -> CliResult<()> {
     precision::candidate_plan_override()?;
     crate::quant_convert::set_quiet(options.quiet);
     let path = crate::model_path(options.model)?;
@@ -3305,12 +3342,28 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
         options.mtp_file.is_some(),
     )?;
     let token_sink = private_pipe::open("VESPERFORGE_BATCH_TOKEN_FD")?;
-    let mut input = Input::open(&options.requests, options.streams)?;
+    let mut input = if O::PROVIDES_INPUT {
+        None
+    } else {
+        Some(Input::open(&options.requests, options.streams)?)
+    };
     let gguf_config = gguf.as_ref().map(gguf::Checkpoint::config).transpose()?;
     let chat = match &gguf {
         Some(checkpoint) => Chat::from_gguf(&path, checkpoint)?,
         None => Chat::load(&path)?,
     };
+    if O::PROVIDES_INPUT {
+        let core = TextCore::load(&path, gguf_config.as_ref(), &chat, 0, options.stream, options.quiet);
+        let max_context = checkpoint_max_context(&path, gguf_config.as_ref());
+        let (lines, horizon) = observer.input(max_context, |prompt| {
+            let request: Request = serde_json::from_value(json!({"id":"probe", "prompt":prompt}))?;
+            render_request_prompt(&chat, &core, &request, &[]).map(|(ids, _)| ids)
+                .map_err(|(_, detail)| detail.into())
+        })?.ok_or("The batch observer provided no requests")?;
+        options.context_length = Some(horizon);
+        input = Some(Input::memory(lines));
+    }
+    let mut input = input.expect("batch request source");
     let swap_before = Memory::sample().system_swap_used_bytes;
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
@@ -3379,15 +3432,21 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
         }
         Ok(())
     };
-    let wired_budget = match options.wired_gib.filter(|_| !checkpoint.manages_wired_budget()) {
-        Some(gib) => Some(glm_wired::Budget::for_checkpoint(
+    let manual_wired = options.wired_gib.filter(|_| !checkpoint.manages_wired_budget());
+    if let Some(gib) = manual_wired {
+        observer.wired_candidate("explicit", &[gib]);
+    } else if let Some(rungs) = policy.wired_candidates_gib {
+        observer.wired_candidate("automatic", rungs);
+    }
+    let wired_budget = match manual_wired {
+        Some(gib) => glm_wired::Budget::for_checkpoint(
             gib,
             &path,
             policy.load,
             options.convert.target,
             options.streams,
             gguf.as_ref(),
-        )?),
+        ).map(Some),
         None => {
             glm_wired::Budget::default_for_checkpoint(
                 &path,
@@ -3397,18 +3456,33 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 options.streams,
                 gguf.as_ref(),
                 draft_setup.as_ref().map(|(manifest, quant, _)| (&manifest.config, *quant)),
-            )?
+            )
         }
-    };
+    }.inspect_err(|error| {
+        if error
+            .downcast_ref::<vesperforge::text::TextError>()
+            .is_some_and(|error| error.is_wired_admission())
+        {
+            observer.wired_rejected("pool_planning");
+        }
+    })?;
+    if wired_budget.is_none() && policy.wired_candidates_gib.is_some() {
+        observer.wired_rejected("limits_unavailable");
+    }
     let wired = wired_budget
         .map(|budget| {
             budget.enter_observed(|admission| {
+                observer.wired_admission(admission);
                 if !options.quiet {
                     eprintln!("glm_wired_limits {}", json!(admission));
                 }
             })
         })
-        .transpose()?;
+        .transpose()
+        .inspect_err(|_| observer.wired_rejected("pool_admission"))?;
+    if let Some(scope) = &wired {
+        observer.wired_applied(Some(scope.receipt()));
+    }
     let want_mtp = if options.no_mtp {
         Some(false)
     } else if options.mtp {
@@ -3416,10 +3490,20 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     } else {
         None
     };
+    if checkpoint.manages_wired_budget() || (checkpoint.deepseek41 && options.wired_gib.is_none()) {
+        observer.wired_candidate("model", &[]);
+    }
     if checkpoint.deepseek41 && options.wired_gib.is_none() {
-        load_policy::configure_deepseek41_wired_with_mtp(&path, options.streams, want_mtp)?;
+        load_policy::configure_deepseek41_wired_with_mtp(&path, options.streams, want_mtp)
+            .inspect_err(|error| {
+                if error.is_wired_admission() {
+                    observer.wired_rejected("pool_admission");
+                }
+            })?;
+        observer.wired_applied(None);
     }
     let load = policy.load;
+    observer.load_start();
     let mut model = load_policy::with_cli_mtp_override(want_mtp, || -> CliResult<_> {
         let model_limit = wired.as_ref().and_then(glm_wired::Scope::model_limit_bytes);
         let model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
@@ -3468,7 +3552,17 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
             load.load_batch_with_options(&path, options.streams, &options.convert, configure_cache)?
         };
         Ok(model)
+    }).inspect_err(|error| {
+        if error.downcast_ref::<vesperforge::text::TextError>()
+            .is_some_and(|error| error.is_wired_admission())
+        {
+            observer.wired_rejected("pool_admission");
+        }
     })?;
+    if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
+        observer.wired_applied(None);
+    }
+    observer.loaded(&model, load, flash_mtp);
     if model.is_flash_next() {
         model.enable_flash_batch_defaults()?;
     }
@@ -3495,6 +3589,7 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let observe_seeds = comparison.is_some()
         && std::env::var_os("VESPERFORGE_BATCH_COMPARE_SEEDS").is_some_and(|v| v == "1");
     let mut run = Run {
+        observer,
         observe_margins,
         observe_seeds,
         glm_terminal_requires_eos: model.is_glm(),
@@ -3521,7 +3616,7 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let mut pending = VecDeque::new();
     let batch_prefill = model.prefill_batch_enabled() && !observe_margins;
     let mut air_pairs = if batch_prefill
-        && matches!(input.source, InputSource::File(_))
+        && matches!(input.source, InputSource::File(_) | InputSource::Memory(_))
         && options.precision == PrecisionMode::Auto
         && options.draft_model.is_none()
         && snapshot_scope.is_none()
@@ -3632,6 +3727,7 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
                         }
                         run.next_admit_seq += 1;
                         run.sentinel.count_request();
+                        run.observer.admit(&lane.id, lane.plan);
                         slots[slot] = Some(lane);
                         live += 1;
                         run.stats.admissions[slot] += 1;
@@ -4059,7 +4155,7 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
         summary["ple_stream"] = json!(ple_stream);
     }
     // No session may outlive the model.
-    let output = run.into_output();
+    let (output, observer) = run.into_output();
     if let Some(scope) = wired {
         drop(slots);
         drop(model);
@@ -4068,9 +4164,11 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
             Ok(receipt) => summary["glm_wired"] = json!(receipt),
             Err(_) => summary["glm_wired_restore_failed"] = json!(true),
         }
+        observer.row(&summary);
         emit_row(output, &summary)?;
         restored?;
     } else {
+        observer.row(&summary);
         emit_row(output, &summary)?;
     }
     if failed != 0 || completed == 0 {
@@ -4083,6 +4181,27 @@ fn run_batch(options: Options, output: &mut dyn Write) -> CliResult<()> {
 #[allow(dead_code)]
 #[path = "../tests/support/bailing.rs"]
 mod bailing_fixture;
+
+fn literal_stop_reason(ignore_eos: bool, hit_literal_stop: bool) -> Option<&'static str> {
+    (!ignore_eos && hit_literal_stop).then_some("stop")
+}
+
+fn checkpoint_max_context(path: &Path, gguf_config: Option<&Value>) -> Option<usize> {
+    let from_json = |value: &Value| {
+        value
+            .get("max_position_embeddings")
+            .or_else(|| value.get("text_config").and_then(|text| text.get("max_position_embeddings")))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+    };
+    if let Some(config) = gguf_config {
+        return from_json(config);
+    }
+    let bytes = std::fs::read(path.join("config.json")).ok()?;
+    let config: Value = serde_json::from_slice(&bytes).ok()?;
+    from_json(&config)
+}
 
 #[cfg(test)]
 mod tests {
@@ -4153,6 +4272,7 @@ mod tests {
             let empty_mask = scenario == Scenario::EmptyMask;
             let mut output = Vec::new();
             let mut run = Run {
+                observer: &mut (),
                 chat: &chat,
                 core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
                 output: &mut output,
@@ -4317,6 +4437,7 @@ mod tests {
         let chat = Chat::load(fixture.root()).unwrap();
         let mut output = Vec::new();
         let mut run = Run {
+            observer: &mut (),
             chat: &chat,
             core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
             output: &mut output, comparison: None, token_sink: None,
@@ -4366,6 +4487,7 @@ mod tests {
         ] {
             let mut output = Vec::new();
             let mut run = Run {
+                observer: &mut (),
                 chat: &chat,
                 core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
                 output: &mut output, comparison: None, token_sink: None,
@@ -4423,6 +4545,7 @@ mod tests {
         let chat = Chat::load(fixture.root()).unwrap();
         let mut output = Vec::new();
         let mut run = Run {
+            observer: &mut (),
             chat: &chat,
             core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
             output: &mut output, comparison: None, token_sink: None,
@@ -4937,6 +5060,24 @@ mod tests {
         assert_eq!(lane.accept(2, &[2], None), None);
         assert_eq!(lane.accept(77, &[2], None), Some("stop"));
         assert_eq!(lane.ids, [5, 2]);
+    }
+
+    #[test]
+    fn bailing_literal_stop_respects_ignore_eos() {
+        let ids = ControlIds::resolve(DialectKind::Bailing, |_| None, &[2]).unwrap();
+        let mut parser = StreamParser::new(ParserConfig {
+            dialect: Dialect::new(DialectKind::Bailing, ids).unwrap(),
+            tools: vec![],
+            starts_in_reasoning: false,
+            reasoning_prefix: vec![],
+            parallel_tool_calls: false,
+            tools_enabled: false,
+            call_id_prefix: "call".into(),
+        });
+        parser.push(1, b"hello<|role_end|>");
+        assert!(parser.hit_literal_stop());
+        assert_eq!(literal_stop_reason(false, parser.hit_literal_stop()), Some("stop"));
+        assert_eq!(literal_stop_reason(true, parser.hit_literal_stop()), None);
     }
 
     #[test]

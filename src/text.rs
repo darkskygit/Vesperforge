@@ -462,6 +462,7 @@ pub struct TextError {
     kind: TextErrorKind,
     message: String,
     interrupted: bool,
+    wired_admission: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -495,15 +496,24 @@ impl TextError {
     }
 
     pub(crate) fn snapshot_fault(message: String) -> Self {
-        Self { kind: TextErrorKind::SnapshotFault, message, interrupted: false }
+        Self { kind: TextErrorKind::SnapshotFault, message, interrupted: false, wired_admission: false }
     }
 
     pub(crate) fn other(message: String) -> Self {
-        Self { kind: TextErrorKind::Other, message, interrupted: false }
+        Self { kind: TextErrorKind::Other, message, interrupted: false, wired_admission: false }
+    }
+
+    /// A wired-pool policy or exchange rejected the checkpoint.
+    pub fn is_wired_admission(&self) -> bool {
+        self.wired_admission
+    }
+
+    pub fn wired_admission(message: String) -> Self {
+        Self { kind: TextErrorKind::Other, message, interrupted: false, wired_admission: true }
     }
 
     pub(crate) fn context_limit(message: String) -> Self {
-        Self { kind: TextErrorKind::ContextLimit, message, interrupted: false }
+        Self { kind: TextErrorKind::ContextLimit, message, interrupted: false, wired_admission: false }
     }
 
     pub(crate) fn interrupted() -> Self {
@@ -511,6 +521,7 @@ impl TextError {
             kind: TextErrorKind::Other,
             message: crate::signal::Interrupted.to_string(),
             interrupted: true,
+            wired_admission: false,
         }
     }
 }
@@ -3471,6 +3482,39 @@ impl TextModel {
     /// that stream from disk at load time.
     pub fn resident_weight_bytes(&self) -> u64 {
         self.loaded_weight_bytes.saturating_sub(self.streamed_table_bytes)
+    }
+
+    /// Visit named arrays in the engine weight map without evaluating or reading their values.
+    /// Specialized models without a weight map return false. Aliases may share storage.
+    pub fn visit_weight_layout(
+        &self,
+        mut visit: impl FnMut(&str, &str, &[i32], u64, i32, i32),
+    ) -> bool {
+        unsafe extern "C" fn callback<F: FnMut(&str, &str, &[i32], u64, i32, i32)>(
+            state: *mut c_void, name: *const c_char, encoding: *const c_char,
+            dims: *const i32, rank: usize, bytes: u64, group: i32, bits: i32,
+        ) {
+            // The synchronous visitor borrows NUL-terminated strings and shape storage.
+            unsafe {
+                let f = &mut *state.cast::<F>();
+                let name = std::ffi::CStr::from_ptr(name);
+                let encoding = std::ffi::CStr::from_ptr(encoding);
+                let shape = if rank == 0 { &[] } else { std::slice::from_raw_parts(dims, rank) };
+                if let (Ok(name), Ok(encoding)) = (name.to_str(), encoding.to_str()) {
+                    f(name, encoding, shape, bytes, group, bits);
+                }
+            }
+        }
+        fn call<F: FnMut(&str, &str, &[i32], u64, i32, i32)>(
+            model: &TextModel, visit: &mut F,
+        ) -> bool {
+            unsafe {
+                vf_text_visit_weight_layout(
+                    model.native.as_ptr(), (visit as *mut F).cast(), callback::<F>,
+                )
+            }
+        }
+        call(self, &mut visit)
     }
 
     /// Checkpoint bytes omitted because the tables stream from the first forward call.
@@ -7978,6 +8022,13 @@ unsafe extern "C" {
     fn vf_text_shard_load_free(handle: *mut c_void);
     fn vf_text_model_clear_weights(model: *mut c_void);
     fn vf_text_model_check(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_visit_weight_layout(
+        handle: *const c_void,
+        state: *mut c_void,
+        callback: unsafe extern "C" fn(
+            *mut c_void, *const c_char, *const c_char, *const i32, usize, u64, i32, i32,
+        ),
+    ) -> bool;
     fn vf_text_model_weight_bytes(model: *const c_void) -> u64;
     fn vf_text_session_new(
         model: *const c_void,

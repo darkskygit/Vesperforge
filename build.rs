@@ -83,6 +83,7 @@ fn main() {
         ("vesperforge", "_vf_gguf_load_tensor"),
         ("vesperforge", "_vf_probe_device"),
         ("vesperforge", "_vf_probe_run"),
+        ("vesperforge", "_vf_text_visit_weight_layout"),
         ("vesperforge-check", "_vf_vision_encode"),
         ("vesperforge-lossy-gate", "_vf_text_session_set_preserve_dflash_on_savepoint"),
         ("vesperforge-lossy-gate", "_vf_text_session_qwen27_dflash2_dual_block"),

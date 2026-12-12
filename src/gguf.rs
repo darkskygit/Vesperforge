@@ -1207,6 +1207,42 @@ impl Checkpoint {
         })
     }
 
+    /// Visit the source tensor header entries without reading weight payloads.
+    pub fn visit_tensor_encodings(&self, mut visit: impl FnMut(&str, &[i32], &'static str, u64)) {
+        for tensor in self.shards.iter().flat_map(|shard| &shard.tensors) {
+            visit(&tensor.name, &tensor.dims, tensor.encoding.name(), tensor.bytes);
+        }
+    }
+
+    /// On-disk bytes of the opened source shards.
+    pub fn source_file_bytes(&self) -> Result<u64, TextError> {
+        self.file_bytes()
+    }
+
+    /// Visit the import layout before joined projections and streamed tables are installed.
+    pub fn visit_import_encodings(
+        &self,
+        mtp: bool,
+        mut visit: impl FnMut(&str, &'static str, String, u64),
+    ) -> Result<(), TextError> {
+        let layers = self.trunk_layers()?;
+        for tensor in self.shards.iter().flat_map(|shard| &shard.tensors) {
+            for spec in self.import_specs(tensor, layers, mtp)? {
+                let (elements, kind) = spec.repacked_layout(tensor.encoding);
+                let encoding = match kind {
+                    RepackedKind::Iq4Nl => "IQ4_NL".to_owned(),
+                    RepackedKind::Mxfp4 => "MXFP4".to_owned(),
+                    RepackedKind::Dense { .. } if tensor.encoding == Encoding::I32 => "I32".to_owned(),
+                    RepackedKind::Dense { elem_bytes: 4 } => "F32".to_owned(),
+                    RepackedKind::Dense { .. } => "BF16".to_owned(),
+                    RepackedKind::Affine { group, bits } => format!("affine-g{group}-b{bits}"),
+                };
+                visit(&spec.name, tensor.encoding.name(), encoding, repacked_bytes(kind, elements));
+            }
+        }
+        Ok(())
+    }
+
     /// Estimate the bytes occupied by the checkpoint after repacking.
     pub fn resident_bytes(&self) -> u64 {
         self.shards

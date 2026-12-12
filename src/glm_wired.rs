@@ -21,17 +21,19 @@ impl<'a> Budget<'a> {
     ) -> CliResult<Self> {
         let requested = budget_gib
             .checked_mul(GIB)
-            .ok_or("The wired budget is too large")?;
+            .ok_or_else(|| {
+                vesperforge::text::TextError::wired_admission("The wired budget is too large".into())
+            })?;
         let limits = vesperforge::bench_memory::wired_limits();
         let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
         let checkpoint = load_policy::planned_resident_weight_bytes_with_gguf(
             path, load, target, streams, limits, host, requested, gguf,
         )?;
         if requested < checkpoint {
-            return Err(format!(
+            return Err(vesperforge::text::TextError::wired_admission(format!(
                 "The wired budget must cover {:.2} GiB of resident checkpoint weights",
                 gib(checkpoint),
-            )
+            ))
             .into());
         }
         Ok(Self::Explicit { requested, checkpoint })
@@ -314,6 +316,10 @@ pub struct Scope {
 }
 
 impl Scope {
+    pub(crate) fn receipt(&self) -> Receipt {
+        self.receipt
+    }
+
     pub fn model_limit_bytes(&self) -> Option<u64> {
         self.receipt.model_limit_bytes
     }

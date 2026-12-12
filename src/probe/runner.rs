@@ -269,7 +269,7 @@ pub struct Runner {
     pub cleared_environment: Vec<String>,
 }
 
-fn worker_command(args: &[String], cleared: &[String]) -> std::io::Result<Command> {
+pub(super) fn worker_command(args: &[String], cleared: &[String]) -> std::io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("probe").args(args);
     for name in cleared {

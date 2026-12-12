@@ -1,10 +1,11 @@
-//! `vesperforge probe`: kernel and hardware measurements without model weights.
+//! `vesperforge probe`: kernel, hardware and fixed model measurements.
 //!
 //! The command runs a fixed list of cases in worker processes, checks each result against a
 //! reference before it times it, and writes one JSON document (`docs/probe.md`).
 
 mod catalog;
 mod host;
+mod model;
 mod report;
 mod runner;
 
@@ -22,6 +23,7 @@ use runner::{Outcome, Runner, Status};
 
 const HELP: &str = "Usage: vesperforge probe [--out PATH]
        vesperforge probe --list
+       vesperforge probe --model PATH [--out PATH]
        vesperforge probe --only ID [--only ID ...] [--out PATH]
        vesperforge probe compare RESULT.json RESULT.json [...] [--out PATH]
 
@@ -30,6 +32,7 @@ synthetic data, and writes one JSON result. Every case checks its output against
 reference before it is timed. The run stops a case that makes the host swap.
 
 Options:
+      --model PATH Measure a local model through the single-stream CLI batch path
       --out PATH   Write the result (or the comparison) to PATH
       --list       List the case ids with an estimated time and exit
       --only ID    Run only this case id, or every id that starts with ID when ID
@@ -45,6 +48,8 @@ enum Command {
         out: Option<PathBuf>,
     },
     List,
+    Model { path: PathBuf, out: Option<PathBuf> },
+    WorkerModel(PathBuf),
     Compare {
         inputs: Vec<PathBuf>,
         out: Option<PathBuf>,
@@ -63,6 +68,9 @@ fn parse(args: Vec<OsString>) -> Result<Command, String> {
         })
         .collect::<Result<_, _>>()?;
     match args.first().map(String::as_str) {
+        Some("--worker-model") if args.len() == 2 => {
+            return Ok(Command::WorkerModel(PathBuf::from(&args[1])));
+        }
         Some("--worker-device") => return Ok(Command::WorkerDevice),
         Some("--worker") => return Ok(Command::Worker(args[1..].to_vec())),
         Some("compare") => {
@@ -89,12 +97,20 @@ fn parse(args: Vec<OsString>) -> Result<Command, String> {
     let mut only = Vec::new();
     let mut out = None;
     let mut list = false;
+    let mut model = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--only" => only.push(rest.next().ok_or("--only needs a case id")?.clone()),
             "--out" => out = Some(PathBuf::from(rest.next().ok_or("--out needs a path")?)),
             "--list" => list = true,
+            "--model" => {
+                if model.is_some() {
+                    return Err("--model accepts one path".into());
+                }
+                let path = rest.next().filter(|path| !path.starts_with("--")).ok_or("--model needs a path")?;
+                model = Some(PathBuf::from(path));
+            }
             "-h" | "--help" => return Ok(Command::Help),
             other => {
                 return Err(format!(
@@ -104,11 +120,17 @@ fn parse(args: Vec<OsString>) -> Result<Command, String> {
         }
     }
     if list {
-        return if only.is_empty() && out.is_none() {
+        return if only.is_empty() && out.is_none() && model.is_none() {
             Ok(Command::List)
         } else {
             Err("--list takes no other options".into())
         };
+    }
+    if let Some(path) = model {
+        if !only.is_empty() {
+            return Err("--model cannot be combined with --only".into());
+        }
+        return Ok(Command::Model { path, out });
     }
     Ok(Command::Run { only, out })
 }
@@ -434,6 +456,8 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
         }
         Command::Compare { inputs, out } => compare(&inputs, out).map(|()| true),
         Command::Run { only, out } => run(&only, out),
+        Command::Model { path, out } => model::run(path, out),
+        Command::WorkerModel(path) => return model::worker(path),
         Command::WorkerDevice => return ExitCode::from(runner::worker_device().clamp(0, 255) as u8),
         Command::Worker(args) => {
             return ExitCode::from(
@@ -461,8 +485,23 @@ mod tests {
 
     #[test]
     fn unknown_arguments_are_rejected() {
-        let error = parse(args(&["--model", "x"])).err().unwrap();
-        assert!(error.contains("unknown argument --model"), "{error}");
+        let error = parse(args(&["--draft-model", "x"])).err().unwrap();
+        assert!(error.contains("unknown argument --draft-model"), "{error}");
+    }
+
+    #[test]
+    fn model_probe_accepts_one_path_and_output() {
+        assert!(matches!(
+            parse(args(&["--model", "local", "--out", "result.json"])),
+            Ok(Command::Model { path, out: Some(out) })
+                if path == Path::new("local") && out == Path::new("result.json")
+        ));
+        for flags in [
+            &["--model"][..], &["--model", "x", "--model", "y"],
+            &["--model", "x", "--list"], &["--model", "x", "--only", "test"],
+        ] {
+            assert!(parse(args(flags)).is_err());
+        }
     }
 
     #[test]

@@ -1,21 +1,25 @@
-# Kernel probe
+# Kernel and model probe
 
 `vesperforge probe` measures the memory system, the stock MLX operators and the
-engine's own Metal kernels on the Mac it runs on. It needs no model, no network,
-no compiler and no source tree. It ships in the release archive and in the
-Homebrew package.
+engine's own Metal kernels on the Mac it runs on. With `--model PATH`, it
+measures one local checkpoint through the single-stream CLI batch path. The
+kernel probe needs no model, no network, no compiler and no source tree. Both
+modes ship in the release archive and in the Homebrew package.
 
 ```sh
-vesperforge probe                       # run every case and write one JSON result
+vesperforge probe                       # run every kernel case and write one JSON result
+vesperforge probe --model /path/to/ckpt # measure one local model and write one JSON result
 vesperforge probe --list                # case ids with an estimated time
 vesperforge probe --only ID [--only ID] # rerun single cases (an id, or a prefix ending in '.')
 vesperforge probe compare A.json B.json # Markdown table of changes relative to A.json
 ```
 
-The run prints a summary and the path of the result,
+The kernel run prints a summary and the path of the result,
 `vesperforge-probe-<chip>-<UTC time>.json` in the current directory unless
-`--out` names another path. It exits with status 1 when a case failed or the
-memory guard stopped a group.
+`--out` names another path. The model run writes
+`vesperforge-probe-model-<chip>-<UTC time>.json` unless `--out` names another
+path. Either mode exits with status 1 when a run fails or the memory guard stops
+it.
 
 ## What runs
 
@@ -125,7 +129,7 @@ that did not pass has a reason from a fixed list.
 | --- | --- |
 | `schema` | `vesperforge.measure/1` |
 | `protocol` | `p1`. A new timing method or field meaning takes a new version |
-| `scope` | `kernels-only`: synthetic kernels without a model |
+| `scope` | `kernels-only` for synthetic kernels without a model, or `cli-batch-w1-greedy-auto` for `--model` |
 | `tool` | `version`, `commit` (release builds) and `mlx_version` |
 | `host` | `chip`, `model_id`, `cpu_cores`, `performance_cores`, `efficiency_cores`, `gpu_name`, `gpu_cores`, `gpu_architecture`, `nax`, `virtual_gpu`, `virtual_machine`, `ram_bytes`, `metal_limit_bytes`, `metal_max_buffer_bytes`, `os` |
 | `guard` | `sampling_failed`, `swap_start_bytes`, `swap_end_bytes`, `swap_peak_increase_bytes`, `swapout_pages_delta`, `compressed_pages_start`, `compressed_pages_end`, `peak_phys_bytes`, `mlx_peak_bytes` and `aborts` (`kind`, `reason`). Counters that could not be read are left out and `sampling_failed` is true |
@@ -175,3 +179,68 @@ allows. Ask for them by name when a report needs them.
 | Mixed-precision and shared-expert decode at checkpoint shapes | the layout comes from the checkpoint's quantization config |
 | Cross-row QSA block reuse and staging ablations | change kernel sources and produce invalid outputs on purpose |
 | Forced non-NAX routes of MLX operators on NAX GPUs | MLX picks NAX internally, and the probe does not change MLX settings |
+
+## Model probe
+
+`vesperforge probe --model PATH [--out PATH]` measures one local checkpoint and
+writes a single `vesperforge.measure/1` JSON report with `scope` set to
+`cli-batch-w1-greedy-auto`. The report describes only the single-stream greedy
+CLI batch path with `auto` precision and the checkpoint's default speculative
+head. Single-prompt runs and `vesperforge-serve` can pick different speculative
+heads, caches or wired pool policies, so this report does not speak for them.
+
+The model probe reuses the batch scheduler with a read-only observer at batch
+boundaries and never modifies native forward, submission or synchronization
+code. It takes no extra tuning flags, runs in a guarded worker process with
+`VESPERFORGE_*` and `MLX_*` variables cleared, and stops the worker if swap
+grows or memory pressure turns critical.
+
+### Model protocol
+
+The protocol `p1` runs one fixed case `p1.8k`:
+
+- Input: bundled public-domain prose excerpts (Chinese, English, French and
+  German) followed by repository Rust source code, formatted through the
+  checkpoint's chat template and truncated only in the code excerpt to fit at
+  most 8,192 tokens.
+- Output: 128 tokens with greedy decoding and `ignore_eos`.
+- Repeats: one first-after-load request (`first_after_load: true`, excluded
+  from hot summary statistics) followed by 3 hot repeats. Page cache warmth at
+  start is reported as `unknown`.
+- Speculative decoding: uses the batch path's default head and records raw
+  counters without running a disabled control pass. External draft models are
+  not tested (`model.external_draft` is `not_tested`).
+
+Timing definitions match `tools/vf_bench/measure.py`:
+
+- `ttft_ns`: `first_token - admit`
+- `prefill_tok_per_s`: `input_tokens / ttft_ns`
+- `decode_tok_per_s`: `(output_tokens - 1) / (last_token - first_token)`
+- `e2e_ns`: `last_token - admit`
+- `prefill_chunks[]`: per-chunk token count and host wall time. Co-launched
+  chunks share one host wall duration and are not additive.
+
+### Model report fields
+
+The top-level document shares `schema`, `protocol`, `scope`, `tool`, `host`,
+`guard` and `summary` with the kernel probe and adds:
+
+| Field | Meaning |
+| --- | --- |
+| `model` | `family`, `format`, `config_sha256`, `tokenizer_sha256`, `source_fingerprint`, `effective_layout_fingerprint`, `conversion_cache`, `resident_bytes`, `streamed_at_load_bytes`, `speculative_head` (`kind`, `available`, `selected_by_policy`, `loaded`, `executed`) and `external_draft` (`not_tested`) |
+| `run` | `status`, `reason`, `load_ns`, `batch_wall_ns`, `process_wall_ns`, `cleared_environment_count`, `protocol_input` (`corpus_sha256`, `target_input_tokens`, `output_tokens`, `hot_samples`, `page_cache_at_start`) and `wired` |
+| `run.wired` | Wired pool decision state (`no_candidate`, `rejected`, `applied` or `undetermined`), `policy_source`, `ladder_gib`, `admission`, `applied`, `reason` and `restore` (`ok` or `failed`) |
+| `totals` | Batch scheduler run totals (`completed`, `failed`, `decode_steps`, `decode_seconds`, `max_active_sessions`, `timed_decode_steps`, `timed_native_tg_active`, `cohort_prefill_steps`, `cohort_prefill_seconds`) |
+| `routes` | Run-level kernel and route counters (`scope: "run"`, `counts`) |
+| `speculative` | Run-level speculative counters (`mtp`, `flash_mtp`, `dspark`, `deepseek_copy`) |
+| `weights` | File encodings (`source`), `disk_bytes`, `logical_source_bytes`, GGUF `import_layout` or SafeTensors `declared_quantization`, and `resident` (`bytes`, `method`, `streamed_at_load_bytes`, `layout`). `resident.layout` sums named arrays without storage deduplication, so aliases may share memory |
+| `cases[]` | Per-request records for `p1.8k` with `first_after_load`, `repeat`, token counts, token-id SHA-256 digests, raw `timestamps_ns`, `derived` metrics, `prefill_chunks`, `plan_bits`, `sentinel_fallback`, per-request `routes` diffs and `speculative` counts |
+| `summary` | Hot-sample `samples`, `median`, `mad`, `range` and `unstable` for `ttft_ns`, `prefill_tok_per_s`, `decode_tok_per_s`, `e2e_ns` and `decode_active_ns` under `p1.8k` |
+
+When a model run fails, `run.reason` holds one fixed reason code: `checkpoint`,
+`protocol_input`, `context_limit`, `load_failed`, `wired_rejected`,
+`batch_failed`, `incomplete`, `interrupted`, `worker_start`, `worker_exit`,
+`swap_growth`, `memory_pressure`, `timeout` or `guard_unavailable`.
+
+`vesperforge probe compare` currently compares kernel probe (`kernels`) reports
+only.

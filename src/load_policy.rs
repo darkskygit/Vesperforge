@@ -940,7 +940,7 @@ pub(crate) fn configure_deepseek41_wired_manifest(
     streams: usize,
     allow_drop_mtp: bool,
 ) -> Result<(), TextError> {
-    let unavailable = || TextError::other("DeepSeek checkpoint exceeds available unified memory".into());
+    let unavailable = || TextError::wired_admission("DeepSeek checkpoint exceeds available unified memory".into());
     let mut limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let static_cap = static_wired_cap(limits);
     let full_floor = deepseek41_wired_floor(manifest, streams);
@@ -984,12 +984,13 @@ pub(crate) fn configure_deepseek41_wired_manifest(
             limits = updated;
         }
     }
-    let bytes = plan_deepseek41_wired(manifest, limits, streams, allow_drop_mtp)?;
+    let bytes = plan_deepseek41_wired(manifest, limits, streams, allow_drop_mtp)
+        .map_err(|error| TextError::wired_admission(error.to_string()))?;
     let mut previous = 0;
     if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
         Ok(())
     } else {
-        Err(TextError::other("MLX rejected the DeepSeek wired limit".into()))
+        Err(TextError::wired_admission("MLX rejected the DeepSeek wired limit".into()))
     }
 }
 
@@ -1083,12 +1084,13 @@ pub fn plan_ernie55_wired(
 pub(crate) fn configure_ernie55_wired(
     with_dspark: bool, requested: usize, streams: usize, cap: Option<u64>,
 ) -> Result<Ernie55Wired, TextError> {
-    let unavailable = || TextError::other("ERNIE 5.5 checkpoint exceeds available unified memory".into());
+    let unavailable = || TextError::wired_admission("ERNIE 5.5 checkpoint exceeds available unified memory".into());
     let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
-    let wired = plan_ernie55_wired(with_dspark, requested, streams, limits, cap)?;
+    let wired = plan_ernie55_wired(with_dspark, requested, streams, limits, cap)
+        .map_err(|error| TextError::wired_admission(error.to_string()))?;
     let mut previous = 0;
     if !unsafe { vf_text_wired_exchange(wired, &mut previous) } {
-        return Err(TextError::other("MLX rejected the ERNIE 5.5 wired limit".into()));
+        return Err(TextError::wired_admission("MLX rejected the ERNIE 5.5 wired limit".into()));
     }
     Ok(Ernie55Wired(Some(previous)))
 }
@@ -1172,9 +1174,10 @@ pub fn plan_inkling2_wired(
 pub fn configure_inkling2_wired(
     manifest: &Inkling2Manifest, streams: usize, mtp: bool, requested: usize, cap: Option<u64>,
 ) -> Result<Inkling2MemoryBudget, TextError> {
-    let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
+    let unavailable = || TextError::wired_admission("Inkling 2 checkpoint exceeds available unified memory".into());
     let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
-    let (wired, budget) = plan_inkling2_wired(manifest, limits, streams, mtp, requested, cap)?;
+    let (wired, budget) = plan_inkling2_wired(manifest, limits, streams, mtp, requested, cap)
+        .map_err(|error| TextError::wired_admission(error.to_string()))?;
     #[cfg(not(test))]
     if mtp && !budget.with_mtp && !crate::quant_convert::is_quiet() {
         let reason = inkling2_scratch(manifest, streams, true)
@@ -1185,7 +1188,7 @@ pub fn configure_inkling2_wired(
     }
     let mut previous = 0;
     if !unsafe { vf_text_wired_exchange(wired, &mut previous) } {
-        return Err(TextError::other("MLX rejected the Inkling 2 wired limit".into()));
+        return Err(TextError::wired_admission("MLX rejected the Inkling 2 wired limit".into()));
     }
     Ok(budget)
 }
@@ -1262,7 +1265,7 @@ pub fn configure_bailing_wired(
 pub(crate) fn configure_bailing_wired_bytes(
     manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
 ) -> Result<u64, TextError> {
-    let unavailable = || TextError::other("Bailing checkpoint exceeds available unified memory".into());
+    let unavailable = || TextError::wired_admission("Bailing checkpoint exceeds available unified memory".into());
     let mut limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
     let resident = manifest.resident_bytes();
@@ -1305,7 +1308,7 @@ pub(crate) fn configure_bailing_wired_bytes(
     if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
         Ok(bytes)
     } else {
-        Err(TextError::other("MLX rejected the Bailing wired limit".into()))
+        Err(TextError::wired_admission("MLX rejected the Bailing wired limit".into()))
     }
 }
 
@@ -1626,7 +1629,7 @@ fn default_wired_admission_error(
     let available = rung.unwrap_or(0).max(ceiling.min(reclaimable));
     let short = floor.saturating_sub(available);
     let pressure = limits[2];
-    TextError::other(format!(
+    TextError::wired_admission(format!(
         "Automatic wired admission needs {:.2} GiB of resident weights. Only {:.2} GiB is admissible after the reserve and wired limits (short by {:.2} GiB, memory pressure {pressure})",
         floor as f64 / GIB as f64, available as f64 / GIB as f64, short as f64 / GIB as f64,
     ))
@@ -1638,7 +1641,8 @@ unsafe extern "C" {
     fn vf_bench_exchange_cache_limit(bytes: u64, previous: *mut u64) -> bool;
 }
 
-pub(crate) fn current_wired_limit() -> u64 {
+/// The last wired pool successfully installed by the text engine in this process.
+pub fn current_wired_limit() -> u64 {
     unsafe { vf_text_wired_limit() }
 }
 

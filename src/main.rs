@@ -34,7 +34,7 @@ const MAX_STOP_SEQUENCES: usize = 4;
 const MAX_STOP_BYTES: usize = 4096;
 const HELP: &str = "Usage: vesperforge (--prompt TEXT | --prompt-file PATH) [OPTIONS]
        vesperforge --requests PATH [--streams 1|2|4] [OPTIONS]
-       vesperforge probe [--help]   Measure this Mac's kernels without a model
+       vesperforge probe [--help]   Measure this Mac's kernels or a local model
 
 Options:
   -p, --prompt TEXT      User message (reads stdin automatically when piped)
