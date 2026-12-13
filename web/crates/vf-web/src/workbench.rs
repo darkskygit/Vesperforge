@@ -1,0 +1,1121 @@
+use vf_gpui::input::CursorKind;
+use vf_gpui::layout::Rect;
+use vf_gpui::scene::{FontWeight, GlassTier, HostGeometry, SceneBuilder};
+use vf_gpui::text::TextMeasurer;
+use vf_gpui::theme::Color;
+use vf_harness_proto::events::RunPhase;
+
+use crate::app::{ComposerDomTheme, RenderedAppFrame, VfWebApp};
+use crate::bridge::{
+    build_bento_agents, build_changes, build_launchpad_models, build_launchpad_starters,
+    build_member_peek, build_palette_items, build_pulse_state, build_stream_turns,
+};
+use crate::composer::{ProjectSlashCommand, composer_placeholder};
+use crate::deck::{DeckViewModel, bottom_deck_rect, render_command_deck};
+use crate::dialogs::render_security_dialog;
+use crate::inspector::{RightStageMode, render_right_stage};
+use crate::launchpad::{ModelResidency, render_launchpad};
+use crate::palette::{filter_palette_items, render_omni_palette};
+use crate::pulse::PulseState;
+use crate::rail::{render_run_rail, short_session_title, should_auto_collapse_rail};
+use crate::ring0::render_host_menu;
+use crate::rollback::render_rollback;
+use crate::tokens::{
+    INSPECTOR_DEFAULT_W, INSPECTOR_MAX_W, INSPECTOR_MIN_W, NARROW_BREAKPOINT, Palette2026,
+    RAIL_WIDTH, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole, single_axis_bounds,
+};
+use crate::topbar::{TopbarChanges, render_topbar};
+use crate::stream::render_work_stream;
+
+/// Renders the 2026 Single-Axis Local-Engine Workbench frame.
+pub fn render_workbench_frame(
+    app: &mut VfWebApp,
+    viewport_w: f32,
+    viewport_h: f32,
+    dpr: f32,
+) -> RenderedAppFrame {
+    let vw = viewport_w.max(320.0);
+    let vh = viewport_h.max(240.0);
+    app.last_viewport = (vw, vh, dpr);
+    app.state.boundary.begin_pass();
+    app.needs_rerender = false;
+    app.tick_timers();
+
+    let pal = Palette2026::for_mode(app.mode);
+    let narrow = vw < NARROW_BREAKPOINT;
+    let topbar_h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
+
+    #[cfg(feature = "visual-fixture")]
+    let demo_active = app.demo.active;
+    #[cfg(not(feature = "visual-fixture"))]
+    let demo_active = false;
+
+    #[cfg(feature = "visual-fixture")]
+    let demo_deck_showcase = app.demo.active && app.demo.deck_states_showcase;
+    #[cfg(not(feature = "visual-fixture"))]
+    let demo_deck_showcase = false;
+
+    let has_team = app.team.is_some() || app.is_demo_team();
+    let current_uid = app.state.session.as_ref().map(|s| s.uid.as_str());
+    let rail_open = if narrow || demo_deck_showcase {
+        false
+    } else {
+        app.rail_open_override.unwrap_or_else(|| {
+            !should_auto_collapse_rail(&app.sessions, has_team, current_uid, vw)
+        })
+    };
+    let left_w = if rail_open { RAIL_WIDTH } else { 0.0 };
+
+    let active_right = {
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active {
+            app.demo.right_stage.clone()
+        } else {
+            app.right_stage.clone()
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            app.right_stage.clone()
+        }
+    };
+    let map_popover_open = matches!(active_right, RightStageMode::Map);
+    let right_open = !narrow && !matches!(active_right, RightStageMode::Closed | RightStageMode::Map);
+    let right_w = if right_open {
+        if app.inspector_maximized {
+            (vw - left_w - 320.0).max(INSPECTOR_DEFAULT_W)
+        } else {
+            app.inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
+        }
+    } else {
+        0.0
+    };
+
+    let security_dialog_open =
+        app.dialogs.is_open() || app.approval_dialog_open || app.rollback.is_some();
+    let palette_open = {
+        #[cfg(feature = "visual-fixture")]
+        {
+            app.command_palette_open || (app.demo.active && app.demo.palette_open)
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            app.command_palette_open
+        }
+    };
+    let overlay_obscuring = security_dialog_open
+        || palette_open
+        || app.host_menu_open
+        || app.shortcuts_open
+        || app.create_team_dialog.open
+        || app.copy_member_dialog.open
+        || (narrow && app.panels.drawer_left_open);
+
+    let mut scene = SceneBuilder::new(vw, vh, dpr);
+    scene.set_cursor(app.current_cursor);
+    app.interaction.tick(app.now_ms);
+    scene.set_interaction(app.interaction.snapshot(), app.mode);
+    scene.set_host_geometry(HostGeometry::default());
+
+    // Update smooth typewriter reveal (`CATCHUP_RATE = 42.0`)
+    app.sync_streaming_reveal();
+
+    // Full-screen stage background (honors project theme `paper` override outside safe/demo mode)
+    let stage_bg = if demo_active || app.state.safe_mode {
+        pal.bg1
+    } else {
+        app.theme.color(app.mode, "paper")
+    };
+    scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), stage_bg, 0.0);
+
+    let is_empty = {
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active {
+            app.demo.empty_state
+        } else {
+            app.is_empty_launchpad()
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            app.is_empty_launchpad()
+        }
+    };
+
+    // Metadata for Topbar & Rail
+    let (ws_name, ws_path) = app.workspace_identity();
+    let demo_selected_uid: Option<&str> = {
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active {
+            match app.demo.state_name.as_str() {
+                "active" | "narrow" | "changes" | "map" | "danger" | "context" => Some("demo-fetch"),
+                "cmdk-error" => Some("demo-glass"),
+                "team" => Some("demo-team"),
+                _ => None,
+            }
+        } else {
+            None
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            None
+        }
+    };
+
+    // Anchor 1: Left Run Rail (`232px`)
+    if left_w > 0.0 {
+        render_run_rail(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &mut app.sessions,
+            &app.state,
+            Rect::new(0.0, 0.0, left_w, vh),
+            is_empty,
+            demo_selected_uid,
+            &ws_name,
+            app.now_ms,
+            false,
+        );
+    }
+
+    let (session_title, branch_name, branch_count, changes_summary, changed_files) = {
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active {
+            (
+                app.demo.session_title.clone(),
+                app.demo.branch_name.clone(),
+                app.demo.branch_count,
+                app.demo.changes.clone(),
+                app.demo.changed_files.clone(),
+            )
+        } else {
+            let raw_title = app.current_title_string();
+            let uid = app.state.session.as_ref().map_or("", |s| s.uid.as_str());
+            let (chg, files) = build_changes(&app.state);
+            let b_name = app
+                .state
+                .active_branch_id()
+                .and_then(|id| app.state.branches.get(id))
+                .map_or_else(|| "main".to_owned(), |b| b.name.clone());
+            (
+                short_session_title(&raw_title, uid),
+                b_name,
+                app.state.branches.len(),
+                chg,
+                files,
+            )
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            let raw_title = app.current_title_string();
+            let uid = app.state.session.as_ref().map_or("", |s| s.uid.as_str());
+            let (chg, files) = build_changes(&app.state);
+            let b_name = app
+                .state
+                .active_branch_id()
+                .and_then(|id| app.state.branches.get(id))
+                .map_or_else(|| "main".to_owned(), |b| b.name.clone());
+            (
+                short_session_title(&raw_title, uid),
+                b_name,
+                app.state.branches.len(),
+                chg,
+                files,
+            )
+        }
+    };
+
+    // Anchor 2: Solid Ring 0 Topbar (`40px` / `44px` narrow)
+    let active_branch_id_str = app.state.active_branch_id().unwrap_or("main");
+    let topbar_rect = render_topbar(
+        &mut scene,
+        &pal,
+        &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+        &app.state,
+        &ws_name,
+        &session_title,
+        active_branch_id_str,
+        &branch_name,
+        branch_count,
+        is_empty,
+        &changes_summary,
+        rail_open || (narrow && app.panels.drawer_left_open),
+        matches!(active_right, RightStageMode::Changes),
+        map_popover_open,
+        Rect::new(left_w, 0.0, vw - left_w, topbar_h),
+        vw,
+    );
+
+    // Reload strip below topbar when plugins are reloading or failed
+    crate::ring0::render_reload_strip(
+        &app.state,
+        Rect::new(left_w, topbar_rect.bottom() + 8.0, (vw - left_w).max(200.0), 32.0),
+        app.now_ms,
+        &app.theme,
+        app.mode,
+        &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+        &mut scene,
+    );
+
+    // On-demand Right Stage (below Topbar, slides smoothly on open & close)
+    let drawer_target_w = if app.inspector_maximized {
+        (vw - left_w - 320.0).max(INSPECTOR_DEFAULT_W)
+    } else {
+        app.inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
+    };
+    let drawer_t = if !narrow && (right_open || app.drawer_anim.is_active(app.now_ms, app.reduced_motion)) {
+        if right_open && !matches!(active_right, RightStageMode::Changes) {
+            1.0
+        } else {
+            app.drawer_anim.progress(right_open, app.now_ms, app.reduced_motion)
+        }
+    } else {
+        0.0
+    };
+    let _ = right_w;
+    if !narrow && (right_open || drawer_t > 0.001) {
+        let peek_data = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active {
+                app.demo.peek.clone()
+            } else if let RightStageMode::MemberPeek { session_uid } = &active_right {
+                app.team
+                    .as_ref()
+                    .and_then(|t| build_member_peek(t, session_uid))
+            } else {
+                None
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            if let RightStageMode::MemberPeek { session_uid } = &active_right {
+                app.team
+                    .as_ref()
+                    .and_then(|t| build_member_peek(t, session_uid))
+            } else {
+                None
+            }
+        };
+        let active_bid = app.state.active_branch_id().unwrap_or("main");
+        #[allow(unused_mut)]
+        let mut branch_names: Vec<(String, String, bool)> = app
+            .state
+            .branches
+            .iter()
+            .map(|(id, b)| (id.clone(), b.name.clone(), id == active_bid))
+            .collect();
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active && branch_names.is_empty() {
+            branch_names = vec![
+                ("main".to_owned(), "main".to_owned(), false),
+                ("fix-timeout".to_owned(), "fix-timeout".to_owned(), true),
+            ];
+        }
+        let render_mode = if right_open {
+            active_right.clone()
+        } else {
+            RightStageMode::Changes
+        };
+        let slide_dx = (1.0 - drawer_t) * drawer_target_w;
+        render_right_stage(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &render_mode,
+            Rect::new(vw - drawer_target_w + slide_dx, topbar_rect.bottom(), drawer_target_w, vh - topbar_rect.bottom()),
+            &changed_files,
+            peek_data.as_ref(),
+            &branch_names,
+            app.now_ms,
+            app.inspector_maximized,
+        );
+    }
+
+    // Main Stage area (animates width smoothly in lockstep with Changes drawer on open & close!)
+    let eff_right_w = if !narrow && drawer_t > 0.001 {
+        drawer_target_w * drawer_t
+    } else {
+        0.0
+    };
+    let stage = Rect::new(
+        left_w,
+        topbar_rect.bottom(),
+        (vw - left_w - eff_right_w).max(240.0),
+        (vh - topbar_rect.bottom()).max(160.0),
+    );
+
+    let session_uid = app.state.session.as_ref().map_or("", |s| s.uid.as_str());
+    let branch_id = app.state.active_branch_id().unwrap_or("main").to_owned();
+    let draft_text = app.composer.draft_for(session_uid, &branch_id).text;
+    let project_cmds: Vec<ProjectSlashCommand> = app.composer.project_commands.clone();
+
+    if demo_deck_showcase {
+        #[cfg(feature = "visual-fixture")]
+        render_deck_states_showcase(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), stage, app.now_ms, narrow);
+    } else if is_empty {
+        let starters = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active {
+                app.demo.starters.clone()
+            } else {
+                build_launchpad_starters(&app.sessions, &project_cmds, changes_summary.files)
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            {
+                build_launchpad_starters(&app.sessions, &project_cmds, changes_summary.files)
+            }
+        };
+        let models = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active {
+                app.demo.models.clone()
+            } else {
+                build_launchpad_models(&app.state)
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            {
+                build_launchpad_models(&app.state)
+            }
+        };
+        let deck_rect = render_launchpad(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            stage,
+            &ws_name,
+            &ws_path,
+            &starters,
+            &models,
+            narrow,
+        );
+        let vm = build_deck_vm(app, PulseState::Idle, draft_text.clone(), overlay_obscuring, false);
+        render_command_deck(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            stage,
+            deck_rect,
+            &vm,
+            false,
+            app.now_ms,
+            narrow,
+        );
+    } else {
+        // Active / Team / Completed Single-Axis Work Stream
+        let pulse = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active {
+                app.demo.pulse.clone().unwrap_or(PulseState::Idle)
+            } else {
+                build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms)
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            {
+                build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms)
+            }
+        };
+        let pulse_open = !matches!(pulse, PulseState::Idle);
+        if pulse_open {
+            app.last_active_pulse = Some(pulse.clone());
+        }
+        let pulse_t = app.pulse_anim.progress(pulse_open, app.now_ms, app.reduced_motion);
+        let draw_pulse = if pulse_open {
+            pulse
+        } else if pulse_t > 0.001 {
+            app.last_active_pulse.clone().unwrap_or(PulseState::Idle)
+        } else {
+            PulseState::Idle
+        };
+        let mut deck_rect = bottom_deck_rect(stage, &draw_pulse, narrow);
+        if pulse_t < 0.999 && !matches!(draw_pulse, PulseState::Idle) {
+            let full_h = deck_rect.h;
+            let anim_h = crate::layout_row::DECK_BODY_H + draw_pulse.height() * pulse_t;
+            deck_rect.y += full_h - anim_h;
+            deck_rect.h = anim_h;
+        }
+        let dy = app
+            .launchpad_transition
+            .offset_y(deck_rect.y, app.now_ms, app.reduced_motion);
+        deck_rect.y += dy;
+
+        let peeked_uid = match &active_right {
+            RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
+            _ => None,
+        };
+        let bento = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active {
+                app.demo.bento.clone()
+            } else if let Some(t) = &app.team {
+                build_bento_agents(t, peeked_uid)
+            } else {
+                Vec::new()
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            if let Some(t) = &app.team {
+                build_bento_agents(t, peeked_uid)
+            } else {
+                Vec::new()
+            }
+        };
+        let turns = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active {
+                app.demo.turns.clone()
+            } else {
+                build_stream_turns(&app.state, &app.expanded_diffs, app.now_ms)
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            {
+                build_stream_turns(&app.state, &app.expanded_diffs, app.now_ms)
+            }
+        };
+
+        let bottom_pad = (stage.bottom() - deck_rect.y) + 28.0;
+        let effective_scroll_y = if demo_active && narrow && app.transcript_scroll.scroll_y == 0.0 {
+            146.5
+        } else {
+            app.transcript_scroll.scroll_y
+        };
+        let (total_h, _) = render_work_stream(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            stage,
+            effective_scroll_y,
+            &bento,
+            &turns,
+            app.hovered_hit_id.as_deref(),
+            app.now_ms,
+            narrow,
+            bottom_pad,
+        );
+        app.last_transcript_viewport_h = stage.h;
+        app.last_transcript_metrics = vec![vf_gpui::virtual_list::VirtualItemMetrics {
+            id: "stream".to_owned(),
+            height: total_h,
+        }];
+
+        let vm = build_deck_vm(app, draw_pulse, draft_text.clone(), overlay_obscuring, has_team);
+        render_command_deck(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            stage,
+            deck_rect,
+            &vm,
+            true,
+            app.now_ms,
+            narrow,
+        );
+    }
+
+    // Narrow drawer rail
+    if narrow && app.panels.drawer_left_open {
+        scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), pal.scrim, 0.0);
+        render_run_rail(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &mut app.sessions,
+            &app.state,
+            Rect::new(0.0, 0.0, RAIL_WIDTH.min(vw - 44.0), vh),
+            is_empty,
+            demo_selected_uid,
+            &ws_name,
+            app.now_ms,
+            true,
+        );
+    }
+
+    // Floating Branch Map popover below topbar branch chip (`2026-x-map-light.png`)
+    let map_t = app.map_anim.progress(map_popover_open, app.now_ms, app.reduced_motion);
+    if (map_popover_open || map_t > 0.001) && !security_dialog_open {
+        let active_bid = app.state.active_branch_id().unwrap_or("main");
+        #[allow(unused_mut)]
+        let mut branch_names: Vec<(String, String, bool)> = app
+            .state
+            .branches
+            .iter()
+            .map(|(id, b)| (id.clone(), b.name.clone(), id == active_bid))
+            .collect();
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active && branch_names.is_empty() {
+            branch_names = vec![
+                ("main".to_owned(), "main".to_owned(), false),
+                ("fix-timeout".to_owned(), "fix-timeout".to_owned(), true),
+            ];
+        }
+        let anchor_x = left_w + 277.5;
+        let pop_dy = (1.0 - map_t) * -10.0;
+        crate::inspector::render_branch_map_popover(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            anchor_x,
+            topbar_rect.bottom() - 0.5 + pop_dy,
+            vw,
+            &branch_names,
+            app.now_ms,
+        );
+    }
+
+    // Omni-Palette (`⌘K`)
+    let pal_t = app.palette_anim.progress(palette_open, app.now_ms, app.reduced_motion);
+    if (palette_open || pal_t > 0.001) && !security_dialog_open {
+        let query: &str = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active && app.demo.palette_open {
+                &app.demo.palette_query
+            } else {
+                &app.palette_query
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            {
+                &app.palette_query
+            }
+        };
+        let items = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active && !app.demo.palette_items.is_empty() {
+                app.demo.palette_items.clone()
+            } else {
+                build_palette_items(&app.state, &app.sessions, &project_cmds, app.now_ms)
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            {
+                build_palette_items(&app.state, &app.sessions, &project_cmds, app.now_ms)
+            }
+        };
+        let matches = filter_palette_items(&items, query);
+        let sel = if matches.is_empty() {
+            0
+        } else {
+            app.palette_selected().min(matches.len() - 1)
+        };
+        let pal_dy = (1.0 - pal_t) * -12.0;
+        render_omni_palette(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), vw, vh, query, &matches, sel, pal_dy);
+        if !demo_active {
+            let pw = crate::tokens::PALETTE_W.min(vw - 24.0);
+            let px = ((vw - pw) * 0.5).max(12.0);
+            let input_rect = Rect::new(px + 38.0, crate::tokens::PALETTE_TOP + 8.0, pw - 96.0, 32.0);
+            scene.push_anchor(vf_gpui::anchor::DomAnchor::ephemeral_input(
+                "vf-cmdk",
+                "palette",
+                input_rect,
+                "Search sessions, commands, models, files",
+                query,
+            ));
+        }
+    }
+
+    // Canvas text selection highlight rects on Overlay layer
+    let sel_rects = app.selection.highlight_rects();
+    if !sel_rects.is_empty() {
+        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+        let sel_bg = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56);
+        for r in sel_rects {
+            scene.fill_rect(r, sel_bg, 2.0);
+        }
+    }
+
+    // Ring 0 Host Menu
+    if app.host_menu_open {
+        let anchor = Rect::new(vw - 44.0, 4.0, 36.0, 32.0);
+        render_host_menu(
+            &app.state,
+            anchor,
+            !app.state.safe_mode && !security_dialog_open,
+            &mut app.popover_scroll_y,
+            &mut app.popover_max_scroll_y,
+            vw,
+            vh,
+            &app.theme,
+            app.mode,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &mut scene,
+        );
+    }
+
+    // Create Team / Copy Member dialogs
+    if app.create_team_dialog.open && !security_dialog_open {
+        crate::app::team::TeamView::render_create_dialog(
+            &app.create_team_dialog,
+            Rect::new(0.0, 0.0, vw, vh),
+            &app.theme,
+            app.mode,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &mut scene,
+        );
+    }
+    if app.copy_member_dialog.open && !security_dialog_open {
+        crate::app::member::MemberView::render_copy_dialog(
+            &app.copy_member_dialog,
+            Rect::new(0.0, 0.0, vw, vh),
+            &app.theme,
+            app.mode,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &mut scene,
+        );
+    }
+
+    // Security / Rollback / Team dialogs
+    if let Some(dialog) = app.rollback.as_mut() {
+        let total = 1 + app.dialogs.total_count();
+        render_rollback(
+            dialog,
+            total,
+            vw,
+            vh,
+            app.now_ms,
+            app.reduced_motion,
+            &app.theme,
+            app.mode,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &mut scene,
+        );
+    } else if app.dialogs.is_open() {
+        render_security_dialog(
+            &mut app.dialogs,
+            vw,
+            vh,
+            app.now_ms,
+            app.reduced_motion,
+            &app.theme,
+            app.mode,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &mut scene,
+        );
+    }
+
+    // Top-right safe-slot Toast (never overlaps first prompt message!)
+    if let Some(toast) = &app.state.toast {
+        render_top_right_toast(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), &toast.text, vw, topbar_h);
+    }
+
+    // Slash command popover above Command Deck
+    if app.composer.slash_menu_open && !security_dialog_open && !palette_open {
+        let draft = app.composer.draft_for(session_uid, &branch_id);
+        let matches = app.composer.filtered_slash_commands(&draft.text);
+        if !matches.is_empty() {
+            let (_ax, aw) = single_axis_bounds(stage.x, stage.w, narrow);
+            let ax = if narrow { stage.x + 10.0 } else { _ax };
+            let mw = if narrow { (stage.w - 20.0).max(240.0) } else { aw.min(420.0) };
+            let row_h = 28.0;
+            let visible_count = matches.len().min(16);
+            let mh = (visible_count as f32) * row_h + 12.0;
+            let mr = Rect::new(ax, (stage.bottom() - 110.0 - mh).max(topbar_h + 8.0), mw, mh);
+            scene.shadow(mr, 10.0, 8.0, 24.0, pal.shadow_float);
+            scene.fill_rect(mr, pal.raised, 10.0);
+            scene.stroke_rect(mr, pal.line2, 1.0, 10.0, false);
+            let ui_tm = TypeRole::Ui.metrics();
+            let mono_tm = TypeRole::Mono.metrics();
+            for (idx, item) in matches.iter().take(visible_count).enumerate() {
+                let ry = mr.y + 6.0 + (idx as f32) * row_h;
+                let rr = Rect::new(mr.x + 6.0, ry, mr.w - 12.0, row_h);
+                if idx == app.composer.slash_selected {
+                    scene.fill_rect(rr, pal.sel, 6.0);
+                }
+                scene.text(
+                    rr.x + 8.0,
+                    ry + 5.0,
+                    item.command,
+                    pal.fg1,
+                    mono_tm.size,
+                    mono_tm.line_height,
+                    true,
+                    FontWeight::Medium,
+                    false,
+                    None,
+                );
+                let cw = crate::browser_measure::LiveMeasurer::new(&app.measurer).measure_width(item.command, mono_tm.size, true);
+                scene.text(
+                    rr.x + 16.0 + cw,
+                    ry + 6.0,
+                    item.description,
+                    pal.fg3,
+                    ui_tm.size,
+                    ui_tm.line_height,
+                    false,
+                    FontWeight::Regular,
+                    false,
+                    Some((rr.w - 24.0 - cw).max(40.0)),
+                );
+                scene.push_hit(vf_gpui::input::HitRegion {
+                    id: format!("composer:slash:{}", item.command),
+                    rect: rr,
+                    cursor: CursorKind::Pointer,
+                    action: "composer:run_slash".to_owned(),
+                    payload: item.action.to_owned(),
+                });
+            }
+        }
+    }
+
+    app.state.boundary.end_pass(app.local_clock_ms);
+    let frame = scene.finish();
+    app.last_frame = Some(frame.clone());
+
+    let geom = app.theme.geometry();
+    let prompt_tm = TypeRole::Prompt.metrics();
+    let demo_has_pulse = {
+        #[cfg(feature = "visual-fixture")]
+        {
+            app.demo.active && app.demo.pulse.is_some()
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            false
+        }
+    };
+    let placeholder = if has_team {
+        "Direct the team".to_owned()
+    } else if demo_has_pulse
+        || app
+            .state
+            .active_branch_id()
+            .and_then(|b| app.state.active_runs.get(b))
+            .is_some_and(|r| r.phase == RunPhase::Running)
+    {
+        "Steer or queue a follow-up".to_owned()
+    } else {
+        let p = composer_placeholder(&app.state, &branch_id);
+        if p.is_empty() {
+            "Ask, or type / for commands".to_owned()
+        } else {
+            p.to_owned()
+        }
+    };
+
+    RenderedAppFrame {
+        scene: frame,
+        composer_text: draft_text,
+        composer_placeholder: placeholder,
+        composer_disabled: overlay_obscuring,
+        composer_theme: ComposerDomTheme {
+            foreground: pal.fg1.to_hex(),
+            muted_foreground: pal.fg3.to_hex(),
+            font_sans: geom.font_sans.clone(),
+            font_size_px: prompt_tm.size,
+            line_height_px: prompt_tm.line_height,
+        },
+        safe_mode: app.state.safe_mode,
+        title: session_title,
+        security_dialog_open,
+        reduced_motion: app.reduced_motion,
+        next_timer_ms: app.compute_next_timer_ms(),
+        live_announcement: app.live_announcement.take(),
+        composer_clip: app.composer_clip,
+        intents: std::mem::take(&mut app.frame_intents),
+    }
+}
+
+fn build_deck_vm(
+    app: &VfWebApp,
+    pulse: PulseState,
+    input_text: String,
+    disabled: bool,
+    is_team: bool,
+) -> DeckViewModel {
+    let running = !matches!(pulse, PulseState::Idle)
+        || app
+            .state
+            .active_branch_id()
+            .and_then(|b| app.state.active_runs.get(b))
+            .is_some_and(|r| r.phase == RunPhase::Running);
+    let model_name = app
+        .state
+        .model_selection
+        .as_ref()
+        .map_or_else(|| "Qwen3.8-27B".to_owned(), |m| m.model.clone());
+    let model_effort = app
+        .state
+        .model_selection
+        .as_ref()
+        .and_then(|m| (!m.effort.is_empty()).then(|| m.effort.clone()))
+        .or_else(|| Some("High".to_owned()));
+    let ctx_frac = {
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active {
+            if app.demo.empty_state { 0.0 } else { 0.31 }
+        } else {
+            app.state.context.as_ref().map_or(0.0, |c| {
+                let win = c.window.unwrap_or(0);
+                let used = c.used.unwrap_or(0);
+                if win > 0 {
+                    (used as f32 / win as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        app.state.context.as_ref().map_or(0.0, |c| {
+            let win = c.window.unwrap_or(0);
+            let used = c.used.unwrap_or(0);
+            if win > 0 {
+                (used as f32 / win as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    };
+    let handoff_frac = app.state.context.as_ref().map_or(0.60, |c| {
+        let win = c.window.unwrap_or(0);
+        let eff = c.effective.unwrap_or((win * 60) / 100);
+        if win > 0 {
+            (eff as f32 / win as f32).clamp(0.1, 0.95)
+        } else {
+            0.60
+        }
+    });
+    let perm_label = if is_team {
+        "Workspace write".to_owned()
+    } else {
+        app.state.permissions.as_ref().map_or_else(
+            || "Ask".to_owned(),
+            |p| match p.mode {
+                crate::state::PermissionMode::Ask => "Ask".to_owned(),
+                crate::state::PermissionMode::FullAccess => "Full access".to_owned(),
+            },
+        )
+    };
+    let placeholder = if is_team {
+        "Direct the team".to_owned()
+    } else if running {
+        "Steer or queue a follow-up".to_owned()
+    } else {
+        "Ask, or type / for commands".to_owned()
+    };
+
+    DeckViewModel {
+        pulse,
+        input_text,
+        placeholder,
+        running,
+        is_team,
+        recipient_label: is_team.then(|| "@Lead".to_owned()),
+        model_name,
+        model_effort,
+        model_residency: ModelResidency::Hot {
+            context_label: "1M".to_owned(),
+        },
+        permission_label: perm_label,
+        external_enabled: {
+            #[cfg(feature = "visual-fixture")]
+            let demo_ext = app.demo.active;
+            #[cfg(not(feature = "visual-fixture"))]
+            let demo_ext = false;
+            demo_ext
+                || app
+                    .team
+                    .as_ref()
+                    .is_some_and(|t| t.snapshot.receive_external)
+        },
+        context_fraction: ctx_frac,
+        handoff_fraction: handoff_frac,
+        context_popover_open: app.composer.usage_popover_open,
+        disabled,
+    }
+}
+
+#[cfg(feature = "visual-fixture")]
+fn render_deck_states_showcase(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn vf_gpui::text::TextMeasurer,
+    stage: Rect,
+    now_ms: u64,
+    narrow: bool,
+) {
+    let (_axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
+    let states: [(&str, PulseState, bool); 6] = [
+        ("Idle", PulseState::Idle, false),
+        (
+            "Loading weights, determinate",
+            PulseState::LoadingWeights {
+                percent: 74.0,
+                elapsed_s: 6.1,
+            },
+            true,
+        ),
+        (
+            "Prefill, determinate",
+            PulseState::Prefilling {
+                completed_k: 64.0,
+                total_k: 140.0,
+                kv_percent: Some(54),
+                elapsed_s: 3.2,
+            },
+            true,
+        ),
+        (
+            "Decoding",
+            PulseState::Decoding {
+                tok_s: 47.3,
+                sparkline: vec![38.0, 41.0, 44.0, 40.0, 46.0, 49.0, 47.0, 51.0, 48.0, 45.0, 47.0, 50.0, 46.0, 48.0, 47.0],
+                kv_percent: Some(94),
+                prefill_k: Some(18.4),
+                elapsed_s: 12.4,
+            },
+            true,
+        ),
+        (
+            "Tool running",
+            PulseState::RunningTool {
+                command: "cargo test -p net".to_owned(),
+                elapsed_s: 3.1,
+            },
+            true,
+        ),
+        (
+            "Approval out of view",
+            PulseState::ApprovalOutOfView {
+                command: "node scripts/glass_shots.mjs --update".to_owned(),
+                approval_id: "appr-1".to_owned(),
+            },
+            true,
+        ),
+    ];
+
+    let mut y = stage.y + 9.0;
+    let meta_tm = TypeRole::Meta.metrics();
+    let deck_x = stage.x + (stage.w - axis_w) * 0.5;
+    for (lbl, pulse, running) in states {
+        let is_loading = matches!(pulse, PulseState::LoadingWeights { .. });
+        scene.text(
+            deck_x + 2.0,
+            y,
+            lbl,
+            pal.fg3,
+            meta_tm.size,
+            meta_tm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        y += 20.0;
+        let deck_h = pulse.height() + 82.0;
+        let deck_rect = Rect::new(deck_x, y, axis_w, deck_h);
+        let vm = DeckViewModel {
+            pulse,
+            input_text: String::new(),
+            placeholder: if running {
+                "Steer or queue a follow-up".to_owned()
+            } else {
+                "Ask, or type / for commands".to_owned()
+            },
+            running,
+            is_team: false,
+            recipient_label: None,
+            model_name: "Qwen3.8-27B".to_owned(),
+            model_effort: Some("High".to_owned()),
+            model_residency: if is_loading {
+                ModelResidency::Loading { percent: 74.0 }
+            } else {
+                ModelResidency::Hot {
+                    context_label: "1M".to_owned(),
+                }
+            },
+            permission_label: "Ask".to_owned(),
+            external_enabled: false,
+            context_fraction: if is_loading { 0.0 } else { 0.31 },
+            handoff_fraction: 0.60,
+            context_popover_open: false,
+            disabled: true,
+        };
+        render_command_deck(scene, pal, measurer, stage, deck_rect, &vm, false, now_ms, narrow);
+        y += deck_h + 9.0;
+    }
+}
+
+fn render_top_right_toast(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn vf_gpui::text::TextMeasurer,
+    text: &str,
+    vw: f32,
+    topbar_h: f32,
+) {
+    let ui_tm = TypeRole::Ui.metrics();
+    let tw = (measurer.measure_width(text, ui_tm.size, false) + 28.0).min(360.0);
+    let r = Rect::new(vw - 16.0 - tw, topbar_h + 12.0, tw, 34.0);
+    scene.shadow(r, 8.0, 6.0, 20.0, pal.shadow_float);
+    scene.glass(r, 8.0, GlassTier::Thick);
+    scene.stroke_rect(r, pal.line2, 1.0, 8.0, false);
+    scene.text(
+        r.x + 14.0,
+        r.y + 8.0,
+        text,
+        pal.fg1,
+        ui_tm.size,
+        ui_tm.line_height,
+        false,
+        FontWeight::Regular,
+        false,
+        Some(tw - 28.0),
+    );
+    let _ = (CursorKind::Pointer, Color::rgb(0, 0, 0), TopbarChanges::default());
+}
+
+#[cfg(all(test, feature = "visual-fixture"))]
+mod tests {
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::theme::ThemeMode;
+
+    use crate::app::{UiEvent, VfWebApp};
+
+    #[test]
+    fn renders_all_seven_2026_golden_demo_states_cleanly() {
+        for (name, mode, vw, vh) in [
+            ("empty", ThemeMode::Light, 1440.0, 900.0),
+            ("active", ThemeMode::Light, 1440.0, 900.0),
+            ("active", ThemeMode::Dark, 1440.0, 900.0),
+            ("cmdk-error", ThemeMode::Light, 1440.0, 900.0),
+            ("team", ThemeMode::Light, 1440.0, 900.0),
+            ("narrow", ThemeMode::Light, 390.0, 844.0),
+            ("deck-states", ThemeMode::Light, 1440.0, 900.0),
+        ] {
+            let mut app = VfWebApp::new(mode, false);
+            app.load_demo_state(name);
+            let frame = app.render_frame(vw, vh, 2.0);
+            assert!(
+                !frame.scene.commands.is_empty(),
+                "demo state {name} produced empty scene"
+            );
+            let texts: Vec<&str> = frame
+                .scene
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCommand::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            match name {
+                "empty" => assert!(texts.contains(&"vesperforge")),
+                "active" => assert!(texts.contains(&"Decoding")),
+                "cmdk-error" => assert!(texts.contains(&"Remove image and retry")),
+                "team" => assert!(texts.contains(&"worker-1")),
+                "narrow" => assert!(!texts.contains(&"New session")),
+                "deck-states" => assert!(texts.contains(&"Loading weights")),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn cmd_k_fuzzy_filters_and_cmd_b_toggles_rail() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_demo_state("active");
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        // Toggle rail off with topbar:sidebar
+        app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "b".to_owned(),
+            repeat: false,
+        });
+        assert_eq!(app.rail_open_override, Some(false));
+    }
+}

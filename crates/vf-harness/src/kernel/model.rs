@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vf_harness_proto::events::RunProgressStage;
 use vf_harness_proto::tree::{BlobRef, Node, NodeKind};
 
 use super::{KernelError, SessionKernel};
@@ -259,6 +260,31 @@ pub struct ModelRequest {
 pub enum Delta {
     Text(String),
     Reasoning(String),
+    /// A stage the backend reported, with only the counts it reported.
+    Progress(Progress),
+}
+
+/// Backend progress of one model call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Progress {
+    pub stage: RunProgressStage,
+    pub completed: Option<u64>,
+    pub total: Option<u64>,
+    pub percent: Option<f32>,
+    pub detail: Option<String>,
+}
+
+impl Progress {
+    /// A stage with no counts.
+    pub fn stage(stage: RunProgressStage) -> Self {
+        Self {
+            stage,
+            completed: None,
+            total: None,
+            percent: None,
+            detail: None,
+        }
+    }
 }
 
 /// Token accounting of one model call. Unknown counts stay `None`. The prompt size is
@@ -386,6 +412,41 @@ pub trait Model: Send + Sync {
     /// Backends without a probe route return `CacheProbe::unknown()`.
     fn probe_context<'a>(&'a self, _req: ModelRequest) -> BoxFuture<'a, CacheProbe> {
         Box::pin(async { CacheProbe::unknown() })
+    }
+
+    /// Asks the backend to make `model` resident before the next request needs it.
+    fn warm<'a>(&'a self, _model: &'a str) -> BoxFuture<'a, WarmOutcome> {
+        Box::pin(async { WarmOutcome::unsupported() })
+    }
+}
+
+/// Answer to a request to make a model resident.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WarmOutcome {
+    /// Whether the backend can load a model on request.
+    pub supported: bool,
+    /// The backend's model state, such as `loading` or `loaded`, `unsupported` when the backend
+    /// has no such control and `failed` when the request did not succeed.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_progress_pct: Option<f32>,
+}
+
+impl WarmOutcome {
+    pub fn unsupported() -> Self {
+        Self {
+            supported: false,
+            status: "unsupported".to_owned(),
+            load_progress_pct: None,
+        }
+    }
+
+    pub fn failed() -> Self {
+        Self {
+            supported: true,
+            status: "failed".to_owned(),
+            load_progress_pct: None,
+        }
     }
 }
 
@@ -596,6 +657,11 @@ impl SessionKernel {
     /// Probes the model backend's prompt cache for the authorized projection of `addr` at the
     /// current head or an optional ancestor node on the same branch. Reads only committed state
     /// and never mutates the session or branch.
+    /// Asks the model backend to load `model`.
+    pub async fn warm_model(&self, model: &str) -> WarmOutcome {
+        self.inner.model.warm(model).await
+    }
+
     pub async fn probe_context(
         &self,
         addr: &vf_harness_proto::tree::SessionAddr,

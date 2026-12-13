@@ -14,86 +14,60 @@ Specify the visual design and interactions for each new screen, view, dialog or 
 
 Interaction density, foldable tool cards and branch navigation take cues from existing terminal coding agents. Branch semantics, receipt adoption, sandbox escalation and slot isolation follow the VF Harness model and are specified here from first principles.
 
-## 2. Brand anchor
+## 2. Palette
 
-### 2.1 Candidates
+The palette is neutral. One blue carries what is running and the one primary action, amber means a person must act, red means something failed and green means an explicit pass. Selection is always neutral. Surfaces, the topbar, the rail and the run dock are solid. Glass is only for the command palette, popovers and notifications, at most two or three at once. No font ships in the binary: the stacks in section 4 use the system faces, so pixel baselines hold only on macOS.
 
-All Pantone Color of the Year light blues and blue greens were measured in OKLCH and against the surfaces of this system. Contrast uses the WCAG 2.1 formula. "Dark background" is `#0E1216` and "dark label" is `cerulean-950`.
-
-| Candidate | Hex | OKLCH | vs white | vs dark background | with dark label | Nearest semantic hue |
-|---|---|---|---|---|---|---|
-| **Cerulean**, PANTONE 15-4020 (2000) | `#9BB7D4` | `oklch(0.768 0.052 249.4)` | 2.08 | 9.06 | 7.60 | syntax-type at 49 deg |
-| Aqua Sky, PANTONE 14-4811 (2003) | `#7BC4C4` | `oklch(0.773 0.073 195.7)` | 1.99 | 9.43 | 7.92 | syntax-type at 4 deg |
-| Serenity, PANTONE 15-3919 (2016) | `#92A8D1` | `oklch(0.729 0.065 262.7)` | 2.40 | 7.83 | 6.57 | syntax-keyword at 37 deg |
-| Blue Turquoise, PANTONE 15-5217 (2005) | `#53B0AE` | `oklch(0.701 0.088 193.4)` | 2.56 | 7.33 | 6.15 | syntax-type at 7 deg |
-| Turquoise, PANTONE 15-5519 (2010) | `#45B5AA` | `oklch(0.707 0.102 186.1)` | 2.49 | 7.56 | 6.35 | syntax-type at 14 deg |
-
-### 2.2 Decision: Cerulean, PANTONE 15-4020 (2000)
-
-Cerulean `#9BB7D4` is the brand anchor.
-
-1. **Hue sits in open space.** At 249.4 degrees it is a pure blue. Its nearest semantic neighbor is 49 degrees away. Aqua Sky, Blue Turquoise and Turquoise sit within 14 degrees of the cyan that every common syntax theme uses for types, and within 50 degrees of the success green and diff add color. Serenity drifts to 262.7 degrees, 37 degrees from the violet used for keywords, and reads as lavender at small sizes.
-2. **Lowest chroma of the set (0.052).** A primary that sits beside syntax highlighting all day must not compete with it. Cerulean is the quietest candidate and still reads as clearly blue.
-3. **Strong in dark mode as is.** The exact anchor is the dark theme `accent`, the color of buttons, focus rings and the active branch. It reaches 9.06 against the dark background and 7.60 with a `cerulean-950` label, so the Pantone value itself ships unmodified.
-4. **Honest about light mode.** No candidate reaches 3.0 against white, so every light theme use derives a darker step on the same hue. Cerulean keeps the most even lightness ladder from 50 to 950 in OKLCH without hue drift.
-
-Pantone and the color names are trademarks of Pantone LLC. The hex value is the published sRGB approximation and serves only as a color reference.
-
-### 2.3 Ramps
-
-Both ramps hold the anchor hue fixed in OKLCH. The cerulean ramp places the exact anchor at step 400. Lightness follows a fixed ladder and chroma peaks at steps 600 and 700 so that light theme actions stay clearly blue. The neutral ramp is a cool gray on the same hue with chroma at or below 0.012.
-
-| Step | Cerulean | Cerulean OKLCH | Neutral | Neutral OKLCH |
-|---|---|---|---|---|
-| 50 | `#F1F8FF` | `oklch(0.976 0.012 247.9)` | `#F9FAFB` | `oklch(0.985 0.002 247.8)` |
-| 100 | `#E3EFFC` | `oklch(0.947 0.022 250.2)` | `#F3F4F6` | `oklch(0.967 0.003 264.5)` |
-| 200 | `#CDE0F5` | `oklch(0.899 0.035 250.9)` | `#E4E6E9` | `oklch(0.924 0.005 258.3)` |
-| 300 | `#B4CEE8` | `oklch(0.841 0.046 248.4)` | `#D1D5D9` | `oklch(0.871 0.007 247.9)` |
-| 400 (anchor) | `#9BB7D4` | `oklch(0.768 0.052 249.4)` | `#9DA2A8` | `oklch(0.710 0.010 252.8)` |
-| 500 | `#6C96C2` | `oklch(0.660 0.081 250.3)` | `#6E747A` | `oklch(0.556 0.012 248.0)` |
-| 600 | `#477AAC` | `oklch(0.566 0.095 249.4)` | `#52575D` | `oklch(0.454 0.012 252.9)` |
-| 700 | `#2C6192` | `oklch(0.480 0.097 249.0)` | `#3C4247` | `oklch(0.375 0.012 243.1)` |
-| 800 | `#1A4A76` | `oklch(0.400 0.090 249.6)` | `#262B30` | `oklch(0.286 0.012 248.2)` |
-| 900 | `#11375A` | `oklch(0.329 0.075 249.7)` | `#161A1E` | `oklch(0.215 0.010 248.3)` |
-| 950 | `#0A243C` | `oklch(0.254 0.055 249.4)` | `#0B0F13` | `oklch(0.166 0.011 248.5)` |
+| Color | Used only for |
+|---|---|
+| Accent blue | The primary button, the running state (spinner, active spine, progress line), focus rings and the stream cursor |
+| Amber | Waiting on a person: approval cards, the waiting dot, the high risk permission chip |
+| Red | Failure and removed lines |
+| Green | An explicit pass, added lines and a resident model |
+| Reversed (`ink` fill, `paper` label) | Strong interrupt and recovery actions: `Stop`, `Switch model` |
+| Neutral | Selection, prompt blocks, tags and everything else |
 
 ## 3. Color tokens
 
 ### 3.1 Semantic tokens
 
-Every color is written in OKLCH on the product hue (Cerulean, 250 degrees). The dark `accent` is the brand anchor `#9BB7D4`. There are 25 color tokens and 11 geometry tokens (section 4), 36 in total. `theme-tokens.json` is the source of every value.
+There are 29 color tokens and 11 geometry tokens (section 4), 40 in total. `theme-tokens.json` is the source of every value and also lists each value in OKLCH.
 
 | Token | Light | Dark | Role |
 |---|---|---|---|
-| `canvas` | `#EFF3F6` `oklch(0.962 0.006 250)` | `#0A0D10` `oklch(0.158 0.008 250)` | App background and the session bar |
-| `paper` | `#FCFDFE` `oklch(0.994 0.002 250)` | `#121518` `oklch(0.192 0.008 250)` | The stage and the reading column |
-| `card` | `#F4F7F9` `oklch(0.974 0.004 250)` | `#191D21` `oklch(0.228 0.010 250)` | Cards in the content layer |
-| `card-raised` | `#FFFFFF` `oklch(1 0 0)` | `#21252A` `oklch(0.262 0.011 250)` | Menus, dialogs and secondary buttons drawn solid |
-| `well` | `#ECF0F3` `oklch(0.953 0.006 250)` | `#0C0F12` `oklch(0.165 0.008 250)` | Code blocks, tool output and quiet fills |
-| `bubble` | `#E1ECF8` `oklch(0.938 0.020 250)` | `#1F2E3D` `oklch(0.295 0.034 250)` | User messages and the selected row |
-| `ink` | `#151A1F` `oklch(0.215 0.012 250)` | `#EEF0F3` `oklch(0.955 0.004 250)` | Primary text |
-| `ink-2` | `#4B5056` `oklch(0.43 0.012 250)` | `#B0B5B9` `oklch(0.77 0.008 250)` | Secondary text |
-| `ink-3` | `#666C72` `oklch(0.528 0.012 250)` | `#898E94` `oklch(0.645 0.010 250)` | Meta text, skipped state and tree ancestors |
-| `accent` | `#2666A2` `oklch(0.50 0.115 250)` | `#9BB7D4` `oklch(0.768 0.052 249.4)` | Filled buttons, focus rings, the running state and the active branch |
-| `accent-ink` | `#125289` `oklch(0.43 0.11 250)` | `#A2C1E2` `oklch(0.80 0.058 250)` | Accent text and links |
-| `on-accent` | `#FFFFFF` `oklch(1 0 0)` | `#081C2F` `oklch(0.22 0.045 250)` | Labels on `accent` and `err` fills |
-| `ok` | `#0A7E3A` `oklch(0.52 0.14 150)` | `#62C37A` `oklch(0.74 0.14 150)` | Success |
-| `warn` | `#9D6300` `oklch(0.55 0.12 70)` | `#E7AF5C` `oklch(0.79 0.12 75)` | Waiting, interrupted, degraded |
-| `err` | `#C92F33` `oklch(0.55 0.19 25)` | `#F87E77` `oklch(0.73 0.15 25)` | Failure and destructive actions |
-| `deny` | `#A73F95` `oklch(0.54 0.17 335)` | `#DD8ACB` `oklch(0.74 0.13 335)` | A guard or the OS sandbox refused the call |
-| `diff-add` | `#DDF9E2` `oklch(0.955 0.042 150)` | `#152E1B` `oklch(0.275 0.048 150)` | Added line background |
-| `diff-add-ink` | `#006E30` `oklch(0.47 0.13 150)` | `#62C37A` `oklch(0.74 0.14 150)` | Added line signs and emphasis |
-| `diff-del` | `#FFEBE8` `oklch(0.957 0.026 25)` | `#3E1D1A` `oklch(0.275 0.052 25)` | Removed line background |
-| `diff-del-ink` | `#B63132` `oklch(0.52 0.17 25)` | `#F87E77` `oklch(0.73 0.15 25)` | Removed line signs and emphasis |
-| `glass-thin` | `oklch(0.99 0.003 250 / 0.42)` | `oklch(0.30 0.012 250 / 0.40)` | Pressed lens and hover |
-| `glass-regular` | `oklch(0.99 0.003 250 / 0.56)` | `oklch(0.29 0.012 250 / 0.54)` | Top islands and the composer island |
-| `glass-thick` | `oklch(0.985 0.003 250 / 0.82)` | `oklch(0.27 0.012 250 / 0.82)` | Decision cards, menus, dialogs, drawers and toasts |
-| `sep` | `oklch(0.215 0.012 250 / 0.09)` | `oklch(1 0 0 / 0.09)` | Hairlines and dividers |
-| `sep-strong` | `oklch(0.215 0.012 250 / 0.16)` | `oklch(1 0 0 / 0.16)` | Field borders and stronger dividers |
+| `canvas` | `#F3F3F1` | `#0E0F11` | Run rail and the window behind the stage |
+| `paper` | `#FFFFFF` | `#151618` | The stage, the reading column and the topbar |
+| `card` | `#FFFFFF` | `#151618` | Change, command and member cards in the work stream |
+| `card-raised` | `#FFFFFF` | `#232528` | The run dock, buttons and solid popovers |
+| `well` | `#FAFAF8` | `#111214` | Code, diff and command output inside a card |
+| `bubble` | `#F4F4F2` | `#1D1E21` | Prompt blocks and the pinned prompt row |
+| `ink` | `#1B1B1A` | `#ECECEA` | Primary text, the strong reversed button fill |
+| `ink-2` | `#5F5F5B` | `#A3A4A0` | Secondary text |
+| `ink-3` | `#9A9A94` | `#6E6F6C` | Faint meta: receipts, shortcut hints, placeholders, skipped state |
+| `accent` | `#2463EB` | `#6B9DFF` | Running state, the active spine segment, progress lines, focus rings, the stream cursor |
+| `accent-ink` | `#2463EB` | `#6B9DFF` | Accent text and links |
+| `accent-fill` | `#2463EB` | `#3A74F2` | The one primary button (`Send`, `Allow once`) |
+| `on-accent` | `#FFFFFF` | `#FFFFFF` | Labels on `accent-fill` |
+| `ok` | `#1A7F37` | `#57AB5A` | Explicit pass, model resident |
+| `warn` | `#B45309` | `#E3B341` | Waiting on a person: approval cards, high risk permission chip |
+| `warn-dot` | `#D97706` | `#E3B341` | The waiting dot in the rail and on the spine |
+| `err` | `#C62828` | `#F47067` | Failure |
+| `deny` | `#C62828` | `#F47067` | A guard or the OS sandbox refused the call |
+| `diff-add` | `#E8F2EB` | `#202E23` | Added line background |
+| `diff-add-ink` | `#197C36` | `#57AB5A` | Added line signs and counts |
+| `diff-del` | `#FAEEEE` | `#342323` | Removed line background |
+| `diff-del-ink` | `#C62828` | `#F47067` | Removed line signs and counts |
+| `glass-thin` | `#FFFFFFA3` | `#1E1F22A3` | Notifications |
+| `glass-regular` | `#FFFFFFCC` | `#1E1F22C7` | Popovers |
+| `glass-thick` | `#FCFCFBE0` | `#1C1D20E0` | The command palette |
+| `sep` | `#00000014` | `#FFFFFF14` | Hairlines |
+| `sep-strong` | `#00000024` | `#FFFFFF24` | Field borders, button outlines and stronger dividers |
+| `hover` | `#0000000A` | `#FFFFFF0D` | Hover layer on rows and buttons |
+| `selected` | `#00000011` | `#FFFFFF16` | Selected rows and chips |
 
-Only glass and separator tokens carry alpha. Status colors are for text, icons and tinted fills at 10 to 16 percent. The host draws a translucent tint by fading an opaque token, so a token never needs a second translucent twin.
+Only glass, separator, `hover` and `selected` tokens carry alpha (the last two hex digits). The diff backgrounds are the status color at 10 and 8 percent (light) or 16 and 14 percent (dark) over `paper`, stored opaque. The host draws any other translucent tint by fading an opaque token.
 
-Host materials sit outside the token set and never take overrides. `scrim` dims the stage under a modal (`oklch(0.2 0.02 250 / 0.28)` light, `oklch(0 0 0 / 0.50)` dark).
+Host materials sit outside the token set and never take overrides. `scrim` dims the stage under the command palette and dialogs (`#00000012` light, `#00000052` dark).
 
 An override that names a token outside this set is reported as `unknown_token`.
 
@@ -103,12 +77,12 @@ An override that names a token outside this set is reported as `unknown_token`.
 |---|---|---|---|---|
 | Success | `ok` | check | Tool done, exit code 0, test pass, receipt adopted | Anything a plugin claims without a host receipt |
 | Running | `accent` | spinner | Run streaming, tool executing, upload in flight | Idle states |
-| Warning | `warn` | triangle | Awaiting approval, interrupted, unknown after a crash, degraded plugin | Errors |
+| Waiting | `warn` | dot | Awaiting approval, interrupted, unknown after a crash, degraded plugin | Errors |
 | Denial | `deny` | shield | A guard or the OS sandbox refused the call. The refusal is reviewable and may allow a one time escalation | Sandbox runner failure |
 | Error | `err` | cross | Tool failed, non zero exit, sandbox runner failure, breaker open | Policy refusals |
 | Skipped | `ink-3` | dashed circle | Call recorded as skipped because the user branched before it ran | Calls that are still pending |
 
-Denial and error are separate on purpose. Denial means the system worked and said no. Error means something broke. The closest pair of state colors still differs by delta E OK 0.107 in light and 0.120 in dark, well above the visible threshold, and every capsule also carries its icon and word.
+Denial and error share the red. They stay apart by icon and word: denial means the system worked and said no, error means something broke.
 
 ### 3.3 Tone mapping for `ViewSpec`
 
@@ -118,106 +92,111 @@ Denial and error are separate on purpose. Denial means the system worked and sai
 |---|---|---|
 | `default` | `ink` | `well` fill, `ink` label, `sep` outline |
 | `muted` | `ink-3` | No fill, `ink-3` label |
-| `accent` | `accent-ink` | `accent` fill, `on-accent` label |
+| `accent` | `accent-ink` | `accent-fill` fill, `on-accent` label |
 | `success` | `ok` | `card` fill, `ok` label and outline |
 | `warning` | `warn` | `card` fill, `warn` label and outline |
 | `danger` | `err` | `err` fill, `on-accent` label |
 
 ### 3.4 Syntax palette
 
-Syntax colors are fixed per theme and are not part of the semantic token set. Every role reaches 4.5 against `well`, `card`, `diff-add` and `diff-del`. Functions use the brand hue at low chroma so code stays calm.
+Syntax colors are fixed per theme and are not part of the semantic token set. There are eight roles. Every role reaches 4.5 against `well`, `card`, `diff-add` and `diff-del`.
 
 | Role | Light | Dark |
 |---|---|---|
-| keyword | `#7B5BAF` (min 4.66) | `#9E84CD` (min 4.67) |
-| string | `#1B7B3C` (min 4.67) | `#58A069` (min 4.67) |
-| number | `#A15900` (min 4.67) | `#C48249` (min 4.67) |
-| function | `#396EA2` (min 4.70) | `#6F94BA` (min 4.66) |
-| type | `#00777C` (min 4.69) | `#00A1A7` (min 4.68) |
-| property | `#AE4C48` (min 4.70) | `#D07972` (min 4.68) |
-| comment | `#656C74` (min 4.67) | `#8A929A` (min 4.68) |
-| punctuation | `#666C72` (min 4.66) | `#8C9298` (min 4.70) |
+| keyword | `#7A3FC4` | `#C297FF` |
+| function | `#1F5FBF` | `#8AB4FF` |
+| number | `#A25B00` | `#E3B341` |
+| type | `#0F766E` | `#5EC4B6` |
+| string | `#197C36` | `#57AB5A` |
+| comment | `#6C6C67` | `#92938F` |
+| operator | `#5F5F5B` | `#A3A4A0` |
+| plain | `#1B1B1A` | `#ECECEA` |
 
 ### 3.5 Contrast verification
 
-`theme-tokens.json` holds 154 checks (77 per theme). All pass. Text pairs need 4.5 and the accent as a focus ring or rail needs 3.0. The override clamp in section 5 enforces these constraints:
+`theme-tokens.json` holds 160 checks (80 per theme). All pass. Text pairs need 4.5. A primary button label needs 4.0, the accent as a focus ring, progress line or spine and the waiting dot need 3.0, and faint meta text and the waiting dot on the rail need 2.5. The override clamp in section 5 enforces these constraints:
 
 | Foreground | Backgrounds | Min |
 |---|---|---|
 | `ink` | `canvas`, `paper`, `card`, `card-raised`, `well`, `bubble`, `diff-add`, `diff-del` | 4.5 |
 | `ink-2` | `canvas`, `paper`, `card`, `card-raised`, `well`, `bubble` | 4.5 |
-| `ink-3` | `canvas`, `paper`, `card`, `card-raised`, `well` | 4.5 |
+| `ink-3` | `canvas`, `paper`, `card`, `card-raised`, `well`, `bubble` | 2.5 |
 | `accent-ink` | `paper`, `card`, `card-raised`, `bubble` | 4.5 |
 | `accent` | `paper`, `card`, `card-raised` | 4.5 |
 | `accent` | `canvas`, `well`, `bubble` | 3.0 |
-| `on-accent` | `accent`, `err` | 4.5 |
-| `ok`, `warn`, `err`, `deny` | `paper`, `card`, `card-raised` | 4.5 |
+| `on-accent` | `accent-fill` | 4.0 |
+| `ok` | `paper`, `card`, `card-raised` | 4.5 |
+| `warn` | `paper`, `card`, `card-raised` | 4.5 |
+| `warn-dot` | `paper`, `card-raised` | 3.0 |
+| `warn-dot` | `canvas` | 2.5 |
+| `err` | `paper`, `card`, `card-raised` | 4.5 |
+| `deny` | `paper`, `card`, `card-raised` | 4.5 |
 | `diff-add-ink` | `diff-add` | 4.5 |
 | `diff-del-ink` | `diff-del` | 4.5 |
 
-`ink-3` on `bubble` and status text on `canvas`, `well` or `bubble` are below 4.5 in at least one theme. Put status text on `paper`, `card` or `card-raised`. Syntax colors reach 4.5 on `well`, `card`, `diff-add` and `diff-del`.
+`ink-3` is faint by design and is below 4.5 everywhere: use it only for text a reader can skip. Status text belongs on `paper`, `card` or `card-raised`.
 
 ## 4. Geometry, type and layout tokens
 
 | Token | Default | Min | Max | Note |
 |---|---|---|---|---|
-| `radius-overlay` | 24 px | 20 | 28 | Dialogs, decision cards, drawers and the composer island. |
-| `radius-card` | 16 px | 12 | 20 | Cards and menus. |
-| `radius-block` | 10 px | 6 | 12 | Code blocks, diffs and tiles inside a card. |
-| `space-unit` | 4 px | 3 | 6 | Every padding and gap below is a multiple of this unit. |
-| `font-sans` | `system-ui, -apple-system, "Segoe UI", sans-serif` | | | At most 8 families. The host appends `system-ui, sans-serif`. |
-| `font-mono` | `ui-monospace, "SF Mono", Menlo, Consolas, monospace` | | | At most 8 families. The host appends `ui-monospace, monospace`. |
-| `text-base` | 13 px | 12 | 16 | Drives the type scale below. |
-| `host-island-height` | 36 px | 36 | 36 | Locked for every origin. The two host islands and the static bar of the boot page and Recovery use it. |
-| `sidebar-left-width` | 264 px | 200 | 420 | Drag resize uses the same range. |
-| `sidebar-right-width` | 320 px | 240 | 560 | Drag resize uses the same range. |
-| `panel-bottom-height` | 220 px | 120 | 60 percent of (viewport height - 56) | |
+| `radius-overlay` | 14 px | 12 | 18 | The run dock and the command palette. |
+| `radius-card` | 10 px | 8 | 12 | Prompt blocks, cards, member cards, error and approval cards. |
+| `radius-block` | 6 px | 4 | 8 | Buttons, chips, step rows, tags and list rows. Controls in the run dock are concentric with it. |
+| `space-unit` | 4 px | 3 | 6 | All paddings and gaps are multiples of this unit. |
+| `font-sans` | `system-ui, -apple-system, "SF Pro Text", "Segoe UI", Roboto, sans-serif` |  |  | At most 8 families. The host always appends system-ui, sans-serif. |
+| `font-mono` | `ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace` |  |  | At most 8 families. The host always appends ui-monospace, monospace. |
+| `text-base` | 13 px | 12 | 16 | Interface text size. Every type_scale step scales by text-base / 13. |
+| `host-island-height` | 40 px | 40 | 40 | Locked. The Ring 0 topbar and the static bar of the boot page and Recovery are never resized by an override. |
+| `sidebar-left-width` | 232 px | 200 | 420 | Default width of the run rail. User drag is clamped to the same range. |
+| `sidebar-right-width` | 420 px | 420 | 560 | Default width of the right stage. User drag is clamped to the same range. |
+| `panel-bottom-height` | 220 px | 120 | 60 percent of (viewport height - 56) | Max is 60 percent of the viewport height below the topbar. |
 
-`panel-bottom-height` is clamped to 60 percent of the viewport height below the host islands (`0.6 * (viewport_height - 56)`).
+`panel-bottom-height` is clamped to 60 percent of the viewport height below the topbar (`0.6 * (viewport_height - 56)`).
 
-The radius ranges do not overlap, so an override keeps the ladder in order. Controls are capsules (radius is half the height). A shape nested inside another keeps one center: its radius is the outer radius minus the inset (`GeometryTokens::concentric`). A focus ring 3 px outside a control is a capsule of the ring height.
+The radius ranges do not overlap, so an override keeps the ladder in order: 6 for buttons, chips, step rows and list rows, 8 for buttons inside the run dock and palette rows (14 minus 6, `GeometryTokens::concentric`), 10 for prompt blocks and cards, 14 for the run dock and the command palette. Status badges and switches are capsules (radius is half the height).
 
-Type scale at the default `text-base` of 13 px. Every step scales by `text-base / 13`, and line heights round to whole pixels. The host islands keep a fixed 13 px base.
+Type scale at the default `text-base` of 13 px. Every step scales by `text-base / 13`, and line heights round to whole pixels. The topbar keeps a fixed 13 px base. Numbers that change while a run streams always use the monospaced stack.
 
 | Step | Size / line | Use |
 |---|---|---|
-| `xs` | 11 / 16 | Capsules, badges, timestamps |
-| `sm` | 12 / 16 | Meta lines, sidebars, tool card details |
-| `base` | 13 / 18 | Interface labels, buttons, inputs |
-| `body` | 14 / 22 | Transcript prose |
-| `lg` | 15 / 22 | Titles |
-| `xl` | 18 / 26 | Empty state titles |
-| `code` | 12.5 / 19, monospaced | Code, paths, commands, hashes |
+| `xs` | 11 / 16 | Group labels, meta, receipts, shortcut keys |
+| `sm` | 12 / 16 | Rail rows and tool card details |
+| `base` | 13 / 18 | Interface labels, buttons |
+| `body` | 14.5 / 22 | Prompt blocks and the input |
+| `lg` | 15 / 24 | Transcript prose |
+| `xl` | 20 / 28 | Empty state workspace name |
+| `code` | 12 / 20, monospaced | Code, paths, commands, numbers |
 
 The web client can set a font scale from 1.0 to 1.5. It multiplies `text-base` after the override clamp, so layout, wrapping and hit regions follow it while a theme override still cannot pass 16 px.
 
-Weights: 400 body, 500 labels and buttons, 600 headings and the session title. Code never uses bold except syntax emphasis.
+Weights: 400 body, 500 names, the current item and prompt blocks, 600 the empty state workspace name. Code never uses bold except syntax emphasis.
 
 Spacing in units of `space-unit` (u): 0.5u, 1u, 1.5u, 2u, 3u, 4u, 6u, 8u (2, 4, 6, 8, 12, 16, 24, 32 px at default).
 
-Motion: 120 ms for hover and press, 160 ms for disclosure and tab changes, 200 ms for popovers and dialogs, ease out. `prefers-reduced-motion` sets all durations to 0. The running spinner rotates once per second and stops under reduced motion (the capsule keeps its word).
+Motion: 120 ms for hover and press, 160 ms for disclosure and tab changes, 200 ms for popovers and dialogs, ease out. The first message moves the run dock from the center to the bottom in 240 ms with `transform` only. Switching to an existing session places it at once. `prefers-reduced-motion` sets all durations to 0. The running spinner rotates once per second and stops under reduced motion.
 
-Elevation: light mode uses `0 1px 2px rgba(11,15,19,0.06)` for cards on hover and `0 8px 24px rgba(11,15,19,0.16)` for popovers and dialogs. Dark mode uses no shadow and relies on the surface ladder `canvas` < `paper` < `card` < `card-raised`.
+Elevation: the run dock floats on a soft shadow and a 150 px fade above it. The command palette and popovers use a deeper shadow. Dark mode relies on the surface ladder `canvas` < `paper` < `bubble` < `card-raised`.
 
 ## 5. Theme override safety clamp
 
 Plugins and user themes override tokens through `ThemeTokenStore`. The host validates every override in one pass before it reaches a frame. Overrides never fail silently and never produce an unreadable screen.
 
-`host-island-height` is locked for every origin. `ok`, `warn`, `err` and `deny` are locked for project and session origins. A user global theme may move them within 20 degrees of hue and must pass every contrast constraint. An alpha below 1 on a token other than glass or a separator is rejected with `invalid_color`. `glass-thick` keeps an alpha of at least 0.80. A lower request is raised to 0.80 and emits `alpha_clamped`.
+`host-island-height` is locked for every origin. `ok`, `warn`, `warn-dot`, `err` and `deny` are locked for project and session origins. A user global theme may move them within 20 degrees of hue and must pass every contrast constraint. An alpha below 1 on a token other than glass, a separator, `hover` or `selected` is rejected with `invalid_color`. `glass-thick` keeps an alpha of at least 0.80. A lower request is raised to 0.80 and emits `alpha_clamped`.
 
 **Color rules.**
 
 1. Accept `#RRGGBB` or `oklch(L C H)`. Anything else is rejected with `invalid_color`.
-2. Only glass and separator tokens accept alpha, as stated above.
+2. Only glass, separator, `hover` and `selected` tokens accept alpha, as stated above.
 3. Colors outside sRGB map into sRGB by lowering OKLCH chroma at fixed lightness and hue.
-4. Each token carries its constraint list in `theme-tokens.json` (`override_clamp.color.constraints`). Text pairs need 4.5. UI pairs need 3.0.
+4. Each token carries its constraint list in `theme-tokens.json` (`override_clamp.color.constraints`) with the minimums of section 3.5.
 5. If a pair fails, the host moves the OKLCH lightness of the foreground away from its background in steps of 0.005 until the ratio reaches the minimum plus 0.05. Hue stays fixed. If only the background came from the override, the host moves the background instead.
 6. The applied value is used and a diagnostic is emitted:
 
 ```json
-{"code": "contrast_clamped", "token": "ink-3", "theme": "dark",
- "requested": "#4A5056", "applied": "#898E94", "pair": "ink-3 on card",
- "ratio_before": 2.1, "ratio_after": 4.62, "plugin_id": "example.theme"}
+{"code": "contrast_clamped", "token": "ink-2", "theme": "dark",
+ "requested": "#4A4B48", "applied": "#7F807C", "pair": "ink-2 on card",
+ "ratio_before": 2.1, "ratio_after": 4.55, "plugin_id": "example.theme"}
 ```
 
 The search always ends: black or white reaches at least 4.58 against any opaque background, above both thresholds.

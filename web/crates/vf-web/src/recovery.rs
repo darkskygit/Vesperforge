@@ -46,7 +46,7 @@ pub fn validate_static_recovery_assets(html: &str, css: &str) -> Result<(), Stri
         "--ring0-surface:",
         "--ring0-ink:",
         "--ring0-accent:",
-        "--host-island-height: 36px",
+        "--host-island-height: 40px",
         "--paper:",
         "--ink:",
         "--accent:",
@@ -105,7 +105,7 @@ mod tests {
             ("surface", "card-raised"),
             ("ink", "ink"),
             ("accent", "accent"),
-            ("on-accent", "on-accent"),
+            ("on-accent", "canvas"),
         ] {
             let decl = format!(
                 "--ring0-{var}: {};",

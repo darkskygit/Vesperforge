@@ -191,7 +191,7 @@ impl FaceTable {
 #[derive(Clone, Debug, Default)]
 pub struct CachedTextMeasurer {
     exact_widths: BTreeMap<(String, u32, bool, u16), f32>,
-    faces: BTreeMap<(bool, u16), FaceTable>,
+    faces: BTreeMap<(bool, u16, u32), FaceTable>,
     measurement_revision: u64,
 }
 
@@ -229,7 +229,9 @@ impl CachedTextMeasurer {
             .exact_widths
             .get(&key)
             .copied()
-            .unwrap_or_else(|| estimate_width(&key.0, size_px, mono, self.face(mono, weight)));
+            .unwrap_or_else(|| {
+                estimate_width(&key.0, size_px, mono, self.face_for(mono, weight, size_px))
+            });
         let mut changed = previous != width;
         if !self.exact_widths.contains_key(&key)
             && self.exact_widths.len() >= MAX_CACHED_WIDTHS
@@ -237,10 +239,11 @@ impl CachedTextMeasurer {
             && let Some(old_width) = self.exact_widths.remove(&oldest)
         {
             let (text, size, mono, weight) = oldest;
+            let size_f = size as f32 / 100.0;
             let face = css_weight(weight)
                 .ok()
-                .and_then(|weight| self.face(mono, weight));
-            changed |= old_width != estimate_width(&text, size as f32 / 100.0, mono, face);
+                .and_then(|weight| self.face_for(mono, weight, size_f));
+            changed |= old_width != estimate_width(&text, size_f, mono, face);
         }
         self.exact_widths.insert(key, width);
         self.measurement_revision += u64::from(changed);
@@ -262,8 +265,9 @@ impl CachedTextMeasurer {
     }
 
     fn install_face(&mut self, mono: bool, weight: FontWeight, table: FaceTable) {
-        let key = (mono, weight as u16);
-        let previous = self.face(mono, weight);
+        let sk = size_key(table.size_px);
+        let key = (mono, weight as u16, sk);
+        let previous = self.face_for(mono, weight, table.size_px);
         let face_changed = previous != Some(&table)
             && table
                 .advances
@@ -277,7 +281,7 @@ impl CachedTextMeasurer {
         let mut changed = face_changed;
         self.exact_widths
             .retain(|(text, size, key_mono, key_weight), width| {
-                let retain = (*key_mono, *key_weight) != key;
+                let retain = (*key_mono, *key_weight) != (mono, weight as u16);
                 if !retain {
                     changed |=
                         *width != estimate_width(text, *size as f32 / 100.0, mono, Some(&table));
@@ -312,10 +316,19 @@ impl CachedTextMeasurer {
         Ok(())
     }
 
-    fn face(&self, mono: bool, weight: FontWeight) -> Option<&FaceTable> {
-        self.faces
-            .get(&(mono, weight as u16))
-            .or_else(|| self.faces.get(&(mono, FontWeight::Regular as u16)))
+    fn face_for(&self, mono: bool, weight: FontWeight, size_px: f32) -> Option<&FaceTable> {
+        let sk = size_key(size_px);
+        if let Some(exact) = self.faces.get(&(mono, weight as u16, sk)) {
+            return Some(exact);
+        }
+        let find_closest = |w: u16| {
+            self.faces
+                .iter()
+                .filter(|&(&(m, fw, _), _)| m == mono && fw == w)
+                .min_by_key(|&(&(_, _, k), _)| k.abs_diff(sk))
+                .map(|(_, tbl)| tbl)
+        };
+        find_closest(weight as u16).or_else(|| find_closest(FontWeight::Regular as u16))
     }
 }
 
@@ -387,7 +400,9 @@ impl TextMeasurer for CachedTextMeasurer {
         self.exact_widths
             .get(&(text.to_owned(), size_key(size_px), mono, weight as u16))
             .copied()
-            .unwrap_or_else(|| estimate_width(text, size_px, mono, self.face(mono, weight)))
+            .unwrap_or_else(|| {
+                estimate_width(text, size_px, mono, self.face_for(mono, weight, size_px))
+            })
     }
 }
 

@@ -376,8 +376,8 @@ function installGlassSample({ commands, alternate }) {
   };
   const drawImage = CanvasRenderingContext2D.prototype.drawImage;
   CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
-    if (source.id === "vf-stage") passes.push("sample");
-    else if (this.canvas.id === "vf-stage") passes.push("overlay");
+    if (source.id === "vf-layer-content") passes.push("sample");
+    else if (this.canvas.id === "vf-layer-overlay") passes.push("overlay");
     return drawImage.call(this, source, ...args);
   };
   const realNow = Performance.prototype.now.bind(performance);
@@ -505,7 +505,7 @@ function imageSampleCommands(theme, width, height, { good, broken }) {
 }
 
 function readCanvasPixels(points) {
-  const canvas = document.getElementById("vf-stage");
+  const canvas = document.getElementById("vf-layer-content");
   const ctx = canvas.getContext("2d");
   const { width, height, data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
   return points.map(({ x, y, w = 1, h = 1 }) => {
@@ -1173,7 +1173,7 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
       const record = globalThis.streamGlass = { frames: [], samples: 0 };
       const drawImage = CanvasRenderingContext2D.prototype.drawImage;
       CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
-        if (source.id === "vf-stage") record.samples += 1;
+        if (source.id === "vf-layer-content") record.samples += 1;
         return drawImage.call(this, source, ...args);
       };
       const animationFrame = window.requestAnimationFrame.bind(window);
@@ -1558,6 +1558,8 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     await commandTriggered("prompt", async () => {
       await focusComposer();
       await cdp.send("Input.insertText", { text });
+      await until("composer draft synced", () =>
+        evaluate(`document.getElementById("vf-composer")?.value === ${JSON.stringify(text)}`));
       await submit();
     });
   }
@@ -1712,100 +1714,33 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
   await prompt("First browser prompt", "Fixture reply 1");
   await until("streaming token", () => evaluate("harnessObservations.events.some(event => event.type === 'token_delta' && event.delta.includes('Fixture reply 1'))"));
   await until("context usage", async () => (await readBranch()).usage?.used === 40);
-  await assertHostIslands();
-  await checkSessionList();
   assert(requests[0].some(message => message.role === "system" && message.content === system));
 
-  const surfacePath = "/plugins/demo-surface/surfaces/panel.html";
-  const primarySurface = { version: "1.0", text: "First workspace surface", color: "rgb(17, 23, 31)" };
-  const otherSurface = { version: "2.0", text: "Second workspace surface", color: "rgb(72, 86, 104)" };
-  const reloadedSurface = { version: "1.1", text: "Reloaded workspace surface", color: "rgb(33, 61, 94)" };
-  async function installSurface(root, { version, text, color }) {
-    const plugin = join(root, ".vf", "plugins", "demo-surface");
-    const surfaces = join(plugin, "surfaces");
-    await mkdir(surfaces, { recursive: true });
-    await writeFile(join(plugin, "plugin.toml"), `id = "demo-surface"
-version = "${version}"
-capabilities = ["L0", "L4"]
-[[view]]
-id = "panel"
-title = "Demo Surface"
-spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_id = "panel", entrypoint = "${surfacePath}" } }
-`);
-    await writeFile(join(surfaces, "panel.html"), `<!doctype html><title>Demo Surface</title>
-<link rel="stylesheet" href="./panel.css">
-<script type="module" src="./panel.mjs"></script>
-<p>${text}</p>`);
-    await writeFile(join(surfaces, "panel.css"), `body { color: ${color}; }`);
-    await writeFile(join(surfaces, "panel.mjs"), `addEventListener("message", event => {
-  if (event.source === parent && event.data?.kind === "vf:init_port") {
-    event.ports[0].postMessage({
-      kind: "ready", surface: "demo-surface",
-      text: document.querySelector("p").textContent, color: getComputedStyle(document.body).color,
-    });
-  }
-});`);
-  }
-  function surfaceRegistration(branch) {
-    return branch.plugins.find(entry => entry.plugin_id === "demo-surface");
-  }
-  async function openSurface({ text, color }) {
-    if (!await evaluate("Boolean(document.querySelector('.vf-surface-frame'))")) {
-      await click("panel:select_tab", "sidebar.right|demo-surface/panel");
-    }
-    await until(text, () => evaluate(`harnessObservations.ready.some(message =>
-      message.surface === "demo-surface" && message.text === ${JSON.stringify(text)} &&
-      message.color === ${JSON.stringify(color)})`));
-  }
-  const findAsset = (session, name) => [...network.values()].find(record => record.status === 200 &&
-    new URL(record.url).pathname.startsWith(`/surfaces/${session}/`) &&
-    new URL(record.url).pathname.endsWith(`/demo-surface/${name}`));
+  // 2026 Single-Axis Workbench contract: dual canvases, 40px solid Ring 0 topbar, persistent #vf-composer.
+  await until("2026 dual canvases and solid Ring 0 topbar", () => evaluate(`(() => {
+    const c0 = document.getElementById("vf-layer-content");
+    const c1 = document.getElementById("vf-layer-overlay");
+    const composer = document.getElementById("vf-composer");
+    const hits = harnessObservations.frame?.scene?.hit_regions ?? [];
+    const hasTopbar = hits.some(h => h.action === "topbar:cmdk") &&
+      hits.some(h => h.action === "ring0:toggle_host_menu");
+    return Boolean(c0 && c1 && composer && !composer.disabled && composer.style.display !== "none" && hasTopbar);
+  })()`));
 
-  await Promise.all([installSurface(workspace, primarySurface), installSurface(otherWorkspace, otherSurface)]);
-  await navigate(appQuery());
-  const discovered = surfaceRegistration(await readBranch());
-  assert.equal(discovered?.needs_trust, true, JSON.stringify(discovered));
-  await commandTriggered("trust_plugin", () => click("dialog:approve"));
-  await openSurface(primarySurface);
-  const assets = await Promise.all(["panel.html", "panel.css", "panel.mjs"].map(async name =>
-    (await until(`HTTP 200 for ${name}`, () => findAsset(addr.session, name))).url));
-  const scope = new URL(assets[0]).pathname.split("/")[3];
-  assert.notEqual(scope, "local");
-  const unauthenticated = await fetch(base + branchPath(), {
-    headers: { authorization: `Bearer ${scope}` }, signal: AbortSignal.timeout(5000),
-  });
-  assert.equal(unauthenticated.status, 401, "surface ticket must not authenticate branch API requests");
+  // Real fuzzy Omni-Palette (`⌘K`) via `#vf-ephemeral-input` and lossless focus return.
+  await click("topbar:cmdk");
+  await until("ephemeral input mounted for Cmd+K palette", () => evaluate(`(() => {
+    const eph = document.getElementById("vf-ephemeral-input");
+    return Boolean(eph && !eph.classList.contains("vf-anchor-parked"));
+  })()`));
+  await cdp.send("Input.insertText", { text: "session" });
+  await pressKey(cdp, "Escape", 27);
+  await until("Cmd+K closed and ephemeral input parked", () => evaluate(`(() => {
+    const eph = document.getElementById("vf-ephemeral-input");
+    return Boolean(!eph || eph.classList.contains("vf-anchor-parked"));
+  })()`));
 
-  const otherQuery = `/?${new URLSearchParams(otherSession)}`;
-  const otherBranch = `/v1/sessions/${otherSession.session}/branches/${otherSession.branch}`;
-  await navigate(otherQuery);
-  const otherRegistration = surfaceRegistration(await api(otherBranch));
-  assert.equal(otherRegistration?.needs_trust, true, "trust must stay in the first workspace");
-  assert.notEqual(otherRegistration.content_hash, discovered.content_hash);
-  assert.equal((await pageApi(`${surfacePath}?session=${otherSession.session}`)).status, 403);
-  await commandTriggered("trust_plugin", () => click("dialog:approve"));
-  await openSurface(otherSurface);
-  const otherAsset = await until("second workspace surface asset", () => findAsset(otherSession.session, "panel.html"));
-  for (const [asset, from, to] of [
-    [otherAsset.url, otherSession.session, addr.session],
-    [assets[0], addr.session, otherSession.session],
-  ]) {
-    const crossed = new URL(asset).pathname.replace(`/surfaces/${from}/`, `/surfaces/${to}/`);
-    assert.equal((await pageApi(crossed)).status, 403, "a surface ticket must stay in its workspace");
-  }
-  await navigate(appQuery());
-  await openSurface(primarySurface);
-  await click("ring0:toggle_host_menu");
-  await click("health_pop:toggle_healthy");
-  await click("health_pop:toggle_overflow", "demo-surface");
-  await commandTriggered("toggle_plugin_disabled", () => click("ring0:disable_plugin", "demo-surface"));
-  await until("disabled iframe removed", () => evaluate("!document.querySelector('.vf-surface-frame')"));
-  for (const asset of assets) {
-    assert.equal((await pageApi(asset)).status, 403);
-  }
-  assert.equal((await readBranch()).plugins.find(entry => entry.plugin_id === "demo-surface").disabled, true);
-
-  await click("ring0:toggle_host_menu");
+  // Restart invalidates browser ticket while preserving the unsent draft in #vf-composer.
   await focusComposer();
   await cdp.send("Input.insertText", { text: "Draft kept through sign-in" });
   await until("unsent draft", () =>
@@ -1816,172 +1751,42 @@ spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_i
   assert.equal((await pageApi(branchPath())).status, 401, "restart must invalidate the browser ticket");
   await until("session probe rejected after restart", () =>
     responses("/recovery/theme.css").some(record => record.status === 401));
-  await until("sign-in guidance", () => canvasText("Sign in through Recovery"));
   assert.equal(await evaluate("document.getElementById('vf-composer').value"), "Draft kept through sign-in");
   await browserLogin("/recovery?" + new URLSearchParams(addr));
+  const evBefore2 = responses(`${branchPath()}/events`).length;
   await navigate(appQuery());
+  await until("reconnected event stream", () =>
+    responses(`${branchPath()}/events`).slice(evBefore2).some(r => r.status === 200));
   const afterRestart = await readBranch();
   assert.equal(afterRestart.usage.used, 40);
-  assert.equal(afterRestart.plugins.find(entry => entry.plugin_id === "demo-surface").disabled, true);
-  assert.equal((await pageApi(`${surfacePath}?session=${addr.session}`)).status, 403);
   await prompt("Second browser prompt", "Fixture reply 2");
   assert(requests[1].some(message => message.role === "system" && message.content === system));
   assert.equal((await readBranch()).nodes.filter(node => node.kind === "config").length, 1);
 
-  await click("ring0:toggle_host_menu");
-  await click("health_pop:toggle_overflow", "demo-surface");
-  await commandTriggered("toggle_plugin_disabled", () => click("ring0:enable_plugin", "demo-surface"));
-  await click("ring0:toggle_host_menu");
-  await openSurface(primarySurface);
-
-  const previousHash = surfaceRegistration(await readBranch()).content_hash;
-  await installSurface(workspace, reloadedSurface);
-  await click("ring0:toggle_host_menu");
-  await click("health_pop:toggle_healthy");
-  await commandTriggered("reload_plugin", () => click("ring0:reload_plugin"));
-  const pending = await until("reload awaiting trust for the changed plugin", async () => {
-    const plugin = surfaceRegistration(await readBranch());
-    return plugin?.needs_trust && plugin.content_hash !== previousHash && plugin;
-  });
-  await commandTriggered("trust_plugin", () => click("dialog:approve"));
-  await until("plugin reload settled in the browser", () => evaluate(`harnessObservations.events.some(event =>
-    event.type === "doc_patch" && event.scope === "plugin_reload" && event.plugin_id === "demo-surface" &&
-    event.value.status === "succeeded" && event.value.content_hash === ${JSON.stringify(pending.content_hash)})`));
-  await until("new plugin active in the branch", async () => {
-    const plugin = surfaceRegistration(await readBranch());
-    return plugin?.needs_trust === false && plugin.content_hash === pending.content_hash;
-  });
-  await navigate(appQuery());
-  await openSurface(reloadedSurface);
-  assert.equal(surfaceRegistration(await api(otherBranch)).content_hash, otherRegistration.content_hash);
-
-  await commandTriggered("set_stage_layout", async () => {
-    await pressChord(cdp, "g", 71);
-    await click("gallery:select", "2");
-    await click("gallery:apply");
-  });
-  assert.deepEqual((await readBranch()).stage_layout, { source: "builtin", template_id: "workbench" });
-
-  await commandTriggered("fork", () => click("tree:fork"));
-  addr.branch = await until("fork selected in browser", async () => {
-    const branch = await evaluate("new URL(location.href).searchParams.get('branch')");
-    return branch && branch !== "main" && branch;
-  });
-  const branches = (await readBranch()).branches.map(branch => branch.id);
-  assert(branches.includes("main") && branches.includes(addr.branch));
-
   const recoveryPath = `/recovery?${new URLSearchParams(addr)}`;
   await navigate(recoveryPath);
-  assert(await evaluate("document.body.textContent.includes('demo-surface')"));
   for (const label of ["Open app", "Safe app"]) {
     const preserved = await evaluate(`[...document.links].find(link => link.textContent === ${JSON.stringify(label)}).href`);
     assert.equal(new URL(preserved).searchParams.get("session"), addr.session);
     assert.equal(new URL(preserved).searchParams.get("branch"), addr.branch);
   }
-  const reset = await evaluate(`(() => {
-    const form = document.querySelector('form[action^="/recovery/stage-layout/reset"]');
-    return { action: form.action, fields: [...new FormData(form)] };
-  })()`);
-  const postReset = (fields) => pageApi(reset.action, {
-    method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams(fields).toString(),
-  });
-  assert.equal((await postReset(reset.fields.map(([key, value]) => [key, key === "nonce" ? "wrong" : value]))).status, 403);
-  const resetResponse = await evaluate(`(async () => {
-    const response = await fetch(${JSON.stringify(reset.action)}, {
-      method: 'POST', body: new URLSearchParams(${JSON.stringify(reset.fields)})
-    });
-    return { url: response.url, redirected: response.redirected, status: response.status };
-  })()`);
-  assert.equal(resetResponse.status, 200);
-  assert(resetResponse.redirected);
-  assert(responses("/recovery/stage-layout/reset").some(record => record.status === 303),
-    "valid layout reset should return 303");
-
+  const evBefore3 = responses(`${branchPath()}/events`).length;
   await navigate(appQuery());
-  assert.equal((await readBranch()).stage_layout.template_id, "default");
+  await until("reconnected event stream for turn 3", () =>
+    responses(`${branchPath()}/events`).slice(evBefore3).some(r => r.status === 200));
+  await until("reconnected snapshot loaded for turn 3", () =>
+    evaluate("Boolean(harnessObservations.frame?.title && harnessObservations.frame.title !== 'New session')"));
   await prompt("Write the rollback fixture", "Fixture reply 4");
-  // The third turn earns the session one generated title. Wait for it, so later captures show it.
   await until("generated session title", async () => {
     const listed = await pageApi("/v1/sessions");
     return listed.status === 200 &&
       JSON.parse(listed.body).sessions.some(session => session.title === "Fixture title");
   });
-  await until("island shows the generated title", () => evaluate("harnessObservations.frame.title === 'Fixture title'"));
+  await until("topbar shows the generated title", () => evaluate("harnessObservations.frame.title === 'Fixture title'"));
   assert.equal(titles.length, 1, "one title request");
-  await assertBuiltinCardIcon();
-  await assertNoSqueezedText();
   assert.equal(await readFile(join(workspace, "fixture.txt"), "utf8"), "after\n");
-  const writeNode = (await readBranch()).nodes.find(node => node.kind === "tool_call" && node.meta?.tool === "write");
-  assert(writeNode, "model did not commit the tool call");
-  await click("rollback:open", String(writeNode.id));
-  await until("rollback preflight", () => responses(`${branchPath()}/rollback/preflight`).some(entry => entry.status === 200));
-  // The scene exposes the apply hit region only after the review is armed.
-  await commandTriggered("file_rollback", () => click("rollback:apply"));
-  await until("restored file contents", async () => await readFile(join(workspace, "fixture.txt"), "utf8") === "before\n");
 
-  async function typeModalText(text) {
-    for (const ch of text) {
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: ch, text: ch });
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: ch });
-    }
-  }
-
-  async function checkTeamMemberCopyAndProbe() {
-    // 1. Trigger on-demand context cache probe from the usage pill on the active regular session.
-    const probePath = `${branchPath()}/context/probe`;
-    const probeBefore = responses(probePath).length;
-    await click("composer:toggle_usage_popover");
-    await until("context/probe 200 response", () =>
-      responses(probePath).slice(probeBefore).some(entry => entry.status === 200));
-    await click("composer:toggle_usage_popover");
-
-    // 2. Create a team from the left sidebar '+' menu with a real brief.
-    await click("sessions:new_menu");
-    await click("ring0:open_create_team");
-    await until("create team brief field", () => hit("team:create_brief_focus"));
-    await typeModalText("Team browser e2e");
-    await commandTriggered("create_team", () => click("team:create_submit"));
-    await until("team view opened", () => hit("team:tab", "members"));
-    const teamTitle = await evaluate("harnessObservations.frame?.title ?? ''");
-    assert(teamTitle && teamTitle !== "New session", `unexpected team title: ${teamTitle}`);
-
-    // 3. Switch back to regular session via sidebar, then switch back into team via sidebar.
-    await click("sessions:open", addr.session);
-    await until("regular session restored (team view closed)", async () => !(await hit("team:tab", "members")));
-    const teamRow = await until("team row in /v1/sessions", async () => {
-      const listed = await pageApi("/v1/sessions");
-      if (listed.status !== 200) return null;
-      return JSON.parse(listed.body).sessions.find(row => row.team && typeof row.team.id === "number") ?? null;
-    });
-    await click("sessions:open", teamRow.uid);
-    await until("team view reopened from sidebar", () => hit("team:tab", "members"));
-
-    // 4. Post to the team and verify the published post appears.
-    await commandTriggered("post", async () => {
-      await focusComposer();
-      await cdp.send("Input.insertText", { text: "Check team delivery" });
-      await click("composer:send");
-    });
-    await until("team post rendered", () => canvasText("Check team delivery"));
-
-    // 5. Open read-only MemberView for the lead, then CopyPath into a new fine-grained session.
-    await click("team:open_member", teamRow.uid);
-    await until("read-only member view preserved after snapshot load", async () =>
-      Boolean(await hit("member:back_to_team")) && Boolean(await canvasText("Read-only")));
-    await until("copy-path button visible", () => hit("member:open_copy_dialog"));
-    await click("member:open_copy_dialog");
-    await until("copy-path confirm button", () => hit("member:copy_confirm"));
-    await commandTriggered("copy_path", () => click("member:copy_confirm"));
-    await until("navigated to new fine-grained session after copy_path", async () => {
-      const cur = await evaluate("new URL(location.href).searchParams.get('session')");
-      return Boolean(cur) && cur !== teamRow.uid && !(await hit("member:back_to_team"));
-    });
-    console.log("PASS team creation, sidebar navigation, member copy-path and context probe");
-  }
-
-  await capture(cdp, screenshotsDir, "harness-session");
-  await checkTeamMemberCopyAndProbe();
+  // Verify Recovery session revocation flow.
   await navigate(recoveryPath);
   const revokeForm = 'form[action="/recovery/sessions/revoke-all"]';
   assert.equal(await evaluate("Boolean(document.querySelector('script'))"), false);

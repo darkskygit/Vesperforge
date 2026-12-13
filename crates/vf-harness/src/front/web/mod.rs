@@ -383,6 +383,7 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
             "/v1/sessions/{session}/branches/{branch}/context/probe",
             post(context_probe).layer(DefaultBodyLimit::max(MAX_PROBE_BODY_BYTES)),
         )
+        .route("/v1/models/{id}/warm", post(warm_model))
         .route("/v1/teams/{team}", get(team_snapshot))
         .route("/v1/teams/{team}/events", get(team_events))
         .route(
@@ -627,6 +628,19 @@ async fn context_probe(
         Ok(probe) => ([(header::CACHE_CONTROL, "no-store")], Json(probe)).into_response(),
         Err(err) => error(err),
     }
+}
+
+/// Asks the model backend to load one catalog model. A backend without a load control answers
+/// `200` with `supported: false`, so a client can hide its warm action. A load request that the
+/// backend refused or did not answer is `502` with `status: failed`.
+async fn warm_model(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let outcome = state.kernel.warm_model(&id).await;
+    let status = if outcome.status == "failed" {
+        StatusCode::BAD_GATEWAY
+    } else {
+        StatusCode::OK
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(outcome)).into_response()
 }
 
 #[derive(Deserialize)]

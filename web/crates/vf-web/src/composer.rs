@@ -167,7 +167,7 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandItem<'static>] = &[
 const SLASH_VISIBLE_ROWS: usize = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProjectSlashCommand {
+pub struct ProjectSlashCommand {
     pub label: String,
     pub description: String,
     pub action: String,

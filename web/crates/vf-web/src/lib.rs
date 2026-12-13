@@ -1,19 +1,35 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 pub mod app;
+pub mod bridge;
+pub mod browser_measure;
 pub mod builtins;
 pub mod composer;
+pub mod deck;
+#[cfg(feature = "visual-fixture")]
+pub mod demo;
 pub mod dialogs;
+pub mod inspector;
+pub mod launchpad;
+pub mod layout_row;
+pub mod palette;
+pub mod pulse;
+pub mod rail;
 pub mod recovery;
 pub mod ring0;
 pub mod rollback;
 pub mod slot_panels;
 pub mod stage_layout;
 pub mod state;
+pub mod stream;
+pub mod syntax;
+pub mod tokens;
+pub mod topbar;
 pub mod transcript;
 pub mod tree_nav;
 pub mod ui;
 pub mod view_renderer;
+pub mod workbench;
 
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_api;

@@ -18,6 +18,17 @@ pub enum RunPhase {
     Fenced,
 }
 
+/// What a running step is doing now. A stage comes from an event the harness saw, never from
+/// elapsed time.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunProgressStage {
+    LoadingWeights,
+    Prefilling,
+    Decoding,
+    RunningTool,
+}
+
 /// Incremental server-sent event payload for browser and headless clients.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -72,6 +83,23 @@ pub enum ServerEvent {
         /// Only a driver waiting for input can resume with this key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_turn_key: Option<String>,
+    },
+    /// Volatile stage of a running step. `completed` of `total` and `percent` are set only
+    /// when the backend reported them. A client shows what is set and nothing else.
+    RunProgress {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+        epoch: u64,
+        stage: RunProgressStage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     ToolCallUpdated {
         session_uid: String,
@@ -441,6 +469,54 @@ mod tests {
             Ok(val) => val,
             Err(err) => panic!("unexpected error: {err}"),
         }
+    }
+
+    #[test]
+    fn run_progress_writes_only_the_reported_fields() -> Result<(), serde_json::Error> {
+        let progress = |stage, completed, total, percent, detail: Option<&str>| {
+            ServerEvent::RunProgress {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 7,
+                epoch: 2,
+                stage,
+                completed,
+                total,
+                percent,
+                detail: detail.map(ToOwned::to_owned),
+            }
+        };
+        let head = json!({"type": "run_progress", "session_uid": "s1", "branch_id": "main", "run_id": 7, "epoch": 2});
+        let with = |extra: Value| {
+            let mut wire = head.clone();
+            wire.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            wire
+        };
+        let cases = [
+            (
+                progress(RunProgressStage::LoadingWeights, None, None, Some(74.0), None),
+                with(json!({"stage": "loading_weights", "percent": 74.0})),
+            ),
+            (
+                progress(RunProgressStage::Prefilling, Some(64_000), Some(140_000), None, None),
+                with(json!({"stage": "prefilling", "completed": 64_000, "total": 140_000})),
+            ),
+            (
+                progress(RunProgressStage::Decoding, None, None, None, None),
+                with(json!({"stage": "decoding"})),
+            ),
+            (
+                progress(RunProgressStage::RunningTool, None, None, None, Some("bash")),
+                with(json!({"stage": "running_tool", "detail": "bash"})),
+            ),
+        ];
+        for (event, wire) in cases {
+            assert_eq!(serde_json::to_value(&event)?, wire);
+            assert_eq!(serde_json::from_value::<ServerEvent>(wire)?, event);
+        }
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,432 @@
+use vf_gpui::layout::Rect;
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::text::TextMeasurer;
+
+use crate::layout_row::{CHIP_GAP, CHIP_H, ICON_BOX_16};
+use crate::state::{ClientState, PermissionMode};
+use crate::tokens::{
+    NARROW_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole,
+    truncate_end,
+};
+use crate::ui::{block_hits, hit};
+
+/// Summary of uncommitted/branch changes shown in the topbar Changes chip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TopbarChanges {
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// Renders the solid `40px` (`44px` narrow) Ring 0 Topbar matching `r2-fable-unified.md` §1.3 & §4.1.
+#[allow(clippy::too_many_arguments)]
+pub fn render_topbar(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    state: &ClientState,
+    workspace_name: &str,
+    session_title: &str,
+    branch_id: &str,
+    branch_name: &str,
+    branch_count: usize,
+    is_empty: bool,
+    changes: &TopbarChanges,
+    sidebar_open: bool,
+    changes_open: bool,
+    map_open: bool,
+    rect: Rect,
+    viewport_w: f32,
+) -> Rect {
+    let narrow = viewport_w < NARROW_BREAKPOINT;
+    let h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
+    let bar = Rect::new(rect.x, rect.y, rect.w, h);
+
+    scene.fill_rect(bar, pal.bg1, 0.0);
+    scene.line(bar.x, bar.bottom() - 0.5, bar.right(), bar.bottom() - 0.5, pal.line, 1.0);
+    block_hits(scene, bar, "topbar:bg");
+
+    let ui_tm = TypeRole::Ui.metrics();
+    let mono_tm = TypeRole::Mono.metrics();
+    let meta_tm = TypeRole::mono_meta();
+    let cy = bar.y + bar.h * 0.5;
+    let mut lx = bar.x + 6.0;
+
+    // 1. Sidebar toggle `[◧]` (never filled when open; hover only)
+    let sb_rect = Rect::new(lx, cy - 14.0, 28.0, 28.0);
+    draw_icon_btn(scene, pal, sb_rect, IconId::Sidebar, "topbar:sidebar", false);
+    let _ = sidebar_open;
+    lx = sb_rect.right() + 4.0;
+
+    // 2. Right-side anchors first so we know max width for breadcrumb
+    let mut rx = bar.right() - (if narrow { 8.0 } else { 10.0 });
+
+    // `···` host menu
+    let menu_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+    let menu_m = scene.motion("ring0:menu");
+    if menu_m.hover > 0.0 {
+        scene.fill_rect(menu_rect, pal.hover.faded(menu_m.hover), R_CHIP);
+    }
+    scene.mark_hit_styled("ring0:menu");
+    scene.icon(
+        IconId::More,
+        Rect::new(menu_rect.x + 6.0, menu_rect.y + 6.0, 16.0, 16.0),
+        pal.fg2,
+        ICON_STROKE,
+    );
+    scene.push_hit(vf_gpui::input::HitRegion {
+        id: "ring0:menu".to_owned(),
+        rect: menu_rect,
+        cursor: vf_gpui::input::CursorKind::Pointer,
+        action: "ring0:toggle_host_menu".to_owned(),
+        payload: String::new(),
+    });
+    rx = menu_rect.x - 4.0;
+
+    // `⌘K` Omni-Palette chip
+    let cmdk_w = if narrow {
+        34.0
+    } else {
+        9.0 + 16.0 + 6.0 + measurer.measure_width("⌘K", meta_tm.size, true) + 9.0
+    };
+    let cmdk_rect = Rect::new(rx - cmdk_w, cy - 13.0, cmdk_w, 26.0);
+    draw_chip_bg(scene, pal, cmdk_rect, "topbar:cmdk", false);
+    if narrow {
+        draw_search_icon(scene, Rect::new(cmdk_rect.x + 10.0, cy - 7.0, 14.0, 14.0), pal.fg2);
+    } else {
+        draw_search_icon(scene, Rect::new(cmdk_rect.x + 10.0, cy - 7.0, 14.0, 14.0), pal.fg2);
+        scene.text(
+            cmdk_rect.x + 30.0,
+            cy - meta_tm.line_height * 0.5,
+            "⌘K",
+            pal.fg3,
+            meta_tm.size,
+            meta_tm.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+    }
+    hit(scene, cmdk_rect, "topbar:cmdk", "");
+    rx = cmdk_rect.x - 4.0;
+
+    // Conditional Ring 0 Danger Pill: ONLY when `Full access` or `Safe mode`!
+    let full_access = state
+        .permissions
+        .as_ref()
+        .is_some_and(|p| p.mode == PermissionMode::FullAccess);
+    if state.safe_mode || full_access {
+        let danger_label = if state.safe_mode {
+            "Safe mode"
+        } else {
+            "Full access"
+        };
+        let dw = 8.0 + ICON_BOX_16 + CHIP_GAP + measurer.measure_weighted(danger_label, ui_tm.size, false, FontWeight::Medium) + 8.0;
+        let d_rect = Rect::new(rx - dw, cy - CHIP_H * 0.5, dw, CHIP_H);
+        scene.fill_rect(d_rect, pal.amber_bg, R_CHIP);
+        scene.stroke_rect(d_rect, pal.amber_line, 1.0, R_CHIP, false);
+        scene.icon(
+            if state.safe_mode {
+                IconId::Shield
+            } else {
+                IconId::Warning
+            },
+            Rect::new(d_rect.x + 9.0, cy - 8.0, ICON_BOX_16, ICON_BOX_16),
+            pal.amber,
+            ICON_STROKE,
+        );
+        scene.text(
+            d_rect.x + 9.0 + ICON_BOX_16 + CHIP_GAP,
+            cy - ui_tm.line_height * 0.5,
+            danger_label,
+            pal.amber,
+            ui_tm.size,
+            ui_tm.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            None,
+        );
+        hit(scene, d_rect, "topbar:danger_badge", "");
+        rx = d_rect.x - 4.0;
+    }
+
+    // Changes chip `[± N  +A −D]` (only when `changes.files > 0`)
+    if changes.files > 0 {
+        let count_str = format!("{}", changes.files);
+        let add_str = format!("+{}", changes.added);
+        let del_str = format!("−{}", changes.removed);
+        let cw = if narrow {
+            9.0 + ICON_BOX_16 + CHIP_GAP + measurer.measure_width(&count_str, mono_tm.size, true) + 9.0
+        } else {
+            9.0 + ICON_BOX_16
+                + CHIP_GAP
+                + measurer.measure_width(&count_str, mono_tm.size, true)
+                + 6.0
+                + measurer.measure_width(&add_str, mono_tm.size, true)
+                + 5.0
+                + measurer.measure_width(&del_str, mono_tm.size, true)
+                + 10.0
+        };
+        let c_rect = Rect::new(rx - cw, cy - CHIP_H * 0.5, cw, CHIP_H);
+        draw_chip_bg(scene, pal, c_rect, "topbar:changes", changes_open);
+        let mut cx = c_rect.x + 9.0;
+        draw_plus_minus_icon(scene, Rect::new(cx + 1.0, cy - 7.0, 14.0, 14.0), if changes_open { pal.fg1 } else { pal.fg2 });
+        cx += ICON_BOX_16 + CHIP_GAP;
+        scene.text(
+            cx,
+            cy - mono_tm.line_height * 0.5,
+            &count_str,
+            pal.fg1,
+            mono_tm.size,
+            mono_tm.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        cx += measurer.measure_width(&count_str, mono_tm.size, true) + 6.0;
+        if !narrow {
+            if changes.added > 0 {
+                scene.text(
+                    cx,
+                    cy - mono_tm.line_height * 0.5,
+                    &add_str,
+                    pal.green,
+                    mono_tm.size,
+                    mono_tm.line_height,
+                    true,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
+                cx += measurer.measure_width(&add_str, mono_tm.size, true) + 5.0;
+            }
+            if changes.removed > 0 {
+                scene.text(
+                    cx,
+                    cy - mono_tm.line_height * 0.5,
+                    &del_str,
+                    pal.red,
+                    mono_tm.size,
+                    mono_tm.line_height,
+                    true,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
+            }
+        }
+        hit(scene, c_rect, "topbar:changes", "");
+        rx = c_rect.x - 4.0;
+    }
+
+    // 3. Branch chip (only if `branch_count > 1`), placed after breadcrumb
+    let branch_chip_w = if branch_count > 1 {
+        let count_s = format!("{branch_count}");
+        if narrow {
+            47.0
+        } else {
+            10.0 + 16.0
+                + 6.0
+                + measurer.measure_width(branch_name, mono_tm.size, true)
+                + 6.0
+                + measurer.measure_width(&count_s, meta_tm.size, true)
+                + 10.0
+        }
+    } else {
+        0.0
+    };
+
+    // 4. Breadcrumb `workspace / title ▾`
+    let max_crumb_w = (rx - lx - branch_chip_w - 12.0).max(80.0);
+    let ws_text = if narrow { "" } else { workspace_name };
+    let ws_w = if ws_text.is_empty() {
+        0.0
+    } else {
+        measurer.measure_width(ws_text, ui_tm.size, false) + 16.0
+    };
+    let chev_w = if is_empty { 0.0 } else { 16.0 };
+    let title_max_w = (max_crumb_w - ws_w - chev_w - 12.0).max(40.0);
+    let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
+    let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
+    let crumb_w = (6.0 + ws_w + title_w + chev_w + 6.0).min(max_crumb_w);
+    let crumb_rect = Rect::new(lx, cy - 14.0, crumb_w, 28.0);
+    let crumb_motion = scene.motion("topbar:crumb");
+    if crumb_motion.hover > 0.0 {
+        scene.fill_rect(crumb_rect, pal.hover.faded(crumb_motion.hover), R_CHIP);
+    }
+    scene.mark_hit_styled("topbar:crumb");
+
+    let mut cx = crumb_rect.x + 6.0;
+    if !ws_text.is_empty() {
+        scene.text(
+            cx,
+            cy - ui_tm.line_height * 0.5,
+            ws_text,
+            pal.fg2,
+            ui_tm.size,
+            ui_tm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        cx += measurer.measure_width(ws_text, ui_tm.size, false) + 6.0;
+        scene.text(
+            cx,
+            cy - ui_tm.line_height * 0.5,
+            "/",
+            pal.fg3,
+            ui_tm.size,
+            ui_tm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        cx += 10.0;
+    }
+    scene.text(
+        cx,
+        cy - ui_tm.line_height * 0.5,
+        &clipped_title,
+        pal.fg1,
+        ui_tm.size,
+        ui_tm.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some(title_max_w),
+    );
+    cx += title_w + 6.0;
+    if !is_empty {
+        scene.icon(
+            IconId::ChevDown,
+            Rect::new(cx, cy - 6.0, 12.0, 12.0),
+            pal.fg3,
+            ICON_STROKE,
+        );
+    }
+    hit(scene, crumb_rect, "topbar:crumb", "");
+    lx = crumb_rect.right() + 7.0;
+
+    if branch_count > 1 {
+        let b_rect = Rect::new(lx, cy - 13.0, branch_chip_w, 26.0);
+        draw_chip_bg(scene, pal, b_rect, "topbar:branch", map_open);
+        let mut bx = b_rect.x + 8.0;
+        scene.icon(
+            IconId::Fork,
+            Rect::new(bx, cy - 8.0, 16.0, 16.0),
+            if map_open { pal.fg1 } else { pal.fg2 },
+            ICON_STROKE,
+        );
+        bx += 22.0;
+        if !narrow {
+            scene.text(
+                bx,
+                cy - mono_tm.line_height * 0.5,
+                branch_name,
+                pal.fg2,
+                mono_tm.size,
+                mono_tm.line_height,
+                true,
+                FontWeight::Regular,
+                false,
+                None,
+            );
+            bx += measurer.measure_width(branch_name, mono_tm.size, true) + 6.0;
+        }
+        scene.text(
+            bx,
+            cy - mono_tm.line_height * 0.5,
+            format!("{branch_count}"),
+            pal.fg3,
+            mono_tm.size,
+            mono_tm.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        scene.push_hit(vf_gpui::input::HitRegion {
+            id: "ring0:branch".to_owned(),
+            rect: b_rect,
+            cursor: vf_gpui::input::CursorKind::Pointer,
+            action: "topbar:branch".to_owned(),
+            payload: branch_id.to_owned(),
+        });
+    }
+
+    bar
+}
+
+fn draw_icon_btn(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    rect: Rect,
+    icon: IconId,
+    action: &str,
+    active: bool,
+) {
+    let motion = scene.motion(action);
+    if active {
+        scene.fill_rect(rect, pal.sel, R_CHIP);
+    } else if motion.hover > 0.0 {
+        scene.fill_rect(rect, pal.hover.faded(motion.hover), R_CHIP);
+    }
+    scene.mark_hit_styled(action);
+    let fg = if motion.hover > 0.0 || active {
+        pal.fg1
+    } else {
+        pal.fg2
+    };
+    scene.icon(
+        icon,
+        Rect::new(rect.x + 6.0, rect.y + 6.0, 16.0, 16.0),
+        fg,
+        ICON_STROKE,
+    );
+    hit(scene, rect, action, "");
+}
+
+fn draw_chip_bg(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    rect: Rect,
+    id: &str,
+    active: bool,
+) {
+    let motion = scene.motion(id);
+    if active {
+        scene.fill_rect(rect, pal.sel, R_CHIP);
+    } else if motion.hover > 0.0 {
+        scene.fill_rect(rect, pal.hover.faded(motion.hover), R_CHIP);
+    }
+    scene.stroke_rect(rect, pal.line, 1.0, R_CHIP, false);
+    scene.mark_hit_styled(id);
+}
+
+fn draw_search_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_gpui::theme::Color) {
+    let r = rect.w * 0.32;
+    let cx = rect.x + rect.w * 0.42;
+    let cy = rect.y + rect.h * 0.42;
+    let circle = vf_gpui::scene::PathData::new().arc(cx, cy, r, 0.0, 360.0);
+    scene.path(&circle, color, Some(1.4));
+    scene.line(
+        cx + r * 0.72,
+        cy + r * 0.72,
+        rect.right() - 1.5,
+        rect.bottom() - 1.5,
+        color,
+        1.4,
+    );
+}
+
+fn draw_plus_minus_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_gpui::theme::Color) {
+    let cx = rect.x + rect.w * 0.5;
+    scene.line(cx, rect.y + 1.5, cx, rect.y + 6.5, color, 1.3);
+    scene.line(rect.x + 3.0, rect.y + 4.0, rect.right() - 3.0, rect.y + 4.0, color, 1.3);
+    scene.line(rect.x + 3.0, rect.bottom() - 2.5, rect.right() - 3.0, rect.bottom() - 2.5, color, 1.3);
+}

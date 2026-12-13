@@ -20,7 +20,8 @@ use vf_harness::kernel::{
     Cursor, EventStream, HostInjection, KernelConfig, KernelError, SessionKernel, db,
 };
 use vf_harness_proto::events::{
-    ApprovalDecision, ApprovalId, ContentPart, Envelope, KernelCommand, RunPhase, ServerEvent,
+    ApprovalDecision, ApprovalId, ContentPart, Envelope, KernelCommand, RunPhase,
+    RunProgressStage, ServerEvent,
 };
 use vf_harness_proto::tree::{ExecClass, NodeKind, OpId, SessionAddr};
 
@@ -990,6 +991,56 @@ async fn approval_waits_durably_and_resolves_once_by_fingerprint() {
         nodes
             .iter()
             .any(|n| n.kind == NodeKind::ToolResult && n.body == "Denied by the user")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progress_names_each_stage_the_kernel_saw_and_no_counts_it_was_not_told() {
+    use RunProgressStage::{Decoding, Prefilling, RunningTool};
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), ToolDecision::Allow);
+    let main = h
+        .kernel
+        .open(dir.path().to_path_buf(), HostInjection::default())
+        .await
+        .unwrap();
+    let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
+    h.gate.release("G1");
+    let mut stages = Vec::new();
+    for (op, text) in [("p1", "hello"), ("p2", "call gate G1")] {
+        h.kernel
+            .dispatch(prompt(&main, op, text, None))
+            .await
+            .unwrap();
+        loop {
+            let env = until(&mut events, |e| {
+                is_phase(e, RunPhase::Done) || matches!(e.ev, ServerEvent::RunProgress { .. })
+            })
+            .await;
+            match env.ev {
+                ServerEvent::RunProgress {
+                    stage,
+                    completed: None,
+                    total: None,
+                    percent: None,
+                    detail,
+                    ..
+                } => stages.push((op, stage, detail)),
+                ServerEvent::RunProgress { .. } => panic!("unreported counts: {:?}", env.ev),
+                _ => break,
+            }
+        }
+    }
+    let gate = Some("gate".to_owned());
+    assert_eq!(
+        stages,
+        vec![
+            ("p1", Prefilling, None),
+            ("p1", Decoding, None),
+            ("p2", Prefilling, None),
+            ("p2", RunningTool, gate),
+            ("p2", Prefilling, None),
+        ]
     );
 }
 

@@ -17,13 +17,15 @@ use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use vf_harness_proto::events::{
-    ApprovalDecision, ApprovalId, ContentPart, Envelope, RunPhase, ServerEvent,
+    ApprovalDecision, ApprovalId, ContentPart, Envelope, RunPhase, RunProgressStage, ServerEvent,
 };
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
 
 use super::context;
-use super::model::{Delta, ModelRequest, ModelSelection, ModelTurn, ToolCallReq, Usage};
+use super::model::{
+    Delta, ModelRequest, ModelSelection, ModelTurn, Progress, ToolCallReq, Usage,
+};
 use super::sandbox_action::{self, Grant, Offer};
 use super::team;
 use super::team::budget::{self, RunLane, StreamPermit};
@@ -96,6 +98,8 @@ struct Draft {
     text: String,
     reasoning: String,
     written: Option<Instant>,
+    /// Set once the step reported or streamed its first output.
+    decoding: bool,
 }
 
 pub(crate) async fn drive(
@@ -616,6 +620,13 @@ async fn step_loop(
                 let draft = Mutex::new(Draft::default());
                 let sink =
                     |delta: Delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
+                // The request leaves now, so the backend reads the prompt until it reports more.
+                kernel.send_progress(
+                    addr,
+                    start,
+                    Some(step_base_seq),
+                    Progress::stage(RunProgressStage::Prefilling),
+                );
                 let turn = tokio::select! {
                     biased;
                     () = cancelled(cancel) => return Ok(End::Cancelled),
@@ -646,6 +657,16 @@ async fn step_loop(
                 }
             }
             CheckedDirective::RunTools => {
+                let names: Vec<&str> = calls.iter().map(|(_, call)| call.name.as_str()).collect();
+                kernel.send_progress(
+                    addr,
+                    start,
+                    None,
+                    Progress {
+                        detail: Some(names.join(", ")),
+                        ..Progress::stage(RunProgressStage::RunningTool)
+                    },
+                );
                 let mut tasks = JoinSet::new();
                 let mut batch = Vec::with_capacity(pending);
                 let writers = WriterBatch::new(start.workspace.clone(), pending);
@@ -1713,6 +1734,20 @@ pub(super) fn append_chain(
     Ok((ids, !moved))
 }
 
+fn progress_event(addr: &SessionAddr, start: &RunStart, progress: Progress) -> ServerEvent {
+    ServerEvent::RunProgress {
+        session_uid: addr.session.clone(),
+        branch_id: addr.branch.clone(),
+        run_id: start.run_id,
+        epoch: start.epoch.max(0) as u64,
+        stage: progress.stage,
+        completed: progress.completed,
+        total: progress.total,
+        percent: progress.percent,
+        detail: progress.detail,
+    }
+}
+
 impl SessionKernel {
     fn on_delta(
         &self,
@@ -1722,30 +1757,49 @@ impl SessionKernel {
         step_base_seq: u64,
         delta: Delta,
     ) {
-        let ev = {
+        let events = {
             let mut d = lock(draft);
-            let ev = match delta {
-                Delta::Text(text) => {
-                    d.text.push_str(&text);
-                    ServerEvent::TokenDelta {
-                        session_uid: addr.session.clone(),
-                        branch_id: addr.branch.clone(),
-                        run_id: start.run_id,
-                        epoch: start.epoch.max(0) as u64,
-                        delta: text,
-                    }
+            let mut events = Vec::with_capacity(2);
+            let first_output = !d.decoding;
+            let (text, reasoning) = match delta {
+                Delta::Progress(progress) => {
+                    d.decoding |= progress.stage == RunProgressStage::Decoding;
+                    drop(d);
+                    self.send_progress(addr, start, Some(step_base_seq), progress);
+                    return;
                 }
-                Delta::Reasoning(text) => {
-                    d.reasoning.push_str(&text);
-                    ServerEvent::ReasoningDelta {
-                        session_uid: addr.session.clone(),
-                        branch_id: addr.branch.clone(),
-                        run_id: start.run_id,
-                        epoch: start.epoch.max(0) as u64,
-                        delta: text,
-                    }
-                }
+                Delta::Text(text) => (Some(text), None),
+                Delta::Reasoning(text) => (None, Some(text)),
             };
+            // The first streamed output is the one event that proves decoding has started.
+            if first_output {
+                d.decoding = true;
+                events.push(progress_event(
+                    addr,
+                    start,
+                    Progress::stage(RunProgressStage::Decoding),
+                ));
+            }
+            if let Some(text) = text {
+                d.text.push_str(&text);
+                events.push(ServerEvent::TokenDelta {
+                    session_uid: addr.session.clone(),
+                    branch_id: addr.branch.clone(),
+                    run_id: start.run_id,
+                    epoch: start.epoch.max(0) as u64,
+                    delta: text,
+                });
+            }
+            if let Some(text) = reasoning {
+                d.reasoning.push_str(&text);
+                events.push(ServerEvent::ReasoningDelta {
+                    session_uid: addr.session.clone(),
+                    branch_id: addr.branch.clone(),
+                    run_id: start.run_id,
+                    epoch: start.epoch.max(0) as u64,
+                    delta: text,
+                });
+            }
             if d.written.is_none_or(|at| at.elapsed() >= DRAFT_INTERVAL) {
                 d.written = Some(Instant::now());
                 let body = json!({ "text": d.text, "reasoning": d.reasoning }).to_string();
@@ -1763,8 +1817,31 @@ impl SessionKernel {
                     );
                 }
             }
-            ev
+            events
         };
+        for ev in events {
+            self.send_volatile(addr, start, Some(step_base_seq), ev);
+        }
+    }
+
+    /// Broadcasts one stage of a running step. It is volatile like a delta.
+    fn send_progress(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        step_base_seq: Option<u64>,
+        progress: Progress,
+    ) {
+        self.send_volatile(addr, start, step_base_seq, progress_event(addr, start, progress));
+    }
+
+    fn send_volatile(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        step_base_seq: Option<u64>,
+        ev: ServerEvent,
+    ) {
         let _ = self.inner.bus.send(super::BusEvent {
             envelope: Envelope {
                 addr: addr.clone(),
@@ -1772,7 +1849,7 @@ impl SessionKernel {
                 seq: None,
                 ev,
             },
-            step_base_seq: Some(step_base_seq),
+            step_base_seq,
         });
     }
 

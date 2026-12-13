@@ -15,19 +15,27 @@ use llm_adapter::core::{
     CoreUsage, ModelReasoningMode, ReasoningConfig, ReasoningOrigin, StreamEvent,
     model_reasoning_mode,
 };
-use llm_adapter::stream::SseFrameDecoder;
+use llm_adapter::stream::{SseFrame, SseFrameDecoder};
 use llm_adapter::target::EgressPolicy;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use vf_harness_proto::events::RunProgressStage;
 
 use crate::ext::BoxFuture;
 use crate::kernel::Secret;
 use crate::kernel::model::usage::uncached_prompt_tokens;
 use crate::kernel::model::{
     CacheProbe, CacheProbeStatus, Delta, Effort, Message, Model, ModelCatalog, ModelError,
-    ModelIdentity, ModelRequest, ModelSelection, ModelTurn, ModelWindows, TitleGenerator,
-    TitleInput, ToolCallReq, Usage, title_messages,
+    ModelIdentity, ModelRequest, ModelSelection, ModelTurn, ModelWindows, Progress,
+    TitleGenerator, TitleInput, ToolCallReq, Usage, WarmOutcome, title_messages,
 };
+
+/// Stream event in which `vesperforge-serve` reports the stage of a response.
+const PROGRESS_EVENT: &str = "response.vf.progress";
+/// How long a request may wait for its response head before the model snapshot is read, and how
+/// often it is read after that. A backend that answers at once is never asked.
+const LOAD_POLL: Duration = Duration::from_millis(250);
+
 
 /// One configured chat endpoint, such as a local `vesperforge-serve` or a remote API.
 pub struct AdapterModel {
@@ -82,18 +90,8 @@ impl AdapterModel {
     }
 
     async fn fetch_model_list(&self) -> Option<Value> {
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
-        let mut request = self.client.get(url).timeout(Duration::from_secs(5));
-        let token = self.api_key.expose();
-        if !token.is_empty() {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let body = response.bytes().await.ok()?;
-        serde_json::from_slice(&body).ok()
+        self.get_json(&format!("{}/models", self.base_url.trim_end_matches('/')))
+            .await
     }
 
     async fn probe(&self, req: ModelRequest) -> CacheProbe {
@@ -318,7 +316,9 @@ impl AdapterModel {
         for (name, value) in &http.headers {
             builder = builder.header(name, value);
         }
-        let mut response = builder.send().await.map_err(net)?;
+        let mut response = self
+            .send_watching_load(builder.send(), &selected.model, sink)
+            .await?;
         let status = response.status();
         if !status.is_success() {
             let kind = match status.as_u16() {
@@ -357,17 +357,138 @@ impl AdapterModel {
         while let Some(chunk) = response.chunk().await.map_err(net)? {
             pending.extend_from_slice(&chunk);
             for frame in decoder.push_chunk(&decode_utf8(&mut pending, false)) {
+                if let Some(progress) = progress_frame(&frame) {
+                    progress.into_iter().for_each(|p| sink(Delta::Progress(p)));
+                    continue;
+                }
                 collector.apply(parser.push_frame(frame).map_err(parse_err)?, sink)?;
             }
         }
         let mut frames = decoder.push_chunk(&decode_utf8(&mut pending, true));
         frames.extend(decoder.finish());
         for frame in frames {
+            if let Some(progress) = progress_frame(&frame) {
+                progress.into_iter().for_each(|p| sink(Delta::Progress(p)));
+                continue;
+            }
             collector.apply(parser.push_frame(frame).map_err(parse_err)?, sink)?;
         }
         collector.apply(parser.finish(), sink)?;
         Ok(collector.finish())
     }
+    /// Waits for the response head. While it waits on an OpenAI style endpoint it reads the
+    /// model snapshot, so a model that `vesperforge-serve` is still loading reports
+    /// `loading_weights` with the percent the snapshot holds. The head arrives only after the
+    /// model is resident, so a load that was seen ends in `prefilling`.
+    async fn send_watching_load(
+        &self,
+        send: impl std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+        model: &str,
+        sink: &(dyn Fn(Delta) + Send + Sync),
+    ) -> Result<reqwest::Response, ModelError> {
+        if !matches!(
+            self.protocol,
+            ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions
+        ) {
+            return send.await.map_err(net);
+        }
+        let mut send = std::pin::pin!(send);
+        let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + LOAD_POLL, LOAD_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut watching = true;
+        let mut last: Option<Progress> = None;
+        let response = loop {
+            tokio::select! {
+                biased;
+                response = &mut send => break response.map_err(net)?,
+                _ = poll.tick(), if watching => match self.load_progress(model).await {
+                    // The endpoint has no model lifecycle, so asking again tells nothing new.
+                    None => watching = false,
+                    Some(Some(progress)) if last.as_ref() != Some(&progress) => {
+                        sink(Delta::Progress(progress.clone()));
+                        last = Some(progress);
+                    }
+                    Some(_) => {}
+                },
+            }
+        };
+        if last.is_some() && response.status().is_success() {
+            sink(Delta::Progress(Progress::stage(RunProgressStage::Prefilling)));
+        }
+        Ok(response)
+    }
+
+    /// Reads one model snapshot. `None` means the endpoint reports no lifecycle `state`.
+    async fn load_progress(&self, model: &str) -> Option<Option<Progress>> {
+        let snapshot = self
+            .get_json(&format!("{}/models/{}", self.base_url.trim_end_matches('/'), path_segment(model)))
+            .await?;
+        load_progress(&snapshot)
+    }
+
+    async fn get_json(&self, url: &str) -> Option<Value> {
+        let mut request = self.client.get(url).timeout(Duration::from_secs(5));
+        let token = self.api_key.expose();
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = response.bytes().await.ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    /// Asks `vesperforge-serve` to make `model` resident. Another endpoint, or a server without
+    /// a model catalog, has no such control.
+    async fn warm_model(&self, model: &str) -> WarmOutcome {
+        if !self.catalog.options().iter().any(|option| option.id == model)
+            || !matches!(
+                self.protocol,
+                ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions
+            )
+        {
+            return WarmOutcome::unsupported();
+        }
+        let mut request = self
+            .client
+            .post(format!("{}/vf/v1/models/{}/load", endpoint_root(&self.base_url), path_segment(model)))
+            .timeout(Duration::from_secs(5));
+        let token = self.api_key.expose();
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        let Ok(response) = request.send().await else {
+            return WarmOutcome::failed();
+        };
+        let status = response.status();
+        let body: Value = response
+            .bytes()
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_slice(&body).ok())
+            .unwrap_or(Value::Null);
+        if !status.is_success() {
+            let code = body["error"]["code"].as_str().or_else(|| body["code"].as_str());
+            return if matches!(status.as_u16(), 404 | 405 | 501)
+                || code == Some("unsupported_capability")
+            {
+                WarmOutcome::unsupported()
+            } else {
+                WarmOutcome::failed()
+            };
+        }
+        match body["state"].as_str() {
+            Some(state) => WarmOutcome {
+                supported: true,
+                status: state.to_owned(),
+                load_progress_pct: load_percent(&body),
+            },
+            None => WarmOutcome::failed(),
+        }
+    }
+
     fn model_identity(&self, selected: &ModelSelection) -> ModelIdentity {
         ModelIdentity {
             provider: self.provider.clone(),
@@ -386,10 +507,88 @@ fn identity_hash(kind: &str, bytes: &[u8]) -> String {
 }
 
 fn cache_probe_url(base_url: &str) -> String {
-    let trimmed = base_url.trim_end_matches('/');
-    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
-    format!("{root}/vf/v1/cache/probe")
+    format!("{}/vf/v1/cache/probe", endpoint_root(base_url))
 }
+
+/// The server root of an endpoint URL that may end in `/v1`.
+fn endpoint_root(base_url: &str) -> &str {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed)
+}
+
+/// Percent encodes every byte of `raw` outside the URL unreserved set, so a model ID with a
+/// slash stays one path segment.
+fn path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// A percent in `0..=100`, or `None`.
+fn percent(value: &Value) -> Option<f32> {
+    value
+        .as_f64()
+        .filter(|pct| (0.0..=100.0).contains(pct))
+        .map(|pct| pct as f32)
+}
+
+fn load_percent(snapshot: &Value) -> Option<f32> {
+    percent(&snapshot["load_progress_pct"])
+}
+
+/// The load stage a model snapshot reports. `None` means the snapshot has no lifecycle `state`.
+fn load_progress(snapshot: &Value) -> Option<Option<Progress>> {
+    let state = snapshot["state"].as_str()?;
+    Some((state == "loading").then(|| Progress {
+        percent: load_percent(snapshot),
+        ..Progress::stage(RunProgressStage::LoadingWeights)
+    }))
+}
+
+/// `Some` when `frame` is a progress event, holding the progress if it is well formed. A
+/// malformed progress event is dropped and never reaches the chat stream parser.
+fn progress_frame(frame: &SseFrame) -> Option<Option<Progress>> {
+    match frame.event.as_deref() {
+        Some(PROGRESS_EVENT) => Some(
+            serde_json::from_str::<Value>(&frame.data)
+                .ok()
+                .and_then(|data| parse_progress(&data)),
+        ),
+        None if frame.data.contains(PROGRESS_EVENT) => {
+            let data: Value = serde_json::from_str(&frame.data).ok()?;
+            (data["type"] == PROGRESS_EVENT).then(|| parse_progress(&data))
+        }
+        _ => None,
+    }
+}
+
+fn parse_progress(data: &Value) -> Option<Progress> {
+    let stage = serde_json::from_value::<RunProgressStage>(data["stage"].clone()).ok()?;
+    let count = |key: &str| data[key].as_u64();
+    let (completed, total) = (count("completed"), count("total"));
+    if completed.zip(total).is_some_and(|(done, all)| done > all) {
+        return None;
+    }
+    Some(Progress {
+        stage,
+        completed,
+        total,
+        percent: percent(&data["percent"]),
+        detail: data["detail"]
+            .as_str()
+            .filter(|detail| !detail.is_empty())
+            .map(|detail| detail.chars().take(MAX_DETAIL_CHARS).collect()),
+    })
+}
+
+/// Longest stage detail kept from a backend.
+const MAX_DETAIL_CHARS: usize = 120;
 
 fn backend_config(base_url: &str, api_key: &str) -> BackendConfig {
     BackendConfig {
@@ -796,6 +995,10 @@ impl Model for AdapterModel {
 
     fn probe_context<'a>(&'a self, req: ModelRequest) -> BoxFuture<'a, CacheProbe> {
         Box::pin(self.probe(req))
+    }
+
+    fn warm<'a>(&'a self, model: &'a str) -> BoxFuture<'a, WarmOutcome> {
+        Box::pin(self.warm_model(model))
     }
 }
 
@@ -1243,5 +1446,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unreachable.probe_context(req).await, CacheProbe::unknown());
+    }
+
+    #[test]
+    fn progress_frames_keep_only_reported_well_formed_fields() {
+        use RunProgressStage::{Decoding, LoadingWeights, Prefilling};
+        let frame = |event: Option<&str>, data: Value| SseFrame {
+            event: event.map(ToOwned::to_owned),
+            data: data.to_string(),
+        };
+        let progress = |stage, completed, total, percent, detail: Option<&str>| Progress {
+            stage,
+            completed,
+            total,
+            percent,
+            detail: detail.map(ToOwned::to_owned),
+        };
+        let typed = |extra: Value| {
+            let mut data = json!({ "type": PROGRESS_EVENT });
+            data.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            data
+        };
+        let cases = [
+            (
+                frame(Some(PROGRESS_EVENT), json!({"stage": "prefilling", "completed": 64000, "total": 140000})),
+                Some(Some(progress(Prefilling, Some(64000), Some(140000), None, None))),
+            ),
+            (
+                frame(None, typed(json!({"stage": "loading_weights", "percent": 74}))),
+                Some(Some(progress(LoadingWeights, None, None, Some(74.0), None))),
+            ),
+            (
+                frame(None, typed(json!({"stage": "decoding", "percent": 140, "detail": ""}))),
+                Some(Some(progress(Decoding, None, None, None, None))),
+            ),
+            (
+                frame(None, typed(json!({"stage": "prefilling", "completed": 9, "total": 3}))),
+                Some(None),
+            ),
+            (frame(None, typed(json!({"stage": "thinking"}))), Some(None)),
+            (
+                frame(Some("response.output_text.delta"), json!({"delta": PROGRESS_EVENT})),
+                None,
+            ),
+            (
+                frame(None, json!({"type": "response.output_text.delta", "delta": PROGRESS_EVENT})),
+                None,
+            ),
+        ];
+        for (frame, want) in cases {
+            assert_eq!(progress_frame(&frame), want, "{}", frame.data);
+        }
+    }
+
+    #[test]
+    fn snapshots_report_loading_only_while_the_model_loads() {
+        let loading = |pct: Option<f32>| {
+            Some(Some(Progress {
+                percent: pct,
+                ..Progress::stage(RunProgressStage::LoadingWeights)
+            }))
+        };
+        let cases = [
+            (json!({"state": "loading", "load_progress_pct": 74}), loading(Some(74.0))),
+            (json!({"state": "loading"}), loading(None)),
+            (json!({"state": "loading", "load_progress_pct": -1}), loading(None)),
+            (json!({"state": "loaded", "load_progress_pct": 100}), Some(None)),
+            (json!({"id": "m", "object": "model"}), None),
+        ];
+        for (snapshot, want) in cases {
+            assert_eq!(load_progress(&snapshot), want, "{snapshot}");
+        }
+        assert_eq!(path_segment("org/Model-1.5_a~b:c"), "org%2FModel-1.5_a~b%3Ac");
+        assert_eq!(endpoint_root("http://h:1/v1/"), "http://h:1");
     }
 }

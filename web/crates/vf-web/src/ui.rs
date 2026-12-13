@@ -323,7 +323,7 @@ pub struct StreamingReveal {
 
 impl StreamingReveal {
     const BASE_CHARS_PER_SEC: f32 = 95.0;
-    const CATCHUP_RATE: f32 = 8.5;
+    const CATCHUP_RATE: f32 = 42.0;
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;

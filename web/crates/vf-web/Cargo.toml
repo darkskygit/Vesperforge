@@ -7,6 +7,10 @@ license.workspace = true
 publish.workspace = true
 description = "Slotted Wasm browser client for the Vesperforge harness"
 
+[features]
+default = []
+visual-fixture = []
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

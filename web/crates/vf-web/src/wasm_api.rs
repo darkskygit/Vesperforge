@@ -373,6 +373,24 @@ impl WasmClient {
         });
         val.to_string()
     }
+
+    /// Returns the active canvas text selection for `Cmd+C` clipboard copy.
+    pub fn selection_text(&self) -> String {
+        self.app.selection.selected_text()
+    }
+
+    /// Loads a deterministic 2026 visual-fixture state (`empty`, `active`,
+    /// `cmdk-error`, `team`, `narrow`, `deck-states`) or clears it with `""`/`"none"`.
+    #[cfg(feature = "visual-fixture")]
+    pub fn load_demo_state(&mut self, name: &str) {
+        self.app.load_demo_state(name);
+    }
+
+    /// Triggers a visual-fixture motion action (`demo:launchpad_send`, `demo:toggle_pulse`).
+    #[cfg(feature = "visual-fixture")]
+    pub fn trigger_demo_action(&mut self, action: &str) {
+        self.app.trigger_demo_action(action);
+    }
 }
 
 impl WasmClient {

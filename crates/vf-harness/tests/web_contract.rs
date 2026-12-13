@@ -194,6 +194,14 @@ const ROUTES: &[ExpectedRoute] = routes![
     ),
     (
         "mod",
+        "POST",
+        "/v1/models/{id}/warm",
+        "warm_model",
+        "/v1/models/m/warm",
+        Always
+    ),
+    (
+        "mod",
         "GET",
         "/v1/teams/{team}",
         "team_snapshot",

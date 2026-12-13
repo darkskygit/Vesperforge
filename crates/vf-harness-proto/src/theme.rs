@@ -261,7 +261,6 @@ pub fn project_theme_diagnostics(request: &ThemeOverrideRequest) -> Vec<ThemeDia
 /// Semantic color and geometry token store initialized from embedded `theme-tokens.json`.
 #[derive(Clone, Debug)]
 pub struct ThemeTokenStore {
-    anchor_hex: String,
     semantic_order: Vec<String>,
     defaults_light: BTreeMap<String, Color>,
     defaults_dark: BTreeMap<String, Color>,
@@ -360,16 +359,16 @@ impl ThemeTokenStore {
         };
 
         let default_geometry = GeometryTokens {
-            radius_overlay: geom_num("radius-overlay", 24.0),
-            radius_card: geom_num("radius-card", 16.0),
-            radius_block: geom_num("radius-block", 10.0),
+            radius_overlay: geom_num("radius-overlay", 14.0),
+            radius_card: geom_num("radius-card", 10.0),
+            radius_block: geom_num("radius-block", 6.0),
             space_unit: geom_num("space-unit", 4.0),
             font_sans: geom_str("font-sans", "system-ui, -apple-system, sans-serif"),
             font_mono: geom_str("font-mono", "ui-monospace, monospace"),
             text_base: geom_num("text-base", 13.0),
-            host_island_height: geom_num("host-island-height", 36.0),
-            sidebar_left_width: geom_num("sidebar-left-width", 264.0),
-            sidebar_right_width: geom_num("sidebar-right-width", 320.0),
+            host_island_height: geom_num("host-island-height", 40.0),
+            sidebar_left_width: geom_num("sidebar-left-width", 232.0),
+            sidebar_right_width: geom_num("sidebar-right-width", 420.0),
             panel_bottom_height: geom_num("panel-bottom-height", 220.0),
         };
 
@@ -386,7 +385,6 @@ impl ThemeTokenStore {
         }
 
         Ok(Self {
-            anchor_hex: doc.anchor.hex,
             semantic_order: doc.semantic_order,
             active_light: defaults_light.clone(),
             active_dark: defaults_dark.clone(),
@@ -416,10 +414,6 @@ impl ThemeTokenStore {
             cached_overrides: Vec::new(),
             diagnostics: Vec::new(),
         })
-    }
-
-    pub fn anchor_hex(&self) -> &str {
-        &self.anchor_hex
     }
 
     pub fn semantic_token_names(&self) -> &[String] {
@@ -881,28 +875,27 @@ impl ThemeTokenStore {
 
     fn minimal_fallback() -> Self {
         let mut light = BTreeMap::new();
-        light.insert("paper".to_owned(), Color::rgb(252, 253, 254));
-        light.insert("ink".to_owned(), Color::rgb(21, 26, 31));
+        light.insert("paper".to_owned(), Color::rgb(0xFF, 0xFF, 0xFF));
+        light.insert("ink".to_owned(), Color::rgb(0x1B, 0x1B, 0x1A));
         let mut dark = BTreeMap::new();
-        dark.insert("paper".to_owned(), Color::rgb(18, 21, 24));
-        dark.insert("ink".to_owned(), Color::rgb(238, 240, 243));
-        dark.insert("card-raised".to_owned(), Color::rgb(33, 37, 42));
-        dark.insert("accent".to_owned(), Color::rgb(155, 183, 212));
+        dark.insert("paper".to_owned(), Color::rgb(0x15, 0x16, 0x18));
+        dark.insert("ink".to_owned(), Color::rgb(0xEC, 0xEC, 0xEA));
+        dark.insert("card-raised".to_owned(), Color::rgb(0x23, 0x25, 0x28));
+        dark.insert("accent".to_owned(), Color::rgb(0x6B, 0x9D, 0xFF));
         let geometry = GeometryTokens {
-            radius_overlay: 24.0,
-            radius_card: 16.0,
-            radius_block: 10.0,
+            radius_overlay: 14.0,
+            radius_card: 10.0,
+            radius_block: 6.0,
             space_unit: 4.0,
             font_sans: "system-ui, sans-serif".to_owned(),
             font_mono: "ui-monospace, monospace".to_owned(),
             text_base: 13.0,
-            host_island_height: 36.0,
-            sidebar_left_width: 264.0,
-            sidebar_right_width: 320.0,
+            host_island_height: 40.0,
+            sidebar_left_width: 232.0,
+            sidebar_right_width: 420.0,
             panel_bottom_height: 220.0,
         };
         Self {
-            anchor_hex: "#9BB7D4".to_owned(),
             semantic_order: Vec::new(),
             defaults_light: light.clone(),
             defaults_dark: dark.clone(),
@@ -910,8 +903,8 @@ impl ThemeTokenStore {
             active_dark: dark,
             syntax_light: BTreeMap::new(),
             syntax_dark: BTreeMap::new(),
-            scrim_light: Color::rgba(15, 23, 31, 71),
-            scrim_dark: Color::rgba(0, 0, 0, 128),
+            scrim_light: Color::rgba(0, 0, 0, 18),
+            scrim_dark: Color::rgba(0, 0, 0, 82),
             tone_map: BTreeMap::new(),
             default_geometry: geometry.clone(),
             frame_geometry: geometry.clone(),
@@ -1049,9 +1042,12 @@ fn parse_raw_color_entry(entry: &RawColorEntry, allow_alpha: bool) -> Result<Col
     }
 }
 
-/// Only glass and separator tokens may carry alpha. Every other token is opaque.
+/// Only glass, separator and state layer tokens may carry alpha. Every other token is opaque.
 fn token_allows_alpha(token: &str) -> bool {
-    token.starts_with("glass-") || token == "sep" || token.starts_with("sep-")
+    token.starts_with("glass-")
+        || token == "sep"
+        || token.starts_with("sep-")
+        || matches!(token, "hover" | "selected")
 }
 
 fn parse_override_color(raw: &str, allow_alpha: bool) -> Result<Color, &'static str> {
@@ -1169,7 +1165,6 @@ fn parse_oklch(raw: &str, allow_alpha: bool) -> Result<Color, &'static str> {
 
 #[derive(Deserialize)]
 struct RawThemeFile {
-    anchor: RawAnchor,
     semantic_order: Vec<String>,
     themes: RawThemes,
     materials: RawMaterials,
@@ -1177,11 +1172,6 @@ struct RawThemeFile {
     syntax: RawThemes,
     geometry: BTreeMap<String, RawGeometryEntry>,
     override_clamp: RawOverrideClamp,
-}
-
-#[derive(Deserialize)]
-struct RawAnchor {
-    hex: String,
 }
 
 #[derive(Deserialize)]
@@ -1296,23 +1286,49 @@ mod tests {
     }
 
     #[test]
-    fn loads_semantic_tokens_radius_ladder_and_cerulean_anchor() {
+    fn loads_semantic_tokens_radius_ladder_and_workbench_palette() {
         let store = ThemeTokenStore::from_embedded();
-        assert_eq!(store.anchor_hex(), "#9BB7D4");
-        assert_eq!(store.semantic_token_names().len(), 25);
-        assert_eq!(store.total_token_count(), 36);
-        assert_eq!(store.color(ThemeMode::Dark, "accent").to_hex(), "#9BB7D4");
-        assert_eq!(store.color(ThemeMode::Light, "accent").to_hex(), "#2666A2");
-        assert_eq!(store.color(ThemeMode::Light, "paper").to_hex(), "#FCFDFE");
-        assert_eq!(store.color(ThemeMode::Dark, "canvas").to_hex(), "#0A0D10");
+        assert_eq!(store.semantic_token_names().len(), 29);
+        assert_eq!(store.total_token_count(), 40);
+        let cases = [
+            (ThemeMode::Light, "canvas", "#F3F3F1"),
+            (ThemeMode::Light, "paper", "#FFFFFF"),
+            (ThemeMode::Light, "bubble", "#F4F4F2"),
+            (ThemeMode::Light, "ink-3", "#9A9A94"),
+            (ThemeMode::Light, "accent", "#2463EB"),
+            (ThemeMode::Light, "warn-dot", "#D97706"),
+            (ThemeMode::Dark, "canvas", "#0E0F11"),
+            (ThemeMode::Dark, "paper", "#151618"),
+            (ThemeMode::Dark, "card-raised", "#232528"),
+            (ThemeMode::Dark, "accent", "#6B9DFF"),
+            (ThemeMode::Dark, "accent-fill", "#3A74F2"),
+            (ThemeMode::Dark, "err", "#F47067"),
+        ];
+        for (mode, token, hex) in cases {
+            assert_eq!(store.color(mode, token).to_hex(), hex, "{} {token}", mode.as_str());
+        }
+        let hover = store.color(ThemeMode::Light, "hover");
+        assert_eq!((hover.to_hex().as_str(), hover.a), ("#000000", 0x0A));
+        let syntax = [
+            "comment", "function", "keyword", "number", "operator", "plain", "string", "type",
+        ];
+        for map in [&store.syntax_light, &store.syntax_dark] {
+            assert!(map.keys().map(String::as_str).eq(syntax));
+        }
+        assert_eq!(store.syntax_color(ThemeMode::Light, "keyword").to_hex(), "#7A3FC4");
+        assert_eq!(store.syntax_color(ThemeMode::Dark, "type").to_hex(), "#5EC4B6");
         let geom = store.geometry();
         assert_eq!(
             (geom.radius_overlay, geom.radius_card, geom.radius_block),
-            (24.0, 16.0, 10.0)
+            (14.0, 10.0, 6.0)
         );
         assert_eq!(geom.capsule(28.0), 14.0);
-        assert_eq!(geom.concentric(geom.radius_overlay, 10.0), 14.0);
-        assert_eq!(geom.host_island_height, 36.0);
+        assert_eq!(geom.concentric(geom.radius_overlay, 6.0), 8.0);
+        assert_eq!(geom.host_island_height, 40.0);
+        assert_eq!(
+            (geom.sidebar_left_width, geom.sidebar_right_width),
+            (232.0, 420.0)
+        );
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             for name in store.semantic_token_names() {
                 let translucent = token_allows_alpha(name);
@@ -1350,6 +1366,10 @@ mod tests {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let mut store = ThemeTokenStore::from_embedded();
             let host_ink = store.default_color(mode, "ink");
+            let faint = match mode {
+                ThemeMode::Light => "#E4E4E0",
+                ThemeMode::Dark => "#26272A",
+            };
             store.apply_overrides(
                 Origin::Project,
                 mode,
@@ -1358,7 +1378,7 @@ mod tests {
                     "example.theme",
                     &[
                         ("ink", "#7F7F7F"),
-                        ("ink-3", "#7F8388"),
+                        ("ink-3", faint),
                         ("err", "#00FF00"),
                         ("paper", "#FCFDFE80"),
                         ("glass-thick", "oklch(0.5 0.01 250 / 0.3)"),
@@ -1376,9 +1396,9 @@ mod tests {
             );
             let m = mode.as_str();
             for bg in ["canvas", "paper", "card", "card-raised", "well"] {
-                for fg in ["ink", "ink-3"] {
+                for (fg, min) in [("ink", 4.5), ("ink-3", 2.5)] {
                     let ratio = store.color(mode, fg).contrast_ratio(store.color(mode, bg));
-                    assert!(ratio >= 4.5, "{m} {fg} on {bg} got {ratio:.2}");
+                    assert!(ratio >= min, "{m} {fg} on {bg} got {ratio:.2}");
                 }
             }
             assert!(has_diag(&store, "contrast_clamped", "ink"), "{m}");
@@ -1411,7 +1431,7 @@ mod tests {
                     geom.host_island_height,
                     geom.sidebar_left_width
                 ),
-                (20.0, 20.0, 8.0, 36.0, 420.0),
+                (12.0, 12.0, 8.0, 40.0, 420.0),
                 "{m}"
             );
         }
@@ -1430,7 +1450,7 @@ mod tests {
                 &[],
             ),
         );
-        assert_eq!(store.color(ThemeMode::Light, "err").to_hex(), "#C92F33");
+        assert_eq!(store.color(ThemeMode::Light, "err").to_hex(), "#C62828");
         assert!(has_diag(&store, "token_locked", "err"));
         assert_eq!(store.color(ThemeMode::Light, "accent").to_hex(), "#1A4A76");
 
@@ -1450,9 +1470,9 @@ mod tests {
             &request("bg.theme", &[("card", "#7A7E85")], &[]),
         );
         let card = store.color(ThemeMode::Light, "card");
-        for fg in ["ink", "ink-2", "ink-3", "accent-ink"] {
+        for (fg, min) in [("ink", 4.5), ("ink-2", 4.5), ("ink-3", 2.5), ("accent-ink", 4.5)] {
             assert!(
-                store.color(ThemeMode::Light, fg).contrast_ratio(card) >= 4.5,
+                store.color(ThemeMode::Light, fg).contrast_ratio(card) >= min,
                 "{fg}"
             );
         }

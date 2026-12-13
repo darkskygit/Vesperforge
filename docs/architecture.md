@@ -228,4 +228,4 @@ Detailed contracts and wire invariants for the serving daemon and media/context 
 - [`runtime.md`](./runtime.md) — Single-owner GPU `Coordinator`, priority scheduling, preemptive `response.interrupt` rollback, and SQLite WAL persistence.
 - [`operations.md`](./operations.md) — `vesperforge-serve` TOML configuration, unified-memory admission caps, endpoints, and deployment runbook.
 - [`harness/architecture.md`](./harness/architecture.md) describes the decoupled native harness architecture, tree-native session storage, bounded declarative UI protocol, and extension microkernel.
-- [`harness/design-system.md`](./harness/design-system.md) specifies the Cerulean visual tokens, theme override contrast rules, slot matrix, and Web client screens.
+- [`harness/design-system.md`](./harness/design-system.md) specifies the visual tokens, theme override contrast rules, slot matrix, and Web client screens.

@@ -244,7 +244,7 @@ paper = "${projectBackground}"
 
   const hit = (name) => `slashFixture.frame?.scene.hit_regions.find(item =>
     item.action === "composer:run_slash" && item.id.endsWith(${JSON.stringify(name)}))`;
-  const hitId = id => `slashFixture.frame?.scene.hit_regions.find(item => item.id === ${JSON.stringify(id)})`;
+  const hitId = id => `slashFixture.frame?.scene.hit_regions.find(item => item.id === ${JSON.stringify(id)} || item.action === ${JSON.stringify(id)})`;
   const branchPath = addr => `/v1/sessions/${encodeURIComponent(addr.session)}/branches/${encodeURIComponent(addr.branch)}`;
   const activeAddress = `(() => {
     const query = new URL(location.href).searchParams;
@@ -278,7 +278,9 @@ paper = "${projectBackground}"
       slashFixture.frame.safe_mode === ${safe} &&
       !slashFixture.frame.composer_disabled && !slashFixture.frame.security_dialog_open &&
       performance.getEntriesByType("resource").some(entry =>
-        new URL(entry.name).pathname === "/pkg/vf_web_bg.wasm" && entry.responseStatus === 200)`);
+        new URL(entry.name).pathname === "/pkg/vf_web_bg.wasm" && entry.responseStatus === 200) &&
+      performance.getEntriesByType("resource").some(entry =>
+        new URL(entry.name).pathname === ${JSON.stringify(branchPath(address))} && entry.responseStatus === 200)`);
     assert(cdp.responses.slice(responseStart).some(response =>
       new URL(response.url).pathname === "/pkg/vf_web_bg.wasm" && response.status === 200));
   }
@@ -302,7 +304,7 @@ paper = "${projectBackground}"
   }
 
   async function assertBackground(color) {
-    assert.equal(await evaluate(background), color, "Rendered viewport background");
+    await visible(`viewport background ${color}`, `(${background}) === ${JSON.stringify(color)}`);
   }
 
   async function type(text) {
@@ -355,7 +357,7 @@ paper = "${projectBackground}"
       await type("What changed?");
       await key("Enter", 13);
       const answer = replayFrameText(replay.streamFrame);
-      await visible(answer, `slashFixture.frame?.scene.commands.some(item =>
+      await visible(answer, `[...slashFixture.frame?.scene.commands ?? [], ...slashFixture.frame?.scene.overlay ?? []].some(item =>
         item.op === "text" && item.text.includes(${JSON.stringify(answer)}))`);
       assert((await api(branchPath(addr))).run, "The captured stream must still be running");
     } else {
@@ -370,7 +372,7 @@ paper = "${projectBackground}"
   await assertBackground(projectBackground);
   await type("/revi");
   await visible("project command and description", `(${hit("/review")}) &&
-    slashFixture.frame.scene.commands.some(item => item.op === "text" && item.text.includes("Review the current changes"))`);
+    [...slashFixture.frame.scene.commands, ...(slashFixture.frame.scene.overlay ?? [])].some(item => item.op === "text" && item.text.includes("Review the current changes"))`);
   await key("Tab", 9);
   await visible("Tab completion", 'document.getElementById("vf-composer").value === "/review"');
   assert.equal(cdp.prompts.length, 0);
@@ -401,11 +403,11 @@ paper = "${projectBackground}"
   // lists Recovery and on the frame after its exact width came back.
   await visible("unclipped command names before and after measuring their labels", `(() => {
     if (!(slashFixture.recoveryFrames >= 2)) return false;
-    const ctx = document.getElementById("vf-stage").getContext("2d");
+    const ctx = document.getElementById("vf-layer-content").getContext("2d");
     const whole = frame => {
       const clips = [];
       const names = [];
-      for (const item of frame.scene.commands) {
+      for (const item of [...frame.scene.commands, ...(frame.scene.overlay ?? [])]) {
         if (item.op === "push_clip") clips.push(item.rect);
         else if (item.op === "pop_clip") clips.pop();
         else if (item.op === "text" && item.text.startsWith("/") &&

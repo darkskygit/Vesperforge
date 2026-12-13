@@ -1,0 +1,340 @@
+use vf_gpui::layout::Rect;
+use vf_gpui::scene::FontWeight;
+use vf_gpui::text::TypeMetrics;
+use vf_gpui::theme::{Color, ThemeMode};
+
+/// Convenience edge accessors for `vf_gpui::layout::Rect`.
+pub trait RectExt {
+    fn right(self) -> f32;
+    fn bottom(self) -> f32;
+}
+
+impl RectExt for Rect {
+    fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+}
+
+/// 2026 shape-as-role corner radii (logical px).
+pub const R_CHIP: f32 = 6.0;
+pub const R_DECK_BTN: f32 = 8.0;
+pub const R_CARD: f32 = 10.0;
+pub const R_DECK: f32 = 14.0;
+pub const R_PILL: f32 = 999.0;
+
+/// Layout constants for the 2026 single-axis workbench (1440x900 baseline).
+pub const RAIL_WIDTH: f32 = 232.0;
+pub const RAIL_ROW_H: f32 = 32.0;
+pub const TOPBAR_H: f32 = 40.0;
+pub const TOPBAR_H_NARROW: f32 = 44.0;
+pub const NARROW_BREAKPOINT: f32 = 900.0;
+pub const AXIS_MAX_W: f32 = 760.0;
+pub const AXIS_MARGIN_SUM: f32 = 88.0;
+pub const PROSE_MAX_W: f32 = 680.0;
+pub const SPINE_OFFSET_X: f32 = 18.0;
+pub const SPINE_W: f32 = 2.0;
+pub const STICKY_HEADER_H: f32 = 36.0;
+pub const PULSE_BAR_H: f32 = 28.0;
+pub const DECK_BOTTOM_GAP: f32 = 16.0;
+pub const DECK_BOTTOM_GAP_NARROW: f32 = 10.0;
+pub const DECK_FADE_H: f32 = 150.0;
+pub const INSPECTOR_DEFAULT_W: f32 = 420.0;
+pub const INSPECTOR_MIN_W: f32 = 360.0;
+pub const INSPECTOR_MAX_W: f32 = 560.0;
+pub const PALETTE_W: f32 = 560.0;
+pub const PALETTE_TOP: f32 = 96.0;
+pub const LAUNCHPAD_TRANSITION_MS: u64 = 240;
+
+/// Exact 2026 color palette aligned with `r2-fable-unified.md` §4.3 and `proto/index.html`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Palette2026 {
+    pub bg0: Color,
+    pub bg1: Color,
+    pub bg2: Color,
+    pub well: Color,
+    pub raised: Color,
+    pub line: Color,
+    pub line2: Color,
+    pub line3: Color,
+    pub fg1: Color,
+    pub fg2: Color,
+    pub fg3: Color,
+    pub hover: Color,
+    pub sel: Color,
+    pub accent: Color,
+    pub accent_bg: Color,
+    pub amber: Color,
+    pub amber_dot: Color,
+    pub amber_bg: Color,
+    pub amber_line: Color,
+    pub red: Color,
+    pub red_bg: Color,
+    pub red_line: Color,
+    pub green: Color,
+    pub add_bg: Color,
+    pub del_bg: Color,
+    pub scrim: Color,
+    pub shadow_deck: Color,
+    pub shadow_float: Color,
+    pub syntax_k: Color,
+    pub syntax_f: Color,
+    pub syntax_n: Color,
+    pub syntax_t: Color,
+    pub syntax_s: Color,
+    pub syntax_c: Color,
+    pub syntax_o: Color,
+    pub syntax_p: Color,
+}
+
+impl Palette2026 {
+    pub const fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self::light(),
+            ThemeMode::Dark => Self::dark(),
+        }
+    }
+
+    pub const fn light() -> Self {
+        Self {
+            bg0: Color::rgb(0xF3, 0xF3, 0xF1),
+            bg1: Color::rgb(0xFF, 0xFF, 0xFF),
+            bg2: Color::rgb(0xF4, 0xF4, 0xF2),
+            well: Color::rgb(0xFA, 0xFA, 0xF8),
+            raised: Color::rgb(0xFF, 0xFF, 0xFF),
+            line: Color::rgba(0, 0, 0, 20),
+            line2: Color::rgba(0, 0, 0, 36),
+            line3: Color::rgba(0, 0, 0, 82),
+            fg1: Color::rgb(0x1B, 0x1B, 0x1A),
+            fg2: Color::rgb(0x5F, 0x5F, 0x5B),
+            fg3: Color::rgb(0x9A, 0x9A, 0x94),
+            hover: Color::rgba(0, 0, 0, 10),
+            sel: Color::rgba(0, 0, 0, 17),
+            accent: Color::rgb(0x24, 0x63, 0xEB),
+            accent_bg: Color::rgb(0x24, 0x63, 0xEB),
+            amber: Color::rgb(0xB4, 0x53, 0x09),
+            amber_dot: Color::rgb(0xD9, 0x77, 0x06),
+            amber_bg: Color::rgba(217, 119, 6, 15),
+            amber_line: Color::rgba(217, 119, 6, 87),
+            red: Color::rgb(0xC6, 0x28, 0x28),
+            red_bg: Color::rgba(198, 40, 40, 12),
+            red_line: Color::rgba(198, 40, 40, 71),
+            green: Color::rgb(0x1A, 0x7F, 0x37),
+            add_bg: Color::rgba(26, 127, 55, 26),
+            del_bg: Color::rgba(198, 40, 40, 20),
+            scrim: Color::rgba(0, 0, 0, 18),
+            shadow_deck: Color::rgba(0, 0, 0, 36),
+            shadow_float: Color::rgba(0, 0, 0, 64),
+            syntax_k: Color::rgb(0x7A, 0x3F, 0xC4),
+            syntax_f: Color::rgb(0x1F, 0x5F, 0xBF),
+            syntax_n: Color::rgb(0xA2, 0x5B, 0x00),
+            syntax_t: Color::rgb(0x0F, 0x76, 0x6E),
+            syntax_s: Color::rgb(0x1A, 0x7F, 0x37),
+            syntax_c: Color::rgb(0x9A, 0x9A, 0x94),
+            syntax_o: Color::rgb(0x5F, 0x5F, 0x5B),
+            syntax_p: Color::rgb(0x1B, 0x1B, 0x1A),
+        }
+    }
+
+    pub const fn dark() -> Self {
+        Self {
+            bg0: Color::rgb(0x0E, 0x0F, 0x11),
+            bg1: Color::rgb(0x15, 0x16, 0x18),
+            bg2: Color::rgb(0x1D, 0x1E, 0x21),
+            well: Color::rgb(0x11, 0x12, 0x14),
+            raised: Color::rgb(0x23, 0x25, 0x28),
+            line: Color::rgba(255, 255, 255, 20),
+            line2: Color::rgba(255, 255, 255, 36),
+            line3: Color::rgba(255, 255, 255, 92),
+            fg1: Color::rgb(0xEC, 0xEC, 0xEA),
+            fg2: Color::rgb(0xA3, 0xA4, 0xA0),
+            fg3: Color::rgb(0x6E, 0x6F, 0x6C),
+            hover: Color::rgba(255, 255, 255, 13),
+            sel: Color::rgba(255, 255, 255, 22),
+            accent: Color::rgb(0x6B, 0x9D, 0xFF),
+            accent_bg: Color::rgb(0x3A, 0x74, 0xF2),
+            amber: Color::rgb(0xE3, 0xB3, 0x41),
+            amber_dot: Color::rgb(0xE3, 0xB3, 0x41),
+            amber_bg: Color::rgba(227, 179, 65, 18),
+            amber_line: Color::rgba(227, 179, 65, 82),
+            red: Color::rgb(0xF4, 0x70, 0x67),
+            red_bg: Color::rgba(244, 112, 103, 18),
+            red_line: Color::rgba(244, 112, 103, 82),
+            green: Color::rgb(0x57, 0xAB, 0x5A),
+            add_bg: Color::rgba(87, 171, 90, 41),
+            del_bg: Color::rgba(244, 112, 103, 36),
+            scrim: Color::rgba(0, 0, 0, 82),
+            shadow_deck: Color::rgba(0, 0, 0, 150),
+            shadow_float: Color::rgba(0, 0, 0, 180),
+            syntax_k: Color::rgb(0xC2, 0x97, 0xFF),
+            syntax_f: Color::rgb(0x8A, 0xB4, 0xFF),
+            syntax_n: Color::rgb(0xE3, 0xB3, 0x41),
+            syntax_t: Color::rgb(0x5E, 0xC4, 0xB6),
+            syntax_s: Color::rgb(0x57, 0xAB, 0x5A),
+            syntax_c: Color::rgb(0x6E, 0x6F, 0x6C),
+            syntax_o: Color::rgb(0xA3, 0xA4, 0xA0),
+            syntax_p: Color::rgb(0xEC, 0xEC, 0xEA),
+        }
+    }
+}
+
+/// 6-step type ramp from `r2-fable-unified.md` §4.4.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TypeRole {
+    /// Group labels, metadata, turn receipts, kbd badges: 11 / 16.
+    Meta,
+    /// Monospace paths, commands, numbers, code: 12 / 20.
+    Mono,
+    /// Monospace compact (narrow screens): 11.5 / 18.
+    MonoCompact,
+    /// Default UI text: 13 / 18.
+    Ui,
+    /// Prompt block & composer input: 14.5 / 22.
+    Prompt,
+    /// Prose body: 15 / 24.
+    Prose,
+    /// Empty-state workspace title: 20 / 28.
+    WorkspaceTitle,
+}
+
+impl TypeRole {
+    pub const fn metrics(self) -> TypeMetrics {
+        match self {
+            Self::Meta => TypeMetrics {
+                size: 11.0,
+                line_height: 16.0,
+                mono: false,
+            },
+            Self::Mono => TypeMetrics {
+                size: 12.0,
+                line_height: 20.0,
+                mono: true,
+            },
+            Self::MonoCompact => TypeMetrics {
+                size: 11.5,
+                line_height: 18.0,
+                mono: true,
+            },
+            Self::Ui => TypeMetrics {
+                size: 13.0,
+                line_height: 18.0,
+                mono: false,
+            },
+            Self::Prompt => TypeMetrics {
+                size: 14.5,
+                line_height: 22.0,
+                mono: false,
+            },
+            Self::Prose => TypeMetrics {
+                size: 15.0,
+                line_height: 24.0,
+                mono: false,
+            },
+            Self::WorkspaceTitle => TypeMetrics {
+                size: 20.0,
+                line_height: 28.0,
+                mono: false,
+            },
+        }
+    }
+
+    pub const fn mono_meta() -> TypeMetrics {
+        TypeMetrics {
+            size: 11.0,
+            line_height: 16.0,
+            mono: true,
+        }
+    }
+
+    pub const fn default_weight(self) -> FontWeight {
+        match self {
+            Self::WorkspaceTitle => FontWeight::Semibold,
+            _ => FontWeight::Regular,
+        }
+    }
+}
+
+/// Computes the single-axis stage column `(axis_x, axis_w)` given stage bounds.
+pub fn single_axis_bounds(stage_x: f32, stage_w: f32, narrow: bool) -> (f32, f32) {
+    if narrow {
+        let x = stage_x + 30.0;
+        let w = (stage_w - 44.0).max(200.0);
+        (x, w)
+    } else {
+        let w = AXIS_MAX_W.min((stage_w - AXIS_MARGIN_SUM).max(320.0));
+        let x = stage_x + ((stage_w - w) * 0.5).max(16.0);
+        (x, w)
+    }
+}
+
+/// Truncates `text` at the end with an ellipsis so it fits within `max_w`.
+pub fn truncate_end(
+    measurer: &dyn vf_gpui::text::TextMeasurer,
+    text: &str,
+    size: f32,
+    mono: bool,
+    max_w: f32,
+) -> String {
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if measurer.measure_width(text, size, mono) <= max_w {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        let probe = format!("{out}…");
+        if measurer.measure_width(&probe, size, mono) > max_w {
+            out.pop();
+            break;
+        }
+    }
+    out.push('…');
+    out
+}
+
+/// Formats a compact timestamp (`2h`, `Thu`, `Dec 9`) from `updated_ms` and `now_ms`.
+pub fn format_relative_time(updated_ms: i64, now_ms: u64) -> String {
+    if updated_ms <= 0 || now_ms == 0 {
+        return String::new();
+    }
+    let diff_s = (now_ms as i64).saturating_sub(updated_ms).max(0) / 1000;
+    if diff_s < 60 {
+        "now".to_owned()
+    } else if diff_s < 3600 {
+        format!("{}m", diff_s / 60)
+    } else if diff_s < 86_400 {
+        format!("{}h", diff_s / 3600)
+    } else if diff_s < 7 * 86_400 {
+        let days = updated_ms.div_euclid(86_400_000);
+        // 1970-01-01 was Thursday (index 4 when Sun=0)
+        let wday = (days + 4).rem_euclid(7) as usize;
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        DAYS[wday].to_owned()
+    } else {
+        let days = updated_ms.div_euclid(86_400_000);
+        let (month, day) = month_day_from_unix_days(days);
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let m_str = MONTHS.get(month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
+        format!("{m_str} {day}")
+    }
+}
+
+fn month_day_from_unix_days(z: i64) -> (u32, u32) {
+    // Howard Hinnant's civil_from_days algorithm (UTC)
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (m, d)
+}

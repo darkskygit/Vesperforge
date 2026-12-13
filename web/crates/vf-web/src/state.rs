@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use vf_gpui::boundary::{ReloadReport, SlotBoundaryRegistry, SlotDiagnostic};
 use vf_harness_proto::events::{
     ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, ApprovalSource, RunPhase,
-    ServerEvent, ServerEventEnvelope, WaitFor, WaitKind,
+    RunProgressStage, ServerEvent, ServerEventEnvelope, WaitFor, WaitKind,
 };
 use vf_harness_proto::ext::{Origin, SandboxMode, SandboxPolicy};
 use vf_harness_proto::layout::StageLayoutRef;
@@ -59,8 +59,18 @@ pub enum RunWait {
     Join { branch: String },
 }
 
+/// Latest volatile progress snapshot reported by the harness or upstream engine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunProgressState {
+    pub stage: RunProgressStage,
+    pub completed: Option<u64>,
+    pub total: Option<u64>,
+    pub percent: Option<f32>,
+    pub detail: Option<String>,
+}
+
 /// Active or recently stopped run fenced by `(run_id, epoch)` on one branch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActiveRunState {
     pub run_id: i64,
     pub epoch: u64,
@@ -74,6 +84,7 @@ pub struct ActiveRunState {
     pub streaming_reasoning: String,
     pub reasoning_collapsed: bool,
     pub active_tool_count: usize,
+    pub progress: Option<RunProgressState>,
 }
 
 /// Sandbox backend wire identifier.
@@ -1873,6 +1884,7 @@ impl ClientState {
                         streaming_reasoning: String::new(),
                         reasoning_collapsed: false,
                         active_tool_count: 0,
+                        progress: None,
                     },
                 );
             }
@@ -2230,6 +2242,30 @@ impl ClientState {
                     principal,
                 };
                 self.register_approval(source, approval, tool, args);
+            }
+            ServerEvent::RunProgress {
+                session_uid,
+                branch_id,
+                run_id,
+                epoch,
+                stage,
+                completed,
+                total,
+                percent,
+                detail,
+            } => {
+                if !self.matches_session(&session_uid) || self.terminal_runs.contains(&run_id) {
+                    return;
+                }
+                if let Some(active) = self.ensure_run_epoch(&branch_id, run_id, epoch) {
+                    active.progress = Some(RunProgressState {
+                        stage,
+                        completed,
+                        total,
+                        percent,
+                        detail,
+                    });
+                }
             }
             ServerEvent::FileRollbackSettled {
                 session_uid,
@@ -3173,6 +3209,7 @@ impl ClientState {
                 streaming_reasoning: String::new(),
                 reasoning_collapsed: false,
                 active_tool_count: 0,
+                progress: None,
             });
         if epoch > entry.epoch || run_id != entry.run_id {
             if run_id != entry.run_id {

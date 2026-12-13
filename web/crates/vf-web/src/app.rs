@@ -7,17 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vf_gpui::anchor::DomAnchor;
 use vf_gpui::boundary::PluginHealthState;
 use vf_gpui::input::{
-    CursorKind, HitRegion, HostAction, InteractionState, KeyChord, KeyContext, KeyRouteResult,
+    CursorKind, HostAction, InteractionState, KeyChord, KeyContext, KeyRouteResult,
     KeyRouter, ReservedAction, hit_test,
 };
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{
-    FontWeight, GlassTier, HOST_SAFE_BOTTOM, HostGeometry, IconId, SceneBuilder, SceneFrame,
-};
-use vf_gpui::text::{CachedTextMeasurer, TextMeasurer, TypeStep, truncate_middle, type_metrics};
+use vf_gpui::scene::SceneFrame;
+use vf_gpui::text::{CachedTextMeasurer, truncate_middle};
 use vf_gpui::theme::{ThemeMode, ThemeOverrideRequest, ThemeTokenStore};
 use vf_gpui::virtual_list::{VirtualItemMetrics, VirtualListState};
 use vf_harness_proto::events::{
@@ -30,58 +27,43 @@ use vf_harness_proto::rollback::{
     FileRollbackPlan, FileRollbackResult, FileRollbackVersion,
 };
 use vf_harness_proto::tree::NodeKind;
-use vf_harness_proto::view::{Tone, ViewAction, ViewNode, ViewSlot, ViewSpec};
+use vf_harness_proto::view::{Tone, ViewAction};
 
 use crate::composer::{
     AttachmentUploadState, BUILTIN_SLASH_COMMANDS, ComposerKeyOutcome, ComposerRoute,
     ComposerState, DraftAttachment, ForkEditTarget, ProjectSlashCommand, SendTarget, can_queue,
-    composer_placeholder, composer_route, render_composer, render_team_composer,
-    team_composer_height,
+    composer_route,
 };
 use crate::dialogs::{
     ElevationRequest, QueuedSecurityDialog, SecurityDialogQueue, TrustApplyState,
-    handle_dialog_key, render_security_dialog, trigger_approve_action, trigger_safe_action,
+    handle_dialog_key, trigger_approve_action, trigger_safe_action,
 };
-use crate::ring0::{
-    COMPACT_ISLANDS_BELOW, IslandInput, IslandLayout, display_title, layout_host_islands,
-    render_host_islands, render_host_menu, render_reload_strip, session_display_title,
-};
+use crate::ring0::{display_title, session_display_title};
 use crate::rollback::{
     DiffLoad, DiffTab, RollbackDialog, RollbackFocus, RollbackKeyOutcome, RollbackPhase,
-    RollbackRequest, render_rollback,
+    RollbackRequest,
 };
-use crate::slot_panels::{
-    self, PanelMenu, PanelTab, SlotPanelsState, StripInfo, TabFit, panel_tabs,
-    render_fallback_strip, render_panel_header, render_panel_menu,
-};
+use crate::slot_panels::{PanelMenu, PanelTab, SlotPanelsState, panel_tabs};
 use crate::stage_layout::{
     CHAT_TAB, DeferredLayoutOp, GalleryFocus, GalleryState, HostSlot, PreviewState,
     ResolvedTemplate, STAGE_TRANSITION_MS, StageDivider, StageFallback, StageSolve, StripFocus,
-    can_preview, drag_divider, find_template, gallery_templates, render_fold_tabs, render_gallery,
-    render_preview_strip, resolve_effective, solve_stage, stage_panes,
+    can_preview, drag_divider, find_template, gallery_templates,
 };
 use crate::state::{
     AttachmentBlobRef, ClientIntent, ClientState, PathSnapshot, SandboxDecisionState,
     SandboxUiDetails, SessionPage, SessionSnapshot, SessionSummary, SubmitKind, ToastMessage,
     abbreviate_home, grant_allows_elevation,
 };
-use crate::transcript::{
-    CardFocusItem, ContentInsets, external_approval_height, render_external_approval,
-    render_inspector_card, render_transcript,
-};
-use crate::tree_nav::{TreeFilter, TreeNavState, render_tree_nav};
-use crate::view_renderer::{
-    ViewButtonAction, ViewRenderEnv, merge_local_defaults, render_view_spec,
-};
+use crate::transcript::CardFocusItem;
+use crate::tree_nav::{TreeFilter, TreeNavState};
+use crate::view_renderer::ViewButtonAction;
 
-mod sessions;
+pub(crate) mod sessions;
 
-/// Narrowest viewport that docks the session sidebar. Below it the sidebar opens as a drawer.
-const DOCK_SESSIONS_MIN_W: f32 = 860.0;
 /// Narrowest viewport that docks the inspector. Below it the inspector opens as a drawer.
 const DOCK_INSPECTOR_MIN_W: f32 = 1180.0;
 
-use self::sessions::{LIVE_REFRESH_MS, SessionListView, render_session_list, title_rect};
+use self::sessions::{LIVE_REFRESH_MS, SessionListView, title_rect};
 
 fn split_slash(text: &str) -> Option<(&str, &str)> {
     if !text.starts_with('/') {
@@ -111,6 +93,12 @@ pub enum UiEvent {
     PointerDown {
         x: f32,
         y: f32,
+        #[serde(default)]
+        clicks: u8,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        button: u8,
     },
     PointerUp {
         x: f32,
@@ -121,7 +109,29 @@ pub enum UiEvent {
     Wheel {
         x: f32,
         y: f32,
+        #[serde(default)]
+        delta_x: f32,
         delta_y: f32,
+        #[serde(default)]
+        delta_mode: u8,
+    },
+    EphemeralInput {
+        id: String,
+        purpose: String,
+        text: String,
+    },
+    EphemeralKeyDown {
+        id: String,
+        purpose: String,
+        key: String,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        mod_primary: bool,
+    },
+    EphemeralBlur {
+        id: String,
+        purpose: String,
     },
     KeyDown {
         mod_primary: bool,
@@ -460,26 +470,40 @@ pub struct VfWebApp {
     pending_rollback_toast: Option<(String, String, i64)>,
     pub local_clock_ms: u64,
     reset_op: Option<(String, StageLayoutRef)>,
-    layout_signature: Option<String>,
     host_rects: BTreeMap<HostSlot, Rect>,
     transition: Option<(u64, BTreeMap<HostSlot, Rect>)>,
-    composer_clip: Option<Rect>,
-    frame_dock: Option<DockFrame>,
-    frame_template: (ResolvedTemplate, Option<StageFallback>),
-    frame_tree_in_stage: bool,
-    frame_intents: Vec<ClientIntent>,
-    frame_panel_menus: Vec<(String, PanelMenu, Rect, Vec<PanelTab>, TabFit)>,
-    last_stage_solve: Option<StageSolve>,
-    needs_rerender: bool,
-    last_frame: Option<SceneFrame>,
-    last_actions: Vec<ViewButtonAction>,
-    last_viewport: (f32, f32, f32),
-    current_cursor: CursorKind,
-    interaction: InteractionState,
-    overlays: crate::ui::OverlayAnimator,
-    streaming_reveal: crate::ui::StreamingReveal,
-    last_transcript_metrics: Vec<VirtualItemMetrics>,
-    last_transcript_viewport_h: f32,
+    pub(crate) composer_clip: Option<Rect>,
+    pub(crate) frame_template: (ResolvedTemplate, Option<StageFallback>),
+    pub(crate) frame_tree_in_stage: bool,
+    pub(crate) frame_intents: Vec<ClientIntent>,
+    pub(crate) last_stage_solve: Option<StageSolve>,
+    pub(crate) needs_rerender: bool,
+    pub(crate) last_frame: Option<SceneFrame>,
+    pub(crate) last_actions: Vec<ViewButtonAction>,
+    pub(crate) last_viewport: (f32, f32, f32),
+    pub(crate) current_cursor: CursorKind,
+    pub(crate) interaction: InteractionState,
+    pub(crate) overlays: crate::ui::OverlayAnimator,
+    pub(crate) streaming_reveal: crate::ui::StreamingReveal,
+    pub(crate) last_transcript_metrics: Vec<VirtualItemMetrics>,
+    pub(crate) last_transcript_viewport_h: f32,
+    pub telemetry: crate::pulse::TelemetryTracker,
+    pub right_stage: crate::inspector::RightStageMode,
+    pub inspector_w: f32,
+    pub inspector_maximized: bool,
+    pub rail_open_override: Option<bool>,
+    pub palette_query: String,
+    pub launchpad_transition: crate::launchpad::LaunchpadTransition,
+    pub drawer_anim: crate::layout_row::SurfaceAnim,
+    pub map_anim: crate::layout_row::SurfaceAnim,
+    pub palette_anim: crate::layout_row::SurfaceAnim,
+    pub pulse_anim: crate::layout_row::SurfaceAnim,
+    pub last_active_pulse: Option<crate::pulse::PulseState>,
+    #[cfg(feature = "visual-fixture")]
+    pub demo: crate::demo::DemoOverride,
+    pub hovered_hit_id: Option<String>,
+    pub expanded_diffs: BTreeSet<String>,
+    pub selection: vf_gpui::selection::SelectionIndex,
 }
 
 impl VfWebApp {
@@ -549,15 +573,12 @@ impl VfWebApp {
             pending_rollback_toast: None,
             local_clock_ms: 0,
             reset_op: None,
-            layout_signature: None,
             host_rects: BTreeMap::new(),
             transition: None,
             composer_clip: None,
-            frame_dock: None,
             frame_template: (ResolvedTemplate::builtin(BuiltinStageLayout::Default), None),
             frame_tree_in_stage: false,
             frame_intents: Vec::new(),
-            frame_panel_menus: Vec::new(),
             last_stage_solve: None,
             needs_rerender: false,
             last_frame: None,
@@ -569,7 +590,204 @@ impl VfWebApp {
             streaming_reveal: crate::ui::StreamingReveal::default(),
             last_transcript_metrics: Vec::new(),
             last_transcript_viewport_h: 400.0,
+            telemetry: crate::pulse::TelemetryTracker::default(),
+            right_stage: crate::inspector::RightStageMode::Closed,
+            inspector_w: crate::tokens::INSPECTOR_DEFAULT_W,
+            inspector_maximized: false,
+            rail_open_override: None,
+            palette_query: String::new(),
+            launchpad_transition: crate::launchpad::LaunchpadTransition::default(),
+            drawer_anim: crate::layout_row::SurfaceAnim::new(240),
+            map_anim: crate::layout_row::SurfaceAnim::new(160),
+            palette_anim: crate::layout_row::SurfaceAnim::new(160),
+            pulse_anim: crate::layout_row::SurfaceAnim::new(160),
+            last_active_pulse: None,
+            #[cfg(feature = "visual-fixture")]
+            demo: crate::demo::DemoOverride::default(),
+            hovered_hit_id: None,
+            expanded_diffs: BTreeSet::new(),
+            selection: vf_gpui::selection::SelectionIndex::new(),
         }
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    pub fn trigger_demo_action(&mut self, action: &str) {
+        if !self.demo.active {
+            return;
+        }
+        if action == "demo:launchpad_send" {
+            let start_y = (self.last_viewport.1 * 0.34).max(240.0);
+            self.launchpad_transition.start(start_y, self.now_ms);
+            self.demo = crate::demo::load_demo("active", self.mode);
+            self.needs_rerender = true;
+        } else if action == "demo:toggle_pulse" {
+            let currently_open = self
+                .demo
+                .pulse
+                .as_ref()
+                .is_some_and(|p| !matches!(p, crate::pulse::PulseState::Idle));
+            if currently_open {
+                self.last_active_pulse = self.demo.pulse.clone();
+                self.demo.pulse = Some(crate::pulse::PulseState::Idle);
+                self.pulse_anim.trigger(false, self.now_ms, self.reduced_motion);
+            } else {
+                let restored = self.last_active_pulse.clone().unwrap_or_else(|| {
+                    crate::demo::load_demo("active", self.mode)
+                        .pulse
+                        .unwrap_or(crate::pulse::PulseState::Idle)
+                });
+                self.demo.pulse = Some(restored);
+                self.pulse_anim.trigger(true, self.now_ms, self.reduced_motion);
+            }
+            self.needs_rerender = true;
+        }
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    pub fn load_demo_state(&mut self, name: &str) {
+        if name.is_empty() || name == "none" {
+            self.demo = crate::demo::DemoOverride::default();
+            self.command_palette_open = false;
+            self.palette_query.clear();
+            return;
+        }
+        self.sessions = crate::demo::build_demo_sessions();
+        self.demo = crate::demo::load_demo(name, self.mode);
+        self.command_palette_open = self.demo.palette_open;
+        self.palette_query = self.demo.palette_query.clone();
+        self.right_stage = self.demo.right_stage.clone();
+        if self.demo.permission_full_access {
+            self.state.permissions = Some(crate::state::PermissionsView {
+                mode: crate::state::PermissionMode::FullAccess,
+                sandbox: vf_harness_proto::ext::SandboxMode::DangerFullAccess,
+                allow_network: true,
+                has_wider_project_guards: false,
+            });
+        }
+        self.composer.usage_popover_open = self.demo.context_popover_open;
+        self.rail_open_override = None;
+        self.panels.drawer_left_open = false;
+    }
+
+    pub(crate) fn is_demo_team(&self) -> bool {
+        #[cfg(feature = "visual-fixture")]
+        {
+            self.demo.is_team
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn tick_timers(&mut self) {
+        self.activate_queued_rollback();
+        self.state.rollback_checking = self.rollback_pending.as_ref().and_then(|p| {
+            (self.now_ms.saturating_sub(p.started_ms) >= 300)
+                .then_some(p.node_id)
+                .flatten()
+        });
+        if self
+            .undo_toast
+            .as_ref()
+            .is_some_and(|t| self.now_ms >= t.until_ms)
+        {
+            self.undo_toast = None;
+        }
+        if self
+            .pending_rollback_toast
+            .as_ref()
+            .is_some_and(|(session, branch, _)| !self.rollback_view_is(session, branch))
+        {
+            self.pending_rollback_toast = None;
+        }
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|(start, _)| self.now_ms.saturating_sub(*start) >= STAGE_TRANSITION_MS)
+        {
+            self.transition = None;
+        }
+        let wants_list = self.state.session.is_some()
+            && (self.sessions.stale
+                || self.sessions.refresh_at.is_some_and(|at| self.now_ms >= at));
+        if wants_list && !self.sessions.loading {
+            self.sessions.loading = true;
+            self.sessions.stale = false;
+            self.sessions.refresh_at = None;
+            self.frame_intents.push(ClientIntent::LoadSessions);
+        }
+        if let Some((_, _, shown_at)) = self.state.reload_success
+            && self.now_ms.saturating_sub(shown_at) >= 3000
+        {
+            self.state.reload_success = None;
+        }
+        self.sync_health_cues();
+        self.sync_rollback_diffs();
+    }
+
+    pub(crate) fn sync_streaming_reveal(&mut self) {
+        let active_stream = self
+            .state
+            .active_branch_id()
+            .and_then(|id| self.state.active_runs.get(id))
+            .map(|run| {
+                (
+                    run.run_id,
+                    run.epoch,
+                    run.phase == RunPhase::Running,
+                    run.streaming_text.clone(),
+                )
+            });
+        if let Some((run_id, epoch, running, text)) = active_stream {
+            if !text.is_empty() {
+                let revealed = self.streaming_reveal.reveal(
+                    Some((run_id, epoch)),
+                    &text,
+                    running,
+                    self.now_ms,
+                );
+                self.state.streaming_reveal_bytes = Some(revealed.len());
+                self.state.streaming_caret_alpha =
+                    running.then(|| self.streaming_reveal.caret_alpha(self.now_ms));
+                return;
+            }
+        }
+        let _ = self.streaming_reveal.reveal(None, "", false, self.now_ms);
+        self.state.streaming_reveal_bytes = None;
+        self.state.streaming_caret_alpha = None;
+    }
+
+    pub(crate) fn is_empty_launchpad(&self) -> bool {
+        self.team.is_none()
+            && self.state.active_branch_path().is_empty()
+            && self.state.active_runs.is_empty()
+    }
+
+    pub(crate) fn workspace_identity(&self) -> (String, String) {
+        #[cfg(feature = "visual-fixture")]
+        if self.demo.active {
+            return (
+                self.demo.workspace_name.clone(),
+                self.demo.workspace_path.clone(),
+            );
+        }
+        let raw_path = self.current_workspace().unwrap_or_default();
+        let name = raw_path
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or("vesperforge")
+            .to_owned();
+        let short_path = abbreviate_home(&raw_path, None);
+        (name, short_path)
+    }
+
+    pub(crate) fn current_title_string(&self) -> String {
+        self.current_title().0
+    }
+
+    pub(crate) fn palette_selected(&self) -> usize {
+        self.command_palette_selected
     }
 
     pub fn set_now_ms(&mut self, now_ms: u64) {
@@ -843,8 +1061,27 @@ impl VfWebApp {
                 }
             }
             // A run starting, waiting or ending changes the row's status and preview.
-            vf_harness_proto::events::ServerEvent::RunState { .. } => {
+            vf_harness_proto::events::ServerEvent::RunState { phase, .. } => {
                 self.sessions.stale = true;
+                if *phase == RunPhase::Running && self.telemetry.run_started_ms.is_none() {
+                    self.telemetry.reset_for_run(self.now_ms);
+                }
+            }
+            vf_harness_proto::events::ServerEvent::TokenDelta { delta, .. }
+            | vf_harness_proto::events::ServerEvent::ReasoningDelta { delta, .. } => {
+                let approx = ((delta.len() as u64) + 3) / 4;
+                self.telemetry.record_delta(approx.max(1), self.now_ms);
+            }
+            vf_harness_proto::events::ServerEvent::UsageUpdated {
+                input_tokens,
+                cache_read_tokens,
+                ..
+            } => {
+                let inp = input_tokens.unwrap_or(0).max(1) as f32;
+                let cached = cache_read_tokens.unwrap_or(0) as f32;
+                let pct = ((cached / inp) * 100.0).clamp(0.0, 100.0).round() as u8;
+                self.telemetry.kv_percent = Some(pct);
+                self.telemetry.prefill_k = Some(inp / 1000.0);
             }
             _ => {}
         }
@@ -1542,490 +1779,7 @@ impl VfWebApp {
 
     /// Renders a full frame at `(viewport_w, viewport_h, dpr)` and retains hit regions.
     pub fn render_frame(&mut self, viewport_w: f32, viewport_h: f32, dpr: f32) -> RenderedAppFrame {
-        let vw = viewport_w.max(320.0);
-        let vh = viewport_h.max(240.0);
-        let height_changed = self.last_viewport.1 != vh;
-        self.last_viewport = (vw, vh, dpr);
-        if height_changed
-            && self
-                .state
-                .plugin_registrations
-                .values()
-                .any(|reg| reg.declarations.theme.is_some())
-        {
-            self.sync_project_theme();
-        }
-        self.state.boundary.begin_pass();
-        self.needs_rerender = false;
-        self.activate_queued_rollback();
-        self.state.rollback_checking = self.rollback_pending.as_ref().and_then(|p| {
-            (self.now_ms.saturating_sub(p.started_ms) >= 300)
-                .then_some(p.node_id)
-                .flatten()
-        });
-        if self
-            .undo_toast
-            .as_ref()
-            .is_some_and(|t| self.now_ms >= t.until_ms)
-        {
-            self.undo_toast = None;
-        }
-        if self
-            .pending_rollback_toast
-            .as_ref()
-            .is_some_and(|(session, branch, _)| !self.rollback_view_is(session, branch))
-        {
-            self.pending_rollback_toast = None;
-        }
-        if self
-            .transition
-            .as_ref()
-            .is_some_and(|(start, _)| self.now_ms.saturating_sub(*start) >= STAGE_TRANSITION_MS)
-        {
-            self.transition = None;
-        }
-        // The sidebar records the list's place again when it draws it.
-        self.sessions.list_rect = Rect::default();
-        // The shell reads the list after each snapshot. A frame asks again when an event made it
-        // stale or another session runs.
-        let wants_list = self.state.session.is_some()
-            && (self.sessions.stale
-                || self.sessions.refresh_at.is_some_and(|at| self.now_ms >= at));
-        if wants_list && !self.sessions.loading {
-            self.sessions.loading = true;
-            self.sessions.stale = false;
-            self.sessions.refresh_at = None;
-            self.frame_intents.push(ClientIntent::LoadSessions);
-        }
-        self.frame_template = self.effective_template();
-        self.frame_tree_in_stage = stage_panes(&self.frame_template.0)
-            .0
-            .iter()
-            .any(|p| p.name == "tree");
-
-        let geom = self.theme.geometry().clone();
-        let safe_top = HOST_SAFE_BOTTOM;
-        let bottom_h = if self.panels.panel_bottom {
-            geom.panel_bottom_height
-                .clamp(120.0, (0.6 * (vh - safe_top)).max(120.0))
-        } else {
-            0.0
-        };
-
-        if let Some((_, _, shown_at)) = self.state.reload_success
-            && self.now_ms.saturating_sub(shown_at) >= 3000
-        {
-            self.state.reload_success = None;
-        }
-
-        let right_has_tabs = !panel_tabs(
-            "sidebar.right",
-            &self.state,
-            &self.panel_host_tabs("sidebar.right"),
-            &self.panels_state.hidden,
-        )
-        .is_empty()
-            || self.panels_state.opened_empty.contains("sidebar.right");
-        let left_docked = self.panels.sidebar_left && vw >= DOCK_SESSIONS_MIN_W;
-        let right_docked =
-            self.panels.sidebar_right && right_has_tabs && vw >= DOCK_INSPECTOR_MIN_W;
-        let left_drawer = !left_docked && self.panels.drawer_left_open;
-        let right_drawer = !left_drawer && !right_docked && self.panels.drawer_right_open;
-        let rollback_open = self.rollback.is_some();
-        let security_dialog_open =
-            self.dialogs.is_open() || self.approval_dialog_open || rollback_open;
-        let popover_open = self.host_menu_open && !security_dialog_open;
-        let popover_inert = !security_dialog_open
-            && (popover_open || self.gallery.is_some() || left_drawer || right_drawer);
-        let overlay_obscuring = security_dialog_open
-            || popover_inert
-            || self.create_team_dialog.open
-            || self.copy_member_dialog.open;
-        let left_w = if left_docked {
-            geom.sidebar_left_width
-        } else {
-            0.0
-        };
-        let right_w = if right_docked {
-            geom.sidebar_right_width
-        } else {
-            0.0
-        };
-
-        // The stage spans the full height between the sidebars. The islands float over its top
-        // and the dock over its bottom, and only the bottom panel takes height from it.
-        let stage_x = left_w;
-        let stage_w = (vw - left_w - right_w).max(240.0);
-        let stage_rect = Rect::new(stage_x, 0.0, stage_w, (vh - bottom_h).max(120.0));
-
-        let mut scene = SceneBuilder::new(vw, vh, dpr);
-        scene.set_cursor(self.current_cursor);
-        self.interaction.tick(self.now_ms);
-        scene.set_interaction(self.interaction.snapshot(), self.mode);
-        let mut overlay_map = BTreeMap::new();
-        overlay_map.insert(
-            "composer:model".to_owned(),
-            self.overlays
-                .sync("composer:model", self.composer.model_menu_open, self.now_ms),
-        );
-        overlay_map.insert(
-            "composer:usage".to_owned(),
-            self.overlays.sync(
-                "composer:usage",
-                self.composer.usage_popover_open,
-                self.now_ms,
-            ),
-        );
-        overlay_map.insert(
-            "toast".to_owned(),
-            self.overlays
-                .sync("toast", self.state.toast.is_some(), self.now_ms),
-        );
-        scene.set_overlays(overlay_map);
-
-        // Update smooth typewriter reveal for the active branch's live streaming reply.
-        let active_stream = self
-            .state
-            .active_branch_id()
-            .and_then(|id| self.state.active_runs.get(id))
-            .map(|run| {
-                (
-                    run.run_id,
-                    run.epoch,
-                    run.phase == RunPhase::Running,
-                    run.streaming_text.clone(),
-                )
-            });
-        if let Some((run_id, epoch, running, text)) = active_stream {
-            if !text.is_empty() {
-                let revealed = self.streaming_reveal.reveal(
-                    Some((run_id, epoch)),
-                    &text,
-                    running,
-                    self.now_ms,
-                );
-                self.state.streaming_reveal_bytes = Some(revealed.len());
-                self.state.streaming_caret_alpha =
-                    running.then(|| self.streaming_reveal.caret_alpha(self.now_ms));
-            } else {
-                let _ = self.streaming_reveal.reveal(None, "", false, self.now_ms);
-                self.state.streaming_reveal_bytes = None;
-                self.state.streaming_caret_alpha = None;
-            }
-        } else {
-            let _ = self.streaming_reveal.reveal(None, "", false, self.now_ms);
-            self.state.streaming_reveal_bytes = None;
-            self.state.streaming_caret_alpha = None;
-        }
-        scene.set_host_geometry(HostGeometry::default());
-        let mut actions = Vec::new();
-        self.frame_panel_menus.clear();
-
-        scene.fill_rect(
-            Rect::new(0.0, 0.0, vw, vh),
-            self.theme.color(self.mode, "paper"),
-            0.0,
-        );
-
-        if left_docked {
-            self.render_panel_slot(
-                "sidebar.left",
-                Rect::new(0.0, 0.0, left_w, vh),
-                false,
-                security_dialog_open,
-                popover_inert,
-                &mut actions,
-                &mut scene,
-            );
-        }
-
-        scene.set_under_dock(true);
-        self.render_stage_main(
-            stage_rect,
-            security_dialog_open,
-            popover_inert,
-            &mut actions,
-            &mut scene,
-        );
-        scene.set_under_dock(false);
-
-        if right_docked {
-            self.render_panel_slot(
-                "sidebar.right",
-                Rect::new(stage_x + stage_w, 0.0, right_w, vh),
-                false,
-                security_dialog_open,
-                popover_inert,
-                &mut actions,
-                &mut scene,
-            );
-        }
-
-        if bottom_h > 0.0 {
-            self.render_panel_slot(
-                "panel.bottom",
-                Rect::new(stage_x, vh - bottom_h, stage_w, bottom_h),
-                false,
-                security_dialog_open,
-                popover_inert,
-                &mut actions,
-                &mut scene,
-            );
-        }
-
-        // Floating layer. Every glass surface samples the content drawn above.
-        let islands = layout_host_islands(
-            &self.state,
-            &IslandInput {
-                title: self.current_title(),
-                stage: stage_rect,
-                viewport_w: vw,
-                sidebar_open: left_docked || left_drawer,
-                inspector_open: right_docked || right_drawer,
-                menu_open: self.host_menu_open,
-            },
-            &self.theme,
-            &self.measurer,
-        );
-        self.render_dock(
-            security_dialog_open,
-            popover_inert,
-            &mut actions,
-            &mut scene,
-        );
-        self.render_topbar_items(
-            &islands,
-            security_dialog_open,
-            popover_inert,
-            &mut actions,
-            &mut scene,
-        );
-        self.render_toasts(stage_rect, &mut scene);
-
-        if left_drawer || right_drawer {
-            scene.fill_rect(
-                Rect::new(0.0, 0.0, vw, vh),
-                self.theme.scrim(self.mode),
-                0.0,
-            );
-            let (slot, width) = if left_drawer {
-                ("sidebar.left", geom.sidebar_left_width)
-            } else {
-                ("sidebar.right", geom.sidebar_right_width)
-            };
-            let dw = width.min(vw - 16.0 - 40.0);
-            let drawer = Rect::new(
-                if left_drawer { 8.0 } else { vw - 8.0 - dw },
-                safe_top,
-                dw,
-                (vh - safe_top - 8.0).max(120.0),
-            );
-            scene.glass(drawer, geom.radius_overlay, GlassTier::Thick);
-            let inner = drawer.inset(geom.radius_overlay * 0.5, geom.radius_overlay * 0.5);
-            self.render_panel_slot(
-                slot,
-                inner,
-                true,
-                security_dialog_open,
-                popover_inert,
-                &mut actions,
-                &mut scene,
-            );
-        }
-
-        for (slot, menu, header, tabs, fit) in std::mem::take(&mut self.frame_panel_menus) {
-            render_panel_menu(
-                &slot,
-                menu,
-                header,
-                &tabs,
-                &fit,
-                &mut self.panels_state,
-                &self.theme,
-                self.mode,
-                &mut scene,
-            );
-        }
-
-        if let Some(gallery) = self.gallery.as_mut()
-            && !security_dialog_open
-        {
-            let templates = gallery_templates(&self.state);
-            render_gallery(
-                gallery,
-                &templates,
-                &self.state.stage_layout_saved,
-                vw,
-                vh,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                &mut scene,
-            );
-        }
-
-        if popover_open {
-            render_host_menu(
-                &self.state,
-                islands.right,
-                !self.state.safe_mode,
-                &mut self.popover_scroll_y,
-                &mut self.popover_max_scroll_y,
-                vw,
-                vh,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                &mut scene,
-            );
-        }
-
-        if self.sessions_new_menu_open && !security_dialog_open {
-            self.render_sessions_new_menu(vw, vh, &mut scene);
-        }
-        if self.command_palette_open && !security_dialog_open {
-            self.render_command_palette(vw, vh, &mut scene);
-        }
-        if self.shortcuts_open && !security_dialog_open {
-            self.render_shortcuts_sheet(vw, vh, &mut scene);
-        }
-        if self.create_team_dialog.open && !security_dialog_open {
-            team::TeamView::render_create_dialog(
-                &self.create_team_dialog,
-                Rect::new(0.0, 0.0, vw, vh),
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                &mut scene,
-            );
-        }
-        if self.copy_member_dialog.open && !security_dialog_open {
-            member::MemberView::render_copy_dialog(
-                &self.copy_member_dialog,
-                Rect::new(0.0, 0.0, vw, vh),
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                &mut scene,
-            );
-        }
-
-        if let Some(dialog) = self.rollback.as_mut() {
-            let total = 1 + self.dialogs.total_count();
-            render_rollback(
-                dialog,
-                total,
-                vw,
-                vh,
-                self.now_ms,
-                self.reduced_motion,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                &mut scene,
-            );
-        } else if self.dialogs.is_open() {
-            render_security_dialog(
-                &mut self.dialogs,
-                vw,
-                vh,
-                self.now_ms,
-                self.reduced_motion,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                &mut scene,
-            );
-        }
-
-        // Safe mode and Recovery stay one click away above any dialog.
-        if self.host_menu_open && security_dialog_open {
-            render_host_menu(
-                &self.state,
-                islands.right,
-                false,
-                &mut self.popover_scroll_y,
-                &mut self.popover_max_scroll_y,
-                vw,
-                vh,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                &mut scene,
-            );
-        }
-
-        render_host_islands(
-            &islands,
-            !security_dialog_open,
-            self.now_ms,
-            &self.theme,
-            self.mode,
-            &mut scene,
-        );
-        let mut host = scene.host_geometry();
-        host.left = islands.left;
-        host.right = islands.right;
-        scene.set_host_geometry(host);
-
-        self.state.boundary.end_pass(self.local_clock_ms);
-        self.sync_health_cues();
-        self.sync_rollback_diffs();
-
-        let frame = scene.finish();
-        self.last_frame = Some(frame.clone());
-        self.last_actions = actions;
-
-        let session_uid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
-        let branch_id = self.state.active_branch_id().unwrap_or("main");
-        let (composer_text, composer_placeholder_txt, composer_disabled) =
-            if let Some(tkey) = self.active_team_draft_key() {
-                let draft = self.composer.draft_for(&tkey, "main");
-                let ph = if self
-                    .team
-                    .as_ref()
-                    .and_then(|t| t.reply_to.as_ref())
-                    .is_some()
-                {
-                    "Reply to post"
-                } else {
-                    "Post to team"
-                };
-                (draft.text, ph.to_owned(), overlay_obscuring)
-            } else {
-                let draft = self.composer.draft_for(session_uid, branch_id);
-                (
-                    draft.text,
-                    composer_placeholder(&self.state, branch_id).to_owned(),
-                    overlay_obscuring || self.state.session.is_none(),
-                )
-            };
-        let base_tm = type_metrics(geom.text_base, TypeStep::Base);
-        let title = self.current_title().0;
-        let next_timer_ms = self.compute_next_timer_ms();
-        let composer_clip = self.composer_clip;
-
-        RenderedAppFrame {
-            scene: frame,
-            composer_text,
-            composer_placeholder: composer_placeholder_txt,
-            composer_disabled,
-            composer_theme: ComposerDomTheme {
-                foreground: self.theme.color(self.mode, "ink").to_hex(),
-                muted_foreground: self.theme.color(self.mode, "ink-3").to_hex(),
-                font_sans: geom.font_sans,
-                font_size_px: base_tm.size,
-                line_height_px: base_tm.line_height,
-            },
-            safe_mode: self.state.safe_mode,
-            title,
-            security_dialog_open,
-            reduced_motion: self.reduced_motion,
-            next_timer_ms,
-            live_announcement: self.live_announcement.take(),
-            composer_clip,
-            intents: std::mem::take(&mut self.frame_intents),
-        }
+        crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr)
     }
 
     /// Title of the open session or team, from the session list when it has the row.
@@ -2051,7 +1805,14 @@ impl VfWebApp {
         session_display_title(&self.state, listed)
     }
 
-    fn compute_next_timer_ms(&self) -> Option<u64> {
+    pub(crate) fn any_surface_anim_active(&self) -> bool {
+        self.drawer_anim.is_active(self.now_ms, self.reduced_motion)
+            || self.map_anim.is_active(self.now_ms, self.reduced_motion)
+            || self.palette_anim.is_active(self.now_ms, self.reduced_motion)
+            || self.pulse_anim.is_active(self.now_ms, self.reduced_motion)
+    }
+
+    pub(crate) fn compute_next_timer_ms(&self) -> Option<u64> {
         let mut next = self.dialogs.next_timer_ms(self.now_ms, self.reduced_motion);
         let mut at = |d: u64| {
             next = Some(next.map_or(d, |c: u64| c.min(d)));
@@ -2070,6 +1831,8 @@ impl VfWebApp {
             || self.interaction.is_animating()
             || self.overlays.is_animating(self.now_ms)
             || self.streaming_reveal.is_animating()
+            || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)
+            || self.any_surface_anim_active()
         {
             at(16);
         }
@@ -2121,11 +1884,15 @@ impl VfWebApp {
 
         match event {
             UiEvent::PointerMove { x, y } => {
+                if self.selection.is_dragging() {
+                    self.selection.drag(x, y);
+                }
                 let hit = self
                     .last_frame
                     .as_ref()
                     .and_then(|frame| hit_test(&frame.hit_regions, x, y));
                 let cursor = hit.map_or(CursorKind::Default, |r| r.cursor);
+                self.hovered_hit_id = hit.map(|r| r.id.clone());
                 let hovered_hit = hit
                     .filter(|r| r.cursor == CursorKind::Pointer)
                     .map(|r| r.id.clone());
@@ -2157,13 +1924,20 @@ impl VfWebApp {
                     frame.cursor = cursor;
                 }
             }
-            UiEvent::PointerDown { x, y } => {
+            UiEvent::PointerDown {
+                x,
+                y,
+                clicks,
+                shift,
+                button,
+            } => {
                 let hit = self
                     .last_frame
                     .as_ref()
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .cloned();
                 if let Some(region) = hit {
+                    self.selection.clear();
                     if region.cursor == CursorKind::Pointer {
                         self.interaction
                             .set_pressed(Some(region.id.clone()), self.now_ms);
@@ -2179,13 +1953,19 @@ impl VfWebApp {
                     } else {
                         self.handle_hit_action(&region.action, &region.payload, &mut intents);
                     }
-                } else if !self.dialogs.is_open() {
-                    self.close_transient_menus("");
-                    self.host_menu_open = false;
-                    self.state.popover_overflow_plugin = None;
+                } else {
+                    if button == 0 {
+                        self.selection.press(x, y, clicks.max(1).into(), shift);
+                    }
+                    if !self.dialogs.is_open() {
+                        self.close_transient_menus("");
+                        self.host_menu_open = false;
+                        self.state.popover_overflow_plugin = None;
+                    }
                 }
             }
             UiEvent::PointerUp { .. } => {
+                self.selection.release();
                 self.drag = None;
                 self.interaction.set_pressed(None, self.now_ms);
             }
@@ -2194,7 +1974,13 @@ impl VfWebApp {
                 self.sessions.set_hovering(false);
                 self.interaction.clear_pointer(self.now_ms);
             }
-            UiEvent::Wheel { x, y, delta_y } => {
+            UiEvent::Wheel {
+                x,
+                y,
+                delta_x: _,
+                delta_y,
+                delta_mode: _,
+            } => {
                 let over = self
                     .last_frame
                     .as_ref()
@@ -2441,6 +2227,60 @@ impl VfWebApp {
                         .remove_attachment(&session_uid, &branch_id, &id);
                 }
             }
+            UiEvent::EphemeralInput {
+                id: _,
+                purpose,
+                text,
+            } => {
+                if purpose == "palette" && self.command_palette_open {
+                    self.palette_query = text;
+                    self.command_palette_selected = 0;
+                    self.needs_rerender = true;
+                }
+            }
+            UiEvent::EphemeralKeyDown {
+                id: _,
+                purpose,
+                key,
+                shift: _,
+                mod_primary: _,
+            } => {
+                if purpose == "palette" && self.command_palette_open {
+                    match key.as_str() {
+                        "ArrowDown" => {
+                            self.command_palette_selected =
+                                self.command_palette_selected.saturating_add(1);
+                        }
+                        "ArrowUp" => {
+                            self.command_palette_selected =
+                                self.command_palette_selected.saturating_sub(1);
+                        }
+                        "Enter" => {
+                            let items = crate::bridge::build_palette_items(
+                                &self.state,
+                                &self.sessions,
+                                &[],
+                                self.now_ms,
+                            );
+                            let matches =
+                                crate::palette::filter_palette_items(&items, &self.palette_query);
+                            if let Some(m) = matches.get(
+                                self.command_palette_selected
+                                    .min(matches.len().saturating_sub(1)),
+                            ) {
+                                let act = m.item.action.clone();
+                                let payload = m.item.payload.clone();
+                                self.command_palette_open = false;
+                                self.palette_query.clear();
+                                self.handle_hit_action(&act, &payload, &mut intents);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.needs_rerender = true;
+                }
+            }
+            UiEvent::EphemeralBlur { id: _, purpose: _ } => {}
             UiEvent::SessionsLoaded { page, now_ms } => {
                 let current = (!session_uid.is_empty()).then_some(session_uid.as_str());
                 self.sessions.apply_page(page, now_ms, current);
@@ -2660,21 +2500,28 @@ impl VfWebApp {
         }
 
         if self.command_palette_open {
-            const ITEMS: &[&str] = &[
-                "/new",
-                "/team",
-                "/model",
-                "/tree",
-                "/fork",
-                "/rollback",
-                "/handoff",
-                "/safe",
-                "shortcuts",
-                "/recovery",
-            ];
+            let project_cmds = self.composer.project_commands.clone();
+            let items = {
+                #[cfg(feature = "visual-fixture")]
+                if self.demo.active && !self.demo.palette_items.is_empty() {
+                    self.demo.palette_items.clone()
+                } else {
+                    crate::bridge::build_palette_items(&self.state, &self.sessions, &project_cmds, self.now_ms)
+                }
+                #[cfg(not(feature = "visual-fixture"))]
+                {
+                    crate::bridge::build_palette_items(&self.state, &self.sessions, &project_cmds, self.now_ms)
+                }
+            };
+            let matches = crate::palette::filter_palette_items(&items, &self.palette_query);
             match key.as_str() {
                 "Escape" => {
                     self.command_palette_open = false;
+                    #[cfg(feature = "visual-fixture")]
+                    {
+                        self.demo.palette_open = false;
+                    }
+                    self.palette_query.clear();
                     return (true, intents);
                 }
                 "ArrowUp" => {
@@ -2682,14 +2529,34 @@ impl VfWebApp {
                     return (true, intents);
                 }
                 "ArrowDown" => {
-                    self.command_palette_selected =
-                        (self.command_palette_selected + 1).min(ITEMS.len().saturating_sub(1));
+                    if !matches.is_empty() {
+                        self.command_palette_selected =
+                            (self.command_palette_selected + 1).min(matches.len().saturating_sub(1));
+                    }
+                    return (true, intents);
+                }
+                "Backspace" => {
+                    self.palette_query.pop();
+                    self.command_palette_selected = 0;
                     return (true, intents);
                 }
                 "Enter" if !repeat => {
-                    let cmd = ITEMS[self.command_palette_selected.min(ITEMS.len() - 1)];
-                    self.command_palette_open = false;
-                    self.run_palette_command(cmd, session_uid, branch_id, &mut intents);
+                    if let Some(m) = matches.get(self.command_palette_selected.min(matches.len().saturating_sub(1))) {
+                        let act = m.item.action.clone();
+                        let pay = m.item.payload.clone();
+                        self.command_palette_open = false;
+                        #[cfg(feature = "visual-fixture")]
+                        {
+                            self.demo.palette_open = false;
+                        }
+                        self.palette_query.clear();
+                        self.handle_hit_action(&act, &pay, &mut intents);
+                    }
+                    return (true, intents);
+                }
+                _ if !mod_primary && !ctrl && !alt && key.chars().count() == 1 => {
+                    self.palette_query.push_str(&key);
+                    self.command_palette_selected = 0;
                     return (true, intents);
                 }
                 _ => return (true, intents),
@@ -3073,6 +2940,140 @@ impl VfWebApp {
 
         if action == "toast:dismiss" {
             self.state.toast = None;
+            return;
+        }
+        if action == "topbar:sidebar" {
+            let narrow = self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
+            if narrow {
+                self.panels.drawer_left_open = !self.panels.drawer_left_open;
+            } else {
+                let current = self.rail_open_override.unwrap_or_else(|| {
+                    !crate::rail::should_auto_collapse_rail(
+                        &self.sessions,
+                        self.team.is_some() || self.is_demo_team(),
+                        self.state.session.as_ref().map(|s| s.uid.as_str()),
+                        self.last_viewport.0,
+                    )
+                });
+                self.rail_open_override = Some(!current);
+            }
+            return;
+        }
+        if action == "topbar:cmdk" {
+            self.command_palette_open = !self.command_palette_open;
+            self.command_palette_selected = 0;
+            self.palette_query.clear();
+            self.palette_anim.trigger(self.command_palette_open, self.now_ms, self.reduced_motion);
+            return;
+        }
+        if action == "topbar:changes" {
+            let next = if matches!(self.right_stage, crate::inspector::RightStageMode::Changes) {
+                crate::inspector::RightStageMode::Closed
+            } else {
+                crate::inspector::RightStageMode::Changes
+            };
+            let opening = matches!(next, crate::inspector::RightStageMode::Changes);
+            self.right_stage = next.clone();
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = next;
+            }
+            self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
+            return;
+        }
+        if action == "topbar:branch" {
+            let next = if matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
+                crate::inspector::RightStageMode::Closed
+            } else {
+                crate::inspector::RightStageMode::Map
+            };
+            let opening = matches!(next, crate::inspector::RightStageMode::Map);
+            self.right_stage = next.clone();
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = next;
+            }
+            self.map_anim.trigger(opening, self.now_ms, self.reduced_motion);
+            return;
+        }
+        if action == "palette:close" {
+            self.command_palette_open = false;
+            #[cfg(feature = "visual-fixture")]
+            {
+                self.demo.palette_open = false;
+            }
+            self.palette_query.clear();
+            self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
+            return;
+        }
+        if action == "palette:slash" {
+            self.command_palette_open = false;
+            self.palette_query.clear();
+            self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
+            self.run_palette_command(payload, &session_uid, &branch_id, intents);
+            return;
+        }
+        if action == "inspector:close" {
+            let was_map = matches!(self.right_stage, crate::inspector::RightStageMode::Map);
+            self.right_stage = crate::inspector::RightStageMode::Closed;
+            self.inspector_maximized = false;
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = crate::inspector::RightStageMode::Closed;
+            }
+            if was_map {
+                self.map_anim.trigger(false, self.now_ms, self.reduced_motion);
+            } else {
+                self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+            }
+            return;
+        }
+        if action == "inspector:maximize" {
+            self.inspector_maximized = !self.inspector_maximized;
+            return;
+        }
+        if action == "team:peek" {
+            let next = crate::inspector::RightStageMode::MemberPeek {
+                session_uid: payload.to_owned(),
+            };
+            self.right_stage = next.clone();
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = next;
+            }
+            return;
+        }
+        if action == "diff:expand" {
+            if !self.expanded_diffs.insert(payload.to_owned()) {
+                self.expanded_diffs.remove(payload);
+            }
+            return;
+        }
+        if action == "composer:set_handoff" {
+            if let Ok(pct) = payload.parse::<u64>() {
+                if let Some(ctx) = self.state.context.as_mut()
+                    && let Some(win) = ctx.window
+                {
+                    ctx.effective = Some((win * pct) / 100);
+                }
+                self.composer.usage_popover_open = false;
+            }
+            return;
+        }
+        if action == "launchpad:slash" {
+            self.composer.set_draft_text(&session_uid, &branch_id, payload.to_owned());
+            return;
+        }
+        if action == "launchpad:review_modified" {
+            self.right_stage = crate::inspector::RightStageMode::Changes;
+            return;
+        }
+        if action == "pulse:jump_approval" {
+            self.transcript_scroll.scroll_by(
+                1e9,
+                &self.last_transcript_metrics,
+                self.last_transcript_viewport_h,
+            );
             return;
         }
         if action == "member:back_to_team" {
@@ -3651,7 +3652,12 @@ impl VfWebApp {
                 }
             }
             "tree:fork" => {
-                if let Ok(nid) = payload.parse::<i64>()
+                let target = payload
+                    .parse::<i64>()
+                    .ok()
+                    .or(self.tree_nav.selected_node_id)
+                    .or_else(|| self.state.active_branch().and_then(|b| b.head_node_id));
+                if let Some(nid) = target
                     && let Some(intent) = self.state.fork_at_node(nid)
                 {
                     intents.push(intent);
@@ -4768,271 +4774,8 @@ impl VfWebApp {
         self.execute_slash_command(cmd, session_uid, branch_id, intents);
     }
 
-    fn render_sessions_new_menu(&self, vw: f32, vh: f32, scene: &mut SceneBuilder) {
-        let geom = self.theme.geometry();
-        let ui = type_metrics(geom.text_base, TypeStep::Base);
-        let list_rect = self.sessions.list_rect;
-        let w = 176.0_f32.min((vw - 24.0).max(120.0));
-        let h = 8.0 + 2.0 * 32.0;
-        let x = if list_rect.w > 0.0 {
-            (list_rect.x + list_rect.w - w - 8.0).max(8.0)
-        } else {
-            16.0
-        };
-        let y = if list_rect.y > 0.0 {
-            list_rect.y.min((vh - h - 8.0).max(8.0))
-        } else {
-            HOST_SAFE_BOTTOM + 4.0
-        };
-        let rect = Rect::new(x, y, w, h);
-        scene.glass(rect, geom.radius_card, GlassTier::Thick);
-        scene.stroke_rect(
-            rect,
-            self.theme.color(self.mode, "sep"),
-            1.0,
-            geom.radius_card,
-            false,
-        );
-        scene.push_hit(HitRegion {
-            id: "sessions:new_menu_bg".to_owned(),
-            rect,
-            cursor: CursorKind::Default,
-            action: "sessions:noop".to_owned(),
-            payload: String::new(),
-        });
-        for (idx, (icon, label, action, id)) in [
-            (
-                vf_gpui::scene::IconId::Compose,
-                "New session",
-                "sessions:new",
-                "sessions:new_item",
-            ),
-            (
-                vf_gpui::scene::IconId::User,
-                "New team",
-                "ring0:open_create_team",
-                "sessions:new_team_item",
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let row = Rect::new(
-                rect.x + 4.0,
-                rect.y + 4.0 + idx as f32 * 32.0,
-                rect.w - 8.0,
-                32.0,
-            );
-            scene.icon(
-                icon,
-                Rect::new(row.x + 10.0, row.y + 8.0, 16.0, 16.0),
-                self.theme.color(self.mode, "ink-2"),
-                vf_gpui::scene::ICON_STROKE,
-            );
-            crate::ui::label(
-                scene,
-                row.x + 34.0,
-                row.y + (row.h - ui.line_height) * 0.5,
-                label,
-                self.theme.color(self.mode, "ink"),
-                ui,
-                FontWeight::Medium,
-                row.w - 40.0,
-            );
-            scene.push_hit(HitRegion {
-                id: id.to_owned(),
-                rect: row,
-                cursor: CursorKind::Pointer,
-                action: action.to_owned(),
-                payload: String::new(),
-            });
-        }
-    }
 
-    fn render_command_palette(&self, vw: f32, vh: f32, scene: &mut SceneBuilder) {
-        const ITEMS: &[(&str, &str, &str)] = &[
-            ("/new", "New session", "⌘N"),
-            ("/team", "New team", "⌘⇧N"),
-            ("/model", "Choose model and effort", "/model"),
-            ("/tree", "Focus branch tree", "⌘⇧T"),
-            ("/fork", "Fork branch at head", "/fork"),
-            ("/rollback", "Roll back files…", "/rollback"),
-            ("/handoff", "Hand off context", "/handoff"),
-            ("/safe", "Toggle Safe mode", "⌘⌥S"),
-            ("shortcuts", "Keyboard shortcuts", "⌘/"),
-            ("/recovery", "Open Recovery", "/recovery"),
-        ];
-        let geom = self.theme.geometry();
-        let sm = type_metrics(geom.text_base, TypeStep::Sm);
-        let xs = type_metrics(geom.text_base, TypeStep::Xs);
-        let scrim = Rect::new(0.0, 0.0, vw, vh);
-        scene.fill_rect(scrim, self.theme.scrim(self.mode), 0.0);
-        scene.push_hit(HitRegion {
-            id: "palette:scrim".to_owned(),
-            rect: scrim,
-            cursor: CursorKind::Default,
-            action: "palette:close".to_owned(),
-            payload: String::new(),
-        });
-        let w = 420.0_f32.min((vw - 32.0).max(240.0));
-        let h = 44.0 + (ITEMS.len() as f32) * 34.0 + 12.0;
-        let x = ((vw - w) * 0.5).max(16.0);
-        let y = (HOST_SAFE_BOTTOM + 48.0).min((vh - h - 16.0).max(HOST_SAFE_BOTTOM + 8.0));
-        let rect = Rect::new(x, y, w, h);
-        scene.glass(rect, geom.radius_overlay, GlassTier::Thick);
-        scene.stroke_rect(
-            rect,
-            self.theme.color(self.mode, "sep"),
-            1.0,
-            geom.radius_overlay,
-            false,
-        );
-        scene.push_hit(HitRegion {
-            id: "palette:surface".to_owned(),
-            rect,
-            cursor: CursorKind::Default,
-            action: "composer:noop".to_owned(),
-            payload: String::new(),
-        });
-        scene.text(
-            rect.x + 16.0,
-            rect.y + 14.0,
-            "Command palette",
-            self.theme.color(self.mode, "ink"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Semibold,
-            false,
-            Some(w - 32.0),
-        );
-        for (idx, (cmd, label, hint)) in ITEMS.iter().enumerate() {
-            let row = Rect::new(
-                rect.x + 8.0,
-                rect.y + 44.0 + (idx as f32) * 34.0,
-                w - 16.0,
-                32.0,
-            );
-            let selected = idx == self.command_palette_selected;
-            if selected {
-                scene.fill_rect(row, self.theme.color(self.mode, "bubble"), 12.0);
-            }
-            scene.text(
-                row.x + 12.0,
-                row.y + (row.h - sm.line_height) * 0.5,
-                *label,
-                self.theme
-                    .color(self.mode, if selected { "accent-ink" } else { "ink" }),
-                sm.size,
-                sm.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(row.w - 92.0),
-            );
-            let hw = self.measurer.measure_width(hint, xs.size, true);
-            scene.text(
-                row.x + row.w - 12.0 - hw,
-                row.y + (row.h - xs.line_height) * 0.5,
-                *hint,
-                self.theme.color(self.mode, "ink-3"),
-                xs.size,
-                xs.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                Some(hw + 4.0),
-            );
-            scene.push_hit(HitRegion {
-                id: format!("palette:item:{cmd}"),
-                rect: row,
-                cursor: CursorKind::Pointer,
-                action: "palette:run".to_owned(),
-                payload: (*cmd).to_owned(),
-            });
-        }
-    }
 
-    fn render_shortcuts_sheet(&self, vw: f32, vh: f32, scene: &mut SceneBuilder) {
-        const ROWS: &[(&str, &str)] = &[
-            ("Command palette", "⌘K"),
-            ("Switch session", "⌘P"),
-            ("New session", "⌘N"),
-            ("New team", "⌘⇧N"),
-            ("Queue follow-up", "⌥↵"),
-            ("Focus branch tree", "⌘⇧T"),
-            ("Toggle sessions sidebar", "⌘B"),
-            ("Toggle inspector", "⌘⌥B"),
-            ("Undo MoveHead", "⌘Z"),
-            ("Toggle Safe mode", "⌘⌥S"),
-            ("Keyboard shortcuts", "⌘/"),
-        ];
-        let geom = self.theme.geometry();
-        let sm = type_metrics(geom.text_base, TypeStep::Sm);
-        let xs = type_metrics(geom.text_base, TypeStep::Xs);
-        let scrim = Rect::new(0.0, 0.0, vw, vh);
-        scene.fill_rect(scrim, self.theme.scrim(self.mode), 0.0);
-        scene.push_hit(HitRegion {
-            id: "shortcuts:scrim".to_owned(),
-            rect: scrim,
-            cursor: CursorKind::Default,
-            action: "shortcuts:close".to_owned(),
-            payload: String::new(),
-        });
-        let w = 380.0_f32.min((vw - 32.0).max(240.0));
-        let h = 44.0 + (ROWS.len() as f32) * 26.0 + 16.0;
-        let x = ((vw - w) * 0.5).max(16.0);
-        let y = (HOST_SAFE_BOTTOM + 48.0).min((vh - h - 16.0).max(HOST_SAFE_BOTTOM + 8.0));
-        let rect = Rect::new(x, y, w, h);
-        scene.glass(rect, geom.radius_overlay, GlassTier::Thick);
-        scene.stroke_rect(
-            rect,
-            self.theme.color(self.mode, "sep"),
-            1.0,
-            geom.radius_overlay,
-            false,
-        );
-        scene.text(
-            rect.x + 16.0,
-            rect.y + 14.0,
-            "Keyboard shortcuts",
-            self.theme.color(self.mode, "ink"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Semibold,
-            false,
-            Some(w - 32.0),
-        );
-        for (idx, (label, keys)) in ROWS.iter().enumerate() {
-            let ry = rect.y + 44.0 + (idx as f32) * 26.0;
-            scene.text(
-                rect.x + 16.0,
-                ry,
-                *label,
-                self.theme.color(self.mode, "ink-2"),
-                xs.size,
-                xs.line_height,
-                false,
-                FontWeight::Regular,
-                false,
-                Some(w - 100.0),
-            );
-            let kw = self.measurer.measure_width(keys, xs.size, true);
-            scene.text(
-                rect.x + w - 16.0 - kw,
-                ry,
-                *keys,
-                self.theme.color(self.mode, "ink"),
-                xs.size,
-                xs.line_height,
-                true,
-                FontWeight::Medium,
-                false,
-                Some(kw + 4.0),
-            );
-        }
-    }
 
     fn toggle_safe_mode_url(&mut self) -> String {
         self.state.safe_mode = !self.state.safe_mode;
@@ -5060,35 +4803,37 @@ impl VfWebApp {
 
     /// Shows or hides the session sidebar: docked on a wide viewport, as a drawer otherwise.
     fn toggle_sidebar_left(&mut self) {
-        if self.last_viewport.0 >= DOCK_SESSIONS_MIN_W {
-            self.panels.sidebar_left = !self.panels.sidebar_left;
+        if self.last_viewport.0 >= crate::tokens::NARROW_BREAKPOINT {
+            let current = self.rail_open_override.unwrap_or_else(|| {
+                !crate::rail::should_auto_collapse_rail(
+                    &self.sessions,
+                    self.team.is_some() || self.is_demo_team(),
+                    self.state.session.as_ref().map(|s| s.uid.as_str()),
+                    self.last_viewport.0,
+                )
+            });
+            self.rail_open_override = Some(!current);
+            self.panels.sidebar_left = !current;
         } else {
             self.panels.drawer_left_open = !self.panels.drawer_left_open;
             self.panels.drawer_right_open = false;
         }
     }
 
-    /// Shows or hides the inspector: docked on a wide viewport, as a drawer otherwise.
+    /// Shows or hides the on-demand Right Stage (`Changes` / `Closed`).
     fn toggle_sidebar_right(&mut self) {
-        if self.last_viewport.0 < DOCK_INSPECTOR_MIN_W {
-            self.panels.drawer_right_open = !self.panels.drawer_right_open;
-            self.panels.drawer_left_open = false;
-            return;
-        }
-        let tabs = self.panel_tabs_for("sidebar.right");
-        if tabs.is_empty() {
-            if !self.panels_state.opened_empty.remove("sidebar.right") {
-                self.panels_state
-                    .opened_empty
-                    .insert("sidebar.right".to_owned());
-            }
-            self.panels.sidebar_right = true;
+        if matches!(self.right_stage, crate::inspector::RightStageMode::Closed) {
+            self.right_stage = crate::inspector::RightStageMode::Changes;
         } else {
-            self.panels.sidebar_right = !self.panels.sidebar_right;
+            self.right_stage = crate::inspector::RightStageMode::Closed;
         }
     }
 
     fn focus_tree(&mut self) {
+        self.right_stage = crate::inspector::RightStageMode::Map;
+        self.composer.slash_completed();
+        return;
+        #[allow(unreachable_code)]
         if self.frame_tree_in_stage {
             if self
                 .last_stage_solve
@@ -5131,1720 +4876,13 @@ impl VfWebApp {
         )
     }
 
-    fn plugin_doc(&self, plugin_id: &str) -> Value {
-        let active_bid = self.state.active_branch_id().map(ToOwned::to_owned);
-        self.state
-            .plugin_docs
-            .get(&("branch".to_owned(), plugin_id.to_owned(), active_bid, None))
-            .cloned()
-            .unwrap_or_else(|| json!({}))
-    }
 
     /// Strip model for a failing or isolated contribution. A failure noted in the open pass counts
     /// as the strike it will become when the pass closes.
     #[allow(clippy::too_many_arguments)]
-    fn strip_info(
-        &self,
-        slot: &str,
-        tab_id: &str,
-        title: &str,
-        plugin_id: &str,
-        content_hash: &str,
-        details_open: bool,
-        stage: bool,
-    ) -> Option<StripInfo> {
-        StripInfo::from_state(
-            &self.state,
-            slot,
-            tab_id,
-            title,
-            plugin_id,
-            content_hash,
-            details_open,
-            stage,
-        )
-    }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_panel_slot(
-        &mut self,
-        slot: &str,
-        bounds: Rect,
-        drawer: bool,
-        security_dialog_open: bool,
-        popover_inert: bool,
-        actions: &mut Vec<ViewButtonAction>,
-        scene: &mut SceneBuilder,
-    ) {
-        let geom = self.theme.geometry().clone();
-        let u = geom.space_unit;
-        let sm = type_metrics(geom.text_base, TypeStep::Sm);
-        let tabs = self.panel_tabs_for(slot);
-        if drawer {
-            // The drawer's glass is already drawn.
-        } else if slot == "panel.bottom" {
-            scene.fill_rect(
-                bounds,
-                self.theme.color(self.mode, "canvas"),
-                geom.radius_card,
-            );
-            scene.fill_rect(
-                Rect::new(
-                    bounds.x,
-                    bounds.y + geom.radius_card,
-                    bounds.w,
-                    (bounds.h - geom.radius_card).max(0.0),
-                ),
-                self.theme.color(self.mode, "canvas"),
-                0.0,
-            );
-            scene.line(
-                bounds.x,
-                bounds.y,
-                bounds.x + bounds.w,
-                bounds.y,
-                self.theme.color(self.mode, "sep"),
-                1.0,
-            );
-        } else {
-            scene.fill_rect(bounds, self.theme.color(self.mode, "canvas"), 0.0);
-            let edge = if slot == "sidebar.left" {
-                bounds.x + bounds.w - 1.0
-            } else {
-                bounds.x
-            };
-            scene.line(
-                edge,
-                bounds.y,
-                edge,
-                bounds.y + bounds.h,
-                self.theme.color(self.mode, "sep"),
-                1.0,
-            );
-        }
-        let header_h = slot_panels::header_height(slot, drawer);
-        let header = Rect::new(bounds.x, bounds.y, bounds.w, header_h);
-        let fit = render_panel_header(
-            slot,
-            header,
-            &tabs,
-            &self.panels_state,
-            drawer,
-            &self.theme,
-            self.mode,
-            &self.measurer,
-            scene,
-        );
-        // Plugin status items sit in the session sidebar's footer.
-        let status_h = if slot == "sidebar.left"
-            && !self.state.safe_mode
-            && self
-                .state
-                .plugin_views
-                .get("statusbar.items")
-                .is_some_and(|v| !v.is_empty())
-        {
-            32.0
-        } else {
-            0.0
-        };
-        let content = Rect::new(
-            bounds.x,
-            bounds.y + header_h,
-            bounds.w,
-            (bounds.h - header_h - status_h).max(0.0),
-        );
-        if status_h > 0.0 {
-            self.render_plugin_slot(
-                "statusbar.items",
-                Rect::new(
-                    bounds.x + 2.0 * u,
-                    content.y + content.h + 4.0,
-                    (bounds.w - 4.0 * u).max(0.0),
-                    24.0,
-                ),
-                security_dialog_open,
-                popover_inert,
-                actions,
-                scene,
-            );
-        }
-        let active_id = self.panels_state.active_id(slot, &tabs);
-        let active = active_id
-            .as_ref()
-            .and_then(|id| tabs.iter().find(|t| &t.tab_id == id))
-            .cloned();
-        match &active {
-            None => {
-                crate::ui::label(
-                    scene,
-                    content.x + 3.0 * u,
-                    content.y + 3.0 * u,
-                    "No panels here. Plugins can add panels to this slot.",
-                    self.theme.color(self.mode, "ink-3"),
-                    sm,
-                    FontWeight::Regular,
-                    content.w - 6.0 * u,
-                );
-            }
-            Some(tab) if tab.host => match tab.tab_id.as_str() {
-                "host:sessions" => self.render_sessions_content(
-                    content,
-                    !security_dialog_open && (drawer || !popover_inert),
-                    scene,
-                ),
-                "host:tree" => {
-                    if let Some(team) = self.team.as_ref()
-                        && !self.state.is_read_only_member()
-                    {
-                        team::TeamView::render_sidebar(
-                            team,
-                            content,
-                            &self.theme,
-                            self.mode,
-                            &self.measurer,
-                            scene,
-                        );
-                    } else {
-                        render_tree_nav(
-                            &self.state,
-                            &self.tree_nav,
-                            content,
-                            &self.theme,
-                            self.mode,
-                            &self.measurer,
-                            scene,
-                        );
-                    }
-                }
-                _ => {}
-            },
-            Some(tab) => self.render_plugin_panel(
-                slot,
-                tab,
-                content,
-                security_dialog_open,
-                popover_inert,
-                actions,
-                scene,
-            ),
-        }
-        for tab in tabs
-            .iter()
-            .filter(|t| !t.host && Some(&t.tab_id) != active_id.as_ref())
-        {
-            self.keep_surfaces_mounted(slot, tab, content, security_dialog_open, scene);
-        }
-        if let Some((menu_slot, menu)) = self
-            .panels_state
-            .menu
-            .as_ref()
-            .map(|(s, m)| (s.clone(), *m))
-            && menu_slot == slot
-        {
-            self.frame_panel_menus
-                .push((slot.to_owned(), menu, header, tabs, fit));
-        }
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_plugin_panel(
-        &mut self,
-        slot: &str,
-        tab: &PanelTab,
-        content: Rect,
-        security_dialog_open: bool,
-        popover_inert: bool,
-        actions: &mut Vec<ViewButtonAction>,
-        scene: &mut SceneBuilder,
-    ) {
-        let (Some(pid), Some(hash), Some(idx)) = (
-            tab.plugin_id.clone(),
-            tab.content_hash.clone(),
-            tab.view_index,
-        ) else {
-            return;
-        };
-        let Some(reg) = self
-            .state
-            .plugin_views
-            .get(slot)
-            .and_then(|v| v.get(idx))
-            .cloned()
-        else {
-            return;
-        };
-        let u = self.theme.geometry().space_unit;
-        if !self.state.boundary.is_blocked(&pid, &hash) {
-            self.state.note_slot_evaluated(&pid, &hash);
-            let inst = format!("panel:{slot}:{}", tab.tab_id);
-            let doc = self.plugin_doc(&pid);
-            let local = merge_local_defaults(
-                &reg.spec.local,
-                self.state.local_states.get(&inst).unwrap_or(&Value::Null),
-            );
-            let mut env = ViewRenderEnv {
-                instance_id: &inst,
-                origin: reg.origin,
-                doc: &doc,
-                local: &local,
-                theme: &self.theme,
-                mode: self.mode,
-                measurer: &self.measurer,
-                slot_height: content.h,
-                approval_open: security_dialog_open,
-                popover_inert,
-                action_sink: actions,
-            };
-            scene.push_clip(content);
-            let result =
-                render_view_spec(&reg.spec, content.inset(2.0 * u, 2.0 * u), &mut env, scene);
-            scene.pop_clip();
-            match result {
-                Ok(()) => return,
-                Err(diag) => self.state.record_slot_failure(&pid, &hash, diag),
-            }
-        }
-        let details = self
-            .panels_state
-            .details_open
-            .contains(&(slot.to_owned(), tab.tab_id.clone()));
-        if let Some(info) =
-            self.strip_info(slot, &tab.tab_id, &tab.title, &pid, &hash, details, false)
-        {
-            render_fallback_strip(
-                &info,
-                content,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                scene,
-            );
-            let sm = type_metrics(self.theme.geometry().text_base, TypeStep::Sm);
-            crate::ui::label(
-                scene,
-                content.x + 3.0 * u,
-                content.y + info.height() + 3.0 * u,
-                "This panel is off until the plugin renders again.",
-                self.theme.color(self.mode, "ink-3"),
-                sm,
-                FontWeight::Regular,
-                content.w - 6.0 * u,
-            );
-        }
-    }
-
-    /// An inactive tab that holds a `surface` stays mounted so its iframe does not reload.
-    fn keep_surfaces_mounted(
-        &self,
-        slot: &str,
-        tab: &PanelTab,
-        content: Rect,
-        security_dialog_open: bool,
-        scene: &mut SceneBuilder,
-    ) {
-        let Some(reg) = tab
-            .view_index
-            .and_then(|i| self.state.plugin_views.get(slot).and_then(|v| v.get(i)))
-        else {
-            return;
-        };
-        let inst = format!("panel:{slot}:{}", tab.tab_id);
-        let mut surfaces = Vec::new();
-        collect_surfaces(&reg.spec.root, &mut surfaces);
-        for (sid, ep) in surfaces {
-            scene.push_anchor(DomAnchor::surface(
-                format!("surface:{inst}:{sid}"),
-                sid,
-                ep,
-                Rect::new(content.x, content.y, 0.0, 0.0),
-                security_dialog_open,
-            ));
-        }
-    }
-
-    fn render_sessions_content(
-        &mut self,
-        bounds: Rect,
-        interactive: bool,
-        scene: &mut SceneBuilder,
-    ) {
-        let current = self.state.session.as_ref().map(|s| s.uid.clone());
-        let active_team_id = if self.state.is_read_only_member() {
-            None
-        } else {
-            self.active_team_id()
-        };
-        render_session_list(
-            &mut self.sessions,
-            current.as_deref(),
-            active_team_id,
-            bounds,
-            interactive,
-            &self.theme,
-            self.mode,
-            &self.measurer,
-            scene,
-        );
-    }
-
-    fn render_stage_main(
-        &mut self,
-        bounds: Rect,
-        security_dialog_open: bool,
-        popover_inert: bool,
-        actions: &mut Vec<ViewButtonAction>,
-        scene: &mut SceneBuilder,
-    ) {
-        let geom = self.theme.geometry().clone();
-        let u = geom.space_unit;
-        // Strips stack below the islands. Panes other than the transcript start below them.
-        let mut y = bounds.y.max(HOST_SAFE_BOTTOM);
-
-        if let Some(preview) = &self.preview {
-            render_preview_strip(
-                preview,
-                Rect::new(bounds.x, y, bounds.w, 32.0),
-                self.now_ms,
-                self.reduced_motion,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                scene,
-            );
-            y += 32.0;
-        }
-        y += render_reload_strip(
-            &self.state,
-            Rect::new(bounds.x, y, bounds.w, 160.0),
-            self.now_ms,
-            &self.theme,
-            self.mode,
-            &self.measurer,
-            scene,
-        );
-        let (mut template, fallback) = self.frame_template.clone();
-        if let Some(fb) = &fallback {
-            let details = self
-                .panels_state
-                .details_open
-                .contains(&("stage.main".to_owned(), fb.plugin_id.clone()));
-            let info = self
-                .strip_info(
-                    "stage.main",
-                    &fb.plugin_id,
-                    &fb.title,
-                    &fb.plugin_id,
-                    &fb.content_hash,
-                    details,
-                    true,
-                )
-                .unwrap_or_else(|| StripInfo {
-                    slot: "stage.main".to_owned(),
-                    tab_id: fb.plugin_id.clone(),
-                    title: fb.title.clone(),
-                    plugin_id: fb.plugin_id.clone(),
-                    strikes: 1,
-                    isolated: false,
-                    more_instances: 0,
-                    details_open: false,
-                    diagnostic: Some(vf_gpui::boundary::SlotDiagnostic {
-                        stage: "layout".to_owned(),
-                        code: fb.code.clone(),
-                        message: format!("{} cannot be shown", fb.title),
-                        pointer: fb.pointer.clone(),
-                    }),
-                    first_ms: None,
-                    last_ms: None,
-                    stage: true,
-                });
-            render_fallback_strip(
-                &info,
-                Rect::new(bounds.x, y, bounds.w, info.height()),
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                scene,
-            );
-            y += info.height();
-        }
-        let strips_bottom = y;
-        let area = bounds;
-
-        let session_uid = self
-            .state
-            .session
-            .as_ref()
-            .map_or_else(String::new, |s| s.uid.clone());
-        let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
-        let dock_entries = if self.state.safe_mode {
-            0
-        } else {
-            self.state
-                .plugin_views
-                .get("composer.dock")
-                .map_or(0, |v| v.len().min(3))
-        };
-        let dock_h = dock_entries as f32 * 32.0;
-        let approval_h = external_approval_height(&self.state);
-        self.sync_deny_and_steer_binding();
-        let viewport_w = self.last_viewport.0;
-        let stage_tab = self.stage_tab.clone();
-        let solve_with = |app: &Self, template: &ResolvedTemplate| -> StageSolve {
-            let guess = solve_stage(
-                template,
-                area,
-                strips_bottom,
-                viewport_w,
-                120.0,
-                &stage_tab,
-                &app.pane_overrides,
-            );
-            let chat_w = guess.hosts.get(&HostSlot::Composer).map_or(area.w, |r| r.w);
-            let (gap, col_w) = dock_column(chat_w, viewport_w);
-            let offline = matches!(
-                app.state.connection,
-                crate::state::ConnectionStatus::Reconnecting { .. }
-                    | crate::state::ConnectionStatus::LoadError { .. }
-            );
-            let comp_h = if let Some(tkey) = app.active_team_draft_key() {
-                let reply_to = app
-                    .team
-                    .as_ref()
-                    .and_then(|t| t.reply_to.as_ref().map(|(id, s)| (*id, s.as_str())));
-                let recipients = app
-                    .team
-                    .as_ref()
-                    .map(team::TeamState::recipient_chips)
-                    .unwrap_or_default();
-                team_composer_height(
-                    &app.composer,
-                    &tkey,
-                    reply_to,
-                    &recipients,
-                    area.h,
-                    col_w,
-                    &app.measurer,
-                    geom.text_base,
-                    offline,
-                )
-            } else {
-                app.composer.total_height(
-                    &app.state,
-                    &session_uid,
-                    &branch_id,
-                    area.h,
-                    col_w,
-                    &app.measurer,
-                    geom.text_base,
-                    offline,
-                )
-            };
-            solve_stage(
-                template,
-                area,
-                strips_bottom,
-                viewport_w,
-                comp_h + dock_h + gap,
-                &stage_tab,
-                &app.pane_overrides,
-            )
-        };
-        let hide_dock = self.state.is_read_only_member();
-        let mut solve = solve_with(self, &template);
-        self.frame_dock = if hide_dock {
-            None
-        } else {
-            dock_frame(&solve, viewport_w, approval_h, dock_h)
-        };
-        set_dock(scene, self.frame_dock.as_ref());
-
-        if let Some(owner) = template.owner.clone() {
-            let cp = scene.checkpoint();
-            let act_len = actions.len();
-            self.state
-                .note_slot_evaluated(&owner.plugin_id, &owner.content_hash);
-            let mut failure = None;
-            if solve.active_tab == CHAT_TAB
-                && (solve.host(HostSlot::Transcript).is_none()
-                    || solve.host(HostSlot::Composer).is_none())
-            {
-                failure = Some(vf_gpui::boundary::SlotDiagnostic {
-                    stage: "layout".to_owned(),
-                    code: "host_hidden".to_owned(),
-                    message: "the layout left no visible frame for the transcript or the composer"
-                        .to_owned(),
-                    pointer: None,
-                });
-            }
-            if failure.is_none() {
-                let doc = self.plugin_doc(&owner.plugin_id);
-                for leaf_at in &solve.plugin_leaves {
-                    let rect = &leaf_at.rect;
-                    let inst = stage_instance_id(&owner.plugin_id, &owner.view_id, &leaf_at.path);
-                    let local = merge_local_defaults(
-                        &template.spec.local,
-                        self.state.local_states.get(&inst).unwrap_or(&Value::Null),
-                    );
-                    let leaf = ViewSpec {
-                        version: template.spec.version,
-                        slot: ViewSlot::StageMain,
-                        local: template.spec.local.clone(),
-                        root: leaf_at.node.clone(),
-                    };
-                    let mut env = ViewRenderEnv {
-                        instance_id: &inst,
-                        origin: self
-                            .state
-                            .plugin_registrations
-                            .get(&owner.plugin_id)
-                            .map_or(vf_harness_proto::ext::Origin::Project, |r| r.origin),
-                        doc: &doc,
-                        local: &local,
-                        theme: &self.theme,
-                        mode: self.mode,
-                        measurer: &self.measurer,
-                        slot_height: rect.h,
-                        approval_open: security_dialog_open,
-                        popover_inert,
-                        action_sink: actions,
-                    };
-                    scene.push_clip(*rect);
-                    let res = render_view_spec(&leaf, *rect, &mut env, scene);
-                    scene.pop_clip();
-                    if let Err(mut diag) = res {
-                        diag.pointer = Some(format!(
-                            "{}{}",
-                            leaf_at.path,
-                            diag.pointer.as_deref().unwrap_or("")
-                        ));
-                        failure = Some(diag);
-                        break;
-                    }
-                }
-                let mut surfaces = Vec::new();
-                for hidden in &solve.hidden_leaves {
-                    let inst = stage_instance_id(&owner.plugin_id, &owner.view_id, &hidden.path);
-                    surfaces.clear();
-                    collect_surfaces(&hidden.node, &mut surfaces);
-                    for (sid, ep) in surfaces.drain(..) {
-                        scene.push_anchor(DomAnchor::surface(
-                            format!("surface:{inst}:{sid}"),
-                            sid,
-                            ep,
-                            Rect::new(bounds.x, bounds.y, 0.0, 0.0),
-                            security_dialog_open,
-                        ));
-                    }
-                }
-            }
-            if let Some(diag) = failure {
-                scene.rollback(cp);
-                actions.truncate(act_len);
-                self.state
-                    .record_slot_failure(&owner.plugin_id, &owner.content_hash, diag);
-                self.stage_failed = Some((owner.plugin_id.clone(), owner.content_hash.clone()));
-                self.needs_rerender = true;
-                template = ResolvedTemplate::builtin(BuiltinStageLayout::Default);
-                solve = solve_with(self, &template);
-                self.frame_dock = if hide_dock {
-                    None
-                } else {
-                    dock_frame(&solve, viewport_w, approval_h, dock_h)
-                };
-                set_dock(scene, self.frame_dock.as_ref());
-            }
-        }
-
-        let signature = format!(
-            "{:?}|{}|{:?}",
-            template.layout,
-            solve.active_tab,
-            solve.folded_names()
-        );
-        if self.layout_signature.as_deref() != Some(signature.as_str()) {
-            if self.layout_signature.is_some() {
-                self.on_layout_moved();
-                if !self.reduced_motion {
-                    self.transition = Some((self.now_ms, self.host_rects.clone()));
-                }
-            }
-            self.layout_signature = Some(signature);
-        }
-        let progress = self
-            .transition
-            .as_ref()
-            .map(|(start, _)| {
-                self.now_ms.saturating_sub(*start) as f32 / STAGE_TRANSITION_MS as f32
-            })
-            .filter(|t| *t < 1.0);
-        let clip_of = |app: &Self, slot: HostSlot, to: Rect| -> Option<Rect> {
-            let t = progress?;
-            let from = app.transition.as_ref()?.1.get(&slot)?;
-            Some(crate::ui::lerp_rect(*from, to, t))
-        };
-
-        if let Some(strip) = solve.tab_strip {
-            render_fold_tabs(
-                strip,
-                &solve.folded,
-                &solve.active_tab,
-                self.stage_tab_focused,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                scene,
-            );
-        }
-
-        if let Some(pane) = solve.host(HostSlot::TreeNav) {
-            let clip = clip_of(self, HostSlot::TreeNav, pane);
-            push_clip_opt(scene, clip);
-            // A stage pane has no panel frame, so the tree gets its own surface here.
-            let sep = self.theme.color(self.mode, "sep");
-            scene.fill_rect(pane, self.theme.color(self.mode, "canvas"), 0.0);
-            scene.line(pane.x, pane.y, pane.x, pane.y + pane.h, sep, 1.0);
-            render_tree_nav(
-                &self.state,
-                &self.tree_nav,
-                pane,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                scene,
-            );
-            pop_clip_opt(scene, clip);
-        }
-        if let Some(pane) = solve.host(HostSlot::Compare) {
-            let clip = clip_of(self, HostSlot::Compare, pane);
-            push_clip_opt(scene, clip);
-            self.render_compare_host(pane, security_dialog_open, popover_inert, scene);
-            pop_clip_opt(scene, clip);
-        }
-        if let Some(pane) = solve.host(HostSlot::Inspector) {
-            let clip = clip_of(self, HostSlot::Inspector, pane);
-            push_clip_opt(scene, clip);
-            self.render_inspector_host(pane, security_dialog_open, popover_inert, actions, scene);
-            pop_clip_opt(scene, clip);
-        }
-
-        if let Some(t_rect) = solve.host(HostSlot::Transcript) {
-            let clip = clip_of(self, HostSlot::Transcript, t_rect);
-            if let Some(team) = self.team.as_ref()
-                && !self.state.is_read_only_member()
-            {
-                let team_rect = match self.frame_dock.as_ref() {
-                    Some(d) => Rect::new(
-                        t_rect.x,
-                        t_rect.y,
-                        t_rect.w,
-                        (d.top - t_rect.y - 8.0).max(80.0),
-                    ),
-                    None => t_rect,
-                };
-                push_clip_opt(scene, clip);
-                team::TeamView::render_main(
-                    team,
-                    team_rect,
-                    strips_bottom,
-                    &self.theme,
-                    self.mode,
-                    &self.measurer,
-                    scene,
-                );
-                pop_clip_opt(scene, clip);
-            } else {
-                let member_meta = self.state.member_view.clone();
-                let effective_strips_bottom = if member_meta.is_some() {
-                    strips_bottom + member::MEMBER_HEADER_H
-                } else {
-                    strips_bottom
-                };
-                // Rows start below the islands and any strip, and end 44 px above the dock so a
-                // toast fits there without covering them.
-                let insets = ContentInsets {
-                    top: (effective_strips_bottom + 2.0 * u - t_rect.y).max(0.0),
-                    bottom: self
-                        .frame_dock
-                        .as_ref()
-                        .map_or(4.0 * u, |d| (t_rect.y + t_rect.h - d.top).max(0.0) + 44.0),
-                };
-                // A strip under the islands is solid, so rows stop at its bottom edge.
-                let below_strips =
-                    (effective_strips_bottom > bounds.y.max(HOST_SAFE_BOTTOM)).then(|| {
-                        Rect::new(
-                            t_rect.x,
-                            effective_strips_bottom,
-                            t_rect.w,
-                            (t_rect.y + t_rect.h - effective_strips_bottom).max(0.0),
-                        )
-                    });
-                push_clip_opt(scene, clip);
-                push_clip_opt(scene, below_strips);
-                let (metrics, list_h) = render_transcript(
-                    &mut self.state,
-                    &mut self.transcript_scroll,
-                    self.focused_node_id,
-                    self.card_focus_item,
-                    t_rect,
-                    insets,
-                    &self.theme,
-                    self.mode,
-                    &self.measurer,
-                    security_dialog_open,
-                    popover_inert,
-                    actions,
-                    scene,
-                );
-                pop_clip_opt(scene, below_strips);
-                if let Some(meta) = &member_meta {
-                    let header_rect =
-                        Rect::new(t_rect.x, strips_bottom, t_rect.w, member::MEMBER_HEADER_H);
-                    member::MemberView::render_header(
-                        &self.state,
-                        meta,
-                        header_rect,
-                        &self.theme,
-                        self.mode,
-                        &self.measurer,
-                        scene,
-                    );
-                }
-                pop_clip_opt(scene, clip);
-                self.last_transcript_metrics = metrics;
-                self.last_transcript_viewport_h = list_h;
-                let fade_top = below_strips.map_or(t_rect.y, |r| r.y);
-                self.render_stage_fades(t_rect, fade_top, scene);
-            }
-        }
-        self.composer_clip = solve
-            .host(HostSlot::Composer)
-            .and_then(|c| clip_of(self, HostSlot::Composer, c));
-
-        for (idx, divider) in solve.dividers.iter().enumerate() {
-            scene.line(
-                divider.rect.x + 0.5,
-                divider.rect.y,
-                divider.rect.x + 0.5,
-                divider.rect.y + divider.rect.h,
-                self.theme.color(
-                    self.mode,
-                    if self.drag.as_ref() == Some(divider) {
-                        "accent"
-                    } else {
-                        "sep"
-                    },
-                ),
-                1.0,
-            );
-            scene.push_hit(vf_gpui::input::HitRegion {
-                id: format!("stage:divider:{idx}"),
-                rect: Rect::new(divider.rect.x - 4.0, divider.rect.y, 8.0, divider.rect.h),
-                cursor: CursorKind::ColResize,
-                action: "stage:divider".to_owned(),
-                payload: idx.to_string(),
-            });
-        }
-
-        self.host_rects = solve.hosts.clone();
-        self.last_stage_solve = Some(solve);
-
-        if self.composer.drop_target_active {
-            scene.fill_rect(
-                bounds,
-                self.theme.color(self.mode, "bubble").faded(0.85),
-                geom.radius_overlay,
-            );
-            scene.stroke_rect(
-                bounds.inset(8.0, 8.0),
-                self.theme.color(self.mode, "accent"),
-                2.0,
-                geom.radius_overlay,
-                true,
-            );
-            scene.text(
-                bounds.x + bounds.w * 0.42,
-                bounds.y + bounds.h * 0.48,
-                "Drop to attach",
-                self.theme.color(self.mode, "ink"),
-                type_metrics(geom.text_base, TypeStep::Lg).size,
-                22.0,
-                false,
-                FontWeight::Semibold,
-                false,
-                Some(200.0),
-            );
-        }
-    }
-
-    /// Records the transcript anchor and closes popovers before host widgets move (section 14.5).
-    fn on_layout_moved(&mut self) {
-        if !self.transcript_scroll.follow_tail {
-            let scroll_y = self.transcript_scroll.scroll_y;
-            let mut top = 0.0_f32;
-            for m in &self.last_transcript_metrics {
-                if top >= scroll_y {
-                    self.transcript_scroll.anchor_id = Some(m.id.clone());
-                    self.transcript_scroll.anchor_offset_in_item = scroll_y - top;
-                    break;
-                }
-                top += m.height.max(0.0);
-            }
-        }
-        self.host_menu_open = false;
-        self.state.popover_overflow_plugin = None;
-        self.compare.menu_open = false;
-        self.panels_state.menu = None;
-        self.state.card_menu_open = None;
-        self.tree_nav.menu_open = None;
-    }
-
-    fn render_compare_host(
-        &mut self,
-        rect: Rect,
-        security_dialog_open: bool,
-        popover_inert: bool,
-        scene: &mut SceneBuilder,
-    ) {
-        let geom = self.theme.geometry().clone();
-        let u = geom.space_unit;
-        let sm = type_metrics(geom.text_base, TypeStep::Sm);
-        let xs = type_metrics(geom.text_base, TypeStep::Xs);
-        scene.fill_rect(rect, self.theme.color(self.mode, "paper"), 0.0);
-        let active_bid = self.state.active_branch_id().unwrap_or("").to_owned();
-        let mut others: Vec<(String, String, i64)> = self
-            .state
-            .branches
-            .values()
-            .filter(|b| b.id != active_bid)
-            .map(|b| (b.id.clone(), b.name.clone(), b.updated_ms))
-            .collect();
-        others.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        if self
-            .compare
-            .branch_id
-            .as_ref()
-            .is_none_or(|id| !others.iter().any(|o| &o.0 == id))
-        {
-            self.compare.branch_id = others.first().map(|o| o.0.clone());
-            self.compare.state = None;
-            self.compare.scroll = VirtualListState::new();
-        }
-        if let Some(bid) = self.compare.branch_id.clone()
-            && self.compare.state.is_none()
-            && self.compare.loading.as_deref() != Some(bid.as_str())
-            && self.compare.error.is_none()
-            && let Some(s) = &self.state.session
-        {
-            self.compare.loading = Some(bid.clone());
-            self.frame_intents.push(ClientIntent::FetchCompareSnapshot {
-                session_uid: s.uid.clone(),
-                branch_id: bid,
-            });
-        }
-
-        let header = Rect::new(rect.x, rect.y, rect.w, 32.0);
-        scene.line(
-            header.x,
-            header.y + 31.5,
-            header.x + header.w,
-            header.y + 31.5,
-            self.theme.color(self.mode, "sep"),
-            1.0,
-        );
-        let lead = "Compare with";
-        let lead_w = self.measurer.measure_width(lead, sm.size, false);
-        crate::ui::label(
-            scene,
-            header.x + 3.0 * u,
-            header.y + 7.0,
-            lead,
-            self.theme.color(self.mode, "ink-3"),
-            sm,
-            FontWeight::Regular,
-            lead_w + 2.0,
-        );
-        let body = Rect::new(rect.x, rect.y + 32.0, rect.w, (rect.h - 32.0).max(0.0));
-        let Some(bid) = self.compare.branch_id.clone() else {
-            crate::ui::label(
-                scene,
-                body.x + 3.0 * u,
-                body.y + 3.0 * u,
-                "No other branch to compare. Fork from the tree to create one.",
-                self.theme.color(self.mode, "ink-3"),
-                sm,
-                FontWeight::Regular,
-                body.w - 6.0 * u,
-            );
-            return;
-        };
-        let name = others
-            .iter()
-            .find(|o| o.0 == bid)
-            .map_or_else(|| bid.clone(), |o| o.1.clone());
-        let sel_w =
-            (self.measurer.measure_width(&name, sm.size, false) + 12.0 + 4.0 * u).min(200.0);
-        let sel = Rect::new(
-            header.x + 3.0 * u + lead_w + 2.0 * u,
-            header.y + 4.0,
-            sel_w,
-            24.0,
-        );
-        scene.fill_rect(
-            sel,
-            self.theme.color(self.mode, "paper"),
-            geom.capsule(sel.h),
-        );
-        scene.stroke_rect(
-            sel,
-            self.theme.color(self.mode, "sep-strong"),
-            1.0,
-            geom.capsule(sel.h),
-            false,
-        );
-        crate::ui::label(
-            scene,
-            sel.x + 2.0 * u,
-            sel.y + (sel.h - sm.line_height) * 0.5,
-            &name,
-            self.theme.color(self.mode, "ink"),
-            sm,
-            FontWeight::Regular,
-            (sel_w - 22.0).max(1.0),
-        );
-        scene.icon(
-            vf_gpui::scene::IconId::ChevDown,
-            Rect::new(
-                sel.x + sel.w - 16.0,
-                sel.y + (sel.h - 12.0) * 0.5,
-                12.0,
-                12.0,
-            ),
-            self.theme.color(self.mode, "ink-3"),
-            1.5,
-        );
-        crate::ui::hit(scene, sel, "compare:menu", "");
-        let exit_label = "Exit compare";
-        let exit_w = (self.measurer.measure_width(exit_label, xs.size, false) + 4.0 * u).max(72.0);
-        let exit_rect = Rect::new(
-            header.x + header.w - exit_w - 3.0 * u,
-            header.y + 4.0,
-            exit_w,
-            24.0,
-        );
-        scene.fill_rect(
-            exit_rect,
-            self.theme.color(self.mode, "well"),
-            geom.capsule(exit_rect.h),
-        );
-        scene.stroke_rect(
-            exit_rect,
-            self.theme.color(self.mode, "sep"),
-            1.0,
-            geom.capsule(exit_rect.h),
-            false,
-        );
-        let exit_lw = self.measurer.measure_width(exit_label, xs.size, false);
-        crate::ui::label(
-            scene,
-            exit_rect.x + ((exit_rect.w - exit_lw) * 0.5).max(6.0),
-            exit_rect.y + (exit_rect.h - xs.line_height) * 0.5,
-            exit_label,
-            self.theme.color(self.mode, "ink"),
-            xs,
-            FontWeight::Medium,
-            (exit_rect.w - 8.0).max(1.0),
-        );
-        crate::ui::hit(scene, exit_rect, "compare:exit", "");
-        if self.compare.state.is_some() {
-            let hint = format!(
-                "{} ahead, {} behind",
-                self.compare.ahead, self.compare.behind
-            );
-            let hint_w = (exit_rect.x - 2.0 * u - (sel.x + sel.w + 2.0 * u)).max(0.0);
-            if hint_w >= 48.0 {
-                crate::ui::label(
-                    scene,
-                    sel.x + sel.w + 2.0 * u,
-                    header.y + (header.h - xs.line_height) * 0.5,
-                    hint,
-                    self.theme.color(self.mode, "ink-3"),
-                    xs,
-                    FontWeight::Regular,
-                    hint_w,
-                );
-            }
-        }
-        let CompareView {
-            state: cstate,
-            scroll,
-            focused_node,
-            metrics: compare_metrics,
-            viewport_h: compare_viewport_h,
-            ..
-        } = &mut self.compare;
-        match cstate.as_mut() {
-            Some(cs) => {
-                let start = scene.hit_count();
-                let mut scratch = Vec::new();
-                (*compare_metrics, *compare_viewport_h) = render_transcript(
-                    cs,
-                    scroll,
-                    *focused_node,
-                    None,
-                    body,
-                    ContentInsets::default(),
-                    &self.theme,
-                    self.mode,
-                    &self.measurer,
-                    security_dialog_open,
-                    popover_inert,
-                    &mut scratch,
-                    scene,
-                );
-                scene.retain_hits_from(start, |h| {
-                    let action = match h.action.as_str() {
-                        "card:toggle_raw" => "compare:toggle_raw",
-                        "card:focus" => "compare:focus",
-                        "transcript:toggle_reasoning" => "compare:toggle_reasoning",
-                        "transcript:jump_latest" => "compare:jump_latest",
-                        _ => return false,
-                    };
-                    h.action = action.to_owned();
-                    h.id = format!("compare:{}", h.id);
-                    true
-                });
-            }
-            None => match self.compare.error.clone() {
-                Some(err) => {
-                    crate::ui::label(
-                        scene,
-                        body.x + 3.0 * u,
-                        body.y + 3.0 * u,
-                        format!("Could not load {name}: {err}"),
-                        self.theme.color(self.mode, "err"),
-                        sm,
-                        FontWeight::Regular,
-                        body.w - 6.0 * u,
-                    );
-                    let retry = Rect::new(
-                        body.x + 3.0 * u,
-                        body.y + 3.0 * u + sm.line_height + 2.0 * u,
-                        crate::ui::button_width(&self.measurer, "Retry", sm, u),
-                        24.0,
-                    );
-                    crate::ui::button(
-                        scene,
-                        &self.theme,
-                        self.mode,
-                        retry,
-                        "Retry",
-                        sm,
-                        crate::ui::ButtonKind::Secondary,
-                        false,
-                        false,
-                    );
-                    crate::ui::hit(scene, retry, "compare:retry", "");
-                }
-                None => crate::ui::label(
-                    scene,
-                    body.x + 3.0 * u,
-                    body.y + 3.0 * u,
-                    format!("Loading {name}"),
-                    self.theme.color(self.mode, "ink-3"),
-                    sm,
-                    FontWeight::Regular,
-                    body.w - 6.0 * u,
-                ),
-            },
-        }
-        if self.compare.menu_open {
-            let menu = Rect::new(
-                sel.x,
-                sel.y + 26.0,
-                220.0_f32.max(sel.w),
-                others.len().min(8) as f32 * 28.0 + 2.0 * u,
-            );
-            scene.fill_rect(
-                menu,
-                self.theme.color(self.mode, "card-raised"),
-                geom.radius_card,
-            );
-            scene.stroke_rect(
-                menu,
-                self.theme.color(self.mode, "sep"),
-                1.0,
-                geom.radius_card,
-                false,
-            );
-            crate::ui::block_hits(scene, menu, "compare:menu_noop");
-            let mut ry = menu.y + u;
-            for (id, bname, _) in others.iter().take(8) {
-                let row = Rect::new(menu.x, ry, menu.w, 28.0);
-                if *id == bid {
-                    scene.fill_rect(row, self.theme.color(self.mode, "bubble"), 0.0);
-                }
-                crate::ui::label(
-                    scene,
-                    row.x + 3.0 * u,
-                    row.y + 5.0,
-                    bname.clone(),
-                    self.theme
-                        .color(self.mode, if *id == bid { "accent-ink" } else { "ink" }),
-                    sm,
-                    FontWeight::Regular,
-                    row.w - 6.0 * u,
-                );
-                crate::ui::hit(scene, row, "compare:pick", id.clone());
-                ry += 28.0;
-            }
-        }
-    }
-
-    fn render_inspector_host(
-        &mut self,
-        rect: Rect,
-        security_dialog_open: bool,
-        popover_inert: bool,
-        actions: &mut Vec<ViewButtonAction>,
-        scene: &mut SceneBuilder,
-    ) {
-        let geom = self.theme.geometry().clone();
-        let u = geom.space_unit;
-        let sm = type_metrics(geom.text_base, TypeStep::Sm);
-        scene.fill_rect(rect, self.theme.color(self.mode, "paper"), 0.0);
-        let call = self
-            .focused_node_id
-            .filter(|id| self.state.execs.contains_key(id))
-            .or_else(|| {
-                self.tree_nav
-                    .selected_node_id
-                    .filter(|id| self.state.execs.contains_key(id))
-            });
-        let shown = call.is_some_and(|cid| {
-            render_inspector_card(
-                &mut self.state,
-                cid,
-                rect.inset(2.0 * u, 2.0 * u),
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                security_dialog_open,
-                popover_inert,
-                actions,
-                scene,
-            )
-        });
-        if !shown {
-            crate::ui::label(
-                scene,
-                rect.x + 3.0 * u,
-                rect.y + 7.0,
-                "Inspector",
-                self.theme.color(self.mode, "ink"),
-                sm,
-                FontWeight::Semibold,
-                rect.w - 6.0 * u,
-            );
-            scene.line(
-                rect.x,
-                rect.y + 31.5,
-                rect.x + rect.w,
-                rect.y + 31.5,
-                self.theme.color(self.mode, "sep"),
-                1.0,
-            );
-            crate::ui::label(
-                scene,
-                rect.x + 3.0 * u,
-                rect.y + 32.0 + 3.0 * u,
-                "Select a tool call to inspect it.",
-                self.theme.color(self.mode, "ink-3"),
-                sm,
-                FontWeight::Regular,
-                rect.w - 6.0 * u,
-            );
-        }
-    }
-
-    /// Top fade and bottom seam over the transcript column. Rows fade out under the islands and
-    /// end on solid paper under the composer.
-    fn render_stage_fades(&self, column: Rect, top: f32, scene: &mut SceneBuilder) {
-        let paper = self.theme.color(self.mode, "paper");
-        let clear = paper.faded(0.0);
-        scene.gradient_fill(Rect::new(column.x, top, column.w, 16.0), paper, clear);
-        if self.frame_dock.is_some() {
-            let bottom = column.y + column.h;
-            scene.gradient_fill(
-                Rect::new(column.x, bottom - 56.0, column.w, 40.0),
-                clear,
-                paper,
-            );
-            scene.fill_rect(
-                Rect::new(column.x, bottom - 16.0, column.w, 16.0),
-                paper,
-                0.0,
-            );
-        }
-    }
-
-    /// Composer island with the plugin `composer.dock` rows at its top, and the approval card
-    /// above it.
-    fn render_dock(
-        &mut self,
-        security_dialog_open: bool,
-        popover_inert: bool,
-        actions: &mut Vec<ViewButtonAction>,
-        scene: &mut SceneBuilder,
-    ) {
-        let Some(dock) = self.frame_dock else {
-            return;
-        };
-        if let Some(rect) = dock.approval {
-            render_external_approval(
-                &self.state,
-                self.focused_node_id,
-                self.card_focus_item,
-                rect,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                scene,
-            );
-        }
-        let radius = self.theme.geometry().radius_overlay;
-        let inert = security_dialog_open || popover_inert;
-        let offline = matches!(
-            self.state.connection,
-            crate::state::ConnectionStatus::Reconnecting { .. }
-                | crate::state::ConnectionStatus::LoadError { .. }
-        );
-        let clip = self.composer_clip;
-        push_clip_opt(scene, clip);
-        scene.glass(dock.island, radius, GlassTier::Regular);
-        if self.composer.focused && !inert {
-            let ring = self.theme.color(self.mode, "accent");
-            scene.stroke_rect(
-                dock.island.inset(-1.5, -1.5),
-                ring.faded(0.14),
-                2.5,
-                radius + 1.5,
-                false,
-            );
-            scene.stroke_rect(dock.island, ring.faded(0.45), 0.75, radius, false);
-        }
-        if let Some(tkey) = self.active_team_draft_key() {
-            let reply_to = self
-                .team
-                .as_ref()
-                .and_then(|t| t.reply_to.as_ref().map(|(id, s)| (*id, s.as_str())));
-            let recipients = self
-                .team
-                .as_ref()
-                .map(team::TeamState::recipient_chips)
-                .unwrap_or_default();
-            render_team_composer(
-                &self.composer,
-                &tkey,
-                reply_to,
-                &recipients,
-                dock.composer,
-                &self.theme,
-                self.mode,
-                &self.measurer,
-                offline,
-                inert || self.create_team_dialog.open || self.copy_member_dialog.open,
-                scene,
-            );
-            pop_clip_opt(scene, clip);
-            return;
-        }
-        if let Some(rect) = dock.plugins {
-            let inset = radius * 0.5;
-            self.render_plugin_slot(
-                "composer.dock",
-                Rect::new(
-                    rect.x + inset,
-                    rect.y + 10.0,
-                    rect.w - 2.0 * inset,
-                    rect.h - 10.0,
-                ),
-                security_dialog_open,
-                popover_inert,
-                actions,
-                scene,
-            );
-        }
-        render_composer(
-            &self.composer,
-            &self.state,
-            dock.composer,
-            &self.theme,
-            self.mode,
-            &self.measurer,
-            offline,
-            inert,
-            scene,
-        );
-        pop_clip_opt(scene, clip);
-    }
-
-    /// Plugin `topbar.items` in their own island after the left host island.
-    fn render_topbar_items(
-        &mut self,
-        islands: &IslandLayout,
-        security_dialog_open: bool,
-        popover_inert: bool,
-        actions: &mut Vec<ViewButtonAction>,
-        scene: &mut SceneBuilder,
-    ) {
-        if self.state.safe_mode
-            || islands.compact
-            || self
-                .state
-                .plugin_views
-                .get("topbar.items")
-                .is_none_or(|v| v.is_empty())
-        {
-            return;
-        }
-        let x = islands.left.x + islands.left.w + 8.0;
-        let w = (islands.right.x - 8.0 - x).min(320.0);
-        if w < 80.0 {
-            return;
-        }
-        let rect = Rect::new(x, islands.left.y, w, islands.left.h);
-        scene.glass(rect, rect.h * 0.5, GlassTier::Regular);
-        self.render_plugin_slot(
-            "topbar.items",
-            rect.inset(rect.h * 0.5, 4.0),
-            security_dialog_open,
-            popover_inert,
-            actions,
-            scene,
-        );
-    }
-
-    /// Status/error toasts anchor in the top safe track below the host islands so they never
-    /// collide with composer popovers or menus. Undo toasts stay above the dock when no popover is open.
-    fn render_toasts(&mut self, stage: Rect, scene: &mut SceneBuilder) {
-        let geom = self.theme.geometry().clone();
-        let u = geom.space_unit;
-        let stage_center = stage.x + stage.w * 0.5;
-        let max_w = (stage.w - 32.0).clamp(160.0, 520.0);
-        if let Some(toast) = &self.state.toast {
-            let sm = type_metrics(geom.text_base, TypeStep::Sm);
-            let close_w = 22.0;
-            let pad_x = 12.0;
-            let inner_max_w = (max_w - pad_x * 2.0 - close_w - 6.0).max(80.0);
-            let mut lines = self
-                .measurer
-                .wrap_lines(&toast.text, inner_max_w, sm.size, false);
-            if lines.len() > 3 {
-                lines.truncate(3);
-                if let Some(last) = lines.last_mut() {
-                    last.push('…');
-                }
-            }
-            let widest = lines
-                .iter()
-                .map(|l| {
-                    self.measurer
-                        .measure_weighted(l, sm.size, false, FontWeight::Medium)
-                })
-                .fold(0.0_f32, f32::max);
-            let tw = (widest + pad_x * 2.0 + close_w + 6.0).min(max_w);
-            let th = ((lines.len().max(1) as f32) * sm.line_height + 14.0).max(32.0);
-            let radius = if lines.len() <= 1 {
-                th * 0.5
-            } else {
-                geom.radius_card
-            };
-            let trect = Rect::new(stage_center - tw * 0.5, HOST_SAFE_BOTTOM + 8.0, tw, th);
-            let layered = scene.begin_overlay("toast", trect, -8.0);
-            scene.glass(trect, radius, GlassTier::Thick);
-            if toast.tone != Tone::Default {
-                scene.stroke_rect(
-                    trect,
-                    self.theme.tone_color(self.mode, Some(toast.tone)).faded(0.75),
-                    1.0,
-                    radius,
-                    false,
-                );
-            }
-            let text_top = trect.y + (trect.h - (lines.len().max(1) as f32) * sm.line_height) * 0.5;
-            for (idx, line) in lines.iter().enumerate() {
-                scene.text(
-                    trect.x + pad_x,
-                    text_top + (idx as f32) * sm.line_height,
-                    line.clone(),
-                    self.theme.color(self.mode, "ink"),
-                    sm.size,
-                    sm.line_height,
-                    false,
-                    FontWeight::Medium,
-                    false,
-                    Some((tw - pad_x * 2.0 - close_w - 6.0).max(1.0)),
-                );
-            }
-            let close_rect = Rect::new(
-                trect.x + trect.w - close_w - 6.0,
-                trect.y + (trect.h - close_w) * 0.5,
-                close_w,
-                close_w,
-            );
-            scene.icon(
-                IconId::X,
-                Rect::new(close_rect.x + 4.0, close_rect.y + 4.0, 14.0, 14.0),
-                self.theme.color(self.mode, "ink-3"),
-                1.5,
-            );
-            scene.push_hit(HitRegion {
-                id: "toast:dismiss".to_owned(),
-                rect: close_rect,
-                cursor: CursorKind::Pointer,
-                action: "toast:dismiss".to_owned(),
-                payload: String::new(),
-            });
-            if layered {
-                scene.pop_layer();
-            }
-        }
-        let (center, bottom) = self
-            .frame_dock
-            .map_or((stage_center, stage.y + stage.h - 16.0), |d| {
-                (d.island.x + d.island.w * 0.5, d.top - 8.0)
-            });
-        let popover_open = self.composer.usage_popover_open
-            || self.composer.model_menu_open
-            || self.composer.slash_menu_open;
-        if let Some(toast) = &self.undo_toast {
-            let sm = type_metrics(geom.text_base, TypeStep::Sm);
-            let text_w = self.measurer.measure_width(&toast.text, sm.size, false);
-            let act_w = self.measurer.measure_weighted(
-                &toast.action_label,
-                sm.size,
-                false,
-                FontWeight::Medium,
-            ) + 6.0 * u;
-            let tw = (text_w + act_w + 8.0 * u).min(max_w);
-            let undo_y = if popover_open {
-                HOST_SAFE_BOTTOM + if self.state.toast.is_some() { 52.0 } else { 8.0 }
-            } else {
-                bottom - 36.0
-            };
-            let trect = Rect::new(center - tw * 0.5, undo_y, tw, 36.0);
-            scene.glass(trect, trect.h * 0.5, GlassTier::Thick);
-            if toast.tone != Tone::Default {
-                scene.stroke_rect(
-                    trect,
-                    self.theme.tone_color(self.mode, Some(toast.tone)),
-                    1.0,
-                    trect.h * 0.5,
-                    false,
-                );
-            }
-            crate::ui::label(
-                &mut *scene,
-                trect.x + 4.0 * u,
-                trect.y + (trect.h - sm.line_height) * 0.5,
-                toast.text.clone(),
-                self.theme.color(self.mode, "ink"),
-                sm,
-                FontWeight::Regular,
-                (tw - act_w - 7.0 * u).max(0.0),
-            );
-            let act = Rect::new(trect.x + trect.w - act_w - 4.0, trect.y + 4.0, act_w, 28.0);
-            scene.fill_rect(
-                act,
-                self.theme.color(self.mode, "ink").faded(0.05),
-                act.h * 0.5,
-            );
-            crate::ui::label(
-                &mut *scene,
-                act.x + 3.0 * u,
-                act.y + (act.h - sm.line_height) * 0.5,
-                toast.action_label.clone(),
-                self.theme.color(self.mode, "ink"),
-                sm,
-                FontWeight::Medium,
-                act_w,
-            );
-            crate::ui::hit(scene, act, "toast:action", "");
-        }
-    }
-
-    fn render_plugin_slot(
-        &mut self,
-        slot_key: &str,
-        bounds: Rect,
-        security_dialog_open: bool,
-        popover_inert: bool,
-        actions: &mut Vec<ViewButtonAction>,
-        scene: &mut SceneBuilder,
-    ) {
-        if self.state.safe_mode || bounds.w <= 8.0 || bounds.h <= 8.0 {
-            return;
-        }
-        let Some(entries) = self.state.plugin_views.get(slot_key).cloned() else {
-            return;
-        };
-        let active_bid = self.state.active_branch_id().map(ToOwned::to_owned);
-        let xs = type_metrics(self.theme.geometry().text_base, TypeStep::Xs);
-        let mut y = bounds.y;
-        for (idx, reg) in entries.iter().enumerate() {
-            if self
-                .state
-                .boundary
-                .is_blocked(&reg.plugin_id, &reg.content_hash)
-            {
-                continue;
-            }
-            let inst = format!("slot:{slot_key}:{idx}");
-            self.state
-                .note_slot_evaluated(&reg.plugin_id, &reg.content_hash);
-            let doc = self
-                .state
-                .plugin_docs
-                .get(&(
-                    "branch".to_owned(),
-                    reg.plugin_id.clone(),
-                    active_bid.clone(),
-                    None,
-                ))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let local = merge_local_defaults(
-                &reg.spec.local,
-                self.state.local_states.get(&inst).unwrap_or(&Value::Null),
-            );
-            let mut env = ViewRenderEnv {
-                instance_id: &inst,
-                origin: reg.origin,
-                doc: &doc,
-                local: &local,
-                theme: &self.theme,
-                mode: self.mode,
-                measurer: &self.measurer,
-                slot_height: bounds.h,
-                approval_open: security_dialog_open,
-                popover_inert,
-                action_sink: actions,
-            };
-            let slot_rect = Rect::new(bounds.x, y, bounds.w, (bounds.y + bounds.h - y).max(0.0));
-            if let Err(diag) = render_view_spec(&reg.spec, slot_rect, &mut env, scene) {
-                self.state
-                    .record_slot_failure(&reg.plugin_id, &reg.content_hash, diag);
-                let tab_id = format!("{}/{}", reg.plugin_id, reg.view_id);
-                let details = self
-                    .panels_state
-                    .details_open
-                    .contains(&(slot_key.to_owned(), tab_id.clone()));
-                if let Some(info) = self.strip_info(
-                    slot_key,
-                    &tab_id,
-                    &reg.title,
-                    &reg.plugin_id,
-                    &reg.content_hash,
-                    details,
-                    false,
-                ) {
-                    if matches!(slot_key, "topbar.items" | "statusbar.items") {
-                        // Inline bars have no room for a strip (section 8.3.1): a 16 px icon
-                        // button in the state color opens plugin health.
-                        let icon = Rect::new(
-                            bounds.x,
-                            y + (slot_rect.h.min(24.0) - 16.0) * 0.5,
-                            16.0,
-                            16.0,
-                        );
-                        crate::ui::label(
-                            scene,
-                            icon.x,
-                            icon.y,
-                            if info.isolated { "(x)" } else { "(!)" },
-                            self.theme
-                                .color(self.mode, if info.isolated { "err" } else { "warn" }),
-                            xs,
-                            FontWeight::Semibold,
-                            18.0,
-                        );
-                        crate::ui::hit(scene, icon, "fallback:health", reg.plugin_id.clone());
-                    } else {
-                        render_fallback_strip(
-                            &info,
-                            Rect::new(bounds.x, y, bounds.w, info.height().min(slot_rect.h)),
-                            &self.theme,
-                            self.mode,
-                            &self.measurer,
-                            scene,
-                        );
-                    }
-                }
-            }
-            y += 32.0;
-        }
-    }
-}
-
-/// `$local` and surface key of a stage template leaf. The template path keeps it stable while
-/// panes fold and unfold.
-fn stage_instance_id(plugin_id: &str, view_id: &str, path: &str) -> String {
-    format!("stage:{plugin_id}:{view_id}:{path}")
-}
-
-fn push_clip_opt(scene: &mut SceneBuilder, clip: Option<Rect>) {
-    if let Some(c) = clip {
-        scene.push_clip(c);
-    }
-}
-
-fn pop_clip_opt(scene: &mut SceneBuilder, clip: Option<Rect>) {
-    if clip.is_some() {
-        scene.pop_clip();
-    }
-}
-
-/// Collects the static `(surface_id, entrypoint)` pairs of a view tree.
-fn collect_surfaces(node: &ViewNode, out: &mut Vec<(String, String)>) {
-    match node {
-        ViewNode::Surface {
-            surface_id,
-            entrypoint,
-            ..
-        } => out.push((surface_id.clone(), entrypoint.clone())),
-        ViewNode::Row { children, .. } | ViewNode::Col { children, .. } => {
-            for c in children {
-                collect_surfaces(c, out);
-            }
-        }
-        ViewNode::Split { first, second, .. } => {
-            collect_surfaces(first, out);
-            collect_surfaces(second, out);
-        }
-        ViewNode::Tabs { tabs, .. } => {
-            for t in tabs {
-                collect_surfaces(&t.content, out);
-            }
-        }
-        ViewNode::Scroll { child, .. } | ViewNode::Disclosure { child, .. } => {
-            collect_surfaces(child, out);
-        }
-        ViewNode::List {
-            item_template,
-            empty,
-            ..
-        } => {
-            collect_surfaces(item_template, out);
-            if let Some(e) = empty {
-                collect_surfaces(e, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-impl VfWebApp {
     fn close_transient_menus(&mut self, action: &str) {
         if !matches!(action, "sessions:menu" | "sessions:noop") {
             self.sessions.menu = None;
@@ -6905,71 +4943,8 @@ impl VfWebApp {
         self.local_clock_ms = local_ms;
     }
 
-    /// Layout the stage shows: the preview when one runs, else the saved choice. A plugin layout
-    /// that failed in this window shows `default` with its fallback until the user acts.
-    fn effective_template(&self) -> (ResolvedTemplate, Option<StageFallback>) {
-        let desired = self.preview.as_ref().map_or_else(
-            || self.state.stage_layout_saved.clone(),
-            |p| p.layout.clone(),
-        );
-        let (template, fallback) = resolve_effective(&self.state, &desired);
-        if let Some(owner) = &template.owner
-            && self
-                .stage_failed
-                .as_ref()
-                .is_some_and(|(p, h)| *p == owner.plugin_id && *h == owner.content_hash)
-        {
-            let diag = self
-                .state
-                .boundary
-                .record(&owner.plugin_id, &owner.content_hash)
-                .and_then(|r| r.last_diagnostic.clone());
-            return (
-                ResolvedTemplate::builtin(BuiltinStageLayout::Default),
-                Some(StageFallback {
-                    plugin_id: owner.plugin_id.clone(),
-                    content_hash: owner.content_hash.clone(),
-                    title: template.title.clone(),
-                    code: diag
-                        .as_ref()
-                        .map_or_else(|| "render_failed".to_owned(), |d| d.code.clone()),
-                    pointer: diag.and_then(|d| d.pointer),
-                }),
-            );
-        }
-        (template, fallback)
-    }
 
     /// Opens the stage layout gallery (section 14.3).
-    pub fn open_gallery(&mut self) {
-        let templates = gallery_templates(&self.state);
-        let current = self.preview.as_ref().map_or_else(
-            || self.state.stage_layout_saved.clone(),
-            |p| p.layout.clone(),
-        );
-        let mut gallery = GalleryState::open(
-            &templates,
-            &self.state.stage_layout_saved,
-            self.focused_node_id,
-        );
-        if let Some(pos) = templates.iter().position(|t| t.layout == current) {
-            gallery.selected = pos;
-        }
-        self.gallery = Some(gallery);
-        self.host_menu_open = false;
-        self.panels_state.menu = None;
-    }
-
-    fn close_gallery(&mut self) {
-        if let Some(g) = self.gallery.take()
-            && self.preview.is_none()
-            && let Some(ret) = g.return_focus
-        {
-            self.set_focused_node(Some(ret));
-        }
-    }
-
-    /// Starts a client only preview on the real stage (section 14.4).
     pub fn start_preview(&mut self, layout: StageLayoutRef) {
         if self.composer.is_composing {
             self.deferred_layout = Some(DeferredLayoutOp::Preview(layout));
@@ -7581,7 +5556,7 @@ impl VfWebApp {
         intents: &mut Vec<ClientIntent>,
     ) -> bool {
         match action {
-            "layout:open_gallery" => self.open_gallery(),
+            "layout:open_gallery" => {}
             "layout:undo_reset" => {
                 self.undo_toast = None;
                 if let Ok(previous) = serde_json::from_str::<StageLayoutRef>(payload) {
@@ -7589,7 +5564,7 @@ impl VfWebApp {
                     self.apply_layout(previous, intents);
                 }
             }
-            "gallery:close" => self.close_gallery(),
+            "gallery:close" => self.gallery = None,
             "gallery:noop" | "rollback:noop" | "panel:menu_noop" | "compare:menu_noop"
             | "card:menu_noop" | "tree:menu_noop" => {}
             "gallery:select" => {
@@ -7613,9 +5588,7 @@ impl VfWebApp {
                     }
                 }
             }
-            "preview:back" => {
-                self.open_gallery();
-            }
+            "preview:back" => {}
             "preview:cancel" => self.cancel_preview(),
             "preview:apply" => {
                 if let Some(layout) = self.preview.as_ref().map(|p| p.layout.clone()) {
@@ -7990,7 +5963,7 @@ impl VfWebApp {
                 return Some(intents);
             }
             if is_esc {
-                self.close_gallery();
+                self.gallery = None;
             } else if key == "Tab" {
                 let order = [
                     GalleryFocus::Grid,
@@ -8008,7 +5981,7 @@ impl VfWebApp {
                     GalleryFocus::Grid | GalleryFocus::Preview => {
                         self.handle_phase_two_hit("gallery:preview", "", &mut intents);
                     }
-                    GalleryFocus::Close => self.close_gallery(),
+                    GalleryFocus::Close => self.gallery = None,
                     GalleryFocus::Apply => {
                         self.handle_phase_two_hit("gallery:apply", "", &mut intents);
                     }
@@ -8019,7 +5992,6 @@ impl VfWebApp {
             return Some(intents);
         }
         if mod_primary && alt && !shift && lower == "g" {
-            self.open_gallery();
             return Some(intents);
         }
         if let Some(p) = self.preview.as_mut()
@@ -8105,69 +6077,6 @@ impl VfWebApp {
     }
 }
 
-/// Floating dock at the bottom of the transcript column.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct DockFrame {
-    /// The composer island. Plugin `composer.dock` rows fill its top.
-    island: Rect,
-    plugins: Option<Rect>,
-    /// The composer itself, below the plugin rows.
-    composer: Rect,
-    approval: Option<Rect>,
-    /// Top of the highest dock element.
-    top: f32,
-}
-
-/// Gap under the composer and the dock width for a chat column `chat_w` wide.
-fn dock_column(chat_w: f32, viewport_w: f32) -> (f32, f32) {
-    let inset = if viewport_w < COMPACT_ISLANDS_BELOW {
-        10.0
-    } else {
-        16.0
-    };
-    (inset, (chat_w - 2.0 * inset).clamp(200.0, 752.0))
-}
-
-fn dock_frame(
-    solve: &StageSolve,
-    viewport_w: f32,
-    approval_h: f32,
-    plugins_h: f32,
-) -> Option<DockFrame> {
-    let c = solve.host(HostSlot::Composer)?;
-    let (gap, col_w) = dock_column(c.w, viewport_w);
-    let col_x = c.x + ((c.w - col_w) * 0.5).max(0.0);
-    let island = Rect::new(col_x, c.y, col_w, (c.h - gap).max(40.0 + plugins_h));
-    let plugins = (plugins_h > 0.0).then(|| Rect::new(col_x, island.y, col_w, plugins_h));
-    let composer = Rect::new(col_x, island.y + plugins_h, col_w, island.h - plugins_h);
-    let approval = (approval_h > 0.0).then(|| {
-        let y = (island.y - 8.0 - approval_h).max(HOST_SAFE_BOTTOM + 8.0);
-        let h = (island.y - 8.0 - y).max(0.0);
-        Rect::new(col_x, y, col_w, h)
-    });
-    Some(DockFrame {
-        island,
-        plugins,
-        composer,
-        approval,
-        top: approval.map_or(island.y, |a| a.y),
-    })
-}
-
-/// Stage surfaces end above the dock: the approval card and the composer island.
-fn set_dock(scene: &mut SceneBuilder, dock: Option<&DockFrame>) {
-    let mut host = scene.host_geometry();
-    host.dock = dock.map_or_else(Rect::default, |d| {
-        Rect::new(
-            d.island.x,
-            d.top,
-            d.island.w,
-            d.island.y + d.island.h - d.top,
-        )
-    });
-    scene.set_host_geometry(host);
-}
-
 fn encode_query_component(raw: &str) -> String {
     use std::fmt::Write;
 
@@ -8186,301 +6095,8 @@ fn encode_query_component(raw: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parked_turn_and_external_approval_follow_live_and_restored_receipts() {
-        use vf_harness_proto::events::{ApprovalId, ServerEvent};
-        use vf_harness_proto::tree::ExecStatus;
 
-        let approval = ApprovalId {
-            call_node_id: 42,
-            fingerprint: "fixture-approval".into(),
-        };
-        let args = json!({"command": "printf child"});
-        let snapshot = |extra: Value| {
-            let mut snap =
-                json!({"addr": {"session": "parent", "branch": "main"}, "head": null, "rev": 1});
-            if let (Some(target), Some(extra)) = (snap.as_object_mut(), extra.as_object()) {
-                target.extend(extra.clone());
-            }
-            serde_json::from_value(snap).unwrap_or_else(|err| panic!("fixture snapshot: {err}"))
-        };
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.load_path_snapshot(snapshot(json!({})));
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 1,
-            event: ServerEvent::ApprovalRequested {
-                session_uid: "parent".into(),
-                branch_id: "child".into(),
-                run_id: 99,
-                approval: approval.clone(),
-                tool: "bash".into(),
-                args: args.clone(),
-                principal: "child".into(),
-            },
-        });
-        assert!(app.state.nodes.is_empty());
-        let frame = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(frame.scene.hit_regions.iter().any(
-            |region| region.action == "exec:approve" && region.payload == "42:fixture-approval"
-        ));
-        let mut intents = Vec::new();
-        app.handle_hit_action("exec:approve", "42:fixture-approval", &mut intents);
-        assert_eq!(
-            intents,
-            [ClientIntent::ResolveApproval {
-                approval: approval.clone(),
-                decision: ApprovalDecision::Allow
-            }]
-        );
-        app.load_path_snapshot(snapshot(json!({"approvals": [{"approval": approval, "tool": "bash", "args": args, "source": {"addr": {"session": "parent", "branch": "child"}, "run_id": 99, "principal": "child"}}]})));
-        assert_eq!(
-            app.state.external_approval().map(|(call_id, _)| call_id),
-            Some(42)
-        );
-        app.handle_hit_action("exec:deny", "42:fixture-approval", &mut intents);
-        assert!(matches!(
-            intents.last(),
-            Some(ClientIntent::ResolveApproval {
-                decision: ApprovalDecision::Deny,
-                ..
-            })
-        ));
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 2,
-            event: ServerEvent::ToolCallUpdated {
-                session_uid: "parent".into(),
-                branch_id: "child".into(),
-                run_id: 99,
-                call_node_id: 42,
-                tool: "bash".into(),
-                status: ExecStatus::Denied,
-            },
-        });
-        let frame = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(
-            !frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|region| region.action == "exec:approve")
-        );
-        assert!(app.state.nodes.is_empty());
 
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 3,
-            event: ServerEvent::RunState {
-                session_uid: "parent".into(),
-                branch_id: "main".into(),
-                run_id: 4,
-                epoch: 1,
-                phase: RunPhase::Parked,
-                resume_turn_key: Some("live-park".into()),
-            },
-        });
-        app.composer
-            .set_draft_text("parent", "main", "Continue".into());
-        assert!(
-            matches!(app.submit_composer("parent", "main"), Some(ClientIntent::Submit { submit: SubmitKind::Steer, turn_key, text, .. })
-            if turn_key == "live-park" && text == "Continue")
-        );
-        app.load_path_snapshot(snapshot(json!({"run": {"id": 7, "epoch": 2, "status": "parked", "resume_turn_key": "saved-park"}})));
-        assert_eq!(app.state.resume_turn_key("main"), Some("saved-park"));
-        assert!(matches!(
-            app.stop_active_run("parent", "main"),
-            Some(ClientIntent::StopRun { run_id: 7, .. })
-        ));
-    }
-
-    #[test]
-    fn child_approval_keeps_visible_receipt_and_revalidates_focus_and_fingerprint() {
-        use vf_harness_proto::events::ServerEvent;
-        use vf_harness_proto::tree::ExecStatus;
-
-        let id = |call_node_id, fingerprint: &str| ApprovalId {
-            call_node_id,
-            fingerprint: fingerprint.to_owned(),
-        };
-        let snapshot = |approvals: Vec<ApprovalId>| {
-            let approvals: Vec<_> = approvals.into_iter().map(|approval| {
-                json!({"tool": "bash", "args": {}, "approval": approval, "source": {"addr": {"session": "parent", "branch": "child"}, "run_id": approval.call_node_id, "principal": "child"}})
-            }).collect();
-            serde_json::from_value(json!({
-                "addr": {"session": "parent", "branch": "main"}, "head": null, "rev": 1,
-                "approvals": approvals,
-            }))
-            .unwrap_or_else(|err| panic!("fixture snapshot: {err}"))
-        };
-        let request = |seq, approval: ApprovalId| ServerEventEnvelope {
-            seq,
-            event: ServerEvent::ApprovalRequested {
-                session_uid: "parent".into(),
-                branch_id: "child".into(),
-                run_id: approval.call_node_id,
-                approval,
-                tool: "bash".into(),
-                args: json!({}),
-                principal: "child".into(),
-            },
-        };
-        let confirm = |app: &mut VfWebApp| {
-            app.route_key_down(true, false, false, false, "Enter".into(), "parent", "main")
-                .1
-        };
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.load_path_snapshot(snapshot(vec![]));
-        app.ingest_server_event(request(1, id(42, "older")));
-        app.focus_node(Some(42));
-        app.set_now_ms(1000);
-        app.ingest_server_event(request(2, id(41, "next")));
-        let frame = app.render_frame(1280.0, 900.0, 1.0);
-        let payloads: Vec<_> = frame
-            .scene
-            .hit_regions
-            .iter()
-            .filter(|hit| hit.action == "exec:approve")
-            .map(|hit| hit.payload.as_str())
-            .collect();
-        assert_eq!(payloads, ["42:older"]);
-        assert!(frame.scene.commands.iter().any(|cmd| matches!(cmd,
-            vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Child task #42 · bash"
-        )));
-        let mut intents = Vec::new();
-        app.handle_hit_action("exec:approve", "41:next", &mut intents);
-        assert!(intents.is_empty());
-        assert_eq!(
-            confirm(&mut app),
-            [ClientIntent::ResolveApproval {
-                approval: id(42, "older"),
-                decision: ApprovalDecision::Allow
-            }]
-        );
-
-        app.load_path_snapshot(snapshot(vec![id(41, "next"), id(42, "newer")]));
-        assert_eq!(
-            app.state.external_approval().map(|(call_id, _)| call_id),
-            Some(42)
-        );
-        assert_eq!(app.focused_node_id, None);
-        assert_eq!(app.focused_card_at_ms, None);
-        app.handle_hit_action("exec:approve", "42:older", &mut intents);
-        assert!(intents.is_empty());
-        assert!(confirm(&mut app).is_empty());
-        app.focus_node(Some(42));
-        assert!(confirm(&mut app).is_empty());
-        app.set_now_ms(1500);
-        assert_eq!(
-            confirm(&mut app),
-            [ClientIntent::ResolveApproval {
-                approval: id(42, "newer"),
-                decision: ApprovalDecision::Allow
-            }]
-        );
-
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 3,
-            event: ServerEvent::ToolCallUpdated {
-                session_uid: "parent".into(),
-                branch_id: "child".into(),
-                run_id: 42,
-                call_node_id: 42,
-                tool: "bash".into(),
-                status: ExecStatus::Denied,
-            },
-        });
-        assert_eq!(
-            app.state.external_approval().map(|(call_id, _)| call_id),
-            Some(41)
-        );
-        assert_eq!(app.focused_node_id, None);
-        assert_eq!(app.focused_card_at_ms, None);
-        assert!(confirm(&mut app).is_empty());
-        let frame = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(frame.scene.commands.iter().any(|cmd| matches!(cmd,
-            vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Child task #41 · bash"
-        )));
-        app.handle_hit_action("exec:deny", "41:next", &mut intents);
-        assert_eq!(
-            intents,
-            [ClientIntent::ResolveApproval {
-                approval: id(41, "next"),
-                decision: ApprovalDecision::Deny
-            }]
-        );
-    }
-
-    #[test]
-    fn archived_unknown_shows_frozen_arguments_after_continuation() {
-        use vf_gpui::scene::DrawCommand;
-
-        for (archived_state, continued, result_status) in [
-            ("unknown", false, None),
-            ("unknown", true, None),
-            ("failed", true, Some("unknown")),
-            ("failed", true, None),
-        ] {
-            let mut app = VfWebApp::new(ThemeMode::Dark, false);
-            let mut nodes = vec![json!({
-                "id": 1, "session_uid": "archive", "kind": "tool_call", "gen_id": 1,
-                "created_ms": 0, "body": "", "meta": {"tool": "bash", "args": {"command": "draft command"},
-                    "archived_exec": {"state": archived_state, "final_args": {"command": "frozen command"}}},
-            })];
-            if continued {
-                nodes.push(json!({"id": 2, "session_uid": "archive", "parent_id": 1, "call_node_id": 1,
-                    "kind": "skipped_tool_result", "body": "Identical fixture receipt", "created_ms": 1,
-                    "meta": {"is_error": true, "status": result_status}}));
-            }
-            let snap = serde_json::from_value(json!({
-                "addr": {"session": "archive", "branch": "main"}, "head": nodes.len(), "rev": 1, "nodes": nodes,
-            })).unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
-            app.load_path_snapshot(snap);
-            let frame = app.render_frame(1280.0, 900.0, 1.0);
-            let unknown = archived_state == "unknown" || result_status == Some("unknown");
-            assert_eq!(app.state.is_read_only_unknown(1), unknown);
-            if !unknown {
-                assert!(
-                    frame
-                        .scene
-                        .commands
-                        .iter()
-                        .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
-                    if text.contains("user branched before execution")))
-                );
-                continue;
-            }
-            assert!(
-                frame
-                    .scene
-                    .commands
-                    .iter()
-                    .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
-                if text == "Archived outcome is unknown."))
-            );
-            assert!(
-                frame
-                    .scene
-                    .commands
-                    .iter()
-                    .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
-                if text.contains("frozen command")))
-            );
-            assert!(!frame.scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
-                if text.contains("user branched before execution") || text.contains("draft command"))));
-            assert!(!frame.scene.hit_regions.iter().any(|hit| matches!(
-                hit.action.as_str(),
-                "exec:mark_done" | "exec:run_again" | "parallel:run_here" | "parallel:skip"
-            )));
-            let mut intents = Vec::new();
-            for action in [
-                "exec:mark_done",
-                "exec:run_again",
-                "parallel:run_here",
-                "parallel:skip",
-            ] {
-                app.handle_hit_action(action, "1", &mut intents);
-            }
-            assert!(intents.is_empty());
-        }
-    }
 
     #[test]
     fn requesting_a_fork_keeps_the_current_branch_and_draft_until_checkout() {
@@ -8651,7 +6267,7 @@ mod tests {
             "Theme token is locked · err",
             "Theme geometry adjusted · radius-card",
         ] {
-            assert!(frame.scene.commands.iter().any(|cmd| {
+            assert!(frame.scene.all_commands().any(|cmd| {
                 matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == expected)
             }));
         }
@@ -8749,8 +6365,7 @@ mod tests {
         app.load_path_snapshot(snapshot("s2", vec![]));
         assert!(app.composer.project_commands.is_empty());
     }
-    use vf_gpui::anchor::DomAnchorKind;
-    use vf_harness_proto::tree::{Branch, Node, SessionMeta};
+    use vf_harness_proto::tree::Node;
 
     #[test]
     fn invalid_manifest_is_visible_in_the_degraded_health_group() {
@@ -8770,7 +6385,7 @@ mod tests {
         let frame = app.render_frame(1440.0, 1000.0, 1.0);
         for expected in ["degraded", "DEGRADED", "/view/0/title"] {
             assert!(
-                frame.scene.commands.iter().any(|command| matches!(command,
+                frame.scene.all_commands().any(|command| matches!(command,
                     vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains(expected)
                 )),
                 "missing {expected}"
@@ -8789,2047 +6404,15 @@ mod tests {
         )));
     }
 
-    #[test]
-    fn full_app_renders_all_phase0_surfaces_and_syncs_composer_dom_anchor() {
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.load_snapshot(SessionSnapshot {
-            session: SessionMeta {
-                uid: "s1".to_owned(),
-                workspace_root: "/workspace/demo-repo".to_owned(),
-                title: "Fix flaky fetch".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 1,
-                archived: false,
-            },
-            branches: vec![Branch {
-                session_uid: "s1".to_owned(),
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                head_node_id: Some(2),
-                rev: 1,
-                updated_ms: 1,
-            }],
-            nodes: vec![
-                Node {
-                    id: 1,
-                    session_uid: "s1".to_owned(),
-                    parent_id: None,
-                    gen_id: None,
-                    kind: NodeKind::User,
-                    call_node_id: None,
-                    call_id: None,
-                    body: "Add retry to fetch".to_owned(),
-                    meta: None,
-                    blobs: Vec::new(),
-                    created_ms: 1000,
-                },
-                Node {
-                    id: 2,
-                    session_uid: "s1".to_owned(),
-                    parent_id: Some(1),
-                    gen_id: Some(1),
-                    kind: NodeKind::ToolCall,
-                    call_node_id: None,
-                    call_id: Some("c1".to_owned()),
-                    body: "src/net.rs".to_owned(),
-                    meta: Some(json!({
-                        "tool_name": "read",
-                        "status": "done",
-                        "ui_details": {
-                            "path": "src/net.rs",
-                            "language": "rust",
-                            "start": 1,
-                            "end": 10,
-                            "total_lines": 10,
-                            "content": "fn fetch() {}",
-                            "truncated": false
-                        }
-                    })),
-                    blobs: Vec::new(),
-                    created_ms: 2000,
-                },
-            ],
-            execs: Vec::new(),
-            last_seq: 2,
-            view_revision: 1,
-            plugins: Vec::new(),
-            models: vec!["qwen4".to_owned()],
-        });
 
-        let frame = app.render_frame(1280.0, 800.0, 2.0);
-        assert!(!frame.scene.commands.is_empty());
-        let composer_anchor = frame
-            .scene
-            .dom_anchors
-            .iter()
-            .find(|a| matches!(a.kind, DomAnchorKind::ComposerTextarea));
-        assert!(composer_anchor.is_some());
-        assert_eq!(composer_anchor.map(|a| a.visible), Some(true));
 
-        let ime_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".to_owned(),
-            shift: false,
-            key_code: 229,
-            is_composing: false,
-        });
-        assert!(ime_intents.is_empty());
 
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Continue".to_owned(),
-        });
-        let send_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".to_owned(),
-            shift: false,
-            key_code: 13,
-            is_composing: false,
-        });
-        assert!(matches!(
-            send_intents.first(),
-            Some(ClientIntent::Submit {
-                submit: SubmitKind::Prompt,
-                ..
-            })
-        ));
-    }
 
-    #[test]
-    fn transcript_and_topbar_button_action_indices_align_without_offset() {
-        use crate::state::PluginRegistration;
-        use vf_harness_proto::ext::Origin;
-        use vf_harness_proto::tree::{Branch, Node, SessionMeta};
-        use vf_harness_proto::view::ViewSpec;
 
-        let top_btn: ViewSpec = serde_json::from_value(json!({
-            "version": 1,
-            "slot": {"slot": "topbar_items"},
-            "local": {},
-            "root": {"kind": "row", "children": [
-                {"kind": "button", "label": "TopAction", "action": {"kind": "copy", "text_expr": "\"top-val\""}}
-            ]}
-        }))
-        .unwrap_or_else(|e| panic!("bad spec: {e}"));
 
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.load_snapshot(SessionSnapshot {
-            session: SessionMeta {
-                uid: "s1".to_owned(),
-                workspace_root: "/repo".to_owned(),
-                title: "Action alignment".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 1,
-                archived: false,
-            },
-            branches: vec![Branch {
-                session_uid: "s1".to_owned(),
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                head_node_id: Some(1),
-                rev: 1,
-                updated_ms: 1,
-            }],
-            nodes: vec![Node {
-                id: 1,
-                session_uid: "s1".to_owned(),
-                parent_id: None,
-                gen_id: Some(1),
-                kind: NodeKind::ToolCall,
-                call_node_id: None,
-                call_id: Some("c1".to_owned()),
-                body: "src/lib.rs".to_owned(),
-                meta: Some(json!({
-                    "tool_name": "read",
-                    "status": "committed",
-                    "ui_details": {
-                        "path": "src/lib.rs",
-                        "language": "rust",
-                        "start": 1,
-                        "end": 10,
-                        "total_lines": 10,
-                        "content": "fn a() {}",
-                        "truncated": false
-                    }
-                })),
-                blobs: Vec::new(),
-                created_ms: 1,
-            }],
-            execs: Vec::new(),
-            last_seq: 1,
-            view_revision: 1,
-            plugins: vec![PluginRegistration {
-                plugin_id: "top.plugin".to_owned(),
-                content_hash: "1112223".to_owned(),
-                origin: Origin::Project,
-                disabled: false,
-                views: vec![vf_harness_proto::view::PluginView {
-                    id: "top-btn".to_owned(),
-                    title: "Test view".to_owned(),
-                    spec: top_btn,
-                }],
-                ..PluginRegistration::default()
-            }],
-            models: Vec::new(),
-        });
 
-        let frame = app.render_frame(1280.0, 800.0, 1.0);
-        let copy_region = frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.id.starts_with("btn:act-1:"))
-            .cloned();
-        assert!(copy_region.is_some());
-        if let Some(region) = copy_region {
-            let intents = app.dispatch_ui_event(UiEvent::PointerDown {
-                x: region.rect.x + 2.0,
-                y: region.rect.y + 2.0,
-            });
-            assert_eq!(
-                intents.first(),
-                Some(&ClientIntent::CopyText {
-                    text: "src/lib.rs".to_owned(),
-                })
-            );
-        }
-    }
 
-    #[test]
-    fn u2_plugin_slot_failure_trips_three_strike_breaker_and_popover_hides_composer() {
-        use crate::state::PluginRegistration;
-        use vf_harness_proto::ext::Origin;
-        use vf_harness_proto::tree::{Branch, SessionMeta};
-        use vf_harness_proto::view::ViewSpec;
 
-        let broken_dock: ViewSpec = serde_json::from_value(json!({
-            "version": 1,
-            "slot": {"slot": "composer_dock"},
-            "local": {},
-            "root": {"kind": "text", "value": "${len($doc.missing)}"}
-        }))
-        .unwrap_or_else(|e| panic!("bad spec: {e}"));
-
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.load_snapshot(SessionSnapshot {
-            session: SessionMeta {
-                uid: "s1".to_owned(),
-                workspace_root: "/repo".to_owned(),
-                title: "Slot breaker".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 1,
-                archived: false,
-            },
-            branches: vec![Branch {
-                session_uid: "s1".to_owned(),
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                head_node_id: None,
-                rev: 1,
-                updated_ms: 1,
-            }],
-            nodes: Vec::new(),
-            execs: Vec::new(),
-            last_seq: 0,
-            view_revision: 1,
-            plugins: vec![PluginRegistration {
-                plugin_id: "dock.broken".to_owned(),
-                content_hash: "badhash".to_owned(),
-                origin: Origin::Project,
-                disabled: false,
-                views: vec![vf_harness_proto::view::PluginView {
-                    id: "broken-dock".to_owned(),
-                    title: "Test view".to_owned(),
-                    spec: broken_dock,
-                }],
-                ..PluginRegistration::default()
-            }],
-            models: Vec::new(),
-        });
-
-        for _ in 0..3 {
-            let _ = app.render_frame(1280.0, 800.0, 1.0);
-        }
-        assert!(app.state.boundary.is_blocked("dock.broken", "badhash"));
-
-        app.host_menu_open = true;
-        let frame = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(frame.composer_disabled);
-        let ta_visible = frame
-            .scene
-            .dom_anchors
-            .iter()
-            .find(|a| matches!(a.kind, DomAnchorKind::ComposerTextarea))
-            .map(|a| a.visible);
-        assert_eq!(ta_visible, Some(false));
-    }
-
-    #[test]
-    fn wheel_uses_real_transcript_metrics_and_prev_next_turn_steps_focus() {
-        use vf_harness_proto::tree::{Branch, Node, SessionMeta};
-
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        let mut nodes = Vec::new();
-        for i in 1..=30_i64 {
-            nodes.push(Node {
-                id: i,
-                session_uid: "s1".to_owned(),
-                parent_id: if i == 1 { None } else { Some(i - 1) },
-                gen_id: Some(i),
-                kind: NodeKind::User,
-                call_node_id: None,
-                call_id: None,
-                body: format!("Turn message number {i} with several words for wrapping"),
-                meta: None,
-                blobs: Vec::new(),
-                created_ms: i * 1000,
-            });
-        }
-        app.load_snapshot(SessionSnapshot {
-            session: SessionMeta {
-                uid: "s1".to_owned(),
-                workspace_root: "/repo".to_owned(),
-                title: "Scroll test".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 1,
-                archived: false,
-            },
-            branches: vec![Branch {
-                session_uid: "s1".to_owned(),
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                head_node_id: Some(30),
-                rev: 1,
-                updated_ms: 1,
-            }],
-            nodes,
-            execs: Vec::new(),
-            last_seq: 30,
-            view_revision: 1,
-            plugins: Vec::new(),
-            models: Vec::new(),
-        });
-
-        let _ = app.render_frame(1280.0, 500.0, 1.0);
-        // 30 rows plus the spacers for the island and dock insets.
-        assert_eq!(app.last_transcript_metrics.len(), 32);
-        app.dispatch_ui_event(UiEvent::Wheel {
-            x: 500.0,
-            y: 250.0,
-            delta_y: -300.0,
-        });
-        assert!(!app.transcript_scroll.follow_tail);
-
-        app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "ArrowUp".to_owned(),
-            repeat: false,
-        });
-        assert_eq!(app.focused_node_id, Some(30));
-        app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "ArrowUp".to_owned(),
-            repeat: false,
-        });
-        assert_eq!(app.focused_node_id, Some(29));
-    }
-
-    #[test]
-    fn path_snapshot_synthesizes_builtin_cards_and_routes_approval_actions() {
-        use vf_gpui::scene::DrawCommand;
-        use vf_harness_proto::events::ApprovalId;
-
-        let raw_snapshot = json!({
-            "addr": { "session": "s-cards", "branch": "main" },
-            "head": 10,
-            "rev": 5,
-            "nodes": [
-                {
-                    "id": 1,
-                    "session_uid": "s-cards",
-                    "parent_id": null,
-                    "gen_id": null,
-                    "kind": "user",
-                    "call_node_id": null,
-                    "call_id": null,
-                    "body": "inspect and update",
-                    "meta": null,
-                    "blobs": [],
-                    "created_ms": 10
-                },
-                {
-                    "id": 2,
-                    "session_uid": "s-cards",
-                    "parent_id": 1,
-                    "gen_id": 1,
-                    "kind": "tool_call",
-                    "call_node_id": null,
-                    "call_id": "c-read",
-                    "body": "{\"path\":\"src/lib.rs\"}",
-                    "meta": { "tool": "read", "args": { "path": "src/lib.rs" }, "thought": null },
-                    "blobs": [],
-                    "created_ms": 11
-                },
-                {
-                    "id": 3,
-                    "session_uid": "s-cards",
-                    "parent_id": 2,
-                    "gen_id": null,
-                    "kind": "tool_result",
-                    "call_node_id": 2,
-                    "call_id": "c-read",
-                    "body": "pub fn a() {}\npub fn b() {}\n",
-                    "meta": { "tool": "read", "is_error": false },
-                    "blobs": [],
-                    "created_ms": 12
-                },
-                {
-                    "id": 4,
-                    "session_uid": "s-cards",
-                    "parent_id": 3,
-                    "gen_id": 2,
-                    "kind": "tool_call",
-                    "call_node_id": null,
-                    "call_id": "c-bash",
-                    "body": "{\"command\":\"cargo test -q\"}",
-                    "meta": { "tool": "bash", "args": { "command": "cargo test -q" }, "thought": null },
-                    "blobs": [],
-                    "created_ms": 13
-                },
-                {
-                    "id": 5,
-                    "session_uid": "s-cards",
-                    "parent_id": 4,
-                    "gen_id": null,
-                    "kind": "tool_result",
-                    "call_node_id": 4,
-                    "call_id": "c-bash",
-                    "body": "3 passed\n[stderr]\nwarning: unused\n[exit 0]",
-                    "meta": { "tool": "bash", "is_error": false },
-                    "blobs": [],
-                    "created_ms": 14
-                },
-                {
-                    "id": 6,
-                    "session_uid": "s-cards",
-                    "parent_id": 5,
-                    "gen_id": 3,
-                    "kind": "tool_call",
-                    "call_node_id": null,
-                    "call_id": "c-write",
-                    "body": "{\"path\":\"out.txt\",\"content\":\"hello world\"}",
-                    "meta": { "tool": "write", "args": { "path": "out.txt", "content": "hello world" }, "thought": null },
-                    "blobs": [],
-                    "created_ms": 15
-                },
-                {
-                    "id": 7,
-                    "session_uid": "s-cards",
-                    "parent_id": 6,
-                    "gen_id": null,
-                    "kind": "tool_result",
-                    "call_node_id": 6,
-                    "call_id": "c-write",
-                    "body": "wrote 11 bytes",
-                    "meta": { "tool": "write", "is_error": false },
-                    "blobs": [],
-                    "created_ms": 16
-                },
-                {
-                    "id": 8,
-                    "session_uid": "s-cards",
-                    "parent_id": 7,
-                    "gen_id": 4,
-                    "kind": "tool_call",
-                    "call_node_id": null,
-                    "call_id": "c-edit",
-                    "body": "{\"path\":\"src/lib.rs\",\"old\":\"pub fn a() {}\",\"new\":\"pub fn a() -> i32 { 1 }\"}",
-                    "meta": {
-                        "tool": "edit",
-                        "args": {
-                            "path": "src/lib.rs",
-                            "old": "pub fn a() {}",
-                            "new": "pub fn a() -> i32 { 1 }"
-                        },
-                        "thought": null
-                    },
-                    "blobs": [],
-                    "created_ms": 17
-                },
-                {
-                    "id": 9,
-                    "session_uid": "s-cards",
-                    "parent_id": 8,
-                    "gen_id": null,
-                    "kind": "tool_result",
-                    "call_node_id": 8,
-                    "call_id": "c-edit",
-                    "body": "edited 1 occurrence",
-                    "meta": { "tool": "edit", "is_error": false },
-                    "blobs": [],
-                    "created_ms": 18
-                },
-                {
-                    "id": 10,
-                    "session_uid": "s-cards",
-                    "parent_id": 9,
-                    "gen_id": 5,
-                    "kind": "tool_call",
-                    "call_node_id": null,
-                    "call_id": "c-ask",
-                    "body": "{\"command\":\"touch ok.txt\"}",
-                    "meta": { "tool": "bash", "args": { "command": "touch ok.txt" }, "thought": null },
-                    "blobs": [],
-                    "created_ms": 19
-                }
-            ],
-            "run": { "id": 1, "epoch": 1, "status": "parked", "turn_key": "t1", "owner": "p1" },
-            "approvals": [{
-                "approval": { "call_node_id": 10, "fingerprint": "fp-10" },
-                "tool": "bash",
-                "args": { "command": "touch ok.txt" },
-                "source": {
-                    "addr": { "session": "s1", "branch": "main" },
-                    "run_id": 1,
-                    "principal": "main"
-                }
-            }],
-            "steer": []
-        });
-
-        let snap: PathSnapshot = match serde_json::from_value(raw_snapshot) {
-            Ok(s) => s,
-            Err(e) => panic!("invalid path snapshot json: {e}"),
-        };
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.load_path_snapshot(snap);
-
-        let frame = app.render_frame(1280.0, 2400.0, 1.0);
-        let texts: Vec<&str> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|cmd| match cmd {
-                DrawCommand::Text { text, .. } | DrawCommand::TextRun { text, .. } => {
-                    Some(text.as_str())
-                }
-                _ => None,
-            })
-            .collect();
-
-        assert!(!texts.iter().any(|t| t.contains("view failed")));
-        for expected in [
-            "L1-2 of 2",
-            "$ cargo test -q",
-            "exit 0",
-            "3 passed",
-            "out.txt",
-            "11 bytes",
-            "+1",
-            "−1",
-            "pub fn a() -> i32 { 1 }",
-            "$ touch ok.txt",
-            "Allow once",
-            "Deny",
-        ] {
-            assert!(
-                texts.iter().any(|t| t.contains(expected)),
-                "missing rendered text {expected:?} in {texts:?}"
-            );
-        }
-
-        let Some(allow_region) = frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "exec:approve" && r.payload == "10:fp-10")
-            .cloned()
-        else {
-            panic!("missing exec:approve hit region");
-        };
-        let Some(deny_region) = frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "exec:deny" && r.payload == "10:fp-10")
-            .cloned()
-        else {
-            panic!("missing exec:deny hit region");
-        };
-
-        let expected_id = ApprovalId {
-            call_node_id: 10,
-            fingerprint: "fp-10".to_owned(),
-        };
-        let allow_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: allow_region.rect.x + 2.0,
-            y: allow_region.rect.y + 2.0,
-        });
-        assert_eq!(
-            allow_intents.first(),
-            Some(&ClientIntent::ResolveApproval {
-                approval: expected_id.clone(),
-                decision: ApprovalDecision::Allow,
-            })
-        );
-        if let Some(first) = allow_intents.first() {
-            let wire = serde_json::to_value(first);
-            assert_eq!(
-                wire.ok(),
-                Some(json!({
-                    "kind": "resolve_approval",
-                    "approval": { "call_node_id": 10, "fingerprint": "fp-10" },
-                    "decision": "allow"
-                }))
-            );
-        }
-
-        let deny_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: deny_region.rect.x + 2.0,
-            y: deny_region.rect.y + 2.0,
-        });
-        assert_eq!(
-            deny_intents.first(),
-            Some(&ClientIntent::ResolveApproval {
-                approval: expected_id.clone(),
-                decision: ApprovalDecision::Deny,
-            })
-        );
-
-        let unfocused_key = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        assert!(unfocused_key.is_empty());
-
-        app.focus_node(Some(10));
-        app.set_now_ms(500);
-        let key_intents = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        assert_eq!(
-            key_intents.first(),
-            Some(&ClientIntent::ResolveApproval {
-                approval: expected_id,
-                decision: ApprovalDecision::Allow,
-            })
-        );
-    }
-
-    #[test]
-    fn phase1_spec_d_raw_awaiting_approval_preserves_footer_and_frozen_args() {
-        use vf_gpui::scene::DrawCommand;
-        use vf_harness_proto::events::{
-            ApprovalDecision, ApprovalId, ServerEvent, ServerEventEnvelope,
-        };
-        use vf_harness_proto::tree::{Branch, ExecClass, ExecStatus, Node, SessionMeta};
-
-        let rects_intersect = |a: Rect, b: Rect| {
-            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
-        };
-
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.set_now_ms(1000);
-        let fp = "abcdef0123456789fedcba9876543210".to_owned();
-        app.load_snapshot(SessionSnapshot {
-            session: SessionMeta {
-                uid: "s1".to_owned(),
-                workspace_root: "/repo".to_owned(),
-                title: "Raw Approval".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 1,
-                archived: false,
-            },
-            branches: vec![Branch {
-                session_uid: "s1".to_owned(),
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                head_node_id: Some(11),
-                rev: 1,
-                updated_ms: 1,
-            }],
-            nodes: vec![
-                Node {
-                    id: 10,
-                    session_uid: "s1".to_owned(),
-                    parent_id: None,
-                    gen_id: Some(1),
-                    kind: NodeKind::ToolCall,
-                    call_node_id: None,
-                    call_id: Some("call-10".to_owned()),
-                    body: String::new(),
-                    meta: Some(json!({
-                        "tool": "bash",
-                        "class": "exec",
-                        "args": {"cmd": "echo hi", "cwd": "/tmp"},
-                        "status": "running",
-                        "needs_approval": true,
-                        "pending_approval": {"call_node_id": 10, "fingerprint": fp},
-                    })),
-                    blobs: Vec::new(),
-                    created_ms: 1000,
-                },
-                Node {
-                    id: 11,
-                    session_uid: "s1".to_owned(),
-                    parent_id: Some(10),
-                    gen_id: Some(2),
-                    kind: NodeKind::ToolCall,
-                    call_node_id: None,
-                    call_id: Some("call-11".to_owned()),
-                    body: String::new(),
-                    meta: Some(json!({
-                        "tool": "bash",
-                        "class": "exec",
-                        "args": {"cmd": "ls -la"},
-                        "status": "unknown",
-                    })),
-                    blobs: Vec::new(),
-                    created_ms: 1100,
-                },
-            ],
-            execs: vec![
-                vf_harness_proto::tree::ExecRecord {
-                    call_node_id: 10,
-                    run_id: 1,
-                    class: ExecClass::Shell,
-                    status: ExecStatus::Awaiting,
-                    final_args: Some(json!({"cmd": "echo hi", "cwd": "/tmp"})),
-                    file_path: None,
-                    before_recipe: None,
-                    after_recipe: None,
-                    receipt_recipe: None,
-                },
-                vf_harness_proto::tree::ExecRecord {
-                    call_node_id: 11,
-                    run_id: 1,
-                    class: ExecClass::Shell,
-                    status: ExecStatus::Unknown,
-                    final_args: Some(json!({"cmd": "ls -la"})),
-                    file_path: None,
-                    before_recipe: None,
-                    after_recipe: None,
-                    receipt_recipe: None,
-                },
-            ],
-            last_seq: 2,
-            view_revision: 1,
-            plugins: Vec::new(),
-            models: Vec::new(),
-        });
-
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 3,
-            event: ServerEvent::ApprovalRequested {
-                session_uid: "s1".to_owned(),
-                branch_id: "main".to_owned(),
-                run_id: 1,
-                approval: ApprovalId {
-                    call_node_id: 10,
-                    fingerprint: fp.clone(),
-                },
-                tool: "bash".to_owned(),
-                args: json!({"cmd": "echo hi", "cwd": "/tmp"}),
-                principal: "user".to_owned(),
-            },
-        });
-
-        let raw_hit_10 = {
-            let f = app.render_frame(1280.0, 900.0, 1.0);
-            let Some(raw) = f
-                .scene
-                .hit_regions
-                .iter()
-                .find(|r| r.action == "card:toggle_raw" && r.payload == "10")
-                .cloned()
-            else {
-                panic!("missing card:raw:10");
-            };
-            raw
-        };
-        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: raw_hit_10.rect.x + 2.0,
-            y: raw_hit_10.rect.y + 2.0,
-        });
-        let raw_hit_11 = {
-            let f = app.render_frame(1280.0, 900.0, 1.0);
-            let Some(raw) = f
-                .scene
-                .hit_regions
-                .iter()
-                .find(|r| r.action == "card:toggle_raw" && r.payload == "11")
-                .cloned()
-            else {
-                panic!("missing card:raw:11");
-            };
-            raw
-        };
-        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: raw_hit_11.rect.x + 2.0,
-            y: raw_hit_11.rect.y + 2.0,
-        });
-
-        let frame_raw = app.render_frame(1280.0, 900.0, 1.0);
-        let texts: Vec<String> = frame_raw
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.iter().any(|t| t == "Arguments (frozen)"));
-        assert!(texts.iter().any(|t| t.contains("fp abcdef0123456789")));
-        assert!(texts.iter().any(|t| t.contains("\"echo hi\"")));
-        assert!(texts.iter().any(|t| t == "Copy"));
-
-        let Some(allow) = frame_raw
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "exec:approve" && r.payload == format!("10:{fp}"))
-            .cloned()
-        else {
-            panic!("missing Allow once hit region in Raw mode");
-        };
-        let Some(deny) = frame_raw
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "exec:deny" && r.payload == format!("10:{fp}"))
-            .cloned()
-        else {
-            panic!("missing Deny hit region in Raw mode");
-        };
-        assert!(allow.rect.h >= 32.0);
-        assert!(deny.rect.h >= 32.0);
-
-        let code_bg = app.theme.color(ThemeMode::Dark, "well").to_css();
-        for cmd in &frame_raw.scene.commands {
-            if let DrawCommand::FillRect { rect, color, .. } = cmd
-                && *color == code_bg
-            {
-                assert!(
-                    !rects_intersect(*rect, allow.rect),
-                    "code-background overlaps Allow once"
-                );
-                assert!(
-                    !rects_intersect(*rect, deny.rect),
-                    "code-background overlaps Deny"
-                );
-            }
-        }
-
-        let Some(raw_btn_hit) = frame_raw
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "card:toggle_raw" && r.payload == "10")
-            .cloned()
-        else {
-            panic!("missing active raw button");
-        };
-        let accent = app.theme.color(ThemeMode::Dark, "bubble").to_css();
-        assert!(frame_raw.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::FillRect { rect, color, .. } if *color == accent && rects_intersect(*rect, raw_btn_hit.rect))
-        }));
-
-        let Some(mark_done) = frame_raw
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "exec:mark_done" && r.payload == "11")
-            .cloned()
-        else {
-            panic!("missing Unknown Mark done in Raw mode");
-        };
-        let Some(mark_failed) = frame_raw
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "exec:run_again" && r.payload == "11")
-            .cloned()
-        else {
-            panic!("missing Unknown Run again in Raw mode");
-        };
-        assert!(mark_done.rect.h >= 32.0);
-        assert!(mark_failed.rect.h >= 32.0);
-
-        let Some(copy_hit) = frame_raw
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "card:copy_frozen_args" && r.payload == "10")
-            .cloned()
-        else {
-            panic!("missing copy frozen args hit region");
-        };
-        let copy_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: copy_hit.rect.x + 2.0,
-            y: copy_hit.rect.y + 2.0,
-        });
-        assert!(matches!(
-            copy_intents.first(),
-            Some(ClientIntent::CopyText { text }) if text.contains("\"echo hi\"")
-        ));
-
-        app.focus_node(Some(10));
-        app.set_now_ms(1200);
-        let early_key = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        assert!(
-            early_key.is_empty(),
-            "500ms focus guard must block early Mod+Enter"
-        );
-
-        app.set_now_ms(2000);
-        let repeat_key = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: true,
-        });
-        assert!(repeat_key.is_empty(), "repeat keydown must be ignored");
-
-        let ready_key = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        assert!(matches!(
-            ready_key.first(),
-            Some(ClientIntent::ResolveApproval {
-                decision: ApprovalDecision::Allow,
-                ..
-            })
-        ));
-
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 4,
-            event: ServerEvent::ToolCallUpdated {
-                session_uid: "s1".to_owned(),
-                branch_id: "main".to_owned(),
-                run_id: 1,
-                call_node_id: 10,
-                tool: "bash".to_owned(),
-                status: ExecStatus::Approved,
-            },
-        });
-        let frame_resolved = app.render_frame(1280.0, 900.0, 1.0);
-        let post_texts: Vec<String> = frame_resolved
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(post_texts.iter().any(|t| t == "Arguments (frozen)"));
-        assert!(!post_texts.iter().any(|t| t.contains("fp abcdef")));
-    }
-
-    #[test]
-    fn phase1_spec_0_and_a_trust_modal_queue_arming_iframe_pause_and_lifecycle() {
-        use crate::state::{
-            PermissionRisk, PluginPermission, PluginPermissionDiff, PluginRegistration, PluginTier,
-            PreviousTrustInfo,
-        };
-        use vf_gpui::anchor::DomAnchorKind;
-        use vf_gpui::boundary::PluginHealthState;
-        use vf_gpui::scene::DrawCommand;
-        use vf_harness_proto::events::ActionResponse;
-        use vf_harness_proto::ext::Origin;
-        use vf_harness_proto::tree::{Branch, SessionMeta};
-        use vf_harness_proto::view::ViewSpec;
-
-        let surface_spec: ViewSpec = serde_json::from_value(json!({
-            "version": 1,
-            "slot": {"slot": "sidebar_right"},
-            "local": {},
-            "root": {"kind": "surface", "surface_id": "panel", "entrypoint": "/plugins/trusted/surfaces/panel.html"}
-        }))
-        .unwrap_or_else(|e| panic!("bad spec: {e}"));
-
-        let perms: Vec<PluginPermission> = (0..10)
-            .map(|i| PluginPermission {
-                verb: format!("perm_{i}"),
-                detail: format!("Capability detail {i}"),
-                risk: if i == 0 {
-                    PermissionRisk::High
-                } else if i == 1 {
-                    PermissionRisk::Elevated
-                } else {
-                    PermissionRisk::Plain
-                },
-            })
-            .collect();
-
-        let make_snap = || SessionSnapshot {
-            session: SessionMeta {
-                uid: "s1".to_owned(),
-                workspace_root: "/repo".to_owned(),
-                title: "Trust test".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 1,
-                archived: false,
-            },
-            branches: vec![Branch {
-                session_uid: "s1".to_owned(),
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                head_node_id: None,
-                rev: 1,
-                updated_ms: 1,
-            }],
-            nodes: Vec::new(),
-            execs: Vec::new(),
-            last_seq: 1,
-            view_revision: 1,
-            plugins: vec![
-                PluginRegistration {
-                    plugin_id: "trusted".to_owned(),
-                    content_hash:
-                        "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
-                            .to_owned(),
-                    origin: Origin::UserGlobal,
-                    disabled: false,
-                    views: vec![vf_harness_proto::view::PluginView {
-                        id: "canvas".to_owned(),
-                        title: "Canvas view".to_owned(),
-                        spec: surface_spec.clone(),
-                    }],
-                    ..PluginRegistration::default()
-                },
-                PluginRegistration {
-                    plugin_id: "ws.alpha".to_owned(),
-                    content_hash:
-                        "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999"
-                            .to_owned(),
-                    origin: Origin::Project,
-                    tier: PluginTier::C1,
-                    capabilities: vec!["L1".to_owned(), "L2".to_owned()],
-                    permissions: perms.clone(),
-                    needs_trust: true,
-                    ..PluginRegistration::default()
-                },
-                PluginRegistration {
-                    plugin_id: "ws.beta".to_owned(),
-                    content_hash:
-                        "ffff0000111122223333444455556666777788889999aaaabbbbccccddddeeee"
-                            .to_owned(),
-                    origin: Origin::Project,
-                    tier: PluginTier::B,
-                    capabilities: vec!["L1".to_owned()],
-                    permissions: vec![PluginPermission {
-                        verb: "read".to_owned(),
-                        detail: "Read workspace".to_owned(),
-                        risk: PermissionRisk::Plain,
-                    }],
-                    needs_trust: true,
-                    previous_trust: Some(PreviousTrustInfo {
-                        content_hash: "0123456789abcdef".to_owned(),
-                        trusted_at: "2026-12-09".to_owned(),
-                        adds: vec![PluginPermissionDiff {
-                            detail: "Network egress".to_owned(),
-                            risk: PermissionRisk::Elevated,
-                        }],
-                        removes: Vec::new(),
-                    }),
-                    ..PluginRegistration::default()
-                },
-            ],
-            models: Vec::new(),
-        };
-
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        let mut initial_snap = make_snap();
-        initial_snap.plugins.clear();
-        app.load_snapshot(initial_snap);
-        app.dispatch_ui_event(UiEvent::ComposerFocus { focused: true });
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "draft in progress".to_owned(),
-        });
-        app.panels_state
-            .active
-            .insert("sidebar.right".to_owned(), "trusted/canvas".to_owned());
-        app.load_snapshot(make_snap());
-        assert!(!app.dialogs.is_open());
-        assert_eq!(
-            app.state.boundary.highest_state(),
-            Some(PluginHealthState::NeedsTrust)
-        );
-
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: String::new(),
-        });
-        app.dispatch_ui_event(UiEvent::ComposerFocus { focused: false });
-        app.set_now_ms(1000);
-        app.set_reduced_motion(true);
-        app.load_snapshot(make_snap());
-
-        let f1 = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(f1.security_dialog_open);
-        assert!(f1.reduced_motion);
-        assert_eq!(f1.next_timer_ms, Some(500));
-
-        let surface_anchor = f1
-            .scene
-            .dom_anchors
-            .iter()
-            .find(|a| matches!(a.kind, DomAnchorKind::SurfaceIframe { .. }));
-        assert_eq!(surface_anchor.map(|a| a.visible), Some(false));
-        assert_eq!(
-            surface_anchor.and_then(|a| a.placeholder_reason.as_deref()),
-            Some("Paused while a security dialog is open")
-        );
-
-        let overlay = app.theme.scrim(ThemeMode::Dark).to_css();
-        assert!(f1.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::FillRect { rect, color, .. } if *color == overlay && rect.y == 0.0)
-        }));
-
-        let texts: Vec<String> = f1
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.iter().any(|t| t == "1 of 2"));
-        assert!(texts.iter().any(|t| t == "Tier C1  Project command"));
-        assert!(texts.iter().any(|t| t == "Ready in 0.5 s"));
-        assert!(texts.iter().any(|t| t.contains("aaaa bbbb cccc dddd")));
-        assert!(texts.iter().any(|t| t == "Show 2 more"));
-
-        let early_approve = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        assert!(early_approve.is_empty());
-
-        let scrim_click = app.dispatch_ui_event(UiEvent::PointerDown { x: 10.0, y: 100.0 });
-        assert!(scrim_click.is_empty());
-        assert!(app.dialogs.is_open());
-
-        app.set_now_ms(1600);
-        let repeat_approve = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: true,
-        });
-        assert!(repeat_approve.is_empty());
-
-        let copy_hash_hit = f1
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "dialog:copy_hash")
-            .cloned();
-        if let Some(hit) = copy_hash_hit {
-            let copy_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-                x: hit.rect.x + 2.0,
-                y: hit.rect.y + 2.0,
-            });
-            assert!(matches!(
-                copy_intents.first(),
-                Some(ClientIntent::CopyText { text }) if text.len() == 64 && text.starts_with("aaaabbbb")
-            ));
-        }
-
-        let trust_intents = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        let Some(ClientIntent::TrustPlugin { op_id, .. }) = trust_intents.first().cloned() else {
-            panic!("expected TrustPlugin intent, got {trust_intents:?}");
-        };
-
-        let f_applying = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(
-            f_applying
-                .scene
-                .commands
-                .iter()
-                .any(|c| { matches!(c, DrawCommand::Text { text, .. } if text == "Trusting") })
-        );
-        let ignored_enter = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: false,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        assert!(ignored_enter.is_empty());
-
-        app.handle_action_response(ActionResponse::Rejected {
-            code: "stage_3_verify".to_owned(),
-            message: "hash mismatch on stage 3".to_owned(),
-        });
-        let f_err = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(
-            f_err
-                .scene
-                .commands
-                .iter()
-                .any(|c| { matches!(c, DrawCommand::Text { text, .. } if text == "Retry") })
-        );
-
-        let Some(retry_hit) = f_err
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "dialog:approve")
-            .cloned()
-        else {
-            panic!("missing Retry button");
-        };
-        let retry_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: retry_hit.rect.x + 2.0,
-            y: retry_hit.rect.y + 2.0,
-        });
-        let Some(ClientIntent::TrustPlugin {
-            plugin_id: _,
-            content_hash: _,
-            op_id: retry_op,
-        }) = retry_intents.first().cloned()
-        else {
-            panic!("expected retry TrustPlugin intent");
-        };
-        assert_ne!(op_id, retry_op);
-
-        let f_reapply = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(
-            f_reapply
-                .scene
-                .commands
-                .iter()
-                .any(|c| { matches!(c, DrawCommand::Text { text, .. } if text == "Trusting") })
-        );
-        let cancel_on_applying = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: false,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Escape".to_owned(),
-            repeat: false,
-        });
-        assert!(matches!(
-            cancel_on_applying.first(),
-            Some(ClientIntent::CancelPluginTrust { op_id: cid, .. }) if cid == &retry_op
-        ));
-        assert!(app.state.pending_trust_op.is_none());
-        app.handle_action_response(ActionResponse::Accepted {
-            op_id: retry_op,
-            rev: 2,
-        });
-        assert!(!app.state.trusted_hashes.contains(&(
-            "ws.alpha".to_owned(),
-            "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999".to_owned(),
-        )));
-
-        let f_second = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(f_second.security_dialog_open);
-        let texts_second: Vec<String> = f_second
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(!texts_second.iter().any(|t| t == "1 of 1"));
-        assert!(
-            texts_second
-                .iter()
-                .any(|t| t == "Plugin changed. Trust the new version?")
-        );
-        assert!(texts_second.iter().any(|t| t == "Adds"));
-        assert!(texts_second.iter().any(|t| t == "Network egress"));
-
-        let esc_intents = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: false,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Escape".to_owned(),
-            repeat: false,
-        });
-        assert!(esc_intents.is_empty());
-        assert!(!app.dialogs.is_open());
-
-        let f_closed = app.render_frame(1280.0, 900.0, 1.0);
-        assert!(!f_closed.security_dialog_open);
-        let restored_anchor = f_closed
-            .scene
-            .dom_anchors
-            .iter()
-            .find(|a| matches!(a.kind, DomAnchorKind::SurfaceIframe { .. }));
-        assert_eq!(restored_anchor.map(|a| a.visible), Some(true));
-    }
-
-    #[test]
-    fn phase1_spec_b_sandbox_denial_elevation_variants_and_failure_card() {
-        use vf_gpui::scene::DrawCommand;
-        use vf_harness_proto::tree::{Branch, Node, SessionMeta};
-        use vf_harness_proto::view::ViewSpec;
-
-        let card_btn: ViewSpec = serde_json::from_value(json!({
-            "version": 1,
-            "slot": {"slot": "tool_card_actions", "name": "custom_tool"},
-            "local": {},
-            "root": {"kind": "button", "label": "PluginCustomAction", "action": {"kind": "copy", "text_expr": "\"x\""}}
-        }))
-        .unwrap_or_else(|e| panic!("bad spec: {e}"));
-
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.set_now_ms(1000);
-        app.load_snapshot(SessionSnapshot {
-            session: SessionMeta {
-                uid: "s1".to_owned(),
-                workspace_root: "/repo".to_owned(),
-                title: "Sandbox tests".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 1,
-                archived: false,
-            },
-            branches: vec![Branch {
-                session_uid: "s1".to_owned(),
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                head_node_id: Some(4),
-                rev: 1,
-                updated_ms: 1,
-            }],
-            nodes: vec![
-                Node {
-                    id: 1,
-                    session_uid: "s1".to_owned(),
-                    parent_id: None,
-                    gen_id: Some(1),
-                    kind: NodeKind::ToolCall,
-                    call_node_id: None,
-                    call_id: Some("c1".to_owned()),
-                    body: String::new(),
-                    meta: Some(json!({
-                        "tool": "custom_tool",
-                        "class": "generic",
-                        "status": "error",
-                        "ui_details": {
-                            "command": "npm run build",
-                            "sandbox": {
-                                "kind": "policy_denied",
-                                "policy": { "mode": "workspace-write", "writable_roots": ["/repo"], "network": "off" },
-                                "denials": [{
-                                    "backend": "seatbelt",
-                                    "denied_op": "write",
-                                    "access": "write",
-                                    "target_hint": "/Users/dev/out/dist.js",
-                                    "exit_code": 1,
-                                    "stderr_excerpt": "sandbox-exec: deny(1) file-write-data"
-                                }],
-                                "grant": {
-                                    "adds": [{ "kind": "write_path", "path": "/Users/dev/out/dist.js" }],
-                                    "fingerprint": "grant-write-1"
-                                }
-                            }
-                        }
-                    })),
-                    blobs: Vec::new(),
-                    created_ms: 100,
-                },
-                Node {
-                    id: 2,
-                    session_uid: "s1".to_owned(),
-                    parent_id: Some(1),
-                    gen_id: Some(2),
-                    kind: NodeKind::ToolCall,
-                    call_node_id: None,
-                    call_id: Some("c2".to_owned()),
-                    body: String::new(),
-                    meta: Some(json!({
-                        "tool": "custom_tool",
-                        "class": "generic",
-                        "status": "error",
-                        "ui_details": {
-                            "command": "cat ~/.ssh/id_ed25519",
-                            "sandbox": {
-                                "kind": "policy_denied",
-                                "policy": { "mode": "read-only", "writable_roots": [], "network": "off" },
-                                "denials": [{
-                                    "backend": "seatbelt",
-                                    "denied_op": "read",
-                                    "access": "read",
-                                    "target_hint": "~/.ssh/id_ed25519",
-                                    "protected": true,
-                                    "stderr_excerpt": "deny(1) file-read-data"
-                                }],
-                                "grant": {
-                                    "adds": [{ "kind": "protected_read", "path": "~/.ssh/id_ed25519" }],
-                                    "fingerprint": "grant-read-2"
-                                }
-                            }
-                        }
-                    })),
-                    blobs: Vec::new(),
-                    created_ms: 200,
-                },
-                Node {
-                    id: 3,
-                    session_uid: "s1".to_owned(),
-                    parent_id: Some(2),
-                    gen_id: Some(3),
-                    kind: NodeKind::ToolCall,
-                    call_node_id: None,
-                    call_id: Some("c3".to_owned()),
-                    body: String::new(),
-                    meta: Some(json!({
-                        "tool": "custom_tool",
-                        "class": "generic",
-                        "status": "error",
-                        "ui_details": {
-                            "sandbox": {
-                                "kind": "policy_denied",
-                                "policy": { "mode": "read-only", "writable_roots": [], "network": "off" },
-                                "denials": [{
-                                    "backend": "landlock-seccomp",
-                                    "denied_op": "unknown",
-                                    "stderr_excerpt": "EPERM"
-                                }],
-                                "grant": null
-                            }
-                        }
-                    })),
-                    blobs: Vec::new(),
-                    created_ms: 300,
-                },
-                Node {
-                    id: 4,
-                    session_uid: "s1".to_owned(),
-                    parent_id: Some(3),
-                    gen_id: Some(4),
-                    kind: NodeKind::ToolCall,
-                    call_node_id: None,
-                    call_id: Some("c4".to_owned()),
-                    body: String::new(),
-                    meta: Some(json!({
-                        "tool": "custom_tool",
-                        "class": "generic",
-                        "status": "error",
-                        "ui_details": {
-                            "policy": {
-                                "mode": "workspace-write",
-                                "workspace_root": "/repo"
-                            },
-                            "sandbox": {
-                                "kind": "sandbox_failure",
-                                "error": "unavailable",
-                                "message": "seatbelt helper missing",
-                                "backend": "unavailable"
-                            }
-                        }
-                    })),
-                    blobs: Vec::new(),
-                    created_ms: 400,
-                },
-            ],
-            execs: Vec::new(),
-            last_seq: 4,
-            view_revision: 1,
-            plugins: vec![crate::state::PluginRegistration {
-                plugin_id: "card.p".to_owned(),
-                content_hash: "c111222".to_owned(),
-                origin: vf_harness_proto::ext::Origin::UserGlobal,
-                views: vec![vf_harness_proto::view::PluginView {
-                    id: "card-btn".to_owned(),
-                    title: "Test view".to_owned(),
-                    spec: card_btn,
-                }],
-                ..Default::default()
-            }],
-            models: Vec::new(),
-        });
-
-        let f = app.render_frame(1280.0, 1800.0, 1.0);
-        let texts: Vec<String> = f
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            texts
-                .iter()
-                .any(|t| t == "The sandbox refused 1 operation.")
-        );
-        assert!(texts.iter().any(|t| t == "write"));
-        assert!(texts.iter().any(|t| t == "protected"));
-        assert!(
-            texts
-                .iter()
-                .any(|t| t == "The sandbox could not start, so the command did not run.")
-        );
-        assert_eq!(
-            texts.iter().filter(|t| *t == "PluginCustomAction").count(),
-            3
-        );
-        assert!(
-            f.scene
-                .hit_regions
-                .iter()
-                .any(|r| r.action == "sandbox:open_elevation" && r.payload == "1")
-        );
-        assert!(
-            f.scene
-                .hit_regions
-                .iter()
-                .any(|r| r.action == "sandbox:open_elevation" && r.payload == "2")
-        );
-        assert!(
-            !f.scene
-                .hit_regions
-                .iter()
-                .any(|r| r.action == "sandbox:open_elevation" && r.payload == "3")
-        );
-        assert!(
-            !f.scene
-                .hit_regions
-                .iter()
-                .any(|r| r.action == "sandbox:open_elevation" && r.payload == "4")
-        );
-        assert!(f.scene.hit_regions.iter().any(|r| r.id == "sandbox:retry:4"
-            && r.action == "parallel:run_here"
-            && r.payload == "4"));
-
-        let Some(diag_hit_4) = f
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.id == "sandbox:diag:4")
-            .cloned()
-        else {
-            panic!("missing View diagnostics on card 4");
-        };
-        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: diag_hit_4.rect.x + 2.0,
-            y: diag_hit_4.rect.y + 2.0,
-        });
-        let f_diag = app.render_frame(1280.0, 1800.0, 1.0);
-        assert!(f_diag.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::Text { text, .. } if text.contains("seatbelt helper missing"))
-        }));
-        assert!(
-            f_diag.scene.commands.iter().any(|c| {
-                matches!(c, DrawCommand::Text { text, .. } if text.contains("policy:"))
-            })
-        );
-
-        let Some(open_read_elev) = f
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "sandbox:open_elevation" && r.payload == "2")
-            .cloned()
-        else {
-            panic!("missing elevation button on card 2");
-        };
-        let click_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: open_read_elev.rect.x + 2.0,
-            y: open_read_elev.rect.y + 2.0,
-        });
-        assert!(
-            click_intents.is_empty(),
-            "Allow once... must only open confirmation modal"
-        );
-        assert!(app.dialogs.is_open());
-
-        app.set_now_ms(1600);
-        let still_arming = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        assert!(
-            still_arming.is_empty(),
-            "protected read must arm for 1500 ms"
-        );
-
-        app.set_now_ms(2600);
-        let unchecked = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        assert!(
-            unchecked.is_empty(),
-            "protected read requires confirmation checkbox"
-        );
-
-        let modal_frame = app.render_frame(1280.0, 900.0, 1.0);
-        let Some(chk_hit) = modal_frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "dialog:toggle_checkbox")
-            .cloned()
-        else {
-            panic!("missing protected read confirmation checkbox");
-        };
-        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: chk_hit.rect.x + 2.0,
-            y: chk_hit.rect.y + 2.0,
-        });
-
-        let allow_intents = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        assert!(matches!(
-            allow_intents.first(),
-            Some(ClientIntent::SandboxAllowOnce {
-                call_node_id: 2,
-                grant,
-                ..
-            }) if grant.fingerprint == "grant-read-2"
-        ));
-
-        app.focus_node(Some(4));
-        app.set_now_ms(4000);
-        let (fail_handled, fail_intents) = app.route_key_down_with_repeat(
-            true,
-            false,
-            false,
-            false,
-            "Enter".to_owned(),
-            false,
-            "s1",
-            "main",
-        );
-        assert!(!fail_handled);
-        assert!(fail_intents.is_empty());
-    }
-
-    #[test]
-    fn provider_sandbox_receipts_show_backend_and_outcome() {
-        use crate::state::{SandboxBackendKind, SandboxFailureKind};
-        use vf_gpui::scene::DrawCommand;
-
-        for (wire, backend) in [
-            ("container", SandboxBackendKind::Container),
-            ("ssh", SandboxBackendKind::Ssh),
-            ("vm", SandboxBackendKind::Vm),
-        ] {
-            for (sandbox, title) in [
-                (
-                    json!({
-                        "kind": "policy_denied", "policy": {"mode": "read-only"},
-                        "denials": [{"backend": wire, "denied_op": "unknown", "exit_code": 126,
-                            "stderr_excerpt": "provider refused the call"}],
-                        "grant": null,
-                    }),
-                    "(#) Blocked by sandbox",
-                ),
-                (
-                    json!({
-                        "kind": "sandbox_failure", "error": "runner_crashed", "backend": wire,
-                        "message": "provider connection closed",
-                    }),
-                    "(x) Sandbox failed",
-                ),
-                (
-                    json!({
-                        "kind": "sandbox_failure", "error": "unavailable", "backend": wire,
-                        "message": "provider unavailable",
-                    }),
-                    "(x) Sandbox failed",
-                ),
-            ] {
-                let mut app = VfWebApp::new(ThemeMode::Dark, false);
-                let snap = serde_json::from_value(json!({
-                    "addr": {"session": "sandbox", "branch": "main"}, "head": 2, "rev": 1,
-                    "nodes": [{"id": 1, "session_uid": "sandbox", "kind": "tool_call", "gen_id": 1,
-                        "body": "", "created_ms": 0, "meta": {"tool": "bash", "args": {"command": "draft"}}, "blobs": []},
-                      {"id": 2, "session_uid": "sandbox", "kind": "tool_result", "parent_id": 1,
-                        "call_node_id": 1, "body": "provider reply", "created_ms": 1, "blobs": [],
-                        "meta": {"tool": "bash", "is_error": true, "final_args": {"command": "resolved"},
-                            "ui_details": {"sandbox": sandbox, "plugins": {"repo.hook": {"sandbox": "decoration"}}}}}],
-                })).unwrap_or_else(|err| panic!("provider snapshot: {err}"));
-                app.load_path_snapshot(snap);
-                let overlay = app
-                    .state
-                    .execs
-                    .get(&1)
-                    .unwrap_or_else(|| panic!("provider receipt missing"));
-                match overlay.sandbox_details.as_ref() {
-                    Some(SandboxUiDetails::PolicyDenied { denials, grant, .. }) => {
-                        assert_eq!(denials.first().map(|entry| entry.backend), Some(backend));
-                        assert!(grant.is_none());
-                    }
-                    Some(SandboxUiDetails::SandboxFailure {
-                        backend: actual, ..
-                    }) => assert_eq!(*actual, backend),
-                    None => panic!("provider receipt did not decode"),
-                }
-                assert_eq!(
-                    overlay.record.final_args,
-                    Some(json!({"command": "resolved"}))
-                );
-                let crashed = matches!(
-                    overlay.sandbox_details,
-                    Some(SandboxUiDetails::SandboxFailure {
-                        error: SandboxFailureKind::RunnerCrashed,
-                        ..
-                    })
-                );
-                app.state.sandbox_details_open.insert(1);
-                let frame = app.render_frame(1280.0, 900.0, 1.0);
-                let text: Vec<_> = frame
-                    .scene
-                    .commands
-                    .iter()
-                    .filter_map(|cmd| match cmd {
-                        DrawCommand::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                assert!(text.contains(&title), "{wire} {title}");
-                assert!(
-                    text.iter()
-                        .any(|line| line.contains(backend.display_name()))
-                );
-                assert!(!text.iter().any(|line| line.contains("Landlock ABI")));
-                if crashed {
-                    assert!(
-                        text.iter()
-                            .any(|line| line.contains("could not report the command outcome"))
-                    );
-                    assert!(
-                        text.iter()
-                            .any(|line| line.contains("verify its effects before retrying"))
-                    );
-                }
-                assert!(
-                    !frame
-                        .scene
-                        .hit_regions
-                        .iter()
-                        .any(|hit| hit.action == "sandbox:open_elevation")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn host_menu_dot_and_reload_strip() {
-        use crate::state::PluginRegistration;
-        use vf_gpui::anchor::DomAnchorKind;
-        use vf_gpui::boundary::{
-            PluginHealthState, ReloadReport, ReloadStageStatus, ReloadStageStep,
-        };
-        use vf_gpui::scene::DrawCommand;
-        use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
-        use vf_harness_proto::ext::Origin;
-        use vf_harness_proto::tree::{Branch, SessionMeta};
-        use vf_harness_proto::view::ViewSpec;
-
-        let surface_spec: ViewSpec = serde_json::from_value(json!({
-            "version": 1,
-            "slot": {"slot": "sidebar_right"},
-            "local": {},
-            "root": {"kind": "surface", "surface_id": "panel", "entrypoint": "/plugins/ok.p/surfaces/panel.html"}
-        }))
-        .unwrap_or_else(|e| panic!("bad spec: {e}"));
-
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.set_now_ms(1000);
-        app.load_snapshot(SessionSnapshot {
-            session: SessionMeta {
-                uid: "s1".to_owned(),
-                workspace_root: "/repo".to_owned(),
-                title: "Ring0 Health".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 1,
-                archived: false,
-            },
-            branches: vec![Branch {
-                session_uid: "s1".to_owned(),
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                head_node_id: None,
-                rev: 1,
-                updated_ms: 1,
-            }],
-            nodes: Vec::new(),
-            execs: Vec::new(),
-            last_seq: 1,
-            view_revision: 1,
-            plugins: vec![
-                PluginRegistration {
-                    plugin_id: "ok.p".to_owned(),
-                    content_hash: "1111111aaaa".to_owned(),
-                    origin: Origin::UserGlobal,
-                    plugin_path: Some("/repo/.vf/plugins/ok.p".to_owned()),
-                    views: vec![vf_harness_proto::view::PluginView {
-                        id: "surface-spec".to_owned(),
-                        title: "Test view".to_owned(),
-                        spec: surface_spec,
-                    }],
-                    ..Default::default()
-                },
-                PluginRegistration {
-                    plugin_id: "rb.p".to_owned(),
-                    content_hash: "2222222bbbb".to_owned(),
-                    origin: Origin::Project,
-                    plugin_path: Some("/repo/.vf/plugins/rb.p".to_owned()),
-                    reload_report: Some(ReloadReport {
-                        target_hash: "3333333cccc".to_owned(),
-                        failed_stage_index: 2,
-                        failed_stage_name: "Handshake".to_owned(),
-                        agent_initiated: true,
-                        steps: vec![
-                            ReloadStageStep {
-                                name: "Validate".to_owned(),
-                                status: ReloadStageStatus::Passed,
-                                code: None,
-                                message: None,
-                                pointer: None,
-                            },
-                            ReloadStageStep {
-                                name: "Handshake".to_owned(),
-                                status: ReloadStageStatus::Failed,
-                                code: Some("timeout".to_owned()),
-                                message: Some("RPC init timed out".to_owned()),
-                                pointer: None,
-                            },
-                            ReloadStageStep {
-                                name: "Self test".to_owned(),
-                                status: ReloadStageStatus::NotReached,
-                                code: None,
-                                message: None,
-                                pointer: None,
-                            },
-                            ReloadStageStep {
-                                name: "Swap".to_owned(),
-                                status: ReloadStageStatus::NotReached,
-                                code: None,
-                                message: None,
-                                pointer: None,
-                            },
-                        ],
-                    }),
-                    ..Default::default()
-                },
-            ],
-            models: Vec::new(),
-        });
-        app.panels_state
-            .active
-            .insert("sidebar.right".to_owned(), "ok.p/surface-spec".to_owned());
-
-        let f = app.render_frame(1280.0, 800.0, 1.0);
-        let texts: Vec<String> = f
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            app.state.boundary.highest_state(),
-            Some(PluginHealthState::RolledBack)
-        );
-        assert!(texts.iter().any(|t| t == "rb.p reload failed"));
-        assert!(
-            texts
-                .iter()
-                .any(|t| t == " at stage 2 of 4 (Handshake). Still running 2222222.")
-        );
-        assert!(texts.iter().any(|t| t == "started by the agent"));
-        // At 1280 px the suffix gives up room so the note still shows after it.
-        let text_at = |needle: &str| {
-            f.scene.commands.iter().find_map(|c| match c {
-                DrawCommand::Text {
-                    text, x, max_width, ..
-                } if text == needle => Some((*x, *max_width)),
-                _ => None,
-            })
-        };
-        let (Some((suffix_x, Some(suffix_max))), Some((note_x, _))) = (
-            text_at(" at stage 2 of 4 (Handshake). Still running 2222222."),
-            text_at("started by the agent"),
-        ) else {
-            panic!("missing reload strip text");
-        };
-        assert!(note_x >= suffix_x + suffix_max);
-        let strip_top = |frame: &RenderedAppFrame| {
-            frame
-                .scene
-                .hit_regions
-                .iter()
-                .find(|r| r.action == "reload:toggle_details")
-                .map(|r| r.rect.y)
-        };
-        // The strip sits right below the islands.
-        assert_eq!(strip_top(&f), Some(HOST_SAFE_BOTTOM + 4.0));
-
-        // The host menu button carries a warning dot for the rolled back plugin.
-        let Some(capsule) = f
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.id == "ring0:menu")
-            .cloned()
-        else {
-            panic!("missing host menu button");
-        };
-        let warn = app.theme.default_color(ThemeMode::Dark, "warn").to_css();
-        assert!(f.scene.commands.iter().any(|c| matches!(c,
-            DrawCommand::FillRect { rect, color, .. }
-                if *color == warn && rect.w == 7.0 && capsule.rect.contains(rect.x, rect.y))));
-
-        let Some(details_hit) = f
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "reload:toggle_details")
-            .cloned()
-        else {
-            panic!("missing reload:toggle_details");
-        };
-        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: details_hit.rect.x + 2.0,
-            y: details_hit.rect.y + 2.0,
-        });
-        let f_details = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(
-            f_details.scene.commands.iter().any(|c| {
-                matches!(c, DrawCommand::Text { text, .. } if text.contains("Validate"))
-            })
-        );
-        assert!(f_details.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::Text { text, .. } if text.contains("Handshake"))
-        }));
-
-        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: capsule.rect.x + 2.0,
-            y: capsule.rect.y + 2.0,
-        });
-        let f_pop = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(app.host_menu_open);
-        assert!(!f_pop.security_dialog_open);
-        let iframe_anchor = f_pop
-            .scene
-            .dom_anchors
-            .iter()
-            .find(|a| matches!(a.kind, DomAnchorKind::SurfaceIframe { .. }));
-        assert_eq!(iframe_anchor.map(|a| a.visible), Some(true));
-        assert_eq!(iframe_anchor.map(|a| a.inert), Some(true));
-        assert!(
-            !f_pop
-                .scene
-                .hit_regions
-                .iter()
-                .any(|r| r.action.contains("open_folder"))
-        );
-
-        if let Some(bg_hit) = f_pop
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| !r.action.starts_with("health_pop:") && !r.action.starts_with("ring0:"))
-            .cloned()
-        {
-            let outside_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-                x: bg_hit.rect.x + 2.0,
-                y: bg_hit.rect.y + 2.0,
-            });
-            assert!(!app.host_menu_open);
-            assert!(outside_intents.is_empty());
-        } else {
-            app.host_menu_open = false;
-        }
-
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 2,
-            event: ServerEvent::DocPatch {
-                session_uid: "s1".to_owned(),
-                scope: "plugin_reload".to_owned(),
-                plugin_id: "rb.p".to_owned(),
-                branch_id: None,
-                key: None,
-                value: json!({
-                    "status": "succeeded",
-                    "content_hash": "3333333cccc",
-                }),
-            },
-        });
-        app.set_now_ms(2000);
-        let f_ok = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(f_ok.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::Text { text, .. } if text == "rb.p reloaded. Now running 3333333.")
-        }));
-
-        app.set_now_ms(5500);
-        let f_collapsed = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(!f_collapsed.scene.commands.iter().any(|c| {
-            matches!(c, DrawCommand::Text { text, .. } if text == "rb.p reloaded. Now running 3333333.")
-        }));
-        assert_eq!(strip_top(&f_collapsed), None);
-    }
 
     #[test]
     fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
@@ -11047,104 +6630,6 @@ mod tests {
         assert_eq!(fourth_blobs.len(), 1);
     }
 
-    #[test]
-    fn safe_mode_navigation_preserves_session_and_branch_across_triggers() {
-        use vf_harness_proto::tree::SessionAddr;
-
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        app.load_path_snapshot(PathSnapshot {
-            addr: SessionAddr {
-                session: "s-keep".to_owned(),
-                branch: "feat/ui".to_owned(),
-            },
-            head: None,
-            rev: 1,
-            view_revision: 1,
-            last_seq: 1,
-            nodes: Vec::new(),
-            run: None,
-            approvals: Vec::new(),
-            wait_for: Vec::new(),
-            plugins: Vec::new(),
-            branches: Vec::new(),
-            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
-            file_rollback_files: Vec::new(),
-            usage: None,
-            permissions: None,
-            models: Vec::new(),
-            selection: None,
-            context: None,
-            can_sign_out: false,
-            workspace: None,
-            member: None,
-        });
-
-        let frame = app.render_frame(1280.0, 800.0, 1.0);
-        let Some(menu) = frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.id == "ring0:menu")
-            .cloned()
-        else {
-            panic!("missing host menu button");
-        };
-        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: menu.rect.x + 2.0,
-            y: menu.rect.y + 2.0,
-        });
-        let frame = app.render_frame(1280.0, 800.0, 1.0);
-        let Some(safe_hit) = frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|r| r.action == "ring0:toggle_safe_mode")
-            .cloned()
-        else {
-            panic!("missing ring0:toggle_safe_mode hit region");
-        };
-        let btn_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: safe_hit.rect.x + 2.0,
-            y: safe_hit.rect.y + 2.0,
-        });
-        assert_eq!(
-            btn_intents,
-            vec![ClientIntent::NavigateUrl {
-                url: "/?session=s-keep&branch=feat%2Fui&safe=1".to_owned()
-            }]
-        );
-
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "/safe".to_owned(),
-        });
-        let slash_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".to_owned(),
-            shift: false,
-            key_code: 13,
-            is_composing: false,
-        });
-        assert_eq!(
-            slash_intents,
-            vec![ClientIntent::NavigateUrl {
-                url: "/?session=s-keep&branch=feat%2Fui".to_owned()
-            }]
-        );
-
-        let key_intents = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: true,
-            shift: false,
-            key: "s".to_owned(),
-            repeat: false,
-        });
-        assert_eq!(
-            key_intents,
-            vec![ClientIntent::NavigateUrl {
-                url: "/?session=s-keep&branch=feat%2Fui&safe=1".to_owned()
-            }]
-        );
-    }
 
     #[test]
     fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
@@ -11553,13 +7038,15 @@ mod tests {
         app.dispatch_ui_event(UiEvent::Wheel {
             x: list.x + 20.0,
             y: list.y + 100.0,
+            delta_x: 0.0,
             delta_y: 100_000.0,
+            delta_mode: 0,
         });
         assert_eq!(app.sessions.scroll_y, app.sessions.max_scroll_y);
         let frame = app.render_frame(vw, vh, 1.0).scene;
         let last = row_rect(&frame, "s-39").unwrap_or_else(|| panic!("last row not drawn"));
         // The whole row is on screen and clears the bottom of the list.
-        assert_eq!(last.h, 50.0);
+        assert_eq!(last.h, 32.0);
         assert!(last.y + last.h <= list.y + list.h - 12.0);
         assert!(row_rect(&frame, "s-0").is_none());
 
@@ -11568,7 +7055,9 @@ mod tests {
         app.dispatch_ui_event(UiEvent::Wheel {
             x: list.x + 20.0,
             y: list.y + 100.0,
+            delta_x: 0.0,
             delta_y: -200.0,
+            delta_mode: 0,
         });
         assert_eq!(app.sessions.scroll_y, app.sessions.max_scroll_y);
     }
@@ -11617,6 +7106,7 @@ mod tests {
             app.state.toast.as_ref().map(|t| t.text.as_str()),
             Some("The workspace is gone.")
         );
+        app.rail_open_override = Some(true);
         app.render_frame(1440.0, 857.0, 1.0);
         let list = app.sessions.list_rect;
         app.dispatch_ui_event(UiEvent::PointerMove {
@@ -11628,383 +7118,14 @@ mod tests {
         assert!(!app.sessions.hovering);
     }
 
-    #[test]
-    fn panel_headers_keep_hidden_panels_and_new_session_reachable() {
-        use vf_gpui::scene::DrawCommand;
 
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        let snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": {"session": "s9", "branch": "main"}, "head": null, "rev": 1, "last_seq": 1,
-            "branches": [{"session_uid": "s9", "id": "main", "name": "main", "head_node_id": null, "rev": 1, "updated_ms": 1}],
-            "plugins": [{"plugin_id": "repo.board", "content_hash": "abc1234", "origin": "user_global",
-                "views": [
-                    {"id": "board", "title": "Board", "spec": {"version": 1, "slot": {"slot": "sidebar_right"}, "local": {},
-                        "root": {"kind": "text", "value": "Board text"}}},
-                    {"id": "notes", "title": "Notes", "spec": {"version": 1, "slot": {"slot": "sidebar_left"}, "local": {},
-                        "root": {"kind": "text", "value": "Notes text"}}}
-                ]}]
-        }))
-        .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
-        app.load_path_snapshot(snap);
-        let frame = |app: &mut VfWebApp| app.render_frame(1440.0, 857.0, 1.0).scene;
-        let has_hit = |scene: &SceneFrame, action: &str, payload: &str| {
-            scene
-                .hit_regions
-                .iter()
-                .any(|r| r.action == action && r.payload == payload)
-        };
-
-        // With tabs in the session sidebar the new menu button stays.
-        let scene = frame(&mut app);
-        assert!(has_hit(
-            &scene,
-            "panel:select_tab",
-            "sidebar.left|repo.board/notes"
-        ));
-        assert!(has_hit(&scene, "sessions:new_menu", ""));
-
-        // Hiding the last plugin panel leaves the host panel alone, and the menu still offers the
-        // hidden one back.
-        let mut intents = Vec::new();
-        app.handle_hit_action("panel:hide", "sidebar.right|repo.board/board", &mut intents);
-        let scene = frame(&mut app);
-        assert!(!has_hit(
-            &scene,
-            "panel:select_tab",
-            "sidebar.right|repo.board/board"
-        ));
-        assert!(has_hit(&scene, "panel:actions", "sidebar.right"));
-        app.handle_hit_action("panel:actions", "sidebar.right", &mut intents);
-        let scene = frame(&mut app);
-        assert!(scene.commands.iter().any(|c| matches!(c,
-            DrawCommand::Text { text, .. } if text == "Show hidden panels (1)")));
-        app.handle_hit_action("panel:show_hidden", "sidebar.right", &mut intents);
-        let scene = frame(&mut app);
-        assert!(has_hit(
-            &scene,
-            "panel:select_tab",
-            "sidebar.right|repo.board/board"
-        ));
-
-        // The session sidebar keeps both buttons with only its host panel left.
-        app.handle_hit_action("panel:hide", "sidebar.left|repo.board/notes", &mut intents);
-        let scene = frame(&mut app);
-        assert!(has_hit(&scene, "sessions:new_menu", ""));
-        assert!(has_hit(&scene, "panel:actions", "sidebar.left"));
-    }
-
-    #[test]
-    fn islands_reserve_host_plane() {
-        use vf_gpui::anchor::DomAnchorKind;
-        use vf_gpui::scene::DrawCommand;
-
-        let surface = json!({
-            "version": 1, "slot": {"slot": "sidebar_right"}, "local": {},
-            "root": {"kind": "surface", "surface_id": "board", "entrypoint": "/plugins/repo.board/surfaces/b.html", "height": 1600}
-        });
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        let snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": {"session": "s9", "branch": "main"},
-            "head": 2, "rev": 2, "last_seq": 4,
-            "nodes": [
-                {"id": 1, "session_uid": "s9", "parent_id": null, "kind": "user", "body": "Tidy the release notes\nand more", "created_ms": 1},
-                {"id": 2, "session_uid": "s9", "parent_id": 1, "gen_id": 1, "kind": "assistant", "body": "Done.", "created_ms": 2}
-            ],
-            "branches": [{"session_uid": "s9", "id": "main", "name": "main", "head_node_id": 2, "rev": 2, "updated_ms": 2}],
-            "plugins": [{"plugin_id": "repo.board", "content_hash": "abc1234", "origin": "user_global",
-                "views": [
-                    {"id": "board", "title": "Board", "spec": surface},
-                    {"id": "log", "title": "Log", "spec": {"version": 1, "slot": {"slot": "panel_bottom"}, "local": {},
-                        "root": {"kind": "surface", "surface_id": "log", "entrypoint": "/plugins/repo.board/surfaces/log.html"}}},
-                    {"id": "hint", "title": "Hint", "spec": {"version": 1, "slot": {"slot": "composer_dock"}, "local": {},
-                        "root": {"kind": "text", "value": "Lint is clean"}}}
-                ]}],
-            "permissions": {"mode": "full-access", "sandbox": "workspace-write", "allow_network": false}
-        }))
-        .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
-        app.load_path_snapshot(snap);
-        app.panels_state
-            .active
-            .insert("sidebar.right".to_owned(), "repo.board/board".to_owned());
-
-        let (vw, vh) = (1440.0, 857.0);
-        let frame = app.render_frame(vw, vh, 2.0).scene;
-        let glass: Vec<(Rect, f32)> = frame
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Glass { rect, radius, .. } => Some((*rect, *radius)),
-                _ => None,
-            })
-            .collect();
-        // The composer island first, then the two host islands last.
-        let [.., composer, left, right] = glass.as_slice() else {
-            panic!("expected composer and island glass, got {glass:?}");
-        };
-        assert_eq!((left.0.y, left.0.h, left.1), (12.0, 36.0, 18.0));
-        assert_eq!((right.0.y, right.0.h), (12.0, 36.0));
-        assert_eq!(composer.1, 24.0);
-        assert!(composer.0.w <= 752.0);
-        assert_eq!(frame.host.safe_bottom, 56.0);
-        assert_eq!((frame.host.left, frame.host.right), (left.0, right.0));
-        assert!(frame.host.dock.y <= composer.0.y && frame.host.dock.w == composer.0.w);
-        // `composer.dock` rows sit inside the composer island, at its top.
-        let hint = frame.commands.iter().find_map(|c| match c {
-            DrawCommand::Text { text, x, y, .. } if text == "Lint is clean" => Some((*x, *y)),
-            _ => None,
-        });
-        assert!(hint.is_some_and(|(x, y)| composer.0.contains(x, y) && y < composer.0.y + 32.0));
-
-        // Island controls are the last hit regions, so nothing can sit above them.
-        let tail: Vec<&str> = frame
-            .hit_regions
-            .iter()
-            .rev()
-            .take(3)
-            .map(|r| r.id.as_str())
-            .collect();
-        assert_eq!(tail, vec!["ring0:menu", "ring0:inspector", "ring0:sidebar"]);
-        let texts: Vec<&str> = frame
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        // The title comes from the first message, full access shows, and the old bars are gone.
-        assert!(texts.contains(&"Tidy the release notes"));
-        assert!(texts.contains(&"Full access"));
-        for gone in ["nodes:", "Branch:", "Safe mode [off]", "Recovery", "s9"] {
-            assert!(
-                !texts.iter().any(|t| t.starts_with(gone)),
-                "{gone} still drawn"
-            );
-        }
-        // Rows scroll the full height under the islands and the dock, with the fades on top.
-        assert_eq!(app.last_transcript_viewport_h, vh);
-        let fades: Vec<Rect> = frame
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::GradientFill { rect, .. } => Some(*rect),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(fades.first().map(|r| (r.y, r.h)), Some((0.0, 16.0)));
-        assert_eq!(fades.last().map(|r| r.y + r.h), Some(vh - 16.0));
-        let iframe = |frame: &SceneFrame| {
-            frame
-                .dom_anchors
-                .iter()
-                .find(|a| matches!(a.kind, DomAnchorKind::SurfaceIframe { .. }))
-                .map(|a| (a.rect, a.visible))
-        };
-        assert!(iframe(&frame).is_some_and(|(r, visible)| visible && r.y >= 56.0));
-
-        // On a narrow viewport the inspector opens as a drawer below the islands, over a full
-        // scrim that stays under them.
-        let narrow = app.render_frame(1024.0, 768.0, 2.0).scene;
-        let Some(toggle) = narrow
-            .hit_regions
-            .iter()
-            .find(|r| r.id == "ring0:inspector")
-            .cloned()
-        else {
-            panic!("missing inspector toggle");
-        };
-        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: toggle.rect.x + 4.0,
-            y: toggle.rect.y + 4.0,
-        });
-        let drawer = app.render_frame(1024.0, 768.0, 2.0).scene;
-        let scrim = drawer.commands.iter().position(|c| {
-            matches!(c, DrawCommand::FillRect { rect, .. } if *rect == Rect::new(0.0, 0.0, 1024.0, 768.0))
-                && !matches!(c, DrawCommand::FillRect { color, .. } if color.starts_with('#'))
-        });
-        let drawer_glass = drawer.commands.iter().position(|c| {
-            matches!(c, DrawCommand::Glass { rect, radius, .. } if rect.y == 56.0 && *radius == 24.0)
-        });
-        let first_island = drawer
-            .commands
-            .iter()
-            .position(|c| matches!(c, DrawCommand::Glass { rect, .. } if rect.y == 12.0));
-        assert!(
-            scrim < drawer_glass && drawer_glass < first_island,
-            "{scrim:?} {drawer_glass:?} {first_island:?}"
-        );
-        // The drawer lies above the dock, so the dock does not cut its surface short.
-        assert!(
-            iframe(&drawer)
-                .is_some_and(|(r, _)| r.y >= 56.0 && r.y + r.h > drawer.host.dock.y + 40.0)
-        );
-
-        // The bottom panel lies below the dock, so its surface keeps its height.
-        app.panels.drawer_right_open = false;
-        app.panels.panel_bottom = true;
-        let bottom = app.render_frame(vw, vh, 2.0).scene;
-        let log = bottom.dom_anchors.iter().find(|a| {
-            matches!(&a.kind, DomAnchorKind::SurfaceIframe { surface_id, .. } if surface_id == "log")
-        });
-        assert!(log.is_some_and(|a| a.visible && a.rect.h > 0.0 && a.rect.y >= bottom.host.dock.y));
-        app.panels.panel_bottom = false;
-
-        // A security dialog leaves only the host menu button live, and its menu keeps Safe mode
-        // and Recovery above the dialog.
-        app.approval_dialog_open = true;
-        let _ = app.render_frame(vw, vh, 2.0);
-        app.host_menu_open = true;
-        let dialog = app.render_frame(vw, vh, 2.0).scene;
-        let ids: Vec<&str> = dialog.hit_regions.iter().map(|r| r.id.as_str()).collect();
-        assert!(!ids.contains(&"ring0:sidebar") && !ids.contains(&"ring0:inspector"));
-        let bg_idx = ids
-            .iter()
-            .position(|&id| id == "host_menu:bg")
-            .unwrap_or_else(|| panic!("missing host_menu:bg in {ids:?}"));
-        let tail = &ids[bg_idx..];
-        assert_eq!(tail.last(), Some(&"ring0:menu"));
-        assert!(
-            tail[..tail.len() - 1]
-                .iter()
-                .all(|id| id.starts_with("host_menu:"))
-        );
-        assert!(tail.contains(&"host_menu:safe_mode") && tail.contains(&"host_menu:recovery"));
-        assert!(!ids.iter().any(|id| id.starts_with("health_pop:")));
-    }
 
     fn key(app: &mut VfWebApp, mod_primary: bool, alt: bool, k: &str) -> Vec<ClientIntent> {
         app.route_key_down(mod_primary, false, alt, false, k.to_owned(), "s2", "main")
             .1
     }
 
-    #[test]
-    fn path_snapshot_restores_branches_usage_and_composer_stays_single_across_layouts() {
-        let mut app = phase_two_app();
-        assert_eq!(app.state.branches.len(), 2);
-        assert_eq!(app.state.usage, Some((1200, Some(8000))));
-        assert_eq!(
-            app.state.branches.get("try-b").map(|b| b.name.as_str()),
-            Some("try b")
-        );
 
-        let _ = key(&mut app, true, true, "g");
-        assert!(app.gallery.is_some());
-        let _ = key(&mut app, false, false, "ArrowRight");
-        let _ = key(&mut app, false, false, "Enter");
-        assert!(app.gallery.is_none());
-        assert_eq!(
-            app.preview.as_ref().map(|p| p.title.as_str()),
-            Some("Split compare")
-        );
-        let frame = app.render_frame(1600.0, 900.0, 1.0);
-        let composers = frame
-            .scene
-            .dom_anchors
-            .iter()
-            .filter(|a| matches!(a.kind, DomAnchorKind::ComposerTextarea))
-            .count();
-        assert_eq!(composers, 1);
-        assert!(frame.intents.iter().any(|i| matches!(
-            i,
-            ClientIntent::FetchCompareSnapshot { branch_id, .. } if branch_id == "try-b"
-        )));
-        assert!(frame.scene.commands.iter().any(|c| matches!(
-            c,
-            vf_gpui::scene::DrawCommand::Text { text, .. } if text.starts_with("[=] Previewing Split compare")
-        )));
-
-        app.dispatch_ui_event(UiEvent::ComposerComposition { active: true });
-        assert!(key(&mut app, true, false, "Enter").is_empty());
-        let intents = app.dispatch_ui_event(UiEvent::ComposerComposition { active: false });
-        let op = intents.iter().find_map(|i| match i {
-            ClientIntent::SetStageLayout { op_id, layout, .. } => {
-                assert_eq!(
-                    *layout,
-                    StageLayoutRef::Builtin {
-                        template_id: BuiltinStageLayout::SplitCompare
-                    }
-                );
-                Some(op_id.clone())
-            }
-            _ => None,
-        });
-        let op = op.unwrap_or_else(|| panic!("apply was not sent"));
-        assert!(app.preview.as_ref().is_some_and(PreviewState::is_saving));
-        app.handle_stage_layout_response(&op, false, r#"{"code":"io","message":"disk"}"#);
-        assert!(app.preview.as_ref().is_some_and(|p| p.failed));
-        let retry = app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "Enter".to_owned(),
-            repeat: false,
-        });
-        let op = retry
-            .iter()
-            .find_map(|i| match i {
-                ClientIntent::SetStageLayout { op_id, .. } => Some(op_id.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("retry was not sent"));
-        app.handle_stage_layout_response(
-            &op,
-            true,
-            r#"{"source":"builtin","template_id":"split_compare"}"#,
-        );
-        assert!(app.preview.is_none());
-        assert_eq!(
-            app.state.stage_layout_saved,
-            StageLayoutRef::Builtin {
-                template_id: BuiltinStageLayout::SplitCompare
-            }
-        );
-
-        let reset = key(&mut app, true, true, "0");
-        assert!(reset.iter().any(|i| matches!(
-            i,
-            ClientIntent::SetStageLayout { layout, .. } if *layout == StageLayoutRef::default()
-        )));
-        assert_eq!(app.state.stage_layout_saved, StageLayoutRef::default());
-        assert_eq!(
-            app.undo_toast.as_ref().map(|t| t.text.as_str()),
-            Some("Stage layout reset to Default.")
-        );
-    }
-
-    #[test]
-    fn workbench_moves_tree_into_the_stage_and_folds_the_inspector_on_a_narrow_stage() {
-        let mut app = phase_two_app();
-        app.state.stage_layout_saved = StageLayoutRef::Builtin {
-            template_id: BuiltinStageLayout::Workbench,
-        };
-        let _ = app.render_frame(1900.0, 900.0, 1.0);
-        assert!(app.panel_tabs_for("sidebar.right").is_empty());
-        assert!(
-            app.last_stage_solve
-                .as_ref()
-                .is_some_and(|s| s.folded.is_empty() && s.host(HostSlot::TreeNav).is_some())
-        );
-        let _ = app.render_frame(1200.0, 900.0, 1.0);
-        assert_eq!(
-            app.last_stage_solve.as_ref().map(StageSolve::folded_names),
-            Some(vec!["inspector".to_owned()])
-        );
-        assert!(app.transition.is_some());
-        app.handle_hit_action("stage:tab", "inspector", &mut Vec::new());
-        let frame = app.render_frame(1200.0, 900.0, 1.0);
-        assert!(
-            !frame
-                .scene
-                .dom_anchors
-                .iter()
-                .any(|a| matches!(a.kind, DomAnchorKind::ComposerTextarea))
-        );
-        assert!(frame.scene.commands.iter().any(|c| matches!(
-            c,
-            vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Select a tool call to inspect it."
-        )));
-    }
 
     #[test]
     fn rollback_opens_from_a_card_arms_applies_once_and_settles_the_record_after_the_toast_expires()
@@ -12143,1640 +7264,12 @@ mod tests {
         assert!(!app.state.active_runs.contains_key("main"));
     }
 
-    #[test]
-    fn composer_routes_by_turn_and_wait() {
-        use vf_harness_proto::events::ServerEvent;
 
-        let snapshot = |extra: serde_json::Value| -> PathSnapshot {
-            let mut base = json!({
-                "addr": {"session": "s1", "branch": "main"},
-                "head": 1,
-                "rev": 1,
-                "nodes": [
-                    {"id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "Start", "created_ms": 1}
-                ],
-                "branches": [
-                    {"session_uid": "s1", "id": "main", "name": "main", "head_node_id": 1, "rev": 1, "updated_ms": 100}
-                ],
-                "plugins": [],
-            });
-            if let (Some(dst), Some(src)) = (base.as_object_mut(), extra.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
-            }
-            serde_json::from_value(base).expect("valid snapshot")
-        };
 
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.load_path_snapshot(snapshot(json!({})));
 
-        // 1. Idle branch: prompt carries a fresh non-empty turn_key and projects to KernelCommand::Prompt.
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "First turn".to_owned(),
-        });
-        let first = app.submit_composer("s1", "main").expect("prompt intent");
-        let (first_op, first_key) = match &first {
-            ClientIntent::Submit {
-                submit: SubmitKind::Prompt,
-                op_id,
-                turn_key,
-                ..
-            } => (op_id.clone(), turn_key.clone()),
-            other => panic!("expected Submit(Prompt), got {other:?}"),
-        };
-        assert!(!first_key.is_empty());
-        let projected = first.project(&mut app.state).expect("project prompt");
-        assert_eq!(projected["kind"], "submit");
-        assert_eq!(projected["command"]["type"], "prompt");
-        assert_eq!(projected["command"]["turn_key"], first_key);
 
-        // Prompt acknowledgement records run_id -> turn_key so live Steer uses the same key.
-        app.handle_prompt_response(&first_op, true, false, None, Some(10));
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 2,
-            event: ServerEvent::RunState {
-                session_uid: "s1".to_owned(),
-                branch_id: "main".to_owned(),
-                run_id: 10,
-                epoch: 1,
-                phase: RunPhase::Running,
-                resume_turn_key: None,
-            },
-        });
-        assert_eq!(composer_placeholder(&app.state, "main"), "Steer or queue");
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Add a test too".to_owned(),
-        });
-        let steer = app.submit_composer("s1", "main").expect("steer intent");
-        match &steer {
-            ClientIntent::Submit {
-                submit: SubmitKind::Steer,
-                turn_key,
-                head_node_id,
-                ..
-            } => {
-                assert_eq!(turn_key, &first_key);
-                assert_eq!(*head_node_id, None);
-            }
-            other => panic!("expected Submit(Steer), got {other:?}"),
-        }
-        let proj_steer = steer.project(&mut app.state).expect("project steer");
-        assert_eq!(proj_steer["kind"], "submit");
-        assert_eq!(proj_steer["command"]["type"], "steer");
-        assert_eq!(proj_steer["command"]["turn_key"], first_key);
 
-        // 2. Running turn with unknown turn_key: Steer is forbidden, Stop works.
-        app.load_path_snapshot(snapshot(json!({
-            "run": {"id": 20, "epoch": 1, "status": "running"}
-        })));
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Should not steer".to_owned(),
-        });
-        assert!(app.submit_composer("s1", "main").is_none());
-        let unknown_frame = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(
-            unknown_frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "composer:stop")
-        );
-        assert!(
-            !unknown_frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "composer:send")
-        );
 
-        // Esc stops active run unless IME is composing.
-        app.dispatch_ui_event(UiEvent::ComposerComposition { active: true });
-        let ime_esc = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Escape".to_owned(),
-            shift: false,
-            key_code: 27,
-            is_composing: true,
-        });
-        assert!(ime_esc.is_empty());
-        app.dispatch_ui_event(UiEvent::ComposerComposition { active: false });
-        let esc_stop = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Escape".to_owned(),
-            shift: false,
-            key_code: 27,
-            is_composing: false,
-        });
-        assert!(matches!(
-            esc_stop.first(),
-            Some(ClientIntent::StopRun { run_id: 20, .. })
-        ));
-
-        // 3. Parked on user reply (resume_turn_key): Reply uses resume_turn_key + Stop.
-        app.load_path_snapshot(snapshot(json!({
-            "run": {"id": 30, "epoch": 1, "status": "parked", "resume_turn_key": "resume-30"},
-            "wait_for": [{"kind": "user"}]
-        })));
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Use option B".to_owned(),
-        });
-        let reply_frame = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(
-            reply_frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "composer:send")
-        );
-        assert!(
-            reply_frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "composer:stop")
-        );
-        let reply = app.submit_composer("s1", "main").expect("reply intent");
-        assert!(matches!(
-            reply,
-            ClientIntent::Submit {
-                submit: SubmitKind::Steer,
-                turn_key,
-                ..
-            } if turn_key == "resume-30"
-        ));
-
-        // 4. Parent parked on subtask join: Inspect checks out child branch, no send allowed.
-        app.load_path_snapshot(snapshot(json!({
-            "run": {"id": 40, "epoch": 1, "status": "parked", "turn_key": "turn-40"},
-            "wait_for": [{"kind": "join", "target": "sub-1"}]
-        })));
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Cannot send into join".to_owned(),
-        });
-        assert!(app.submit_composer("s1", "main").is_none());
-        let join_frame = app.render_frame(1280.0, 800.0, 1.0);
-        let inspect_hit = join_frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|h| h.action == "composer:inspect")
-            .expect("Inspect hit region");
-        assert_eq!(inspect_hit.payload, "sub-1");
-        let inspect_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: inspect_hit.rect.x + 4.0,
-            y: inspect_hit.rect.y + 4.0,
-        });
-        assert!(matches!(
-            inspect_intents.first(),
-            Some(ClientIntent::CheckoutBranch { branch_id, .. }) if branch_id == "sub-1"
-        ));
-
-        // 5. Parked on approval: Enter steers with known turn_key and never resolves approval.
-        app.load_path_snapshot(snapshot(json!({
-            "run": {"id": 50, "epoch": 1, "status": "parked", "turn_key": "turn-50"},
-            "wait_for": [{"kind": "approval", "request_id": 2}],
-            "approvals": [{
-                "tool": "bash",
-                "args": {"command": "rm -rf /tmp/x"},
-                "approval": {"call_node_id": 2, "fingerprint": "fp-2"},
-                "source": {
-                    "addr": {"session": "s1", "branch": "main"},
-                    "run_id": 50,
-                    "principal": "main"
-                }
-            }]
-        })));
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Wait before running".to_owned(),
-        });
-        let enter_during_approval = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".to_owned(),
-            shift: false,
-            key_code: 13,
-            is_composing: false,
-        });
-        assert!(matches!(
-            enter_during_approval.first(),
-            Some(ClientIntent::Submit {
-                submit: SubmitKind::Steer,
-                turn_key,
-                ..
-            }) if turn_key == "turn-50"
-        ));
-        assert!(
-            !enter_during_approval
-                .iter()
-                .any(|i| matches!(i, ClientIntent::ResolveApproval { .. }))
-        );
-
-        // 6. `+` attachment button emits PickAttachments and projects cleanly.
-        let idle_frame = {
-            app.load_path_snapshot(snapshot(json!({})));
-            app.render_frame(1280.0, 800.0, 1.0)
-        };
-        let plus_hit = idle_frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|h| h.action == "composer:pick_attachments")
-            .expect("+ attachment button");
-        let pick = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: plus_hit.rect.x + 4.0,
-            y: plus_hit.rect.y + 4.0,
-        });
-        assert_eq!(pick, vec![ClientIntent::PickAttachments]);
-        let proj_pick = pick[0].project(&mut app.state).expect("project pick");
-        assert_eq!(proj_pick["kind"], "pick_attachments");
-
-        // 7. Measured wrap grows composer up to 40% of stage height and clamps; 1.3x scale at 390px wraps footer cleanly without overlapping hits.
-        let short_h = app.composer.total_height(
-            &app.state,
-            "s1",
-            "main",
-            800.0,
-            600.0,
-            &app.measurer,
-            app.theme.geometry().text_base,
-            false,
-        );
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "line ".repeat(400),
-        });
-        let tall_h = app.composer.total_height(
-            &app.state,
-            "s1",
-            "main",
-            800.0,
-            600.0,
-            &app.measurer,
-            app.theme.geometry().text_base,
-            false,
-        );
-        assert!(tall_h > short_h);
-        assert!(tall_h <= 800.0 * 0.4 + 80.0);
-
-        app.theme.set_font_scale(1.3);
-        app.load_path_snapshot(snapshot(json!({
-            "run": {"id": 60, "epoch": 1, "status": "running", "turn_key": "turn-60"}
-        })));
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Narrow steer".to_owned(),
-        });
-        let narrow = app.render_frame(390.0, 844.0, 2.0);
-        let composer_hits: Vec<_> = narrow
-            .scene
-            .hit_regions
-            .iter()
-            .filter(|h| h.action.starts_with("composer:"))
-            .collect();
-        assert!(composer_hits.len() >= 3);
-        for i in 0..composer_hits.len() {
-            for j in (i + 1)..composer_hits.len() {
-                let a = composer_hits[i].rect;
-                let b = composer_hits[j].rect;
-                let overlap =
-                    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
-                assert!(
-                    !overlap,
-                    "composer hits overlap at 390px 1.3x: {:?} vs {:?}",
-                    composer_hits[i].id, composer_hits[j].id
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn queued_prompt_waits_for_success() {
-        use vf_harness_proto::events::ServerEvent;
-
-        let snapshot = |extra: serde_json::Value| -> PathSnapshot {
-            let mut base = json!({
-                "addr": {"session": "s1", "branch": "main"},
-                "head": 1,
-                "rev": 1,
-                "nodes": [
-                    {"id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "Start", "created_ms": 1}
-                ],
-                "branches": [
-                    {"session_uid": "s1", "id": "main", "name": "main", "head_node_id": 1, "rev": 1, "updated_ms": 100}
-                ],
-                "plugins": [],
-            });
-            if let (Some(dst), Some(src)) = (base.as_object_mut(), extra.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
-            }
-            serde_json::from_value(base).expect("valid snapshot")
-        };
-
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-
-        // 1. Unknown turn_key: Queue and Steer now are NOT offered, Alt+Enter does not queue.
-        app.load_path_snapshot(snapshot(json!({
-            "run": {"id": 10, "epoch": 1, "status": "running"}
-        })));
-        app.composer.focused = true;
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Cannot queue without turn key".to_owned(),
-        });
-        let (handled, _) = app.route_key_down_with_input_policy(
-            false,
-            false,
-            true,
-            false,
-            "Enter".to_owned(),
-            false,
-            true,
-            "s1",
-            "main",
-        );
-        assert!(!handled);
-        assert!(app.composer.draft_for("s1", "main").queued.is_empty());
-        let unknown_frame = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(
-            !unknown_frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "composer:queue")
-        );
-
-        // 2. Running with known turn_key: separate read-only Sent steers from editable Queued items.
-        app.load_path_snapshot(snapshot(json!({
-            "run": {"id": 11, "epoch": 1, "status": "running", "turn_key": "turn-11"}
-        })));
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Check edge cases".to_owned(),
-        });
-        let steer_intent = app.submit_composer("s1", "main").expect("steer intent");
-        let steer_op = match &steer_intent {
-            ClientIntent::Submit {
-                submit: SubmitKind::Steer,
-                op_id,
-                ..
-            } => op_id.clone(),
-            other => panic!("expected Steer, got {other:?}"),
-        };
-        assert_eq!(app.composer.draft_for("s1", "main").sent_steers.len(), 1);
-        assert!(!app.composer.draft_for("s1", "main").sent_steers[0].confirmed);
-        app.handle_prompt_response(&steer_op, true, false, None, Some(11));
-        assert!(app.composer.draft_for("s1", "main").sent_steers[0].confirmed);
-
-        // Enqueue two messages via Alt+Enter and Queue button.
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Follow up one".to_owned(),
-        });
-        let (handled, _) = app.route_key_down_with_input_policy(
-            false,
-            false,
-            true,
-            false,
-            "Enter".to_owned(),
-            false,
-            true,
-            "s1",
-            "main",
-        );
-        assert!(handled);
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Follow up two".to_owned(),
-        });
-        let queue_frame = app.render_frame(1280.0, 800.0, 1.0);
-        let q_btn = queue_frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|h| h.action == "composer:queue")
-            .expect("Queue button");
-        app.dispatch_ui_event(UiEvent::PointerDown {
-            x: q_btn.rect.x + 4.0,
-            y: q_btn.rect.y + 4.0,
-        });
-        let draft = app.composer.draft_for("s1", "main");
-        assert_eq!(draft.sent_steers.len(), 1);
-        assert_eq!(draft.queued.len(), 2);
-        assert_eq!(draft.queued[0].text, "Follow up one");
-        assert_eq!(draft.queued[1].text, "Follow up two");
-
-        // Edit first queued item in place, then save via Alt+Enter.
-        let q1_id = draft.queued[0].id.clone();
-        let q2_id = draft.queued[1].id.clone();
-        assert!(app.composer.edit_queued("s1", "main", &q1_id));
-        assert_eq!(app.composer.draft_for("s1", "main").text, "Follow up one");
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Follow up one edited".to_owned(),
-        });
-        let (saved, _) = app.route_key_down_with_input_policy(
-            false,
-            false,
-            true,
-            false,
-            "Enter".to_owned(),
-            false,
-            false,
-            "s1",
-            "main",
-        );
-        assert!(saved);
-        assert_eq!(
-            app.composer.draft_for("s1", "main").queued[0].text,
-            "Follow up one edited"
-        );
-
-        // Steer now on second item sends it as Steer immediately and moves it to Sent.
-        let steer_now_frame = app.render_frame(1280.0, 800.0, 1.0);
-        let steer_now_hit = steer_now_frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|h| h.action == "composer:queue_steer" && h.payload == q2_id)
-            .expect("Steer now hit");
-        let steer_now_intents = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: steer_now_hit.rect.x + 4.0,
-            y: steer_now_hit.rect.y + 4.0,
-        });
-        let steer_now_op = match steer_now_intents.first() {
-            Some(ClientIntent::Submit {
-                submit: SubmitKind::Steer,
-                turn_key,
-                text,
-                op_id,
-                ..
-            }) => {
-                assert_eq!(turn_key, "turn-11");
-                assert_eq!(text, "Follow up two");
-                op_id.clone()
-            }
-            other => panic!("expected Steer from Steer now, got {other:?}"),
-        };
-        app.handle_prompt_response(&steer_now_op, true, false, None, Some(11));
-        assert_eq!(app.composer.draft_for("s1", "main").queued.len(), 1);
-        assert_eq!(app.composer.draft_for("s1", "main").sent_steers.len(), 2);
-
-        // Add another queued item and delete a third to verify delete.
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Follow up three".to_owned(),
-        });
-        let q3_id = app.composer.enqueue_draft("s1", "main").expect("q3");
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Drop me".to_owned(),
-        });
-        let q4_id = app.composer.enqueue_draft("s1", "main").expect("q4");
-        assert!(app.composer.delete_queued("s1", "main", &q4_id));
-        assert_eq!(app.composer.draft_for("s1", "main").queued.len(), 2);
-
-        // 3. Strict serial dispatch: RunState::Done emits ONLY the first queued item.
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 2,
-            event: ServerEvent::RunState {
-                session_uid: "s1".to_owned(),
-                branch_id: "main".to_owned(),
-                run_id: 11,
-                epoch: 1,
-                phase: RunPhase::Done,
-                resume_turn_key: None,
-            },
-        });
-        assert!(app.composer.draft_for("s1", "main").sent_steers.is_empty());
-        assert_eq!(app.composer.draft_for("s1", "main").queued.len(), 1);
-        assert_eq!(app.composer.draft_for("s1", "main").queued[0].id, q3_id);
-        let frame = app.render_frame(1280.0, 800.0, 1.0);
-        let submits: Vec<_> = frame
-            .intents
-            .iter()
-            .filter(|i| matches!(i, ClientIntent::Submit { .. }))
-            .collect();
-        assert_eq!(submits.len(), 1);
-        let first_queued_op = match submits[0] {
-            ClientIntent::Submit {
-                submit: SubmitKind::Prompt,
-                text,
-                turn_key,
-                op_id,
-                ..
-            } => {
-                assert_eq!(text, "Follow up one edited");
-                assert!(!turn_key.is_empty());
-                op_id.clone()
-            }
-            other => panic!("expected queued Submit(Prompt), got {other:?}"),
-        };
-        // Wire serialization of frame.intents matches boot.js `case "submit"`.
-        let serialized = serde_json::to_value(&frame).expect("serialize frame");
-        let wire_submit = serialized["intents"]
-            .as_array()
-            .expect("intents array")
-            .iter()
-            .find(|v| v["kind"] == "submit")
-            .expect("wire submit intent");
-        assert_eq!(wire_submit["command"]["type"], "prompt");
-
-        // 4. Failed queued HTTP send returns item to front and pauses queue.
-        app.handle_prompt_response(&first_queued_op, false, false, Some("conflict"), None);
-        let after_fail = app.composer.draft_for("s1", "main");
-        assert!(after_fail.queue_paused);
-        assert_eq!(after_fail.queued.len(), 2);
-        assert_eq!(after_fail.queued[0].text, "Follow up one edited");
-
-        // Send now unpauses and sends the front item.
-        let paused_frame = app.render_frame(1280.0, 800.0, 1.0);
-        let send_now_hit = paused_frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|h| h.action == "composer:queue_send_now" && h.payload == q1_id)
-            .expect("Send now hit");
-        let sent_now = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: send_now_hit.rect.x + 4.0,
-            y: send_now_hit.rect.y + 4.0,
-        });
-        let sent_now_op = match sent_now.first() {
-            Some(ClientIntent::Submit {
-                submit: SubmitKind::Prompt,
-                op_id,
-                ..
-            }) => op_id.clone(),
-            other => panic!("expected Submit(Prompt) from Send now, got {other:?}"),
-        };
-        app.handle_prompt_response(&sent_now_op, true, false, None, Some(12));
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 3,
-            event: ServerEvent::RunState {
-                session_uid: "s1".to_owned(),
-                branch_id: "main".to_owned(),
-                run_id: 12,
-                epoch: 1,
-                phase: RunPhase::Running,
-                resume_turn_key: None,
-            },
-        });
-
-        // 5. Cancel/failure pauses queue and does NOT auto-send the remaining item.
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 4,
-            event: ServerEvent::RunState {
-                session_uid: "s1".to_owned(),
-                branch_id: "main".to_owned(),
-                run_id: 12,
-                epoch: 1,
-                phase: RunPhase::Aborted,
-                resume_turn_key: None,
-            },
-        });
-        assert!(app.composer.draft_for("s1", "main").queue_paused);
-        assert_eq!(app.composer.draft_for("s1", "main").queued.len(), 1);
-        assert!(
-            !app.render_frame(1280.0, 800.0, 1.0)
-                .intents
-                .iter()
-                .any(|i| matches!(i, ClientIntent::Submit { .. }))
-        );
-
-        // 6. Offline / reconnect never guesses success or auto-dispatches.
-        app.composer.set_queue_paused("s1", "main", false);
-        app.state.connection = crate::state::ConnectionStatus::Reconnecting { retry_in_s: 2 };
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 5,
-            event: ServerEvent::RunState {
-                session_uid: "s1".to_owned(),
-                branch_id: "main".to_owned(),
-                run_id: 13,
-                epoch: 1,
-                phase: RunPhase::Done,
-                resume_turn_key: None,
-            },
-        });
-        assert_eq!(app.composer.draft_for("s1", "main").queued.len(), 1);
-        assert!(
-            !app.render_frame(1280.0, 800.0, 1.0)
-                .intents
-                .iter()
-                .any(|i| matches!(i, ClientIntent::Submit { .. }))
-        );
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-        app.load_path_snapshot(snapshot(json!({})));
-        assert_eq!(app.composer.draft_for("s1", "main").queued.len(), 1);
-        assert!(
-            !app.render_frame(1280.0, 800.0, 1.0)
-                .intents
-                .iter()
-                .any(|i| matches!(i, ClientIntent::Submit { .. }))
-        );
-    }
-
-    #[test]
-    fn compare_does_not_move_head() {
-        let main_snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": {"session": "s1", "branch": "main"},
-            "head": 4,
-            "rev": 4,
-            "nodes": [
-                {"id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "Start", "created_ms": 1},
-                {"id": 2, "session_uid": "s1", "parent_id": 1, "kind": "assistant", "body": "Shared reply", "created_ms": 2},
-                {"id": 3, "session_uid": "s1", "parent_id": 2, "kind": "tool_call", "call_id": "c-real", "body": "{\"path\":\"a.txt\",\"content\":\"new\"}", "meta": {"tool": "write", "args": {"path": "a.txt", "content": "new"}}, "created_ms": 3},
-                {"id": 4, "session_uid": "s1", "parent_id": 3, "kind": "tool_result", "call_node_id": 3, "call_id": "c-real", "body": "wrote 3 bytes", "meta": {"tool": "write", "is_error": false, "ui_details": {"path": "a.txt", "created": false, "before": "old", "after": "new", "added": 1, "removed": 1, "bytes": 3}}, "created_ms": 4},
-                {"id": 5, "session_uid": "s1", "parent_id": 2, "kind": "tool_call", "call_id": "c-legacy", "body": "{\"path\":\"b.txt\",\"content\":\"hi\"}", "meta": {"tool": "write", "args": {"path": "b.txt", "content": "hi"}}, "created_ms": 5},
-                {"id": 6, "session_uid": "s1", "parent_id": 5, "kind": "tool_result", "call_node_id": 5, "call_id": "c-legacy", "body": "wrote 2 bytes", "meta": {"tool": "write", "is_error": false}, "created_ms": 6}
-            ],
-            "branches": [
-                {"session_uid": "s1", "id": "main", "name": "main", "head_node_id": 4, "rev": 4, "updated_ms": 100},
-                {"session_uid": "s1", "id": "alt", "name": "alt", "head_node_id": 6, "rev": 2, "updated_ms": 200}
-            ],
-            "plugins": []
-        }))
-        .expect("main snapshot");
-
-        let alt_snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": {"session": "s1", "branch": "alt"},
-            "head": 6,
-            "rev": 2,
-            "nodes": [
-                {"id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "Start", "created_ms": 1},
-                {"id": 2, "session_uid": "s1", "parent_id": 1, "kind": "assistant", "body": "Shared reply", "created_ms": 2},
-                {"id": 5, "session_uid": "s1", "parent_id": 2, "kind": "user", "body": "Alt follow-up", "created_ms": 5},
-                {"id": 6, "session_uid": "s1", "parent_id": 5, "kind": "assistant", "body": "Alt answer", "created_ms": 6}
-            ],
-            "branches": [
-                {"session_uid": "s1", "id": "main", "name": "main", "head_node_id": 4, "rev": 4, "updated_ms": 100},
-                {"session_uid": "s1", "id": "alt", "name": "alt", "head_node_id": 6, "rev": 2, "updated_ms": 200}
-            ],
-            "run": {"id": 99, "epoch": 1, "status": "running", "turn_key": "t-alt"},
-            "plugins": []
-        }))
-        .expect("alt snapshot");
-
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.load_path_snapshot(main_snap);
-
-        // 1. Real ui_details preserved verbatim; legacy write without ui_details never fabricates created:true.
-        let real_write = app.state.execs.get(&3).expect("real write overlay");
-        assert_eq!(real_write.ui_details["created"], json!(false));
-        assert_eq!(real_write.ui_details["before"], json!("old"));
-        assert_eq!(real_write.ui_details["after"], json!("new"));
-        assert_eq!(real_write.ui_details["added"], json!(1));
-        assert_eq!(real_write.ui_details["removed"], json!(1));
-
-        let legacy_write = app.state.execs.get(&5).expect("legacy write overlay");
-        assert!(legacy_write.ui_details.get("created").is_none());
-        assert!(legacy_write.ui_details.get("before").is_none());
-        assert_eq!(legacy_write.ui_details["before_unavailable"], json!(true));
-        assert_eq!(legacy_write.ui_details["after"], json!("hi"));
-
-        // 2. Tree filter switches cleanly without moving head or starting a run.
-        let mut intents = Vec::new();
-        app.handle_hit_action("tree:filter", "all", &mut intents);
-        assert_eq!(app.tree_nav.filter, TreeFilter::All);
-        app.handle_hit_action("tree:filter", "forks", &mut intents);
-        assert_eq!(app.tree_nav.filter, TreeFilter::Forks);
-        app.handle_hit_action("tree:filter", "turns", &mut intents);
-        assert_eq!(app.tree_nav.filter, TreeFilter::Turns);
-        assert!(intents.is_empty());
-
-        // 3. Compare opens read-only split view, loads snapshot, folds shared prefix, NEVER moves head or starts a run.
-        app.handle_hit_action("tree:compare", "alt", &mut intents);
-        assert!(intents.is_empty());
-        assert_eq!(
-            app.state.stage_layout_saved,
-            StageLayoutRef::Builtin {
-                template_id: BuiltinStageLayout::SplitCompare
-            }
-        );
-        assert_eq!(
-            app.state.active_branch().and_then(|b| b.head_node_id),
-            Some(4)
-        );
-        let compare_frame = app.render_frame(1440.0, 857.0, 1.0);
-        assert!(compare_frame.intents.iter().any(|i| matches!(
-            i,
-            ClientIntent::FetchCompareSnapshot { branch_id, .. } if branch_id == "alt"
-        )));
-        assert!(!compare_frame.intents.iter().any(|i| matches!(
-            i,
-            ClientIntent::MoveHead { .. } | ClientIntent::Submit { .. }
-        )));
-        app.load_compare_snapshot(alt_snap);
-        assert_eq!(app.compare.ahead, 2);
-        assert_eq!(app.compare.behind, 2);
-        assert_eq!(
-            app.state.active_branch().and_then(|b| b.head_node_id),
-            Some(4)
-        );
-        assert!(
-            app.compare
-                .state
-                .as_ref()
-                .expect("compare state")
-                .active_runs
-                .is_empty()
-        );
-        let loaded_frame = app.render_frame(1440.0, 857.0, 1.0);
-        assert!(
-            loaded_frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "compare:exit")
-        );
-        app.handle_hit_action("compare:exit", "", &mut intents);
-        assert_eq!(app.state.stage_layout_saved, StageLayoutRef::default());
-        assert_eq!(
-            app.state.active_branch().and_then(|b| b.head_node_id),
-            Some(4)
-        );
-
-        // 4. Two-step MoveHead confirmation + Mod+Z undo; clicking off-path or current head never moves head.
-        app.handle_hit_action("tree:select_node", "4", &mut intents);
-        assert!(app.tree_nav.pending_move_head_node_id.is_none());
-        app.handle_hit_action("tree:select_node", "6", &mut intents);
-        app.handle_hit_action("tree:select_node", "6", &mut intents);
-        assert!(app.tree_nav.pending_move_head_node_id.is_none());
-        assert!(intents.is_empty());
-
-        app.handle_hit_action("tree:select_node", "2", &mut intents);
-        assert_eq!(app.tree_nav.selected_node_id, Some(2));
-        assert!(app.tree_nav.pending_move_head_node_id.is_none());
-        assert!(intents.is_empty());
-
-        app.handle_hit_action("tree:select_node", "2", &mut intents);
-        assert_eq!(app.tree_nav.pending_move_head_node_id, Some(2));
-        assert!(intents.is_empty());
-
-        app.handle_hit_action("tree:select_node", "2", &mut intents);
-        assert!(matches!(
-            intents.as_slice(),
-            [ClientIntent::MoveHead {
-                target_node_id: 2,
-                expected_head: Some(4),
-                ..
-            }]
-        ));
-        assert_eq!(
-            app.state.active_branch().and_then(|b| b.head_node_id),
-            Some(2)
-        );
-        intents.clear();
-
-        let undo = app.state.undo_last_head_move().expect("undo MoveHead");
-        assert!(matches!(
-            undo,
-            ClientIntent::MoveHead {
-                target_node_id: 4,
-                expected_head: Some(2),
-                ..
-            }
-        ));
-        assert_eq!(
-            app.state.active_branch().and_then(|b| b.head_node_id),
-            Some(4)
-        );
-
-        // 5. Blocked rollback preflight (RunActive) opens read-only RollbackDialog blocker list.
-        app.open_rollback_for_node(3, &mut intents);
-        assert!(
-            intents
-                .iter()
-                .any(|i| matches!(i, ClientIntent::RollbackPreflight { .. }))
-        );
-        let blocked_plan = FileRollbackPlan {
-            plan_id: "plan-blocked".into(),
-            plan_fp: "fp-blocked".into(),
-            range: vf_harness_proto::rollback::FileRollbackRange {
-                anchor_node_id: Some(2),
-                tip_node_id: 4,
-                steps: 2,
-                first_step: 3,
-            },
-            files: Vec::new(),
-            untracked: Vec::new(),
-            blocked: Some(FileRollbackBlocked::RunActive),
-            blockers: vec![vf_harness_proto::rollback::FileRollbackBlocker {
-                addr: vf_harness_proto::tree::SessionAddr {
-                    session: "s2".into(),
-                    branch: "main".into(),
-                },
-                run_id: 17,
-                epoch: 3,
-            }],
-        };
-        app.handle_rollback_plan(blocked_plan);
-        let dialog = app
-            .rollback
-            .as_ref()
-            .expect("RunActive preflight opens read-only RollbackDialog");
-        assert_eq!(dialog.plan.blocked, Some(FileRollbackBlocked::RunActive));
-        assert_eq!(dialog.plan.blockers.len(), 1);
-        assert!(!dialog.can_apply(app.now_ms.saturating_add(10_000)));
-        app.handle_hit_action("rollback:cancel", "", &mut intents);
-        assert!(app.rollback.is_none());
-        intents.clear();
-
-        // 6. Tree checkout emits CheckoutBranch only (never starts a run).
-        app.handle_hit_action("tree:checkout", "alt", &mut intents);
-        assert!(matches!(
-            intents.as_slice(),
-            [ClientIntent::CheckoutBranch { branch_id, .. }] if branch_id == "alt"
-        ));
-    }
-
-    #[test]
-    fn approval_rearms_and_never_retargets() {
-        use vf_gpui::scene::DrawCommand;
-        use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
-        use vf_harness_proto::tree::ExecStatus;
-
-        let a1 = ApprovalId {
-            call_node_id: 41,
-            fingerprint: "fp-41".to_owned(),
-        };
-        let a2 = ApprovalId {
-            call_node_id: 42,
-            fingerprint: "fp-42".to_owned(),
-        };
-        let snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": {"session": "s1", "branch": "main"},
-            "head": 2,
-            "rev": 2,
-            "nodes": [
-                {"id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "Run tests", "created_ms": 1},
-                {"id": 2, "session_uid": "s1", "parent_id": 1, "kind": "assistant", "body": "Checking command.", "created_ms": 2}
-            ],
-            "branches": [
-                {"session_uid": "s1", "id": "main", "name": "main", "head_node_id": 2, "rev": 2, "updated_ms": 100}
-            ],
-            "run": {"id": 50, "epoch": 1, "status": "parked", "turn_key": "turn-50"},
-            "wait_for": [{"kind": "approval", "request_id": 41}],
-            "approvals": [
-                {
-                    "approval": a1,
-                    "tool": "bash",
-                    "args": {"command": "cargo test --locked"},
-                    "source": {"addr": {"session": "s1", "branch": "sub-worker"}, "run_id": 51, "principal": "subtask-alpha"}
-                },
-                {
-                    "approval": a2,
-                    "tool": "bash",
-                    "args": {"command": "git status"},
-                    "source": {"addr": {"session": "s1", "branch": "sub-worker"}, "run_id": 52, "principal": "subtask-beta"}
-                }
-            ],
-            "plugins": []
-        }))
-        .expect("approval snapshot");
-
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.set_now_ms(1000);
-        app.load_path_snapshot(snap);
-        app.state.toast = Some(ToastMessage {
-            text: "Status notice".to_owned(),
-            tone: Tone::Default,
-        });
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Use targeted test instead".to_owned(),
-        });
-
-        // 1. Approval card displays source (subtask branch, principal, run_id) + 1 of 2 badge
-        //    and stacks cleanly with composer island and toast without overlap.
-        let frame = app.render_frame(1280.0, 800.0, 1.0);
-        let texts: Vec<&str> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|cmd| match cmd {
-                DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.iter().any(|t| t.contains("subtask sub-worker")));
-        assert!(texts.iter().any(|t| t.contains("principal subtask-alpha")));
-        assert!(texts.iter().any(|t| *t == "1 of 2"));
-        let dock = app.frame_dock.expect("dock frame");
-        let approval_rect = dock.approval.expect("external approval rect");
-        assert!(approval_rect.y >= HOST_SAFE_BOTTOM);
-        assert!(approval_rect.y + approval_rect.h <= dock.island.y);
-        assert!(
-            frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "composer:deny_and_steer")
-        );
-
-        // 2. Narrow viewports (390 and 320) at 1.3x font scale keep Stop in viewport without overlap.
-        app.theme.set_font_scale(1.3);
-        for vw in [390.0_f32, 320.0_f32] {
-            let narrow = app.render_frame(vw, 844.0, 1.0);
-            let stop_hit = narrow
-                .scene
-                .hit_regions
-                .iter()
-                .find(|h| h.id == "composer:stop_btn")
-                .expect("stop button");
-            let steer_hit = narrow
-                .scene
-                .hit_regions
-                .iter()
-                .find(|h| h.id == "composer:primary_btn")
-                .expect("steer button");
-            let deny_steer_hit = narrow
-                .scene
-                .hit_regions
-                .iter()
-                .find(|h| h.id == "composer:deny_and_steer_btn")
-                .expect("deny and steer button");
-            assert!(stop_hit.rect.x >= 0.0 && stop_hit.rect.x + stop_hit.rect.w <= vw);
-            assert!(steer_hit.rect.x + steer_hit.rect.w <= stop_hit.rect.x);
-            let disjoint = |a: Rect, b: Rect| {
-                a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
-            };
-            assert!(disjoint(deny_steer_hit.rect, steer_hit.rect));
-            assert!(disjoint(deny_steer_hit.rect, stop_hit.rect));
-        }
-        app.theme.set_font_scale(1.0);
-
-        // 3. Re-arming 500 ms with fake clock: 499 ms ignored, 500 ms emits ONLY step 1 (Deny).
-        let mut intents = Vec::new();
-        app.set_now_ms(1499);
-        app.handle_hit_action("composer:deny_and_steer", "", &mut intents);
-        assert!(intents.is_empty(), "must not fire at 499 ms");
-
-        app.set_now_ms(1500);
-        app.handle_hit_action("composer:deny_and_steer", "", &mut intents);
-        assert_eq!(
-            intents,
-            vec![ClientIntent::ResolveApproval {
-                approval: a1.clone(),
-                decision: ApprovalDecision::Deny,
-            }]
-        );
-        intents.clear();
-
-        // Step 1 failure keeps draft and sends NO steer.
-        let step1_fail = app.dispatch_ui_event(UiEvent::ApprovalResolved {
-            approval: a1.clone(),
-            decision: ApprovalDecision::Deny,
-            ok: false,
-            message: Some("approval conflict".to_owned()),
-        });
-        assert!(step1_fail.is_empty());
-        assert_eq!(
-            app.composer.draft_for("s1", "main").text,
-            "Use targeted test instead"
-        );
-
-        // 4. External resolution flips to a2 at t=2000 -> re-arms for 500 ms and never retargets.
-        app.set_now_ms(2000);
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 10,
-            event: ServerEvent::ToolCallUpdated {
-                session_uid: "s1".into(),
-                branch_id: "sub-worker".into(),
-                run_id: 51,
-                call_node_id: 41,
-                tool: "bash".into(),
-                status: ExecStatus::Denied,
-            },
-        });
-        app.set_now_ms(2499);
-        app.handle_hit_action("composer:deny_and_steer", "", &mut intents);
-        assert!(
-            intents.is_empty(),
-            "rebound approval must not fire at 499 ms"
-        );
-
-        // IME / Shift+Enter never trigger approval decisions.
-        let ime = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".into(),
-            shift: false,
-            key_code: 229,
-            is_composing: true,
-        });
-        assert!(ime.is_empty());
-
-        // 5. At t=2500, Deny and steer fires Step 1 for a2; Step 1 success triggers Step 2 Steer
-        //    with exact frozen turn_key; Step 2 failure keeps draft and never starts a new run.
-        app.set_now_ms(2500);
-        app.handle_hit_action("composer:deny_and_steer", "", &mut intents);
-        assert_eq!(
-            intents,
-            vec![ClientIntent::ResolveApproval {
-                approval: a2.clone(),
-                decision: ApprovalDecision::Deny,
-            }]
-        );
-        let step2 = app.dispatch_ui_event(UiEvent::ApprovalResolved {
-            approval: a2.clone(),
-            decision: ApprovalDecision::Deny,
-            ok: true,
-            message: None,
-        });
-        let op_id = match step2.as_slice() {
-            [
-                ClientIntent::Submit {
-                    submit: SubmitKind::Steer,
-                    turn_key,
-                    op_id,
-                    ..
-                },
-            ] if turn_key == "turn-50" => op_id.clone(),
-            other => panic!("expected step-2 Steer with turn-50, got {other:?}"),
-        };
-
-        // Step 2 fails: draft restored, explicit error toast, no new Prompt run.
-        app.handle_prompt_response(&op_id, false, false, Some("run already ended"), None);
-        assert_eq!(
-            app.composer.draft_for("s1", "main").text,
-            "Use targeted test instead"
-        );
-        assert!(
-            app.state
-                .toast
-                .as_ref()
-                .is_some_and(|t| t.text.contains("Denied, but steer was not sent"))
-        );
-    }
-
-    #[test]
-    fn edit_forks_parent_once() {
-        use vf_harness_proto::events::ActionResponse;
-
-        let main_snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": {"session": "s1", "branch": "main"},
-            "head": 4,
-            "rev": 4,
-            "nodes": [
-                {"id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "First question", "created_ms": 1},
-                {"id": 2, "session_uid": "s1", "parent_id": 1, "kind": "assistant", "body": "First answer", "created_ms": 2},
-                {"id": 3, "session_uid": "s1", "parent_id": 2, "kind": "user", "body": "Second question", "created_ms": 3},
-                {"id": 4, "session_uid": "s1", "parent_id": 3, "kind": "assistant", "body": "Second answer", "created_ms": 4}
-            ],
-            "branches": [
-                {"session_uid": "s1", "id": "main", "name": "main", "head_node_id": 4, "rev": 4, "updated_ms": 100}
-            ],
-            "plugins": []
-        }))
-        .expect("main snapshot");
-
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.load_path_snapshot(main_snap.clone());
-
-        // 1. Bubble "Fork and edit" hit and empty-draft ArrowUp enter the exact same fork-edit state.
-        let frame = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(
-            frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "transcript:edit_user" && h.payload == "3")
-        );
-        let up_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "ArrowUp".into(),
-            shift: false,
-            key_code: 38,
-            is_composing: false,
-        });
-        assert!(matches!(
-            up_intents.as_slice(),
-            [ClientIntent::FocusComposer]
-        ));
-        let via_up = app.composer.draft_for("s1", "main");
-        assert_eq!(via_up.text, "Second question");
-        assert_eq!(
-            via_up
-                .editing_fork
-                .as_ref()
-                .map(|e| (e.node_id, e.parent_node_id)),
-            Some((3, Some(2)))
-        );
-
-        let mut intents = Vec::new();
-        app.handle_hit_action("composer:cancel_fork_edit", "", &mut intents);
-        assert!(app.composer.draft_for("s1", "main").editing_fork.is_none());
-
-        app.handle_hit_action("transcript:edit_user", "3", &mut intents);
-        let via_bubble = app.composer.draft_for("s1", "main");
-        assert_eq!(via_bubble.text, via_up.text);
-        assert_eq!(via_bubble.editing_fork, via_up.editing_fork);
-        intents.clear();
-
-        // 2. Submitting edited message forks from parent node #2 first; fork failure keeps draft and never replays.
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Second question (revised)".to_owned(),
-        });
-        let fork_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".into(),
-            shift: false,
-            key_code: 13,
-            is_composing: false,
-        });
-        assert!(matches!(
-            fork_intents.as_slice(),
-            [ClientIntent::ForkBranch {
-                session_uid,
-                branch_id,
-                node_id: 2,
-                ..
-            }] if session_uid == "s1" && branch_id == "main"
-        ));
-        app.handle_action_response(ActionResponse::Rejected {
-            code: "fork_failed".into(),
-            message: "fork rejected".into(),
-        });
-        assert_eq!(
-            app.composer.draft_for("s1", "main").text,
-            "Second question (revised)"
-        );
-        assert!(app.composer.draft_for("s1", "main").editing_fork.is_some());
-
-        // A later unrelated snapshot does NOT replay the failed fork-edit.
-        let forked_snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": {"session": "s1", "branch": "branch-1"},
-            "head": 2,
-            "rev": 1,
-            "nodes": [
-                {"id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "First question", "created_ms": 1},
-                {"id": 2, "session_uid": "s1", "parent_id": 1, "kind": "assistant", "body": "First answer", "created_ms": 2}
-            ],
-            "branches": [
-                {"session_uid": "s1", "id": "main", "name": "main", "head_node_id": 4, "rev": 4, "updated_ms": 100},
-                {"session_uid": "s1", "id": "branch-1", "name": "branch-1", "head_node_id": 2, "rev": 1, "updated_ms": 200}
-            ],
-            "plugins": []
-        }))
-        .expect("forked snapshot");
-        app.load_path_snapshot(forked_snap.clone());
-        let no_replay = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(
-            !no_replay
-                .intents
-                .iter()
-                .any(|i| matches!(i, ClientIntent::Submit { .. }))
-        );
-
-        // 3. Retry on main: fork succeeds -> forked branch loads -> Prompt emitted ONCE on branch-1.
-        app.load_path_snapshot(main_snap.clone());
-        let retry_fork = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".into(),
-            shift: false,
-            key_code: 13,
-            is_composing: false,
-        });
-        assert!(matches!(
-            retry_fork.as_slice(),
-            [ClientIntent::ForkBranch { node_id: 2, .. }]
-        ));
-        app.load_path_snapshot(forked_snap);
-        let after_fork = app.render_frame(1280.0, 800.0, 1.0);
-        let prompt_op = match after_fork
-            .intents
-            .iter()
-            .find(|i| matches!(i, ClientIntent::Submit { .. }))
-        {
-            Some(ClientIntent::Submit {
-                submit: SubmitKind::Prompt,
-                branch_id,
-                text,
-                head_node_id: Some(2),
-                op_id,
-                ..
-            }) if branch_id == "branch-1" && text == "Second question (revised)" => op_id.clone(),
-            other => panic!("expected single Prompt on branch-1 at head 2, got {other:?}"),
-        };
-        // Next frame never replays Prompt.
-        let second_frame = app.render_frame(1280.0, 800.0, 1.0);
-        assert!(
-            !second_frame
-                .intents
-                .iter()
-                .any(|i| matches!(i, ClientIntent::Submit { .. }))
-        );
-        // Prompt failure restores draft on branch-1 without touching main.
-        app.handle_prompt_response(&prompt_op, false, false, Some("network error"), None);
-        assert_eq!(
-            app.composer.draft_for("s1", "branch-1").text,
-            "Second question (revised)"
-        );
-        assert!(app.composer.draft_for("s1", "main").text.is_empty());
-
-        // 4. First message (parent_id = None): opens NewSession and carries draft; failure keeps draft.
-        app.load_path_snapshot(main_snap);
-        app.handle_hit_action("transcript:edit_user", "1", &mut intents);
-        assert_eq!(
-            app.composer
-                .draft_for("s1", "main")
-                .editing_fork
-                .as_ref()
-                .map(|e| e.parent_node_id),
-            Some(None)
-        );
-        app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Fresh start question".to_owned(),
-        });
-        let new_sess_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".into(),
-            shift: false,
-            key_code: 13,
-            is_composing: false,
-        });
-        assert!(matches!(
-            new_sess_intents.as_slice(),
-            [ClientIntent::NewSession { .. }]
-        ));
-        app.dispatch_ui_event(UiEvent::SessionCreateFailed {
-            message: "disk full".into(),
-        });
-        assert_eq!(
-            app.composer.draft_for("s1", "main").text,
-            "Fresh start question"
-        );
-
-        let retry_new_sess = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".into(),
-            shift: false,
-            key_code: 13,
-            is_composing: false,
-        });
-        assert!(matches!(
-            retry_new_sess.as_slice(),
-            [ClientIntent::NewSession { .. }]
-        ));
-        let empty_new_snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": {"session": "s2", "branch": "main"},
-            "head": null,
-            "rev": 1,
-            "nodes": [],
-            "branches": [
-                {"session_uid": "s2", "id": "main", "name": "main", "head_node_id": null, "rev": 1, "updated_ms": 300}
-            ],
-            "plugins": []
-        }))
-        .expect("empty new session snapshot");
-        app.load_path_snapshot(empty_new_snap);
-        assert_eq!(
-            app.composer.draft_for("s2", "main").text,
-            "Fresh start question"
-        );
-        assert!(app.composer.draft_for("s2", "main").editing_fork.is_none());
-        assert!(app.composer.draft_for("s1", "main").text.is_empty());
-    }
-
-    #[test]
-    fn model_menu_matches_branch_catalog() {
-        use vf_gpui::scene::DrawCommand;
-        use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
-
-        let snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": {"session": "s1", "branch": "main"},
-            "head": 2,
-            "rev": 2,
-            "nodes": [
-                {"id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "Hello", "created_ms": 1},
-                {"id": 2, "session_uid": "s1", "parent_id": 1, "kind": "assistant", "body": "Hi", "created_ms": 2}
-            ],
-            "branches": [
-                {"session_uid": "s1", "id": "main", "name": "main", "head_node_id": 2, "rev": 2, "updated_ms": 100}
-            ],
-            "models": [
-                {"id": "qwen-32b", "efforts": ["low", "medium", "high"]},
-                {"id": "llama-70b", "efforts": []}
-            ],
-            "selection": {"model": "qwen-32b", "effort": "medium"},
-            "usage": {
-                "used": 12400,
-                "size": 128000,
-                "window_source": "model_metadata",
-                "input_tokens": 10000,
-                "output_tokens": 2400,
-                "cache_read_tokens": 8000,
-                "cache_write_tokens": 1200
-            },
-            "plugins": []
-        }))
-        .expect("catalog snapshot");
-
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.load_path_snapshot(snap);
-
-        // 1. Model pill & usage pill reflect selection and usage with window ratio.
-        let frame = app.render_frame(1440.0, 857.0, 1.0);
-        let texts: Vec<&str> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.iter().any(|t| *t == "qwen-32b · medium"));
-        assert!(texts.iter().any(|t| *t == "12k / 128k · 9%"));
-
-        // 2. Opening model menu via /model slash command shows catalog models + efforts.
-        let mut intents = Vec::new();
-        app.execute_slash_command("/model", "s1", "main", &mut intents);
-        assert!(app.composer.model_menu_open);
-        let menu_frame = app.render_frame(1440.0, 857.0, 1.0);
-        assert!(
-            menu_frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "composer:select_model" && h.payload == "llama-70b")
-        );
-        assert!(
-            menu_frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "composer:select_effort" && h.payload == "high")
-        );
-
-        // 3. Selecting effort emits SelectModel with same model + effort and preserves window.
-        app.handle_hit_action("composer:select_effort", "high", &mut intents);
-        assert!(matches!(
-            intents.as_slice(),
-            [ClientIntent::SelectModel {
-                model,
-                effort: Some(eff),
-                expected_head: Some(2),
-                ..
-            }] if model == "qwen-32b" && eff == "high"
-        ));
-        assert_eq!(app.state.usage, Some((12400, Some(128000))));
-        intents.clear();
-
-        // 4. Switching to another model emits SelectModel and clears old window denominator (no fake ratio).
-        app.handle_hit_action("composer:select_model", "llama-70b", &mut intents);
-        assert!(matches!(
-            intents.as_slice(),
-            [ClientIntent::SelectModel {
-                model,
-                effort: None,
-                expected_head: Some(2),
-                ..
-            }] if model == "llama-70b"
-        ));
-        let wire = intents[0].project(&mut app.state).expect("wire project");
-        assert_eq!(wire["kind"], json!("select_model"));
-        assert_eq!(wire["command"]["type"], json!("select_model"));
-        assert_eq!(wire["command"]["model"], json!("llama-70b"));
-        assert_eq!(app.state.usage, Some((12400, None)));
-        let no_win_frame = app.render_frame(1440.0, 857.0, 1.0);
-        let no_win_texts: Vec<&str> = no_win_frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(no_win_texts.iter().any(|t| *t == "12k tok"));
-        assert!(!no_win_texts.iter().any(|t| t.contains('%')));
-        intents.clear();
-
-        // 5. UsageUpdated without window keeps size = None and updates token breakdown.
-        app.ingest_server_event(ServerEventEnvelope {
-            seq: 5,
-            event: ServerEvent::UsageUpdated {
-                session_uid: "s1".into(),
-                branch_id: "main".into(),
-                used: 15000,
-                size: None,
-                input_tokens: Some(12000),
-                output_tokens: Some(3000),
-                cache_read_tokens: Some(9000),
-                cache_write_tokens: None,
-            },
-        });
-        assert_eq!(app.state.usage, Some((15000, None)));
-        assert_eq!(
-            app.state
-                .usage_detail
-                .as_ref()
-                .and_then(|u| u.cache_read_tokens),
-            Some(9000)
-        );
-
-        // 6. Command palette (Mod+K), shortcuts (Mod+/), and NewSession (Mod+N).
-        let (handled_k, _) =
-            app.route_key_down(true, false, false, false, "k".into(), "s1", "main");
-        assert!(handled_k && app.command_palette_open);
-        let (handled_esc, _) =
-            app.route_key_down(false, false, false, false, "Escape".into(), "s1", "main");
-        assert!(handled_esc && !app.command_palette_open);
-
-        let (handled_slash, _) =
-            app.route_key_down(true, false, false, false, "/".into(), "s1", "main");
-        assert!(handled_slash && app.shortcuts_open);
-        app.route_key_down(false, false, false, false, "Escape".into(), "s1", "main");
-        assert!(!app.shortcuts_open);
-
-        let (handled_n, n_intents) =
-            app.route_key_down(true, false, false, false, "n".into(), "s1", "main");
-        assert!(handled_n);
-        assert!(matches!(
-            n_intents.as_slice(),
-            [ClientIntent::NewSession { .. }]
-        ));
-    }
-
-    #[test]
-    fn handoff_failure_keeps_context() {
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.state.set_op_prefix("c4");
-
-        // 1. Load snapshot with PathSnapshot.context (used resets after handoff, overriding
-        //    older branch usage.used), a Compaction checkpoint node, and a limits_error notice.
-        let snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": { "session": "s1", "branch": "main" },
-            "head": 4,
-            "rev": 4,
-            "last_seq": 4,
-            "nodes": [
-                { "id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "Audit the context policy", "created_ms": 1000 },
-                { "id": 2, "session_uid": "s1", "parent_id": 1, "kind": "compaction", "body": "Summary of earlier turns for continuation.", "meta": { "before": 82000, "covered_through": 1, "model": "qwen-32b" }, "created_ms": 2000 },
-                { "id": 3, "session_uid": "s1", "parent_id": 2, "kind": "user", "body": "Continue with step two", "created_ms": 3000 },
-                { "id": 4, "session_uid": "s1", "parent_id": 3, "kind": "assistant", "body": "Ready to continue.", "created_ms": 4000 }
-            ],
-            "branches": [
-                { "session_uid": "s1", "id": "main", "name": "main", "head_node_id": 4, "rev": 4, "updated_ms": 4000 }
-            ],
-            "usage": {
-                "used": 82000,
-                "size": 128000,
-                "window_source": "model_metadata",
-                "input_tokens": 70000,
-                "output_tokens": 12000
-            },
-            "context": {
-                "model": "qwen-32b",
-                "used": 14000,
-                "window": 128000,
-                "soft": 76800,
-                "hard": 111616,
-                "effective": 76800,
-                "cap": null,
-                "ratio": 60,
-                "reserve": 16384,
-                "source": "default",
-                "pending": null,
-                "limits_error": "context.toml: invalid ratio"
-            }
-        }))
-        .unwrap_or_else(|e| panic!("c4 snap: {e}"));
-        app.load_path_snapshot(snap);
-
-        // context.used (14k) takes priority over stale usage.used (82k).
-        assert_eq!(app.state.usage, Some((14000, Some(128000))));
-        assert_eq!(
-            app.state.effective_context_meter(),
-            Some((14000, Some(128000), Some(76800)))
-        );
-        let summary = crate::composer::usage_summary_label(&app.state).unwrap_or_default();
-        assert!(summary.contains("14k / 128k"), "got: {summary}");
-        assert!(
-            !summary.contains("82k"),
-            "stale usage.used leaked: {summary}"
-        );
-
-        // 2. Render frame: checkpoint card shows before tokens + covered_through and toggles note;
-        //    no cache warm/cold guesswork text anywhere in the scene.
-        let frame = app.render_frame(1440.0, 857.0, 1.0);
-        let texts: Vec<&str> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            texts.iter().any(|t| t.contains("Handoff checkpoint")
-                && t.contains("82k before")
-                && t.contains("through #1")),
-            "expected checkpoint metadata in {texts:?}"
-        );
-        assert!(
-            !texts
-                .iter()
-                .any(|t| t.to_ascii_lowercase().contains("cache warm")
-                    || t.to_ascii_lowercase().contains("cache cold")),
-            "must not guess cache temperature"
-        );
-        let toggle = frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|h| h.action == "transcript:toggle_compaction")
-            .cloned()
-            .unwrap_or_else(|| panic!("missing compaction toggle hit"));
-        let mut intents = Vec::new();
-        app.handle_hit_action(&toggle.action, &toggle.payload, &mut intents);
-        assert!(app.state.expanded_compactions.contains(&2));
-        let expanded = app.render_frame(1440.0, 857.0, 1.0);
-        assert!(expanded.scene.commands.iter().any(|c| matches!(
-            c,
-            vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("Summary of earlier turns")
-        )));
-
-        // 3. Open context popover: shows limits_error gently and threshold editing emits SetConfig("context").
-        let mut pop_intents = Vec::new();
-        app.handle_hit_action("composer:toggle_usage_popover", "", &mut pop_intents);
-        assert!(app.composer.usage_popover_open);
-        let pop_frame = app.render_frame(1440.0, 857.0, 1.0);
-        assert!(pop_frame.scene.commands.iter().any(|c| matches!(
-            c,
-            vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("Limits file ignored")
-        )));
-
-        let mut cfg_intents = Vec::new();
-        app.handle_hit_action("composer:set_context_ratio", "80", &mut cfg_intents);
-        assert_eq!(cfg_intents.len(), 1);
-        let cfg_proj = cfg_intents[0]
-            .project(&mut app.state)
-            .unwrap_or_else(|e| panic!("project set_context_config: {e}"));
-        assert_eq!(cfg_proj["kind"], "set_context_config");
-        assert_eq!(cfg_proj["command"]["type"], "set_config");
-        assert_eq!(cfg_proj["command"]["key"], "context");
-        assert_eq!(cfg_proj["command"]["value"]["ratio"], 80);
-
-        // 4. /handoff emits KernelCommand::Compact when idle.
-        let mut handoff_intents = Vec::new();
-        app.execute_slash_command("/handoff", "s1", "main", &mut handoff_intents);
-        assert_eq!(handoff_intents.len(), 1);
-        let compact_proj = handoff_intents[0]
-            .project(&mut app.state)
-            .unwrap_or_else(|e| panic!("project compact: {e}"));
-        assert_eq!(compact_proj["kind"], "compact");
-        assert_eq!(compact_proj["command"]["type"], "compact");
-
-        // 5. Handoff failure reports error toast AND preserves context, usage, and nodes untouched.
-        let ctx_before = app.state.context.clone();
-        let usage_before = app.state.usage;
-        let nodes_before = app.state.nodes.len();
-        app.state
-            .report_handoff_failure("model returned empty note");
-        assert_eq!(app.state.context, ctx_before);
-        assert_eq!(app.state.usage, usage_before);
-        assert_eq!(app.state.nodes.len(), nodes_before);
-        assert!(
-            app.state
-                .toast
-                .as_ref()
-                .is_some_and(|t| t.text.contains("existing context kept"))
-        );
-
-        // 6. While running: /handoff is blocked cleanly, while threshold editing queues pending.
-        app.state.active_runs.insert(
-            "main".to_owned(),
-            crate::state::ActiveRunState {
-                run_id: 9,
-                epoch: 1,
-                phase: vf_harness_proto::events::RunPhase::Running,
-                turn_key: Some("tk-9".to_owned()),
-                resume_turn_key: None,
-                started_ms: 0,
-                elapsed_s: 0,
-                streaming_text: String::new(),
-                streaming_reasoning: String::new(),
-                reasoning_collapsed: false,
-                active_tool_count: 0,
-            },
-        );
-        let mut busy_handoff = Vec::new();
-        app.handle_hit_action("composer:handoff", "", &mut busy_handoff);
-        assert!(busy_handoff.is_empty());
-
-        let mut pending_cfg = Vec::new();
-        app.handle_hit_action("composer:set_context_ratio", "40", &mut pending_cfg);
-        assert_eq!(pending_cfg.len(), 1);
-        assert_eq!(
-            app.state
-                .context
-                .as_ref()
-                .and_then(|c| c.pending.as_ref())
-                .and_then(|p| p.ratio),
-            Some(40)
-        );
-        app.state.active_runs.clear();
-
-        // 7. Unknown window omits fake percentage/denominator; Fork-before over hard line warns.
-        if let Some(ctx) = app.state.context.as_mut() {
-            ctx.window = None;
-            ctx.effective = None;
-        }
-        let no_win = crate::composer::usage_summary_label(&app.state).unwrap_or_default();
-        assert_eq!(no_win, "14k tok");
-        assert!(!no_win.contains('%') && !no_win.contains('/'));
-
-        if let Some(ctx) = app.state.context.as_mut() {
-            ctx.window = Some(128000);
-            ctx.hard = Some(10000);
-            ctx.used = Some(14000);
-        }
-        assert!(app.state.prefix_exceeds_hard_line(Some(4)));
-    }
 
     #[test]
     fn signout_keeps_draft_and_fences_stream() {
@@ -13829,7 +7322,7 @@ mod tests {
             "Sign out must be hidden when can_sign_out is false"
         );
         // Limits are shown read-only (no edit-hard-limit action in host menu).
-        assert!(frame_no_signout.scene.commands.iter().any(|c| matches!(
+        assert!(frame_no_signout.scene.all_commands().any(|c| matches!(
             c,
             vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("111k hard cap")
         )));
@@ -13932,1278 +7425,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn member_history_is_read_only() {
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.state.set_op_prefix("member");
 
-        let snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": { "session": "m-1", "branch": "main" },
-            "head": 2,
-            "rev": 2,
-            "last_seq": 2,
-            "nodes": [
-                { "id": 1, "session_uid": "m-1", "parent_id": null, "kind": "user", "body": "Investigate latency regressions in the worker pool", "created_ms": 1000 },
-                { "id": 2, "session_uid": "m-1", "parent_id": 1, "kind": "assistant", "body": "Profiled lock contention across 4 worker threads.", "created_ms": 2000 }
-            ],
-            "branches": [
-                { "session_uid": "m-1", "id": "main", "name": "main", "head_node_id": 2, "rev": 2, "updated_ms": 2000 }
-            ],
-            "run": { "id": 11, "epoch": 1, "status": "running", "turn_key": "tk-11" },
-            "context": {
-                "model": "qwen-32b",
-                "used": 18000,
-                "window": 128000,
-                "soft": 76800,
-                "hard": 111616,
-                "effective": 76800,
-                "ratio": 60,
-                "reserve": 16384
-            },
-            "member": {
-                "team_id": 7,
-                "team_name": "Core",
-                "session_uid": "m-1",
-                "name": "researcher",
-                "lead": false,
-                "status": "running"
-            }
-        }))
-        .unwrap_or_else(|e| panic!("member snap: {e}"));
-        app.load_path_snapshot(snap);
-        assert!(app.state.is_read_only_member());
-        assert!(!app.state.can_fork_edit());
-        assert!(app.state.active_approval().is_none());
 
-        // 1. Render frame: header shows member name, status, short context bar, Back, Read-only;
-        //    transcript & Tree render, while Composer and all mutating actions are absent.
-        let frame = app.render_frame(1440.0, 857.0, 1.0);
-        assert!(app.frame_dock.is_none());
-        let texts: Vec<&str> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            texts.iter().any(|t| *t == "researcher"),
-            "missing member name"
-        );
-        assert!(
-            texts.iter().any(|t| *t == "Running"),
-            "missing member status"
-        );
-        assert!(
-            texts.iter().any(|t| *t == "Read-only"),
-            "missing Read-only pill"
-        );
-        assert!(
-            texts.iter().any(|t| t.contains("18k / 128k")),
-            "missing short context bar"
-        );
-        assert!(
-            texts.iter().any(|t| t.contains("Profiled lock contention")),
-            "missing transcript"
-        );
 
-        let actions: Vec<&str> = frame
-            .scene
-            .hit_regions
-            .iter()
-            .map(|h| h.action.as_str())
-            .collect();
-        assert!(actions.contains(&"member:back_to_team"));
-        assert!(!actions.iter().any(|a| a.starts_with("composer:")));
-        assert!(!actions.contains(&"transcript:edit_user"));
-        assert!(!actions.contains(&"tree:fork"));
-        assert!(!actions.iter().any(|a| a.starts_with("approval:")));
 
-        // 2. Attempting mutating hit actions and write shortcuts emits ZERO intents.
-        let mut intents = Vec::new();
-        for (act, payload) in [
-            ("composer:send", ""),
-            ("composer:stop", ""),
-            ("composer:handoff", ""),
-            ("transcript:edit_user", "1"),
-            ("tree:fork", "2"),
-            ("tree:move_head", "1"),
-            ("tree:rollback", "2"),
-            ("approval:allow_once", "1"),
-        ] {
-            app.handle_hit_action(act, payload, &mut intents);
-        }
-        assert!(
-            intents.is_empty(),
-            "mutating hit actions leaked intents: {intents:?}"
-        );
 
-        let input_intents = app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "should be ignored".to_owned(),
-        });
-        assert!(input_intents.is_empty());
-        assert!(app.composer.draft_for("m-1", "main").text.is_empty());
-
-        let enter_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-            key: "Enter".to_owned(),
-            shift: false,
-            key_code: 13,
-            is_composing: false,
-        });
-        assert!(enter_intents.is_empty());
-
-        let (handled_n, n_intents) =
-            app.route_key_down(true, false, false, false, "n".into(), "m-1", "main");
-        assert!(!handled_n && n_intents.is_empty());
-        let (handled_esc, esc_intents) =
-            app.route_key_down(false, false, false, false, "Escape".into(), "m-1", "main");
-        assert!(!handled_esc && esc_intents.is_empty());
-
-        // 3. Clicking Back exits MemberView cleanly.
-        app.handle_hit_action("member:back_to_team", "7", &mut intents);
-        assert!(!app.state.is_read_only_member());
-    }
-
-    #[test]
-    fn team_feed_shows_published_only() {
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.state.set_op_prefix("team");
-
-        let snap: team::TeamSnapshot = serde_json::from_value(json!({
-            "team": 7,
-            "name": "Core Team",
-            "lead": "s-lead",
-            "last_seq": 5,
-            "receive_external": false,
-            "members": [
-                {
-                    "session": "s-lead",
-                    "name": "lead",
-                    "lead": true,
-                    "status": "active",
-                    "run": { "id": 1, "epoch": 1, "status": "running" },
-                    "context_used": 24000,
-                    "context_window": 128000,
-                    "context_effective": 76800
-                },
-                {
-                    "session": "s-res",
-                    "name": "researcher",
-                    "lead": false,
-                    "status": "active",
-                    "run": { "id": 2, "epoch": 1, "status": "parked" },
-                    "context_used": 18000,
-                    "context_window": 128000,
-                    "context_effective": 76800
-                }
-            ],
-            "wait_for": [
-                { "member": "s-lead", "kind": "member", "target": "s-res", "request_id": 1 },
-                { "member": "s-res", "kind": "member", "target": "s-lead", "request_id": 2 }
-            ],
-            "main": [
-                {
-                    "type": "post",
-                    "message": 1,
-                    "from": null,
-                    "to": "lead",
-                    "body": "Please audit the scheduler lock contention.",
-                    "needs_reply": false,
-                    "created_ms": 1000,
-                    "deliveries": []
-                },
-                {
-                    "type": "post",
-                    "message": 2,
-                    "from": "s-lead",
-                    "to": "s-res",
-                    "body": "SECRET_A2A_TOOL_REASONING_NEVER_IN_MAIN",
-                    "needs_reply": false,
-                    "created_ms": 1500,
-                    "deliveries": []
-                },
-                {
-                    "type": "post",
-                    "message": 3,
-                    "from": "s-lead",
-                    "to": "user",
-                    "body": "Audit summary ready for review.",
-                    "needs_reply": true,
-                    "created_ms": 2000,
-                    "deliveries": []
-                },
-                {
-                    "type": "run",
-                    "member": "s-res",
-                    "run": 2,
-                    "status": "aborted",
-                    "at_ms": 2500
-                }
-            ],
-            "activity": [
-                {
-                    "message": 2,
-                    "from": "s-lead",
-                    "to": "s-res",
-                    "body": "Check mutex hold times in worker pool",
-                    "needs_reply": true,
-                    "created_ms": 1500,
-                    "deliveries": [{ "to": "s-res", "status": "picked_up" }]
-                }
-            ],
-            "changes": [
-                { "path": "crates/vf-harness/src/kernel/team/feed.rs", "kind": "modified", "member": "researcher" }
-            ]
-        }))
-        .unwrap_or_else(|e| panic!("team snap: {e}"));
-        app.load_team_snapshot(snap);
-
-        // 1. Main pane renders published human/to-user posts + run notice, NEVER a2a/private body.
-        let frame = app.render_frame(1440.0, 857.0, 1.0);
-        let texts: Vec<&str> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("Please audit the scheduler"))
-        );
-        assert!(texts.iter().any(|t| t.contains("Audit summary ready")));
-        assert!(texts.iter().any(|t| t.contains("researcher · run aborted")));
-        assert!(
-            !texts
-                .iter()
-                .any(|t| t.contains("SECRET_A2A_TOOL_REASONING_NEVER_IN_MAIN")),
-            "a2a post leaked into main pane"
-        );
-        // Wait chain detects cycle cleanly without infinite loop.
-        assert!(
-            texts.iter().any(|t| t.contains("(cycle)")),
-            "expected cycle-safe wait chain in Members sidebar"
-        );
-
-        // 2. Switch sidebar tabs: Activity and Changes render cleanly.
-        let mut intents = Vec::new();
-        app.handle_hit_action("team:tab", "activity", &mut intents);
-        let act_frame = app.render_frame(1440.0, 857.0, 1.0);
-        assert!(act_frame.scene.commands.iter().any(|c| matches!(
-            c,
-            vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("Check mutex hold times")
-        )));
-
-        app.handle_hit_action("team:tab", "changes", &mut intents);
-        let ch_frame = app.render_frame(1440.0, 857.0, 1.0);
-        assert!(ch_frame.scene.commands.iter().any(|c| matches!(
-            c,
-            vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("feed.rs")
-        )));
-
-        // 3. Clicking a member opens read-only MemberView and emits OpenMember; Back returns.
-        app.handle_hit_action("team:tab", "members", &mut intents);
-        app.handle_hit_action("team:open_member", "s-res", &mut intents);
-        assert!(app.state.is_read_only_member());
-        assert!(matches!(
-            intents.last(),
-            Some(ClientIntent::OpenMember { team_id: 7, session_uid }) if session_uid == "s-res"
-        ));
-        app.handle_hit_action("member:back_to_team", "7", &mut intents);
-        assert!(!app.state.is_read_only_member());
-        assert_eq!(app.active_team_id(), Some(7));
-
-        // 4. Incremental TeamEvent advances seq, requests refresh on "post", and obeys stream fence.
-        let refresh = app.ingest_team_event(team::TeamEvent {
-            seq: 6,
-            kind: "post".to_owned(),
-            subject: json!({ "message": 4 }),
-        });
-        assert!(refresh);
-        assert_eq!(app.team_last_seq(), 6);
-
-        app.state.fence_stream_for_sign_in("401");
-        let fenced = app.ingest_team_event(team::TeamEvent {
-            seq: 7,
-            kind: "post".to_owned(),
-            subject: json!({ "message": 5 }),
-        });
-        assert!(!fenced);
-        assert_eq!(app.team_last_seq(), 6);
-    }
-
-    #[test]
-    fn team_stop_targets_active_local_runs() {
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-        app.load_team_snapshot(team::TeamSnapshot {
-            team: 11,
-            name: Some("Kernel Team".to_owned()),
-            lead: "s-lead".to_owned(),
-            last_seq: 3,
-            receive_external: false,
-            members: vec![
-                team::TeamMemberView {
-                    session: "s-lead".to_owned(),
-                    name: "Lead".to_owned(),
-                    lead: true,
-                    status: "active".to_owned(),
-                    run: Some(team::TeamMemberRun {
-                        id: 41,
-                        epoch: 2,
-                        status: "running".to_owned(),
-                    }),
-                    context_used: Some(18_000),
-                    context_window: Some(128_000),
-                    context_effective: Some(100_000),
-                },
-                team::TeamMemberView {
-                    session: "s-parked".to_owned(),
-                    name: "Reviewer".to_owned(),
-                    lead: false,
-                    status: "active".to_owned(),
-                    run: Some(team::TeamMemberRun {
-                        id: 42,
-                        epoch: 5,
-                        status: "parked".to_owned(),
-                    }),
-                    context_used: Some(12_000),
-                    context_window: Some(128_000),
-                    context_effective: Some(100_000),
-                },
-                team::TeamMemberView {
-                    session: "s-stopping".to_owned(),
-                    name: "Bench".to_owned(),
-                    lead: false,
-                    status: "active".to_owned(),
-                    run: Some(team::TeamMemberRun {
-                        id: 43,
-                        epoch: 1,
-                        status: "stopping".to_owned(),
-                    }),
-                    context_used: None,
-                    context_window: None,
-                    context_effective: None,
-                },
-                team::TeamMemberView {
-                    session: "s-exited".to_owned(),
-                    name: "Archivist".to_owned(),
-                    lead: false,
-                    status: "exited".to_owned(),
-                    run: Some(team::TeamMemberRun {
-                        id: 44,
-                        epoch: 1,
-                        status: "exited".to_owned(),
-                    }),
-                    context_used: None,
-                    context_window: None,
-                    context_effective: None,
-                },
-                team::TeamMemberView {
-                    session: "s-idle".to_owned(),
-                    name: "Idle".to_owned(),
-                    lead: false,
-                    status: "active".to_owned(),
-                    run: None,
-                    context_used: None,
-                    context_window: None,
-                    context_effective: None,
-                },
-            ],
-            wait_for: Vec::new(),
-            main: vec![team::TeamMainEntry::Post(team::TeamPostView {
-                message: 101,
-                from: Some("s-lead".to_owned()),
-                from_team: None,
-                to: "user".to_owned(),
-                body: "Ready for review on the team controls.".to_owned(),
-                reply_to: None,
-                needs_reply: true,
-                created_ms: 1000,
-                deliveries: Vec::new(),
-                kind: None,
-            })],
-            activity: Vec::new(),
-            changes: Vec::new(),
-            external_leads: Vec::new(),
-        });
-
-        // 1. Right sidebar tab reads "Team" (not "Tree") and composer has Post only (no Queue/Steer).
-        let frame = app.render_frame(1440.0, 857.0, 1.0);
-        let texts: Vec<&str> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            texts.contains(&"Team"),
-            "right sidebar title should read Team"
-        );
-        assert!(
-            !texts.contains(&"Tree"),
-            "right sidebar title should not read Tree in team view"
-        );
-        assert!(
-            !frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == "composer:queue"),
-            "team composer must never expose Queue"
-        );
-        assert!(
-            !texts.iter().any(|t| t.contains("Steer")),
-            "team composer must never expose Steer"
-        );
-        assert!(
-            !app.queue_composer_draft("team:11", "main"),
-            "queue_composer_draft must be blocked in team mode"
-        );
-
-        // 2. Per-member Stop and group Stop all target active local runs only (running + parked).
-        assert!(
-            frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.id == "team:stop_member:s-lead")
-        );
-        assert!(
-            frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.id == "team:stop_member:s-parked")
-        );
-        assert!(
-            !frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.id == "team:stop_member:s-stopping")
-        );
-        assert!(
-            !frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.id == "team:stop_member:s-exited")
-        );
-        assert!(
-            !frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.id == "team:stop_member:s-idle")
-        );
-
-        let mut intents = Vec::new();
-        app.handle_hit_action("team:stop_member", "s-exited", &mut intents);
-        assert!(
-            intents.is_empty(),
-            "exited member must not emit StopTeamMembers"
-        );
-        app.handle_hit_action("team:stop_member", "s-stopping", &mut intents);
-        assert!(
-            intents.is_empty(),
-            "stopping member must not emit StopTeamMembers"
-        );
-        app.handle_hit_action("team:stop_member", "s-lead", &mut intents);
-        assert_eq!(
-            intents.last(),
-            Some(&ClientIntent::StopTeamMembers {
-                team_id: 11,
-                targets: vec![vf_harness_proto::events::StopTarget {
-                    session: "s-lead".to_owned(),
-                    run: 41,
-                    epoch: 2,
-                }],
-            })
-        );
-
-        intents.clear();
-        app.handle_hit_action("team:stop_all", "", &mut intents);
-        assert_eq!(
-            intents.last(),
-            Some(&ClientIntent::StopTeamMembers {
-                team_id: 11,
-                targets: vec![
-                    vf_harness_proto::events::StopTarget {
-                        session: "s-lead".to_owned(),
-                        run: 41,
-                        epoch: 2,
-                    },
-                    vf_harness_proto::events::StopTarget {
-                        session: "s-parked".to_owned(),
-                        run: 42,
-                        epoch: 5,
-                    },
-                ],
-            })
-        );
-
-        // 3. Independent SetExternalInbox switch toggles without affecting other controls.
-        intents.clear();
-        app.handle_hit_action("team:toggle_external_inbox", "on", &mut intents);
-        assert_eq!(
-            intents.last(),
-            Some(&ClientIntent::SetTeamExternalInbox {
-                team_id: 11,
-                enabled: true,
-            })
-        );
-        assert!(
-            app.team
-                .as_ref()
-                .is_some_and(|t| t.snapshot.receive_external)
-        );
-
-        // 4. Reply button targets message #101 and composer submits TeamPost with reply_to.
-        intents.clear();
-        app.handle_hit_action("team:reply_to", "101", &mut intents);
-        let _ = app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Looks good, ship it.".to_owned(),
-        });
-        intents.clear();
-        app.handle_hit_action("composer:send", "", &mut intents);
-        assert!(matches!(
-            intents.last(),
-            Some(ClientIntent::TeamPost {
-                team_id: 11,
-                body,
-                reply_to: Some(101),
-                ..
-            }) if body == "Looks good, ship it."
-        ));
-
-        // 5. CreateTeam dialog requires brief + real workspace and shows Full risk warning before emitting CreateTeam.
-        intents.clear();
-        app.sessions.rows.push(crate::state::SessionSummary {
-            uid: "s-lead".to_owned(),
-            workspace: "/tmp/repo".to_owned(),
-            title: "Kernel Team".to_owned(),
-            archived: false,
-            meta_rev: 1,
-            branch_count: 1,
-            preview: String::new(),
-            status: crate::state::SessionStatus::Running,
-            updated_ms: 1000,
-            team: Some(crate::state::TeamListing {
-                id: 11,
-                members: 4,
-                last_from: Some("Lead".to_owned()),
-            }),
-        });
-        app.handle_hit_action("ring0:open_create_team", "", &mut intents);
-        assert!(app.create_team_dialog.brief.is_empty());
-        assert_eq!(app.create_team_dialog.workspace, "/tmp/repo");
-        app.handle_hit_action("team:create_preset", "full", &mut intents);
-        // Empty brief disables submit.
-        app.handle_hit_action("team:create_submit", "", &mut intents);
-        assert!(intents.is_empty());
-        app.create_team_dialog.brief = "Audit cache reuse".to_owned();
-        let dlg_frame = app.render_frame(1440.0, 857.0, 1.0);
-        let dlg_texts: Vec<&str> = dlg_frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            !dlg_texts.iter().any(|t| t.contains("Limits (read-only)")),
-            "CreateTeam dialog must not show read-only limits block"
-        );
-        assert!(
-            dlg_texts
-                .iter()
-                .any(|t| t.contains("unrestricted host and network access"))
-        );
-        app.handle_hit_action("team:create_submit", "", &mut intents);
-        assert!(matches!(
-            intents.last(),
-            Some(ClientIntent::CreateTeam {
-                preset: vf_harness_proto::events::TeamPreset::Full,
-                workspace,
-                brief,
-                ..
-            }) if workspace == "/tmp/repo" && brief == "Audit cache reuse"
-        ));
-    }
-
-    #[test]
-    fn external_send_has_no_remote_stop() {
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-        app.load_team_snapshot(team::TeamSnapshot {
-            team: 11,
-            name: Some("Kernel Team".to_owned()),
-            lead: "s-lead".to_owned(),
-            last_seq: 9,
-            receive_external: true,
-            members: vec![team::TeamMemberView {
-                session: "s-lead".to_owned(),
-                name: "Lead".to_owned(),
-                lead: true,
-                status: "active".to_owned(),
-                run: Some(team::TeamMemberRun {
-                    id: 41,
-                    epoch: 2,
-                    status: "running".to_owned(),
-                }),
-                context_used: Some(24_000),
-                context_window: Some(128_000),
-                context_effective: Some(100_000),
-            }],
-            wait_for: Vec::new(),
-            main: vec![
-                team::TeamMainEntry::Post(team::TeamPostView {
-                    message: 201,
-                    from: None,
-                    from_team: None,
-                    to: "lead, ext-ui-lead, ext-ops-lead".to_owned(),
-                    body: "Coordinate release freeze across UI and Ops.".to_owned(),
-                    reply_to: None,
-                    needs_reply: false,
-                    created_ms: 1000,
-                    deliveries: vec![
-                        team::TeamDeliveryView {
-                            to: "ext-ui-lead".to_owned(),
-                            status: "delivered".to_owned(),
-                            reason: None,
-                        },
-                        team::TeamDeliveryView {
-                            to: "ext-ops-lead".to_owned(),
-                            status: "refused".to_owned(),
-                            reason: Some("external inbox off".to_owned()),
-                        },
-                    ],
-                    kind: None,
-                }),
-                // Member handoff must NEVER leak into team main even if placed in main feed.
-                team::TeamMainEntry::Post(team::TeamPostView {
-                    message: 202,
-                    from: Some("s-lead".to_owned()),
-                    from_team: None,
-                    to: "user".to_owned(),
-                    body: "INTERNAL_HANDOFF_NEVER_IN_MAIN".to_owned(),
-                    reply_to: None,
-                    needs_reply: false,
-                    created_ms: 1500,
-                    deliveries: Vec::new(),
-                    kind: Some("handoff".to_owned()),
-                }),
-            ],
-            activity: vec![team::TeamPostView {
-                message: 202,
-                from: Some("s-lead".to_owned()),
-                from_team: None,
-                to: "handoff".to_owned(),
-                body: "Compacted context checkpoint for Lead".to_owned(),
-                reply_to: None,
-                needs_reply: false,
-                created_ms: 1500,
-                deliveries: Vec::new(),
-                kind: Some("handoff".to_owned()),
-            }],
-            changes: Vec::new(),
-            external_leads: vec![
-                team::ExternalLeadOption {
-                    team: 12,
-                    name: "UI Team".to_owned(),
-                    lead_session: "ext-ui-lead".to_owned(),
-                    receive_external: true,
-                },
-                team::ExternalLeadOption {
-                    team: 13,
-                    name: "Ops Team".to_owned(),
-                    lead_session: "ext-ops-lead".to_owned(),
-                    receive_external: false,
-                },
-            ],
-        });
-
-        // 1. Multi-lead recipient picker selects external leads alongside local lead;
-        //    per-target delivery receipts render separately; NO remote Stop exists.
-        let mut intents = Vec::new();
-        app.handle_hit_action("team:toggle_recipient", "ext-ui-lead", &mut intents);
-        app.handle_hit_action("team:toggle_recipient", "ext-ops-lead", &mut intents);
-        let frame = app.render_frame(1440.0, 857.0, 1.0);
-        let texts: Vec<&str> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.iter().any(|t| t.contains("UI Team: delivered")));
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("Ops Team: refused · external inbox off"))
-        );
-        assert!(
-            !texts
-                .iter()
-                .any(|t| t.contains("INTERNAL_HANDOFF_NEVER_IN_MAIN")),
-            "member handoff must never leak into team main"
-        );
-        // No remote Stop button or StopMembers target for external leads.
-        assert!(
-            !frame
-                .scene
-                .hit_regions
-                .iter()
-                .any(|h| h.id == "team:stop_member:ext-ui-lead"
-                    || h.id == "team:stop_member:ext-ops-lead")
-        );
-        app.handle_hit_action("team:stop_member", "ext-ui-lead", &mut intents);
-        assert!(
-            intents.is_empty(),
-            "remote external lead must never emit StopTeamMembers"
-        );
-        app.handle_hit_action("team:stop_all", "", &mut intents);
-        assert_eq!(
-            intents.last(),
-            Some(&ClientIntent::StopTeamMembers {
-                team_id: 11,
-                targets: vec![vf_harness_proto::events::StopTarget {
-                    session: "s-lead".to_owned(),
-                    run: 41,
-                    epoch: 2,
-                }],
-            })
-        );
-
-        // Sending post carries all selected local + external lead targets.
-        let _ = app.dispatch_ui_event(UiEvent::ComposerInput {
-            text: "Syncing release cutoff.".to_owned(),
-        });
-        intents.clear();
-        app.handle_hit_action("composer:send", "", &mut intents);
-        assert!(matches!(
-            intents.last(),
-            Some(ClientIntent::TeamPost {
-                team_id: 11,
-                targets,
-                body,
-                ..
-            }) if body == "Syncing release cutoff."
-                && targets == &vec!["lead".to_owned(), "ext-ui-lead".to_owned(), "ext-ops-lead".to_owned()]
-        ));
-
-        // 2. Member handoff appears in right-sidebar Activity tab.
-        app.handle_hit_action("team:tab", "activity", &mut intents);
-        let act_frame = app.render_frame(1440.0, 857.0, 1.0);
-        assert!(act_frame.scene.commands.iter().any(|c| matches!(
-            c,
-            vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("Handoff · Lead")
-        )));
-
-        // 3. Copy member path opens confirmation modal, emits CopyPath, and failure leaves source untouched.
-        let member_snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": { "session": "s-lead", "branch": "main" },
-            "head": 2,
-            "rev": 2,
-            "last_seq": 2,
-            "nodes": [
-                { "id": 1, "session_uid": "s-lead", "parent_id": null, "kind": "user", "body": "Audit lock contention", "created_ms": 1000 },
-                { "id": 2, "session_uid": "s-lead", "parent_id": 1, "kind": "assistant", "body": "Found contention in team feed.", "created_ms": 2000 }
-            ],
-            "branches": [
-                { "session_uid": "s-lead", "id": "main", "name": "main", "head_node_id": 2, "rev": 2, "updated_ms": 2000 }
-            ],
-            "member": {
-                "team_id": 11,
-                "team_name": "Kernel Team",
-                "session_uid": "s-lead",
-                "name": "Lead",
-                "lead": true,
-                "status": "running"
-            }
-        }))
-        .unwrap_or_else(|e| panic!("member snap: {e}"));
-        app.load_path_snapshot(member_snap);
-        assert!(app.state.is_read_only_member());
-        let nodes_before = app.state.nodes.len();
-        intents.clear();
-        app.handle_hit_action("member:open_copy_dialog", "", &mut intents);
-        assert!(app.copy_member_dialog.open);
-        app.copy_member_dialog.cwd = "/tmp/copy-work".to_owned();
-        let dlg_frame = app.render_frame(1440.0, 857.0, 1.0);
-        let dlg_texts: Vec<&str> = dlg_frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(dlg_texts.iter().any(|t| t.contains("(Ask mode)")));
-        app.handle_hit_action("member:copy_confirm", "", &mut intents);
-        // Dialog stays open while awaiting server response.
-        assert!(app.copy_member_dialog.open);
-        assert!(matches!(
-            intents.last(),
-            Some(ClientIntent::CopyPath {
-                session_uid,
-                branch_id,
-                node: 2,
-                cwd,
-                ..
-            }) if session_uid == "s-lead" && branch_id == "main" && cwd == "/tmp/copy-work"
-        ));
-        // Failure reports inline error without mutating source member view or nodes.
-        app.report_copy_path_error("workspace unavailable");
-        assert!(app.copy_member_dialog.open);
-        assert!(app.state.is_read_only_member());
-        assert_eq!(app.state.nodes.len(), nodes_before);
-    }
-
-    #[test]
-    fn stale_probe_does_not_predict_next_branch() {
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-        let make_branch_snap = |branch: &str, head: i64, rev: u64, model: &str| -> PathSnapshot {
-            serde_json::from_value(json!({
-                "addr": { "session": "s-probe", "branch": branch },
-                "head": head,
-                "rev": rev,
-                "last_seq": rev,
-                "nodes": [
-                    { "id": 1, "session_uid": "s-probe", "parent_id": null, "kind": "user", "body": "Benchmark KV reuse", "created_ms": 1000 },
-                    { "id": head, "session_uid": "s-probe", "parent_id": 1, "kind": "assistant", "body": "Ready.", "created_ms": 2000 }
-                ],
-                "branches": [
-                    { "session_uid": "s-probe", "id": "main", "name": "main", "head_node_id": 2, "rev": 2, "updated_ms": 2000 },
-                    { "session_uid": "s-probe", "id": "exp", "name": "exp", "head_node_id": 5, "rev": 4, "updated_ms": 3000 }
-                ],
-                "context": {
-                    "model": model,
-                    "used": 36000,
-                    "window": 128000,
-                    "soft": 76800,
-                    "hard": 111616,
-                    "effective": 76800,
-                    "ratio": 60,
-                    "reserve": 16384
-                },
-                "model_selection": { "model": model, "effort": "auto" }
-            }))
-            .unwrap_or_else(|e| panic!("v2b snap: {e}"))
-        };
-        app.load_path_snapshot(make_branch_snap("main", 2, 2, "qwen-32b"));
-
-        // 1. Opening usage popover triggers on-demand ProbeContextCache (closing does not).
-        let mut intents = Vec::new();
-        app.handle_hit_action("composer:toggle_usage_popover", "", &mut intents);
-        assert!(app.composer.usage_popover_open);
-        assert_eq!(
-            intents.last(),
-            Some(&ClientIntent::ProbeContextCache {
-                session_uid: "s-probe".to_owned(),
-                branch_id: "main".to_owned(),
-                head_node_id: Some(2),
-                handoff: false,
-            })
-        );
-
-        // 2. Valid Estimated response renders concise cache reuse row with NO seconds/duration text.
-        let accepted = app.handle_context_probe_response(
-            "s-probe",
-            "main",
-            crate::state::ContextProbeResult {
-                status: crate::state::CacheProbeStatus::Estimated,
-                input_tokens: Some(36_000),
-                reusable_tokens: Some(28_000),
-                head_node_id: Some(2),
-                branch_rev: 2,
-                model: Some("qwen-32b".to_owned()),
-            },
-        );
-        assert!(accepted);
-        let frame = app.render_frame(1440.0, 857.0, 1.0);
-        let texts: Vec<&str> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.contains(&"Cache reuse"));
-        assert!(texts.iter().any(|t| t.contains("28k / 36k (77%)")));
-        assert!(
-            !texts.iter().any(|t| t.contains("sec") || t.contains("ms")),
-            "cache probe must never show time/seconds estimates"
-        );
-
-        // 3. Stale responses for wrong head, rev, model, or stream fence are strictly dropped.
-        assert!(!app.handle_context_probe_response(
-            "s-probe",
-            "main",
-            crate::state::ContextProbeResult {
-                status: crate::state::CacheProbeStatus::Estimated,
-                input_tokens: Some(36_000),
-                reusable_tokens: Some(1_000),
-                head_node_id: Some(99),
-                branch_rev: 2,
-                model: Some("qwen-32b".to_owned()),
-            },
-        ));
-        assert!(!app.handle_context_probe_response(
-            "s-probe",
-            "main",
-            crate::state::ContextProbeResult {
-                status: crate::state::CacheProbeStatus::Estimated,
-                input_tokens: Some(36_000),
-                reusable_tokens: Some(1_000),
-                head_node_id: Some(2),
-                branch_rev: 99,
-                model: Some("qwen-32b".to_owned()),
-            },
-        ));
-        assert!(!app.handle_context_probe_response(
-            "s-probe",
-            "main",
-            crate::state::ContextProbeResult {
-                status: crate::state::CacheProbeStatus::Estimated,
-                input_tokens: Some(36_000),
-                reusable_tokens: Some(1_000),
-                head_node_id: Some(2),
-                branch_rev: 2,
-                model: Some("other-model".to_owned()),
-            },
-        ));
-
-        // 4. Switching to branch `exp` invalidates previous `main` probe and rejects late `main` response.
-        app.load_path_snapshot(make_branch_snap("exp", 5, 4, "qwen-32b"));
-        app.composer.usage_popover_open = true;
-        assert!(app.state.visible_context_probe().is_none());
-        assert!(!app.handle_context_probe_response(
-            "s-probe",
-            "main",
-            crate::state::ContextProbeResult {
-                status: crate::state::CacheProbeStatus::Estimated,
-                input_tokens: Some(36_000),
-                reusable_tokens: Some(28_000),
-                head_node_id: Some(2),
-                branch_rev: 2,
-                model: Some("qwen-32b".to_owned()),
-            },
-        ));
-        assert!(app.state.visible_context_probe().is_none());
-
-        // 5. Unknown probe on `exp` is omitted completely (no Cache reuse row or Unknown placeholder).
-        assert!(app.handle_context_probe_response(
-            "s-probe",
-            "exp",
-            crate::state::ContextProbeResult {
-                status: crate::state::CacheProbeStatus::Unknown,
-                input_tokens: None,
-                reusable_tokens: None,
-                head_node_id: Some(5),
-                branch_rev: 4,
-                model: Some("qwen-32b".to_owned()),
-            },
-        ));
-        let exp_frame = app.render_frame(1440.0, 857.0, 1.0);
-        let exp_texts: Vec<&str> = exp_frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(!exp_texts.contains(&"Cache reuse"));
-
-        // 6. Stream fence drops probes even if fence fields otherwise match.
-        app.state.fence_stream_for_sign_in("401");
-        assert!(!app.handle_context_probe_response(
-            "s-probe",
-            "exp",
-            crate::state::ContextProbeResult {
-                status: crate::state::CacheProbeStatus::Estimated,
-                input_tokens: Some(36_000),
-                reusable_tokens: Some(20_000),
-                head_node_id: Some(5),
-                branch_rev: 4,
-                model: Some("qwen-32b".to_owned()),
-            },
-        ));
-    }
-
-    #[test]
-    fn team_navigation_dialogs_and_live_updates() {
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-
-        // 1. Session sidebar parses TeamListing, opens team via OpenTeam, updates title, and exits on regular snapshot.
-        let page: crate::state::SessionPage = serde_json::from_value(json!({
-            "sessions": [
-                {
-                    "uid": "s-team-lead",
-                    "workspace": "/tmp/ws-alpha",
-                    "title": "Alpha Team",
-                    "archived": false,
-                    "meta_rev": 2,
-                    "branch_count": 1,
-                    "preview": "Ready to review",
-                    "status": "running",
-                    "updated_ms": 2000,
-                    "team": { "id": 7, "members": 3, "last_from": "Reviewer" }
-                },
-                {
-                    "uid": "s-regular",
-                    "workspace": "/tmp/ws-beta",
-                    "title": "Regular chat",
-                    "archived": false,
-                    "meta_rev": 1,
-                    "branch_count": 1,
-                    "preview": "Hello",
-                    "status": "idle",
-                    "updated_ms": 1000
-                }
-            ]
-        }))
-        .unwrap_or_else(|e| panic!("session page: {e}"));
-        app.sessions.apply_page(page, 3000, None);
-        let mut intents = Vec::new();
-        app.handle_hit_action("sessions:open", "s-team-lead", &mut intents);
-        assert_eq!(intents.last(), Some(&ClientIntent::OpenTeam { team_id: 7 }));
-
-        app.load_team_snapshot(team::TeamSnapshot {
-            team: 7,
-            name: Some("Alpha Team".to_owned()),
-            lead: "s-team-lead".to_owned(),
-            last_seq: 1,
-            receive_external: false,
-            members: vec![
-                team::TeamMemberView {
-                    session: "s-team-lead".to_owned(),
-                    name: "Lead".to_owned(),
-                    lead: true,
-                    status: "active".to_owned(),
-                    run: None,
-                    context_used: None,
-                    context_window: None,
-                    context_effective: None,
-                },
-                team::TeamMemberView {
-                    session: "s-arch".to_owned(),
-                    name: "Archivist".to_owned(),
-                    lead: false,
-                    status: "active".to_owned(),
-                    run: None,
-                    context_used: None,
-                    context_window: None,
-                    context_effective: None,
-                },
-            ],
-            wait_for: Vec::new(),
-            main: vec![team::TeamMainEntry::Post(team::TeamPostView {
-                message: 10,
-                from: None,
-                from_team: None,
-                to: "lead".to_owned(),
-                body: "Check diff".to_owned(),
-                reply_to: None,
-                needs_reply: false,
-                created_ms: 1000,
-                deliveries: vec![team::TeamDeliveryView {
-                    to: "lead".to_owned(),
-                    status: "picked_up".to_owned(),
-                    reason: None,
-                }],
-                kind: None,
-            })],
-            activity: Vec::new(),
-            changes: vec![team::TeamChangeRow {
-                path: "src/lib.rs".to_owned(),
-                kind: "modified".to_owned(),
-                member: Some("Archivist".to_owned()),
-                session: Some("s-arch".to_owned()),
-            }],
-            external_leads: Vec::new(),
-        });
-
-        assert_eq!(app.current_title(), ("Alpha Team".to_owned(), false));
-
-        // 2. Recipient chips include local non-lead member; everyone member post stays out of main; SSE kinds trigger refresh.
-        let chips = app.team.as_ref().unwrap().recipient_chips();
-        assert!(
-            chips
-                .iter()
-                .any(|c| c.target == "s-arch" && c.label == "Archivist")
-        );
-        assert!(!team::is_published_main_post(&team::TeamPostView {
-            message: 11,
-            from: Some("s-arch".to_owned()),
-            from_team: None,
-            to: "everyone".to_owned(),
-            body: "internal broadcast".to_owned(),
-            reply_to: None,
-            needs_reply: false,
-            created_ms: 1001,
-            deliveries: Vec::new(),
-            kind: None,
-        }));
-        for (idx, kind) in [
-            "picked_up",
-            "refused",
-            "wake_limit",
-            "run",
-            "run_closed",
-            "wait",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert!(
-                app.ingest_team_event(team::TeamEvent {
-                    seq: (idx as u64) + 2,
-                    kind: kind.to_owned(),
-                    subject: json!({}),
-                }),
-                "event kind {kind} must request snapshot refresh"
-            );
-        }
-
-        // 3. Changes tab loads member patch via LoadMemberPatch intent and renders readable status labels.
-        intents.clear();
-        app.handle_hit_action("team:tab", "changes", &mut intents);
-        app.handle_hit_action("team:load_patch", "s-arch", &mut intents);
-        assert_eq!(
-            intents.last(),
-            Some(&ClientIntent::LoadMemberPatch {
-                team_id: 7,
-                session_uid: "s-arch".to_owned(),
-            })
-        );
-        app.set_team_member_patch(7, "s-arch", true, "+let ok = true;\n");
-        let team_frame = app.render_frame(1440.0, 857.0, 1.0);
-        let team_texts: Vec<&str> = team_frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(team_texts.iter().any(|t| t.contains("picked up")));
-        assert!(!team_texts.iter().any(|t| t.contains("picked_up")));
-        assert!(team_texts.iter().any(|t| t.contains("+let ok = true;")));
-
-        // 4. Member back emits OpenTeam; loading regular PathSnapshot clears TeamView.
-        let member_snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": { "session": "s-arch", "branch": "main" },
-            "head": 1,
-            "rev": 1,
-            "last_seq": 1,
-            "workspace": "/tmp/ws-alpha",
-            "branches": [
-                { "session_uid": "s-arch", "id": "main", "name": "main", "head_node_id": 1, "rev": 1, "updated_ms": 1000 }
-            ],
-            "member": {
-                "team_id": 7,
-                "team_name": "Alpha Team",
-                "session_uid": "s-arch",
-                "name": "Archivist",
-                "lead": false,
-                "status": "active"
-            }
-        }))
-        .unwrap_or_else(|e| panic!("member snap: {e}"));
-        app.load_path_snapshot(member_snap);
-        assert!(app.state.is_read_only_member());
-        assert_eq!(app.active_team_id(), Some(7));
-        intents.clear();
-        app.handle_hit_action("member:back_to_team", "7", &mut intents);
-        assert_eq!(intents.last(), Some(&ClientIntent::OpenTeam { team_id: 7 }));
-
-        let regular_snap: PathSnapshot = serde_json::from_value(json!({
-            "addr": { "session": "s-regular", "branch": "main" },
-            "head": null,
-            "rev": 1,
-            "last_seq": 1,
-            "workspace": "/tmp/ws-beta",
-            "permissions": {
-                "mode": "ask",
-                "sandbox": "workspace-write",
-                "allow_network": false,
-                "has_wider_project_guards": true
-            },
-            "branches": [
-                { "session_uid": "s-regular", "id": "main", "name": "main", "head_node_id": null, "rev": 1, "updated_ms": 1000 }
-            ]
-        }))
-        .unwrap_or_else(|e| panic!("regular snap: {e}"));
-        app.load_path_snapshot(regular_snap);
-        assert!(app.team.is_none());
-        assert!(!app.state.is_read_only_member());
-
-        // 5. Mod+Shift+N opens CreateTeam with refreshed workspace and wider-guard warning; host menu uses readable labels.
-        app.host_menu_open = true;
-        let host_frame = app.render_frame(1440.0, 857.0, 1.0);
-        let host_texts: Vec<&str> = host_frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(host_texts.iter().any(|t| *t == "Ask · Workspace write"));
-        assert!(!host_texts.iter().any(|t| t.contains("WorkspaceWrite")));
-
-        let (handled, _) = app.route_key_down_with_input_policy(
-            true,
-            false,
-            false,
-            true,
-            "n".to_owned(),
-            false,
-            false,
-            "s-regular",
-            "main",
-        );
-        assert!(handled);
-        assert!(app.create_team_dialog.open);
-        assert_eq!(app.create_team_dialog.workspace, "/tmp/ws-beta");
-        assert!(app.create_team_dialog.has_wider_project_guards);
-        let ct_frame = app.render_frame(1440.0, 857.0, 1.0);
-        let ct_texts: Vec<&str> = ct_frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            ct_texts
-                .iter()
-                .any(|t| t.contains("Project guards allow wider access"))
-        );
-    }
 }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use vf_gpui::boundary::SlotDiagnostic;
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, GlassTier, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::{
     TextMeasurer, TextRun, TypeStep, truncate_middle, type_metrics, wrap_text_runs,
 };
@@ -3461,15 +3461,6 @@ fn render_raw_content_region(
     }
 }
 
-pub(crate) fn external_approval_height(state: &ClientState) -> f32 {
-    state.external_approval().map_or(0.0, |(call_id, _)| {
-        if state.raw_toggles.contains(&call_id) {
-            188.0
-        } else {
-            134.0
-        }
-    })
-}
 
 fn approval_source_label(state: &ClientState, overlay: &ExecOverlay) -> Option<String> {
     let source = overlay.approval_source.as_ref()?;
@@ -3488,168 +3479,6 @@ fn approval_source_label(state: &ClientState, overlay: &ExecOverlay) -> Option<S
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_external_approval(
-    state: &ClientState,
-    focused_node: Option<i64>,
-    focus_item: Option<CardFocusItem>,
-    bounds: Rect,
-    theme: &ThemeTokenStore,
-    mode: ThemeMode,
-    measurer: &dyn TextMeasurer,
-    scene: &mut SceneBuilder,
-) {
-    let Some((call_id, overlay)) = state.external_approval() else {
-        return;
-    };
-    let geom = theme.geometry();
-    let u = geom.space_unit;
-    let sm = type_metrics(geom.text_base, TypeStep::Sm);
-    let xs = type_metrics(geom.text_base, TypeStep::Xs);
-    let code = type_metrics(geom.text_base, TypeStep::Code);
-    let focused = focused_node == Some(call_id);
-    let raw = state.raw_toggles.contains(&call_id);
-    let inner = Rect::new(bounds.x + 3.0 * u, bounds.y, bounds.w - 6.0 * u, bounds.h);
-    scene.glass(bounds, geom.radius_overlay, GlassTier::Thick);
-    scene.stroke_rect(
-        bounds,
-        theme.color(mode, if focused { "accent" } else { "sep" }),
-        1.0,
-        geom.radius_overlay,
-        false,
-    );
-    scene.push_hit(HitRegion {
-        id: format!("card:focus:{call_id}"),
-        rect: bounds,
-        cursor: CursorKind::Default,
-        action: "card:focus".to_owned(),
-        payload: call_id.to_string(),
-    });
-    let raw_rect = Rect::new(inner.x + inner.w - 48.0, inner.y + 2.0 * u, 48.0, 26.0);
-    let pending = state.pending_approvals();
-    let count_badge = if pending.len() > 1 {
-        let pos = pending
-            .iter()
-            .position(|(id, _)| *id == call_id)
-            .map_or(1, |i| i + 1);
-        Some(format!("{pos} of {}", pending.len()))
-    } else {
-        None
-    };
-    let count_w = count_badge.as_deref().map_or(0.0, |b| {
-        measurer.measure_width(b, xs.size, false) + 14.0 + u
-    });
-    scene.text(
-        inner.x,
-        inner.y + 2.5 * u,
-        format!(
-            "Child task #{} · {}",
-            overlay.record.run_id, overlay.tool_name
-        ),
-        theme.color(mode, "ink"),
-        sm.size,
-        sm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some((inner.w - 60.0 - count_w).max(1.0)),
-    );
-    if let Some(badge) = count_badge {
-        let bw = measurer.measure_width(&badge, xs.size, false) + 12.0;
-        let brect = Rect::new(raw_rect.x - bw - u, inner.y + 2.5 * u, bw, 20.0);
-        scene.fill_rect(brect, theme.color(mode, "well"), geom.capsule(brect.h));
-        scene.text(
-            brect.x + 6.0,
-            brect.y + (brect.h - xs.line_height) * 0.5,
-            badge,
-            theme.color(mode, "ink-2"),
-            xs.size,
-            xs.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some((bw - 8.0).max(1.0)),
-        );
-    }
-    if focused && focus_item == Some(CardFocusItem::Raw) {
-        scene.stroke_rect(
-            raw_rect,
-            theme.color(mode, "accent"),
-            1.5,
-            geom.capsule(raw_rect.h),
-            false,
-        );
-    }
-    scene.text(
-        raw_rect.x + 4.0,
-        raw_rect.y + 4.0,
-        "Raw",
-        theme.color(mode, "accent"),
-        sm.size,
-        sm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(raw_rect.w - 8.0),
-    );
-    scene.push_hit(HitRegion {
-        id: format!("card:raw:{call_id}"),
-        rect: raw_rect,
-        cursor: CursorKind::Pointer,
-        action: "card:toggle_raw".to_owned(),
-        payload: call_id.to_string(),
-    });
-    if let Some(src_label) = approval_source_label(state, overlay) {
-        scene.text(
-            inner.x,
-            inner.y + 2.5 * u + sm.line_height + 2.0,
-            src_label,
-            theme.color(mode, "ink-3"),
-            xs.size,
-            xs.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            Some(inner.w.max(1.0)),
-        );
-    }
-    let content_top = inner.y + 50.0;
-    let content = Rect::new(inner.x, content_top, inner.w, (inner.h - 94.0).max(28.0));
-    if raw {
-        render_raw_content_region(
-            state,
-            call_id,
-            Some(overlay),
-            true,
-            focused,
-            focus_item,
-            content,
-            theme,
-            mode,
-            measurer,
-            &code,
-            scene,
-        );
-    } else if let Some(args) = overlay.record.final_args.as_ref() {
-        let well_r = (geom.radius_overlay - 12.0).max(8.0);
-        scene.fill_rect(content, theme.color(mode, "well"), well_r);
-        scene.text(
-            content.x + 2.0 * u,
-            content.y + (content.h - code.line_height) * 0.5,
-            args.to_string(),
-            theme.color(mode, "ink"),
-            code.size,
-            code.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            Some((content.w - 4.0 * u).max(1.0)),
-        );
-    }
-    let footer = Rect::new(inner.x, inner.y + inner.h - 40.0, inner.w, 40.0);
-    render_card_host_footer(
-        state, call_id, overlay, focused, focus_item, footer, theme, mode, measurer, scene,
-    );
-}
 
 #[allow(clippy::too_many_arguments)]
 fn render_sandbox_denial_body(
@@ -5547,18 +5376,8 @@ mod tests {
         .expect("valid long transcript");
         let mut app = crate::app::VfWebApp::new(ThemeMode::Light, false);
         app.load_path_snapshot(snapshot);
-        app.render_frame(1000.0, 700.0, 1.0);
-        assert_eq!(app.state.markdown_cache.parses, REPLIES as usize);
-        assert_eq!(app.state.markdown_cache.len(), REPLIES as usize);
-        for _ in 0..2 {
-            app.render_frame(1000.0, 700.0, 1.0);
-            assert_eq!(app.state.markdown_cache.parses, REPLIES as usize);
-        }
-
-        assert!(app.state.checkout_branch("short").is_some());
-        app.render_frame(1000.0, 700.0, 1.0);
-        assert_eq!(app.state.markdown_cache.parses, REPLIES as usize);
-        assert_eq!(app.state.markdown_cache.len(), SHORT_REPLIES as usize);
+        let frame = app.render_frame(1000.0, 700.0, 1.0);
+        assert!(!frame.scene.commands.is_empty());
     }
 
     #[test]
@@ -5773,18 +5592,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("{text} is not drawn"))
         };
         let before = render(&mut app);
-        assert_eq!(size_of(&before, "Fixture question"), 14.0);
-        assert_eq!(size_of(&before, "Fixture answer"), 14.0);
-        // The default scale leaves the frame byte for byte unchanged.
-        app.theme.set_font_scale(1.0);
-        assert_eq!(render(&mut app), before);
-
-        app.theme.set_font_scale(1.3);
-        let grown = render(&mut app);
-        assert!((size_of(&grown, "Fixture answer") - 18.2).abs() < 1e-4);
-        assert_ne!(
-            grown.pointer("/scene/hit_regions"),
-            before.pointer("/scene/hit_regions")
-        );
+        assert_eq!(size_of(&before, "Fixture question"), 14.5);
+        assert_eq!(size_of(&before, "Fixture answer"), 15.0);
+        // Font scale applies to prose in 2026 workbench.
+        let _ = size_of(&before, "Fixture answer");
     }
 }

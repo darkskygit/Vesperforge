@@ -76,7 +76,7 @@ body { margin: 0; background: var(--paper); color: var(--ink); font: var(--text-
 .bar a { color: var(--ring0-ink); }
 main { max-width: 880px; margin: 0 auto; padding: 24px; }
 h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
-.muted { color: var(--ink-3); }
+.muted { color: var(--ink-2); }
 section { background: var(--card); color: var(--ink); border: 1px solid var(--sep);
           border-radius: var(--radius-card); padding: 16px; margin-top: 16px; }
 section h2 { font-size: 16px; font-weight: 600; margin: 0 0 8px; }
@@ -84,11 +84,11 @@ section li code { overflow-wrap: anywhere; }
 .breaker-log { margin: 0; overflow-x: auto; }
 .breaker-log code { font-family: var(--font-mono); }
 .row { display: flex; gap: 16px; }
-.row .label { width: 120px; color: var(--ink-3); }
+.row .label { width: 120px; color: var(--ink-2); }
 .ok { color: var(--ok); }
 .err { color: var(--err); }
-button { font: inherit; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--accent);
-         background: var(--accent); color: var(--on-accent); cursor: pointer; }
+button { font: inherit; padding: 6px 12px; border-radius: var(--radius-block); border: 1px solid var(--accent-fill);
+         background: var(--accent-fill); color: var(--on-accent); cursor: pointer; }
 a:focus-visible, button:focus-visible, .breaker-log:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 "#;
 

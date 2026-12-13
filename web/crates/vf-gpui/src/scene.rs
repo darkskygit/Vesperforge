@@ -58,6 +58,14 @@ pub enum IconId {
     Globe,
     Box,
     Pause,
+    Diff,
+    Retry,
+    Team,
+    Chat,
+    Star,
+    Agent,
+    External,
+    Maximize,
 }
 
 /// Standard icon line width in grid units.
@@ -215,6 +223,48 @@ impl HostGeometry {
     }
 }
 
+/// Canvas a draw command lands on. The host stacks one canvas per layer, so overlay content can
+/// change without repainting the content below it, and glass samples the finished content.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerId {
+    #[default]
+    Content,
+    Overlay,
+}
+
+impl LayerId {
+    const fn index(self) -> usize {
+        match self {
+            Self::Content => 0,
+            Self::Overlay => 1,
+        }
+    }
+}
+
+/// Horizontal anchor of a text command at its `x`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    fn is_left(&self) -> bool {
+        *self == Self::Left
+    }
+}
+
+/// One color stop of a linear gradient. `offset` runs from 0 at the start point to 1 at the end.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GradientStop {
+    pub offset: f32,
+    pub color: String,
+}
+
 /// Low-level retained draw command executed by the browser Canvas/WebGL2 backend.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -250,6 +300,8 @@ pub enum DrawCommand {
         weight: u16,
         italic: bool,
         max_width: Option<f32>,
+        #[serde(default, skip_serializing_if = "TextAlign::is_left")]
+        align: TextAlign,
     },
     /// Styled text positioned on its line's alphabetic baseline.
     TextRun {
@@ -311,6 +363,44 @@ pub enum DrawCommand {
         color: String,
         stroke: Option<f32>,
     },
+    /// Rounded rectangle filled with a linear gradient from `(x0, y0)` to `(x1, y1)` in CSS
+    /// pixels. Fade masks, the code edge fade and progress tracks use it.
+    LinearGradient {
+        rect: Rect,
+        radius: f32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stops: Vec<GradientStop>,
+    },
+    /// Stroked circular arc with round caps. Angles are in degrees, 0 points right and positive
+    /// sweeps run clockwise on screen.
+    Arc {
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_deg: f32,
+        sweep_deg: f32,
+        color: String,
+        width: f32,
+    },
+    /// Open polyline with round caps and joins, such as a sparkline.
+    Polyline {
+        points: Vec<[f32; 2]>,
+        color: String,
+        width: f32,
+    },
+    /// Status dot: a ring whose left part is filled by `fill` in `[0, 1]`. 0 is hollow, 0.5 is
+    /// half filled and 1 is solid.
+    Dot {
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        color: String,
+        fill: f32,
+        width: f32,
+    },
     /// Built-in icon scaled from its 16 px grid to the largest square centered in `rect`.
     /// `stroke` is the line width in grid units.
     Icon {
@@ -340,20 +430,39 @@ pub struct SceneFrame {
     pub width: f32,
     pub height: f32,
     pub dpr: f32,
+    /// Commands for the content canvas.
     pub commands: Vec<DrawCommand>,
+    /// Commands for the overlay canvas, painted above the content canvas.
+    pub overlay: Vec<DrawCommand>,
     pub hit_regions: Vec<HitRegion>,
     pub dom_anchors: Vec<DomAnchor>,
     pub cursor: CursorKind,
     pub host: HostGeometry,
 }
 
+impl SceneFrame {
+    /// Every command in paint order: the content canvas, then the overlay canvas.
+    pub fn all_commands(&self) -> impl Iterator<Item = &DrawCommand> {
+        self.commands.iter().chain(&self.overlay)
+    }
+}
+
+/// A clip or layer that is open on the active canvas.
+#[derive(Clone, Debug)]
+enum Scope {
+    /// `active` is the clip intersected with its parents, `rect` the rectangle as drawn.
+    Clip { active: Rect, rect: Rect },
+    Layer(DrawCommand),
+}
+
 /// Snapshot of `SceneBuilder` buffers for transactional slot rollback.
 #[derive(Clone, Debug)]
 pub struct SceneCheckpoint {
-    commands_len: usize,
+    queue_lens: [usize; 2],
     hit_regions_len: usize,
     dom_anchors_len: usize,
-    clip_stack: Vec<Rect>,
+    layer: LayerId,
+    scopes: Vec<Scope>,
     cursor: CursorKind,
 }
 
@@ -365,10 +474,12 @@ pub struct SceneBuilder {
     dpr: f32,
     host: HostGeometry,
     under_dock: bool,
-    commands: Vec<DrawCommand>,
+    layer: LayerId,
+    queues: [Vec<DrawCommand>; 2],
     hit_regions: Vec<HitRegion>,
     dom_anchors: Vec<DomAnchor>,
-    clip_stack: Vec<Rect>,
+    /// Clips and layers open on the active canvas. Only the active canvas has open scopes.
+    scopes: Vec<Scope>,
     cursor: CursorKind,
     interaction: BTreeMap<String, ControlMotion>,
     overlays: BTreeMap<String, f32>,
@@ -391,10 +502,11 @@ impl SceneBuilder {
             },
             host: HostGeometry::default(),
             under_dock: false,
-            commands: Vec::new(),
+            layer: LayerId::Content,
+            queues: [Vec::new(), Vec::new()],
             hit_regions: Vec::new(),
             dom_anchors: Vec::new(),
-            clip_stack: Vec::new(),
+            scopes: Vec::new(),
             cursor: CursorKind::Default,
             interaction: BTreeMap::new(),
             overlays: BTreeMap::new(),
@@ -488,20 +600,70 @@ impl SceneBuilder {
         }
     }
 
+    fn emit(&mut self, command: DrawCommand) {
+        if let Some(queue) = self.queues.get_mut(self.layer.index()) {
+            queue.push(command);
+        }
+    }
+
+    /// Canvas that receives the commands drawn from now on.
+    pub fn layer(&self) -> LayerId {
+        self.layer
+    }
+
+    /// Moves drawing to `layer`. Open clips and layers move with it: they close on the canvas left
+    /// behind and reopen on `layer`, so pops stay balanced on each canvas.
+    pub fn set_layer(&mut self, layer: LayerId) {
+        if layer == self.layer {
+            return;
+        }
+        let scopes = std::mem::take(&mut self.scopes);
+        for scope in scopes.iter().rev() {
+            self.emit(match scope {
+                Scope::Clip { .. } => DrawCommand::PopClip,
+                Scope::Layer(_) => DrawCommand::PopLayer,
+            });
+        }
+        self.layer = layer;
+        for scope in &scopes {
+            self.emit(match scope {
+                Scope::Clip { rect, .. } => DrawCommand::PushClip { rect: *rect },
+                Scope::Layer(push) => push.clone(),
+            });
+        }
+        self.scopes = scopes;
+    }
+
+    fn active_clip(&self) -> Option<Rect> {
+        self.scopes.iter().rev().find_map(|scope| match scope {
+            Scope::Clip { active, .. } => Some(*active),
+            Scope::Layer(_) => None,
+        })
+    }
+
     /// Starts a transformed / translucent drawing layer. Pair with `pop_layer`.
     pub fn push_layer(&mut self, alpha: f32, scale: f32, origin: (f32, f32), offset: (f32, f32)) {
-        self.commands.push(DrawCommand::PushLayer {
+        let push = DrawCommand::PushLayer {
             alpha: alpha.clamp(0.0, 1.0),
             scale: scale.clamp(0.5, 2.0),
             origin_x: origin.0,
             origin_y: origin.1,
             offset_x: offset.0,
             offset_y: offset.1,
-        });
+        };
+        self.scopes.push(Scope::Layer(push.clone()));
+        self.emit(push);
     }
 
     pub fn pop_layer(&mut self) {
-        self.commands.push(DrawCommand::PopLayer);
+        if let Some(idx) = self
+            .scopes
+            .iter()
+            .rposition(|scope| matches!(scope, Scope::Layer(_)))
+        {
+            self.scopes.remove(idx);
+            self.emit(DrawCommand::PopLayer);
+        }
     }
 
     pub fn viewport_width(&self) -> f32 {
@@ -532,24 +694,31 @@ impl SceneBuilder {
     }
 
     pub fn clip_depth(&self) -> usize {
-        self.clip_stack.len()
+        self.scopes
+            .iter()
+            .filter(|scope| matches!(scope, Scope::Clip { .. }))
+            .count()
     }
 
     pub fn checkpoint(&self) -> SceneCheckpoint {
         SceneCheckpoint {
-            commands_len: self.commands.len(),
+            queue_lens: [self.queues[0].len(), self.queues[1].len()],
             hit_regions_len: self.hit_regions.len(),
             dom_anchors_len: self.dom_anchors.len(),
-            clip_stack: self.clip_stack.clone(),
+            layer: self.layer,
+            scopes: self.scopes.clone(),
             cursor: self.cursor,
         }
     }
 
     pub fn rollback(&mut self, cp: SceneCheckpoint) {
-        self.commands.truncate(cp.commands_len);
+        for (queue, len) in self.queues.iter_mut().zip(cp.queue_lens) {
+            queue.truncate(len);
+        }
         self.hit_regions.truncate(cp.hit_regions_len);
         self.dom_anchors.truncate(cp.dom_anchors_len);
-        self.clip_stack = cp.clip_stack;
+        self.layer = cp.layer;
+        self.scopes = cp.scopes;
         self.cursor = cp.cursor;
     }
 
@@ -557,7 +726,7 @@ impl SceneBuilder {
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
             return;
         }
-        self.commands.push(DrawCommand::FillRect {
+        self.emit(DrawCommand::FillRect {
             rect: rect.snap(self.dpr),
             color: color.to_css(),
             radius: radius.max(0.0),
@@ -568,7 +737,7 @@ impl SceneBuilder {
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 || width <= 0.0 {
             return;
         }
-        self.commands.push(DrawCommand::StrokeRect {
+        self.emit(DrawCommand::StrokeRect {
             rect: rect.snap(self.dpr),
             color: color.to_css(),
             width,
@@ -581,7 +750,7 @@ impl SceneBuilder {
         if color.a == 0 || width <= 0.0 {
             return;
         }
-        self.commands.push(DrawCommand::Line {
+        self.emit(DrawCommand::Line {
             x1,
             y1,
             x2,
@@ -608,7 +777,7 @@ impl SceneBuilder {
         if color.a == 0 {
             return;
         }
-        self.commands.push(DrawCommand::Text {
+        self.emit(DrawCommand::Text {
             x,
             y,
             text: text.into(),
@@ -619,6 +788,43 @@ impl SceneBuilder {
             weight: weight as u16,
             italic,
             max_width,
+            align: TextAlign::Left,
+        });
+    }
+
+    /// Draws one line of text inside `rect`: vertically centered on its cap height, placed by
+    /// `align` and ending in an ellipsis when it is wider than `rect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn label(
+        &mut self,
+        rect: Rect,
+        text: impl Into<String>,
+        color: Color,
+        size: f32,
+        mono: bool,
+        weight: FontWeight,
+        align: TextAlign,
+    ) {
+        if color.a == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let x = match align {
+            TextAlign::Left => rect.x,
+            TextAlign::Center => rect.x + rect.w * 0.5,
+            TextAlign::Right => rect.x + rect.w,
+        };
+        self.emit(DrawCommand::Text {
+            x,
+            y: rect.y,
+            text: text.into(),
+            color: color.to_css(),
+            size,
+            line_height: rect.h,
+            mono,
+            weight: weight as u16,
+            italic: false,
+            max_width: Some(rect.w),
+            align,
         });
     }
 
@@ -626,7 +832,7 @@ impl SceneBuilder {
         if color.a == 0 || radius <= 0.0 {
             return;
         }
-        self.commands.push(DrawCommand::Spinner {
+        self.emit(DrawCommand::Spinner {
             cx,
             cy,
             radius,
@@ -649,7 +855,7 @@ impl SceneBuilder {
                 rect: Rect::new(x, y, span.width, line.height),
                 color: color.to_css(),
             });
-            self.commands.push(DrawCommand::TextRun {
+            self.emit(DrawCommand::TextRun {
                 x: x + inset,
                 baseline,
                 text: run.text.to_owned(),
@@ -677,14 +883,15 @@ impl SceneBuilder {
         {
             return;
         }
-        self.commands.push(DrawCommand::Image {
+        self.emit(DrawCommand::Image {
             hash: hash.to_owned(),
             rect: rect.snap(self.dpr),
         });
     }
 
-    /// Adds a floating surface. Draw all backdrop content before the first surface.
-    /// Draw each surface's children just after its glass command.
+    /// Adds a floating surface on the overlay canvas. It blurs the finished content canvas below
+    /// it. A call on the content layer moves drawing to the overlay layer first, so draw each
+    /// surface's children just after its glass command.
     pub fn glass(&mut self, rect: Rect, radius: f32, tier: GlassTier) {
         if ![rect.x, rect.y, rect.w, rect.h, radius]
             .into_iter()
@@ -694,7 +901,8 @@ impl SceneBuilder {
         {
             return;
         }
-        self.commands.push(DrawCommand::Glass {
+        self.set_layer(LayerId::Overlay);
+        self.emit(DrawCommand::Glass {
             rect: rect.snap(self.dpr),
             radius: radius.max(0.0),
             tier,
@@ -708,7 +916,7 @@ impl SceneBuilder {
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 || (blur == 0.0 && offset_y == 0.0) {
             return;
         }
-        self.commands.push(DrawCommand::Shadow {
+        self.emit(DrawCommand::Shadow {
             rect: rect.snap(self.dpr),
             radius: radius.max(0.0),
             offset_y,
@@ -721,7 +929,7 @@ impl SceneBuilder {
         if rect.w <= 0.0 || rect.h <= 0.0 || (top.a == 0 && bottom.a == 0) {
             return;
         }
-        self.commands.push(DrawCommand::GradientFill {
+        self.emit(DrawCommand::GradientFill {
             rect: rect.snap(self.dpr),
             top: top.to_css(),
             bottom: bottom.to_css(),
@@ -732,7 +940,7 @@ impl SceneBuilder {
         if rect.w <= 0.0 || rect.h <= 0.0 || (top.a == 0 && bottom.a == 0) {
             return;
         }
-        self.commands.push(DrawCommand::GradientStroke {
+        self.emit(DrawCommand::GradientStroke {
             rect: rect.snap(self.dpr),
             radius: radius.max(0.0),
             top: top.to_css(),
@@ -740,11 +948,155 @@ impl SceneBuilder {
         });
     }
 
+    /// Fills `rect` with a linear gradient from `from` to `to`. Stops are `(offset, color)` pairs
+    /// with offsets in `[0, 1]`.
+    pub fn linear_gradient(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        from: (f32, f32),
+        to: (f32, f32),
+        stops: &[(f32, Color)],
+    ) {
+        if rect.w <= 0.0
+            || rect.h <= 0.0
+            || stops.len() < 2
+            || stops.iter().all(|(_, color)| color.a == 0)
+            || ![from.0, from.1, to.0, to.1].into_iter().all(f32::is_finite)
+        {
+            return;
+        }
+        let stops = stops
+            .iter()
+            .map(|(offset, color)| GradientStop {
+                offset: offset.clamp(0.0, 1.0),
+                color: color.to_css(),
+            })
+            .collect();
+        self.emit(DrawCommand::LinearGradient {
+            rect: rect.snap(self.dpr),
+            radius: radius.max(0.0),
+            x0: from.0,
+            y0: from.1,
+            x1: to.0,
+            y1: to.1,
+            stops,
+        });
+    }
+
+    /// Fades `rect` from `from` at its left edge to `to` at its right edge, as at the end of a
+    /// code line that scrolls sideways.
+    pub fn fade_x(&mut self, rect: Rect, from: Color, to: Color) {
+        let y = rect.y + rect.h * 0.5;
+        self.linear_gradient(
+            rect,
+            0.0,
+            (rect.x, y),
+            (rect.x + rect.w, y),
+            &[(0.0, from), (1.0, to)],
+        );
+    }
+
+    /// Fades `rect` from `from` at its top edge to `to` at its bottom edge, as above the dock.
+    pub fn fade_y(&mut self, rect: Rect, from: Color, to: Color) {
+        let x = rect.x + rect.w * 0.5;
+        self.linear_gradient(
+            rect,
+            0.0,
+            (x, rect.y),
+            (x, rect.y + rect.h),
+            &[(0.0, from), (1.0, to)],
+        );
+    }
+
+    /// Strokes a circular arc. See `DrawCommand::Arc` for the angle convention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_deg: f32,
+        sweep_deg: f32,
+        color: Color,
+        width: f32,
+    ) {
+        if color.a == 0 || radius <= 0.0 || width <= 0.0 || sweep_deg == 0.0 {
+            return;
+        }
+        self.emit(DrawCommand::Arc {
+            cx,
+            cy,
+            radius,
+            start_deg,
+            sweep_deg: sweep_deg.clamp(-360.0, 360.0),
+            color: color.to_css(),
+            width,
+        });
+    }
+
+    /// Strokes an open polyline through `points`.
+    pub fn polyline(&mut self, points: &[(f32, f32)], color: Color, width: f32) {
+        if points.len() < 2 || color.a == 0 || width <= 0.0 {
+            return;
+        }
+        let points: Vec<[f32; 2]> = points
+            .iter()
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .map(|&(x, y)| [round2(x), round2(y)])
+            .collect();
+        if points.len() < 2 {
+            return;
+        }
+        self.emit(DrawCommand::Polyline {
+            points,
+            color: color.to_css(),
+            width,
+        });
+    }
+
+    /// Draws `values` as a sparkline across `rect`, oldest on the left. The lowest value touches
+    /// the bottom edge and the highest the top edge, with half the line width kept inside.
+    pub fn sparkline(&mut self, rect: Rect, values: &[f32], color: Color, width: f32) {
+        let values: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+        if values.len() < 2 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let lo = values.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let inner = rect.inset(0.0, width * 0.5);
+        let step = rect.w / (values.len() - 1) as f32;
+        let points: Vec<(f32, f32)> = values
+            .iter()
+            .enumerate()
+            .map(|(idx, value)| {
+                let t = if hi > lo { (value - lo) / (hi - lo) } else { 0.5 };
+                (rect.x + step * idx as f32, inner.y + inner.h * (1.0 - t))
+            })
+            .collect();
+        self.polyline(&points, color, width);
+    }
+
+    /// Draws a status dot. `fill` is the filled share from the left: 0 hollow, 0.5 half, 1 solid.
+    pub fn dot(&mut self, cx: f32, cy: f32, radius: f32, color: Color, fill: f32, width: f32) {
+        if color.a == 0 || radius <= 0.0 || !fill.is_finite() {
+            return;
+        }
+        self.emit(DrawCommand::Dot {
+            cx,
+            cy,
+            radius,
+            color: color.to_css(),
+            fill: fill.clamp(0.0, 1.0),
+            width: width.max(0.0),
+        });
+    }
+
     pub fn path(&mut self, path: &PathData, color: Color, stroke: Option<f32>) {
         if path.is_empty() || color.a == 0 || stroke.is_some_and(|width| width <= 0.0) {
             return;
         }
-        self.commands.push(DrawCommand::Path {
+        self.emit(DrawCommand::Path {
             d: path.as_str().to_owned(),
             color: color.to_css(),
             stroke,
@@ -755,7 +1107,7 @@ impl SceneBuilder {
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 || stroke <= 0.0 {
             return;
         }
-        self.commands.push(DrawCommand::Icon {
+        self.emit(DrawCommand::Icon {
             id,
             rect: rect.snap(self.dpr),
             color: color.to_css(),
@@ -765,24 +1117,32 @@ impl SceneBuilder {
 
     pub fn push_clip(&mut self, rect: Rect) {
         let snapped = rect.snap(self.dpr);
-        let clipped = match self.clip_stack.last().copied() {
+        let active = match self.active_clip() {
             Some(parent) => parent.intersect(snapped),
             None => snapped,
         };
-        self.clip_stack.push(clipped);
-        self.commands.push(DrawCommand::PushClip { rect: snapped });
+        self.scopes.push(Scope::Clip {
+            active,
+            rect: snapped,
+        });
+        self.emit(DrawCommand::PushClip { rect: snapped });
     }
 
     pub fn pop_clip(&mut self) {
-        if self.clip_stack.pop().is_some() {
-            self.commands.push(DrawCommand::PopClip);
+        if let Some(idx) = self
+            .scopes
+            .iter()
+            .rposition(|scope| matches!(scope, Scope::Clip { .. }))
+        {
+            self.scopes.remove(idx);
+            self.emit(DrawCommand::PopClip);
         }
     }
 
     /// Registers a hit region clipped to the active clip, so a row scrolled out of its container
     /// cannot take a click meant for the chrome around it. A region clipped away is dropped.
     pub fn push_hit(&mut self, mut region: HitRegion) {
-        if let Some(clip) = self.clip_stack.last().copied() {
+        if let Some(clip) = self.active_clip() {
             region.rect = region.rect.intersect(clip);
             if region.rect.w <= 0.0 || region.rect.h <= 0.0 {
                 return;
@@ -843,13 +1203,15 @@ impl SceneBuilder {
     pub fn push_anchor(&mut self, mut anchor: DomAnchor) {
         let viewport = Rect::new(0.0, 0.0, self.width, self.height);
         let mut clipped = match anchor.kind {
-            DomAnchorKind::ComposerTextarea => anchor.rect.intersect(viewport),
+            DomAnchorKind::ComposerTextarea | DomAnchorKind::EphemeralInput { .. } => {
+                anchor.rect.intersect(viewport)
+            }
             DomAnchorKind::SurfaceIframe { .. } => {
                 self.host
                     .clip_plugin_rect(anchor.rect, viewport, self.under_dock)
             }
         };
-        if let Some(active_clip) = self.clip_stack.last().copied() {
+        if let Some(active_clip) = self.active_clip() {
             clipped = clipped.intersect(active_clip);
         }
         anchor.rect = clipped;
@@ -863,13 +1225,15 @@ impl SceneBuilder {
         self.cursor = cursor;
     }
 
-    pub fn finish(mut self) -> SceneFrame {
-        key_glass_backdrops(&mut self.commands);
+    pub fn finish(self) -> SceneFrame {
+        let [commands, mut overlay] = self.queues;
+        key_glass_backdrops(&commands, &mut overlay);
         SceneFrame {
             width: self.width,
             height: self.height,
             dpr: self.dpr,
-            commands: self.commands,
+            commands,
+            overlay,
             hit_regions: self.hit_regions,
             dom_anchors: self.dom_anchors,
             cursor: self.cursor,
@@ -913,10 +1277,14 @@ fn paint_bounds(command: &DrawCommand) -> Option<Rect> {
             y,
             line_height,
             max_width,
+            align,
             ..
-        } => match max_width {
-            Some(w) => Some(Rect::new(*x, *y, *w, *line_height)),
-            None => open_right(*x, *y, *line_height),
+        } => match (max_width, align) {
+            (Some(w), TextAlign::Left) => Some(Rect::new(*x, *y, *w, *line_height)),
+            (Some(w), TextAlign::Center) => Some(Rect::new(x - w * 0.5, *y, *w, *line_height)),
+            (Some(w), TextAlign::Right) => Some(Rect::new(x - w, *y, *w, *line_height)),
+            (None, TextAlign::Left) => open_right(*x, *y, *line_height),
+            (None, _) => Some(Rect::new(f32::MIN / 2.0, *y, f32::MAX, *line_height)),
         },
         DrawCommand::TextRun {
             x,
@@ -953,6 +1321,39 @@ fn paint_bounds(command: &DrawCommand) -> Option<Rect> {
                 rect.h + 2.0 * spread,
             ))
         }
+        DrawCommand::LinearGradient { rect, .. } => Some(*rect),
+        DrawCommand::Arc {
+            cx,
+            cy,
+            radius,
+            width,
+            ..
+        }
+        | DrawCommand::Dot {
+            cx,
+            cy,
+            radius,
+            width,
+            ..
+        } => {
+            let reach = radius + width;
+            Some(Rect::new(cx - reach, cy - reach, 2.0 * reach, 2.0 * reach))
+        }
+        DrawCommand::Polyline { points, width, .. } => {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for [x, y] in points {
+                x0 = x0.min(*x);
+                y0 = y0.min(*y);
+                x1 = x1.max(*x);
+                y1 = y1.max(*y);
+            }
+            Some(Rect::new(
+                x0 - width,
+                y0 - width,
+                x1 - x0 + 2.0 * width,
+                y1 - y0 + 2.0 * width,
+            ))
+        }
         DrawCommand::Path { .. }
         | DrawCommand::PopClip
         | DrawCommand::PushLayer { .. }
@@ -962,6 +1363,12 @@ fn paint_bounds(command: &DrawCommand) -> Option<Rect> {
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// Rounds to hundredths of a CSS pixel, below a device pixel at every supported ratio.
+fn round2(value: f32) -> f32 {
+    let rounded = (value * 100.0).round() / 100.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 /// 64 bit FNV-1a over everything written to it.
@@ -982,23 +1389,14 @@ impl std::io::Write for BackdropHasher {
 
 /// Keys every glass surface by the content its sample can see. A command counts when its paint
 /// area reaches the surface plus the sample margin. A command without a bounded area always
-/// counts, so the key never misses a change.
-fn key_glass_backdrops(commands: &mut [DrawCommand]) {
-    let Some(mut first) = commands
+/// counts, so the key never misses a change. Glass samples only the content canvas.
+fn key_glass_backdrops(content: &[DrawCommand], overlay: &mut [DrawCommand]) {
+    if !overlay
         .iter()
-        .position(|cmd| matches!(cmd, DrawCommand::Glass { .. }))
-    else {
-        return;
-    };
-    while first > 0
-        && matches!(
-            commands[first - 1],
-            DrawCommand::PushLayer { .. } | DrawCommand::PushClip { .. }
-        )
+        .any(|cmd| matches!(cmd, DrawCommand::Glass { .. }))
     {
-        first -= 1;
+        return;
     }
-    let (content, overlay) = commands.split_at_mut(first);
     let bounds: Vec<Option<Rect>> = content.iter().map(paint_bounds).collect();
     for cmd in overlay {
         let DrawCommand::Glass { rect, backdrop, .. } = cmd else {
@@ -1127,7 +1525,7 @@ mod tests {
         assert_eq!(frame.commands.len(), 1);
     }
 
-    const ALL_ICONS: [IconId; 37] = [
+    const ALL_ICONS: [IconId; 45] = [
         IconId::Sidebar,
         IconId::Inspector,
         IconId::Plus,
@@ -1165,6 +1563,14 @@ mod tests {
         IconId::Globe,
         IconId::Box,
         IconId::Pause,
+        IconId::Diff,
+        IconId::Retry,
+        IconId::Team,
+        IconId::Chat,
+        IconId::Star,
+        IconId::Agent,
+        IconId::External,
+        IconId::Maximize,
     ];
 
     #[test]
@@ -1207,7 +1613,7 @@ mod tests {
             );
             scene
                 .finish()
-                .commands
+                .overlay
                 .into_iter()
                 .find_map(|cmd| match cmd {
                     DrawCommand::Glass { backdrop, .. } => Some(backdrop),
@@ -1234,27 +1640,33 @@ mod tests {
     }
 
     #[test]
-    fn glass_orders_content_before_overlay() -> Result<(), serde_json::Error> {
+    fn glass_moves_drawing_to_the_overlay_canvas() -> Result<(), serde_json::Error> {
         let mut scene = SceneBuilder::new(320.0, 200.0, 2.0);
         let content = Rect::new(0.0, 0.0, 320.0, 200.0);
         let floating = Rect::new(16.2, 12.0, 128.0, 36.0);
         let child = Rect::new(20.0, 16.0, 28.0, 28.0);
         scene.fill_rect(content, Color::rgb(225, 231, 237), 0.0);
         scene.glass(floating, 18.0, GlassTier::Regular);
+        assert_eq!(scene.layer(), LayerId::Overlay);
         scene.fill_rect(child, Color::rgb(21, 26, 31), 14.0);
         scene.glass(floating, 20.0, GlassTier::Thick);
-        let commands = scene.finish().commands;
-        let wire = serde_json::to_value(&commands)?;
-        let key = commands.iter().find_map(|cmd| match cmd {
+        let frame = scene.finish();
+        let key = frame.overlay.iter().find_map(|cmd| match cmd {
             DrawCommand::Glass { backdrop, .. } => Some(backdrop.clone()),
             _ => None,
         });
         let key = key.unwrap_or_default();
         assert_eq!(key.len(), 16);
         assert_eq!(
-            wire,
+            serde_json::to_value(&frame.commands)?,
             serde_json::json!([
                 {"op": "fill_rect", "rect": content, "color": "#E1E7ED", "radius": 0.0},
+            ])
+        );
+        let wire = serde_json::to_value(&frame.overlay)?;
+        assert_eq!(
+            wire,
+            serde_json::json!([
                 {"op": "glass", "rect": {"x": 16.0, "y": 12.0, "w": 128.0, "h": 36.0},
                   "radius": 18.0, "tier": "regular", "backdrop": key},
                 {"op": "fill_rect", "rect": child, "color": "#151A1F", "radius": 14.0},
@@ -1262,7 +1674,166 @@ mod tests {
                   "radius": 20.0, "tier": "thick", "backdrop": key}
             ])
         );
-        assert_eq!(serde_json::from_value::<Vec<DrawCommand>>(wire)?, commands);
+        assert_eq!(serde_json::from_value::<Vec<DrawCommand>>(wire)?, frame.overlay);
+        assert_eq!(frame.all_commands().count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_switch_moves_open_clips_and_layers_across_canvases() {
+        let mut scene = SceneBuilder::new(400.0, 300.0, 1.0);
+        let list = Rect::new(0.0, 40.0, 400.0, 200.0);
+        scene.push_layer(0.5, 1.0, (0.0, 0.0), (0.0, 4.0));
+        scene.push_clip(list);
+        scene.fill_rect(Rect::new(0.0, 0.0, 400.0, 400.0), Color::rgb(1, 2, 3), 0.0);
+        scene.set_layer(LayerId::Overlay);
+        // The sticky header keeps the list clip on the overlay canvas, for drawing and hits.
+        scene.fill_rect(Rect::new(0.0, 20.0, 400.0, 36.0), Color::rgb(4, 5, 6), 0.0);
+        scene.push_hit(HitRegion {
+            id: "sticky".to_owned(),
+            rect: Rect::new(0.0, 20.0, 400.0, 36.0),
+            cursor: CursorKind::Default,
+            action: "sticky".to_owned(),
+            payload: String::new(),
+        });
+        scene.set_layer(LayerId::Content);
+        scene.pop_clip();
+        scene.pop_layer();
+        assert_eq!(scene.clip_depth(), 0);
+        let frame = scene.finish();
+        let ops = |cmds: &[DrawCommand]| -> Vec<&'static str> {
+            cmds.iter()
+                .map(|cmd| match cmd {
+                    DrawCommand::PushLayer { .. } => "push_layer",
+                    DrawCommand::PopLayer => "pop_layer",
+                    DrawCommand::PushClip { .. } => "push_clip",
+                    DrawCommand::PopClip => "pop_clip",
+                    DrawCommand::FillRect { .. } => "fill_rect",
+                    _ => "other",
+                })
+                .collect()
+        };
+        assert_eq!(
+            ops(&frame.commands),
+            [
+                "push_layer",
+                "push_clip",
+                "fill_rect",
+                "pop_clip",
+                "pop_layer",
+                "push_layer",
+                "push_clip",
+                "pop_clip",
+                "pop_layer"
+            ]
+        );
+        assert_eq!(
+            ops(&frame.overlay),
+            [
+                "push_layer",
+                "push_clip",
+                "fill_rect",
+                "pop_clip",
+                "pop_layer"
+            ]
+        );
+        assert_eq!(
+            frame.hit_regions.first().map(|hit| hit.rect),
+            Some(Rect::new(0.0, 40.0, 400.0, 16.0))
+        );
+    }
+
+    #[test]
+    fn checkpoint_rollback_restores_both_layers() {
+        let mut scene = SceneBuilder::new(200.0, 200.0, 1.0);
+        scene.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(1, 1, 1), 0.0);
+        let cp = scene.checkpoint();
+        scene.glass(Rect::new(10.0, 10.0, 50.0, 50.0), 8.0, GlassTier::Thin);
+        scene.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(2, 2, 2), 0.0);
+        scene.rollback(cp);
+        assert_eq!(scene.layer(), LayerId::Content);
+        let frame = scene.finish();
+        assert_eq!((frame.commands.len(), frame.overlay.len()), (1, 0));
+    }
+
+    #[test]
+    fn overlay_glass_key_ignores_overlay_commands_and_far_content() {
+        let key = |overlay_text: &str, far: f32| {
+            let mut scene = SceneBuilder::new(400.0, 600.0, 1.0);
+            scene.fill_rect(Rect::new(100.0, far, 50.0, 10.0), Color::rgb(9, 9, 9), 0.0);
+            scene.set_layer(LayerId::Overlay);
+            scene.label(
+                Rect::new(0.0, 0.0, 100.0, 20.0),
+                overlay_text,
+                Color::rgb(0, 0, 0),
+                12.0,
+                false,
+                FontWeight::Regular,
+                TextAlign::Left,
+            );
+            scene.glass(Rect::new(100.0, 100.0, 100.0, 40.0), 10.0, GlassTier::Regular);
+            scene.finish().overlay.into_iter().find_map(|cmd| match cmd {
+                DrawCommand::Glass { backdrop, .. } => Some(backdrop),
+                _ => None,
+            })
+        };
+        let base = key("a", 500.0);
+        assert_eq!(key("b", 500.0), base, "the sample never sees the overlay canvas");
+        assert_eq!(key("a", 520.0), base, "far content keeps the sample");
+        assert_ne!(key("a", 110.0), base, "content under the surface resamples");
+    }
+
+    #[test]
+    fn new_primitives_serialize_for_the_host() -> Result<(), serde_json::Error> {
+        let ink = Color::rgb(36, 99, 235);
+        let clear = Color::rgba(255, 255, 255, 0);
+        let mut scene = SceneBuilder::new(400.0, 300.0, 2.0);
+        scene.fade_x(Rect::new(300.0, 10.0, 40.0, 20.0), clear, Color::rgb(250, 250, 248));
+        scene.fade_y(Rect::new(0.0, 100.0, 400.0, 150.0), clear, Color::rgb(255, 255, 255));
+        scene.linear_gradient(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0, (0.0, 0.0), (1.0, 0.0), &[(0.0, ink)]);
+        scene.arc(20.0, 20.0, 7.0, -90.0, 540.0, ink, 2.0);
+        scene.arc(20.0, 20.0, 7.0, -90.0, 0.0, ink, 2.0);
+        scene.sparkline(Rect::new(0.0, 0.0, 30.0, 10.0), &[1.0, 3.0, 2.0, f32::NAN], ink, 2.0);
+        scene.sparkline(Rect::new(0.0, 0.0, 30.0, 10.0), &[5.0, 5.0], ink, 2.0);
+        scene.polyline(&[(0.0, 0.0)], ink, 1.0);
+        scene.dot(50.0, 50.0, 4.0, ink, 0.5, 1.25);
+        scene.dot(50.0, 50.0, 4.0, ink, 7.0, 1.25);
+        scene.label(
+            Rect::new(10.0, 10.0, 80.0, 28.0),
+            "Send",
+            ink,
+            13.0,
+            false,
+            FontWeight::Medium,
+            TextAlign::Center,
+        );
+        let wire = serde_json::to_value(scene.finish().commands)?;
+        assert_eq!(
+            wire,
+            serde_json::json!([
+                {"op": "linear_gradient", "rect": {"x": 300.0, "y": 10.0, "w": 40.0, "h": 20.0},
+                  "radius": 0.0, "x0": 300.0, "y0": 20.0, "x1": 340.0, "y1": 20.0,
+                  "stops": [{"offset": 0.0, "color": "rgba(255, 255, 255, 0.00)"},
+                            {"offset": 1.0, "color": "#FAFAF8"}]},
+                {"op": "linear_gradient", "rect": {"x": 0.0, "y": 100.0, "w": 400.0, "h": 150.0},
+                  "radius": 0.0, "x0": 200.0, "y0": 100.0, "x1": 200.0, "y1": 250.0,
+                  "stops": [{"offset": 0.0, "color": "rgba(255, 255, 255, 0.00)"},
+                            {"offset": 1.0, "color": "#FFFFFF"}]},
+                {"op": "arc", "cx": 20.0, "cy": 20.0, "radius": 7.0, "start_deg": -90.0,
+                  "sweep_deg": 360.0, "color": "#2463EB", "width": 2.0},
+                {"op": "polyline", "points": [[0.0, 9.0], [15.0, 1.0], [30.0, 5.0]],
+                  "color": "#2463EB", "width": 2.0},
+                {"op": "polyline", "points": [[0.0, 5.0], [30.0, 5.0]],
+                  "color": "#2463EB", "width": 2.0},
+                {"op": "dot", "cx": 50.0, "cy": 50.0, "radius": 4.0, "color": "#2463EB",
+                  "fill": 0.5, "width": 1.25},
+                {"op": "dot", "cx": 50.0, "cy": 50.0, "radius": 4.0, "color": "#2463EB",
+                  "fill": 1.0, "width": 1.25},
+                {"op": "text", "x": 50.0, "y": 10.0, "text": "Send", "color": "#2463EB",
+                  "size": 13.0, "line_height": 28.0, "mono": false, "weight": 500,
+                  "italic": false, "max_width": 80.0, "align": "center"},
+            ])
+        );
         Ok(())
     }
 

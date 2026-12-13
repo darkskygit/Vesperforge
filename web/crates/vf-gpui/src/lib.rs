@@ -4,7 +4,11 @@ pub mod anchor;
 pub mod boundary;
 pub mod input;
 pub mod layout;
+pub mod overlay;
 pub mod scene;
+pub mod scroll;
+pub mod selection;
+pub mod syntax;
 pub mod text;
 pub mod virtual_list;
 

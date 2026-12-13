@@ -3,21 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, GlassTier, ICON_STROKE, IconId, SceneBuilder};
-use vf_gpui::text::{TextMeasurer, TypeStep, type_metrics};
-use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 
-use crate::ring0::display_title;
 use crate::state::{SessionPage, SessionStatus, SessionSummary};
 
 const ROW_H: f32 = 50.0;
 const GROUP_H: f32 = 28.0;
 const ROW_INSET: f32 = 8.0;
-const MENU_ROW_H: f32 = 32.0;
 /// Space below the last row, so it clears the rounded bottom of a drawer.
-const LIST_BOTTOM_PAD: f32 = 16.0;
 /// How often the list refreshes while another session runs or waits for a person.
 pub const LIVE_REFRESH_MS: u64 = 10_000;
 
@@ -122,7 +115,7 @@ impl SessionListView {
 
     /// Takes the server order unless the pointer is over the list. Then rows keep their places,
     /// new rows go to the end and rows that left the list drop out.
-    fn sync_order(&mut self) {
+    pub(crate) fn sync_order(&mut self) {
         let listed: Vec<String> = self.rows.iter().map(|row| row.uid.clone()).collect();
         if !self.hovering || self.order.is_empty() {
             self.order = listed;
@@ -164,20 +157,7 @@ impl SessionListView {
     }
 }
 
-/// Short age of `updated_ms` at `now_ms`: `now`, minutes, hours or days.
-pub fn age_label(now_ms: u64, updated_ms: i64) -> String {
-    let age_s = (now_ms as i64).saturating_sub(updated_ms).max(0) / 1000;
-    match age_s {
-        0..60 => "now".to_owned(),
-        60..3600 => format!("{}m", age_s / 60),
-        3600..86_400 => format!("{}h", age_s / 3600),
-        _ => format!("{}d", age_s / 86_400),
-    }
-}
 
-fn workspace_name(path: &str) -> &str {
-    path.rsplit('/').find(|seg| !seg.is_empty()).unwrap_or(path)
-}
 
 /// Rows grouped by workspace in first-shown order. The open session's group comes first.
 fn groups<'a>(
@@ -206,353 +186,12 @@ fn groups<'a>(
 
 /// Renders the list inside `bounds` and records where it is for hover tracking.
 #[allow(clippy::too_many_arguments)]
-pub fn render_session_list(
-    view: &mut SessionListView,
-    current: Option<&str>,
-    active_team_id: Option<i64>,
-    bounds: Rect,
-    interactive: bool,
-    theme: &ThemeTokenStore,
-    mode: ThemeMode,
-    measurer: &dyn TextMeasurer,
-    scene: &mut SceneBuilder,
-) {
-    view.list_rect = bounds;
-    let geom = theme.geometry();
-    let ui = type_metrics(geom.text_base, TypeStep::Base);
-    let meta = type_metrics(geom.text_base, TypeStep::Sm);
-    let caption = type_metrics(geom.text_base, TypeStep::Xs);
-    let c = |token: &str| theme.color(mode, token);
-    scene.push_clip(bounds);
-    if view.rows.is_empty() {
-        if view.loaded || view.failed {
-            let text = if view.failed {
-                "Sessions could not be loaded."
-            } else {
-                "No sessions yet."
-            };
-            crate::ui::label(
-                scene,
-                bounds.x + 2.0 * ROW_INSET,
-                bounds.y + 8.0,
-                text,
-                c("ink-3"),
-                meta,
-                FontWeight::Regular,
-                (bounds.w - 4.0 * ROW_INSET).max(0.0),
-            );
-        }
-        scene.pop_clip();
-        return;
-    }
-    let x = bounds.x + ROW_INSET;
-    let w = (bounds.w - 2.0 * ROW_INSET).max(0.0);
-    view.max_scroll_y = (content_height(view, current) - bounds.h).max(0.0);
-    view.scroll_y = view.scroll_y.clamp(0.0, view.max_scroll_y);
-    let mut y = bounds.y - view.scroll_y;
-    let mut menu_anchor = None;
-    for (workspace, rows) in groups(view, current) {
-        crate::ui::label(
-            scene,
-            x + 6.0,
-            y + (GROUP_H - caption.line_height) * 0.5 + 2.0,
-            workspace_name(workspace),
-            c("ink-3"),
-            caption,
-            FontWeight::Medium,
-            (w - 12.0).max(0.0),
-        );
-        y += GROUP_H;
-        for row in rows {
-            let rect = Rect::new(x, y, w, ROW_H);
-            let selected = match (active_team_id, &row.team) {
-                (Some(tid), Some(t)) => t.id == tid,
-                (Some(_), None) => false,
-                (None, _) => Some(row.uid.as_str()) == current,
-            };
-            if selected {
-                scene.fill_rect(rect, c("bubble"), 14.0);
-            } else if view.hovered_row.as_deref() == Some(row.uid.as_str()) {
-                scene.fill_rect(rect, c("ink").faded(0.05), 14.0);
-            }
-            // `ink-3` is too faint on the selected row's `bubble` fill.
-            let faint = c(if selected { "ink-2" } else { "ink-3" });
-            let end = view.row_end(row, current);
-            let show_more = interactive
-                && (view.hovered_row.as_deref() == Some(row.uid.as_str())
-                    || view.menu.as_deref() == Some(row.uid.as_str()));
-            let end_w = render_row_end(
-                end,
-                show_more,
-                row,
-                Rect::new(rect.x, rect.y + 7.0, rect.w - 12.0, ui.line_height),
-                view.loaded_at_ms,
-                faint,
-                theme,
-                mode,
-                measurer,
-                scene,
-            );
-            let (title, placeholder) = display_title(&row.title, &row.uid, None);
-            crate::ui::label(
-                scene,
-                rect.x + 12.0,
-                rect.y + 7.0,
-                title,
-                if placeholder { faint } else { c("ink") },
-                ui,
-                FontWeight::Medium,
-                (rect.w - 24.0 - end_w - 8.0).max(0.0),
-            );
-            let second = faint;
-            let mut branch_w = 0.0;
-            if row.branch_count > 1 {
-                let count = row.branch_count.to_string();
-                let count_w = measurer.measure_width(&count, meta.size, false);
-                branch_w = count_w + 16.0;
-                let bx = rect.x + rect.w - 12.0 - branch_w;
-                scene.icon(
-                    IconId::Branch,
-                    Rect::new(
-                        bx,
-                        rect.y + 26.0 + (meta.line_height - 12.0) * 0.5,
-                        12.0,
-                        12.0,
-                    ),
-                    second,
-                    ICON_STROKE,
-                );
-                crate::ui::label(
-                    scene,
-                    bx + 14.0,
-                    rect.y + 26.0,
-                    count,
-                    second,
-                    meta,
-                    FontWeight::Regular,
-                    count_w + 2.0,
-                );
-            }
-            let second_line = if let Some(team) = &row.team {
-                let count = if team.members == 1 {
-                    "1 member".to_owned()
-                } else {
-                    format!("{} members", team.members)
-                };
-                match (
-                    team.last_from.as_deref().filter(|s| !s.is_empty()),
-                    row.preview.is_empty(),
-                ) {
-                    (Some(who), false) => format!("{count} · {who}: {}", row.preview),
-                    (Some(who), true) => format!("{count} · {who}"),
-                    (None, false) => format!("{count} · {}", row.preview),
-                    (None, true) => count,
-                }
-            } else {
-                row.preview.clone()
-            };
-            if !second_line.is_empty() {
-                crate::ui::label(
-                    scene,
-                    rect.x + 12.0,
-                    rect.y + 26.0,
-                    second_line,
-                    second,
-                    meta,
-                    FontWeight::Regular,
-                    (rect.w - 24.0 - branch_w - if branch_w > 0.0 { 8.0 } else { 0.0 }).max(0.0),
-                );
-            }
-            if interactive {
-                if show_more {
-                    let more = Rect::new(rect.x + rect.w - 34.0, rect.y + 4.0, 28.0, 24.0);
-                    if view.menu.as_deref() == Some(row.uid.as_str()) {
-                        menu_anchor = Some((row.uid.clone(), more));
-                    }
-                    scene.push_hit(row_hit(rect, &row.uid));
-                    scene.push_hit(HitRegion {
-                        id: format!("sessions:more:{}", row.uid),
-                        rect: more,
-                        cursor: CursorKind::Pointer,
-                        action: "sessions:menu".to_owned(),
-                        payload: row.uid.clone(),
-                    });
-                } else {
-                    scene.push_hit(row_hit(rect, &row.uid));
-                }
-            }
-            y += ROW_H + 2.0;
-        }
-        y += 6.0;
-    }
-    scene.pop_clip();
-    if let Some((uid, anchor)) = menu_anchor {
-        render_row_menu(&uid, anchor, bounds, theme, mode, scene);
-    }
-}
 
-fn row_hit(rect: Rect, uid: &str) -> HitRegion {
-    HitRegion {
-        id: format!("sessions:row:{uid}"),
-        rect,
-        cursor: CursorKind::Pointer,
-        action: "sessions:open".to_owned(),
-        payload: uid.to_owned(),
-    }
-}
 
 /// Draws the end of the first line and returns its width.
 #[allow(clippy::too_many_arguments)]
-fn render_row_end(
-    end: RowEnd,
-    show_more: bool,
-    row: &SessionSummary,
-    line: Rect,
-    now_ms: u64,
-    faint: vf_gpui::theme::Color,
-    theme: &ThemeTokenStore,
-    mode: ThemeMode,
-    measurer: &dyn TextMeasurer,
-    scene: &mut SceneBuilder,
-) -> f32 {
-    let geom = theme.geometry();
-    let caption = type_metrics(geom.text_base, TypeStep::Xs);
-    let c = |token: &str| theme.color(mode, token);
-    let right = line.x + line.w;
-    let icon_y = line.y + (line.h - 14.0) * 0.5;
-    if show_more {
-        scene.icon(
-            IconId::More,
-            Rect::new(right - 22.0 + 2.0, icon_y - 1.0, 16.0, 16.0),
-            c("ink-2"),
-            ICON_STROKE,
-        );
-        return 24.0;
-    }
-    // Status words stay in `ink-2`: on `canvas` and `bubble` only the icons carry the color.
-    let (icon, tone, word) = match end {
-        RowEnd::AsksYou => (Some(IconId::Warning), "warn", "Asks you"),
-        RowEnd::Running => (None, "accent", "Running"),
-        RowEnd::Failed => (Some(IconId::X), "err", "Failed"),
-        RowEnd::Unread => {
-            scene.fill_rect(
-                Rect::new(right - 8.0, line.y + (line.h - 8.0) * 0.5, 8.0, 8.0),
-                c("accent"),
-                4.0,
-            );
-            return 12.0;
-        }
-        RowEnd::Time => {
-            let text = age_label(now_ms, row.updated_ms);
-            let w = measurer.measure_width(&text, caption.size, false);
-            crate::ui::label(
-                scene,
-                right - w,
-                line.y + (line.h - caption.line_height) * 0.5,
-                text,
-                faint,
-                caption,
-                FontWeight::Regular,
-                w + 2.0,
-            );
-            return w;
-        }
-    };
-    let word_w = measurer.measure_weighted(word, caption.size, false, FontWeight::Medium);
-    let total = 14.0 + 4.0 + word_w;
-    let x = right - total;
-    match icon {
-        Some(id) => scene.icon(id, Rect::new(x, icon_y, 14.0, 14.0), c(tone), ICON_STROKE),
-        None => scene.spinner(x + 7.0, icon_y + 7.0, 5.0, c(tone), 40.0),
-    }
-    crate::ui::label(
-        scene,
-        x + 18.0,
-        line.y + (line.h - caption.line_height) * 0.5,
-        word,
-        c("ink-2"),
-        caption,
-        FontWeight::Medium,
-        word_w + 2.0,
-    );
-    total
-}
 
-fn render_row_menu(
-    uid: &str,
-    anchor: Rect,
-    bounds: Rect,
-    theme: &ThemeTokenStore,
-    mode: ThemeMode,
-    scene: &mut SceneBuilder,
-) {
-    let geom = theme.geometry();
-    let ui = type_metrics(geom.text_base, TypeStep::Base);
-    let w = 168.0_f32.min(bounds.w - 16.0);
-    let h = 8.0 + 2.0 * MENU_ROW_H;
-    let x = (anchor.x + anchor.w - w).max(bounds.x + 8.0);
-    let below = anchor.y + anchor.h + 4.0;
-    let y = if below + h <= bounds.y + bounds.h {
-        below
-    } else {
-        anchor.y - 4.0 - h
-    };
-    let rect = Rect::new(x, y, w, h);
-    scene.glass(rect, geom.radius_card, GlassTier::Thick);
-    scene.push_hit(HitRegion {
-        id: "sessions:menu_bg".to_owned(),
-        rect,
-        cursor: CursorKind::Default,
-        action: "sessions:noop".to_owned(),
-        payload: String::new(),
-    });
-    for (idx, (icon, label, action)) in [
-        (IconId::Pencil, "Rename", "sessions:rename"),
-        (IconId::Box, "Archive", "sessions:archive"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let row = Rect::new(
-            rect.x + 4.0,
-            rect.y + 4.0 + idx as f32 * MENU_ROW_H,
-            rect.w - 8.0,
-            MENU_ROW_H,
-        );
-        scene.icon(
-            icon,
-            Rect::new(row.x + 10.0, row.y + 8.0, 16.0, 16.0),
-            theme.color(mode, "ink-2"),
-            ICON_STROKE,
-        );
-        crate::ui::label(
-            scene,
-            row.x + 34.0,
-            row.y + (row.h - ui.line_height) * 0.5,
-            label,
-            theme.color(mode, "ink"),
-            ui,
-            FontWeight::Medium,
-            row.w - 40.0,
-        );
-        scene.push_hit(HitRegion {
-            id: format!("{action}:{uid}"),
-            rect: row,
-            cursor: CursorKind::Pointer,
-            action: action.to_owned(),
-            payload: uid.to_owned(),
-        });
-    }
-}
 
-/// Height of every group and row, with the space below the last row.
-fn content_height(view: &SessionListView, current: Option<&str>) -> f32 {
-    groups(view, current)
-        .iter()
-        .map(|(_, rows)| GROUP_H + rows.len() as f32 * (ROW_H + 2.0) + 6.0)
-        .sum::<f32>()
-        + LIST_BOTTOM_PAD
-}
 
 /// Rectangle of the title line of `uid`, for the rename field.
 pub fn title_rect(view: &SessionListView, current: Option<&str>, uid: &str) -> Option<Rect> {
@@ -641,7 +280,5 @@ mod tests {
             ]
         );
         assert!(view.has_live_rows(Some("e")));
-        assert_eq!(age_label(3_700_000, 100_000), "1h");
-        assert_eq!(age_label(30_000, 0), "now");
     }
 }

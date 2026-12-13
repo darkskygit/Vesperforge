@@ -33,7 +33,17 @@ pub fn is_safe_surface_entrypoint(entrypoint: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DomAnchorKind {
+    /// The resident composer `<textarea>`. The host never disables or removes it, so an input
+    /// method composition survives every layout change.
     ComposerTextarea,
+    /// The short lived `<input>` for the command palette and inline filters. It has its own undo
+    /// stack, and focus returns to the composer when its anchor goes away. `text` is the value
+    /// the host writes while no composition runs.
+    EphemeralInput {
+        purpose: String,
+        placeholder: String,
+        text: String,
+    },
     SurfaceIframe {
         surface_id: String,
         entrypoint: String,
@@ -52,6 +62,15 @@ pub struct DomAnchor {
     pub inert: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder_reason: Option<String>,
+    /// Vertical compositor offset in CSS pixels. The host keeps `rect` as the element's layout
+    /// box and moves it only with `translate3d(0, offset_y, 0)`, which never reflows the page or
+    /// disturbs an input method candidate window.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset_y: f32,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 impl DomAnchor {
@@ -65,7 +84,38 @@ impl DomAnchor {
             z_order: 10,
             inert: false,
             placeholder_reason: None,
+            offset_y: 0.0,
         }
+    }
+
+    /// Builds the ephemeral `<input>` anchor for `purpose`, such as `palette` or `filter`.
+    pub fn ephemeral_input(
+        id: impl Into<String>,
+        purpose: impl Into<String>,
+        rect: Rect,
+        placeholder: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: DomAnchorKind::EphemeralInput {
+                purpose: purpose.into(),
+                placeholder: placeholder.into(),
+                text: text.into(),
+            },
+            rect,
+            visible: true,
+            z_order: 11,
+            inert: false,
+            placeholder_reason: None,
+            offset_y: 0.0,
+        }
+    }
+
+    /// Moves the element by `dy` on the compositor while its layout box stays at `rect`.
+    pub fn with_offset_y(mut self, dy: f32) -> Self {
+        self.offset_y = if dy.is_finite() { dy } else { 0.0 };
+        self
     }
 
     /// Builds a sandboxed `Surface` iframe anchor, collapsing it to a placeholder when obscured or unsafe.
@@ -96,6 +146,7 @@ impl DomAnchor {
             z_order: 5,
             inert: false,
             placeholder_reason,
+            offset_y: 0.0,
         }
     }
 
@@ -109,6 +160,24 @@ impl DomAnchor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_anchors_serialize_offset_only_when_moving() -> Result<(), serde_json::Error> {
+        let rect = Rect::new(10.0, 20.0, 300.0, 40.0);
+        let resting = serde_json::to_value(DomAnchor::composer("composer", rect, true))?;
+        assert!(resting.get("offset_y").is_none());
+        let moving = DomAnchor::composer("composer", rect, true).with_offset_y(-212.5);
+        assert_eq!(serde_json::to_value(&moving)?["offset_y"], -212.5);
+        assert_eq!(DomAnchor::composer("c", rect, true).with_offset_y(f32::NAN).offset_y, 0.0);
+        let palette = DomAnchor::ephemeral_input("palette", "palette", rect, "Search", "mod");
+        assert_eq!(
+            serde_json::to_value(&palette)?["kind"],
+            serde_json::json!({"kind": "ephemeral_input", "purpose": "palette",
+                "placeholder": "Search", "text": "mod"})
+        );
+        assert!(palette.z_order > DomAnchor::composer("c", rect, true).z_order);
+        Ok(())
+    }
 
     #[test]
     fn surface_entrypoint_allowlist_blocks_schemes_and_traversal() {
