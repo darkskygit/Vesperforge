@@ -936,6 +936,15 @@ pub(crate) fn validate_model_path(path: &Path) -> CliResult<()> {
             .collect();
         ggufs.sort();
         if let Some(first) = ggufs.first() {
+            if ggufs.len() > 1 {
+                return Err(format!(
+                    "Model path {} is a directory containing {} GGUF files (for example {}). Pass the first model .gguf shard directly to --model",
+                    path.display(),
+                    ggufs.len(),
+                    first.display()
+                )
+                .into());
+            }
             return Err(format!(
                 "Model path {} is a directory containing GGUF file(s) (for example {}). Pass the .gguf file path directly to --model",
                 path.display(),

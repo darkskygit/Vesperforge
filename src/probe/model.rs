@@ -358,12 +358,12 @@ fn worker_document(path: PathBuf) -> Value {
     let mut weights = weights::profile(&path, mtp);
     let mut model = probe.loaded.unwrap_or_else(|| json!({}));
     if let Some(head) = model.get_mut("speculative_head") {
-        head["available"] = weights["head_declared"].clone();
-        head["executed"] = json!(probe.cases.iter().any(|case| {
+        let executed = probe.cases.iter().any(|case| {
             let spec = &case["speculative"];
             spec["mtp"]["verified_steps"].as_u64().unwrap_or(0) > 0
                 || spec["dspark"]["steps"].as_u64().unwrap_or(0) > 0
-        }));
+        });
+        finalize_speculative_head(head, &weights["head_declared"], executed);
     }
     for key in ["format", "config_sha256", "tokenizer_sha256", "conversion_cache"] {
         if let Some(value) = weights.get(key) {
@@ -517,7 +517,16 @@ fn build_guard(
     Value::Object(guard)
 }
 
+fn finalize_speculative_head(head: &mut Value, head_declared: &Value, executed: bool) {
+    head["available"] = head_declared.clone();
+    if head_declared == &json!(false) && head["loaded"] != json!(true) {
+        head["selected_by_policy"] = json!(false);
+    }
+    head["executed"] = json!(executed);
+}
+
 pub(super) fn run(path: PathBuf, out: Option<PathBuf>) -> Result<bool, String> {
+    crate::validate_model_path(&path).map_err(|error| error.to_string())?;
     let clock = Instant::now();
     let cleared = runner::routing_environment();
     let gpu = runner::query_gpu(&cleared)?;
@@ -728,5 +737,42 @@ mod tests {
         assert_eq!(report["state"], "rejected");
         assert_eq!(report["reason"], "conversion_limit");
         assert_eq!(report["applied"]["requested_gib"], 16);
+    }
+
+    #[test]
+    fn probe_run_rejects_multi_gguf_directory_with_shard_guidance() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("vf-probe-multi-gguf-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model-00001-of-00002.gguf"), b"GGUF\x03\x00\x00\x00").unwrap();
+        std::fs::write(dir.join("engram.gguf"), b"GGUF\x03\x00\x00\x00").unwrap();
+        let err = run(dir.clone(), None).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("2 GGUF files"), "unexpected error: {err}");
+        assert!(err.contains("first model .gguf shard"), "unexpected error: {err}");
+        assert!(err.contains("--model"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn finalize_speculative_head_clears_opportunistic_selection_when_unavailable() {
+        let mut gguf_no_mtp = json!({
+            "selected_by_policy": true,
+            "loaded": false,
+            "kind": "mtp",
+        });
+        finalize_speculative_head(&mut gguf_no_mtp, &json!(false), false);
+        assert_eq!(gguf_no_mtp["available"], false);
+        assert_eq!(gguf_no_mtp["selected_by_policy"], false);
+        assert_eq!(gguf_no_mtp["executed"], false);
+
+        let mut declared_head = json!({
+            "selected_by_policy": true,
+            "loaded": true,
+            "kind": "mtp",
+        });
+        finalize_speculative_head(&mut declared_head, &json!(true), true);
+        assert_eq!(declared_head["available"], true);
+        assert_eq!(declared_head["selected_by_policy"], true);
+        assert_eq!(declared_head["executed"], true);
     }
 }

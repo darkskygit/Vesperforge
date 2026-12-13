@@ -102,7 +102,9 @@ impl StreamMode {
 
 fn safety_headroom_bytes(streams: usize, recommended: u64) -> u64 {
     let recommended = if recommended == 0 { 192 << 30 } else { recommended };
-    let base = (recommended / 8).clamp(8 << 30, 24 << 30);
+    let base = (recommended / 8)
+        .clamp(8 << 30, 24 << 30)
+        .max(default_low_watermark_bytes(recommended));
     let step = (recommended / 12).clamp(3 << 30, 16 << 30);
     base.saturating_add((streams.saturating_sub(1) as u64).saturating_mul(step))
 }
@@ -2890,13 +2892,14 @@ mod tests {
     fn load_policy_scales_across_working_sets_and_widths() {
         let gib = 1_u64 << 30;
         for (recommended, reclaimable, base, four, expected) in [
-            (48, 51, 8, 20, [[false, false], [false, false], [true, true]]),
-            (96, 100, 12, 36, [[false, false], [false, false], [false, true]]),
-            (192, 200, 24, 72, [[false, false], [false, false], [false, false]]),
-            (240, 240, 24, 72, [[false, false], [false, false], [false, false]]),
+            (48, 51, 48 * gib / 5, 48 * gib / 5 + 12 * gib, [[false, false], [false, true], [true, true]]),
+            (96, 100, 96 * gib / 5, 96 * gib / 5 + 24 * gib, [[false, false], [false, false], [false, true]]),
+            (120, 120, 20 * gib, 50 * gib, [[false, false], [false, false], [false, true]]),
+            (192, 200, 24 * gib, 72 * gib, [[false, false], [false, false], [false, false]]),
+            (240, 240, 24 * gib, 72 * gib, [[false, false], [false, false], [false, false]]),
         ] {
-            assert_eq!(safety_headroom_bytes(1, recommended * gib), base * gib);
-            assert_eq!(safety_headroom_bytes(4, recommended * gib), four * gib);
+            assert_eq!(safety_headroom_bytes(1, recommended * gib), base);
+            assert_eq!(safety_headroom_bytes(4, recommended * gib), four);
             // Qwen4 oQ4, Qwen4 Q4_K_M and Flash-Next, respectively.
             for ((backbone, table), streams_at_load) in [
                 ((10 * gib, 12 * gib), expected[0]),
@@ -2913,6 +2916,24 @@ mod tests {
                 }
             }
         }
+        // On a 128 GiB host (recommended 120 GiB), load headroom matches the 20 GiB runtime
+        // eviction watermark so a 99.44 GiB checkpoint streams at load instead of reading
+        // resident tables only to evict them on the first step.
+        assert!(should_stream_at_load(
+            StreamMode::Auto,
+            70 * gib,
+            30 * gib,
+            1,
+            Some([120 * gib, 117 * gib, 1, 0]),
+        ));
+        // On a 256 GiB host (recommended 240 GiB), load headroom stays 24 GiB (unchanged).
+        assert!(!should_stream_at_load(
+            StreamMode::Auto,
+            70 * gib,
+            30 * gib,
+            1,
+            Some([240 * gib, 124 * gib, 1, 0]),
+        ));
         // The same GGUF fits at width one with 50 GiB reclaimable.
         for (width, stream) in [(1, false), (4, true)] {
             assert_eq!(should_stream_at_load(StreamMode::Auto, 18 * gib + 3 * gib / 5,
