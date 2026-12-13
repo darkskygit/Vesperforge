@@ -312,6 +312,91 @@ inline SconvBatch static_sconv_batch(const ProjectionSlice& x, std::span<const A
     return sconv_batch(x, states, ends, weight.weight, std::nullopt, 1, 1);
 }
 
+// Fused static SConv + BF16 rounding + FP32 residual addition (0-ULP identical to
+// residual + mx::astype(static_sconv_batch(...).output, mx::float32)).
+inline SconvBatch static_sconv_batch_add_residual(
+    const ProjectionSlice& x, std::span<const Array> states, const Array& ends,
+    const StaticSconvWeights& weight, const Array& residual) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_static_sconv_add_res",
+        {"x", "s0", "s1", "s2", "s3", "ends", "weight", "residual", "dims"},
+        {"out", "history"}, R"metal(
+        const int rows = dims[0], cols = dims[1], lanes = dims[2];
+        const int stride = dims[3], offset = dims[4];
+        const int c = int(thread_position_in_grid.x);
+        const int y = int(thread_position_in_grid.y);
+        if (c >= cols || y >= rows + lanes * 3) return;
+        const device bfloat16_t* states[4] = {s0, s1, s2, s3};
+        if (y >= rows) {
+            const int lane = (y - rows) / 3;
+            const int index = ends[lane + 1] - 3 + (y - rows) % 3;
+            const int t = index - ends[lane];
+            history[size_t(y - rows) * cols + c] = t < 0
+                ? states[lane][size_t(t + 3) * cols + c] : x[size_t(index) * stride + offset + c];
+            return;
+        }
+        int lane = 0;
+        while (y >= ends[lane + 1]) ++lane;
+        const int t = y - ends[lane];
+        float acc = 0.0f;
+        #pragma unroll
+        for (int tap = 0; tap < 4; ++tap) {
+            const int lag = 3 - tap;
+            const float a = float(lag > t ? states[lane][size_t(3 + t - lag) * cols + c]
+                                          : x[size_t(y - lag) * stride + offset + c]);
+            const float w = float(weight[size_t(c) * 4 + tap]);
+            acc += w * a;
+        }
+        const float inv = 0.44721359549995793928f;
+        const size_t idx = size_t(y) * cols + c;
+        const bfloat16_t conv = bfloat16_t((float(x[size_t(y) * stride + offset + c]) + acc) * inv);
+        out[idx] = residual[idx] + float(conv);
+        )metal", "", true);
+    const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
+    if (lanes < 1 || lanes > 4) throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
+    const Array res_f = residual.dtype() == mx::float32 ? residual : mx::astype(residual, mx::float32);
+    const Array res_c = res_f.flags().row_contiguous ? res_f : mx::contiguous(res_f);
+    std::vector<Array> args{x.source};
+    for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
+    args.insert(args.end(), {ends, weight.weight, res_c});
+    const int32_t dims_data[] = {rows, cols, lanes, x.stride(), x.offset};
+    args.emplace_back(dims_data, mx::Shape{5}, mx::int32);
+    auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}}, {mx::float32, mx::bfloat16},
+                      {cols, rows + lanes * 3, 1}, {std::min(cols, 128), 1, 1},
+                      {}, std::nullopt, false, {});
+    return {out[0], out[1]};
+}
+
+// Fused post-projection gating for MessageController (0-ULP identical to
+// mx::tanh(raw_gates), split into forget/gain, and (1 - forget) * x + gain * m).
+inline Array message_controller_gate_mix_metal(
+    const Array& raw_gates, const Array& x_f, const Array& m_f) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_mc_gate_mix", {"gates", "x", "m", "dims"}, {"out"}, R"metal(
+        #pragma clang fp contract(off)
+        const uint col = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint d = dims[0], rows = dims[1];
+        if (col < d && row < rows) {
+            const size_t g_base = size_t(row) * (size_t(d) * 2u);
+            const size_t idx = size_t(row) * size_t(d) + size_t(col);
+            const float forget = metal::precise::tanh(gates[g_base + size_t(col)]);
+            const float gain = metal::precise::tanh(gates[g_base + size_t(d) + size_t(col)]);
+            const float keep = 1.0f - forget;
+            const float lhs = keep * x[idx];
+            const float rhs = gain * m[idx];
+            out[idx] = lhs + rhs;
+        }
+        )metal", "", true);
+    const Array gc = raw_gates.flags().row_contiguous ? raw_gates : mx::contiguous(raw_gates);
+    const Array xc = x_f.flags().row_contiguous ? x_f : mx::contiguous(x_f);
+    const Array mc = m_f.flags().row_contiguous ? m_f : mx::contiguous(m_f);
+    const int rows = xc.shape(0), d = xc.shape(1);
+    const int32_t dims_data[] = {d, rows};
+    return kernel({gc, xc, mc, Array(dims_data, {2}, mx::int32)}, {{rows, d}}, {mx::float32},
+                  {d, rows, 1}, {std::min(d, 256), 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
 inline SconvBatch dynamic_sconv_batch(const ProjectionSlice& x, const Array& h, std::span<const Array> states,
                                       const Array& ends, const DynamicSconvWeights& weight,
                                       int heads, int head_dim, bool exact_lanes) {

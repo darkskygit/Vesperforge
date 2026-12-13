@@ -54,24 +54,41 @@ Array block_attn_res(const std::vector<Array>& blocks,
     return y;
 }
 
+namespace {
+
+Array message_controller_mix_with_rms(const Array& x_f,
+                                      const Array& x_rms,
+                                      const Array& message,
+                                      const MessageControllerWeights& w,
+                                      float eps,
+                                      bool exact_lanes) {
+    Array m_f = message.dtype() == mx::float32 ? message : mx::astype(message, mx::float32);
+    Array u = mx::concatenate({x_rms, unweighted_rms_norm_f32(m_f, eps)}, -1);
+    Array z = linear_project(mx::astype(u, mx::bfloat16), w.down_weight, exact_lanes, mx::bfloat16);
+    Array raw_gates = w.forget_gain
+        ? linear_project(z, *w.forget_gain, exact_lanes, mx::float32)
+        : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
+                           linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1);
+    if (mx::default_device() == mx::Device::gpu) {
+        return message_controller_gate_mix_metal(raw_gates, x_f, m_f);
+    }
+    Array gates = mx::tanh(raw_gates);
+    const int d = x_f.shape(1);
+    Array forget = mx::slice(gates, {0, 0}, {x_f.shape(0), d});
+    Array gain = mx::slice(gates, {0, d}, {x_f.shape(0), 2 * d});
+    return (Array(1.0f, mx::float32) - forget) * x_f + gain * m_f;
+}
+
+}  // namespace
+
 Array message_controller_mix(const Array& x,
                              const Array& message,
                              const MessageControllerWeights& w,
                              float eps,
                              bool exact_lanes) {
     Array x_f = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-    Array m_f = message.dtype() == mx::float32 ? message : mx::astype(message, mx::float32);
-    Array u = mx::concatenate(
-        {unweighted_rms_norm_f32(x_f, eps), unweighted_rms_norm_f32(m_f, eps)}, -1);
-    Array z = linear_project(mx::astype(u, mx::bfloat16), w.down_weight, exact_lanes, mx::bfloat16);
-    Array gates = mx::tanh(w.forget_gain
-        ? linear_project(z, *w.forget_gain, exact_lanes, mx::float32)
-        : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
-                           linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1));
-    const int d = x.shape(1);
-    Array forget = mx::slice(gates, {0, 0}, {x.shape(0), d});
-    Array gain = mx::slice(gates, {0, d}, {x.shape(0), 2 * d});
-    return (Array(1.0f, mx::float32) - forget) * x_f + gain * m_f;
+    Array x_rms = unweighted_rms_norm_f32(x_f, eps);
+    return message_controller_mix_with_rms(x_f, x_rms, message, w, eps, exact_lanes);
 }
 
 namespace {
@@ -186,12 +203,14 @@ inline void run_logical_visit(const Inkling2Model& model,
                              model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
                              cfg.rms_norm_eps);
         if (messages.has_value()) {
-            Array q_in = message_controller_mix(a_in, messages->m_q, lw.controllers->attn,
-                                                cfg.rms_norm_eps, exact_lanes);
-            Array k_in = message_controller_mix(a_in, messages->m_k, lw.controllers->k,
-                                                cfg.rms_norm_eps, exact_lanes);
-            Array v_in = message_controller_mix(a_in, messages->m_v, lw.controllers->v,
-                                                cfg.rms_norm_eps, exact_lanes);
+            Array a_f = a_in.dtype() == mx::float32 ? a_in : mx::astype(a_in, mx::float32);
+            Array a_rms = unweighted_rms_norm_f32(a_f, cfg.rms_norm_eps);
+            Array q_in = message_controller_mix_with_rms(
+                a_f, a_rms, messages->m_q, lw.controllers->attn, cfg.rms_norm_eps, exact_lanes);
+            Array k_in = message_controller_mix_with_rms(
+                a_f, a_rms, messages->m_k, lw.controllers->k, cfg.rms_norm_eps, exact_lanes);
+            Array v_in = message_controller_mix_with_rms(
+                a_f, a_rms, messages->m_v, lw.controllers->v, cfg.rms_norm_eps, exact_lanes);
             h_q = rms_norm_v2(q_in, *lw.attn_norm, cfg.rms_norm_eps);
             h_k = rms_norm_v2(k_in, *lw.attn_norm, cfg.rms_norm_eps);
             h_v = rms_norm_v2(v_in, *lw.attn_norm, cfg.rms_norm_eps);
@@ -380,21 +399,25 @@ inline void run_logical_visit(const Inkling2Model& model,
         attention_all = single_lane ? attention[0] : mx::concatenate(attention, 0);
     }
     Array attn_proj = project(gate_attn_metal(attention_all, g_all), aw.wo_ud);
-    Array attn_out = static_conv(attn_proj, &SconvLayerState::attn_conv, lw.attn_sconv);
 
     // 4. MLP input via BlockAttnRes + optional MessageController + mlp_norm.
     const bool block_boundary = (phys_layer % cfg.n_layers_per_attn_res_block) == 0;
     Array m_in(0.0f);
+    Array attn_residual(0.0f);
     if (block_boundary) {
+        Array attn_out = static_conv(attn_proj, &SconvLayerState::attn_conv, lw.attn_sconv);
         std::vector<Array> tmp_blocks = blocks;
         tmp_blocks.push_back(partial);
-        Array tmp_partial = mx::astype(attn_out, mx::float32);
-        m_in = block_attn_res(tmp_blocks, tmp_partial,
+        attn_residual = mx::astype(attn_out, mx::float32);
+        m_in = block_attn_res(tmp_blocks, attn_residual,
                               model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
                               cfg.rms_norm_eps);
     } else {
-        Array tmp_partial = partial + mx::astype(attn_out, mx::float32);
-        m_in = block_attn_res(blocks, tmp_partial,
+        attn_residual = convolution(&SconvLayerState::attn_conv, [&](const auto& states) {
+            return static_sconv_batch_add_residual(
+                attn_proj, states, lane_ends, lw.attn_sconv, partial);
+        });
+        m_in = block_attn_res(blocks, attn_residual,
                               model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
                               cfg.rms_norm_eps);
     }
@@ -404,7 +427,7 @@ inline void run_logical_visit(const Inkling2Model& model,
     }
     Array h_mlp = rms_norm_v2(m_in, lw.mlp_norm, cfg.rms_norm_eps);
 
-    // 5. Shared MoE forward across all lanes, then per-lane post-MLP static SConv.
+    // 5. Shared MoE forward across all lanes, then fused post-MLP static SConv + FP32 residual.
     Array moe_raw = inkling2_moe_forward(h_mlp, lw.moe, cfg, exact_lanes);
     if (!verify_sconv_inputs.empty()) {
         auto k_in = k_all.view();
@@ -412,16 +435,14 @@ inline void run_logical_visit(const Inkling2Model& model,
         verify_sconv_inputs[cid].emplace(VerifySconvInputs{k_in, v_in, attn_proj, moe_raw});
         pending_roots.insert(pending_roots.end(), {k_in, v_in, attn_proj, moe_raw});
     }
-    Array mlp_out = static_conv(moe_raw, &SconvLayerState::mlp_conv, lw.mlp_sconv);
-    for (const auto& lane : lanes) lane.session->sconv_state(cid).collect_roots(pending_roots);
-
-    // 6. Finalize layer residual state in FP32.
     if (block_boundary) {
         blocks.push_back(partial);
-        partial = mx::astype(attn_out, mx::float32) + mx::astype(mlp_out, mx::float32);
-    } else {
-        partial = partial + mx::astype(attn_out, mx::float32) + mx::astype(mlp_out, mx::float32);
     }
+    partial = convolution(&SconvLayerState::mlp_conv, [&](const auto& states) {
+        return static_sconv_batch_add_residual(
+            moe_raw, states, lane_ends, lw.mlp_sconv, attn_residual);
+    });
+    for (const auto& lane : lanes) lane.session->sconv_state(cid).collect_roots(pending_roots);
     // Pipeline every 6-visit block during large prefills so CPU graph building overlaps
     // GPU execution and transient MoE buffers recycle cleanly across the 48 visits.
     if (total_rows >= 256 && is_global && visit_idx + 1 < cfg.num_visits()) {
@@ -657,10 +678,10 @@ inline PrunedFinalResult run_pruned_last_visit(
     Array moe_raw_tail = inkling2_moe_forward(h_mlp_tail, lw.moe, cfg, exact_lanes);
 
     const Array mlp_ends_arr(mlp_ends.data(), {static_cast<int>(mlp_ends.size())}, mx::int32);
-    Array mlp_out_tail = convolution(&SconvLayerState::mlp_conv, [&](const auto& states) {
-        return static_sconv_batch(moe_raw_tail, states, mlp_ends_arr, lw.mlp_sconv);
+    Array next_partial_mlp = convolution(&SconvLayerState::mlp_conv, [&](const auto& states) {
+        return static_sconv_batch_add_residual(
+            moe_raw_tail, states, mlp_ends_arr, lw.mlp_sconv, tmp_partial_mlp);
     });
-    Array next_partial_mlp = tmp_partial_mlp + mx::astype(mlp_out_tail, mx::float32);
     for (const auto& lane : lanes) lane.session->sconv_state(cid).collect_roots(pending_roots);
 
     if (out_ends.back() == 0) {

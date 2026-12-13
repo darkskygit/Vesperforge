@@ -12,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -328,6 +329,69 @@ void test_packed_consumers(bool bench) {
     }
 }
 
+void test_message_controller_and_sconv_residual_zero_ulp() {
+    constexpr int d = 2304;
+    auto memcmp_equal = [](const Array& a, const Array& b) {
+        if (a.dtype() != b.dtype() || a.shape() != b.shape()) return false;
+        Array ac = a.flags().row_contiguous ? a : mx::contiguous(a);
+        Array bc = b.flags().row_contiguous ? b : mx::contiguous(b);
+        mx::eval({ac, bc});
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+
+    for (int rows : {1, 8, 64, 1024}) {
+        // 1. A1-narrow: fused post-projection gating vs unfused mx::tanh + slice + mix (0-ULP).
+        auto raw_gates = mx::random::uniform(-6.0f, 6.0f, {rows, 2 * d}, mx::float32,
+                                             mx::random::key(200 + rows));
+        auto x_f = mx::random::uniform(-3.0f, 3.0f, {rows, d}, mx::float32,
+                                       mx::random::key(300 + rows));
+        auto m_f = mx::random::uniform(-3.0f, 3.0f, {rows, d}, mx::float32,
+                                       mx::random::key(400 + rows));
+        Array ref_gates = mx::tanh(raw_gates);
+        Array ref_forget = mx::slice(ref_gates, {0, 0}, {rows, d});
+        Array ref_gain = mx::slice(ref_gates, {0, d}, {rows, 2 * d});
+        Array ref_mix = (Array(1.0f, mx::float32) - ref_forget) * x_f + ref_gain * m_f;
+        Array fused_mix = message_controller_gate_mix_metal(raw_gates, x_f, m_f);
+        check(memcmp_equal(fused_mix, ref_mix),
+              "A1-narrow message_controller_gate_mix_metal diverged from unfused reference");
+
+        // 2. A3-narrow: fused static SConv + BF16 round + FP32 residual vs unfused (0-ULP).
+        auto x = sample({rows, d}, 500 + rows);
+        auto residual = mx::random::uniform(-2.0f, 2.0f, {rows, d}, mx::float32,
+                                            mx::random::key(600 + rows));
+        StaticSconvWeights sw;
+        sw.weight = sample({d, 1, 4}, 700 + rows);
+        std::vector<int32_t> ends_vec;
+        int lanes = 1;
+        if (rows == 1) {
+            ends_vec = {0, 1};
+            lanes = 1;
+        } else if (rows == 8) {
+            ends_vec = {0, 1, 3, 5, 8};
+            lanes = 4;
+        } else if (rows == 64) {
+            ends_vec = {0, 7, 23, 64};
+            lanes = 3;
+        } else {
+            ends_vec = {0, 127, 511, 768, 1024};
+            lanes = 4;
+        }
+        Array ends(ends_vec.data(), {static_cast<int>(ends_vec.size())}, mx::int32);
+        std::vector<Array> states;
+        for (int l = 0; l < lanes; ++l) {
+            states.push_back(sample({3, d}, 800 + rows + l));
+        }
+        auto ref_conv = static_sconv_batch(x, states, ends, sw);
+        Array ref_res = residual + mx::astype(ref_conv.output, mx::float32);
+        auto fused_res = static_sconv_batch_add_residual(x, states, ends, sw, residual);
+        check(memcmp_equal(fused_res.output, ref_res),
+              "A3-narrow static_sconv_batch_add_residual output diverged from unfused reference");
+        check(memcmp_equal(fused_res.history, ref_conv.history),
+              "A3-narrow static_sconv_batch_add_residual history diverged from unfused reference");
+    }
+    std::cout << "PASS: A1-narrow message_controller_gate_mix and A3-narrow static_sconv_add_res 0-ULP\n";
+}
+
 void benchmark() {
     {
         constexpr int d = 2304;
@@ -371,6 +435,7 @@ int main(int argc, char** argv) {
         test_pack();
         test_residual_and_norm();
         test_prep_and_sconv();
+        test_message_controller_and_sconv_residual_zero_ulp();
         test_moe_reduction();
         const bool bench = argc > 1 && std::string_view(argv[1]) == "--bench";
         test_packed_consumers(bench);
