@@ -404,7 +404,9 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
             "/v1/sessions/{session}/branches/{branch}/context/probe",
             post(context_probe).layer(DefaultBodyLimit::max(MAX_PROBE_BODY_BYTES)),
         )
+        .route("/v1/models", get(list_models))
         .route("/v1/models/{id}/warm", post(warm_model))
+        .route("/v1/models/{id}/evict", post(evict_model))
         .route("/v1/teams/{team}", get(team_snapshot))
         .route("/v1/teams/{team}/events", get(team_events))
         .route(
@@ -764,6 +766,27 @@ async fn warm_model(State(state): State<AppState>, Path(id): Path<String>) -> Re
         StatusCode::OK
     };
     (status, [(header::CACHE_CONTROL, "no-store")], Json(outcome)).into_response()
+}
+
+async fn list_models(State(state): State<AppState>) -> Response {
+    let view = state.kernel.refresh_models().await;
+    ([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response()
+}
+
+async fn evict_model(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let (outcome, view) = state.kernel.evict_model(&id).await;
+    let status = if outcome.status == "failed" {
+        StatusCode::BAD_GATEWAY
+    } else {
+        StatusCode::OK
+    };
+    let body = json!({
+        "supported": outcome.supported,
+        "status": outcome.status,
+        "models": view.models,
+        "wired_limit_bytes": view.wired_limit_bytes,
+    });
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 #[derive(Deserialize)]

@@ -39,6 +39,12 @@ const MAX_SCENE_IMAGES = 16;
 const MAX_BITMAP_EDGE = 512;
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const sceneImages = new Map();
+// Local previews of pasted or dropped images, keyed by a random 64 hex handle, drawn until the
+// upload returns the content hash. Files stay until their upload succeeds so a failed one can
+// be sent again.
+const MAX_LOCAL_PREVIEWS = 32;
+const localPreviews = new Map();
+const pendingUploads = new Map();
 let loadingSceneImages = false;
 let canLoadImages = false;
 let sceneImageRevision = 0;
@@ -432,6 +438,7 @@ function dropSceneImage(hash, entry) {
   sceneImages.delete(hash);
   entry.controller?.abort();
   entry.bitmap?.close();
+  entry.full?.close();
   sceneImageRevision += 1;
 }
 
@@ -442,39 +449,72 @@ function clearSceneImages() {
 function syncSceneImages(...layers) {
   if (!canLoadImages || addressLoad) return;
   let visible;
+  let full;
+  const dpr = devicePixelRatio || 1;
   scan: for (const commands of layers) {
     for (const cmd of commands) {
       if (cmd.op === "image" && typeof cmd.hash === "string" &&
-          cmd.hash.length === 64 && !/[^0-9a-f]/.test(cmd.hash)) {
+          cmd.hash.length === 64 && !/[^0-9a-f]/.test(cmd.hash) && !localPreviews.has(cmd.hash)) {
         visible ??= new Set();
         visible.add(cmd.hash);
+        if (Math.max(cmd.rect.w, cmd.rect.h) * dpr > MAX_BITMAP_EDGE) {
+          full ??= new Set();
+          full.add(cmd.hash);
+        }
         if (visible.size === MAX_SCENE_IMAGES) break scan;
       }
     }
   }
   for (const [hash, entry] of sceneImages) {
     if (!visible?.has(hash)) dropSceneImage(hash, entry);
+    else if (!full?.has(hash)) dropFullImage(entry);
   }
   if (!visible) return;
   for (const hash of visible) {
     if (!sceneImages.has(hash)) sceneImages.set(hash, { state: "queued" });
+    const entry = sceneImages.get(hash);
+    if (full?.has(hash) && entry.downscaled && !entry.full && !entry.fullLoading) {
+      entry.fullWanted = true;
+    }
   }
   if (sceneImages.size > 0) void loadSceneImages();
 }
 
-async function decodeSceneImage(blob) {
+function dropFullImage(entry) {
+  entry.fullWanted = false;
+  if (entry.full) {
+    entry.full.close();
+    entry.full = null;
+    sceneImageRevision += 1;
+  }
+}
+
+// Decodes an image and keeps its longest edge within `MAX_BITMAP_EDGE`. Also returns the size of
+// the original.
+async function decodeBounded(blob) {
   const source = await createImageBitmap(blob);
-  const edge = Math.max(source.width, source.height);
-  if (edge <= MAX_BITMAP_EDGE) return source;
+  const width = source.width;
+  const height = source.height;
+  const edge = Math.max(width, height);
+  if (edge <= MAX_BITMAP_EDGE) return { bitmap: source, width, height, downscaled: false };
   try {
-    return await createImageBitmap(source, {
-      resizeWidth: Math.max(1, Math.round(source.width * MAX_BITMAP_EDGE / edge)),
-      resizeHeight: Math.max(1, Math.round(source.height * MAX_BITMAP_EDGE / edge)),
+    const bitmap = await createImageBitmap(source, {
+      resizeWidth: Math.max(1, Math.round(width * MAX_BITMAP_EDGE / edge)),
+      resizeHeight: Math.max(1, Math.round(height * MAX_BITMAP_EDGE / edge)),
       resizeQuality: "high",
     });
+    return { bitmap, width, height, downscaled: true };
   } finally {
     source.close();
   }
+}
+
+async function fetchSceneBlob(hash, signal) {
+  const res = await fetch(`/blob/${hash}`, {
+    mode: "same-origin", credentials: "same-origin", redirect: "error", signal,
+  });
+  if (!res.ok || !INLINE_IMAGE_TYPES.has(res.headers.get("content-type"))) return null;
+  return res.blob();
 }
 
 // Read one blob at a time so only one original is being decoded or resized.
@@ -483,26 +523,28 @@ async function loadSceneImages() {
   loadingSceneImages = true;
   try {
     for (const [hash, entry] of sceneImages) {
+      if (entry.state === "ready" && entry.fullWanted && !entry.full) {
+        await loadFullImage(hash, entry);
+        continue;
+      }
       if (entry.state !== "queued") continue;
       entry.state = "loading";
       const controller = new AbortController();
       entry.controller = controller;
       try {
-        const res = await fetch(`/blob/${hash}`, {
-          mode: "same-origin", credentials: "same-origin", redirect: "error", signal: controller.signal,
-        });
-        if (!res.ok || !INLINE_IMAGE_TYPES.has(res.headers.get("content-type"))) {
+        const blob = await fetchSceneBlob(hash, controller.signal);
+        if (!blob) {
           entry.state = "failed";
           continue;
         }
-        const blob = await res.blob();
         if (sceneImages.get(hash) !== entry) continue;
-        const bitmap = await decodeSceneImage(blob);
+        const decoded = await decodeBounded(blob);
         if (sceneImages.get(hash) === entry) {
-          entry.bitmap = bitmap;
+          entry.bitmap = decoded.bitmap;
+          entry.downscaled = decoded.downscaled;
           entry.state = "ready";
         } else {
-          bitmap.close();
+          decoded.bitmap.close();
         }
       } catch (_) {
         entry.state = "failed";
@@ -517,23 +559,62 @@ async function loadSceneImages() {
   } finally {
     loadingSceneImages = false;
   }
+  if ([...sceneImages.values()].some((e) => e.state === "ready" && e.fullWanted && !e.full)) {
+    void loadSceneImages();
+  }
 }
 
-function drawSceneImage(c, { hash, rect }) {
+// The viewer draws an image larger than the bounded bitmap, so it gets the original pixels.
+async function loadFullImage(hash, entry) {
+  entry.fullLoading = true;
+  const controller = new AbortController();
+  entry.controller = controller;
+  try {
+    const blob = await fetchSceneBlob(hash, controller.signal);
+    if (!blob || sceneImages.get(hash) !== entry) return;
+    const bitmap = await createImageBitmap(blob);
+    if (sceneImages.get(hash) === entry && entry.fullWanted) {
+      entry.full = bitmap;
+      sceneImageRevision += 1;
+      scheduleRender();
+    } else {
+      bitmap.close();
+    }
+  } catch (_) {
+    entry.fullWanted = false;
+  } finally {
+    entry.fullLoading = false;
+    entry.controller = null;
+  }
+}
+
+function drawSceneImage(c, { hash, rect, cover, radius }) {
   const entry = sceneImages.get(hash);
-  if (entry?.bitmap) {
-    const { bitmap } = entry;
-    const scale = Math.min(rect.w / bitmap.width, rect.h / bitmap.height);
+  const bitmap = localPreviews.get(hash)?.bitmap ?? entry?.full ?? entry?.bitmap;
+  if (bitmap) {
+    const fit = cover ? Math.max : Math.min;
+    const scale = fit(rect.w / bitmap.width, rect.h / bitmap.height);
     const w = bitmap.width * scale;
     const h = bitmap.height * scale;
+    c.save();
+    if (cover || radius > 0) {
+      drawRoundedRect(c, rect, radius || 0);
+      c.clip();
+    }
+    // At two or more device pixels per original pixel the viewer shows the pixels as they are.
+    // A bounded stand-in, drawn while the original decodes, stays smooth.
+    const original = bitmap === entry?.full || localPreviews.has(hash) || entry?.downscaled === false;
+    c.imageSmoothingEnabled = !(original && scale * (devicePixelRatio || 1) >= 2);
+    c.imageSmoothingQuality = "high";
     c.drawImage(bitmap, rect.x + (rect.w - w) / 2, rect.y + (rect.h - h) / 2, w, h);
+    c.restore();
     return;
   }
   const style = getComputedStyle(canvas);
   c.save();
   c.strokeStyle = style.getPropertyValue("--sep").trim();
   c.lineWidth = 1;
-  drawRoundedRect(c, rect, 8);
+  drawRoundedRect(c, rect, radius || 8);
   c.stroke();
   if (!entry || entry.state === "failed") {
     const size = Math.min(20, rect.w, rect.h);
@@ -1673,9 +1754,28 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       }
       break;
     }
-    case "warm_model":
-      await fetch(`/v1/models/${encodeURIComponent(intent.model)}/warm`, { method: "POST" })
-        .catch((err) => console.warn("warm model failed", err));
+    case "warm_model": {
+      const warm = await fetch(`/v1/models/${encodeURIComponent(intent.model)}/warm`, { method: "POST" })
+        .catch((err) => { console.warn("warm model failed", err); return null; });
+      if (warm?.status === 401) {
+        requireSignIn(intentGeneration);
+        break;
+      }
+      await readModelCatalog(() => fetch("/v1/models"), intentGeneration);
+      break;
+    }
+    case "evict_model":
+      await readModelCatalog(
+        () => fetch(`/v1/models/${encodeURIComponent(intent.model)}/evict`, { method: "POST" }),
+        intentGeneration,
+        `Could not unload ${intent.model}`,
+      );
+      break;
+    case "refresh_models":
+      await readModelCatalog(() => fetch("/v1/models"), intentGeneration);
+      break;
+    case "retry_attachment":
+      await uploadAttachment(intent.id);
       break;
     case "copy_text":
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -2942,50 +3042,128 @@ function openAttachmentPicker() {
   attachmentInput.click();
 }
 
+function randomHandle() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function keepLocalPreview(handle, bitmap) {
+  localPreviews.set(handle, { bitmap });
+  while (localPreviews.size > MAX_LOCAL_PREVIEWS) {
+    const [oldest, entry] = localPreviews.entries().next().value;
+    entry.bitmap.close();
+    localPreviews.delete(oldest);
+  }
+}
+
 async function uploadAndAttachFiles(files, eventType) {
-  const metas = files.map((file, idx) => ({
-    id: `att-${Date.now()}-${idx}`,
-    name: file.name || "attachment",
-    mime: file.type || "application/octet-stream",
-    byte_len: file.size || 0,
+  const metas = await Promise.all(files.map(async (file, idx) => {
+    const meta = {
+      id: `att-${Date.now()}-${idx}`,
+      name: file.name || "attachment",
+      mime: file.type || "application/octet-stream",
+      byte_len: file.size || 0,
+    };
+    if (INLINE_IMAGE_TYPES.has(meta.mime)) {
+      try {
+        const decoded = await decodeBounded(file);
+        const handle = randomHandle();
+        keepLocalPreview(handle, decoded.bitmap);
+        Object.assign(meta, { width: decoded.width, height: decoded.height, preview: handle });
+      } catch (_) {}
+    }
+    return meta;
   }));
   await dispatchAndExecute({ type: eventType, files: metas });
-
   for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    const meta = metas[i];
-    const generation = addressGeneration;
-    try {
-      const res = await fetch("/blob", {
-        method: "POST",
-        headers: {
-          "content-type": meta.mime,
-          "x-file-name": encodeURIComponent(meta.name),
-        },
-        body: file,
-      });
-      if (!res.ok) {
-        await dispatchAndExecute({
-          type: "composer_attachment_updated",
-          id: meta.id,
-          state: { status: "failed", message: `HTTP ${res.status}` },
-        });
-        if (res.status === 401) requireSignIn(generation);
-        continue;
-      }
-      const data = await res.json();
-      await dispatchAndExecute({
+    pendingUploads.set(metas[i].id, { file: files[i], meta: metas[i] });
+  }
+  for (const meta of metas) await uploadAttachment(meta.id);
+}
+
+// Posts one file with XMLHttpRequest, so the tray sees upload progress. Progress reaches the
+// view in steps of at least 2 percent.
+function postBlob(file, meta, onProgress) {
+  return new Promise((resolveUpload) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/blob");
+    xhr.setRequestHeader("content-type", meta.mime);
+    xhr.setRequestHeader("x-file-name", encodeURIComponent(meta.name));
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) onProgress(Math.floor((ev.loaded / ev.total) * 100));
+    };
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch (_) {}
+      resolveUpload({ status: xhr.status, data });
+    };
+    xhr.onerror = () => resolveUpload({ status: 0, data: null, error: "network error" });
+    xhr.onabort = () => resolveUpload({ status: 0, data: null, error: "aborted" });
+    xhr.send(file);
+  });
+}
+
+async function uploadAttachment(id) {
+  const pending = pendingUploads.get(id);
+  if (!pending) return;
+  const { file, meta } = pending;
+  const generation = addressGeneration;
+  let shown = 0;
+  const res = await postBlob(file, meta, (pct) => {
+    if (pct < 100 && pct - shown >= 2) {
+      shown = pct;
+      void dispatchAndExecute({
         type: "composer_attachment_updated",
-        id: meta.id,
-        state: { status: "ready", recipe_hash: data.hash || "" },
-      });
-    } catch (err) {
-      await dispatchAndExecute({
-        type: "composer_attachment_updated",
-        id: meta.id,
-        state: { status: "failed", message: String(err) },
+        id,
+        state: { status: "uploading", progress_pct: pct },
       });
     }
+  });
+  if (res.status >= 200 && res.status < 300) {
+    pendingUploads.delete(id);
+    await dispatchAndExecute({
+      type: "composer_attachment_updated",
+      id,
+      state: { status: "ready", recipe_hash: res.data?.hash || "" },
+    });
+    return;
+  }
+  await dispatchAndExecute({
+    type: "composer_attachment_updated",
+    id,
+    state: { status: "failed", message: res.error || `HTTP ${res.status}` },
+  });
+  if (res.status === 401) requireSignIn(generation);
+}
+
+// Each model list read takes a number when it starts. An answer older than the last one
+// applied is dropped, so a slow read never puts back a state the person already moved past.
+let modelCatalogSeq = 0;
+let modelCatalogApplied = 0;
+
+async function readModelCatalog(request, generation, failure = null) {
+  const seq = ++modelCatalogSeq;
+  const res = await request().catch(() => null);
+  if (res?.status === 401) {
+    requireSignIn(generation);
+    return;
+  }
+  let page = null;
+  try {
+    page = res ? await res.json() : null;
+  } catch (_) {}
+  if (seq < modelCatalogApplied || generation !== addressGeneration) return;
+  // A failed unload still answers with the list the server holds now.
+  if (Array.isArray(page?.models)) {
+    modelCatalogApplied = seq;
+    await dispatchAndExecute({
+      type: "models_loaded",
+      page: { models: page.models, wired_limit_bytes: page.wired_limit_bytes ?? null },
+      error: res?.ok ? null : failure,
+    });
+  } else if (!res?.ok && failure) {
+    await dispatchAndExecute({ type: "models_loaded", page: { models: [], wired_limit_bytes: null }, error: failure });
   }
 }
 
@@ -3013,6 +3191,13 @@ async function boot() {
       client.set_dark_mode(themeParam === "dark");
     }
     if (demoParam && typeof client.load_demo_state === "function") {
+      // Fixture scenes name images by fixed handles. The screenshot host registers a picture for
+      // each, kept at full size so the viewer's 100% frame shows real pixels.
+      window.__vfDemoImage = async (hash, blob) => {
+        localPreviews.set(hash, { bitmap: await createImageBitmap(blob) });
+        sceneImageRevision += 1;
+        scheduleRender();
+      };
       window.__vfDemoTrigger = (action) => {
         client.set_now_ms(Math.floor(performance.now()));
         client.trigger_demo_action(action);

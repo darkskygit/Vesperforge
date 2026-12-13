@@ -1,9 +1,13 @@
 use vf_harness_proto::events::RunPhase;
 
 use crate::app::team::TeamState;
+use vf_harness_proto::models::ModelState;
+
+use crate::composer::DraftAttachment;
+use crate::deck_popovers::{ModelMenu, ModelMenuRow, ModelSlot};
 use crate::launchpad::{LaunchpadModelItem, ModelResidency};
 use crate::pulse::{PulseState, TelemetryTracker};
-use crate::state::{CacheProbeStatus, ClientState};
+use crate::state::{ClientState, PathModelOption};
 
 use super::{exec_command_str, format_ctx_short};
 
@@ -138,6 +142,137 @@ pub fn build_pulse_state(
     }
 }
 
+/// The residency dot of a model, strictly from what the server reported. `None` when the
+/// endpoint reports no model lifecycle, so no dot is drawn.
+pub fn model_residency(
+    model: &PathModelOption,
+    context_label: impl FnOnce() -> String,
+) -> Option<ModelResidency> {
+    Some(match model.status.state? {
+        ModelState::Loaded | ModelState::Draining => ModelResidency::Hot {
+            context_label: context_label(),
+        },
+        ModelState::Loading | ModelState::Evicting => ModelResidency::Loading {
+            percent: model.status.load_progress_pct,
+        },
+        ModelState::Cold | ModelState::Failed => ModelResidency::Cold,
+    })
+}
+
+/// Why a resident model cannot be unloaded now: the server pins it, or it serves a request.
+pub fn unload_blocked(status: &vf_harness_proto::models::ModelStatus) -> Option<&'static str> {
+    if status.pinned == Some(true) {
+        Some("Pinned")
+    } else if status.active_lanes.unwrap_or(0) > 0 {
+        Some("In use")
+    } else {
+        None
+    }
+}
+
+/// `21.4 GB`, in decimal gigabytes like the server's memory limit.
+pub fn format_gb(bytes: u64) -> String {
+    let gb = bytes as f64 / 1e9;
+    if gb >= 100.0 {
+        format!("{gb:.0} GB")
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+/// Bytes held by resident models and the server's wired limit, when the server reports one.
+pub fn wired_usage(state: &ClientState) -> Option<(u64, u64)> {
+    let limit = state.wired_limit_bytes.filter(|&l| l > 0)?;
+    let used = state
+        .models
+        .iter()
+        .filter(|m| m.status.state.is_some_and(ModelState::is_resident))
+        .filter_map(|m| m.status.resident_wired_bytes)
+        .sum();
+    Some((used, limit))
+}
+
+/// Whether the draft holds an image the selected model cannot read. `false` while the server
+/// has not said what the model reads.
+pub fn draft_blocked_by_modality(state: &ClientState, attachments: &[DraftAttachment]) -> bool {
+    let has_image = attachments.iter().any(|a| a.mime.starts_with("image/"));
+    has_image && selected_model(state).and_then(|m| m.status.reads_images()) == Some(false)
+}
+
+pub fn selected_model(state: &ClientState) -> Option<&PathModelOption> {
+    let id = state.model_selection.as_ref()?.model.as_str();
+    state.models.iter().find(|m| m.id == id)
+}
+
+/// Builds the model menu: each catalog model with its residency, then the selected model's
+/// efforts, then the wired memory line.
+pub fn build_model_menu(state: &ClientState, draft_has_image: bool) -> ModelMenu {
+    let current = state.model_selection.as_ref().map_or("", |s| s.model.as_str());
+    let mut rows: Vec<ModelMenuRow> = state
+        .models
+        .iter()
+        .map(|m| {
+            let residency = model_residency(m, String::new);
+            let (value, value_accent) = match &residency {
+                Some(ModelResidency::Hot { .. }) => (m.status.resident_wired_bytes.map(format_gb), false),
+                Some(ModelResidency::Loading { percent: Some(p) }) => {
+                    (Some(format!("{:.0}%", p.clamp(0.0, 100.0))), true)
+                }
+                _ => (None, false),
+            };
+            let slot = match &residency {
+                Some(ModelResidency::Hot { .. }) => Some(ModelSlot::Unload {
+                    blocked: unload_blocked(&m.status),
+                }),
+                Some(ModelResidency::Cold) => Some(ModelSlot::Preload),
+                _ => None,
+            };
+            ModelMenuRow {
+                id: m.id.clone(),
+                checked: m.id == current,
+                residency,
+                reads_images: draft_has_image && m.status.reads_images() == Some(true),
+                value,
+                value_accent,
+                slot,
+            }
+        })
+        .collect();
+    if rows.is_empty() && !current.is_empty() {
+        rows.push(ModelMenuRow {
+            id: current.to_owned(),
+            checked: true,
+            residency: None,
+            reads_images: false,
+            value: None,
+            value_accent: false,
+            slot: None,
+        });
+    }
+    let efforts = state
+        .models
+        .iter()
+        .find(|m| m.id == current)
+        .map(|m| {
+            // A model with named efforts also takes `auto`, the choice an empty effort means, so
+            // the menu checks the same word the chip shows.
+            let effort = state.model_selection.as_ref().map_or("", |s| s.effort.as_str());
+            let auto = effort.is_empty() || effort == "auto";
+            let named = m.efforts.iter().filter(|e| e.as_str() != "auto").map(|e| (e.clone(), e == effort));
+            (!m.efforts.is_empty())
+                .then(|| ("auto".to_owned(), auto))
+                .into_iter()
+                .chain(named)
+                .collect()
+        })
+        .unwrap_or_default();
+    ModelMenu {
+        rows,
+        efforts,
+        wired: wired_usage(state),
+    }
+}
+
 /// Builds Launchpad model residency items strictly from `ClientState`.
 pub fn build_launchpad_models(state: &ClientState) -> Vec<LaunchpadModelItem> {
     let selected_id = state
@@ -145,10 +280,6 @@ pub fn build_launchpad_models(state: &ClientState) -> Vec<LaunchpadModelItem> {
         .as_ref()
         .map(|s| s.model.as_str())
         .unwrap_or("");
-    let hot_from_probe = state
-        .context_probe
-        .as_ref()
-        .is_some_and(|(_, res)| res.status == CacheProbeStatus::Estimated);
     let ctx_win = state.context.as_ref().and_then(|c| c.window);
     state
         .models
@@ -156,18 +287,21 @@ pub fn build_launchpad_models(state: &ClientState) -> Vec<LaunchpadModelItem> {
         .take(3)
         .map(|m| {
             let is_sel = m.id == selected_id;
-            let residency = if is_sel && hot_from_probe {
-                ModelResidency::Hot {
-                    context_label: ctx_win.map_or_else(String::new, format_ctx_short),
+            let residency = model_residency(m, || {
+                if is_sel {
+                    ctx_win.map_or_else(String::new, format_ctx_short)
+                } else {
+                    String::new()
                 }
-            } else {
-                ModelResidency::Cold
-            };
+            });
+            let resident = matches!(residency, Some(ModelResidency::Hot { .. }));
             LaunchpadModelItem {
                 id: m.id.clone(),
                 name: m.id.clone(),
                 residency,
                 selected: is_sel,
+                resident_gb: m.status.resident_wired_bytes.filter(|_| resident).map(format_gb),
+                unload_blocked: unload_blocked(&m.status),
             }
         })
         .collect()

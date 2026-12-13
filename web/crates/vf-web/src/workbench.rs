@@ -409,7 +409,7 @@ pub fn render_workbench_frame(
         };
         let models = {
             #[cfg(feature = "visual-fixture")]
-            if app.demo.active {
+            if app.demo.active && !app.demo.models.is_empty() {
                 app.demo.models.clone()
             } else {
                 build_launchpad_models(&app.state)
@@ -436,7 +436,7 @@ pub fn render_workbench_frame(
         );
         let vm = build_deck_vm(app, PulseState::Idle, draft_text.clone(), composer_blocked, false, true);
         active_deck_rect = Some(deck_rect);
-        let pulse_h = render_command_deck(
+        let drawn = render_command_deck(
             &mut scene,
             &pal,
             &measurer,
@@ -449,10 +449,11 @@ pub fn render_workbench_frame(
             narrow,
         );
         let slots =
-            crate::deck_tray::DeckTrayState::slot_rects(deck_rect, pulse_h, 0.0, attachments_h);
+            crate::deck_tray::DeckTrayState::slot_rects(deck_rect, drawn.pulse_h, 0.0, attachments_h);
         if let Some(ar) = slots.attachments {
             crate::tray_attachments::render(app, &mut scene, &pal, &measurer, ar, app.now_ms);
         }
+        crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
         crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold);
     } else {
         // Active / Team / Completed Single-Axis Work Stream
@@ -587,7 +588,8 @@ pub fn render_workbench_frame(
             app.bento_scroll_x,
             &bento,
             &turns,
-            app.hovered_turn,
+            // The viewer covers the stream, so no prompt below it shows its hover actions.
+            app.hovered_turn.filter(|_| !app.viewer.is_open()),
             app.turn_menu,
             &mut app.fold,
             &mut app.turn_tops,
@@ -626,7 +628,7 @@ pub fn render_workbench_frame(
         vm.input_extra_h = input_extra_h;
         active_deck_rect = Some(deck_rect);
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-        let pulse_h = render_command_deck(
+        let drawn = render_command_deck(
             &mut scene,
             &pal,
             &measurer,
@@ -640,7 +642,7 @@ pub fn render_workbench_frame(
         );
         let slots = crate::deck_tray::DeckTrayState::slot_rects(
             deck_rect,
-            pulse_h,
+            drawn.pulse_h,
             queue_h,
             attachments_h,
         );
@@ -651,6 +653,7 @@ pub fn render_workbench_frame(
         if let Some(ar) = slots.attachments {
             crate::tray_attachments::render(app, &mut scene, &pal, &measurer, ar, app.now_ms);
         }
+        crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
         crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold);
     }
 
@@ -927,6 +930,12 @@ pub fn render_workbench_frame(
         }
     }
 
+    app.viewer.settle(app.now_ms);
+    {
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        app.viewer.render(&mut scene, &pal, &measurer, Rect::new(0.0, 0.0, vw, vh), narrow, app.now_ms);
+    }
+
     if let Some(prev) = app.last_frame.as_ref() {
         app.tooltip.sync_anchor_from_frame(prev);
     }
@@ -1027,11 +1036,19 @@ fn build_deck_vm(
         .state
         .model_selection
         .as_ref()
-        .and_then(|m| (!m.effort.is_empty()).then(|| m.effort.clone()))
-        .or_else(|| Some("High".to_owned()));
+        .map(|m| {
+            let named = app.state.models.iter().any(|o| o.id == m.model && !o.efforts.is_empty());
+            if !m.effort.is_empty() {
+                Some(m.effort.clone())
+            } else {
+                // An empty effort is `auto`, shown only for a model that has efforts to pick.
+                named.then(|| "auto".to_owned())
+            }
+        })
+        .unwrap_or_else(|| Some("High".to_owned()));
     let ctx_frac = {
         #[cfg(feature = "visual-fixture")]
-        if app.demo.active {
+        if app.demo.active && app.demo.context.is_none() {
             if app.demo.empty_state { 0.0 } else { 0.31 }
         } else {
             app.state.context.as_ref().map_or(0.0, |c| {
@@ -1105,14 +1122,7 @@ fn build_deck_vm(
         }),
         model_name,
         model_effort,
-        model_residency: ModelResidency::Hot {
-            context_label: app
-                .state
-                .context
-                .as_ref()
-                .and_then(|c| c.window)
-                .map_or_else(String::new, crate::composer::format_tokens),
-        },
+        model_residency: deck_residency(app),
         permission_label: perm_label,
         has_session_rules: !app.state.session_rules.is_empty(),
         external_enabled: {
@@ -1129,9 +1139,10 @@ fn build_deck_vm(
         context_fraction: ctx_frac,
         handoff_fraction: handoff_frac,
         context_popover_open: app.composer.usage_popover_open,
-        context_window: app.state.context.as_ref().and_then(|c| c.window),
+        context_popover: build_context_popover(app, ctx_frac, running),
         menu: build_deck_menu(app, is_team, is_launchpad),
-        disabled,
+        // The viewer covers the page, so the text field steps out from under it.
+        disabled: disabled || app.viewer.is_open(),
         is_launchpad,
         workspace_git: {
             #[cfg(feature = "visual-fixture")]
@@ -1154,6 +1165,123 @@ fn build_deck_vm(
             .editing_queue_id
             .is_some(),
         input_extra_h: 0.0,
+        model_menu: (app.composer.model_menu_open && !is_team).then(|| {
+            let draft_has_image = draft_attachments(app).iter().any(|a| a.mime.starts_with("image/"));
+            crate::bridge::build_model_menu(&app.state, draft_has_image)
+        }),
+        send: send_state(app),
+        drop_target: app.composer.drop_target_active,
+    }
+}
+
+fn draft_attachments(app: &VfWebApp) -> Vec<crate::composer::DraftAttachment> {
+    #[cfg(feature = "visual-fixture")]
+    if let Some(items) = &app.demo.draft_attachments {
+        return items.clone();
+    }
+    let (Some(session), Some(branch)) = (app.state.session.as_ref(), app.state.active_branch_id()) else {
+        return Vec::new();
+    };
+    app.composer.draft_for(&session.uid, branch).attachments
+}
+
+/// The chip's dot follows the selected model's reported state.
+fn deck_residency(app: &VfWebApp) -> Option<ModelResidency> {
+    #[cfg(feature = "visual-fixture")]
+    if app.demo.active && app.state.models.is_empty() {
+        return Some(app.demo.deck_residency.clone().unwrap_or(ModelResidency::Hot {
+            context_label: String::new(),
+        }));
+    }
+    let model = crate::bridge::selected_model(&app.state)?;
+    crate::bridge::model_residency(model, String::new)
+}
+
+/// The send key waits for uploads and refuses a draft the model cannot read.
+fn send_state(app: &VfWebApp) -> crate::deck::SendState {
+    use crate::composer::AttachmentUploadState;
+    let attachments = draft_attachments(app);
+    if attachments
+        .iter()
+        .any(|a| matches!(a.state, AttachmentUploadState::Uploading { .. }))
+    {
+        return crate::deck::SendState::Uploading;
+    }
+    if let Some(failed) = attachments
+        .iter()
+        .find(|a| matches!(a.state, AttachmentUploadState::Failed { .. }))
+    {
+        let message = match &failed.state {
+            AttachmentUploadState::Failed { message } => message.as_str(),
+            _ => "",
+        };
+        return crate::deck::SendState::Blocked {
+            reason: format!("{} · {message}", failed.name),
+        };
+    }
+    if crate::bridge::draft_blocked_by_modality(&app.state, &attachments) {
+        let model = crate::bridge::selected_model(&app.state).map_or("", |m| m.id.as_str());
+        return crate::deck::SendState::Blocked {
+            reason: format!("{model} · text only"),
+        };
+    }
+    let text_empty = match (app.state.session.as_ref(), app.state.active_branch_id()) {
+        (Some(session), Some(branch)) => app.composer.draft_for(&session.uid, branch).text.trim().is_empty(),
+        _ => true,
+    };
+    let has_ready = attachments
+        .iter()
+        .any(|a| matches!(a.state, AttachmentUploadState::Ready { .. }));
+    if text_empty && !has_ready {
+        return crate::deck::SendState::Empty;
+    }
+    crate::deck::SendState::Ready
+}
+
+/// The context popover reads the window, the line, a pending preset and the cache: a fresh
+/// probe first, then the last model call's usage.
+fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool) -> crate::deck_popovers::ContextPopover {
+    use crate::state::CacheProbeStatus;
+    let ctx = app.state.context.as_ref();
+    let window = ctx.and_then(|c| c.window).filter(|&w| w > 0);
+    // The line and the solid preset show what is in effect. A preset picked during a run is
+    // drawn dashed until the run takes it.
+    let pending = ctx
+        .and_then(|c| c.pending.as_ref())
+        .and_then(|p| p.ratio)
+        .filter(|_| running);
+    let preset = ctx.map_or(60, |c| c.ratio);
+    let kv = app
+        .state
+        .context_probe
+        .as_ref()
+        .filter(|(_, p)| p.status == CacheProbeStatus::Estimated)
+        .and_then(|(_, p)| Some((p.reusable_tokens?, p.input_tokens.filter(|&t| t > 0)?)))
+        .or_else(|| {
+            let u = app.state.usage_detail.as_ref()?;
+            let read = u.cache_read_tokens?;
+            let prompt = read + u.input_tokens.unwrap_or(0) + u.cache_write_tokens.unwrap_or(0);
+            (prompt > 0).then_some((read, prompt))
+        })
+        .map(|(reused, prompt)| {
+            let pct = ((reused as f64 / prompt as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+            (pct, reused)
+        });
+    let handoff_fraction = app.handoff_tick.value(
+        window.map_or(0.6, |_| f32::from(preset) / 100.0),
+        app.now_ms,
+        app.reduced_motion,
+    );
+    crate::deck_popovers::ContextPopover {
+        fraction,
+        cached_fraction: window.zip(kv).map(|(w, (_, reused))| reused as f32 / w as f32),
+        handoff_fraction,
+        preset,
+        pending,
+        used: ctx.and_then(|c| c.used),
+        window,
+        kv,
+        running,
     }
 }
 
@@ -1175,26 +1303,6 @@ fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool) -> Option<
                 .collect(),
             session_rules: Vec::new(),
         });
-    }
-    if app.composer.model_menu_open && !is_team {
-        let selected = app.state.model_selection.as_ref();
-        let current = selected.map_or("", |s| s.model.as_str());
-        let mut items: Vec<DeckMenuItem> = app
-            .state
-            .models
-            .iter()
-            .map(|m| item(&m.id, None, m.id == current, Some(("composer:select_model", &m.id))))
-            .collect();
-        if items.is_empty() && !current.is_empty() {
-            items.push(item(current, None, true, None));
-        }
-        if let Some(model) = app.state.models.iter().find(|m| m.id == current) {
-            let effort = selected.map_or("", |s| s.effort.as_str());
-            for e in &model.efforts {
-                items.push(item(e, Some("effort".to_owned()), e == effort, Some(("composer:select_effort", e))));
-            }
-        }
-        return Some(DeckMenu { kind: DeckMenuKind::Model, items, session_rules: Vec::new() });
     }
     if is_launchpad && app.workspace_menu_open && !is_team {
         let wt = app.launchpad_worktree;
@@ -1329,21 +1437,24 @@ fn render_deck_states_showcase(
             recipient_label: None,
             model_name: "Qwen3.8-27B".to_owned(),
             model_effort: Some("High".to_owned()),
-            model_residency: if is_loading {
-                ModelResidency::Loading { percent: 74.0 }
+            model_residency: Some(if is_loading {
+                ModelResidency::Loading { percent: Some(74.0) }
             } else {
                 ModelResidency::Hot {
                     context_label: "1M".to_owned(),
                 }
-            },
+            }),
             permission_label: "Ask".to_owned(),
             has_session_rules: false,
             external_enabled: false,
             context_fraction: if is_loading { 0.0 } else { 0.31 },
             handoff_fraction: 0.60,
             context_popover_open: false,
-            context_window: None,
+            context_popover: crate::deck_popovers::ContextPopover::default(),
             menu: None,
+            model_menu: None,
+            send: crate::deck::SendState::Ready,
+            drop_target: false,
             disabled: true,
             is_launchpad: false,
             workspace_git: false,
@@ -1534,4 +1645,94 @@ mod tests {
         }
     }
 
+    /// Every scene of the engine, cache and image slice renders in both themes and at phone
+    /// width, keeps its standing copy within the budget and stops asking for frames once still.
+    #[test]
+    fn w1a_scenes_keep_the_copy_budget_and_settle() {
+        use crate::ui::assert_chrome_copy_whitelist;
+        use vf_gpui::layout::Rect;
+        // (scene, hit region whose rect bounds the checked copy, allowed labels, settles)
+        let scenes: [(&str, &str, &[&str], bool); 16] = [
+            ("tray-attach-1", "tray:attachments", &[], true),
+            ("tray-attach-5-scroll", "tray:attachments", &[], true),
+            ("tray-attach-uploading", "tray:attachments", &[], false),
+            ("tray-attach-failed", "tray:attachments", &[], true),
+            ("tray-attach-unsupported", "tray:attachments", &[], true),
+            ("stream-thumbs", "viewer:open", &[], true),
+            ("viewer-fit", "viewer:scrim", &[], true),
+            ("viewer-100", "viewer:scrim", &[], true),
+            ("model-menu-3-states", "composer:menu_bg", &[], true),
+            ("model-menu-no-state", "composer:menu_bg", &[], true),
+            ("model-menu-evict-busy", "composer:menu_bg", &[], false),
+            ("launchpad-resident", "composer:select_model", &["Warm"], true),
+            ("ctx-popover-full", "composer:usage_popover", &["Context", "KV"], true),
+            ("ctx-popover-no-kv", "composer:usage_popover", &["Context"], true),
+            ("ctx-popover-no-window", "composer:usage_popover", &["Context"], true),
+            ("ctx-popover-pending", "composer:usage_popover", &["Context", "KV"], false),
+        ];
+        let long = "DeepSeek-V4.1-Terminus-Long-Context-Preview";
+        // A long model name is data in any of its shortened forms.
+        let shortened: Vec<String> = (1..long.len()).map(|n| format!("{}…", &long[..n])).collect();
+        let mut data = vec![
+            "Qwen3.8-27B", "Qwen3.8-VL-32B", "Qwen4-35B-A3B", "gpt-6.2", "claude-opus", long,
+            "Compare the light session against these captures and list what is still off.",
+        ];
+        data.extend(shortened.iter().map(String::as_str));
+        let texts_of = |frame: &vf_gpui::scene::SceneFrame| -> Vec<String> {
+            frame.commands.iter().chain(frame.overlay.iter()).filter_map(|c| match c {
+                DrawCommand::Text { text, .. } | DrawCommand::TextRun { text, .. } => Some(text.trim().to_owned()),
+                _ => None,
+            }).collect()
+        };
+        for (name, anchor, allowed, settles) in scenes {
+            for (mode, vw, vh) in [(ThemeMode::Light, 1440.0, 900.0), (ThemeMode::Dark, 1440.0, 900.0), (ThemeMode::Light, 390.0, 844.0)] {
+                // What the page draws under a popover is the scene's content, not its chrome.
+                let mut under = Vec::new();
+                for base in ["active", "empty"] {
+                    let mut b = VfWebApp::new(mode, false);
+                    b.load_demo_state(base);
+                    under.extend(texts_of(&b.render_frame(vw, vh, 2.0).scene));
+                }
+                let mut data = data.clone();
+                data.extend(under.iter().map(String::as_str));
+                let mut app = VfWebApp::new(mode, false);
+                app.set_now_ms(1_000);
+                app.load_demo_state(name);
+                let _ = app.render_frame(vw, vh, 2.0);
+                app.set_now_ms(5_000);
+                let frame = app.render_frame(vw, vh, 2.0);
+                let region = frame
+                    .scene
+                    .hit_regions
+                    .iter()
+                    .filter(|r| r.action == anchor)
+                    .map(|r| r.rect)
+                    .reduce(|a, b| {
+                        let x = a.x.min(b.x);
+                        let y = a.y.min(b.y);
+                        Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+                    });
+                let Some(region) = region else {
+                    panic!("{name} at {vw}: no {anchor} region");
+                };
+                // A viewer's copy is its own overlay.
+                let mut checked = frame.scene.clone();
+                if anchor == "viewer:scrim" {
+                    checked.commands.clear();
+                }
+                assert_chrome_copy_whitelist(&checked, Some(region), &data, allowed);
+                // The copy this slice removed stays gone anywhere on the page.
+                let all = texts_of(&frame.scene);
+                for cut in ["Hand off at", "Handoff line", "Handoff threshold", "Uploading", "ready", "Drop to attach",
+                    "cold", "warm", "wired", "Pin", "Queued for next safe step", "Cache read", "Cache write"] {
+                    assert!(!all.iter().any(|t| t == cut), "{name} at {vw} draws removed copy {cut:?}");
+                }
+                if settles {
+                    app.set_now_ms(9_000);
+                    let _ = app.render_frame(vw, vh, 2.0);
+                    assert_eq!(app.compute_next_timer_ms(), None, "{name} at {vw} keeps animating");
+                }
+            }
+        }
+    }
 }

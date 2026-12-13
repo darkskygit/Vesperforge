@@ -386,6 +386,8 @@ pub struct PathSnapshot {
     #[serde(default)]
     pub models: Vec<PathModelOption>,
     #[serde(default)]
+    pub wired_limit_bytes: Option<u64>,
+    #[serde(default)]
     pub selection: Option<PathModelSelection>,
     #[serde(default)]
     pub context: Option<PathContext>,
@@ -480,12 +482,24 @@ pub struct PathContext {
     pub limits_error: Option<String>,
 }
 
-/// One launch-catalog model and its supported named reasoning efforts.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One launch-catalog model, its supported named reasoning efforts and what the inference
+/// server last reported for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PathModelOption {
     pub id: String,
     #[serde(default)]
     pub efforts: Vec<String>,
+    #[serde(flatten, default)]
+    pub status: vf_harness_proto::models::ModelStatus,
+}
+
+/// `GET /v1/models`: the catalog with fresh status and the server's wired memory limit.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelCatalogPage {
+    #[serde(default)]
+    pub models: Vec<PathModelOption>,
+    #[serde(default)]
+    pub wired_limit_bytes: Option<u64>,
 }
 
 /// Active model and reasoning effort selected for the next run of a branch.
@@ -879,6 +893,16 @@ pub enum ClientIntent {
     /// Asks the model backend to load `model` before the first prompt needs it.
     WarmModel {
         model: String,
+    },
+    /// `POST /v1/models/{model}/evict`: unloads `model` after its running requests.
+    EvictModel {
+        model: String,
+    },
+    /// `GET /v1/models`: reads fresh model status for the model menu.
+    RefreshModels,
+    /// Uploads the file of a failed attachment again.
+    RetryAttachment {
+        id: String,
     },
     /// `POST /v1/sessions/{uid}/permissions`: switches the session's approval mode.
     SetPermissionMode {
@@ -1476,6 +1500,9 @@ impl ClientIntent {
             | Self::OpenTarget { .. }
             | Self::CopyText { .. }
             | Self::WarmModel { .. }
+            | Self::EvictModel { .. }
+            | Self::RefreshModels
+            | Self::RetryAttachment { .. }
             | Self::SetPermissionMode { .. }
             | Self::NavigateUrl { .. }
             | Self::SetStageLayout { .. }
@@ -1547,6 +1574,8 @@ pub struct ClientState {
     pub context_probe: Option<(ContextProbeFence, ContextProbeResult)>,
     pub expanded_compactions: BTreeSet<i64>,
     pub models: Vec<PathModelOption>,
+    /// The inference server's wired memory limit, when it reports one.
+    pub wired_limit_bytes: Option<u64>,
     pub model_selection: Option<PathModelSelection>,
     pub permissions: Option<PermissionsView>,
     pub session_rules: Vec<SessionRuleView>,
@@ -1658,6 +1687,7 @@ impl ClientState {
             context_probe: None,
             expanded_compactions: BTreeSet::new(),
             models: Vec::new(),
+            wired_limit_bytes: None,
             model_selection: None,
             permissions: None,
             session_rules: Vec::new(),
@@ -2015,6 +2045,7 @@ impl ClientState {
         let workspace_root = snap.workspace.unwrap_or_default();
         let member = snap.member;
         let models = snap.models;
+        let wired_limit_bytes = snap.wired_limit_bytes;
         let selection = snap.selection;
         let session_rules = snap.session_rules;
         self.load_snapshot(SessionSnapshot {
@@ -2042,6 +2073,7 @@ impl ClientState {
         self.usage_detail = usage;
         self.context = context;
         self.models = models;
+        self.wired_limit_bytes = wired_limit_bytes;
         self.model_selection = selection;
         self.permissions = permissions;
         self.branch_map = branch_map;
@@ -2994,7 +3026,8 @@ impl ClientState {
     }
 
     /// Updates the branch context threshold policy via `KernelCommand::SetConfig("context")`.
-    /// When a run is active, the kernel queues the limits for the next safe step.
+    /// When a run is active, the kernel queues the limits for the next safe step and `pending`
+    /// shows them until then.
     pub fn set_context_limits(&mut self, limits: PathContextLimits) -> Option<ClientIntent> {
         if let Some(ratio) = limits.ratio {
             if !(1..=100).contains(&ratio) {
@@ -3023,10 +3056,6 @@ impl ClientState {
                     reserve: limits.reserve.or(prev.reserve),
                 });
             }
-            self.toast = Some(ToastMessage {
-                text: "Context threshold queued for the next safe step.".to_owned(),
-                tone: Tone::Default,
-            });
         }
         let op_id = self.next_op_id();
         Some(ClientIntent::SetContextConfig {
@@ -4694,6 +4723,7 @@ mod tests {
             usage: None,
             permissions: None,
             models: Vec::new(),
+            wired_limit_bytes: None,
             selection: None,
             context: None,
             can_sign_out: false,
@@ -4919,6 +4949,7 @@ mod tests {
             usage: None,
             permissions: None,
             models: Vec::new(),
+            wired_limit_bytes: None,
             selection: None,
             context: None,
             can_sign_out: false,
@@ -5101,6 +5132,7 @@ mod tests {
             usage: None,
             permissions: None,
             models: Vec::new(),
+            wired_limit_bytes: None,
             selection: None,
             context: None,
             can_sign_out: false,

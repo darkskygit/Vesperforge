@@ -4,10 +4,10 @@ use vf_harness_proto::tree::NodeKind;
 use crate::app::sessions::SessionListView;
 use crate::composer::{BUILTIN_SLASH_COMMANDS, ProjectSlashCommand};
 use crate::inspector::DetailSection;
-use crate::launchpad::{ModelResidency, StarterAction};
+use crate::launchpad::StarterAction;
 use crate::palette::{PaletteGroup, PaletteItem};
 use crate::rail::short_session_title;
-use crate::state::{CacheProbeStatus, ClientState, SessionStatus};
+use crate::state::{ClientState, SessionStatus};
 use crate::tokens::format_relative_time;
 
 use super::changes::build_changes;
@@ -58,25 +58,21 @@ pub fn build_palette_items(
         .as_ref()
         .map(|s| s.model.as_str())
         .unwrap_or("");
-    let hot_from_probe = state
-        .context_probe
-        .as_ref()
-        .is_some_and(|(_, res)| res.status == CacheProbeStatus::Estimated);
     let ctx_win = state.context.as_ref().and_then(|c| c.window);
 
     for m in &state.models {
-        let residency = if m.id == selected_id && hot_from_probe {
-            ModelResidency::Hot {
-                context_label: ctx_win.map_or_else(String::new, format_ctx_short),
+        let residency = super::models::model_residency(m, || {
+            if m.id == selected_id {
+                ctx_win.map_or_else(String::new, format_ctx_short)
+            } else {
+                String::new()
             }
-        } else {
-            ModelResidency::Cold
-        };
+        });
         out.push(PaletteItem {
             group: PaletteGroup::Models,
             title: m.id.clone(),
             tag: None,
-            residency: Some(residency),
+            residency,
             right_meta: None,
             action: "composer:select_model".to_owned(),
             payload: m.id.clone(),

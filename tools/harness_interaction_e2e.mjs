@@ -160,8 +160,9 @@ function modelServer(state) {
     try {
       if (req.method === "GET" && req.url === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ object: "list", data: [
-          { id: "mock-1", object: "model", context_window: 131072 },
+        res.end(JSON.stringify({ object: "list", wired_limit_bytes: 192000000000, data: [
+          { id: "mock-1", object: "model", context_window: 131072, max_position_embeddings: 131072,
+            state: "loaded", resident_wired_bytes: 21400000000, active_lanes: 0, input_modalities: ["text", "image"] },
           { id: "mock-2", object: "model", context_window: 262144 },
         ] }));
         return;
@@ -187,7 +188,7 @@ function modelServer(state) {
         { call: ["read", { path: "fixture.txt" }] },
         { text: "ONE_DONE 里面只有一行 `before`。" },
       ] : lastUser.includes("SLOW") ? [
-        { think: "Run the slow check.", text: "SLOW_NOTE 我先跑一下慢命令。", call: ["bash", { command: "sleep 2; echo slow-done" }] },
+        { think: "Run the slow check.", text: "SLOW_NOTE 我先跑一下慢命令。", call: ["bash", { command: "sleep 3; echo slow-done" }] },
         { text: "SLOW_DONE 跑完了。" },
       ] : null;
       if (script) {
@@ -573,7 +574,7 @@ async function main() {
 
     // Deck controls, menus and drawers on the code session.
     await open(codeSession);
-    await until("deck", () => hit("composer:send"), 5000);
+    await until("deck", () => hit("composer:model_menu"), 5000);
     const intentsAfter = async fn => {
       await evaluate("globalThis.vfTrace = globalThis.vfTrace ?? []; vfTrace.length = 0");
       await fn();
@@ -600,7 +601,9 @@ async function main() {
     check(Boolean(await hit("composer:set_handoff", "80")), "context ruler opens its popover");
     await shot("context-popover");
     await click("composer:set_handoff", "80");
-    check(!(await hit("composer:set_handoff", "80")), "picking a hand off point closes the popover");
+    check(Boolean(await hit("composer:set_handoff", "80")), "picking a hand off point keeps the popover open while the line moves");
+    await click("composer:usage_menu");
+    check(!(await hit("composer:set_handoff", "80")), "the ruler closes its popover");
     const railBefore = Boolean(await hit("sessions:new"));
     await click("topbar:sidebar");
     const railAfter = Boolean(await hit("sessions:new"));
@@ -822,7 +825,7 @@ async function main() {
     const slowSession = await api("/v1/sessions", { cwd: workspace });
     await open(slowSession);
     await sendPrompt("SLOW 跑一个慢命令");
-    const liveSeen = await until("live work row", async () => (await texts()).some(t => t.startsWith("sleep 2")), 8000).catch(() => false);
+    const liveSeen = await until("live work row", async () => (await texts()).some(t => t.startsWith("sleep 3")), 8000).catch(() => false);
     const liveTexts = await texts();
     const liveRow = await hit("turn:toggle_work");
     check(Boolean(liveSeen) && liveTexts.includes("steps") && liveTexts.some(t => t.includes("SLOW_NOTE")) && liveRow?.rect.h === 28,
@@ -848,6 +851,7 @@ async function main() {
       await cdp.send("Input.insertText", { text: `QUEUED ${n} 跑完再说` });
       await until("draft synced", () => evaluate(`document.getElementById("vf-composer").value === "QUEUED ${n} 跑完再说"`));
       await optionEnter();
+      await until("draft cleared", () => evaluate('document.getElementById("vf-composer").value === ""'));
     }
     await delay(400);
     const queueRows = (await hits()).filter(h => h.action === "queue:focus");
@@ -1020,6 +1024,87 @@ async function main() {
     } else {
       check(false, "the tool session row is in the rail");
     }
+    // A pasted image shows in the tray at once, uploads, goes out with the prompt, comes back as a
+    // thumbnail in the stream and opens in the viewer at its own size.
+    const imageSession = await api("/v1/sessions", { cwd: workspace });
+    await open(imageSession);
+    await until("interactive composer for the image", async () => {
+      const state = await evaluate(`JSON.stringify({ ready: Boolean(vfObserved.frame && !vfObserved.frame.composer_disabled), search: location.search })`);
+      return JSON.parse(state).ready;
+    }, 30_000).catch(async error => {
+      log(`NOTE image session: ${await evaluate("JSON.stringify({ frame: Boolean(vfObserved.frame), disabled: vfObserved.frame?.composer_disabled, search: location.search, ready: document.readyState })")}`);
+      throw error;
+    });
+    await evaluate(`(async () => {
+      const c = document.createElement("canvas");
+      c.width = 640; c.height = 400;
+      const g = c.getContext("2d");
+      const grad = g.createLinearGradient(0, 0, 640, 400);
+      grad.addColorStop(0, "#2463EB"); grad.addColorStop(1, "#E3B341");
+      g.fillStyle = grad; g.fillRect(0, 0, 640, 400);
+      g.fillStyle = "#fff"; g.fillRect(40, 40, 120, 80);
+      const blob = await new Promise(r => c.toBlob(r, "image/png"));
+      const dt = new DataTransfer();
+      dt.items.add(new File([blob], "fixture-shot.png", { type: "image/png" }));
+      const area = document.getElementById("vf-composer");
+      area.focus();
+      area.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    // The tray grows over 160 ms. Its thumbnail is read once it stands at full height.
+    const trayThumb = await until("tray thumbnail", async () => {
+      const t = await hit("viewer:open_draft");
+      return t?.rect.h === 48 ? t : null;
+    }, 5000).catch(() => null);
+    check(trayThumb?.rect.w === 48 && trayThumb?.rect.h === 48, `the pasted image shows as a 48 px tray thumbnail (${JSON.stringify(trayThumb?.rect)})`);
+    const tip = await evaluate(`vfObserved.frame?.scene.tooltips?.[${JSON.stringify(trayThumb?.id ?? "")}]?.label ?? ""`);
+    check(tip.startsWith("fixture-shot.png · 640×400 · "), `the thumbnail's tooltip names the file and size (${tip})`);
+    await until("upload done", () => hit("composer:send"), 10_000);
+    await shot("image-tray");
+    await sendPrompt("Fixture image prompt");
+    await waitIdle(imageSession, "image turn done");
+    const imageSnap = await api(`/v1/sessions/${imageSession.session}/branches/${imageSession.branch}`);
+    const sentBlob = imageSnap.nodes.find(n => n.kind === "user")?.blobs?.[0];
+    check(sentBlob?.mime === "image/png" && JSON.stringify(sentBlob?.image_size) === "[640,400]", "the prompt carries the image with its size");
+    check(JSON.stringify(state.requests.at(-1)?.messages ?? "").includes("image_url"), "the model request carries the image");
+    await open(imageSession);
+    const streamThumb = await until("stream thumbnail", () => hit("viewer:open"), 8000).catch(() => null);
+    check(streamThumb?.rect.h === 64 && streamThumb?.rect.w > 48 && streamThumb?.rect.w <= 112,
+      `the prompt shows a 64 px thumbnail instead of a file chip (${JSON.stringify(streamThumb?.rect)})`);
+    await shot("image-stream");
+    await click("viewer:open");
+    await until("viewer open", () => hit("viewer:close"), 3000);
+    await delay(350);
+    let viewerImage = await hit("viewer:image");
+    check(viewerImage?.rect.w === 640 && viewerImage?.rect.h === 400, `the viewer fits a small image at its own size (${JSON.stringify(viewerImage?.rect)})`);
+    const viewerCaption = (await texts()).find(t => t.includes("640×400"));
+    check(Boolean(viewerCaption?.endsWith("KB")), `the viewer shows the image's size and bytes (${viewerCaption})`);
+    await shot("image-viewer");
+    await key("Escape", "Escape", 27);
+    await delay(350);
+    check(!(await hit("viewer:close")) && !(await hit("viewer:image")), "Escape closes the viewer");
+
+    // A handoff preset reaches the kernel and survives a reload.
+    await click("composer:usage_menu");
+    await click("composer:set_handoff", "40");
+    const saved = await until("preset saved", async () =>
+      (await api(`/v1/sessions/${imageSession.session}/branches/${imageSession.branch}`)).context?.ratio === 40, 5000).catch(() => false);
+    check(Boolean(saved), "the 40% preset is stored on the branch");
+    await open(imageSession);
+    await click("composer:usage_menu");
+    await delay(250);
+    check(Boolean(await hit("composer:handoff_now")) && (await texts()).includes("Context"), "the context popover offers an immediate handoff");
+    await shot("context-popover-after-reload");
+    await clickAt(700, 300);
+
+    // The model menu shows the server's residency and wired memory.
+    await click("composer:model_menu");
+    await delay(300);
+    const menuTexts = await texts();
+    check(menuTexts.includes("21.4 GB") && menuTexts.includes("21.4 / 192 GB"), `the model menu shows resident memory and the limit (${menuTexts.filter(t => t.includes("GB")).join(", ")})`);
+    await shot("model-menu-live");
+    await clickAt(700, 300);
+
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
     log(`mock errors ${JSON.stringify(state.mockErrors)}`);

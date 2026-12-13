@@ -13,7 +13,8 @@ use crate::ui::hit;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelResidency {
     Hot { context_label: String },
-    Loading { percent: f32 },
+    /// Loading. `percent` only when the server reports one.
+    Loading { percent: Option<f32> },
     Cold,
 }
 
@@ -21,8 +22,13 @@ pub enum ModelResidency {
 pub struct LaunchpadModelItem {
     pub id: String,
     pub name: String,
-    pub residency: ModelResidency,
+    /// `None` when the endpoint reports no model lifecycle: the cell has no dot.
+    pub residency: Option<ModelResidency>,
     pub selected: bool,
+    /// Wired memory of a resident model.
+    pub resident_gb: Option<String>,
+    /// Why the model cannot be unloaded now, such as a pin or a request it serves.
+    pub unload_blocked: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,12 +92,14 @@ pub fn render_launchpad(
     narrow: bool,
 ) -> Rect {
     let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
-    let deck_h = 105.5 + attachments_h.max(0.0);
+    let lift = attachments_h.max(0.0);
+    let deck_h = 105.5 + lift;
     // The starter and model rows arrive with the session list and the branch snapshot. Their
-    // space is always reserved, so the deck holds still while they load.
-    let total_h = 42.0 + deck_h + 44.0 + 68.0;
+    // space is always reserved, so the deck holds still while they load. The page centers as if
+    // the tray were empty, and the tray grows upward, lifting the deck top and the title.
+    let total_h = 42.0 + 105.5 + 44.0 + 68.0;
     let center_y = stage.y + stage.h * 0.46;
-    let top_y = (center_y - total_h * 0.5).max(stage.y + 24.0);
+    let top_y = (center_y - total_h * 0.5).max(stage.y + 24.0 + lift) - lift;
 
     // 1. Workspace identity (`vesperforge` 20/28 semibold + `~/Source/Vesperforge` 12/20 mono fg3)
     let title_tm = TypeRole::WorkspaceTitle.metrics();
@@ -254,114 +262,97 @@ pub fn render_launchpad(
             let mut lx = cell.x + 14.0;
             let rx = cell.right() - 8.0;
 
+            let select_id = format!("composer:select_model:{}", model.id);
+            let unload_id = format!("launchpad:evict_model:{}", model.id);
+            let blocked_id = format!("launchpad:evict_blocked:{}", model.id);
+            let hovered = scene.motion(&select_id).hover > 0.0
+                || scene.motion(&unload_id).hover > 0.0
+                || scene.motion(&blocked_id).hover > 0.0;
+            let draw_name = |scene: &mut SceneBuilder, lx: f32, right: f32| {
+                let nm_max = (right - 8.0 - lx).max(30.0);
+                let nm = truncate_end(measurer, &model.name, ui_tm.size, false, nm_max);
+                scene.text(lx, cy - ui_tm.line_height * 0.5, nm, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(nm_max));
+            };
+            let mono_w = |text: &str| measurer.measure_width(text, meta_tm.size, true);
             match &model.residency {
-                ModelResidency::Hot { context_label } => {
+                Some(ModelResidency::Hot { context_label }) => {
                     scene.fill_rect(Rect::new(lx, cy - 3.5, 7.0, 7.0), pal.green, 3.5);
                     lx += 14.0;
-                    let cw = measurer.measure_width(context_label, meta_tm.size, true);
-                    scene.text(
-                        rx - cw,
-                        cy - meta_tm.line_height * 0.5,
-                        context_label,
-                        pal.fg3,
-                        meta_tm.size,
-                        meta_tm.line_height,
-                        true,
-                        FontWeight::Regular,
-                        false,
-                        None,
-                    );
-                    let nm_max = (rx - cw - 8.0 - lx).max(30.0);
-                    let nm = truncate_end(measurer, &model.name, ui_tm.size, false, nm_max);
-                    scene.text(
-                        lx,
-                        cy - ui_tm.line_height * 0.5,
-                        nm,
-                        pal.fg1,
-                        ui_tm.size,
-                        ui_tm.line_height,
-                        false,
-                        FontWeight::Regular,
-                        false,
-                        Some(nm_max),
-                    );
+                    let slot = Rect::new(rx - 22.0, cy - 11.0, 22.0, 22.0);
+                    let right;
+                    if hovered && model.resident_gb.is_some() {
+                        // The unload key takes the place of the Warm chip.
+                        let alpha = if model.unload_blocked.is_some() { 0.4 } else { 1.0 };
+                        let um = scene.motion(&unload_id);
+                        if um.hover > 0.0 && model.unload_blocked.is_none() {
+                            scene.fill_rect(slot, pal.hover.faded(um.hover), R_CHIP);
+                        }
+                        scene.icon(IconId::Unload, Rect::new(slot.x + 4.0, slot.y + 4.0, 14.0, 14.0), pal.fg2.faded(alpha), ICON_STROKE);
+                        right = slot.x;
+                    } else {
+                        let label = match (&model.resident_gb, context_label.is_empty()) {
+                            (Some(gb), false) => format!("{context_label}  {gb}"),
+                            (Some(gb), true) => gb.clone(),
+                            (None, _) => context_label.clone(),
+                        };
+                        let cw = mono_w(&label);
+                        // A narrow cell keeps the name readable and drops the numbers.
+                        if rx - cw - 8.0 - lx >= 64.0 {
+                            scene.text(rx - cw, cy - meta_tm.line_height * 0.5, &label, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                            right = rx - cw;
+                        } else {
+                            right = rx;
+                        }
+                    }
+                    draw_name(scene, lx, right);
                     hit(scene, cell, "composer:select_model", &model.id);
+                    if hovered && model.resident_gb.is_some() {
+                        match model.unload_blocked {
+                            None => {
+                                scene.mark_hit_styled(&unload_id);
+                                crate::ui::hit_with_tooltip(scene, slot, "launchpad:evict_model", &model.id, "Unload", None);
+                            }
+                            Some(reason) => {
+                                scene.mark_hit_styled(&blocked_id);
+                                crate::ui::inert_with_tooltip(scene, slot, &blocked_id, "launchpad:evict_blocked", reason);
+                            }
+                        }
+                    }
                 }
-                ModelResidency::Loading { percent } => {
+                Some(ModelResidency::Loading { percent }) => {
                     draw_half_dot(scene, lx + 4.5, cy, 3.85, pal.accent);
                     lx += 16.0;
-                    let pct = format!("{:.0}%", percent.clamp(0.0, 100.0));
-                    let pw = measurer.measure_width(&pct, meta_tm.size, true);
-                    scene.text(
-                        rx - pw,
-                        cy - meta_tm.line_height * 0.5,
-                        &pct,
-                        pal.fg3,
-                        meta_tm.size,
-                        meta_tm.line_height,
-                        true,
-                        FontWeight::Regular,
-                        false,
-                        None,
-                    );
-                    let nm_max = (rx - pw - 8.0 - lx).max(30.0);
-                    let nm = truncate_end(measurer, &model.name, ui_tm.size, false, nm_max);
-                    scene.text(
-                        lx,
-                        cy - ui_tm.line_height * 0.5,
-                        nm,
-                        pal.fg1,
-                        ui_tm.size,
-                        ui_tm.line_height,
-                        false,
-                        FontWeight::Regular,
-                        false,
-                        Some(nm_max),
-                    );
-                    let pg_w = (cell.w * (percent.clamp(0.0, 100.0) / 100.0)).max(2.0);
-                    scene.fill_rect(Rect::new(cell.x, cell.bottom() - 2.0, pg_w, 2.0), pal.accent, 0.0);
+                    let mut right = rx;
+                    if let Some(percent) = percent {
+                        let pct = format!("{:.0}%", percent.clamp(0.0, 100.0));
+                        let pw = mono_w(&pct);
+                        scene.text(rx - pw, cy - meta_tm.line_height * 0.5, &pct, pal.accent, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                        right = rx - pw;
+                        let pg_w = (cell.w * (percent.clamp(0.0, 100.0) / 100.0)).max(2.0);
+                        scene.fill_rect(Rect::new(cell.x, cell.bottom() - 2.0, pg_w, 2.0), pal.accent, 0.0);
+                    }
+                    draw_name(scene, lx, right);
                     hit(scene, cell, "composer:select_model", &model.id);
                 }
-                ModelResidency::Cold => {
+                Some(ModelResidency::Cold) => {
                     scene.stroke_rect(Rect::new(lx, cy - 3.5, 7.0, 7.0), pal.fg3, 1.4, 3.5, false);
                     lx += 14.0;
                     let warm_w = 14.0 + measurer.measure_width("Warm", 12.0, false);
                     let warm_rect = Rect::new(rx - warm_w, cy - 11.0, warm_w, 22.0);
                     scene.stroke_rect(warm_rect, pal.line, 1.0, R_CHIP, false);
-                    scene.text(
-                        warm_rect.x + 7.0,
-                        cy - 9.0,
-                        "Warm",
-                        pal.fg2,
-                        12.0,
-                        18.0,
-                        false,
-                        FontWeight::Regular,
-                        false,
-                        None,
-                    );
+                    scene.text(warm_rect.x + 7.0, cy - 9.0, "Warm", pal.fg2, 12.0, 18.0, false, FontWeight::Regular, false, None);
                     hit(scene, warm_rect, "launchpad:warm_model", &model.id);
-
-                    let nm_max = (warm_rect.x - 8.0 - lx).max(30.0);
-                    let nm = truncate_end(measurer, &model.name, ui_tm.size, false, nm_max);
-                    scene.text(
-                        lx,
-                        cy - ui_tm.line_height * 0.5,
-                        nm,
-                        pal.fg1,
-                        ui_tm.size,
-                        ui_tm.line_height,
-                        false,
-                        FontWeight::Regular,
-                        false,
-                        Some(nm_max),
-                    );
+                    draw_name(scene, lx, warm_rect.x);
                     hit(
                         scene,
                         Rect::new(cell.x, cell.y, (warm_rect.x - cell.x).max(0.0), cell.h),
                         "composer:select_model",
                         &model.id,
                     );
+                }
+                None => {
+                    draw_name(scene, lx, rx);
+                    hit(scene, cell, "composer:select_model", &model.id);
                 }
             }
         }

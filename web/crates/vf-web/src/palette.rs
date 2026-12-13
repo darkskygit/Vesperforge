@@ -444,7 +444,8 @@ pub fn render_omni_palette(
                             None,
                         );
                     }
-                    ModelResidency::Loading { percent } => {
+                    ModelResidency::Loading { percent: None } => {}
+                    ModelResidency::Loading { percent: Some(percent) } => {
                         let pct = format!("{:.0}%", percent);
                         let pw = measurer.measure_width(&pct, meta_tm.size, true);
                         scene.text(

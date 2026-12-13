@@ -434,10 +434,15 @@ pub enum DrawCommand {
         weight: u16,
         background: Option<TextRunBackground>,
     },
-    /// Raster blob drawn inside a target rectangle.
+    /// Raster blob drawn inside a target rectangle. `cover` fills the rectangle and crops the
+    /// overflow instead of fitting inside it, and `radius` rounds the drawn area.
     Image {
         hash: String,
         rect: Rect,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cover: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        radius: f32,
     },
     /// The host samples the content before the first glass command. `backdrop` hashes the
     /// content commands that reach the sampled area, so an unchanged key reuses the sample.
@@ -1034,6 +1039,15 @@ impl SceneBuilder {
 
     /// Draws an attachment by its canonical SHA3-256 content handle.
     pub fn image(&mut self, hash: &str, rect: Rect) {
+        self.image_with(hash, rect, false, 0.0);
+    }
+
+    /// Draws an attachment that fills `rect`, cropped to it with corners of `radius`.
+    pub fn image_cover(&mut self, hash: &str, rect: Rect, radius: f32) {
+        self.image_with(hash, rect, true, radius);
+    }
+
+    fn image_with(&mut self, hash: &str, rect: Rect, cover: bool, radius: f32) {
         if hash.len() != 64
             || !hash
                 .bytes()
@@ -1049,6 +1063,8 @@ impl SceneBuilder {
         self.emit(DrawCommand::Image {
             hash: hash.to_owned(),
             rect: rect.snap(self.dpr),
+            cover,
+            radius: if radius.is_finite() { radius.max(0.0) } else { 0.0 },
         });
     }
 
@@ -1529,6 +1545,12 @@ fn paint_bounds(command: &DrawCommand) -> Option<Rect> {
     }
 }
 
+// Serde's `skip_serializing_if` passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
@@ -1969,6 +1991,7 @@ mod tests {
         scene.image(&hash.to_uppercase(), rect);
         scene.image(&hash, Rect::new(12.0, 24.0, 0.0, 90.0));
         scene.image(&hash, rect);
+        scene.image_cover(&hash, rect, 6.0);
         let commands = scene.finish().commands;
         let wire = serde_json::to_value(&commands)?;
         assert_eq!(
@@ -1977,6 +2000,12 @@ mod tests {
                 "op": "image",
                 "hash": hash,
                 "rect": {"x": 12.0, "y": 24.0, "w": 160.0, "h": 90.0}
+            }, {
+                "op": "image",
+                "hash": hash,
+                "rect": {"x": 12.0, "y": 24.0, "w": 160.0, "h": 90.0},
+                "cover": true,
+                "radius": 6.0
             }])
         );
         assert_eq!(serde_json::from_value::<Vec<DrawCommand>>(wire)?, commands);

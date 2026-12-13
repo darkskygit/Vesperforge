@@ -32,7 +32,56 @@ pub struct BentoAgentCard {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamAttachment {
     pub name: String,
-    pub dims: String,
+    pub content_hash: String,
+    pub mime: String,
+    /// Width and height in pixels, when the image was readable.
+    pub size: Option<[u32; 2]>,
+    pub byte_len: u64,
+}
+
+impl StreamAttachment {
+    pub fn is_image(&self) -> bool {
+        self.mime.starts_with("image/") && self.content_hash.len() == 64
+    }
+
+    pub fn viewer_item(&self) -> crate::lightbox::ViewerItem {
+        crate::lightbox::ViewerItem {
+            hash: self.content_hash.clone(),
+            name: self.name.clone(),
+            size: self.size,
+            byte_len: self.byte_len,
+        }
+    }
+}
+
+/// Height of a prompt's thumbnail row.
+pub fn thumb_h(narrow: bool) -> f32 {
+    if narrow { 48.0 } else { 64.0 }
+}
+
+/// Width of a thumbnail: the image's aspect at `h`, kept within 48 to 112.
+pub fn thumb_w(att: &StreamAttachment, h: f32) -> f32 {
+    match att.size {
+        Some([w, ih]) if att.is_image() && w > 0 && ih > 0 => (h * w as f32 / ih as f32).clamp(48.0, 112.0),
+        _ => h,
+    }
+}
+
+/// Thumbnail rectangles of a prompt, relative to the row origin, wrapped to `max_w`.
+pub fn thumb_layout(atts: &[StreamAttachment], max_w: f32, narrow: bool) -> Vec<Rect> {
+    let h = thumb_h(narrow);
+    let (mut x, mut y) = (0.0_f32, 0.0_f32);
+    let mut out = Vec::with_capacity(atts.len());
+    for att in atts {
+        let w = thumb_w(att, h);
+        if x > 0.0 && x + w > max_w {
+            x = 0.0;
+            y += h + 6.0;
+        }
+        out.push(Rect::new(x, y, w, h));
+        x += w + 6.0;
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +105,8 @@ pub struct StreamTurn {
     pub ends_ms: Vec<i64>,
     pub show_caret: bool,
     pub caret_alpha: f32,
+    /// What the run measured, such as `TTFT 0.8 s · 41 tok/s · KV 94%`. It shows on the work
+    /// row's time.
     pub receipt: Option<String>,
 }
 
@@ -948,7 +999,7 @@ pub fn render_work_stream(
                     let key = (turn.node_id, seg.ordinal);
                     let opened = fold.work.contains(&key);
                     let current = fold.hold_current(key, seg.current.clone(), now_ms);
-                    y = render_work_row(scene, pal, measurer, &seg, current.as_ref(), turn.node_id, axis_x, y, axis_w, opened);
+                    y = render_work_row(scene, pal, measurer, &seg, current.as_ref(), turn.node_id, turn.receipt.as_deref(), axis_x, y, axis_w, opened);
                     let fkey = FoldKey::Work(key.0, key.1);
                     let shown = fold.revealed(fkey, opened, now_ms);
                     if shown > 0.0 {
@@ -978,29 +1029,6 @@ pub fn render_work_stream(
                     }
                 },
             }
-        }
-
-        // 6. Turn receipt (after cards/prose, with 12px gaps between items)
-        if let Some(rcpt) = &turn.receipt {
-            let meta_tm = TypeRole::mono_meta();
-            y += if turn.cards().next().is_none() { 8.0 } else { 11.0 };
-            let mut rx = axis_x;
-            for part in rcpt.split("   ").filter(|s| !s.is_empty()) {
-                scene.text(
-                    rx,
-                    y,
-                    part,
-                    pal.fg3,
-                    meta_tm.size,
-                    18.0,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    None,
-                );
-                rx += measurer.measure_width(part, meta_tm.size, true) + 12.0;
-            }
-            y += 18.0;
         }
 
         let turn_bottom = y;
@@ -1276,7 +1304,9 @@ fn render_prompt_block(
     };
     let lines = measurer.wrap_lines(&turn.prompt, (text_max_w - prefix_w).max(80.0), prompt_tm.size, false);
     let text_h = (lines.len().max(1) as f32) * prompt_tm.line_height;
-    let att_h = if turn.attachments.is_empty() { 0.0 } else { 36.0 };
+    let thumbs = thumb_layout(&turn.attachments, w - pad_l - pad_r, narrow);
+    let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
+    let att_h = if att_h > 0.0 { att_h + 8.0 } else { 0.0 };
     let box_h = pad_v * 2.0 + text_h + att_h;
     let card = Rect::new(x, y, w, box_h);
 
@@ -1325,23 +1355,38 @@ fn render_prompt_block(
         );
     }
 
-    // Attachments
-    if !turn.attachments.is_empty() {
-        let mut ax = card.x + pad_l;
-        let ay = ty + text_h + 8.0;
-        let meta_tm = TypeRole::mono_meta();
-        for att in &turn.attachments {
-            let nw = measurer.measure_width(&att.name, 13.0, false);
-            let dw = measurer.measure_width(&att.dims, meta_tm.size, true);
-            let aw = 8.0 + 16.0 + 7.0 + nw + 7.0 + dw + 10.0;
-            let ar = Rect::new(ax, ay, aw, 28.0);
-            scene.fill_rect(ar, pal.bg1, R_CHIP);
-            scene.stroke_rect(ar, pal.line, 1.0, R_CHIP, false);
-            scene.icon(IconId::Image, Rect::new(ar.x + 8.0, ar.y + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            scene.text(ar.x + 31.0, ar.y + 5.0, &att.name, pal.fg1, 13.0, 18.0, false, FontWeight::Regular, false, None);
-            scene.text(ar.x + 31.0 + nw + 7.0, ar.y + 6.0, &att.dims, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-            ax += aw + 8.0;
+    // Thumbnails, 8 px below the text. A click or Space opens the viewer.
+    let ay = ty + text_h + 8.0;
+    for (idx, (att, tr)) in turn.attachments.iter().zip(&thumbs).enumerate() {
+        let r = Rect::new(card.x + pad_l + tr.x, ay + tr.y, tr.w, tr.h);
+        scene.fill_rect(r, pal.well, R_CHIP);
+        if att.is_image() {
+            scene.image_cover(&att.content_hash, r, R_CHIP);
+            let id_payload = format!("{}:{idx}", turn.node_id);
+            let id = format!("viewer:open:{id_payload}");
+            let m = scene.motion(&id);
+            scene.mark_hit_styled(&id);
+            if m.hover > 0.0 {
+                scene.fill_rect(r, pal.hover.faded(m.hover), R_CHIP);
+            }
+            crate::ui::hit_with_tooltip(scene, r, "viewer:open", id_payload, crate::lightbox::tooltip_caption(measurer, &att.viewer_item()), None);
+        } else {
+            let icon = 16.0;
+            scene.icon(IconId::File, Rect::new(r.x + (r.w - icon) * 0.5, r.y + (r.h - icon) * 0.5 - 6.0, icon, icon), pal.fg2, ICON_STROKE);
+            let ext = att
+                .name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .or_else(|| att.mime.split_once('/').map(|(_, sub)| sub.to_owned()))
+                .unwrap_or_default();
+            let tm = TypeRole::mono_meta();
+            let ew = measurer.measure_width(&ext, tm.size, true);
+            if ew < r.w - 4.0 {
+                scene.text(r.x + (r.w - ew) * 0.5, r.y + r.h * 0.5 + 4.0, &ext, pal.fg2, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
+            }
+            crate::ui::hit_with_tooltip(scene, r, "turn:attachment", format!("{}:{idx}", turn.node_id), crate::lightbox::tooltip_caption(measurer, &att.viewer_item()), None);
         }
+        scene.stroke_rect(r, pal.line, 1.0, R_CHIP, false);
     }
 
     // Right aux: sibling switcher + hover action cluster (or `···` on narrow) + `Picked up` badge
@@ -1897,6 +1942,7 @@ fn render_work_row(
     seg: &WorkSegment,
     current: Option<&(String, String)>,
     turn_node: i64,
+    receipt: Option<&str>,
     axis_x: f32,
     y: f32,
     axis_w: f32,
@@ -1930,10 +1976,12 @@ fn render_work_row(
 
     // Right side, from the edge inward: time, failures, then the change pill.
     let mut rx = axis_x + axis_w;
+    let mut time_rect = None;
     if let Some(ms) = seg.duration_ms {
         let t = format_duration_ms(ms);
         let tw = measurer.measure_width(&t, meta_tm.size, true);
         scene.text(rx - tw, cy - meta_tm.line_height * 0.5, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        time_rect = Some(Rect::new(rx - tw - 4.0, row.y, tw + 8.0, row.h));
         rx -= tw + 10.0;
     }
     if seg.failed > 0 {
@@ -1981,7 +2029,11 @@ fn render_work_row(
             }
         }
     }
-    hit(scene, row, "turn:toggle_work", payload);
+    hit(scene, row, "turn:toggle_work", payload.clone());
+    // The run's timing is a tooltip on the time, so the row keeps one number.
+    if let (Some(rect), Some(receipt)) = (time_rect, receipt) {
+        crate::ui::hit_with_tooltip(scene, rect, "turn:receipt", payload, receipt, None);
+    }
     if let Some((rect, path)) = pill {
         hit(scene, rect, "topbar:changes", path);
     }

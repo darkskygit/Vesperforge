@@ -3,8 +3,224 @@ use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
 use crate::deck::DeckMenu;
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole};
-use crate::ui::{block_hits, hit};
+use crate::launchpad::{ModelResidency, draw_half_dot};
+use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::ui::{block_hits, hit, hit_with_tooltip};
+
+/// The model menu: catalog models with their residency, the selected model's efforts and the
+/// server's wired memory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelMenu {
+    pub rows: Vec<ModelMenuRow>,
+    /// Effort names of the selected model and whether each is chosen.
+    pub efforts: Vec<(String, bool)>,
+    /// Bytes held by resident models and the wired limit, when the server reports a limit.
+    pub wired: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelMenuRow {
+    pub id: String,
+    pub checked: bool,
+    /// `None` when the endpoint reports no lifecycle: no dot.
+    pub residency: Option<ModelResidency>,
+    /// The draft holds an image and this model reads images.
+    pub reads_images: bool,
+    /// Right column: wired memory of a resident model or the reported load percent.
+    pub value: Option<String>,
+    pub value_accent: bool,
+    pub slot: Option<ModelSlot>,
+}
+
+/// The action key at the end of a model row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelSlot {
+    /// Unload a resident model. `blocked` names why it cannot unload now, such as a pin or a
+    /// request it serves: the key is dimmed, inert and names the reason on hover.
+    Unload { blocked: Option<&'static str> },
+    Preload,
+}
+
+/// The context popover's facts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContextPopover {
+    /// Used tokens over the window.
+    pub fraction: f32,
+    /// The cached prefix over the window, when the cache reported one.
+    pub cached_fraction: Option<f32>,
+    /// The handoff line over the window, where the tick sits now.
+    pub handoff_fraction: f32,
+    /// The preset in effect, in percent.
+    pub preset: u8,
+    /// A preset picked during a run that waits for its next safe step.
+    pub pending: Option<u8>,
+    pub used: Option<u64>,
+    pub window: Option<u64>,
+    /// Cache reuse in percent and the reused tokens.
+    pub kv: Option<(u8, u64)>,
+    pub running: bool,
+}
+
+impl ContextPopover {
+    pub fn height(&self) -> f32 {
+        match (self.window, self.kv) {
+            (None, _) => 38.0,
+            (Some(_), None) => 86.0,
+            (Some(_), Some(_)) => 104.0,
+        }
+    }
+}
+
+const MODEL_ROW_H: f32 = 30.0;
+const MODEL_SLOT_W: f32 = 26.0;
+
+/// Renders the model menu above `anchor`.
+pub(crate) fn render_model_menu(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    anchor: Rect,
+    menu: &ModelMenu,
+) {
+    let ui_tm = TypeRole::Ui.metrics();
+    let meta_tm = TypeRole::Meta.metrics();
+    let mono_tm = TypeRole::mono_meta();
+    let value_w = menu
+        .rows
+        .iter()
+        .filter_map(|r| r.value.as_deref())
+        .map(|v| measurer.measure_width(v, mono_tm.size, true))
+        .fold(0.0_f32, f32::max);
+    let has_slots = menu.rows.iter().any(|r| r.slot.is_some());
+    let right_cols = value_w + if value_w > 0.0 { 8.0 } else { 0.0 } + if has_slots { MODEL_SLOT_W } else { 0.0 };
+    let widest_name = menu
+        .rows
+        .iter()
+        .map(|r| measurer.measure_width(&r.id, ui_tm.size, false) + if r.reads_images { 18.0 } else { 0.0 })
+        .chain(menu.efforts.iter().map(|(e, _)| {
+            measurer.measure_width(e, ui_tm.size, false) + 12.0 + measurer.measure_width("effort", meta_tm.size, false) - 14.0
+        }))
+        .fold(0.0_f32, f32::max);
+    let footer = menu.wired.map(|(used, limit)| {
+        format!(
+            "{} / {}",
+            crate::bridge::format_gb(used).trim_end_matches(" GB"),
+            crate::bridge::format_gb(limit)
+        )
+    });
+    let footer_w = footer.as_deref().map_or(0.0, |f| 8.0 + 36.0 + 8.0 + measurer.measure_width(f, mono_tm.size, true) + 8.0);
+    let w = (44.0 + widest_name + 12.0 + right_cols + 8.0).max(footer_w + 8.0).clamp(180.0, 360.0);
+    let n = menu.rows.len() + menu.efforts.len() + usize::from(footer.is_some());
+    let h = 8.0 + MODEL_ROW_H * n.max(1) as f32;
+    // The menu stays inside the window, so on a phone it shifts left of its chip.
+    let w = w.min(scene.viewport_width() - 16.0);
+    let x = anchor.x.min(scene.viewport_width() - 8.0 - w).max(8.0);
+    let r = Rect::new(x, anchor.y - h - 6.0, w, h);
+    scene.shadow(r, 10.0, 8.0, 24.0, pal.shadow_float);
+    scene.fill_rect(r, pal.raised, 10.0);
+    scene.stroke_rect(r, pal.line2, 1.0, 10.0, false);
+    block_hits(scene, r, "composer:menu_bg");
+
+    let mut y = r.y + 4.0;
+    for row in &menu.rows {
+        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, MODEL_ROW_H);
+        let cy = rr.y + MODEL_ROW_H * 0.5;
+        let row_id = format!("composer:select_model:{}", row.id);
+        let slot_r = Rect::new(rr.right() - 4.0 - 22.0, cy - 11.0, 22.0, 22.0);
+        let (slot_action, slot_icon, slot_label) = match row.slot {
+            Some(ModelSlot::Unload { .. }) => ("composer:evict_model", IconId::Unload, "Unload"),
+            _ => ("composer:warm_model", IconId::Chip, "Preload"),
+        };
+        let slot_id = format!("{slot_action}:{}", row.id);
+        let row_hover = scene.motion(&row_id).hover;
+        let blocked_id = format!("composer:evict_blocked:{}", row.id);
+        let slot_hover = scene.motion(&slot_id).hover.max(scene.motion(&blocked_id).hover);
+        let hover = row_hover.max(slot_hover);
+        if hover > 0.0 {
+            scene.fill_rect(rr, pal.hover.faded(hover), 6.0);
+        }
+        scene.mark_hit_styled(&row_id);
+        if row.checked {
+            scene.icon(IconId::Check, Rect::new(rr.x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg1, ICON_STROKE);
+        }
+        let dot_cx = rr.x + 30.0 + 3.5;
+        match &row.residency {
+            Some(ModelResidency::Hot { .. }) => scene.fill_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.green, 3.5),
+            Some(ModelResidency::Loading { .. }) => draw_half_dot(scene, dot_cx, cy, 3.5, pal.accent),
+            Some(ModelResidency::Cold) => scene.stroke_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.fg3, 1.3, 3.5, false),
+            None => {}
+        }
+        let name_x = rr.x + 44.0;
+        let right_edge = rr.right() - 4.0 - right_cols;
+        let img_w = if row.reads_images { 18.0 } else { 0.0 };
+        let name = truncate_end(measurer, &row.id, ui_tm.size, false, (right_edge - 8.0 - img_w - name_x).max(24.0));
+        scene.text(name_x, cy - ui_tm.line_height * 0.5, &name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        if row.reads_images {
+            let ix = name_x + measurer.measure_width(&name, ui_tm.size, false) + 6.0;
+            scene.icon(IconId::Image, Rect::new(ix, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+        }
+        if let Some(value) = &row.value {
+            let vx = rr.right() - 4.0 - if has_slots { MODEL_SLOT_W } else { 0.0 } - 4.0;
+            let vw = measurer.measure_width(value, mono_tm.size, true);
+            let color = if row.value_accent { pal.accent } else { pal.fg3 };
+            scene.text(vx - vw, cy - mono_tm.line_height * 0.5, value, color, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        }
+        hit(scene, rr, "composer:select_model", row.id.clone());
+        if let Some(slot) = row.slot
+            && hover > 0.0
+        {
+            let blocked = match slot {
+                ModelSlot::Unload { blocked } => blocked,
+                ModelSlot::Preload => None,
+            };
+            let alpha = if blocked.is_some() { 0.4 } else { 1.0 };
+            if slot_hover > 0.0 && blocked.is_none() {
+                scene.fill_rect(slot_r, pal.sel.faded(slot_hover), 5.0);
+            }
+            scene.icon(slot_icon, Rect::new(slot_r.x + 4.0, slot_r.y + 4.0, 14.0, 14.0), pal.fg2.faded(alpha), ICON_STROKE);
+            match blocked {
+                None => {
+                    scene.mark_hit_styled(&slot_id);
+                    hit_with_tooltip(scene, slot_r, slot_action, row.id.clone(), slot_label, None);
+                }
+                Some(reason) => {
+                    scene.mark_hit_styled(&blocked_id);
+                    crate::ui::inert_with_tooltip(scene, slot_r, &blocked_id, "composer:evict_blocked", reason);
+                }
+            }
+        }
+        y += MODEL_ROW_H;
+    }
+    for (effort, chosen) in &menu.efforts {
+        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, MODEL_ROW_H);
+        let cy = rr.y + MODEL_ROW_H * 0.5;
+        let id = format!("composer:select_effort:{effort}");
+        let hover = scene.motion(&id).hover;
+        if hover > 0.0 {
+            scene.fill_rect(rr, pal.hover.faded(hover), 6.0);
+        }
+        scene.mark_hit_styled(&id);
+        if *chosen {
+            scene.icon(IconId::Check, Rect::new(rr.x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg1, ICON_STROKE);
+        }
+        scene.text(rr.x + 44.0, cy - ui_tm.line_height * 0.5, effort, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        hit(scene, rr, "composer:select_effort", effort.clone());
+        y += MODEL_ROW_H;
+    }
+    if let (Some(text), Some((used, limit))) = (footer, menu.wired) {
+        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, MODEL_ROW_H);
+        let cy = rr.y + MODEL_ROW_H * 0.5;
+        scene.fill_rect(Rect::new(rr.x + 8.0, rr.y, rr.w - 16.0, 1.0), pal.line, 0.0);
+        let bar = Rect::new(rr.x + 8.0, cy - 2.0, 36.0, 4.0);
+        scene.fill_rect(bar, pal.line2, 2.0);
+        let frac = (used as f32 / limit.max(1) as f32).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            scene.fill_rect(Rect::new(bar.x, bar.y, (bar.w * frac).max(2.0), 4.0), pal.fg2, 2.0);
+        }
+        scene.text(bar.right() + 8.0, cy - mono_tm.line_height * 0.5, &text, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+    }
+}
+
 
 pub(crate) fn render_deck_menu(
     scene: &mut SceneBuilder,
@@ -80,16 +296,31 @@ pub(crate) fn render_deck_menu(
     );
 }
 
+/// Renders the context popover above `anchor`: the fill, the cached prefix, the handoff
+/// presets with a key that hands off now, and the cache reuse line.
 pub(crate) fn render_context_popover(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     anchor: Rect,
-    context_fraction: f32,
-    handoff_fraction: f32,
-    context_window: Option<u64>,
+    ctx: &ContextPopover,
 ) {
-    let pop = Rect::new(anchor.x + 1.0, anchor.y - 93.0, 262.0, 86.0);
+    // The glass surface moves drawing to the overlay layer. The caller's layer comes back.
+    let prev = scene.layer();
+    draw_context_popover(scene, pal, measurer, anchor, ctx);
+    scene.set_layer(prev);
+}
+
+fn draw_context_popover(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    anchor: Rect,
+    ctx: &ContextPopover,
+) {
+    let h = ctx.height();
+    let x = (anchor.x + 1.0).min(scene.viewport_width() - 8.0 - 262.0).max(8.0);
+    let pop = Rect::new(x, anchor.y - h - 7.0, 262.0, h);
     let sh_caster = Rect::new(pop.x + 12.0, pop.y + 18.0, (pop.w - 24.0).max(1.0), (pop.h - 18.0).max(1.0));
     scene.shadow(sh_caster, 10.0, 8.0, 16.0, vf_gpui::theme::Color::rgba(0, 0, 0, 38));
     scene.glass(pop, 10.0, vf_gpui::scene::GlassTier::Thick);
@@ -103,50 +334,138 @@ pub(crate) fn render_context_popover(
     let label_tm = TypeRole::Meta.metrics();
     let val_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let pct = (handoff_fraction * 100.0).round() as u32;
-    let ctx_pct = (context_fraction * 100.0).round() as u32;
     let mut hx = pop.x + 12.0;
     scene.text(hx, pop.y + 11.0, "Context", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
     hx += measurer.measure_width("Context", label_tm.size, false) + 5.0;
-    let ctx_s = format!("{ctx_pct}%");
+    let Some(win) = ctx.window else {
+        // Without a window there is no fraction, no line and nothing to pick.
+        let used = ctx.used.map_or_else(String::new, crate::composer::format_tokens);
+        scene.text(hx, pop.y + 9.0, &used, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
+        return;
+    };
+    let ctx_s = format!("{}%", (ctx.fraction * 100.0).round() as u32);
     scene.text(hx, pop.y + 9.0, &ctx_s, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
-    let of_s = context_window.map_or_else(String::new, |win| {
-        let used = (context_fraction as f64 * win as f64).round() as u64;
-        format!(
-            "{} of {}",
-            crate::composer::format_tokens(used),
-            crate::composer::format_tokens(win)
-        )
-    });
+    let used = ctx.used.unwrap_or_else(|| (ctx.fraction as f64 * win as f64).round() as u64);
+    let of_s = format!(
+        "{} of {}",
+        crate::composer::format_tokens(used),
+        crate::composer::format_tokens(win)
+    );
     let of_w = measurer.measure_width(&of_s, meta_tm.size, true);
     scene.text(pop.right() - 12.0 - of_w, pop.y + 11.5, &of_s, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
 
-    // Direct-click progress bar (fg2 fill = used context, vertical tick = handoff point)
+    // The cached prefix is the darker part of the fill.
     let bar = Rect::new(pop.x + 12.0, pop.y + 34.5, pop.w - 24.0, 6.0);
     scene.fill_rect(bar, pal.line2, 3.0);
-    if context_fraction > 0.001 {
-        let fill_w = (bar.w * context_fraction.clamp(0.0, 1.0)).max(3.0);
-        scene.fill_rect(Rect::new(bar.x, bar.y, fill_w, 6.0), pal.fg2, 3.0);
+    if ctx.fraction > 0.001 {
+        let fill_w = (bar.w * ctx.fraction.clamp(0.0, 1.0)).max(3.0);
+        scene.fill_rect(Rect::new(bar.x, bar.y, fill_w, 6.0), pal.fg2.faded(0.45), 3.0);
+        let cached = ctx.cached_fraction.unwrap_or(0.0).clamp(0.0, ctx.fraction);
+        if cached > 0.001 {
+            scene.fill_rect(Rect::new(bar.x, bar.y, (bar.w * cached).max(3.0), 6.0), pal.fg2, 3.0);
+        }
     }
-    let tick_x = bar.x + bar.w * handoff_fraction.clamp(0.1, 0.95);
+    let tick_x = bar.x + bar.w * ctx.handoff_fraction.clamp(0.1, 0.95);
     scene.fill_rect(Rect::new(tick_x, bar.y - 3.0, 1.5, 12.0), pal.fg1, 0.5);
 
-    // `Hand off at` + 40% / 60% / 80% preset pills
     let py = pop.y + 50.5;
-    scene.text(pop.x + 12.0, py + 4.0, "Hand off at", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
-    let mut px = pop.x + 78.5;
-    let presets = [(40, "40%"), (60, "60%"), (80, "80%")];
-    for (val, lbl) in presets {
+    let mut px = pop.x + 12.0;
+    for val in [40u8, 60, 80] {
         let pw = 38.0;
         let pr = Rect::new(px, py, pw, 22.0);
-        let active = pct == val;
+        let active = ctx.preset == val;
+        let id = format!("composer:set_handoff:{val}");
+        let hover = scene.motion(&id).hover;
         if active {
             scene.fill_rect(pr, pal.sel, R_CHIP);
+        } else if hover > 0.0 {
+            scene.fill_rect(pr, pal.hover.faded(hover), R_CHIP);
         }
-        scene.stroke_rect(pr, pal.line, 1.0, R_CHIP, false);
-        let lw = measurer.measure_width(lbl, meta_tm.size, true);
-        scene.text(pr.x + (pw - lw) * 0.5, pr.y + 4.5, lbl, if active { pal.fg1 } else { pal.fg2 }, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        scene.mark_hit_styled(&id);
+        if ctx.pending == Some(val) && !active {
+            scene.stroke_rect(pr, pal.fg3, 1.0, R_CHIP, true);
+        } else {
+            scene.stroke_rect(pr, pal.line, 1.0, R_CHIP, false);
+        }
+        let lbl = format!("{val}%");
+        let lw = measurer.measure_width(&lbl, meta_tm.size, true);
+        let strong = active || ctx.pending == Some(val);
+        scene.text(pr.x + (pw - lw) * 0.5, pr.y + 4.5, &lbl, if strong { pal.fg1 } else { pal.fg2 }, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         hit(scene, pr, "composer:set_handoff", val.to_string());
         px += pw + 6.0;
+    }
+    let hr = Rect::new(pop.right() - 12.0 - 22.0, py, 22.0, 22.0);
+    let hover = scene.motion("composer:handoff_now").hover;
+    if hover > 0.0 && !ctx.running {
+        scene.fill_rect(hr, pal.hover.faded(hover), R_CHIP);
+    }
+    let alpha = if ctx.running { 0.4 } else { 1.0 };
+    scene.icon(IconId::Handoff, Rect::new(hr.x + 4.0, hr.y + 4.0, 14.0, 14.0), pal.fg2.faded(alpha), ICON_STROKE);
+    if !ctx.running {
+        scene.mark_hit_styled("composer:handoff_now");
+        hit_with_tooltip(scene, hr, "composer:handoff_now", "", "Hand off now", None);
+    }
+
+    if let Some((pct, tokens)) = ctx.kv {
+        let ky = pop.y + 80.0;
+        let mut kx = pop.x + 12.0;
+        scene.text(kx, ky, "KV", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
+        kx += measurer.measure_width("KV", label_tm.size, false) + 5.0;
+        scene.text(kx, ky - 2.0, &format!("{pct}%"), pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
+        let t = crate::composer::format_tokens(tokens);
+        let tw = measurer.measure_width(&t, meta_tm.size, true);
+        scene.text(pop.right() - 12.0 - tw, ky + 0.5, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    }
+}
+
+/// Slides the handoff tick to a new preset over `M_ENTER`. It eases out and settles, so a
+/// still popover requests no frames.
+#[derive(Debug, Default)]
+pub struct TickTween {
+    /// `(from, to, start_ms)` of the last move.
+    state: std::cell::Cell<Option<(f32, f32, u64)>>,
+    reduced: std::cell::Cell<bool>,
+}
+
+impl TickTween {
+    fn at(from: f32, to: f32, start: u64, now_ms: u64) -> f32 {
+        let t = (now_ms.saturating_sub(start) as f32 / crate::tokens::M_ENTER as f32).clamp(0.0, 1.0);
+        let e = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+        from + (to - from) * e
+    }
+
+    /// The tick position for `target` at `now_ms`. A new target starts a slide from where the
+    /// tick is.
+    pub fn value(&self, target: f32, now_ms: u64, reduced_motion: bool) -> f32 {
+        self.reduced.set(reduced_motion);
+        let next = match self.state.get() {
+            None => (target, target, now_ms.saturating_sub(crate::tokens::M_ENTER)),
+            Some((from, to, start)) if (to - target).abs() > f32::EPSILON => {
+                let cur = if reduced_motion { target } else { Self::at(from, to, start, now_ms) };
+                (cur, target, now_ms)
+            }
+            Some(same) => same,
+        };
+        self.state.set(Some(next));
+        if reduced_motion {
+            return target;
+        }
+        Self::at(next.0, next.1, next.2, now_ms)
+    }
+
+    pub fn is_animating(&self, now_ms: u64) -> bool {
+        !self.reduced.get()
+            && self.state.get().is_some_and(|(from, to, start)| {
+                (from - to).abs() > f32::EPSILON && now_ms.saturating_sub(start) < crate::tokens::M_ENTER
+            })
+    }
+}
+
+impl Clone for TickTween {
+    fn clone(&self) -> Self {
+        Self {
+            state: std::cell::Cell::new(self.state.get()),
+            reduced: std::cell::Cell::new(self.reduced.get()),
+        }
     }
 }

@@ -1,6 +1,7 @@
 use vf_gpui::theme::ThemeMode;
 
 use crate::app::sessions::SessionListView;
+use crate::state::{PathContext, PathModelOption, PathUsage};
 use crate::inspector::{ChangedFileSummary, DiffPreviewLine, MemberPeekData, RightStageMode};
 use crate::launchpad::{LaunchpadModelItem, ModelResidency, StarterAction};
 use crate::palette::{PaletteGroup, PaletteItem};
@@ -54,6 +55,17 @@ pub struct DemoOverride {
     pub open_work: Vec<(i64, usize)>,
     /// The session row whose `···` menu is open.
     pub rail_menu: Option<String>,
+    /// Draft attachments shown in the tray instead of the composer's.
+    pub draft_attachments: Option<Vec<DraftAttachment>>,
+    /// A model catalog with server status, the wired limit and the selected model, loaded into
+    /// the client state so the real menu and chip draw it.
+    pub catalog: Option<(Vec<PathModelOption>, Option<u64>, String)>,
+    pub deck_residency: Option<ModelResidency>,
+    /// Context lines, the last call's usage and whether a preset waits, loaded into the state.
+    pub context: Option<(PathContext, Option<PathUsage>)>,
+    pub model_menu_open: bool,
+    /// Opens the viewer on a prompt image (`node`, `index`), at 100% when `true`.
+    pub viewer: Option<(i64, usize, bool)>,
 }
 
 fn queued(n: usize) -> Vec<QueuedMessage> {
@@ -80,6 +92,8 @@ fn queued(n: usize) -> Vec<QueuedMessage> {
                     state: AttachmentUploadState::Ready {
                         recipe_hash: "demo".to_owned(),
                     },
+                    size: Some([1280, 720]),
+                    preview: None,
                 }]
             } else {
                 Vec::new()
@@ -175,6 +189,226 @@ fn work_turns() -> Vec<StreamTurn> {
             ],
         ),
     ]
+}
+
+/// Fixed content handles of the fixture images. The screenshot host registers a picture for
+/// each before it draws.
+pub const DEMO_IMAGES: [(&str, [u32; 2]); 5] = [
+    ("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", [2880, 1800]),
+    ("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", [1080, 1920]),
+    ("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", [1600, 1600]),
+    ("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", [3840, 1080]),
+    ("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", [1280, 720]),
+];
+
+const DEMO_NAMES: [&str; 5] = [
+    "m5u-session-light.png",
+    "phone-table-selection.png",
+    "glass-depth-grid.png",
+    "截图-宽屏面板-2026-12-14-最终版本.png",
+    "pulse-bar.png",
+];
+
+fn demo_attachment(i: usize, state: AttachmentUploadState) -> DraftAttachment {
+    let (hash, size) = DEMO_IMAGES[i % DEMO_IMAGES.len()];
+    DraftAttachment {
+        id: format!("demo-att-{i}"),
+        name: DEMO_NAMES[i % DEMO_NAMES.len()].to_owned(),
+        mime: "image/png".to_owned(),
+        byte_len: 184_000 + i as u64 * 91_000,
+        state,
+        size: Some(size),
+        preview: Some(hash.to_owned()),
+    }
+}
+
+fn ready() -> AttachmentUploadState {
+    AttachmentUploadState::Ready { recipe_hash: String::new() }
+}
+
+fn stream_attachment(i: usize) -> StreamAttachment {
+    let (hash, size) = DEMO_IMAGES[i % DEMO_IMAGES.len()];
+    StreamAttachment {
+        name: DEMO_NAMES[i % DEMO_NAMES.len()].to_owned(),
+        content_hash: hash.to_owned(),
+        mime: "image/png".to_owned(),
+        size: Some(size),
+        byte_len: 184_000 + i as u64 * 91_000,
+    }
+}
+
+fn demo_model(id: &str, status: serde_json::Value) -> PathModelOption {
+    let mut v = status;
+    v["id"] = serde_json::Value::String(id.to_owned());
+    v["efforts"] = serde_json::json!([]);
+    serde_json::from_value(v).unwrap_or(PathModelOption {
+        id: id.to_owned(),
+        efforts: Vec::new(),
+        status: Default::default(),
+    })
+}
+
+/// Three models in the three states a server reports, one of them reading images.
+fn demo_catalog(busy: bool) -> (Vec<PathModelOption>, Option<u64>, String) {
+    (
+        vec![
+            demo_model("Qwen3.8-27B", serde_json::json!({
+                "state": "loaded", "resident_wired_bytes": 21_400_000_000u64,
+                "active_lanes": u64::from(busy), "input_modalities": ["text"]})),
+            demo_model("Qwen3.8-VL-32B", serde_json::json!({
+                "state": "loaded", "resident_wired_bytes": 26_800_000_000u64,
+                "active_lanes": 0, "input_modalities": ["text", "image"]})),
+            demo_model("Qwen4-35B-A3B", serde_json::json!({
+                "state": "loading", "load_progress_pct": 37.0, "input_modalities": ["text", "image"]})),
+            demo_model("DeepSeek-V4.1-Terminus-Long-Context-Preview", serde_json::json!({
+                "state": "cold", "input_modalities": ["text"]})),
+        ],
+        Some(192_000_000_000),
+        "Qwen3.8-27B".to_owned(),
+    )
+}
+
+fn with_selected(
+    (models, wired, _): (Vec<PathModelOption>, Option<u64>, String),
+    selected: &str,
+) -> (Vec<PathModelOption>, Option<u64>, String) {
+    (models, wired, selected.to_owned())
+}
+
+fn demo_context(kv: bool, window: bool, pending: bool) -> (PathContext, Option<PathUsage>) {
+    let ctx = serde_json::json!({
+        "model": "Qwen3.8-27B",
+        "used": 540_000,
+        "window": if window { serde_json::json!(1_048_576) } else { serde_json::Value::Null },
+        "effective": if window { serde_json::json!(629_145) } else { serde_json::Value::Null },
+        "ratio": 60,
+        "reserve": 16_384,
+        "source": "default",
+        "pending": if pending { serde_json::json!({"ratio": 80}) } else { serde_json::Value::Null },
+    });
+    let usage = kv.then(|| PathUsage {
+        used: 540_000,
+        size: window.then_some(1_048_576),
+        window_source: None,
+        input_tokens: Some(26_000),
+        output_tokens: Some(1_800),
+        cache_read_tokens: Some(507_000),
+        cache_write_tokens: Some(7_000),
+    });
+    (serde_json::from_value(ctx).unwrap_or_else(|_| unreachable_context()), usage)
+}
+
+fn unreachable_context() -> PathContext {
+    PathContext {
+        model: String::new(),
+        used: None,
+        window: None,
+        soft: None,
+        hard: None,
+        effective: None,
+        cap: None,
+        ratio: 60,
+        reserve: 0,
+        source: String::new(),
+        pending: None,
+        limits_error: None,
+    }
+}
+
+/// The deterministic scenes of the engine, cache and image slice.
+fn load_w1a(name: &str) -> Option<DemoOverride> {
+    let active = || load_demo("active", ThemeMode::Light);
+    let idle = || DemoOverride {
+        pulse: None,
+        ..active()
+    };
+    // The tray scenes pick the model that reads images, except the one that shows it cannot.
+    let tray = |atts: Vec<DraftAttachment>| DemoOverride {
+        draft_attachments: Some(atts),
+        catalog: Some(with_selected(demo_catalog(false), "Qwen3.8-VL-32B")),
+        ..idle()
+    };
+    let mut demo = match name {
+        "tray-attach-1" => tray(vec![demo_attachment(0, ready())]),
+        "tray-attach-5-scroll" => tray((0..12).map(|i| demo_attachment(i, ready())).collect()),
+        "tray-attach-uploading" => tray(vec![
+            demo_attachment(0, ready()),
+            demo_attachment(1, AttachmentUploadState::Uploading { progress_pct: 42 }),
+        ]),
+        "tray-attach-failed" => tray(vec![
+            demo_attachment(0, ready()),
+            demo_attachment(2, AttachmentUploadState::Failed { message: "HTTP 413".to_owned() }),
+        ]),
+        "tray-attach-unsupported" => DemoOverride {
+            catalog: Some(demo_catalog(false)),
+            ..tray(vec![demo_attachment(0, ready()), demo_attachment(4, ready())])
+        },
+        "stream-thumbs" | "viewer-fit" | "viewer-100" => {
+            let mut d = idle();
+            if let Some(first) = d.turns.first_mut() {
+                first.prompt = "Compare the light session against these captures and list what is still off.".to_owned();
+                first.attachments = (0..4).map(stream_attachment).collect();
+            }
+            d.viewer = match name {
+                "viewer-fit" => Some((1, 0, false)),
+                "viewer-100" => Some((1, 0, true)),
+                _ => None,
+            };
+            d
+        }
+        "model-menu-3-states" => DemoOverride {
+            draft_attachments: Some(vec![demo_attachment(0, ready())]),
+            catalog: Some(demo_catalog(false)),
+            model_menu_open: true,
+            ..idle()
+        },
+        "model-menu-no-state" => DemoOverride {
+            catalog: Some((
+                vec![demo_model("gpt-6.2", serde_json::json!({})), demo_model("claude-opus", serde_json::json!({}))],
+                None,
+                "gpt-6.2".to_owned(),
+            )),
+            model_menu_open: true,
+            ..idle()
+        },
+        "model-menu-evict-busy" => DemoOverride {
+            catalog: Some(demo_catalog(true)),
+            model_menu_open: true,
+            ..active()
+        },
+        "launchpad-resident" => {
+            let mut d = load_demo("empty", ThemeMode::Light);
+            d.catalog = Some(demo_catalog(false));
+            d.models = Vec::new();
+            d
+        }
+        "ctx-popover-full" => DemoOverride {
+            context: Some(demo_context(true, true, false)),
+            context_popover_open: true,
+            ..idle()
+        },
+        "ctx-popover-no-kv" => DemoOverride {
+            context: Some(demo_context(false, true, false)),
+            context_popover_open: true,
+            ..idle()
+        },
+        "ctx-popover-no-window" => DemoOverride {
+            context: Some(demo_context(false, false, false)),
+            context_popover_open: true,
+            ..idle()
+        },
+        "ctx-popover-pending" => DemoOverride {
+            context: Some(demo_context(true, true, true)),
+            context_popover_open: true,
+            ..active()
+        },
+        _ => return None,
+    };
+    demo.state_name = name.to_owned();
+    if demo.catalog.is_none() && demo.models.is_empty() {
+        demo.catalog = Some(demo_catalog(false));
+    }
+    Some(demo)
 }
 
 pub fn build_demo_sessions() -> SessionListView {
@@ -302,6 +536,9 @@ pub fn build_demo_sessions() -> SessionListView {
 
 /// Loads a fixture by name. The queue, rewind, stream and export fixtures build on `active`.
 pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
+    if let Some(demo) = load_w1a(name) {
+        return demo;
+    }
     let typing = || BranchDraft {
         text: "Keep the old timeout as the first delay".to_owned(),
         ..BranchDraft::default()
@@ -368,22 +605,28 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
         LaunchpadModelItem {
             id: "qwen38-27b".to_owned(),
             name: "Qwen3.8-27B".to_owned(),
-            residency: ModelResidency::Hot {
+            residency: Some(ModelResidency::Hot {
                 context_label: "1M".to_owned(),
-            },
+            }),
             selected: true,
+            resident_gb: None,
+            unload_blocked: None,
         },
         LaunchpadModelItem {
             id: "qwen4-35b".to_owned(),
             name: "Qwen4-35B-A3B".to_owned(),
-            residency: ModelResidency::Loading { percent: 62.0 },
+            residency: Some(ModelResidency::Loading { percent: Some(62.0) }),
             selected: false,
+            resident_gb: None,
+            unload_blocked: None,
         },
         LaunchpadModelItem {
             id: "deepseek-v4".to_owned(),
             name: "DeepSeek-V4.1".to_owned(),
-            residency: ModelResidency::Cold,
+            residency: Some(ModelResidency::Cold),
             selected: false,
+            resident_gb: None,
+            unload_blocked: None,
         },
     ];
 
@@ -643,7 +886,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     trailing_prose: String::new(),
                     show_caret: false,
                     caret_alpha: 0.0,
-                    receipt: Some("9.8s   49.6 tok/s   KV 88%".to_owned()),
+                    receipt: Some("TTFT 0.9 s · 50 tok/s · KV 88%".to_owned()),
                     cards: vec![
                         StreamCard::Diff {
                             file: ChangedFileSummary {
@@ -715,10 +958,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     recipient: None,
                     picked_up: false,
                     prompt: "Compare against this screenshot and list what is still off.".to_owned(),
-                    attachments: vec![StreamAttachment {
-                        name: "m5u-session-light.png".to_owned(),
-                        dims: "2880×1800".to_owned(),
-                    }],
+                    attachments: vec![stream_attachment(0)],
                     sibling_idx: 1,
                     sibling_total: 1,
                     steps: Vec::new(),
@@ -1227,7 +1467,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     trailing_prose: String::new(),
                     show_caret: false,
                     caret_alpha: 0.0,
-                    receipt: Some("6.2s   52.1 tok/s   KV 91%".to_owned()),
+                    receipt: Some("TTFT 0.8 s · 52 tok/s · KV 91%".to_owned()),
                     cards: Vec::new(),
                 },
                 DemoTurn {

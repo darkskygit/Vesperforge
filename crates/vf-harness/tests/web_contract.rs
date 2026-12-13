@@ -264,12 +264,21 @@ const ROUTES: &[ExpectedRoute] = routes![
         "/v1/sessions/s/approvals/r/restore",
         Always
     ),
+    ("mod", "GET", "/v1/models", "list_models", "/v1/models", Always),
     (
         "mod",
         "POST",
         "/v1/models/{id}/warm",
         "warm_model",
         "/v1/models/m/warm",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/models/{id}/evict",
+        "evict_model",
+        "/v1/models/m/evict",
         Always
     ),
     (

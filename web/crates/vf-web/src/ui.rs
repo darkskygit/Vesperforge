@@ -168,6 +168,19 @@ pub fn hit_with_tooltip(
     });
 }
 
+/// Registers a region that does nothing on click but names why on hover, such as a key that is
+/// unavailable now.
+pub fn inert_with_tooltip(scene: &mut SceneBuilder, rect: Rect, id: &str, action: &str, label: &str) {
+    scene.tooltip(id.to_owned(), label, None);
+    scene.push_hit(HitRegion {
+        id: id.to_owned(),
+        rect,
+        cursor: CursorKind::Default,
+        action: action.to_owned(),
+        payload: String::new(),
+    });
+}
+
 /// Registers a region that swallows clicks so they do not reach what lies below.
 pub fn block_hits(scene: &mut SceneBuilder, rect: Rect, action: &str) {
     scene.push_hit(HitRegion {

@@ -53,7 +53,12 @@ pub const LAUNCHPAD_TRANSITION_MS: u64 = 240;
 pub use vf_gpui::input::{M_HOVER, M_PRESS};
 pub const M_EXIT: u64 = 100;
 pub const M_ENTER: u64 = 160;
+/// The image viewer's grow from a thumbnail.
+pub const M_MOVE: u64 = 200;
 pub const M_DRAWER: u64 = 240;
+
+/// The image viewer's scrim, the same in both themes.
+pub const VIEWER_SCRIM: Color = Color::rgba(0, 0, 0, 184);
 
 /// Exact 2026 color palette aligned with `r2-fable-unified.md` §4.3 and `proto/index.html`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

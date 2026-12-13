@@ -288,7 +288,7 @@ impl Conn {
             "protocolVersion": p.protocol_version.min(protocol::PROTOCOL_VERSION),
             "agentCapabilities": {
                 "loadSession": true,
-                "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true },
+                "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
                 "mcpCapabilities": { "http": true, "sse": false },
                 "sessionCapabilities": { "resume": {}, "systemPrompt": {} },
             },
@@ -461,7 +461,10 @@ impl Conn {
     fn start_prompt(&self, raw: Value) -> Result<Started, RpcError> {
         let p: PromptParams = params(raw)?;
         let slot = self.slot(&p.session_id)?;
-        let content = protocol::prompt_content(&p.prompt)?;
+        let blobs = self.kernel.blobs();
+        let content = protocol::prompt_content(&p.prompt, &|bytes, mime| {
+            blobs.put(bytes, mime).map_err(|err| kernel_error(&err))
+        })?;
         if slot.run.borrow().is_some() {
             return Err(rpc_error(
                 SERVER_ERROR,

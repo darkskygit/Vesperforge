@@ -13,6 +13,7 @@ pub mod demo;
 pub mod dialogs;
 pub mod inspector;
 pub mod launchpad;
+pub mod lightbox;
 pub mod layout_row;
 pub mod mention_menu;
 pub mod palette;

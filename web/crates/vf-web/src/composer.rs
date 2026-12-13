@@ -22,6 +22,12 @@ pub struct DraftAttachment {
     pub mime: String,
     pub byte_len: u64,
     pub state: AttachmentUploadState,
+    /// Decoded size of an image, when the browser could read it.
+    #[serde(default)]
+    pub size: Option<[u32; 2]>,
+    /// Handle of the browser's local preview, drawn until the upload returns a content hash.
+    #[serde(default)]
+    pub preview: Option<String>,
 }
 
 /// Read-only record of a Steer already submitted to the kernel for the active run.
@@ -884,10 +890,14 @@ impl ComposerState {
             .attachments
             .iter()
             .any(|a| matches!(a.state, AttachmentUploadState::Ready { .. }));
-        let has_pending = d
-            .attachments
-            .iter()
-            .any(|a| matches!(a.state, AttachmentUploadState::Uploading { .. }));
+        // An upload in flight or a failed one holds the send: a failed file is sent again or
+        // removed, never dropped without a word.
+        let has_pending = d.attachments.iter().any(|a| {
+            matches!(
+                a.state,
+                AttachmentUploadState::Uploading { .. } | AttachmentUploadState::Failed { .. }
+            )
+        });
         !has_pending && (!d.text.trim().is_empty() || has_ready_att)
     }
 
@@ -1061,6 +1071,8 @@ mod tests {
                 mime: "image/png".to_owned(),
                 byte_len: 120,
                 state: AttachmentUploadState::Uploading { progress_pct: 10 },
+                size: None,
+                preview: None,
             },
         );
         assert!(!comp.can_send("s1", "main", false));
@@ -1073,7 +1085,7 @@ mod tests {
                 message: "network error".to_owned(),
             },
         );
-        assert!(comp.can_send("s1", "main", false));
+        assert!(!comp.can_send("s1", "main", false), "a failed file holds the send until it is retried or removed");
 
         comp.remove_attachment("s1", "main", "att-1");
         assert!(comp.draft_for("s1", "main").attachments.is_empty());
@@ -1095,6 +1107,8 @@ mod tests {
                 state: AttachmentUploadState::Ready {
                     recipe_hash: "abcd".to_owned(),
                 },
+                size: None,
+                preview: None,
             },
         );
         let target = |op: &str, head: Option<i64>| SendTarget {

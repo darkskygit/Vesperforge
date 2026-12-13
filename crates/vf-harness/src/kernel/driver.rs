@@ -96,6 +96,9 @@ enum End {
     Cancelled,
 }
 
+/// The shortest decode window a step's output rate is measured over, in seconds.
+const MIN_RATE_WINDOW_S: f64 = 0.05;
+
 #[derive(Default)]
 struct Draft {
     text: String,
@@ -105,9 +108,41 @@ struct Draft {
     decoding: bool,
     /// When the first reasoning delta arrived, and when the first text delta ended it.
     thinking: Option<(Instant, Option<Instant>)>,
+    /// When the request left, and when its first text or reasoning delta arrived.
+    sent: Option<Instant>,
+    first_output: Option<Instant>,
 }
 
 impl Draft {
+    fn sent_now() -> Self {
+        Self {
+            sent: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    /// The meta of the step's reply node: milliseconds to the first output and output tokens
+    /// per second after it. A value the step cannot measure is left out, and `None` when both
+    /// are unknown.
+    fn reply_meta(&self, output_tokens: Option<u64>) -> Option<Value> {
+        let first = self.first_output?;
+        let mut meta = serde_json::Map::new();
+        if let Some(sent) = self.sent {
+            let ttft = first.saturating_duration_since(sent).as_millis();
+            meta.insert("ttft_ms".to_owned(), json!(u64::try_from(ttft).unwrap_or(u64::MAX)));
+        }
+        // The first token arrived at `first`, so the rate counts the tokens after it. A step
+        // too short to measure leaves the rate out instead of a burst figure.
+        let decode_s = first.elapsed().as_secs_f64();
+        if let Some(tokens) = output_tokens.filter(|&t| t >= 2)
+            && decode_s >= MIN_RATE_WINDOW_S
+        {
+            let rate = ((tokens - 1) as f64 / decode_s * 10.0).round() / 10.0;
+            meta.insert("tok_s".to_owned(), json!(rate));
+        }
+        (!meta.is_empty()).then_some(Value::Object(meta))
+    }
+
     /// Milliseconds the step streamed reasoning, up to its first text or to now.
     fn thought_ms(&self) -> Option<u64> {
         self.thinking.map(|(start, end)| {
@@ -637,7 +672,7 @@ async fn step_loop(
                     (None, _) => None,
                 };
                 let (req, step_base_seq) = kernel.build_request(addr, start, &snap)?;
-                let draft = Mutex::new(Draft::default());
+                let draft = Mutex::new(Draft::sent_now());
                 let sink =
                     |delta: Delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
                 // The request leaves now, so the backend reads the prompt until it reports more.
@@ -656,9 +691,12 @@ async fn step_loop(
                     kind: err.kind,
                     message: err.message,
                 })?;
-                let thought_ms = lock(&draft).thought_ms();
+                let (thought_ms, reply_meta) = {
+                    let d = lock(&draft);
+                    (d.thought_ms(), d.reply_meta(turn.usage.output))
+                };
                 let (committed, fenced) =
-                    kernel.commit_turn(addr, start, &snap, &turn, thought_ms)?;
+                    kernel.commit_turn(addr, start, &snap, &turn, thought_ms, reply_meta)?;
                 if let Some(hold) = hold {
                     estimate = hold.settle(budget::spent_tokens(&turn.usage));
                 }
@@ -1826,6 +1864,9 @@ impl SessionKernel {
                     Progress::stage(RunProgressStage::Decoding),
                 ));
             }
+            if d.first_output.is_none() {
+                d.first_output = Some(Instant::now());
+            }
             if let Some((_, end @ None)) = d.thinking.as_mut()
                 && text.is_some()
             {
@@ -2168,6 +2209,7 @@ impl SessionKernel {
         snap: &RegistrySnapshot,
         turn: &ModelTurn,
         thought_ms: Option<u64>,
+        reply_meta: Option<Value>,
     ) -> Result<(Vec<(i64, ToolCallReq)>, bool), KernelError> {
         let family = self.inner.model.family().to_owned();
         let (calls, fenced, envs) = self.write(|tx| {
@@ -2196,7 +2238,7 @@ impl SessionKernel {
                 nodes.push((NodeKind::Reasoning, gen_id, None, None, turn.reasoning.clone(), meta));
             }
             if !turn.text.is_empty() || (turn.tool_calls.is_empty() && !has_reasoning) {
-                nodes.push((NodeKind::Assistant, gen_id, None, None, turn.text.clone(), None));
+                nodes.push((NodeKind::Assistant, gen_id, None, None, turn.text.clone(), reply_meta));
             }
             for call in &turn.tool_calls {
                 nodes.push((
@@ -2762,10 +2804,29 @@ mod tests {
     use std::sync::Arc;
 
     use super::RunStart;
+    use super::{Draft, Duration, Instant};
     use crate::builtin::{self, guard::PermissionMode};
     use crate::ext::BoxFuture;
     use crate::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
     use crate::kernel::{HostInjection, db, tree};
+
+    #[test]
+    fn reply_meta_measures_the_rate_after_the_first_token_over_a_real_window() {
+        let at = |ago_ms: u64| Instant::now().checked_sub(Duration::from_millis(ago_ms));
+        let draft = |sent_ago: u64, first_ago: u64| Draft {
+            sent: at(sent_ago),
+            first_output: at(first_ago),
+            ..Draft::default()
+        };
+        let long = draft(1_300, 1_000).reply_meta(Some(41)).unwrap();
+        let ttft = long["ttft_ms"].as_u64().unwrap();
+        assert!((290..=330).contains(&ttft), "{ttft}");
+        let rate = long["tok_s"].as_f64().unwrap();
+        assert!((35.0..=40.5).contains(&rate), "40 tokens after the first over about 1 s: {rate}");
+        assert!(draft(500, 400).reply_meta(Some(1)).unwrap().get("tok_s").is_none(), "one token has no rate");
+        assert!(draft(10, 0).reply_meta(Some(900)).unwrap().get("tok_s").is_none(), "a burst under 50 ms has no rate");
+        assert!(Draft::default().reply_meta(Some(10)).is_none(), "a step that streamed nothing has no meta");
+    }
 
     struct Silent;
 

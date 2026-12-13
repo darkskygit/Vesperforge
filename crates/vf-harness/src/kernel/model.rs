@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vf_harness_proto::events::RunProgressStage;
+use vf_harness_proto::models::{ModelCatalogStatus, ModelStatus};
 use vf_harness_proto::tree::{BlobRef, Node, NodeKind};
 
 use super::{KernelError, SessionKernel};
@@ -125,21 +126,48 @@ pub(crate) struct ModelChoice {
 
 pub(crate) const MODEL_SELECTION_SOURCE: &str = "model_selection";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModelOption {
     pub id: String,
     /// Encodable named values. A nonempty list also permits Auto.
     pub efforts: Vec<Effort>,
+    /// What the inference server last reported for the model. Empty for a server without a
+    /// model lifecycle.
+    #[serde(flatten)]
+    pub status: ModelStatus,
 }
 
 /// Advertised context windows in tokens, keyed by public catalog ID.
 pub type ModelWindows = BTreeMap<String, Option<u64>>;
 
+/// One read of the server's model list: the windows and the runtime status of each model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelMetadata {
+    pub windows: ModelWindows,
+    pub status: ModelCatalogStatus,
+}
+
 /// Published model metadata and its background fetch, shared by kernel clones.
 #[derive(Default)]
 pub(super) struct ModelWindowCache {
     windows: Option<Arc<ModelWindows>>,
+    status: Option<Arc<ModelCatalogStatus>>,
     worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ModelWindowCache {
+    fn store(&mut self, metadata: Option<ModelMetadata>) {
+        match metadata {
+            Some(metadata) => {
+                self.windows = Some(Arc::new(metadata.windows));
+                self.status = Some(Arc::new(metadata.status));
+            }
+            None => {
+                self.windows = None;
+                self.status = None;
+            }
+        }
+    }
 }
 
 impl Drop for ModelWindowCache {
@@ -180,6 +208,7 @@ impl ModelCatalog {
                 .map(|id| ModelOption {
                     efforts: if public { efforts(&id) } else { Vec::new() },
                     id,
+                    status: ModelStatus::default(),
                 })
                 .collect(),
             public,
@@ -394,6 +423,17 @@ pub trait Model: Send + Sync {
         })
     }
 
+    /// Queries windows and runtime status in one read. A backend without a model lifecycle
+    /// reports its windows and an empty status. `None` means the lookup failed.
+    fn model_metadata(&self) -> BoxFuture<'_, Option<ModelMetadata>> {
+        Box::pin(async {
+            self.model_windows().await.map(|windows| ModelMetadata {
+                windows,
+                status: ModelCatalogStatus::default(),
+            })
+        })
+    }
+
     /// Backends without an identity do not receive stored signatures.
     fn identity(&self, _selection: Option<&ModelSelection>) -> Option<ModelIdentity> {
         None
@@ -417,15 +457,28 @@ pub trait Model: Send + Sync {
     }
 
     /// Asks the backend to make `model` resident before the next request needs it.
-    fn warm<'a>(&'a self, _model: &'a str) -> BoxFuture<'a, WarmOutcome> {
-        Box::pin(async { WarmOutcome::unsupported() })
+    fn warm<'a>(&'a self, _model: &'a str) -> BoxFuture<'a, ResidencyOutcome> {
+        Box::pin(async { ResidencyOutcome::unsupported() })
+    }
+
+    /// Asks the backend to unload `model` once its running requests finish.
+    fn evict<'a>(&'a self, _model: &'a str) -> BoxFuture<'a, ResidencyOutcome> {
+        Box::pin(async { ResidencyOutcome::unsupported() })
     }
 }
 
-/// Answer to a request to make a model resident.
+/// The launch catalog with each model's status and the server's wired memory limit.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct WarmOutcome {
-    /// Whether the backend can load a model on request.
+pub struct ModelCatalogView {
+    pub models: Vec<ModelOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wired_limit_bytes: Option<u64>,
+}
+
+/// Answer to a request to load or unload a model.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ResidencyOutcome {
+    /// Whether the backend can load or unload a model on request.
     pub supported: bool,
     /// The backend's model state, such as `loading` or `loaded`, `unsupported` when the backend
     /// has no such control and `failed` when the request did not succeed.
@@ -434,7 +487,7 @@ pub struct WarmOutcome {
     pub load_progress_pct: Option<f32>,
 }
 
-impl WarmOutcome {
+impl ResidencyOutcome {
     pub fn unsupported() -> Self {
         Self {
             supported: false,
@@ -526,21 +579,65 @@ impl SessionKernel {
             let cache_ref = Arc::downgrade(&self.model_windows);
             cache.worker = Some(runtime.spawn(async move {
                 loop {
-                    let windows = model.model_windows().await;
-                    let interval = if windows.is_some() {
+                    let metadata = model.model_metadata().await;
+                    let interval = if metadata.is_some() {
                         Duration::from_secs(60)
                     } else {
                         Duration::from_secs(5)
                     };
                     {
                         let Some(cache) = cache_ref.upgrade() else { return };
-                        super::lock(&cache).windows = windows.map(Arc::new);
+                        super::lock(&cache).store(metadata);
                     }
                     tokio::time::sleep(interval).await;
                 }
             }));
         }
         cache.windows.clone()
+    }
+
+    /// The launch catalog with the status the server last reported for each model.
+    pub(crate) fn model_options(&self) -> Vec<ModelOption> {
+        let Some(catalog) = self.model_catalog() else {
+            return Vec::new();
+        };
+        let status = self.cached_model_windows().and_then(|_| {
+            super::lock(&self.model_windows).status.clone()
+        });
+        catalog
+            .options()
+            .iter()
+            .map(|option| ModelOption {
+                status: status
+                    .as_ref()
+                    .and_then(|status| status.models.get(&option.id).cloned())
+                    .unwrap_or_default(),
+                ..option.clone()
+            })
+            .collect()
+    }
+
+    /// The server's wired memory limit, when it reported one.
+    pub(crate) fn wired_limit_bytes(&self) -> Option<u64> {
+        self.cached_model_windows()?;
+        super::lock(&self.model_windows)
+            .status
+            .as_ref()
+            .and_then(|status| status.wired_limit_bytes)
+    }
+
+    /// Reads the server's model list now and publishes it, so a reader sees the effect of a
+    /// load or an unload at once. A failed read keeps the last published list.
+    pub async fn refresh_models(&self) -> ModelCatalogView {
+        if self.model_catalog().is_some_and(ModelCatalog::is_public)
+            && let Some(metadata) = self.inner.model.model_metadata().await
+        {
+            super::lock(&self.model_windows).store(Some(metadata));
+        }
+        ModelCatalogView {
+            models: self.model_options(),
+            wired_limit_bytes: self.wired_limit_bytes(),
+        }
     }
 
     pub(crate) fn model_selection(
@@ -667,8 +764,15 @@ impl SessionKernel {
     /// current head or an optional ancestor node on the same branch. Reads only committed state
     /// and never mutates the session or branch.
     /// Asks the model backend to load `model`.
-    pub async fn warm_model(&self, model: &str) -> WarmOutcome {
+    pub async fn warm_model(&self, model: &str) -> ResidencyOutcome {
         self.inner.model.warm(model).await
+    }
+
+    /// Asks the model backend to unload `model` after its running requests, then reads the
+    /// model list again so the next snapshot shows the result.
+    pub async fn evict_model(&self, model: &str) -> (ResidencyOutcome, ModelCatalogView) {
+        let outcome = self.inner.model.evict(model).await;
+        (outcome, self.refresh_models().await)
     }
 
     pub async fn probe_context(

@@ -515,7 +515,7 @@ async fn prompt_streams_thoughts_messages_and_tool_calls_then_ends_turn() {
     assert_eq!(init["agentCapabilities"]["loadSession"], true);
     assert_eq!(
         init["agentCapabilities"]["promptCapabilities"]["image"],
-        false
+        true
     );
     let session = c.new_session(dir.path()).await;
 
@@ -1588,13 +1588,16 @@ async fn bad_frames_get_standard_errors_and_the_connection_keeps_working() {
     assert_eq!(mcp["error"]["code"], -32602, "{mcp}");
     assert_eq!(mcp["error"]["data"]["transport"], "stdio", "{mcp}");
     let session = c.new_session(dir.path()).await;
-    let image = c
-        .call(
-            "session/prompt",
-            json!({ "sessionId": session, "prompt": [{ "type": "image", "data": "AA==", "mimeType": "image/png" }] }),
-        )
-        .await;
-    assert_eq!(c.response(&image).await["error"]["code"], -32602);
+    for bad in [
+        json!({ "type": "image", "data": "not base64", "mimeType": "image/png" }),
+        json!({ "type": "image", "data": "AA==", "mimeType": "image/tiff" }),
+        json!({ "type": "audio", "data": "AA==", "mimeType": "audio/wav" }),
+    ] {
+        let refused = c
+            .call("session/prompt", json!({ "sessionId": session, "prompt": [bad] }))
+            .await;
+        assert_eq!(c.response(&refused).await["error"]["code"], -32602);
+    }
     let (resp, _) = c.prompt(&session, "hello").await;
     assert_eq!(resp["result"]["stopReason"], "end_turn", "{resp}");
 

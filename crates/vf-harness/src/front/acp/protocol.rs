@@ -178,10 +178,17 @@ fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Maps ACP prompt content blocks to kernel content. Text, resource links and embedded text
-/// resources are taken. Images, audio and binary resources are refused because
-/// `promptCapabilities` does not offer them.
-pub fn prompt_content(blocks: &[Value]) -> Result<Vec<ContentPart>, RpcError> {
+/// Image types a prompt may carry, the same set the web client shows inline.
+const PROMPT_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// Maps ACP prompt content blocks to kernel content. Text, resource links, embedded text
+/// resources and images are taken. `store` keeps an image's bytes and returns their content
+/// hash. Audio and binary resources are refused because `promptCapabilities` does not offer
+/// them.
+pub fn prompt_content(
+    blocks: &[Value],
+    store: &dyn Fn(&[u8], &str) -> Result<String, RpcError>,
+) -> Result<Vec<ContentPart>, RpcError> {
     if blocks.is_empty() {
         return Err(invalid("prompt is empty"));
     }
@@ -210,11 +217,60 @@ pub fn prompt_content(blocks: &[Value]) -> Result<Vec<ContentPart>, RpcError> {
                     .ok_or_else(|| invalid("only text resources are supported"))?;
                 format!("{}\n\n{body}", text_field(resource, "uri"))
             }
+            "image" => {
+                let mime = text_field(block, "mimeType");
+                if !PROMPT_IMAGE_TYPES.contains(&mime) {
+                    return Err(invalid(format!("image type {mime} is not supported")));
+                }
+                let bytes = decode_base64(text_field(block, "data"))
+                    .filter(|bytes| !bytes.is_empty())
+                    .ok_or_else(|| invalid("image data is not base64"))?;
+                let hash = store(&bytes, mime)?;
+                out.push(ContentPart::Blob {
+                    hash,
+                    mime: mime.to_owned(),
+                });
+                continue;
+            }
             other => return Err(invalid(format!("content block {other} is not supported"))),
         };
         out.push(ContentPart::Text { text });
     }
     Ok(out)
+}
+
+/// Decodes standard padded base64. `None` for any other input.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        Some(u32::from(match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }))
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let chunks = bytes.chunks(4);
+    let last = chunks.len().saturating_sub(1);
+    for (i, chunk) in chunks.enumerate() {
+        let pad = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        if pad > 2 || (pad > 0 && i != last) {
+            return None;
+        }
+        let mut word = 0u32;
+        for &byte in chunk.iter().take(4 - pad) {
+            word = (word << 6) | value(byte)?;
+        }
+        word <<= 6 * pad as u32;
+        out.extend(word.to_be_bytes().into_iter().skip(1).take(3 - pad));
+    }
+    Some(out)
 }
 
 /// ACP tool kind of a canonical tool name.
@@ -633,5 +689,47 @@ mod tests {
         let err = turn.failure();
         assert_eq!(err.code, SERVER_ERROR);
         assert_eq!(err.data.unwrap()["kind"], "rate_limit");
+    }
+
+    #[test]
+    fn image_blocks_store_their_bytes_and_become_blob_parts() {
+        let table: [(&str, Option<&[u8]>); 6] = [
+            ("", Some(b"")),
+            ("AA==", Some(&[0])),
+            ("AAE=", Some(&[0, 1])),
+            ("/+8A", Some(&[0xff, 0xef, 0])),
+            ("AA=A", None),
+            ("A===", None),
+        ];
+        for (text, bytes) in table {
+            assert_eq!(decode_base64(text).as_deref(), bytes, "{text}");
+        }
+        let stored = std::cell::RefCell::new(Vec::new());
+        let store = |bytes: &[u8], mime: &str| {
+            stored.borrow_mut().push((bytes.to_vec(), mime.to_owned()));
+            Ok("ab".repeat(32))
+        };
+        let parts = prompt_content(
+            &[
+                json!({ "type": "text", "text": "look" }),
+                json!({ "type": "image", "data": "iVBO", "mimeType": "image/png" }),
+            ],
+            &store,
+        )
+        .unwrap();
+        assert_eq!(
+            parts,
+            vec![
+                ContentPart::Text { text: "look".to_owned() },
+                ContentPart::Blob { hash: "ab".repeat(32), mime: "image/png".to_owned() },
+            ]
+        );
+        assert_eq!(stored.borrow().as_slice(), [(vec![0x89, 0x50, 0x4e], "image/png".to_owned())]);
+        for bad in [
+            json!({ "type": "image", "data": "", "mimeType": "image/png" }),
+            json!({ "type": "image", "data": "AA==", "mimeType": "image/svg+xml" }),
+        ] {
+            assert!(prompt_content(&[bad], &store).is_err());
+        }
     }
 }

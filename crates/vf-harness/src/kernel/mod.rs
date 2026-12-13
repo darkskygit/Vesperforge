@@ -384,7 +384,11 @@ pub struct PathSnapshot {
     pub permissions: Option<PermissionsView>,
     /// The launch catalog a selection can pick from, with the named efforts of each model. A
     /// model with efforts also takes `auto`. Empty when the host has no selectable catalog.
+    /// Each model carries the status the inference server last reported for it.
     pub models: Vec<ModelOption>,
+    /// The inference server's wired memory limit, when it reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wired_limit_bytes: Option<u64>,
     /// The model and effort the next run of this branch uses. `None` without a catalog, or when
     /// a saved selection no longer fits the launch catalog.
     pub selection: Option<ModelSelection>,
@@ -2431,10 +2435,8 @@ impl SessionKernel {
                     approvals,
                     session_rules: Vec::new(),
                     permissions: None,
-                    models: self
-                        .model_catalog()
-                        .map(|catalog| catalog.options().to_vec())
-                        .unwrap_or_default(),
+                    models: self.model_options(),
+                    wired_limit_bytes: self.wired_limit_bytes(),
                     selection,
                     wait_for,
                     steer,

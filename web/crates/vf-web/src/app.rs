@@ -76,6 +76,13 @@ pub struct AttachmentMeta {
     pub name: String,
     pub mime: String,
     pub byte_len: u64,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Handle of the browser's local preview bitmap.
+    #[serde(default)]
+    pub preview: Option<String>,
 }
 
 /// Incoming browser/host UI event dispatched to `VfWebApp`.
@@ -171,6 +178,13 @@ pub enum UiEvent {
     },
     ComposerAttachmentRemoved {
         id: String,
+    },
+    /// `GET /v1/models` or an evict answered with fresh model status.
+    ModelsLoaded {
+        page: crate::state::ModelCatalogPage,
+        /// Set when the request behind the list failed, such as an unload the server refused.
+        #[serde(default)]
+        error: Option<String>,
     },
     /// The first page of `GET /v1/sessions`, read at wall clock `now_ms`.
     SessionsLoaded {
@@ -555,6 +569,9 @@ pub struct VfWebApp {
     pub(crate) overlays: crate::ui::OverlayAnimator,
     pub(crate) tooltip: crate::tooltip::TooltipState,
     pub(crate) deck_tray: crate::deck_tray::DeckTrayState,
+    pub(crate) tray_attachments: std::cell::RefCell<crate::tray_attachments::TrayAttachmentsState>,
+    pub(crate) viewer: crate::lightbox::ViewerState,
+    pub(crate) handoff_tick: crate::deck_popovers::TickTween,
     pub(crate) streaming_reveal: crate::ui::StreamingReveal,
     pub(crate) last_transcript_metrics: Vec<VirtualItemMetrics>,
     pub(crate) last_transcript_viewport_h: f32,
@@ -715,6 +732,9 @@ impl VfWebApp {
             overlays: crate::ui::OverlayAnimator::default(),
             tooltip: crate::tooltip::TooltipState::default(),
             deck_tray: crate::deck_tray::DeckTrayState::default(),
+            tray_attachments: std::cell::RefCell::default(),
+            viewer: crate::lightbox::ViewerState::default(),
+            handoff_tick: crate::deck_popovers::TickTween::default(),
             streaming_reveal: crate::ui::StreamingReveal::default(),
             last_transcript_metrics: Vec::new(),
             last_transcript_viewport_h: 400.0,
@@ -835,6 +855,25 @@ impl VfWebApp {
             });
         }
         self.composer.usage_popover_open = self.demo.context_popover_open;
+        self.composer.model_menu_open = self.demo.model_menu_open;
+        if let Some((models, wired, selected)) = self.demo.catalog.clone() {
+            self.state.models = models;
+            self.state.wired_limit_bytes = wired;
+            self.state.model_selection = Some(crate::state::PathModelSelection {
+                model: selected,
+                effort: String::new(),
+            });
+        }
+        if let Some((context, usage)) = self.demo.context.clone() {
+            self.state.context = Some(context);
+            self.state.usage_detail = usage;
+        }
+        if let Some((node, index, actual)) = self.demo.viewer {
+            self.open_viewer("viewer:open", &format!("{node}:{index}"));
+            if actual {
+                self.viewer.toggle_zoom();
+            }
+        }
         self.rail_open_override = None;
         self.panels.drawer_left_open = false;
         let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
@@ -1186,6 +1225,8 @@ impl VfWebApp {
         self.interaction.set_reduced_motion(reduced);
         self.overlays.set_reduced_motion(reduced);
         self.deck_tray.set_reduced_motion(reduced);
+        self.tray_attachments.borrow_mut().set_reduced_motion(reduced);
+        self.viewer.set_reduced_motion(reduced);
         self.streaming_reveal.set_reduced_motion(reduced);
         self.fold.reduced_motion = reduced;
     }
@@ -2586,6 +2627,10 @@ impl VfWebApp {
             || self.fold.approval_collapse.is_animating(self.now_ms)
             || self.queue_tray.is_animating(self.now_ms)
             || self.fold.is_animating(self.now_ms)
+            || self.tray_attachments.borrow().is_animating(self.now_ms)
+            || self.viewer.is_animating(self.now_ms)
+            || self.handoff_tick.is_animating(self.now_ms)
+            || self.send_waits_for_upload()
             || self.streaming_reveal.is_animating()
             || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)
             || self.any_surface_anim_active()
@@ -2644,6 +2689,10 @@ impl VfWebApp {
             .unwrap_or_default();
         let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
+        if self.viewer_pointer(&event) {
+            self.needs_rerender = true;
+            return intents;
+        }
         match event {
             UiEvent::PointerMove { x, y } => {
                 if self.selection.is_dragging() {
@@ -2824,6 +2873,15 @@ impl VfWebApp {
                     self.diff_scroll_y = (self.diff_scroll_y + delta_y).clamp(0.0, max_y);
                     return intents;
                 }
+                if matches!(
+                    over.as_str(),
+                    "tray:attachments" | "viewer:open_draft" | "composer:remove_attachment" | "composer:retry_attachment"
+                ) {
+                    // The attachment row scrolls sideways. A vertical wheel moves it too.
+                    let dx = if delta_x.abs() > delta_y.abs() { delta_x } else { delta_y };
+                    self.tray_attachments.borrow_mut().scroll_by(dx);
+                    return intents;
+                }
                 if matches!(over.as_str(), "composer:slash_menu" | "composer:run_slash")
                     && self.composer.slash_menu_open
                     && !self.dialogs.is_open()
@@ -2991,6 +3049,9 @@ impl VfWebApp {
                 key_code,
                 is_composing,
             } => {
+                if !is_composing && self.viewer.is_open() && self.viewer_key(&key) {
+                    return intents;
+                }
                 if !is_composing && self.escape_closes_map(&key) {
                     return intents;
                 }
@@ -3292,6 +3353,8 @@ impl VfWebApp {
                                 mime: f.mime,
                                 byte_len: f.byte_len,
                                 state: AttachmentUploadState::Uploading { progress_pct: 0 },
+                                size: f.width.zip(f.height).map(|(w, h)| [w, h]),
+                                preview: f.preview,
                             },
                         );
                     }
@@ -3333,6 +3396,17 @@ impl VfWebApp {
             }
             UiEvent::NotifyAway { enabled } => {
                 self.state.notify_when_away = enabled;
+            }
+            UiEvent::ModelsLoaded { page, error } => {
+                // A host without a selectable catalog answers with no models. The snapshot's
+                // list stays then.
+                if !page.models.is_empty() {
+                    self.state.models = page.models;
+                    self.state.wired_limit_bytes = page.wired_limit_bytes;
+                }
+                if let Some(text) = error {
+                    self.state.toast = Some(ToastMessage { text, tone: Tone::Warning });
+                }
             }
             UiEvent::EphemeralInput {
                 id: _,
@@ -3631,6 +3705,9 @@ impl VfWebApp {
         session_uid: &str,
         branch_id: &str,
     ) -> (bool, Vec<ClientIntent>) {
+        if !mod_primary && !ctrl && !alt && self.viewer_key(&key) {
+            return (true, Vec::new());
+        }
         if self.escape_closes_map(&key) {
             return (true, Vec::new());
         }
@@ -4400,13 +4477,22 @@ impl VfWebApp {
             return true;
         }
         if action == "composer:set_handoff" {
-            if let Ok(pct) = payload.parse::<u64>() {
-                if let Some(ctx) = self.state.context.as_mut()
-                    && let Some(win) = ctx.window
-                {
-                    ctx.effective = Some((win * pct) / 100);
+            // The preset goes to the kernel. An idle branch shows the new line at once, and a
+            // running one shows it as pending until its next safe step.
+            if let Ok(pct) = payload.parse::<u8>()
+                && let Some(intent) = self.state.set_context_limits(crate::state::PathContextLimits {
+                    ratio: Some(pct),
+                    ..Default::default()
+                })
+            {
+                let running = self.state.active_branch_id().is_some_and(|b| self.state.active_runs.contains_key(b));
+                if !running && let Some(ctx) = self.state.context.as_mut() {
+                    ctx.ratio = pct;
+                    if let Some(win) = ctx.window {
+                        ctx.effective = Some((win * u64::from(pct)) / 100);
+                    }
                 }
-                self.composer.usage_popover_open = false;
+                intents.push(intent);
             }
             return true;
         }
@@ -5681,10 +5767,72 @@ impl VfWebApp {
                 self.permission_menu_open = false;
                 self.composer.model_menu_open =
                     action == "error:switch_model" || !self.composer.model_menu_open;
+                // The menu shows what the server reports now, not what the snapshot read.
+                if self.composer.model_menu_open && !self.state.models.is_empty() {
+                    self.composer.usage_popover_open = false;
+                    intents.push(ClientIntent::RefreshModels);
+                }
             }
             "composer:usage_menu" => {
                 self.composer.usage_popover_open = !self.composer.usage_popover_open;
+                if self.composer.usage_popover_open {
+                    self.composer.model_menu_open = false;
+                    if let Some(intent) = self.probe_context_cache_intent(false) {
+                        intents.push(intent);
+                    }
+                }
             }
+            "composer:handoff_now" => {
+                if let Some(intent) = self.state.request_handoff() {
+                    self.composer.usage_popover_open = false;
+                    intents.push(intent);
+                }
+            }
+            "composer:evict_model" | "launchpad:evict_model" => {
+                let blocked = self
+                    .state
+                    .models
+                    .iter()
+                    .any(|m| m.id == payload && crate::bridge::unload_blocked(&m.status).is_some());
+                if !blocked && !payload.is_empty() {
+                    intents.push(ClientIntent::EvictModel {
+                        model: payload.to_owned(),
+                    });
+                }
+            }
+            "composer:warm_model" => {
+                if !payload.is_empty() {
+                    intents.push(ClientIntent::WarmModel {
+                        model: payload.to_owned(),
+                    });
+                }
+            }
+            "composer:retry_attachment" => {
+                if !session_uid.is_empty() {
+                    self.composer.update_attachment_state(
+                        &session_uid,
+                        &branch_id,
+                        payload,
+                        AttachmentUploadState::Uploading { progress_pct: 0 },
+                    );
+                    intents.push(ClientIntent::RetryAttachment {
+                        id: payload.to_owned(),
+                    });
+                }
+            }
+            "composer:send_blocked" | "composer:send_waiting" | "composer:send_empty" | "composer:evict_blocked"
+            | "launchpad:evict_blocked" | "tray:attachments" | "viewer:closing"
+            | "turn:attachment" => {}
+            "turn:receipt" => {
+                return self.handle_hit_action("turn:toggle_work", payload, intents);
+            }
+            "viewer:open" | "viewer:open_draft" => {
+                self.open_viewer(action, payload);
+            }
+            "viewer:close" | "viewer:scrim" => {
+                self.viewer.close(self.now_ms);
+            }
+            "viewer:image" => {}
             "composer:perm_menu" | "topbar:danger_badge" => {
                 if action == "topbar:danger_badge" && self.state.safe_mode {
                     self.host_menu_open = true;
@@ -6137,6 +6285,136 @@ impl VfWebApp {
         }
     }
 
+    /// Opens the image viewer on a prompt thumbnail (`node:index`) or a draft attachment.
+    fn open_viewer(&mut self, action: &str, payload: &str) {
+        let origin = self.last_frame.as_ref().and_then(|f| {
+            let id = format!("{action}:{payload}");
+            f.hit_regions.iter().rev().find(|r| r.id == id).map(|r| r.rect)
+        });
+        let (items, index) = if action == "viewer:open_draft" {
+            let draft = {
+                #[cfg(feature = "visual-fixture")]
+                if let Some(items) = &self.demo.draft_attachments {
+                    items.clone()
+                } else {
+                    self.active_draft_attachments()
+                }
+                #[cfg(not(feature = "visual-fixture"))]
+                self.active_draft_attachments()
+            };
+            let all = crate::tray_attachments::viewer_items(&draft);
+            let index = all.iter().position(|(id, _)| id == payload);
+            (all.into_iter().map(|(_, item)| item).collect::<Vec<_>>(), index)
+        } else {
+            let Some((node, idx)) = payload
+                .split_once(':')
+                .and_then(|(n, i)| Some((n.parse::<i64>().ok()?, i.parse::<usize>().ok()?)))
+            else {
+                return;
+            };
+            let turns = {
+                #[cfg(feature = "visual-fixture")]
+                if self.demo.active {
+                    self.demo.turns.clone()
+                } else {
+                    crate::bridge::build_stream_turns(&self.state, self.now_ms)
+                }
+                #[cfg(not(feature = "visual-fixture"))]
+                crate::bridge::build_stream_turns(&self.state, self.now_ms)
+            };
+            let Some(turn) = turns.iter().find(|t| t.node_id == node) else {
+                return;
+            };
+            let images: Vec<(usize, crate::lightbox::ViewerItem)> = turn
+                .attachments
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.is_image())
+                .map(|(i, a)| (i, a.viewer_item()))
+                .collect();
+            let index = images.iter().position(|(i, _)| *i == idx);
+            (images.into_iter().map(|(_, item)| item).collect(), index)
+        };
+        if let Some(index) = index {
+            self.close_transient_menus("viewer:open");
+            self.viewer.open(items, index, origin, self.now_ms);
+        }
+    }
+
+    fn active_draft_attachments(&self) -> Vec<DraftAttachment> {
+        let (Some(session), Some(branch)) = (self.state.session.as_ref(), self.state.active_branch_id()) else {
+            return Vec::new();
+        };
+        self.composer.draft_for(&session.uid, branch).attachments
+    }
+
+    /// The send key shows a spinner while an attachment uploads.
+    fn send_waits_for_upload(&self) -> bool {
+        self.active_draft_attachments()
+            .iter()
+            .any(|a| matches!(a.state, AttachmentUploadState::Uploading { .. }))
+    }
+
+    /// Keys of the open viewer. Returns `true` when the viewer took the key.
+    fn viewer_key(&mut self, key: &str) -> bool {
+        if !self.viewer.is_open() {
+            // Space on a hovered thumbnail opens it.
+            if key == " "
+                && !self.composer.focused
+                && let Some(id) = self.hovered_hit_id.clone()
+            {
+                for action in ["viewer:open_draft", "viewer:open"] {
+                    if let Some(payload) = id.strip_prefix(&format!("{action}:")) {
+                        self.open_viewer(action, payload);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        match key {
+            "Escape" | " " => self.viewer.close(self.now_ms),
+            "ArrowLeft" => self.viewer.step(-1),
+            "ArrowRight" => self.viewer.step(1),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Pointer input over the open viewer: a press on the image, its drag and the wheel.
+    fn viewer_pointer(&mut self, event: &UiEvent) -> bool {
+        if !self.viewer.is_open() {
+            return false;
+        }
+        match *event {
+            UiEvent::PointerDown { x, y, button: 0, .. } => {
+                let on_image = self
+                    .last_frame
+                    .as_ref()
+                    .and_then(|f| hit_test(&f.hit_regions, x, y))
+                    .is_some_and(|r| r.action == "viewer:image");
+                if on_image {
+                    self.tooltip.dismiss(self.now_ms);
+                    self.viewer.press(x, y);
+                }
+                on_image
+            }
+            UiEvent::PointerMove { x, y } if self.viewer.is_pressed() => {
+                self.viewer.drag(x, y);
+                true
+            }
+            UiEvent::PointerUp { .. } if self.viewer.is_pressed() => {
+                self.viewer.release();
+                true
+            }
+            UiEvent::Wheel { x, y, delta_y, .. } => {
+                self.viewer.wheel(x, y, delta_y);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Builds an on-demand context cache probe intent for the active branch (never polls).
     pub fn probe_context_cache_intent(&self, handoff: bool) -> Option<ClientIntent> {
         if self.is_offline()
@@ -6345,6 +6623,10 @@ impl VfWebApp {
             return None;
         }
         let draft = self.composer.draft_for(session_uid, branch_id);
+        // An image the selected model cannot read never leaves, whether by key or by button.
+        if crate::bridge::draft_blocked_by_modality(&self.state, &draft.attachments) {
+            return None;
+        }
         if let Some(edit) = draft.editing_fork.clone()
             && composer_route(&self.state, branch_id) == ComposerRoute::Prompt
         {
@@ -6678,6 +6960,8 @@ impl VfWebApp {
                 | "error:switch_model"
                 | "composer:select_model"
                 | "composer:select_effort"
+                | "composer:evict_model"
+                | "composer:warm_model"
                 | "composer:noop"
                 | "composer:menu_bg"
         ) {
@@ -7050,6 +7334,8 @@ impl VfWebApp {
                 state: AttachmentUploadState::Ready {
                     recipe_hash: b.recipe_hash.clone(),
                 },
+                size: b.image_size,
+                preview: None,
             })
             .collect();
         self.composer.seed_branch_draft(&sid, &bid, node.body.clone(), attachments);
@@ -8299,7 +8585,10 @@ mod tests {
         let snap = serde_json::from_value(json!({
             "addr": {"session": "rich", "branch": "main"}, "head": 9, "rev": 3,
             "workspace": "/work/demo",
-            "models": [{"id": "model-a", "efforts": ["low", "high"]}, {"id": "model-b"}],
+            "models": [{"id": "model-a", "efforts": ["low", "high"], "state": "loaded",
+                    "resident_wired_bytes": 21400000000u64, "active_lanes": 0, "input_modalities": ["text"]},
+                {"id": "model-b", "state": "cold", "input_modalities": ["text", "image"]}],
+            "wired_limit_bytes": 192000000000u64,
             "selection": {"model": "model-a", "effort": "high"},
             "context": {"model": "model-a", "used": 40000, "window": 131072, "effective": 78000},
             "permissions": {"mode": "full-access", "sandbox": "workspace-write", "allow_network": false},
@@ -8307,19 +8596,21 @@ mod tests {
                 {"session_uid": "rich", "id": "alt", "name": "alt", "head_node_id": 10, "rev": 1, "updated_ms": 0}],
             "nodes": [
                 {"id": 1, "session_uid": "rich", "kind": "user", "body": "first prompt", "created_ms": 0},
-                {"id": 2, "session_uid": "rich", "parent_id": 1, "kind": "reasoning", "body": "thinking", "created_ms": 1},
+                {"id": 2, "session_uid": "rich", "parent_id": 1, "kind": "reasoning", "body": "thinking", "created_ms": 1,
+                    "meta": {"duration_ms": 1200}},
                 {"id": 3, "session_uid": "rich", "parent_id": 2, "kind": "tool_call", "gen_id": 1, "created_ms": 2,
                     "meta": {"tool": "bash", "args": {"command": "cargo test"}}},
                 {"id": 4, "session_uid": "rich", "parent_id": 3, "kind": "tool_call", "gen_id": 1, "created_ms": 3,
                     "meta": {"tool": "write", "args": {"path": "src/lib.rs", "content": "x"}}},
-                {"id": 5, "session_uid": "rich", "parent_id": 4, "kind": "assistant", "body": "Done `x` here.\n```rust\nfn a() {}\n```", "created_ms": 4},
+                {"id": 5, "session_uid": "rich", "parent_id": 4, "kind": "assistant", "body": "Done `x` here.\n```rust\nfn a() {}\n```", "created_ms": 4,
+                    "meta": {"ttft_ms": 800, "tok_s": 41.2}},
                 {"id": 6, "session_uid": "rich", "parent_id": 5, "kind": "user", "body": "second prompt", "created_ms": 5},
                 {"id": 7, "session_uid": "rich", "parent_id": 6, "kind": "tool_call", "gen_id": 2, "created_ms": 6,
                     "meta": {"tool": "write", "args": {"path": "denied.txt", "content": "y"}}},
                 {"id": 8, "session_uid": "rich", "parent_id": 7, "call_node_id": 7, "kind": "tool_result", "body": "Denied", "created_ms": 7,
                     "meta": {"tool": "write", "status": "denied", "is_error": true}},
                 {"id": 9, "session_uid": "rich", "parent_id": 8, "kind": "user", "body": "third prompt", "created_ms": 8,
-                    "blobs": [{"slot": "shot.png", "recipe_hash": "00", "content_hash": "00", "mime": "image/png", "byte_len": 4, "image_size": [10, 10]}]},
+                    "blobs": [{"slot": "shot.png", "recipe_hash": "00", "content_hash": "ab".repeat(32), "mime": "image/png", "byte_len": 4, "image_size": [10, 10]}]},
                 {"id": 10, "session_uid": "rich", "parent_id": 8, "kind": "user", "body": "third prompt, other try", "created_ms": 9}
             ],
             "run": {"id": 3, "epoch": 1, "status": "failed"},
@@ -9009,6 +9300,26 @@ mod tests {
                 a.right_stage = crate::inspector::RightStageMode::Map;
                 a.map_pinned = true;
             }),
+            ("viewer", false, |a| a.open_viewer("viewer:open", "9:0")),
+            ("drafted", false, |a| a.composer.set_draft_text("rich", "main", "next".to_owned())),
+            ("attachment tray", false, |a| {
+                a.set_reduced_motion(true);
+                for (id, state) in [
+                    ("up", AttachmentUploadState::Uploading { progress_pct: 30 }),
+                    ("bad", AttachmentUploadState::Failed { message: "HTTP 500".to_owned() }),
+                    ("ok", AttachmentUploadState::Ready { recipe_hash: "cd".repeat(32) }),
+                ] {
+                    a.composer.add_attachment("rich", "main", DraftAttachment {
+                        id: id.to_owned(),
+                        name: format!("{id}.png"),
+                        mime: "image/png".to_owned(),
+                        byte_len: 10,
+                        state,
+                        size: Some([20, 10]),
+                        preview: None,
+                    });
+                }
+            }),
             ("markdown", false, |a| {
                 if let Some(node) = a.state.nodes.get_mut(&5) {
                     node.body = "## Done\n\n| a | b |\n|---|---|\n| **x** | [docs](https://example.com) |\n\n```sh\nls\n```".to_owned();
@@ -9045,9 +9356,257 @@ mod tests {
             "composer:set_permission", "inspector:tab", "map:pin", "tree:checkout", "prose:link", "prose:copy_code",
             "team:open_create", "turn:scroll_to", "turn:toggle_work", "turn:toggle_step",
             "composer:queue_send_now", "composer:queue_edit", "composer:queue_delete", "composer:queue_expand",
-            "turn:rewind", "sessions:copy_md", "sessions:export_md", "toast:action"] {
+            "turn:rewind", "sessions:copy_md", "sessions:export_md", "toast:action", "turn:receipt",
+            "viewer:open", "viewer:close", "viewer:scrim", "viewer:image", "viewer:open_draft",
+            "composer:retry_attachment", "tray:attachments", "composer:set_handoff", "composer:handoff_now",
+            "composer:send_waiting", "composer:send_empty"] {
             assert!(seen.iter().any(|(a, _)| a == action), "no scene renders {action}");
         }
+    }
+
+    #[test]
+    fn the_model_menu_shows_server_residency_and_its_slot_keys_send_lifecycle_intents() {
+        let mut app = rich_app(false);
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:model_menu", "", &mut intents);
+        assert_eq!(intents, vec![ClientIntent::RefreshModels], "opening the menu reads fresh status");
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        // The menu floats on the overlay layer, above the tray.
+        let texts: Vec<&str> = frame.scene.overlay.iter().filter_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&"21.4 GB"), "a resident row shows its wired memory: {texts:?}");
+        assert!(texts.contains(&"21.4 / 192 GB"), "the fact line shows used over the limit: {texts:?}");
+        intents.clear();
+        assert!(app.handle_hit_action("composer:evict_model", "model-a", &mut intents));
+        assert!(app.handle_hit_action("composer:warm_model", "model-b", &mut intents));
+        assert_eq!(intents, vec![
+            ClientIntent::EvictModel { model: "model-a".to_owned() },
+            ClientIntent::WarmModel { model: "model-b".to_owned() },
+        ]);
+        assert!(app.composer.model_menu_open, "lifecycle keys keep the menu open");
+        // A model serving a request cannot be unloaded.
+        if let Some(m) = app.state.models.first_mut() {
+            m.status.active_lanes = Some(1);
+        }
+        intents.clear();
+        app.handle_hit_action("composer:evict_model", "model-a", &mut intents);
+        assert!(intents.is_empty());
+        // Fresh status replaces the snapshot's.
+        app.dispatch_ui_event(UiEvent::ModelsLoaded {
+            error: None,
+            page: serde_json::from_value(json!({"models": [
+                {"id": "model-a", "efforts": ["low", "high"], "state": "cold"},
+                {"id": "model-b", "state": "loading", "load_progress_pct": 37.0}
+            ]})).unwrap_or_default(),
+        });
+        assert_eq!(app.state.wired_limit_bytes, None);
+        app.dispatch_ui_event(UiEvent::ModelsLoaded {
+            page: Default::default(),
+            error: Some("Could not unload model-a".to_owned()),
+        });
+        assert_eq!(app.state.models.len(), 2, "a failed read keeps the list");
+        assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("Could not unload model-a"));
+        let menu = crate::bridge::build_model_menu(&app.state, false);
+        assert_eq!(menu.rows[1].value.as_deref(), Some("37%"));
+        assert!(menu.wired.is_none(), "no limit, no fact line");
+    }
+
+    #[test]
+    fn deck_popovers_sit_above_the_tray_and_give_back_the_layer() {
+        let mut app = rich_app(true);
+        app.set_reduced_motion(true);
+        for i in 0..6 {
+            app.composer.add_attachment("rich", "main", DraftAttachment {
+                id: format!("img-{i}"),
+                name: format!("img-{i}.png"),
+                mime: "image/png".to_owned(),
+                byte_len: 10,
+                state: AttachmentUploadState::Ready { recipe_hash: "cd".repeat(32) },
+                size: Some([20, 10]),
+                preview: None,
+            });
+        }
+        let mut intents = Vec::new();
+        for opener in ["composer:model_menu", "composer:usage_menu"] {
+            app.composer.model_menu_open = false;
+            app.composer.usage_popover_open = false;
+            app.handle_hit_action(opener, "", &mut intents);
+            let frame = app.render_frame(390.0, 844.0, 1.0);
+            let surface = if opener == "composer:model_menu" { "composer:menu_bg" } else { "composer:usage_popover" };
+            let pop = frame.scene.hit_regions.iter().find(|r| r.action == surface).map(|r| r.rect);
+            let Some(pop) = pop else { panic!("{opener} opens its surface") };
+            // Every thumbnail point the popover covers answers to the popover.
+            for thumb in frame.scene.hit_regions.iter().filter(|r| r.action == "viewer:open_draft") {
+                let (x, y) = (thumb.rect.x + thumb.rect.w * 0.5, thumb.rect.y + 2.0);
+                if pop.contains(x, y) {
+                    let top = vf_gpui::input::hit_test(&frame.scene.hit_regions, x, y).map(|r| r.action.as_str());
+                    assert_ne!(top, Some("viewer:open_draft"), "{opener}: a thumbnail takes a click meant for the popover");
+                }
+            }
+        }
+        let pal = crate::tokens::Palette2026::light();
+        let mut scene = vf_gpui::scene::SceneBuilder::new(800.0, 600.0, 1.0);
+        crate::deck_popovers::render_context_popover(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            vf_gpui::layout::Rect::new(300.0, 500.0, 50.0, 28.0),
+            &crate::deck_popovers::ContextPopover { window: Some(1000), ..Default::default() },
+        );
+        assert_eq!(scene.layer(), vf_gpui::scene::LayerId::Content, "the popover gives back the caller's layer");
+    }
+
+    #[test]
+    fn an_enter_never_sends_an_image_the_model_cannot_read_or_a_failed_upload() {
+        let mut app = rich_app(false);
+        app.composer.set_draft_text("rich", "main", "look".to_owned());
+        app.composer.add_attachment("rich", "main", DraftAttachment {
+            id: "img".to_owned(),
+            name: "img.png".to_owned(),
+            mime: "image/png".to_owned(),
+            byte_len: 10,
+            state: AttachmentUploadState::Ready { recipe_hash: "ef".repeat(32) },
+            size: Some([10, 10]),
+            preview: None,
+        });
+        assert!(app.submit_composer("rich", "main").is_none(), "model-a reads text only");
+        app.composer.update_attachment_state("rich", "main", "img", AttachmentUploadState::Failed { message: "HTTP 500".to_owned() });
+        if let Some(m) = app.state.models.first_mut() {
+            m.status.input_modalities = Some(vec!["text".to_owned(), "image".to_owned()]);
+        }
+        assert!(app.submit_composer("rich", "main").is_none(), "a failed upload holds the send");
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|r| r.action == "composer:send_blocked"));
+        app.composer.update_attachment_state("rich", "main", "img", AttachmentUploadState::Ready { recipe_hash: "ef".repeat(32) });
+        assert!(app.submit_composer("rich", "main").is_some(), "a model that reads images takes it");
+        // An empty draft shows a dim key that sends nothing.
+        app.composer.clear_attachments("rich", "main");
+        app.composer.set_draft_text("rich", "main", String::new());
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|r| r.action == "composer:send_empty"));
+    }
+
+    #[test]
+    fn a_pinned_or_busy_model_names_why_it_cannot_unload() {
+        let mut app = rich_app(false);
+        if let Some(m) = app.state.models.first_mut() {
+            m.status.pinned = Some(true);
+        }
+        let menu = crate::bridge::build_model_menu(&app.state, false);
+        assert_eq!(menu.rows[0].slot, Some(crate::deck_popovers::ModelSlot::Unload { blocked: Some("Pinned") }));
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:evict_model", "model-a", &mut intents);
+        assert!(intents.is_empty(), "a pinned model is not unloaded");
+        // The selected model's efforts start with auto, checked like the chip.
+        app.state.model_selection = Some(crate::state::PathModelSelection { model: "model-a".to_owned(), effort: String::new() });
+        let menu = crate::bridge::build_model_menu(&app.state, false);
+        assert_eq!(menu.efforts.first(), Some(&("auto".to_owned(), true)));
+    }
+
+    #[test]
+    fn an_endpoint_without_a_lifecycle_draws_no_residency_dots() {
+        let mut app = rich_app(false);
+        for m in &mut app.state.models {
+            m.status = Default::default();
+        }
+        let menu = crate::bridge::build_model_menu(&app.state, true);
+        assert!(menu.rows.iter().all(|r| r.residency.is_none() && r.slot.is_none() && r.value.is_none() && !r.reads_images));
+        assert!(crate::bridge::model_residency(&app.state.models[0], String::new).is_none());
+    }
+
+    #[test]
+    fn a_preset_goes_to_the_kernel_and_waits_while_a_run_works() {
+        let mut app = rich_app(false);
+        let mut intents = Vec::new();
+        assert!(app.handle_hit_action("composer:set_handoff", "40", &mut intents));
+        assert!(matches!(intents.as_slice(), [ClientIntent::SetContextConfig { limits, .. }] if limits.ratio == Some(40)));
+        assert_eq!(app.state.context.as_ref().map(|c| c.ratio), Some(40));
+        assert_eq!(app.state.context.as_ref().and_then(|c| c.effective), Some(131072 * 40 / 100));
+        // The popover opens with a probe and stays open across a preset.
+        intents.clear();
+        app.composer.usage_popover_open = false;
+        app.handle_hit_action("composer:usage_menu", "", &mut intents);
+        assert!(app.composer.usage_popover_open);
+        assert!(intents.iter().any(|i| matches!(i, ClientIntent::ProbeContextCache { .. })));
+        app.state.active_runs.insert("main".to_owned(), crate::state::ActiveRunState {
+            run_id: 4,
+            epoch: 1,
+            phase: RunPhase::Running,
+            turn_key: None,
+            resume_turn_key: None,
+            started_ms: 0,
+            elapsed_s: 0,
+            streaming_text: String::new(),
+            streaming_reasoning: String::new(),
+            reasoning_collapsed: false,
+            active_tool_count: 0,
+            progress: None,
+        });
+        intents.clear();
+        app.handle_hit_action("composer:set_handoff", "80", &mut intents);
+        assert_eq!(app.state.context.as_ref().and_then(|c| c.pending.as_ref()).and_then(|p| p.ratio), Some(80));
+        assert!(app.state.toast.is_none(), "a pending preset shows as a dashed segment, not a toast");
+    }
+
+    #[test]
+    fn the_viewer_opens_from_a_prompt_thumbnail_steps_and_closes_with_escape() {
+        let mut app = rich_app(false);
+        app.now_ms = 1_000;
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let thumb = frame.scene.hit_regions.iter().find(|r| r.action == "viewer:open").map(|r| r.rect);
+        let Some(thumb) = thumb else { panic!("the prompt shows its image as a thumbnail") };
+        assert!((thumb.h - 64.0).abs() < 0.01 && thumb.w >= 48.0 && thumb.w <= 112.0);
+        app.dispatch_ui_event(UiEvent::PointerDown { x: thumb.x + 4.0, y: thumb.y + 4.0, clicks: 1, shift: false, button: 0 });
+        assert!(app.viewer.is_open());
+        app.now_ms += crate::tokens::M_MOVE;
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.overlay.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::Image { cover: true, .. })));
+        assert!(!app.viewer.is_animating(app.now_ms));
+        let _ = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: false, ctrl: false, alt: false, shift: false, key: "Escape".to_owned(), repeat: false,
+        });
+        assert!(!app.viewer.is_open());
+        app.now_ms += crate::lightbox::VIEWER_CLOSE_MS;
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(!app.viewer.is_animating(app.now_ms), "a closed viewer requests no frames");
+        assert_eq!(app.compute_next_timer_ms(), None);
+    }
+
+    #[test]
+    fn uploads_hold_the_send_key_and_unreadable_images_block_it_with_a_reason() {
+        let mut app = rich_app(false);
+        app.composer.add_attachment("rich", "main", DraftAttachment {
+            id: "img".to_owned(),
+            name: "img.png".to_owned(),
+            mime: "image/png".to_owned(),
+            byte_len: 10,
+            state: AttachmentUploadState::Uploading { progress_pct: 10 },
+            size: Some([10, 10]),
+            preview: None,
+        });
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(!frame.scene.hit_regions.iter().any(|r| r.action == "composer:send"));
+        assert!(app.compute_next_timer_ms().is_some(), "the send spinner turns while it uploads");
+        app.composer.update_attachment_state("rich", "main", "img", AttachmentUploadState::Ready { recipe_hash: "ef".repeat(32) });
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|r| r.action == "composer:send_blocked"), "model-a reads text only");
+        assert!(frame.scene.tooltips.get("composer:send_blocked").is_some_and(|t| t.label.contains("model-a")));
+        // The model menu marks the models that read images.
+        let menu = crate::bridge::build_model_menu(&app.state, true);
+        assert!(menu.rows.iter().any(|r| r.id == "model-b" && r.reads_images));
+        // A failed upload is sent again from its thumbnail.
+        app.composer.update_attachment_state("rich", "main", "img", AttachmentUploadState::Failed { message: "HTTP 500".to_owned() });
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:retry_attachment", "img", &mut intents);
+        assert_eq!(intents, vec![ClientIntent::RetryAttachment { id: "img".to_owned() }]);
+    }
+
+    #[test]
+    fn a_work_row_time_carries_the_run_receipt() {
+        let turns = crate::bridge::build_stream_turns(&rich_app(false).state, 0);
+        assert_eq!(turns.first().and_then(|t| t.receipt.as_deref()), Some("TTFT 0.8 s · 41 tok/s"));
     }
 
     #[test]
@@ -9292,6 +9851,8 @@ mod tests {
                 state: AttachmentUploadState::Ready {
                     recipe_hash: "fixture-hash".to_owned(),
                 },
+                size: None,
+                preview: None,
             },
         );
         app.dispatch_ui_event(UiEvent::ComposerInput {
@@ -9451,6 +10012,7 @@ mod tests {
             usage: None,
             permissions: None,
             models: Vec::new(),
+            wired_limit_bytes: None,
             selection: None,
             context: None,
             can_sign_out: false,
@@ -9467,6 +10029,9 @@ mod tests {
                 name: "shot.png".to_owned(),
                 mime: "image/png".to_owned(),
                 byte_len: 128,
+                width: None,
+                height: None,
+                preview: None,
             }],
         });
         app.dispatch_ui_event(UiEvent::ComposerAttachmentUpdated {
@@ -9568,6 +10133,9 @@ mod tests {
                 name: "diff.png".to_owned(),
                 mime: "image/png".to_owned(),
                 byte_len: 64,
+                width: None,
+                height: None,
+                preview: None,
             }],
         });
         app.dispatch_ui_event(UiEvent::ComposerAttachmentUpdated {
@@ -9688,6 +10256,7 @@ mod tests {
             usage: None,
             permissions: None,
             models: Vec::new(),
+            wired_limit_bytes: None,
             selection: None,
             context: None,
             can_sign_out: false,
@@ -9790,6 +10359,7 @@ mod tests {
             usage: None,
             permissions: None,
             models: Vec::new(),
+            wired_limit_bytes: None,
             selection: None,
             context: None,
             can_sign_out: false,
@@ -10752,6 +11322,7 @@ mod tests {
             usage: None,
             permissions: None,
             models: Vec::new(),
+            wired_limit_bytes: None,
             selection: None,
             context: None,
             can_sign_out: false,

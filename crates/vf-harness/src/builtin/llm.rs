@@ -20,14 +20,15 @@ use llm_adapter::target::EgressPolicy;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vf_harness_proto::events::RunProgressStage;
+use vf_harness_proto::models::{ModelCatalogStatus, ModelState, ModelStatus};
 
 use crate::ext::BoxFuture;
 use crate::kernel::Secret;
 use crate::kernel::model::usage::uncached_prompt_tokens;
 use crate::kernel::model::{
     CacheProbe, CacheProbeStatus, Delta, Effort, Message, Model, ModelCatalog, ModelError,
-    ModelIdentity, ModelRequest, ModelSelection, ModelTurn, ModelWindows, Progress,
-    TitleGenerator, TitleInput, ToolCallReq, Usage, WarmOutcome, title_messages,
+    ModelIdentity, ModelMetadata, ModelRequest, ModelSelection, ModelTurn, ModelWindows, Progress,
+    TitleGenerator, TitleInput, ToolCallReq, Usage, ResidencyOutcome, title_messages,
 };
 
 /// Stream event in which `vesperforge-serve` reports the stage of a response.
@@ -442,25 +443,39 @@ impl AdapterModel {
 
     /// Asks `vesperforge-serve` to make `model` resident. Another endpoint, or a server without
     /// a model catalog, has no such control.
-    async fn warm_model(&self, model: &str) -> WarmOutcome {
+    async fn warm_model(&self, model: &str) -> ResidencyOutcome {
+        self.control_model(model, "load").await
+    }
+
+    /// Asks `vesperforge-serve` to unload `model` after its running requests finish.
+    async fn evict_model(&self, model: &str) -> ResidencyOutcome {
+        self.control_model(model, "unload?drain=true").await
+    }
+
+    /// Posts one model lifecycle control and reads the model state it answers with.
+    async fn control_model(&self, model: &str, action: &str) -> ResidencyOutcome {
         if !self.catalog.options().iter().any(|option| option.id == model)
             || !matches!(
                 self.protocol,
                 ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions
             )
         {
-            return WarmOutcome::unsupported();
+            return ResidencyOutcome::unsupported();
         }
         let mut request = self
             .client
-            .post(format!("{}/vf/v1/models/{}/load", endpoint_root(&self.base_url), path_segment(model)))
+            .post(format!(
+                "{}/vf/v1/models/{}/{action}",
+                endpoint_root(&self.base_url),
+                path_segment(model)
+            ))
             .timeout(Duration::from_secs(5));
         let token = self.api_key.expose();
         if !token.is_empty() {
             request = request.bearer_auth(token);
         }
         let Ok(response) = request.send().await else {
-            return WarmOutcome::failed();
+            return ResidencyOutcome::failed();
         };
         let status = response.status();
         let body: Value = response
@@ -474,18 +489,18 @@ impl AdapterModel {
             return if matches!(status.as_u16(), 404 | 405 | 501)
                 || code == Some("unsupported_capability")
             {
-                WarmOutcome::unsupported()
+                ResidencyOutcome::unsupported()
             } else {
-                WarmOutcome::failed()
+                ResidencyOutcome::failed()
             };
         }
         match body["state"].as_str() {
-            Some(state) => WarmOutcome {
+            Some(state) => ResidencyOutcome {
                 supported: true,
                 status: state.to_owned(),
                 load_progress_pct: load_percent(&body),
             },
-            None => WarmOutcome::failed(),
+            None => ResidencyOutcome::failed(),
         }
     }
 
@@ -536,6 +551,52 @@ fn percent(value: &Value) -> Option<f32> {
         .as_f64()
         .filter(|pct| (0.0..=100.0).contains(pct))
         .map(|pct| pct as f32)
+}
+
+/// Reads the windows and runtime status of the catalog models from a `/models` list. A field the
+/// server did not send stays `None`. `None` when the list has no `data` array.
+fn catalog_metadata(catalog: &ModelCatalog, list: &Value) -> Option<ModelMetadata> {
+    let entries: HashMap<&str, &Value> = list["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| Some((entry["id"].as_str()?, entry)))
+        .collect();
+    let windows = catalog.model_windows(|id| {
+        entries
+            .get(id)
+            .and_then(|entry| entry["max_position_embeddings"].as_u64())
+            .filter(|&window| window > 0)
+    });
+    let models = catalog
+        .options()
+        .iter()
+        .filter_map(|option| {
+            let entry = entries.get(option.id.as_str())?;
+            let status = ModelStatus {
+                state: entry["state"].as_str().and_then(ModelState::parse),
+                residency_tier: entry["residency_tier"].as_str().map(str::to_owned),
+                pinned: entry["pinned"].as_bool(),
+                resident_wired_bytes: entry["resident_wired_bytes"].as_u64(),
+                active_lanes: entry["active_lanes"].as_u64(),
+                load_progress_pct: load_percent(entry),
+                input_modalities: entry["input_modalities"].as_array().map(|kinds| {
+                    kinds
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                }),
+            };
+            (!status.is_empty()).then(|| (option.id.clone(), status))
+        })
+        .collect();
+    Some(ModelMetadata {
+        windows,
+        status: ModelCatalogStatus {
+            models,
+            wired_limit_bytes: list["wired_limit_bytes"].as_u64().filter(|&bytes| bytes > 0),
+        },
+    })
 }
 
 fn load_percent(snapshot: &Value) -> Option<f32> {
@@ -955,25 +1016,23 @@ impl Model for AdapterModel {
     }
 
     fn model_windows(&self) -> BoxFuture<'_, Option<ModelWindows>> {
+        Box::pin(async { self.model_metadata().await.map(|metadata| metadata.windows) })
+    }
+
+    fn model_metadata(&self) -> BoxFuture<'_, Option<ModelMetadata>> {
         Box::pin(async {
             if !matches!(
                 self.protocol,
                 ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions
             ) || self.catalog.options().is_empty()
             {
-                return Some(self.catalog.model_windows(|_| None));
+                return Some(ModelMetadata {
+                    windows: self.catalog.model_windows(|_| None),
+                    status: ModelCatalogStatus::default(),
+                });
             }
             let list = self.fetch_model_list().await?;
-            let mut windows = HashMap::new();
-            for entry in list["data"].as_array()? {
-                if let (Some(id), Some(window)) = (
-                    entry["id"].as_str(),
-                    entry["max_position_embeddings"].as_u64().filter(|&window| window > 0),
-                ) {
-                    windows.insert(id, window);
-                }
-            }
-            Some(self.catalog.model_windows(|id| windows.get(id).copied()))
+            Some(catalog_metadata(&self.catalog, &list)?)
         })
     }
 
@@ -997,8 +1056,12 @@ impl Model for AdapterModel {
         Box::pin(self.probe(req))
     }
 
-    fn warm<'a>(&'a self, model: &'a str) -> BoxFuture<'a, WarmOutcome> {
+    fn warm<'a>(&'a self, model: &'a str) -> BoxFuture<'a, ResidencyOutcome> {
         Box::pin(self.warm_model(model))
+    }
+
+    fn evict<'a>(&'a self, model: &'a str) -> BoxFuture<'a, ResidencyOutcome> {
+        Box::pin(self.evict_model(model))
     }
 }
 
@@ -1089,6 +1152,47 @@ mod tests {
         let unsupported = model(ChatProtocol::AnthropicMessages, "/v1");
         assert_eq!(unsupported.model_windows().await, Some(expected));
         server.abort();
+    }
+
+    #[test]
+    fn catalog_metadata_reads_lifecycle_fields_and_the_wired_limit() {
+        let catalog = ModelCatalog::new(
+            ["fixture-loaded", "fixture-loading", "fixture-plain", "fixture-absent"]
+                .map(str::to_owned)
+                .into(),
+            |_| Vec::new(),
+        )
+        .unwrap();
+        let list = json!({
+            "wired_limit_bytes": 192_000_000_000u64,
+            "data": [
+                {"id": "fixture-loaded", "max_position_embeddings": 4096, "state": "loaded",
+                 "residency_tier": "l0_full", "pinned": false, "resident_wired_bytes": 21_400_000_000u64,
+                 "active_lanes": 1, "input_modalities": ["text", "image"]},
+                {"id": "fixture-loading", "state": "loading", "load_progress_pct": 37.5,
+                 "input_modalities": ["text"]},
+                {"id": "fixture-plain", "max_position_embeddings": 8192},
+                {"id": "fixture-unlisted", "state": "loaded"},
+            ],
+        });
+        let metadata = catalog_metadata(&catalog, &list).unwrap();
+        assert_eq!(metadata.windows["fixture-loaded"], Some(4096));
+        assert_eq!(metadata.windows["fixture-absent"], None);
+        assert_eq!(metadata.status.wired_limit_bytes, Some(192_000_000_000));
+        let loaded = &metadata.status.models["fixture-loaded"];
+        assert_eq!(loaded.state, Some(ModelState::Loaded));
+        assert_eq!(loaded.resident_wired_bytes, Some(21_400_000_000));
+        assert_eq!(loaded.active_lanes, Some(1));
+        assert_eq!(loaded.reads_images(), Some(true));
+        let loading = &metadata.status.models["fixture-loading"];
+        assert_eq!(loading.state, Some(ModelState::Loading));
+        assert_eq!(loading.load_progress_pct, Some(37.5));
+        assert_eq!(loading.reads_images(), Some(false));
+        assert!(!metadata.status.models.contains_key("fixture-plain"));
+        assert!(!metadata.status.models.contains_key("fixture-unlisted"));
+        let unlimited = catalog_metadata(&catalog, &json!({"wired_limit_bytes": 0, "data": []})).unwrap();
+        assert_eq!(unlimited.status.wired_limit_bytes, None);
+        assert_eq!(catalog_metadata(&catalog, &json!({})), None);
     }
 
     #[test]

@@ -3,7 +3,9 @@ use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
-use crate::deck_popovers::{render_context_popover, render_deck_menu};
+use crate::deck_popovers::{
+    ContextPopover, ModelMenu, render_context_popover, render_deck_menu, render_model_menu,
+};
 use crate::launchpad::ModelResidency;
 use crate::pulse::{PulseState, render_pulse_bar};
 use crate::tokens::{
@@ -23,16 +25,20 @@ pub struct DeckViewModel {
     pub recipient_label: Option<String>,
     pub model_name: String,
     pub model_effort: Option<String>,
-    pub model_residency: ModelResidency,
+    /// `None` when the endpoint reports no model lifecycle: the chip has no dot.
+    pub model_residency: Option<ModelResidency>,
     pub permission_label: String,
     pub has_session_rules: bool,
     pub external_enabled: bool,
     pub context_fraction: f32,
     pub handoff_fraction: f32,
     pub context_popover_open: bool,
-    /// Window of the active model in tokens, when the model list publishes one.
-    pub context_window: Option<u64>,
+    pub context_popover: ContextPopover,
     pub menu: Option<DeckMenu>,
+    pub model_menu: Option<ModelMenu>,
+    pub send: SendState,
+    /// Files are dragged over the window.
+    pub drop_target: bool,
     pub disabled: bool,
     pub is_launchpad: bool,
     pub workspace_git: bool,
@@ -42,6 +48,20 @@ pub struct DeckViewModel {
     pub queue_editing: bool,
     /// Height the text area grows by for a draft that wraps to more lines.
     pub input_extra_h: f32,
+}
+
+/// What the send key can do now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SendState {
+    #[default]
+    Ready,
+    /// An attachment is still uploading: a spinner replaces the key cap.
+    Uploading,
+    /// The selected model cannot read an attachment, or an upload failed. The reason is the
+    /// key's tooltip.
+    Blocked { reason: String },
+    /// Nothing to send: no text and no uploaded file.
+    Empty,
 }
 
 /// Which deck control an open menu belongs to.
@@ -101,7 +121,8 @@ pub fn render_command_deck(
     draw_fade_scrim: bool,
     now_ms: u64,
     narrow: bool,
-) -> f32 {
+) -> DeckRender {
+    let mut overlays = DeckOverlays::default();
     if draw_fade_scrim {
         let fade_r = Rect::new(stage.x, stage.bottom() - DECK_FADE_H, stage.w, DECK_FADE_H);
         scene.gradient_fill(fade_r, pal.bg1.faded(0.0), pal.bg1);
@@ -114,7 +135,11 @@ pub fn render_command_deck(
     };
     scene.shadow(deck_rect, R_DECK, 12.0, 22.0, deck_shadow);
     scene.fill_rect(deck_rect, pal.raised, R_DECK);
-    scene.stroke_rect(deck_rect, pal.line2, 1.0, R_DECK, false);
+    if vm.drop_target {
+        scene.stroke_rect(deck_rect, pal.accent, 2.0, R_DECK, true);
+    } else {
+        scene.stroke_rect(deck_rect, pal.line2, 1.0, R_DECK, false);
+    }
     if vm.border_pulse > 0.001 {
         scene.stroke_rect(
             deck_rect,
@@ -199,20 +224,22 @@ pub fn render_command_deck(
         let eff_text = if narrow { "" } else { vm.model_effort.as_deref().unwrap_or("") };
         let nm_w = measurer.measure_width(&vm.model_name, ui_tm.size, false);
         let eff_w = if eff_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(eff_text, ui_tm.size, false) };
-        let is_loading = matches!(vm.model_residency, ModelResidency::Loading { .. });
+        let is_loading = matches!(vm.model_residency, Some(ModelResidency::Loading { .. }));
         let dot_extra = if is_loading { 2.0 } else { 0.0 };
-        let mw = 8.0 + 14.0 + dot_extra + nm_w + eff_w + 24.0;
+        let dot_w = if vm.model_residency.is_some() { 14.0 + dot_extra } else { 0.0 };
+        let mw = 8.0 + dot_w + nm_w + eff_w + 24.0;
         let mr = Rect::new(lx, cy - 14.0, mw, 28.0);
         draw_pb_hover(scene, pal, mr, "composer:model_menu");
         let dot_r = Rect::new(mr.x + 8.0, cy - 3.5, 7.0, 7.0);
         match vm.model_residency {
-            ModelResidency::Hot { .. } => scene.fill_rect(dot_r, pal.green, 3.5),
-            ModelResidency::Loading { .. } => {
+            Some(ModelResidency::Hot { .. }) => scene.fill_rect(dot_r, pal.green, 3.5),
+            Some(ModelResidency::Loading { .. }) => {
                 crate::launchpad::draw_half_dot(scene, dot_r.x + 4.5, cy, 3.85, pal.accent);
             }
-            ModelResidency::Cold => scene.stroke_rect(dot_r, pal.fg3, 1.3, 3.5, false),
+            Some(ModelResidency::Cold) => scene.stroke_rect(dot_r, pal.fg3, 1.3, 3.5, false),
+            None => {}
         }
-        let mut tx = mr.x + 22.0 + dot_extra;
+        let mut tx = mr.x + 8.0 + dot_w;
         scene.text(tx, cy - ui_tm.line_height * 0.5, &vm.model_name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
         tx += nm_w;
         if !eff_text.is_empty() {
@@ -220,7 +247,7 @@ pub fn render_command_deck(
         }
         scene.icon(IconId::ChevDown, Rect::new(mr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
         hit(scene, mr, "composer:model_menu", "");
-        if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Model) {
+        if vm.model_menu.is_some() {
             menu_anchor = Some((DeckMenuKind::Model, mr));
         }
         lx = mr.right() + 4.0;
@@ -324,7 +351,7 @@ pub fn render_command_deck(
         hit(scene, ruler_btn, "composer:usage_menu", "");
 
         if vm.context_popover_open {
-            render_context_popover(scene, pal, measurer, ruler_btn, vm.context_fraction, vm.handoff_fraction, vm.context_window);
+            overlays.context = Some(ruler_btn);
         }
     }
 
@@ -376,24 +403,74 @@ pub fn render_command_deck(
         let sw = 12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
             + if narrow { 12.0 } else { 8.0 + 18.0 + 8.0 };
         let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
-        scene.fill_rect(sr, pal.accent_bg, R_DECK_BTN);
+        let armed = vm.send == SendState::Ready;
+        // A send that has to wait looks like the unarmed approval key.
+        scene.fill_rect(sr, if armed { pal.accent_bg } else { pal.accent_bg.faded(0.55) }, R_DECK_BTN);
         scene.text(sr.x + 12.0, cy - ui_tm.line_height * 0.5, send_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
         if !narrow {
             let kx = sr.x + 12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium) + 8.0;
             let kr = Rect::new(kx, cy - 8.5, 18.0, 17.0);
-            scene.stroke_rect(kr, white.faded(0.32), 1.0, 4.0, false);
-            scene.text(kr.x + 5.5, cy - meta_tm.line_height * 0.5, "↵", white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            if vm.send == SendState::Uploading {
+                scene.spinner(kr.x + 9.0, cy, 5.5, white.faded(0.85), (now_ms % 900) as f32 * 0.4);
+            } else {
+                scene.stroke_rect(kr, white.faded(0.32), 1.0, 4.0, false);
+                scene.text(kr.x + 5.5, cy - meta_tm.line_height * 0.5, "↵", white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            }
         }
-        hit(scene, sr, "composer:send", "");
+        match &vm.send {
+            SendState::Ready => hit(scene, sr, "composer:send", ""),
+            SendState::Uploading => block_hits(scene, sr, "composer:send_waiting"),
+            SendState::Empty => block_hits(scene, sr, "composer:send_empty"),
+            SendState::Blocked { reason } => {
+                crate::ui::hit_with_tooltip(scene, sr, "composer:send_blocked", "", reason.clone(), None);
+            }
+        }
     }
 
+    overlays.menu = menu_anchor;
+    DeckRender { pulse_h, overlays }
+}
+
+/// Where the deck's floating surfaces anchor, drawn by `render_deck_overlays` after the tray.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeckOverlays {
+    pub menu: Option<(DeckMenuKind, Rect)>,
+    pub context: Option<Rect>,
+}
+
+/// What `render_command_deck` drew: the visible Pulse Bar height and the popover anchors.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeckRender {
+    pub pulse_h: f32,
+    pub overlays: DeckOverlays,
+}
+
+/// Draws the deck's menus and the context popover on the overlay layer, above the tray. Call it
+/// after the tray, so a popover's hit regions come before a thumbnail's.
+pub fn render_deck_overlays(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    vm: &DeckViewModel,
+    overlays: DeckOverlays,
+) {
+    let prev = scene.layer();
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    if let Some(anchor) = overlays.context {
+        render_context_popover(scene, pal, measurer, anchor, &vm.context_popover);
+    }
+    if let Some(menu) = &vm.model_menu
+        && let Some((DeckMenuKind::Model, anchor)) = overlays.menu
+    {
+        render_model_menu(scene, pal, measurer, anchor, menu);
+    }
     if let Some(menu) = &vm.menu
-        && let Some((kind, anchor)) = menu_anchor
+        && let Some((kind, anchor)) = overlays.menu
         && kind == menu.kind
     {
         render_deck_menu(scene, pal, measurer, anchor, menu);
     }
-    pulse_h
+    scene.set_layer(prev);
 }
 
 fn draw_pb_hover(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &str) {
@@ -436,17 +513,20 @@ mod tests {
             recipient_label: None,
             model_name: "Qwen3.8-27B".to_owned(),
             model_effort: Some("High".to_owned()),
-            model_residency: ModelResidency::Hot {
+            model_residency: Some(ModelResidency::Hot {
                 context_label: "1M".to_owned(),
-            },
+            }),
             permission_label: "Ask".to_owned(),
             has_session_rules: false,
             external_enabled: false,
             context_fraction: 0.25,
             handoff_fraction: 0.6,
             context_popover_open: false,
-            context_window: None,
+            context_popover: ContextPopover::default(),
             menu: None,
+            model_menu: None,
+            send: SendState::Ready,
+            drop_target: false,
             disabled: false,
             is_launchpad: false,
             workspace_git: false,
@@ -503,14 +583,17 @@ mod tests {
             recipient_label: None,
             model_name: "Qwen3.8-27B".to_owned(),
             model_effort: None,
-            model_residency: ModelResidency::Cold,
+            model_residency: Some(ModelResidency::Cold),
             permission_label: "Ask".to_owned(),
             external_enabled: false,
             context_fraction: 0.2,
             handoff_fraction: 0.6,
             context_popover_open: false,
-            context_window: None,
+            context_popover: ContextPopover::default(),
             menu: None,
+            model_menu: None,
+            send: SendState::Ready,
+            drop_target: false,
             disabled: false,
             has_session_rules: false,
             is_launchpad: false,

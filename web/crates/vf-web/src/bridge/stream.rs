@@ -19,6 +19,7 @@ pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
 
     let mut turns: Vec<StreamTurn> = Vec::new();
     let mut current: Option<StreamTurn> = None;
+    let mut timing = TurnTiming::default();
 
     for node in &nodes {
         match node.kind {
@@ -33,10 +34,12 @@ pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
                     .blobs
                     .iter()
                     .map(|b| StreamAttachment {
-                        name: b.slot.clone(),
-                        dims: b
-                            .image_size
-                            .map_or_else(String::new, |[w, h]| format!("{w}×{h}")),
+                        // The kernel names slots by position, which says nothing a person needs.
+                        name: if b.slot.starts_with("attachment:") { String::new() } else { b.slot.clone() },
+                        content_hash: b.content_hash.clone(),
+                        mime: b.mime.clone(),
+                        size: b.image_size,
+                        byte_len: b.byte_len,
                     })
                     .collect();
                 current = Some(StreamTurn {
@@ -87,6 +90,7 @@ pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
             }
             NodeKind::Assistant => {
                 if let Some(turn) = current.as_mut() {
+                    timing.note(turn.node_id, node.meta.as_ref());
                     let before = turn.blocks.len();
                     push_prose(&mut turn.blocks, &node.body);
                     if turn.blocks.len() > before || !node.body.trim().is_empty() {
@@ -133,7 +137,53 @@ pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
         turns.push(last);
     }
 
+    // Cache reuse is known for the latest model call only, so only the last turn shows it.
+    let kv = state.usage_detail.as_ref().and_then(|u| {
+        let read = u.cache_read_tokens?;
+        let prompt = read + u.input_tokens.unwrap_or(0) + u.cache_write_tokens.unwrap_or(0);
+        (prompt > 0).then(|| ((read as f64 / prompt as f64) * 100.0).round() as u8)
+    });
+    let last_id = turns.last().map(|t| t.node_id);
+    for turn in &mut turns {
+        let kv = if Some(turn.node_id) == last_id && !turn.is_live { kv } else { None };
+        turn.receipt = timing.receipt(turn.node_id, kv);
+    }
     turns
+}
+
+/// The first reply's time to first token and the last reply's output rate of each turn.
+#[derive(Default)]
+struct TurnTiming {
+    turns: std::collections::BTreeMap<i64, (Option<u64>, Option<f64>)>,
+}
+
+impl TurnTiming {
+    fn note(&mut self, turn: i64, meta: Option<&serde_json::Value>) {
+        let Some(meta) = meta else { return };
+        let entry = self.turns.entry(turn).or_default();
+        if entry.0.is_none() {
+            entry.0 = meta.get("ttft_ms").and_then(serde_json::Value::as_u64);
+        }
+        if let Some(rate) = meta.get("tok_s").and_then(serde_json::Value::as_f64) {
+            entry.1 = Some(rate);
+        }
+    }
+
+    /// `TTFT 0.8 s · 41 tok/s · KV 94%`, leaving out what is unknown.
+    fn receipt(&self, turn: i64, kv: Option<u8>) -> Option<String> {
+        let (ttft, rate) = self.turns.get(&turn).copied().unwrap_or_default();
+        let mut parts = Vec::new();
+        if let Some(ms) = ttft {
+            parts.push(format!("TTFT {:.1} s", ms as f64 / 1000.0));
+        }
+        if let Some(rate) = rate {
+            parts.push(format!("{rate:.0} tok/s"));
+        }
+        if let Some(kv) = kv {
+            parts.push(format!("KV {kv}%"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
 }
 
 /// Records when the newest block's last node was stored. A merged node extends its block.
