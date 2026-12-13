@@ -6,12 +6,12 @@ const CHANNELS: usize = 3;
 const TEMPORAL_PATCH_SIZE: usize = 2;
 const RESIZE_BITS: u32 = 22;
 
-pub(super) struct PreparedImage {
-    pub(super) patches: Vec<f32>,
-    pub(super) grid: [usize; 2],
-    pub(super) y: Vec<i32>,
-    pub(super) x: Vec<i32>,
-    pub(super) patch_size: usize,
+pub struct PreparedImage {
+    pub patches: Vec<f32>,
+    pub grid: [usize; 2],
+    pub y: Vec<i32>,
+    pub x: Vec<i32>,
+    pub patch_size: usize,
 }
 
 struct RgbImage<'a> {
@@ -291,6 +291,30 @@ fn pack(image: &RgbImage<'_>, patch_size: usize, processor: &Processor) -> Prepa
         y: rows,
         x: columns,
         patch_size,
+    }
+}
+
+pub(super) fn target_dimensions(
+    flavor: Flavor,
+    processor: &Processor,
+    width: usize,
+    height: usize,
+) -> Result<(usize, usize, usize), String> {
+    if width == 0 || height == 0 {
+        return Err("Image dimensions must be non-zero".into());
+    }
+    match flavor {
+        Flavor::Qwen => {
+            let patch_size = 16;
+            let (w, h) = qwen_dimensions(width, height, processor, patch_size * MERGE_SIZE)?;
+            Ok((w, h, patch_size))
+        }
+        Flavor::Glm => {
+            let patch_size = 14;
+            let (_, (target_w, target_h)) =
+                glm_dimensions(width, height, processor, patch_size * MERGE_SIZE);
+            Ok((target_w, target_h, patch_size))
+        }
     }
 }
 

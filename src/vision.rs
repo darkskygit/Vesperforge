@@ -1,8 +1,9 @@
-//! Flash-Next image encoding and chat-template placeholder expansion.
+//! Vision tower specification, image decoding, preprocessing, and chat-template placeholder expansion.
 
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::ptr::NonNull;
 
 use serde_json::Value;
@@ -10,6 +11,7 @@ use serde_json::Value;
 use crate::text::VisionSpan;
 
 mod preprocess;
+pub use preprocess::PreparedImage;
 #[doc(hidden)]
 pub use preprocess::vf_vision_patch_coordinates;
 
@@ -20,17 +22,31 @@ const VIDEO_PAD: u32 = 248057;
 const MERGE_SIZE: usize = 2;
 const ERROR_CAPACITY: usize = 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Flavor {
+/// Default decoded pixel cap (64 MP) for in-memory image decoding.
+pub const DEFAULT_MAX_IMAGE_PIXELS: u32 = 64 * 1024 * 1024;
+/// Maximum encoded image payload size accepted by in-memory decoders (32 MiB).
+pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionFlavor {
     Qwen,
     Glm,
 }
+
+type Flavor = VisionFlavor;
 
 impl Flavor {
     fn tokens(self) -> (u32, u32, u32, u32) {
         match self {
             Self::Qwen => (VISION_START, IMAGE_PAD, VISION_END, VIDEO_PAD),
             Self::Glm => (154830, 154854, 154831, 154855),
+        }
+    }
+
+    fn patch_size(self) -> usize {
+        match self {
+            Self::Qwen => 16,
+            Self::Glm => 14,
         }
     }
 }
@@ -51,15 +67,26 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
-    fn vf_vision_load(
-        shard: *const c_char,
+    fn vf_vision_load_shards(
+        shards: *const *const c_char,
+        count: usize,
+        prefix: *const c_char,
         output_width: u32,
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
+    fn vf_vision_weight_bytes(vision: *const c_void) -> u64;
     fn vf_vision_free(vision: *mut c_void);
     fn vf_vision_read_rgb(
         path: *const c_char,
+        view: *mut RgbView,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
+    fn vf_vision_read_rgb_bytes(
+        data: *const u8,
+        len: usize,
+        max_pixels: u32,
         view: *mut RgbView,
         error: *mut c_char,
         capacity: usize,
@@ -118,6 +145,34 @@ impl DecodedImage {
         })
     }
 
+    fn read_bytes(bytes: &[u8], max_pixels: u32) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("Image byte buffer is empty".into());
+        }
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "Image payload exceeds maximum size of {} bytes",
+                MAX_IMAGE_BYTES
+            ));
+        }
+        let mut view = RgbView::default();
+        let mut error = [0; ERROR_CAPACITY];
+        let handle = unsafe {
+            vf_vision_read_rgb_bytes(
+                bytes.as_ptr(),
+                bytes.len(),
+                max_pixels,
+                &mut view,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(Self {
+            handle: NonNull::new(handle).ok_or_else(|| native_error(&error))?,
+            view,
+        })
+    }
+
     fn pixels(&self) -> &[u8] {
         // The native decoder owns this view until the handle is freed.
         unsafe { std::slice::from_raw_parts(self.view.pixels, self.view.len) }
@@ -130,12 +185,105 @@ impl Drop for DecodedImage {
     }
 }
 
+/// Owned 8-bit RGB image decoded from in-memory JPEG, PNG, or WebP bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedRgb {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Decodes in-memory JPEG, PNG, or WebP bytes into an EXIF-oriented RGB buffer.
+/// Passing `max_pixels == 0` uses `DEFAULT_MAX_IMAGE_PIXELS` (64 MP).
+pub fn decode_rgb_bytes(bytes: &[u8], max_pixels: u32) -> Result<DecodedRgb, String> {
+    let decoded = DecodedImage::read_bytes(bytes, max_pixels)?;
+    Ok(DecodedRgb {
+        width: decoded.view.width,
+        height: decoded.view.height,
+        pixels: decoded.pixels().to_vec(),
+    })
+}
+
+fn decode_base64(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3).min(max_decoded_bytes));
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+    let mut pad = 0usize;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if pad > 0 && b != b'=' {
+            return Err("Invalid base64 padding".into());
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                0
+            }
+            _ => return Err("Invalid base64 character".into()),
+        };
+        buf[count] = val;
+        count += 1;
+        if count == 4 {
+            if pad > 2 {
+                return Err("Invalid base64 padding".into());
+            }
+            let emit = 3 - pad;
+            if out.len() + emit > max_decoded_bytes {
+                return Err(format!(
+                    "Decoded image payload exceeds maximum size of {} bytes",
+                    max_decoded_bytes
+                ));
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if pad < 2 {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+            }
+            if pad == 0 {
+                out.push((buf[2] << 6) | buf[3]);
+            }
+            count = 0;
+        }
+    }
+    if count != 0 {
+        return Err("Truncated base64 image payload".into());
+    }
+    Ok(out)
+}
+
+/// Parses a base64-encoded inline image `data:` URL into raw image bytes.
+pub fn decode_data_url(data_url: &str) -> Result<Vec<u8>, String> {
+    let rest = data_url
+        .strip_prefix("data:")
+        .ok_or("Expected a data: URL for inline image")?;
+    let (header, payload) = rest
+        .split_once(',')
+        .ok_or("Malformed image data URL (missing comma)")?;
+    let mut parts = header.split(';');
+    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    if !matches!(mime.as_str(), "image/jpeg" | "image/jpg" | "image/png" | "image/webp") {
+        return Err(format!("Unsupported inline image MIME type: {mime}"));
+    }
+    if !parts.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+        return Err("Inline image data URL must be base64-encoded".into());
+    }
+    decode_base64(payload, MAX_IMAGE_BYTES)
+}
+
 fn read_json(path: &Path) -> Result<Value, String> {
     let contents =
         std::fs::read(path).map_err(|error| format!("Read {}: {error}", path.display()))?;
     serde_json::from_slice(&contents).map_err(|error| format!("Parse {}: {error}", path.display()))
 }
 
+#[derive(Clone, Debug)]
 struct Processor {
     min_pixels: u64,
     max_pixels: u64,
@@ -235,21 +383,85 @@ impl Processor {
     }
 }
 
-/// The BF16 vision tower loaded from the checkpoint.
-pub struct Vision {
-    handle: NonNull<c_void>,
-    processor: Processor,
-    output_width: usize,
-    flavor: Flavor,
+fn validate_shard_relpath(raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw);
+    if !matches!(
+        path.components().collect::<Vec<_>>().as_slice(),
+        [Component::Normal(_)]
+    ) || path.extension().and_then(|ext| ext.to_str()) != Some("safetensors")
+    {
+        return Err(format!("Invalid vision shard path: {raw}"));
+    }
+    Ok(path.to_path_buf())
 }
 
-impl Vision {
+fn scan_safetensors_dir(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut shards = BTreeSet::new();
+    let entries = std::fs::read_dir(model_dir)
+        .map_err(|error| format!("Read directory {}: {error}", model_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("Read entry in {}: {error}", model_dir.display()))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
+            shards.insert(path);
+        }
+    }
+    if shards.is_empty() {
+        return Err(format!("No safetensors shards found in {}", model_dir.display()));
+    }
+    Ok(shards.into_iter().collect())
+}
+
+fn collect_indexed_shards(
+    model_dir: &Path,
+    weights: &serde_json::Map<String, Value>,
+    prefixes: &[&str],
+) -> Result<Option<(String, Vec<PathBuf>)>, String> {
+    for &prefix in prefixes {
+        let mut shards = BTreeSet::new();
+        for (key, value) in weights {
+            if key.starts_with(prefix) {
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| format!("Invalid vision shard path for {key}"))?;
+                let rel = validate_shard_relpath(raw)?;
+                shards.insert(model_dir.join(rel));
+            }
+        }
+        if !shards.is_empty() {
+            return Ok(Some((prefix.to_string(), shards.into_iter().collect())));
+        }
+    }
+    Ok(None)
+}
+
+/// Pure-data, thread-safe specification of a checkpoint's vision tower.
+/// Can be cloned and shared across HTTP threads without holding any GPU handle.
+#[derive(Clone, Debug)]
+pub struct VisionSpec {
+    flavor: VisionFlavor,
+    processor: Processor,
+    output_width: usize,
+    weight_prefix: String,
+    shards: Vec<PathBuf>,
+}
+
+impl VisionSpec {
     pub fn load(model_dir: &Path) -> Result<Self, String> {
         let config = read_json(&model_dir.join("config.json"))?;
-        let index = read_json(&model_dir.join("model.safetensors.index.json"))?;
-        let weights = index["weight_map"]
-            .as_object()
-            .ok_or("Checkpoint index has no weight_map")?;
+        let index_path = model_dir.join("model.safetensors.index.json");
+        let index_weights = if index_path.is_file() {
+            let index = read_json(&index_path)?;
+            Some(
+                index["weight_map"]
+                    .as_object()
+                    .ok_or("Checkpoint index has no weight_map")?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+
         if config["model_type"] == "glm5_next" {
             let v = &config["vision_config"];
             let geometry = [
@@ -269,96 +481,224 @@ impl Vision {
                 return Err("Unsupported GLM vision checkpoint geometry".into());
             }
             let processor = Processor::load_glm(model_dir)?;
-            let mut shards = std::collections::BTreeSet::new();
-            for (key, value) in weights {
-                if key.starts_with("model.visual.") {
-                    let path = Path::new(value.as_str().ok_or("Invalid GLM vision shard path")?);
-                    if !matches!(
-                        path.components().collect::<Vec<_>>().as_slice(),
-                        [std::path::Component::Normal(_)]
-                    ) || path.extension().and_then(|ext| ext.to_str()) != Some("safetensors")
-                    {
-                        return Err("Invalid GLM vision shard path".into());
-                    }
-                    shards.insert(path);
-                }
+            let (weight_prefix, shards) = if let Some(ref weights) = index_weights {
+                collect_indexed_shards(model_dir, weights, &["model.visual."])?
+                    .ok_or("Checkpoint has no GLM vision tensors")?
+            } else {
+                ("model.visual.".to_string(), scan_safetensors_dir(model_dir)?)
+            };
+            return Ok(Self {
+                flavor: VisionFlavor::Glm,
+                processor,
+                output_width: 4096,
+                weight_prefix,
+                shards,
+            });
+        }
+
+        let vision_cfg = &config["vision_config"];
+        let model_type = config["model_type"]
+            .as_str()
+            .ok_or("Unsupported vision checkpoint architecture")?;
+        if matches!(model_type, "bailing_moe" | "inkling2" | "deepseek_v41") {
+            return Err(format!("Unsupported vision checkpoint architecture: {model_type}"));
+        }
+        if let Some(vis_type) = vision_cfg["model_type"].as_str()
+            && matches!(vis_type, "inkling2_vision" | "deepseek_v41_vision")
+        {
+            return Err(format!("Unsupported vision tower type: {vis_type}"));
+        }
+        for (field, expected) in [
+            ("depth", 27u64),
+            ("hidden_size", 1152u64),
+            ("intermediate_size", 4304u64),
+            ("num_heads", 16u64),
+            ("patch_size", 16u64),
+            ("temporal_patch_size", 2u64),
+            ("spatial_merge_size", MERGE_SIZE as u64),
+        ] {
+            if !vision_cfg[field].is_null() && vision_cfg[field].as_u64() != Some(expected) {
+                return Err(format!("Unsupported Qwen vision geometry for {field}"));
             }
-            if shards.is_empty() {
-                return Err("Checkpoint has no GLM vision tensors".into());
-            }
-            let paths = shards
-                .iter()
-                .map(|path| c_path(&model_dir.join(path)))
-                .collect::<Result<Vec<_>, _>>()?;
-            let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
-            let mut error = [0; ERROR_CAPACITY];
-            let handle = unsafe {
+        }
+        let out_hidden = vision_cfg["out_hidden_size"]
+            .as_u64()
+            .filter(|&w| w > 0 && w % 2 == 0 && w <= u32::MAX as u64)
+            .ok_or("Unsupported or missing vision output width")? as usize;
+        let expected_known = match model_type {
+            "qwen4_exp" => Some(2560),
+            "qwen4_moe" => Some(2048),
+            "qwen3_5" => Some(5120),
+            _ => None,
+        };
+        if let Some(expected) = expected_known
+            && out_hidden != expected
+        {
+            return Err("Unsupported vision output width".into());
+        }
+        let processor = Processor::load(model_dir)?;
+        let (weight_prefix, shards) = if let Some(ref weights) = index_weights {
+            collect_indexed_shards(model_dir, weights, &["vision_tower.", "model.visual."])?
+                .ok_or("Checkpoint index has no Qwen vision tower")?
+        } else {
+            (String::new(), scan_safetensors_dir(model_dir)?)
+        };
+
+        Ok(Self {
+            flavor: VisionFlavor::Qwen,
+            processor,
+            output_width: out_hidden,
+            weight_prefix,
+            shards,
+        })
+    }
+
+    pub fn flavor(&self) -> VisionFlavor {
+        self.flavor
+    }
+
+    pub fn output_width(&self) -> usize {
+        self.output_width
+    }
+
+    pub fn patch_size(&self) -> usize {
+        self.flavor.patch_size()
+    }
+
+    pub fn merge_size(&self) -> usize {
+        MERGE_SIZE
+    }
+
+    pub fn weight_prefix(&self) -> &str {
+        &self.weight_prefix
+    }
+
+    pub fn shards(&self) -> &[PathBuf] {
+        &self.shards
+    }
+
+    /// Computes target `(width, height)` after smart resize / alignment without GPU state.
+    pub fn smart_resize(&self, width: usize, height: usize) -> Result<(usize, usize), String> {
+        let (w, h, _) = preprocess::target_dimensions(self.flavor, &self.processor, width, height)?;
+        Ok((w, h))
+    }
+
+    /// Computes unmerged patch grid `[grid_h, grid_w]` for an image of size `(width, height)`.
+    pub fn image_grid(&self, width: usize, height: usize) -> Result<[usize; 2], String> {
+        let (w, h, patch) =
+            preprocess::target_dimensions(self.flavor, &self.processor, width, height)?;
+        Ok([h / patch, w / patch])
+    }
+
+    /// Computes the number of merged visual tokens an image of size `(width, height)` expands to.
+    pub fn image_tokens(&self, width: usize, height: usize) -> Result<usize, String> {
+        let [grid_h, grid_w] = self.image_grid(width, height)?;
+        Ok((grid_h / MERGE_SIZE) * (grid_w / MERGE_SIZE))
+    }
+
+    /// Preprocesses an already-decoded RGB buffer into normalized patches ready for encoding.
+    pub fn preprocess_rgb(
+        &self,
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+    ) -> Result<PreparedImage, String> {
+        preprocess::prepare(self.flavor, &self.processor, width, height, pixels)
+    }
+
+    /// Decodes in-memory JPEG/PNG/WebP bytes (with magic-byte, pixel-cap, and EXIF orientation
+    /// handling) and preprocesses them into normalized patches on CPU.
+    pub fn preprocess_bytes(&self, bytes: &[u8], max_pixels: u32) -> Result<PreparedImage, String> {
+        let decoded = DecodedImage::read_bytes(bytes, max_pixels)?;
+        preprocess::prepare(
+            self.flavor,
+            &self.processor,
+            decoded.view.width as usize,
+            decoded.view.height as usize,
+            decoded.pixels(),
+        )
+    }
+
+    /// Decodes a base64-encoded inline image `data:` URL and preprocesses it into normalized patches on CPU.
+    pub fn preprocess_data_url(
+        &self,
+        data_url: &str,
+        max_pixels: u32,
+    ) -> Result<PreparedImage, String> {
+        let bytes = decode_data_url(data_url)?;
+        self.preprocess_bytes(&bytes, max_pixels)
+    }
+}
+
+/// The BF16 vision tower loaded onto the device from a checkpoint.
+pub struct VisionEncoder {
+    handle: NonNull<c_void>,
+    spec: VisionSpec,
+}
+
+/// Backwards-compatible alias for CLI callers.
+pub type Vision = VisionEncoder;
+
+impl VisionEncoder {
+    pub fn load(model_dir: &Path) -> Result<Self, String> {
+        let spec = VisionSpec::load(model_dir)?;
+        Self::from_spec(&spec)
+    }
+
+    pub fn from_spec(spec: &VisionSpec) -> Result<Self, String> {
+        let paths = spec
+            .shards
+            .iter()
+            .map(|path| c_path(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
+        let mut error = [0; ERROR_CAPACITY];
+        let handle = match spec.flavor {
+            VisionFlavor::Glm => unsafe {
                 vf_glm_vision_load(
                     pointers.as_ptr(),
                     pointers.len(),
                     error.as_mut_ptr(),
                     error.len(),
                 )
-            };
-            return Ok(Self {
-                handle: NonNull::new(handle).ok_or_else(|| native_error(&error))?,
-                processor,
-                output_width: 4096,
-                flavor: Flavor::Glm,
-            });
-        }
-        let processor = Processor::load(model_dir)?;
-        let output_width = match config["model_type"].as_str() {
-            Some("qwen4_exp") => 2560,
-            Some("qwen4_moe") => 2048,
-            Some("qwen3_5") => 5120,
-            _ => return Err("Unsupported vision checkpoint architecture".into()),
-        };
-        if config["vision_config"]["out_hidden_size"].as_u64() != Some(output_width as u64) {
-            return Err("Unsupported vision output width".into());
-        }
-        let shard = weights
-            .get("vision_tower.patch_embed.proj.weight")
-            .and_then(Value::as_str)
-            .ok_or("Checkpoint index has no Qwen vision tower")?;
-        if weights
-            .iter()
-            .any(|(key, value)| key.starts_with("vision_tower.") && value.as_str() != Some(shard))
-        {
-            return Err("Qwen vision tensors must be in one checkpoint shard".into());
-        }
-        let shard = c_path(&model_dir.join(shard))?;
-        let mut error = [0; ERROR_CAPACITY];
-        let handle = unsafe {
-            vf_vision_load(
-                shard.as_ptr(),
-                output_width as u32,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            },
+            VisionFlavor::Qwen => {
+                let prefix_c = if spec.weight_prefix.is_empty() {
+                    None
+                } else {
+                    Some(
+                        CString::new(spec.weight_prefix.as_str())
+                            .map_err(|_| "Vision prefix contains an embedded NUL byte")?,
+                    )
+                };
+                unsafe {
+                    vf_vision_load_shards(
+                        pointers.as_ptr(),
+                        pointers.len(),
+                        prefix_c.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                        spec.output_width as u32,
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                }
+            }
         };
         Ok(Self {
             handle: NonNull::new(handle).ok_or_else(|| native_error(&error))?,
-            processor,
-            output_width,
-            flavor: Flavor::Qwen,
+            spec: spec.clone(),
         })
     }
 
-    pub fn encode(&self, image_path: &Path) -> Result<ImageEmbedding, String> {
-        let path = c_path(image_path)?;
-        let image_error = |error| format!("{}: {error}", image_path.display());
-        let prepared = {
-            let image = DecodedImage::read(&path).map_err(image_error)?;
-            preprocess::prepare(
-                self.flavor,
-                &self.processor,
-                image.view.width as usize,
-                image.view.height as usize,
-                image.pixels(),
-            )
-            .map_err(image_error)?
-        };
+    pub fn spec(&self) -> &VisionSpec {
+        &self.spec
+    }
+
+    /// Exact resident weight bytes held by the native vision tower.
+    pub fn weight_bytes(&self) -> u64 {
+        unsafe { vf_vision_weight_bytes(self.handle.as_ptr()) }
+    }
+
+    pub fn encode_prepared(&self, prepared: &PreparedImage) -> Result<ImageEmbedding, String> {
         let [height, width] = prepared.grid;
         let mut error = [0; ERROR_CAPACITY];
         let handle = unsafe {
@@ -377,15 +717,36 @@ impl Vision {
             )
         };
         Ok(ImageEmbedding {
-            handle: NonNull::new(handle).ok_or_else(|| image_error(native_error(&error)))?,
+            handle: NonNull::new(handle).ok_or_else(|| native_error(&error))?,
             grid_thw: [1, height, width],
-            output_width: self.output_width,
-            flavor: self.flavor,
+            output_width: self.spec.output_width,
+            flavor: self.spec.flavor,
         })
+    }
+
+    pub fn encode_bytes(&self, bytes: &[u8], max_pixels: u32) -> Result<ImageEmbedding, String> {
+        let prepared = self.spec.preprocess_bytes(bytes, max_pixels)?;
+        self.encode_prepared(&prepared)
+    }
+
+    pub fn encode(&self, image_path: &Path) -> Result<ImageEmbedding, String> {
+        let path = c_path(image_path)?;
+        let image_error = |error| format!("{}: {error}", image_path.display());
+        let prepared = {
+            let image = DecodedImage::read(&path).map_err(image_error)?;
+            self.spec
+                .preprocess_rgb(
+                    image.view.width as usize,
+                    image.view.height as usize,
+                    image.pixels(),
+                )
+                .map_err(image_error)?
+        };
+        self.encode_prepared(&prepared).map_err(image_error)
     }
 }
 
-impl Drop for Vision {
+impl Drop for VisionEncoder {
     fn drop(&mut self) {
         unsafe { vf_vision_free(self.handle.as_ptr()) }
     }
@@ -491,4 +852,84 @@ pub fn prepare_prompt<'a>(
         token_ids: token_ids_expanded,
         spans,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync_clone<T: Clone + Send + Sync>() {}
+
+    #[test]
+    fn vision_spec_is_clone_send_sync_and_loads_generalized_checkpoints() {
+        assert_send_sync_clone::<VisionSpec>();
+
+        let dir = std::env::temp_dir().join(format!(
+            "vf-vision-spec-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen_vl_custom","vision_config":{"depth":27,"hidden_size":1152,"intermediate_size":4304,"num_heads":16,"out_hidden_size":4608}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("preprocessor_config.json"),
+            r#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"size":{"shortest_edge":1024,"longest_edge":65536},"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.visual.patch_embed.proj.weight":"s1.safetensors","model.visual.merger.linear_fc2.weight":"s2.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let spec = VisionSpec::load(&dir).unwrap();
+        assert_eq!(spec.flavor(), VisionFlavor::Qwen);
+        assert_eq!(spec.output_width(), 4608);
+        assert_eq!(spec.weight_prefix(), "model.visual.");
+        assert_eq!(spec.shards().len(), 2);
+        assert_eq!(spec.smart_resize(80, 112).unwrap(), (64, 128));
+        assert_eq!(spec.image_grid(80, 112).unwrap(), [8, 4]);
+        assert_eq!(spec.image_tokens(80, 112).unwrap(), 8);
+
+        // Unsupported architectures and mismatched geometries are rejected.
+        for bad_cfg in [
+            r#"{"model_type":"bailing_moe","vision_config":{"out_hidden_size":4608}}"#,
+            r#"{"model_type":"qwen_vl_custom","vision_config":{"model_type":"inkling2_vision","out_hidden_size":2048}}"#,
+            r#"{"model_type":"qwen_vl_custom","vision_config":{"model_type":"deepseek_v41_vision","out_hidden_size":2048}}"#,
+            r#"{"model_type":"qwen_vl_custom","vision_config":{"depth":24,"hidden_size":1152,"out_hidden_size":4608}}"#,
+        ] {
+            std::fs::write(dir.join("config.json"), bad_cfg).unwrap();
+            assert!(VisionSpec::load(&dir).is_err(), "expected rejection for {bad_cfg}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_url_and_magic_validation_reject_invalid_inputs() {
+        // Minimal valid 1x1 red RGB PNG.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let url = format!("data:image/png;base64,{png_b64}");
+        let raw = decode_data_url(&url).unwrap();
+        assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let rgb = decode_rgb_bytes(&raw, DEFAULT_MAX_IMAGE_PIXELS).unwrap();
+        assert_eq!((rgb.width, rgb.height), (1, 1));
+        assert_eq!(rgb.pixels, vec![255, 0, 0]);
+
+        // Unsupported MIME type rejected.
+        assert!(decode_data_url("data:image/gif;base64,R0lGODlhAQABAAAAACw=").is_err());
+        // Non-base64 rejected.
+        assert!(decode_data_url("data:image/png,rawbytes").is_err());
+        // Non-whitelisted magic rejected by native decoder.
+        assert!(decode_rgb_bytes(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;", 0).is_err());
+        // Oversized payload rejected before native call.
+        let oversized = vec![0xFFu8; MAX_IMAGE_BYTES + 1];
+        assert!(decode_rgb_bytes(&oversized, 0).is_err());
+    }
 }

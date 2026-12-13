@@ -1,0 +1,546 @@
+// Native vision decoding and generalized QwenViT parity tests (GPU).
+//
+//   native_vision WORK_DIR
+//     1. In-memory PNG, JPEG, and WebP decoding via vf_vision_read_rgb_bytes
+//     2. Magic-byte whitelist rejection and header-first max_pixels bomb guard
+//     3. Deterministic EXIF Orientation (1..8) transforms on RGB buffers
+//     4. Multi-shard QwenVision loading for vision_tower. (out_hidden_size=4608)
+//        and model.visual. (auto-detected prefix), plus exact vf_vision_weight_bytes
+//     5. Block-diagonal temporal attention (grid_t=2) 0-ULP bit-exact parity
+//        against two independent grid_t=1 encodings
+//
+// c++ -std=c++20 -O2 -Inative -Itests -isystem "$MLX_ROOT/include" \
+//   -isystem "$MLX_ROOT/include/metal_cpp" native/vision.cpp tests/native_vision.cpp \
+//   -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//   -framework Foundation -framework Metal -framework CoreFoundation \
+//   -framework CoreGraphics -framework ImageIO -o target/native_vision
+
+#include "vision.h"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#include <mlx/mlx.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+
+namespace mx = mlx::core;
+
+// Standalone C++ test stub for the Rust-exported 2x2 patch coordinate helper.
+extern "C" bool vf_vision_patch_coordinates(
+    uint32_t grid_h, uint32_t grid_w, int32_t* patch_y, int32_t* patch_x, size_t patch_count) {
+    if (grid_h == 0 || grid_w == 0 || (grid_h % 2) != 0 || (grid_w % 2) != 0 ||
+        static_cast<size_t>(grid_h) * static_cast<size_t>(grid_w) != patch_count ||
+        !patch_y || !patch_x) {
+        return false;
+    }
+    size_t idx = 0;
+    for (uint32_t by = 0; by < grid_h; by += 2) {
+        for (uint32_t bx = 0; bx < grid_w; bx += 2) {
+            for (uint32_t dy = 0; dy < 2; ++dy) {
+                for (uint32_t dx = 0; dx < 2; ++dx) {
+                    patch_y[idx] = static_cast<int32_t>(by + dy);
+                    patch_x[idx] = static_cast<int32_t>(bx + dx);
+                    ++idx;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+namespace {
+
+template <typename T, auto Release>
+using CfOwned = std::unique_ptr<std::remove_pointer_t<T>, decltype(Release)>;
+
+void require(bool cond, const std::string& msg) {
+    if (!cond) {
+        throw std::runtime_error(msg);
+    }
+}
+
+std::vector<uint8_t> encode_cg_image(
+    int width, int height, const std::vector<uint8_t>& rgb, const char* uti, int orientation = 1) {
+    std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i) {
+        rgba[4 * i] = rgb[3 * i];
+        rgba[4 * i + 1] = rgb[3 * i + 1];
+        rgba[4 * i + 2] = rgb[3 * i + 2];
+        rgba[4 * i + 3] = 255;
+    }
+    CfOwned<CGColorSpaceRef, CGColorSpaceRelease> cs(
+        CGColorSpaceCreateWithName(kCGColorSpaceSRGB), CGColorSpaceRelease);
+    CfOwned<CGContextRef, CGContextRelease> ctx(
+        CGBitmapContextCreate(rgba.data(), width, height, 8, width * 4, cs.get(),
+                              kCGBitmapByteOrder32Big |
+                                  static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast)),
+        CGContextRelease);
+    require(ctx != nullptr, "Failed to create CGBitmapContext");
+    CfOwned<CGImageRef, CGImageRelease> img(CGBitmapContextCreateImage(ctx.get()), CGImageRelease);
+    require(img != nullptr, "Failed to create CGImage");
+
+    CfOwned<CFMutableDataRef, CFRelease> data(CFDataCreateMutable(nullptr, 0), CFRelease);
+    CfOwned<CFStringRef, CFRelease> type(
+        CFStringCreateWithCString(nullptr, uti, kCFStringEncodingUTF8), CFRelease);
+    CfOwned<CGImageDestinationRef, CFRelease> dest(
+        CGImageDestinationCreateWithData(data.get(), type.get(), 1, nullptr), CFRelease);
+    if (!dest) {
+        return {};
+    }
+    CfOwned<CFMutableDictionaryRef, CFRelease> props(
+        CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
+                                  &kCFTypeDictionaryValueCallBacks),
+        CFRelease);
+    const float quality = 1.0f;
+    CfOwned<CFNumberRef, CFRelease> qnum(
+        CFNumberCreate(nullptr, kCFNumberFloat32Type, &quality), CFRelease);
+    CFDictionarySetValue(props.get(), kCGImageDestinationLossyCompressionQuality, qnum.get());
+    if (orientation != 1) {
+        CfOwned<CFNumberRef, CFRelease> onum(
+            CFNumberCreate(nullptr, kCFNumberIntType, &orientation), CFRelease);
+        CFDictionarySetValue(props.get(), kCGImagePropertyOrientation, onum.get());
+    }
+    CGImageDestinationAddImage(dest.get(), img.get(), props.get());
+    if (!CGImageDestinationFinalize(dest.get())) {
+        return {};
+    }
+    const auto* ptr = CFDataGetBytePtr(data.get());
+    const auto len = static_cast<size_t>(CFDataGetLength(data.get()));
+    return std::vector<uint8_t>(ptr, ptr + len);
+}
+
+void test_memory_decode_and_exif() {
+    // 1. Valid PNG, JPEG, and WebP in-memory decoding.
+    const int w = 4;
+    const int h = 4;
+    std::vector<uint8_t> solid(w * h * 3);
+    for (int i = 0; i < w * h; ++i) {
+        solid[3 * i] = 200;
+        solid[3 * i + 1] = 80;
+        solid[3 * i + 2] = 40;
+    }
+
+    auto png = encode_cg_image(w, h, solid, "public.png");
+    require(!png.empty(), "Failed to synthesize PNG");
+    auto jpeg = encode_cg_image(w, h, solid, "public.jpeg");
+    require(!jpeg.empty(), "Failed to synthesize JPEG");
+    // Minimal valid 1x1 lossless VP8L WebP (green pixel 0,255,0).
+    const std::vector<uint8_t> webp = {
+        'R',  'I',  'F',  'F',  0x24, 0x00, 0x00, 0x00, 'W',  'E',  'B',  'P',
+        'V',  'P',  '8',  'L',  0x17, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00,
+        0x00, 0x07, 0x10, 0xfe, 0x8f, 0xfe, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    char err[256]{};
+    VfRgbView view{};
+    {
+        auto* img = vf_vision_read_rgb_bytes(png.data(), png.size(), 0, &view, err, sizeof(err));
+        require(img != nullptr, std::string("PNG decode failed: ") + err);
+        require(view.width == 4 && view.height == 4 && view.len == 4 * 4 * 3, "PNG dims mismatch");
+        require(view.pixels[0] == 200 && view.pixels[1] == 80 && view.pixels[2] == 40,
+                "PNG pixel mismatch");
+        vf_vision_free_rgb(img);
+    }
+    {
+        auto* img = vf_vision_read_rgb_bytes(jpeg.data(), jpeg.size(), 0, &view, err, sizeof(err));
+        require(img != nullptr, std::string("JPEG decode failed: ") + err);
+        require(view.width == 4 && view.height == 4 && view.len == 4 * 4 * 3, "JPEG dims mismatch");
+        vf_vision_free_rgb(img);
+    }
+    {
+        auto* img = vf_vision_read_rgb_bytes(webp.data(), webp.size(), 0, &view, err, sizeof(err));
+        require(img != nullptr, std::string("WebP decode failed: ") + err);
+        require(view.width == 1 && view.height == 1 && view.len == 3, "WebP dims mismatch");
+        vf_vision_free_rgb(img);
+    }
+
+    // 2. Magic-byte whitelist rejection (GIF, BMP, TIFF, random).
+    const std::vector<std::vector<uint8_t>> rejected = {
+        {'G', 'I', 'F', '8', '9', 'a', 1, 0, 1, 0, 0, 0, 0},
+        {'B', 'M', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {'I', 'I', '*', 0, 8, 0, 0, 0},
+        {0x00, 0x01, 0x02, 0x03, 0x04, 0x05},
+    };
+    for (const auto& bad : rejected) {
+        err[0] = '\0';
+        auto* img = vf_vision_read_rgb_bytes(bad.data(), bad.size(), 0, &view, err, sizeof(err));
+        require(img == nullptr, "Expected non-whitelisted format to be rejected");
+    }
+
+    // 3. Header-first decompression bomb guard (16x16 = 256 pixels > limit 100).
+    std::vector<uint8_t> big(16 * 16 * 3, 128);
+    auto big_png = encode_cg_image(16, 16, big, "public.png");
+    require(!big_png.empty(), "Failed to synthesize 16x16 PNG");
+    err[0] = '\0';
+    auto* bomb = vf_vision_read_rgb_bytes(big_png.data(), big_png.size(), 100, &view, err, sizeof(err));
+    require(bomb == nullptr, "Expected max_pixels bomb guard to reject 16x16 under limit=100");
+
+    // 3b. Truncated PNG rejected by CGImageSourceGetStatusAtIndex != kCGImageStatusComplete.
+    {
+        std::vector<uint8_t> truncated(png.begin(), png.begin() + png.size() / 2);
+        err[0] = '\0';
+        auto* trunc_img =
+            vf_vision_read_rgb_bytes(truncated.data(), truncated.size(), 0, &view, err, sizeof(err));
+        require(trunc_img == nullptr, "Expected truncated PNG to be rejected");
+    }
+
+    // 4. Deterministic EXIF Orientation (1..8) on an asymmetric 2x3 PNG.
+    const int ow = 2;
+    const int oh = 3;
+    const std::vector<uint8_t> asym = {
+        10,  20,  30,   40,  50,  60,  // row 0: (0,0), (1,0)
+        70,  80,  90,   100, 110, 120, // row 1: (0,1), (1,1)
+        130, 140, 150,  160, 170, 180, // row 2: (0,2), (1,2)
+    };
+    for (int ori = 1; ori <= 8; ++ori) {
+        auto oriented_png = encode_cg_image(ow, oh, asym, "public.png", ori);
+        require(!oriented_png.empty(), "Failed to synthesize oriented PNG");
+        auto* img = vf_vision_read_rgb_bytes(
+            oriented_png.data(), oriented_png.size(), 0, &view, err, sizeof(err));
+        require(img != nullptr, std::string("Oriented PNG decode failed: ") + err);
+        const int exp_w = ori >= 5 ? oh : ow;
+        const int exp_h = ori >= 5 ? ow : oh;
+        require(static_cast<int>(view.width) == exp_w && static_cast<int>(view.height) == exp_h,
+                "EXIF orientation output dimensions mismatch for ori=" + std::to_string(ori));
+        for (int y = 0; y < oh; ++y) {
+            for (int x = 0; x < ow; ++x) {
+                int dx = x;
+                int dy = y;
+                switch (ori) {
+                    case 2: dx = ow - 1 - x; dy = y; break;
+                    case 3: dx = ow - 1 - x; dy = oh - 1 - y; break;
+                    case 4: dx = x; dy = oh - 1 - y; break;
+                    case 5: dx = y; dy = x; break;
+                    case 6: dx = oh - 1 - y; dy = x; break;
+                    case 7: dx = oh - 1 - y; dy = ow - 1 - x; break;
+                    case 8: dx = y; dy = ow - 1 - x; break;
+                    default: break;
+                }
+                const size_t src_off = static_cast<size_t>(3) * (y * ow + x);
+                const size_t dst_off = static_cast<size_t>(3) * (dy * exp_w + dx);
+                require(view.pixels[dst_off] == asym[src_off] &&
+                            view.pixels[dst_off + 1] == asym[src_off + 1] &&
+                            view.pixels[dst_off + 2] == asym[src_off + 2],
+                        "EXIF orientation pixel mismatch for ori=" + std::to_string(ori));
+            }
+        }
+        vf_vision_free_rgb(img);
+    }
+    std::printf("{\"case\":\"memory_decode_and_exif\",\"webp\":%s,\"pass\":true}\n",
+                webp.empty() ? "false" : "true");
+}
+
+mx::array synth_bf16(const mx::Shape& shape, float scale, uint32_t seed) {
+    size_t count = 1;
+    for (int d : shape) {
+        count *= static_cast<size_t>(d);
+    }
+    std::vector<float> vals(count);
+    uint32_t s = seed;
+    for (size_t i = 0; i < count; ++i) {
+        s = s * 1664525u + 1013904223u;
+        const float u = static_cast<float>((s >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+        vals[i] = u * scale;
+    }
+    auto arr = mx::astype(mx::array(vals.data(), shape, mx::float32), mx::bfloat16);
+    mx::eval(arr);
+    return arr;
+}
+
+uint64_t write_synthetic_qwen_shards(
+    const std::filesystem::path& dir, const std::string& prefix, int out_hidden,
+    std::string& shard1, std::string& shard2) {
+    constexpr int hidden = 1152;
+    constexpr int inter = 4304;
+    constexpr int merged = hidden * 4;
+    std::unordered_map<std::string, mx::array> s1;
+    std::unordered_map<std::string, mx::array> s2;
+    uint64_t expected_bytes = 0;
+    uint32_t seed = 1001u + static_cast<uint32_t>(out_hidden);
+
+    auto add = [&](std::unordered_map<std::string, mx::array>& dst, const std::string& name,
+                   const mx::Shape& shape, float scale) {
+        auto t = synth_bf16(shape, scale, seed++);
+        expected_bytes += static_cast<uint64_t>(t.nbytes());
+        dst.emplace(prefix + name, std::move(t));
+    };
+
+    add(s1, "patch_embed.proj.weight", {hidden, 2, 16, 16, 3}, 0.02f);
+    add(s1, "patch_embed.proj.bias", {hidden}, 0.01f);
+    add(s1, "pos_embed.weight", {48 * 48, hidden}, 0.02f);
+    for (int i = 0; i < 27; ++i) {
+        auto& dst = (i < 14) ? s1 : s2;
+        const std::string p = "blocks." + std::to_string(i);
+        add(dst, p + ".norm1.weight", {hidden}, 1.0f);
+        add(dst, p + ".norm1.bias", {hidden}, 0.01f);
+        add(dst, p + ".norm2.weight", {hidden}, 1.0f);
+        add(dst, p + ".norm2.bias", {hidden}, 0.01f);
+        add(dst, p + ".attn.qkv.weight", {hidden * 3, hidden}, 0.015f);
+        add(dst, p + ".attn.qkv.bias", {hidden * 3}, 0.01f);
+        add(dst, p + ".attn.proj.weight", {hidden, hidden}, 0.015f);
+        add(dst, p + ".attn.proj.bias", {hidden}, 0.01f);
+        add(dst, p + ".mlp.linear_fc1.weight", {inter, hidden}, 0.015f);
+        add(dst, p + ".mlp.linear_fc1.bias", {inter}, 0.01f);
+        add(dst, p + ".mlp.linear_fc2.weight", {hidden, inter}, 0.015f);
+        add(dst, p + ".mlp.linear_fc2.bias", {hidden}, 0.01f);
+    }
+    add(s2, "merger.norm.weight", {hidden}, 1.0f);
+    add(s2, "merger.norm.bias", {hidden}, 0.01f);
+    add(s2, "merger.linear_fc1.weight", {merged, merged}, 0.01f);
+    add(s2, "merger.linear_fc1.bias", {merged}, 0.01f);
+    add(s2, "merger.linear_fc2.weight", {out_hidden, merged}, 0.01f);
+    add(s2, "merger.linear_fc2.bias", {out_hidden}, 0.01f);
+
+    shard1 = (dir / ("qwen_vis_" + std::to_string(out_hidden) + "_1.safetensors")).string();
+    shard2 = (dir / ("qwen_vis_" + std::to_string(out_hidden) + "_2.safetensors")).string();
+    mx::save_safetensors(shard1, s1, {{"format", "mlx"}});
+    mx::save_safetensors(shard2, s2, {{"format", "mlx"}});
+    return expected_bytes;
+}
+
+// Pre-refactor pure-2D QwenViT reference forward (2D addmm, [1, 16, rows, 80] SDPA, 2D RoPE/merger).
+std::vector<float> run_qwen_vision_2d_ref(
+    const std::string& shard1, const std::string& shard2, const std::string& prefix,
+    const std::vector<float>& pixels, const std::vector<int32_t>& py, const std::vector<int32_t>& px,
+    int gh, int gw) {
+    constexpr int hidden = 1152;
+    constexpr int heads = 16;
+    constexpr int head_dim = hidden / heads;
+    constexpr int attn_dim = 80;
+    constexpr int pos_grid = 48;
+    constexpr int merged = hidden * 4;
+
+    std::unordered_map<std::string, mx::array> w;
+    for (const auto& path : {shard1, shard2}) {
+        auto [tensors, meta] = mx::load_safetensors(path);
+        for (auto& [k, v] : tensors) {
+            if (k.starts_with(prefix)) {
+                w.emplace(k.substr(prefix.size()), std::move(v));
+            }
+        }
+    }
+    auto lin = [&](const mx::array& x, const std::string& name) {
+        return mx::addmm(w.at(name + ".bias"), x, mx::transpose(w.at(name + ".weight")));
+    };
+    auto ln = [&](const mx::array& x, const std::string& name) {
+        return mx::fast::layer_norm(x, w.at(name + ".weight"), w.at(name + ".bias"), 1e-6f);
+    };
+    auto rot_half = [](const mx::array& x) {
+        auto h = mx::split(x, 2, -1);
+        return mx::concatenate({-h[1], h[0]}, -1);
+    };
+    auto gelu_tanh_ref = [](const mx::array& x) {
+        auto s = [&](float v) { return mx::array(v, x.dtype()); };
+        auto t = mx::clip(x, s(-10), s(10));
+        auto u = s(1) + mx::tanh(s(0.7978845608028654f) * (t + s(0.044715f) * mx::power(t, s(3))));
+        auto v = mx::stop_gradient(u);
+        return s(0.5f) * x * v + s(0.5f) * t * (u - v);
+    };
+    auto gelu_ref = [](const mx::array& x) {
+        auto s = [&](float v) { return mx::array(v, x.dtype()); };
+        return x * (s(1) + mx::erf(x / s(1.4142135623730951f))) / s(2);
+    };
+
+    const int rows = gh * gw;
+    const mx::array ay(py.data(), {rows}, mx::int32);
+    const mx::array ax(px.data(), {rows}, mx::int32);
+    const auto h_idx = mx::take(mx::linspace(0.0f, pos_grid - 1.0f, gh), ay, 0);
+    const auto w_idx = mx::take(mx::linspace(0.0f, pos_grid - 1.0f, gw), ax, 0);
+    const auto lo_h = mx::astype(h_idx, mx::int32);
+    const auto lo_w = mx::astype(w_idx, mx::int32);
+    const auto hi_h = mx::minimum(lo_h + 1, mx::array(pos_grid - 1));
+    const auto hi_w = mx::minimum(lo_w + 1, mx::array(pos_grid - 1));
+    const auto dh = h_idx - mx::astype(lo_h, mx::float32);
+    const auto dw = w_idx - mx::astype(lo_w, mx::float32);
+    const auto& table = w.at("pos_embed.weight");
+    auto interp = [&](const mx::array& r, const mx::array& c, const mx::array& coeff) {
+        return mx::take(table, r * pos_grid + c, 0) *
+               mx::expand_dims(mx::astype(coeff, table.dtype()), -1);
+    };
+    const auto learned = interp(lo_h, lo_w, (1 - dh) * (1 - dw)) +
+                         interp(lo_h, hi_w, (1 - dh) * dw) +
+                         interp(hi_h, lo_w, dh * (1 - dw)) +
+                         interp(hi_h, hi_w, dh * dw);
+
+    const auto& pw = w.at("patch_embed.proj.weight");
+    const auto input = mx::astype(mx::array(pixels.data(), {rows, 2, 16, 16, 3}, mx::float32), pw.dtype());
+    auto x = mx::reshape(mx::conv3d(input, pw, {2, 16, 16}) + w.at("patch_embed.proj.bias"),
+                         {-1, hidden}) + learned;
+
+    const auto inv_freq = 1.0f / mx::power(
+        mx::array(10000.0f), mx::arange(0, head_dim / 2, 2, mx::float32) / (head_dim / 2));
+    const auto phase = mx::concatenate({mx::outer(ay, inv_freq), mx::outer(ax, inv_freq)}, -1);
+    const auto rotary = mx::reshape(mx::concatenate({phase, phase}, -1), {1, 1, -1, head_dim});
+    const auto cosine = mx::cos(rotary);
+    const auto sine = mx::sin(rotary);
+    for (int i = 0; i < 27; ++i) {
+        const std::string p = "blocks." + std::to_string(i);
+        const auto qkv_states = mx::transpose(
+            mx::reshape(lin(ln(x, p + ".norm1"), p + ".attn.qkv"), {rows, 3, heads, head_dim}),
+            {1, 2, 0, 3});
+        auto parts = mx::split(qkv_states, 3, 0);
+        for (int k = 0; k < 2; ++k) {
+            parts[k] = mx::astype(parts[k] * cosine + rot_half(parts[k]) * sine, parts[k].dtype());
+        }
+        for (auto& st : parts) {
+            st = mx::pad(st, {-1}, {0}, {attn_dim - head_dim});
+        }
+        auto attn = mx::fast::scaled_dot_product_attention(
+            parts[0], parts[1], parts[2], 1.0f / std::sqrt(float(head_dim)));
+        attn = mx::slice(attn, {0, 0, 0, 0}, {1, heads, rows, head_dim});
+        attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {rows, hidden});
+        auto res = x + lin(attn, p + ".attn.proj");
+        x = res + lin(gelu_tanh_ref(lin(ln(res, p + ".norm2"), p + ".mlp.linear_fc1")),
+                      p + ".mlp.linear_fc2");
+    }
+    auto out = lin(gelu_ref(lin(mx::reshape(ln(x, "merger.norm"), {-1, merged}), "merger.linear_fc1")),
+                   "merger.linear_fc2");
+    auto out_f32 = mx::contiguous(mx::astype(out, mx::float32));
+    mx::eval(out_f32);
+    return std::vector<float>(out_f32.data<float>(), out_f32.data<float>() + out_f32.size());
+}
+
+void test_generalized_qwen_vision_and_grid_t_parity(const std::filesystem::path& work) {
+    char err[512]{};
+
+    // Case A: vision_tower. prefix + custom out_hidden_size=4608 (Ling-3.2-air width) across 2 shards.
+    std::string s1_4608, s2_4608;
+    const uint64_t expected_bytes_4608 =
+        write_synthetic_qwen_shards(work, "vision_tower.", 4608, s1_4608, s2_4608);
+    {
+        const char* shards[2] = {s1_4608.c_str(), s2_4608.c_str()};
+        VfVision* vision = vf_vision_load_shards(shards, 2, "vision_tower.", 4608, err, sizeof(err));
+        require(vision != nullptr, std::string("Load vision_tower. 4608 failed: ") + err);
+        const uint64_t reported_bytes = vf_vision_weight_bytes(vision);
+        require(reported_bytes == expected_bytes_4608,
+                "vf_vision_weight_bytes mismatch: got " + std::to_string(reported_bytes) +
+                    " expected " + std::to_string(expected_bytes_4608));
+
+        // Grid T=2 vs independent T=1 bit-exact 0-ULP parity on grid_h=4, grid_w=4.
+        constexpr uint32_t gh = 4;
+        constexpr uint32_t gw = 4;
+        constexpr uint32_t pe = 16;
+        constexpr size_t frame_patches = gh * gw;
+        constexpr size_t patch_elems = 2 * pe * pe * 3;
+        std::vector<int32_t> py1(frame_patches), px1(frame_patches);
+        require(vf_vision_patch_coordinates(gh, gw, py1.data(), px1.data(), frame_patches),
+                "patch coordinates failed");
+
+        std::vector<float> frame0(frame_patches * patch_elems);
+        std::vector<float> frame1(frame_patches * patch_elems);
+        for (size_t i = 0; i < frame0.size(); ++i) {
+            frame0[i] = std::sin(static_cast<float>(i) * 0.013f);
+            frame1[i] = std::cos(static_cast<float>(i) * 0.019f + 0.7f);
+        }
+
+        auto run_one = [&](const std::vector<float>& buf) {
+            VfImageEmbedding* emb = vf_vision_encode_coords_thw(
+                vision, buf.data(), buf.size(), py1.data(), px1.data(), frame_patches,
+                1, gh, gw, pe, err, sizeof(err));
+            require(emb != nullptr, std::string("grid_t=1 encode failed: ") + err);
+            std::vector<float> out((gh / 2) * (gw / 2) * 4608);
+            require(vf_vision_embedding_copy(emb, out.data(), out.size(), err, sizeof(err)),
+                    std::string("copy failed: ") + err);
+            vf_vision_embedding_free(emb);
+            return out;
+        };
+
+        const auto out0 = run_one(frame0);
+        const auto out1 = run_one(frame1);
+        for (float v : out0) {
+            require(std::isfinite(v), "Non-finite output in frame0");
+        }
+
+        // Strict 0-ULP baseline check against the pre-refactor pure-2D forward on grid_t=1.
+        const auto ref0 = run_qwen_vision_2d_ref(s1_4608, s2_4608, "vision_tower.", frame0, py1, px1, gh, gw);
+        require(ref0.size() == out0.size() &&
+                    std::memcmp(ref0.data(), out0.data(), out0.size() * sizeof(float)) == 0,
+                "grid_t=1 output diverged from pre-refactor pure-2D baseline");
+
+        std::vector<float> both_frames;
+        both_frames.reserve(frame0.size() + frame1.size());
+        both_frames.insert(both_frames.end(), frame0.begin(), frame0.end());
+        both_frames.insert(both_frames.end(), frame1.begin(), frame1.end());
+        std::vector<int32_t> py2;
+        std::vector<int32_t> px2;
+        py2.insert(py2.end(), py1.begin(), py1.end());
+        py2.insert(py2.end(), py1.begin(), py1.end());
+        px2.insert(px2.end(), px1.begin(), px1.end());
+        px2.insert(px2.end(), px1.begin(), px1.end());
+
+        VfImageEmbedding* emb2 = vf_vision_encode_coords_thw(
+            vision, both_frames.data(), both_frames.size(), py2.data(), px2.data(),
+            frame_patches * 2, 2, gh, gw, pe, err, sizeof(err));
+        require(emb2 != nullptr, std::string("grid_t=2 encode failed: ") + err);
+        std::vector<float> out2(out0.size() + out1.size());
+        require(vf_vision_embedding_copy(emb2, out2.data(), out2.size(), err, sizeof(err)),
+                std::string("copy grid_t=2 failed: ") + err);
+        vf_vision_embedding_free(emb2);
+
+        const bool half0_exact = std::memcmp(out2.data(), out0.data(), out0.size() * sizeof(float)) == 0;
+        const bool half1_exact =
+            std::memcmp(out2.data() + out0.size(), out1.data(), out1.size() * sizeof(float)) == 0;
+        if (!half0_exact || !half1_exact) {
+            float m0 = 0.0f, m1 = 0.0f;
+            size_t d0 = 0, d1 = 0;
+            for (size_t i = 0; i < out0.size(); ++i) {
+                if (out2[i] != out0[i]) { ++d0; m0 = std::max(m0, std::fabs(out2[i] - out0[i])); }
+                if (out2[out0.size() + i] != out1[i]) { ++d1; m1 = std::max(m1, std::fabs(out2[out0.size() + i] - out1[i])); }
+            }
+            throw std::runtime_error("grid_t=2 diverged: d0=" + std::to_string(d0) + " m0=" + std::to_string(m0) + " d1=" + std::to_string(d1) + " m1=" + std::to_string(m1));
+        }
+        vf_vision_free(vision);
+    }
+    std::filesystem::remove(s1_4608);
+    std::filesystem::remove(s2_4608);
+
+    // Case B: model.visual. prefix with auto-detected prefix (nullptr) across 2 shards.
+    std::string s1_2048, s2_2048;
+    const uint64_t expected_bytes_2048 =
+        write_synthetic_qwen_shards(work, "model.visual.", 2048, s1_2048, s2_2048);
+    {
+        const char* shards[2] = {s1_2048.c_str(), s2_2048.c_str()};
+        VfVision* vision = vf_vision_load_shards(shards, 2, nullptr, 0, err, sizeof(err));
+        require(vision != nullptr, std::string("Auto-detect model.visual. failed: ") + err);
+        require(vf_vision_weight_bytes(vision) == expected_bytes_2048,
+                "model.visual. weight_bytes mismatch");
+        vf_vision_free(vision);
+    }
+    std::filesystem::remove(s1_2048);
+    std::filesystem::remove(s2_2048);
+
+    std::printf(
+        "{\"case\":\"generalized_qwen_vision\",\"width_4608\":true,\"model_visual\":true,"
+        "\"grid_t2_zero_ulp\":true,\"pass\":true}\n");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        std::fprintf(stderr, "usage: native_vision WORK_DIR\n");
+        return 2;
+    }
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        test_memory_decode_and_exif();
+        test_generalized_qwen_vision_and_grid_t_parity(std::filesystem::path(argv[1]));
+        std::printf("{\"status\":\"pass\"}\n");
+        return 0;
+    } catch (const std::exception& failure) {
+        std::fprintf(stderr, "%s\n", failure.what());
+        return 1;
+    }
+}

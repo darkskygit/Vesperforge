@@ -99,6 +99,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     "native_dflash2": [([], {})],
     "native_dflash2_fast": [([], {})],
     "native_flash_dflash2": [([], {})],
+    "native_vision": [(["{work}"], {})],
 }
 
 # Suites whose default mode reads an external checkpoint or fixture, with what it needs.

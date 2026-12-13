@@ -17,11 +17,26 @@ struct VfRgbView {
 };
 
 VfVision* vf_vision_load(const char* shard, uint32_t output_width, char* error, size_t error_capacity);
+VfVision* vf_vision_load_shards(
+    const char* const* shards,
+    size_t count,
+    const char* prefix,
+    uint32_t output_width,
+    char* error,
+    size_t error_capacity);
 VfVision* vf_glm_vision_load(const char* const* shards, size_t count, char* error, size_t capacity);
+uint64_t vf_vision_weight_bytes(const VfVision* vision);
 void vf_vision_free(VfVision* vision);
 
 // The view borrows pixels until the returned image is freed.
 VfRgbImage* vf_vision_read_rgb(const char* path, VfRgbView* view, char* error, size_t error_capacity);
+VfRgbImage* vf_vision_read_rgb_bytes(
+    const uint8_t* data,
+    size_t len,
+    uint32_t max_pixels,
+    VfRgbView* view,
+    char* error,
+    size_t error_capacity);
 void vf_vision_free_rgb(VfRgbImage* image);
 
 bool vf_vision_patch_coordinates(
@@ -47,6 +62,20 @@ VfImageEmbedding* vf_vision_encode_coords(
     const int32_t* patch_y,
     const int32_t* patch_x,
     size_t patch_count,
+    uint32_t grid_h,
+    uint32_t grid_w,
+    uint32_t patch_extent,
+    char* error,
+    size_t error_capacity);
+
+VfImageEmbedding* vf_vision_encode_coords_thw(
+    const VfVision* vision,
+    const float* pixels,
+    size_t pixel_count,
+    const int32_t* patch_y,
+    const int32_t* patch_x,
+    size_t patch_count,
+    uint32_t grid_t,
     uint32_t grid_h,
     uint32_t grid_w,
     uint32_t patch_extent,
