@@ -1768,6 +1768,46 @@ fn normalize_image_url_part(part: &Value) -> Result<Value> {
     Ok(obj)
 }
 
+fn normalize_video_part(part: &Value) -> Result<Value> {
+    let frames = part["frames"]
+        .as_array()
+        .or_else(|| part["video_url"]["frames"].as_array())
+        .or_else(|| part["input_video"]["frames"].as_array())
+        .ok_or_else(|| invalid("An input_video part requires a frames array"))?;
+    if frames.is_empty() {
+        return Err(invalid("Video frames array must not be empty"));
+    }
+    let mut obj = json!({"type": "input_video", "frames": frames});
+    let detail = if !part["detail"].is_null() {
+        &part["detail"]
+    } else if !part["video_url"]["detail"].is_null() {
+        &part["video_url"]["detail"]
+    } else {
+        &part["input_video"]["detail"]
+    };
+    if !detail.is_null() {
+        let detail = detail
+            .as_str()
+            .ok_or_else(|| invalid("Video detail level must be a string"))?;
+        obj["detail"] = json!(detail);
+    }
+    let fps = if !part["fps"].is_null() {
+        &part["fps"]
+    } else if !part["video_url"]["fps"].is_null() {
+        &part["video_url"]["fps"]
+    } else {
+        &part["input_video"]["fps"]
+    };
+    if !fps.is_null() {
+        let value = fps
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| invalid("Video fps must be a positive finite number"))?;
+        obj["fps"] = json!(value);
+    }
+    Ok(obj)
+}
+
 /// Map a Chat Completions request to the text request it runs.
 fn chat_request(app: &App, chat: Chat) -> Result<Create> {
     if chat.messages.is_empty() {
@@ -1840,6 +1880,10 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
                             Some("input_audio") => {
                                 return Err(invalid("Audio input is not supported by this checkpoint"));
                             }
+                            Some("input_video" | "video_url") => {
+                                all_text = false;
+                                normalized.push(normalize_video_part(part)?);
+                            }
                             _ => return Err(invalid("Unsupported tool message content part")),
                         }
                     }
@@ -1862,6 +1906,7 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
                         messages.push(json!({"type":"reasoning","content":[{"type":"reasoning_text","text":text}]}));
                     }
                 }
+                let allow_video = role == "user";
                 if let Some(parts) = msg["content"].as_array_mut() {
                     for part in parts {
                         match part["type"].as_str() {
@@ -1872,6 +1917,14 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
                             Some("input_text" | "input_image") => {}
                             Some("input_audio") => {
                                 return Err(invalid("Audio input is not supported by this checkpoint"));
+                            }
+                            Some("input_video" | "video_url") => {
+                                if !allow_video {
+                                    return Err(invalid(
+                                        "Video inputs are only allowed in user and tool messages",
+                                    ));
+                                }
+                                *part = normalize_video_part(part)?;
                             }
                             _ => return Err(invalid("Unsupported message content part")),
                         }

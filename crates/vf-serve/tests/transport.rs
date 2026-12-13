@@ -74,6 +74,10 @@ impl TextEngineBackend for Backend {
         }]
     }
 
+    fn input_modalities(&self, _: &str) -> Vec<&'static str> {
+        vec!["text", "image", "video"]
+    }
+
     fn supports_numeric_reasoning_effort(&self, _: &str) -> bool {
         self.0.numeric_effort.load(Ordering::Relaxed)
     }
@@ -1647,4 +1651,71 @@ async fn chat_rejects_input_audio_with_bad_request_across_roles() {
             "role={role}"
         );
     }
+}
+
+#[tokio::test]
+async fn chat_normalizes_input_video_and_models_exposes_video_modality() {
+    let h = Harness::start(true, 1000).await;
+    // 1. /v1/models exposes input_modalities including "video".
+    let models = h
+        .client
+        .get(format!("{}/v1/models", h.base))
+        .bearer_auth("fixture-token")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let fixture = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "fixture")
+        .expect("fixture model");
+    assert_eq!(fixture["input_modalities"], json!(["text", "image", "video"]));
+
+    // 2. /v1/chat/completions rejects video in system/developer/assistant and invalid fps/empty frames.
+    let frame = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    for role in ["system", "developer", "assistant"] {
+        let resp = h.post("/v1/chat/completions").json(&json!({
+            "model": "fixture",
+            "messages": [{"role": role, "content": [{"type": "input_video", "frames": [frame]}]}],
+        })).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "role={role}");
+    }
+    for bad in [
+        json!({"type": "input_video", "frames": []}),
+        json!({"type": "video_url", "video_url": {"frames": [frame], "fps": 0.0}}),
+        json!({"type": "input_video", "frames": [frame], "fps": -1.0}),
+        json!({"type": "input_video", "frames": [frame], "detail": 7}),
+    ] {
+        let resp = h.post("/v1/chat/completions").json(&json!({
+            "model": "fixture",
+            "messages": [{"role": "user", "content": [bad]}],
+        })).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 3. Valid video_url in user and tool messages normalizes to input_video with fps preserved.
+    let resp = h.post("/v1/chat/completions").json(&json!({
+        "model": "fixture",
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "watch"},
+                {"type": "video_url", "video_url": {"frames": [frame, frame], "detail": "low", "fps": 12.0}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": [
+                {"type": "input_video", "frames": [frame], "fps": 4.0}
+            ]}
+        ],
+    })).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let captured = h.mock.sampling_requests.lock().unwrap();
+    let (_, _, _, input) = captured.last().unwrap();
+    assert_eq!(input[0]["content"][1]["type"], "input_video");
+    assert_eq!(input[0]["content"][1]["detail"], "low");
+    assert_eq!(input[0]["content"][1]["fps"], 12.0);
+    assert_eq!(input[1]["output"][0]["type"], "input_video");
+    assert_eq!(input[1]["output"][0]["fps"], 4.0);
 }

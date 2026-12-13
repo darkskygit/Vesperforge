@@ -398,24 +398,36 @@ impl DecodedInputCache {
 
 const MAX_IMAGE_TOKENS_LOW: usize = 512;
 const MAX_IMAGE_TOKENS_DEFAULT: usize = 1_280;
+const MAX_VIDEO_FRAMES: usize = 32;
+const MAX_VIDEO_TOTAL_BASE64_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_VIDEO_FPS: f64 = 24.0;
+const MAX_VIDEO_TOKENS_PER_PAIR_LOW: usize = 128;
+const MAX_VIDEO_TOKENS_PER_PAIR_DEFAULT: usize = 256;
+const MAX_VIDEO_TOKENS_TOTAL: usize = 4_096;
 const MAX_REQUEST_VISUAL_TOKENS: usize = 16_384;
 
-/// Conservative transient GPU scratch estimate for encoding the largest single image on QwenViT.
+/// Conservative transient GPU scratch estimate for encoding the largest single image or video on QwenViT.
 fn transient_vit_scratch_bytes(media: &[MediaAttachment]) -> u64 {
-    let max_patches = media
+    media
         .iter()
-        .map(|m| (m.input.rows as u64).saturating_mul(4))
+        .map(|m| {
+            let grid_t = (m.input.grid_thw[0].max(1)) as u64;
+            let spatial =
+                (m.input.grid_thw[1] as u64).saturating_mul(m.input.grid_thw[2] as u64);
+            if spatial == 0 {
+                return 0;
+            }
+            // Block-diagonal attention per temporal slice: 16 heads * grid_t * spatial^2 * 4 bytes,
+            // plus MLP/projection activations: grid_t * spatial * 1152 * 16 bytes.
+            let attn = grid_t
+                .saturating_mul(spatial)
+                .saturating_mul(spatial)
+                .saturating_mul(16 * 4);
+            let act = grid_t.saturating_mul(spatial).saturating_mul(1152 * 16);
+            attn.saturating_add(act)
+        })
         .max()
-        .unwrap_or(0);
-    if max_patches == 0 {
-        return 0;
-    }
-    // Attention score/softmax scratch (16 heads * P^2 * 4 bytes) + MLP/projection activations.
-    let attn = max_patches
-        .saturating_mul(max_patches)
-        .saturating_mul(16 * 4);
-    let act = max_patches.saturating_mul(1152 * 16);
-    attn.saturating_add(act)
+        .unwrap_or(0)
 }
 
 pub struct NativeText {
@@ -1485,6 +1497,11 @@ fn text_parts(value: &Value) -> Result<String> {
                     "Audio input is not supported by this checkpoint",
                 ));
             }
+            Some("input_video" | "video_url") => {
+                return Err(crate::text_api::invalid(
+                    "This model does not support video inputs",
+                ));
+            }
             _ => {
                 return Err(unsupported(
                     "The input part is unavailable in the checkpoint adapter",
@@ -1499,7 +1516,7 @@ struct MediaCollector<'a> {
     vision_spec: Option<&'a VisionSpec>,
     decode_gate: &'a ImageDecodeGate,
     decoded_cache: &'a Mutex<DecodedInputCache>,
-    images: Vec<DecodedImageInput>,
+    images: Vec<Arc<DecodedImageInput>>,
     total_visual_tokens: usize,
 }
 
@@ -1596,8 +1613,143 @@ impl<'a> MediaCollector<'a> {
         self.total_visual_tokens = new_total;
         let idx = self.images.len();
         let rows = decoded.rows;
-        self.images.push(decoded);
+        self.images.push(Arc::new(decoded));
         Ok((idx, rows))
+    }
+
+    fn ingest_video_part(&mut self, part: &Value) -> Result<(usize, usize, Vec<String>)> {
+        let spec = self.vision_spec.ok_or_else(|| {
+            crate::text_api::invalid("This model does not support video inputs")
+        })?;
+        let frames = part["frames"]
+            .as_array()
+            .or_else(|| part["video_url"]["frames"].as_array())
+            .or_else(|| part["input_video"]["frames"].as_array())
+            .ok_or_else(|| crate::text_api::invalid("An input_video part requires a frames array"))?;
+        if frames.is_empty() {
+            return Err(crate::text_api::invalid("Video frames array must not be empty"));
+        }
+        if frames.len() > MAX_VIDEO_FRAMES {
+            return Err(crate::text_api::invalid(format!(
+                "Video exceeds maximum frame count ({} > {MAX_VIDEO_FRAMES})",
+                frames.len()
+            )));
+        }
+        let fps_val = if !part["fps"].is_null() {
+            &part["fps"]
+        } else if !part["video_url"]["fps"].is_null() {
+            &part["video_url"]["fps"]
+        } else {
+            &part["input_video"]["fps"]
+        };
+        let fps = if fps_val.is_null() {
+            DEFAULT_VIDEO_FPS
+        } else {
+            fps_val
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| {
+                    crate::text_api::invalid("Video fps must be a positive finite number")
+                })?
+        };
+        let mut urls = Vec::with_capacity(frames.len());
+        let mut total_url_bytes = 0usize;
+        for frame in frames {
+            let url = frame
+                .as_str()
+                .ok_or_else(|| crate::text_api::invalid("Each video frame must be a data: URL string"))?;
+            if url.starts_with("http://") || url.starts_with("https://") {
+                return Err(crate::text_api::invalid(
+                    "Remote video frame URLs are not supported, use inline data: URLs",
+                ));
+            }
+            if !url.starts_with("data:") {
+                return Err(crate::text_api::invalid(
+                    "Only inline data: URLs are supported for video frames",
+                ));
+            }
+            total_url_bytes = total_url_bytes.saturating_add(url.len());
+            if total_url_bytes > MAX_VIDEO_TOTAL_BASE64_BYTES {
+                return Err(crate::text_api::invalid(format!(
+                    "Video payload exceeds maximum total size of {MAX_VIDEO_TOTAL_BASE64_BYTES} bytes"
+                )));
+            }
+            urls.push(url);
+        }
+        let detail_val = if !part["detail"].is_null() {
+            &part["detail"]
+        } else if !part["video_url"]["detail"].is_null() {
+            &part["video_url"]["detail"]
+        } else {
+            &part["input_video"]["detail"]
+        };
+        let max_tokens_per_pair = if detail_val.is_null() {
+            MAX_VIDEO_TOKENS_PER_PAIR_DEFAULT
+        } else {
+            match detail_val.as_str() {
+                Some("low") => MAX_VIDEO_TOKENS_PER_PAIR_LOW,
+                Some("auto" | "high") => MAX_VIDEO_TOKENS_PER_PAIR_DEFAULT,
+                Some(other) => {
+                    return Err(crate::text_api::invalid(format!(
+                        "Unsupported video detail level: {other}"
+                    )));
+                }
+                None => {
+                    return Err(crate::text_api::invalid(
+                        "Video detail level must be a string (low, auto, or high)",
+                    ));
+                }
+            }
+        };
+
+        let mut url_hasher = Sha256::new();
+        url_hasher.update(b"video-urls-v1");
+        url_hasher.update(&(urls.len() as u64).to_le_bytes());
+        for url in &urls {
+            url_hasher.update(&(url.len() as u64).to_le_bytes());
+            url_hasher.update(url.as_bytes());
+        }
+        let url_digest: [u8; 32] = url_hasher.finalize().into();
+        let cache_key = (url_digest, max_tokens_per_pair);
+
+        let decoded = if let Some(cached) = self.decoded_cache.lock().unwrap().get(&cache_key) {
+            cached
+        } else {
+            let _permit = self.decode_gate.acquire(total_url_bytes);
+            let prepared = spec
+                .prepare_video_frames_stream(
+                    urls.len(),
+                    urls.iter().map(|url| decode_data_url(url)),
+                    DEFAULT_MAX_IMAGE_PIXELS,
+                    max_tokens_per_pair,
+                    MAX_VIDEO_TOKENS_TOTAL,
+                )
+                .map_err(crate::text_api::invalid)?;
+            self.decoded_cache
+                .lock()
+                .unwrap()
+                .insert(cache_key, prepared.clone());
+            prepared
+        };
+
+        if decoded.rows > MAX_VIDEO_TOKENS_TOTAL {
+            return Err(crate::text_api::invalid(format!(
+                "Video exceeds per-video visual token limit ({} > {MAX_VIDEO_TOKENS_TOTAL})",
+                decoded.rows
+            )));
+        }
+        let new_total = self.total_visual_tokens.saturating_add(decoded.rows);
+        if new_total > MAX_REQUEST_VISUAL_TOKENS {
+            return Err(crate::text_api::invalid(format!(
+                "Request exceeds total visual token limit ({new_total} > {MAX_REQUEST_VISUAL_TOKENS})"
+            )));
+        }
+        self.total_visual_tokens = new_total;
+        let idx = self.images.len();
+        let pair_rows = decoded.rows / decoded.grid_thw[0].max(1);
+        let timestamps = vesperforge::dialect::video_pair_timestamps(urls.len(), fps);
+        self.images.push(Arc::new(decoded));
+        Ok((idx, pair_rows, timestamps))
     }
 
     fn parse_content_parts(&mut self, value: &Value, allow_images: bool) -> Result<Option<Vec<ContentPart>>> {
@@ -1631,6 +1783,16 @@ impl<'a> MediaCollector<'a> {
                     return Err(crate::text_api::invalid(
                         "Audio input is not supported by this checkpoint",
                     ));
+                }
+                Some("input_video" | "video_url") => {
+                    if !allow_images {
+                        return Err(crate::text_api::invalid(
+                            "Video inputs are only allowed in user and tool messages",
+                        ));
+                    }
+                    has_images = true;
+                    let (index, pair_rows, timestamps) = self.ingest_video_part(part)?;
+                    out.push(ContentPart::Video { index, pair_rows, timestamps });
                 }
                 _ => {
                     return Err(unsupported(
@@ -1975,7 +2137,7 @@ impl TextEngineBackend for NativeText {
 
     fn input_modalities(&self, _: &str) -> Vec<&'static str> {
         if self.active_vision_spec().is_some() {
-            vec!["text", "image"]
+            vec!["text", "image", "video"]
         } else {
             vec!["text"]
         }
@@ -2256,8 +2418,10 @@ impl NativeText {
                     .media
                     .into_iter()
                     .map(|placement| MediaAttachment {
-                        input: collector.images[placement.image_index].clone(),
+                        input: Arc::clone(&collector.images[placement.image_index]),
                         offset: placement.offset,
+                        first_row: placement.first_row,
+                        rows: placement.rows,
                     })
                     .collect();
                 (plan.ids, plan.starts_in_reasoning, plan.reasoning_prefix, attachments)
@@ -2313,11 +2477,21 @@ impl NativeText {
                     n_vid_pad += 1;
                 }
             }
-            let expected_pads: usize = media.iter().map(|m| m.input.rows).sum();
-            if n_start != media.len()
-                || n_end != media.len()
-                || n_img_pad != expected_pads
-                || n_vid_pad != 0
+            let expected_img_pads: usize = media
+                .iter()
+                .filter(|m| !m.input.is_video)
+                .map(|m| m.rows)
+                .sum();
+            let expected_vid_pads: usize = media
+                .iter()
+                .filter(|m| m.input.is_video)
+                .map(|m| m.rows)
+                .sum();
+            let total_visual_blocks = media.len();
+            if n_start != total_visual_blocks
+                || n_end != total_visual_blocks
+                || n_img_pad != expected_img_pads
+                || n_vid_pad != expected_vid_pads
             {
                 return Err(crate::text_api::invalid(
                     "Multimodal prompt contains unexpected vision control tokens",
@@ -6976,5 +7150,140 @@ mod multimodal_tests {
             assert_eq!(err.code, "invalid_request");
             assert_eq!(err.message, "Audio input is not supported by this checkpoint");
         }
+    }
+
+    #[test]
+    fn video_frame_guardrails_cache_dedup_and_block_diagonal_scratch() {
+        let spec = make_qwen_vision_spec("video-guardrails");
+        let gate = ImageDecodeGate::new(2, 16 * 1024 * 1024);
+        let cache = Mutex::new(DecodedInputCache::new(8));
+        // Minimal valid 1x1 red PNG and 2x1 PNG (mismatched dimensions).
+        let png_1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let png_2x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DAwMDAwAABAAH/aW7RAAAAAElFTkSuQmCC";
+
+        // 1. Model without VisionSpec returns 400 invalid_request.
+        {
+            let mut collector = MediaCollector::new(None, &gate, &cache);
+            let mut out = Vec::new();
+            let err = append_history_items_with_media(
+                &json!([{"role":"user","content":[{"type":"input_video","frames":[png_1x1, png_1x1]}]}]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap_err();
+            assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // 2. System, developer, and assistant video inputs return 400 invalid_request.
+        for role in ["system", "developer", "assistant"] {
+            let mut collector = MediaCollector::new(Some(&spec), &gate, &cache);
+            let mut out = Vec::new();
+            let err = append_history_items_with_media(
+                &json!([{"role":role,"content":[{"type":"input_video","frames":[png_1x1]}]}]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap_err();
+            assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // 3. Empty frames, > 32 frames, remote URLs, invalid detail/fps, and mismatched frame dims return 400.
+        let too_many: Vec<&str> = vec![png_1x1; MAX_VIDEO_FRAMES + 1];
+        for bad_part in [
+            json!({"type":"input_video","frames":[]}),
+            json!({"type":"input_video","frames":too_many}),
+            json!({"type":"input_video","frames":["https://example.com/frame.png"]}),
+            json!({"type":"input_video","frames":[png_1x1],"detail":42}),
+            json!({"type":"input_video","frames":[png_1x1],"fps":0.0}),
+            json!({"type":"input_video","frames":[png_1x1],"fps":-5.0}),
+            json!({"type":"input_video","frames":[png_1x1],"fps":"fast"}),
+            json!({"type":"input_video","frames":[png_1x1, png_2x1]}),
+        ] {
+            let mut collector = MediaCollector::new(Some(&spec), &gate, &cache);
+            let mut out = Vec::new();
+            let err = append_history_items_with_media(
+                &json!([{"role":"user","content":[bad_part]}]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap_err();
+            assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // 4. Valid odd (3 frames -> grid_t=2, default fps=24) video in user + tool with timestamps.
+        {
+            let mut collector = MediaCollector::new(Some(&spec), &gate, &cache);
+            let mut out = Vec::new();
+            append_history_items_with_media(
+                &json!([
+                    {"role":"user","content":[{"type":"input_text","text":"watch"},{"type":"input_video","frames":[png_1x1, png_1x1, png_1x1],"detail":"low"}]},
+                    {"type":"function_call","call_id":"call_v","name":"clip","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"call_v","output":[{"type":"input_video","frames":[png_1x1, png_1x1, png_1x1],"detail":"low","fps":2.0}]}
+                ]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap();
+            assert_eq!(collector.images.len(), 2);
+            assert!(collector.images[0].is_video);
+            assert_eq!(collector.images[0].grid_thw[0], 2);
+            assert_eq!(collector.images[0].sha256, collector.images[1].sha256);
+            match &out[0] {
+                HistoryItem::UserParts(parts) => match &parts[1] {
+                    ContentPart::Video { timestamps, .. } => {
+                        assert_eq!(timestamps, &["<0.0 seconds>", "<0.1 seconds>"]);
+                    }
+                    other => panic!("expected Video part, got {other:?}"),
+                },
+                other => panic!("expected UserParts, got {other:?}"),
+            }
+            match &out[2] {
+                HistoryItem::ToolResultParts { parts, .. } => match &parts[0] {
+                    ContentPart::Video { timestamps, .. } => {
+                        // fps=2.0: pair 0 = (0+1)/4 = 0.25 -> 0.2s, pair 1 = (2+2)/4 = 1.0s.
+                        assert_eq!(timestamps, &["<0.2 seconds>", "<1.0 seconds>"]);
+                    }
+                    other => panic!("expected Video part, got {other:?}"),
+                },
+                other => panic!("expected ToolResultParts, got {other:?}"),
+            }
+        }
+
+        // 5. transient_vit_scratch_bytes scales linearly with grid_t (block-diagonal), not quadratically.
+        let one_slice = MediaAttachment {
+            offset: 0,
+            first_row: 0,
+            rows: 16,
+            input: Arc::new(vesperforge::vision::DecodedImageInput {
+                width: 128,
+                height: 128,
+                rgb: Arc::from(vec![0u8; 128 * 128 * 3]),
+                sha256: [1; 32],
+                grid_thw: [1, 8, 8],
+                rows: 16,
+                is_video: false,
+            }),
+        };
+        let sixteen_slices = MediaAttachment {
+            offset: 0,
+            first_row: 0,
+            rows: 16,
+            input: Arc::new(vesperforge::vision::DecodedImageInput {
+                width: 128,
+                height: 128,
+                rgb: Arc::from(vec![0u8; 128 * 128 * 3]),
+                sha256: [2; 32],
+                grid_thw: [16, 8, 8],
+                rows: 256,
+                is_video: true,
+            }),
+        };
+        assert_eq!(
+            transient_vit_scratch_bytes(&[sixteen_slices]),
+            transient_vit_scratch_bytes(&[one_slice]) * 16
+        );
     }
 }

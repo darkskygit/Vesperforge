@@ -38,6 +38,7 @@ pub struct DecodedImageInput {
     pub sha256: [u8; 32],
     pub grid_thw: [usize; 3],
     pub rows: usize,
+    pub is_video: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,13 +106,14 @@ unsafe extern "C" {
         capacity: usize,
     ) -> *mut c_void;
     fn vf_vision_free_rgb(image: *mut c_void);
-    fn vf_vision_encode_coords(
+    fn vf_vision_encode_coords_thw(
         vision: *const c_void,
         pixels: *const f32,
         pixel_count: usize,
         patch_y: *const i32,
         patch_x: *const i32,
         patch_count: usize,
+        grid_t: u32,
         grid_h: u32,
         grid_w: u32,
         patch_extent: u32,
@@ -690,21 +692,178 @@ impl VisionSpec {
             sha256: hasher.finalize(),
             grid_thw,
             rows,
+            is_video: false,
         })
     }
 
-    /// Packs an already-resized `DecodedImageInput` into normalized float32 patches for encoding.
+    /// Decodes an ordered sequence of in-memory image frames into one uniform-size RGB video buffer
+    /// packed along temporal pairs (`temporal_patch_size = 2`, odd frame duplicates the last frame).
+    /// All subsequent frames must match the first frame's decoded pixel dimensions.
+    pub fn prepare_video_frames_bytes(
+        &self,
+        frame_bytes: &[&[u8]],
+        max_pixels_decode: u32,
+        max_tokens_per_pair: usize,
+        max_video_tokens: usize,
+    ) -> Result<DecodedImageInput, String> {
+        self.prepare_video_frames_iter(
+            frame_bytes.len(),
+            frame_bytes.iter().map(|b| Ok(*b)),
+            max_pixels_decode,
+            max_tokens_per_pair,
+            max_video_tokens,
+        )
+    }
+
+    /// Streams and decodes video frames one at a time, dropping each raw frame buffer before
+    /// decoding the next to bound peak host memory.
+    pub fn prepare_video_frames_stream<B, I>(
+        &self,
+        frame_count: usize,
+        frames: I,
+        max_pixels_decode: u32,
+        max_tokens_per_pair: usize,
+        max_video_tokens: usize,
+    ) -> Result<DecodedImageInput, String>
+    where
+        B: AsRef<[u8]>,
+        I: IntoIterator<Item = Result<B, String>>,
+    {
+        self.prepare_video_frames_iter(
+            frame_count,
+            frames,
+            max_pixels_decode,
+            max_tokens_per_pair,
+            max_video_tokens,
+        )
+    }
+
+    fn prepare_video_frames_iter<B, I>(
+        &self,
+        frame_count: usize,
+        frames: I,
+        max_pixels_decode: u32,
+        max_tokens_per_pair: usize,
+        max_video_tokens: usize,
+    ) -> Result<DecodedImageInput, String>
+    where
+        B: AsRef<[u8]>,
+        I: IntoIterator<Item = Result<B, String>>,
+    {
+        if frame_count == 0 {
+            return Err("Video input requires at least one frame".into());
+        }
+        if self.flavor != VisionFlavor::Qwen {
+            return Err("Video inputs are only supported on Qwen vision checkpoints".into());
+        }
+        let mut iter = frames.into_iter();
+        let first_bytes = iter
+            .next()
+            .ok_or_else(|| "Video input requires at least one frame".to_owned())??;
+        let first = DecodedImage::read_bytes(first_bytes.as_ref(), max_pixels_decode)?;
+        let (orig_w, orig_h) = (first.view.width, first.view.height);
+        let (width, height, patch_size, first_rgb) = preprocess::resize_for_model(
+            self.flavor,
+            &self.processor,
+            orig_w as usize,
+            orig_h as usize,
+            first.pixels(),
+            Some(max_tokens_per_pair),
+        )?;
+        drop(first);
+        drop(first_bytes);
+        let grid_t = frame_count.div_ceil(2);
+        let grid_h = height / patch_size;
+        let grid_w = width / patch_size;
+        let pair_rows = (grid_h / MERGE_SIZE) * (grid_w / MERGE_SIZE);
+        let rows = grid_t
+            .checked_mul(pair_rows)
+            .ok_or_else(|| "Video visual token count overflow".to_owned())?;
+        if rows > max_video_tokens {
+            return Err(format!(
+                "Video exceeds per-video visual token limit ({rows} > {max_video_tokens})"
+            ));
+        }
+        let frame_len = first_rgb.len();
+        let mut all_rgb = Vec::with_capacity(frame_len.saturating_mul(frame_count));
+        all_rgb.extend_from_slice(&first_rgb);
+        let mut seen = 1usize;
+        for next_frame in iter {
+            let bytes = next_frame?;
+            let decoded = DecodedImage::read_bytes(bytes.as_ref(), max_pixels_decode)?;
+            if decoded.view.width != orig_w || decoded.view.height != orig_h {
+                return Err(format!(
+                    "All video frames must share the same pixel dimensions ({}x{} != {orig_w}x{orig_h})",
+                    decoded.view.width, decoded.view.height
+                ));
+            }
+            let resized = preprocess::resize_to_exact(
+                decoded.view.width as usize,
+                decoded.view.height as usize,
+                decoded.pixels(),
+                width,
+                height,
+            );
+            all_rgb.extend_from_slice(&resized);
+            seen += 1;
+        }
+        if seen != frame_count {
+            return Err("Video frame count mismatch".into());
+        }
+        let grid_thw = [grid_t, grid_h, grid_w];
+        let mut hasher = Sha256::new();
+        hasher.update(b"qwen-video-rgb-v1");
+        hasher.update(&(frame_count as u64).to_le_bytes());
+        for dim in grid_thw {
+            hasher.update(&(dim as u64).to_le_bytes());
+        }
+        hasher.update(&all_rgb);
+        Ok(DecodedImageInput {
+            width,
+            height,
+            rgb: Arc::from(all_rgb),
+            sha256: hasher.finalize(),
+            grid_thw,
+            rows,
+            is_video: true,
+        })
+    }
+
+    /// Packs an already-resized `DecodedImageInput` (single image or multi-frame video)
+    /// into normalized float32 patches for encoding.
     pub fn preprocess_resized(&self, input: &DecodedImageInput) -> Result<PreparedImage, String> {
-        if input.rgb.len() != input.width.saturating_mul(input.height).saturating_mul(3) {
+        let frame_bytes = input
+            .width
+            .checked_mul(input.height)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| "Resized RGB frame size overflow".to_owned())?;
+        if frame_bytes == 0 || !input.rgb.len().is_multiple_of(frame_bytes) {
             return Err("Resized RGB buffer length mismatch".into());
         }
-        Ok(preprocess::pack_resized(
+        let frame_count = input.rgb.len() / frame_bytes;
+        if frame_count == 0 {
+            return Err("Resized RGB buffer is empty".into());
+        }
+        if !input.is_video && input.grid_thw[0] == 1 && frame_count == 1 {
+            return Ok(preprocess::pack_resized(
+                input.width,
+                input.height,
+                &input.rgb,
+                self.flavor.patch_size(),
+                &self.processor,
+            ));
+        }
+        if frame_count.div_ceil(2) != input.grid_thw[0] {
+            return Err("Video frame count does not match grid_thw[0]".into());
+        }
+        let frames: Vec<&[u8]> = input.rgb.chunks_exact(frame_bytes).collect();
+        preprocess::pack_video_frames(
             input.width,
             input.height,
-            &input.rgb,
+            &frames,
             self.flavor.patch_size(),
             &self.processor,
-        ))
+        )
     }
 }
 
@@ -778,15 +937,17 @@ impl VisionEncoder {
 
     pub fn encode_prepared(&self, prepared: &PreparedImage) -> Result<ImageEmbedding, String> {
         let [height, width] = prepared.grid;
+        let grid_t = prepared.grid_t.max(1);
         let mut error = [0; ERROR_CAPACITY];
         let handle = unsafe {
-            vf_vision_encode_coords(
+            vf_vision_encode_coords_thw(
                 self.handle.as_ptr(),
                 prepared.patches.as_ptr(),
                 prepared.patches.len(),
                 prepared.y.as_ptr(),
                 prepared.x.as_ptr(),
                 prepared.y.len(),
+                grid_t as u32,
                 height as u32,
                 width as u32,
                 prepared.patch_size as u32,
@@ -796,7 +957,7 @@ impl VisionEncoder {
         };
         Ok(ImageEmbedding {
             handle: NonNull::new(handle).ok_or_else(|| native_error(&error))?,
-            grid_thw: [1, height, width],
+            grid_thw: [grid_t, height, width],
             output_width: self.spec.output_width,
             flavor: self.spec.flavor,
         })

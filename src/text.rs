@@ -742,6 +742,7 @@ pub struct VisionSpan<'a> {
 #[derive(Clone)]
 pub struct OwnedVisionSpan {
     pub offset: usize,
+    pub first_row: usize,
     pub rows: usize,
     pub grid_thw: [usize; 3],
     pub embedding: Arc<ImageEmbedding>,
@@ -5304,15 +5305,8 @@ impl TextSession<'_> {
             return self.start_text_prefill(tokens);
         }
         self.check_ids(&tokens, 0)?;
-        let borrowed: Vec<VisionSpan<'_>> = spans
-            .iter()
-            .map(|span| VisionSpan {
-                offset: span.offset,
-                embedding: span.embedding.as_ref(),
-            })
-            .collect();
         let (positions, next_position, _) =
-            prompt_positions(tokens.len(), &borrowed, self.model.spatial_merge_size)?;
+            prompt_positions_owned(tokens.len(), &spans, self.model.spatial_merge_size)?;
         self.reset_prefill()?;
         self.pending_prefill = Some(TextPrefill {
             schedule: self.prefill_schedule(),
@@ -5626,7 +5620,7 @@ impl TextSession<'_> {
                 NativeSpan {
                     embedding: span.embedding.as_raw(),
                     offset: span.offset,
-                    first_row: 0,
+                    first_row: span.first_row,
                     rows: span.rows,
                 }
                 .intersect(p.cursor, end)
@@ -6494,7 +6488,7 @@ impl NativeSpan {
         (lo < hi).then(|| Self {
             embedding: self.embedding,
             offset: lo - start,
-            first_row: lo - self.offset,
+            first_row: self.first_row + (lo - self.offset),
             rows: hi - lo,
         })
     }
@@ -6537,6 +6531,63 @@ fn prompt_positions(
             embedding: span.embedding.as_raw(),
             offset: span.offset,
             first_row: 0,
+            rows,
+        });
+    }
+    while positions.len() < len {
+        positions.push([next; 3]);
+        next += 1;
+    }
+    Ok((positions, next, native))
+}
+
+fn prompt_positions_owned(
+    len: usize,
+    spans: &[OwnedVisionSpan],
+    merge: usize,
+) -> Result<(Vec<[i32; 3]>, i32, Vec<NativeSpan>), TextError> {
+    let mut positions = Vec::with_capacity(len);
+    let mut native = Vec::with_capacity(spans.len());
+    let mut next = 0;
+    for span in spans {
+        let [t, h, w] = span.grid_thw;
+        let [emb_t, emb_h, emb_w] = span.embedding.grid_thw();
+        let rows = span.rows;
+        if t != 1
+            || emb_t == 0
+            || h == 0
+            || w == 0
+            || h != emb_h
+            || w != emb_w
+            || h % merge != 0
+            || w % merge != 0
+        {
+            return Err(TextError::other("invalid merged vision grid".into()));
+        }
+        let (mh, mw) = (h / merge, w / merge);
+        if mh.checked_mul(mw) != Some(rows)
+            || span.first_row.checked_add(rows).is_none_or(|end| end > span.embedding.rows())
+            || span.offset < positions.len()
+            || span.offset.checked_add(rows).is_none_or(|end| end > len)
+        {
+            return Err(TextError::other(
+                "vision spans must be ordered, disjoint and inside the prompt".into(),
+            ));
+        }
+        while positions.len() < span.offset {
+            positions.push([next; 3]);
+            next += 1;
+        }
+        for y in 0..mh as i32 {
+            for x in 0..mw as i32 {
+                positions.push([next, next + y, next + x]);
+            }
+        }
+        next += mh.max(mw) as i32;
+        native.push(NativeSpan {
+            embedding: span.embedding.as_raw(),
+            offset: span.offset,
+            first_row: span.first_row,
             rows,
         });
     }
@@ -13251,6 +13302,7 @@ mod tests {
                 sha256: digest,
                 grid_thw: [1, 8, 8],
                 rows: 16,
+                is_video: false,
             }
         };
         let img0 = make_image(17);
@@ -13303,8 +13355,8 @@ mod tests {
                     stop_ids: Vec::new(),
                     snapshots: None,
                     media: vec![
-                        MediaAttachment { offset: 8, input: img0 },
-                        MediaAttachment { offset: 1016, input: img1 },
+                        MediaAttachment { offset: 8, first_row: 0, rows: 16, input: Arc::new(img0) },
+                        MediaAttachment { offset: 1016, first_row: 0, rows: 16, input: Arc::new(img1) },
                     ],
                 },
             )
@@ -13366,6 +13418,146 @@ mod tests {
                 "decode step {step} NLL bits must match 0-ULP"
             );
             tok = ref_next;
+        }
+
+        // 6. Video path (4 frames, grid_t = 2, two 16-row temporal pairs) with chunk seam 1024
+        // cutting inside pair 1 (4 rows in chunk 0, 12 rows in chunk 1), matching processing_qwen4.py.
+        let make_frame = |seed: u8| -> Vec<u8> {
+            let (w, h) = (128usize, 128usize);
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 3;
+                    rgb[off] = seed.wrapping_add((x * 5) as u8);
+                    rgb[off + 1] = seed.wrapping_mul(7).wrapping_add((y * 3) as u8);
+                    rgb[off + 2] = seed.wrapping_add(((x ^ y) * 11) as u8);
+                }
+            }
+            rgb
+        };
+        let f0 = make_frame(11);
+        let f1 = make_frame(29);
+        let f2 = make_frame(47);
+        let f3 = make_frame(73);
+        let mut video_rgb = Vec::with_capacity(128 * 128 * 3 * 4);
+        for f in [&f0, &f1, &f2, &f3] {
+            video_rgb.extend_from_slice(f);
+        }
+        let video_input = Arc::new(DecodedImageInput {
+            width: 128,
+            height: 128,
+            rgb: Arc::from(video_rgb),
+            sha256: [0x5Au8; 32],
+            grid_thw: [2, 8, 8],
+            rows: 32,
+            is_video: true,
+        });
+        // Pair 0 at 1000..1016 (wholly in chunk 0), timestamp tokens at 1017..1019,
+        // pair 1 at 1020..1036 (straddling chunk seam 1024: 4 rows in chunk 0, 12 rows in chunk 1).
+        let mut vprompt: Vec<u32> = (0..2080u32).map(|i| 200 + (i % 500)).collect();
+        vprompt[999] = 248053;
+        for t in &mut vprompt[1000..1016] {
+            *t = 248057;
+        }
+        vprompt[1016] = 248054;
+        vprompt[1019] = 248053;
+        for t in &mut vprompt[1020..1036] {
+            *t = 248057;
+        }
+        vprompt[1036] = 248054;
+
+        // Reference: encode pair 0 and pair 1 independently as grid_t = 1 and prefill one-shot.
+        let vision_ref2 = VisionEncoder::from_spec(&spec).unwrap();
+        let make_pair_input = |a: &[u8], b: &[u8], tag: u8| DecodedImageInput {
+            width: 128,
+            height: 128,
+            rgb: Arc::from([a, b].concat()),
+            sha256: [tag; 32],
+            grid_thw: [1, 8, 8],
+            rows: 16,
+            is_video: true,
+        };
+        let p0_emb = vision_ref2
+            .encode_prepared(&spec.preprocess_resized(&make_pair_input(&f0, &f1, 1)).unwrap())
+            .unwrap();
+        let p1_emb = vision_ref2
+            .encode_prepared(&spec.preprocess_resized(&make_pair_input(&f2, &f3, 2)).unwrap())
+            .unwrap();
+        let mut vref_session = model.session(2200).unwrap();
+        vref_session.set_precision_mode(PrecisionMode::Exact);
+        vref_session.set_scheduled_plan(Plan::EXACT).unwrap();
+        let vref_first = vref_session
+            .prefill_with_vision(
+                &vprompt,
+                &[
+                    VisionSpan { offset: 1000, embedding: &p0_emb },
+                    VisionSpan { offset: 1020, embedding: &p1_emb },
+                ],
+            )
+            .unwrap()
+            .token_id;
+
+        // Device: single grid_t=2 encode shared across two per-pair OwnedVisionSpan slices.
+        device
+            .open(
+                1,
+                SessionOpen {
+                    prompt: vprompt.clone(),
+                    context: Some(2200),
+                    plan: Plan::EXACT,
+                    mode: PrecisionMode::Exact,
+                    mtp: false,
+                    stop_ids: Vec::new(),
+                    snapshots: None,
+                    media: vec![
+                        MediaAttachment { offset: 1000, first_row: 0, rows: 16, input: Arc::clone(&video_input) },
+                        MediaAttachment { offset: 1020, first_row: 16, rows: 16, input: video_input },
+                    ],
+                },
+            )
+            .unwrap();
+        assert!(device.facts(1).has_media);
+        // Assert golden per-pair t == 1 3D M-RoPE positions (pair 0 at 1000..1016, pair 1 at 1020..1036).
+        {
+            let pos = &device.lane_session(1).pending_prefill.as_ref().unwrap().positions;
+            // Text before pair 0 ends at 999 -> pair 0 starts at next = 1000 with 4x4 spatial grid.
+            assert_eq!(pos[1000], [1000, 1000, 1000]);
+            assert_eq!(pos[1015], [1000, 1003, 1003]);
+            // After pair 0, next is 1004, and 4 text/control tokens at 1016..1020 advance next to 1008.
+            assert_eq!(pos[1016], [1004, 1004, 1004]);
+            assert_eq!(pos[1019], [1007, 1007, 1007]);
+            // Pair 1 starts at next = 1008 with its own t == 1 4x4 spatial grid.
+            assert_eq!(pos[1020], [1008, 1008, 1008]);
+            assert_eq!(pos[1035], [1008, 1011, 1011]);
+            assert_eq!(pos[1036], [1012, 1012, 1012]);
+        }
+        // Chunk 0 (0..1024): consumes pair 0 completely and first 4 rows of pair 1.
+        assert_eq!(device.prefill(1, &greedy).unwrap(), None);
+        assert_eq!(
+            device.lane_session(1).pending_prefill.as_ref().unwrap().vision_spans.len(),
+            1,
+            "pair 0 span must drop after chunk 0 while pair 1 stays active across seam 1024"
+        );
+        assert!(device.facts(1).has_media);
+        // Chunk 1 (1024..2048): finishes remaining 12 rows of pair 1 and releases Arc.
+        assert_eq!(device.prefill(1, &greedy).unwrap(), None);
+        assert!(device.lane_session(1).pending_prefill.as_ref().unwrap().vision_spans.is_empty());
+        assert!(device.facts(1).has_media);
+        assert!(device.prefill_cohort(&[1])[0].is_err());
+        // Chunk 2 (2048..2080): pure trailing text emits first token.
+        let vdev_first = device.prefill(1, &greedy).unwrap().expect("final video chunk emits token");
+        assert_eq!(vdev_first, vref_first, "chunked video prefill first token must match one-shot");
+        let mut vtok = vref_first;
+        for step in 0..3 {
+            let r = vref_session.decode_greedy_capture(vtok, 0).unwrap();
+            let d = device.lane_session_mut(1).decode_greedy_capture(vtok, 1).unwrap();
+            assert_eq!(d, r, "video decode step {step} token mismatch");
+            let stats = TextSession::compare_captured(&mut vref_session, device.lane_session_mut(1), Some(r)).unwrap();
+            assert_eq!(stats.finite, 1);
+            assert_eq!(stats.kl_full, 0.0, "video decode step {step} KL must be 0.0 (0-ULP)");
+            assert_eq!(stats.exact_margin.to_bits(), stats.cand_margin.to_bits());
+            assert_eq!(stats.nll_exact.to_bits(), stats.nll_cand.to_bits());
+            vtok = r;
         }
     }
 }

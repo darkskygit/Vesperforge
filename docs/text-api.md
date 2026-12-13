@@ -67,13 +67,15 @@ The server emits argument completion only for validated calls.
 
 Concurrent requests share batched device steps. Greedy unconstrained requests
 prefill in shared cohorts and decode or verify MTP pairs together. Sampled and
-constrained requests read one row each. Multimodal image requests (inline `data:`
-URLs on Qwen vision checkpoints, reported with `"image"` in `/v1/models`
-`input_modalities`) run on `Plan::EXACT` without MTP, prefill outside shared cohorts,
-and skip context snapshots. Images are accepted only in `user` and `tool` messages
-(at most 1,280 visual tokens per image, 512 for `detail: "low"`, and 16,384 per
-request), while remote image URLs and images on text-only models return HTTP 400.
-Audio inputs (`input_audio`) are not supported by current checkpoints and return HTTP 400.
+constrained requests read one row each. Multimodal image and video requests (inline `data:` URLs for images and ordered
+`frames` sequences with optional `fps` for `input_video` on Qwen vision checkpoints, reported with
+`"image"` and `"video"` in `/v1/models` `input_modalities`) run on `Plan::EXACT`
+without MTP, prefill outside shared cohorts, and skip context snapshots. Images and
+videos are accepted only in `user` and `tool` messages (at most 1,280 visual tokens
+per image, 512 for `detail: "low"`, up to 32 uniform-size frames and 4,096 tokens per video, and
+16,384 visual tokens per request), while remote URLs and media on text-only models
+return HTTP 400. Audio inputs (`input_audio`) are not supported by current checkpoints
+and return HTTP 400.
 In `exact` mode a request never changes
 the tokens of another request. In `auto` mode concurrent lanes share ragged
 cohort prefill tails while batched decode stays row-exact. The exceptions are

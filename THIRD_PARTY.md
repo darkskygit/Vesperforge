@@ -73,7 +73,7 @@ oMLX `0.8.4` (app build `3980`, commit
 
 | Native port | Reference |
 | --- | --- |
-| Vision tower and preprocessing, `native/vision.cpp`, `src/vision.rs` | `qwen4_exp/vision.py`, `qwen3_vl/vision.py`; preprocessing follows `Qwen3VLImageProcessor` and Qwen2-VL smart resize from Hugging Face Transformers ([processor](https://github.com/huggingface/transformers/blob/v5.22.2/src/transformers/models/qwen3_vl/processing_qwen3_vl.py), [resize](https://github.com/huggingface/transformers/blob/v5.22.2/src/transformers/models/qwen2_vl/image_processing_qwen2_vl.py)); Pillow `13.0.0` bicubic |
+| Vision tower and preprocessing, `native/vision.cpp`, `src/vision.rs`, `src/vision/preprocess.rs`, `src/dialect.rs` | `qwen4_exp/vision.py`, `qwen3_vl/vision.py`; preprocessing follows `Qwen3VLImageProcessor`, Qwen2-VL smart resize, and `processing_qwen4.py` / `Qwen3VLProcessor` temporal-pair video frame packing and per-pair `<X.X seconds>` timestamp expansion from Hugging Face Transformers ([processor](https://github.com/huggingface/transformers/blob/v5.22.2/src/transformers/models/qwen3_vl/processing_qwen3_vl.py), [resize](https://github.com/huggingface/transformers/blob/v5.22.2/src/transformers/models/qwen2_vl/image_processing_qwen2_vl.py)); Pillow `13.0.0` bicubic |
 | Gated DeltaNet and QSA, `native/attention.hpp` | oMLX `mlx_vlm_qwen4_exp_compat` `language.py`, `attn_fused.py`, `qsa_fast.py`; scan follows `qwen3_5/gated_delta.py` (credits MLX-LM `0.31.3`) |
 | Per-layer embeddings, `native/ple.hpp` | `qwen4_exp/language.py`: `Qwen4ExpNGramEmbedding`, `ShardedEmbedding`, `Qwen4ExpPLELayer` |
 | Hyper-connections and MoE, `native/text.cpp`, `native/text_weights.hpp` | `qwen4_exp/language.py`, `qwen3_5_moe/language.py`, MLX-LM `switch_layers.py` |

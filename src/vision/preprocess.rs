@@ -8,6 +8,7 @@ const RESIZE_BITS: u32 = 22;
 
 pub struct PreparedImage {
     pub patches: Vec<f32>,
+    pub grid_t: usize,
     pub grid: [usize; 2],
     pub y: Vec<i32>,
     pub x: Vec<i32>,
@@ -287,11 +288,107 @@ fn pack(image: &RgbImage<'_>, patch_size: usize, processor: &Processor) -> Prepa
     }
     PreparedImage {
         patches,
+        grid_t: 1,
         grid,
         y: rows,
         x: columns,
         patch_size,
     }
+}
+
+pub(super) fn resize_to_exact(
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    target_width: usize,
+    target_height: usize,
+) -> Vec<u8> {
+    let image = RgbImage {
+        width,
+        height,
+        pixels: Cow::Borrowed(pixels),
+    };
+    image.resize(target_width, target_height).pixels.into_owned()
+}
+
+pub(super) fn pack_video_frames(
+    width: usize,
+    height: usize,
+    frames: &[&[u8]],
+    patch_size: usize,
+    processor: &Processor,
+) -> Result<PreparedImage, String> {
+    if frames.is_empty() {
+        return Err("Video requires at least one frame".into());
+    }
+    let align = patch_size * MERGE_SIZE;
+    if width == 0 || height == 0 || !width.is_multiple_of(align) || !height.is_multiple_of(align) {
+        return Err("Video frame dimensions must be aligned to patch_size * merge_size".into());
+    }
+    let expected_frame_bytes = width
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(CHANNELS))
+        .ok_or_else(|| "Video frame byte size overflow".to_owned())?;
+    for frame in frames {
+        if frame.len() != expected_frame_bytes {
+            return Err("Video frame RGB buffer length mismatch".into());
+        }
+    }
+    let grid = [height / patch_size, width / patch_size];
+    let frame_patches = grid[0] * grid[1];
+    let grid_t = frames.len().div_ceil(TEMPORAL_PATCH_SIZE);
+    let total_patches = grid_t
+        .checked_mul(frame_patches)
+        .ok_or_else(|| "Video patch count overflow".to_owned())?;
+    let mut base_y = vec![0; frame_patches];
+    let mut base_x = vec![0; frame_patches];
+    fill_patch_coordinates(grid[0], grid[1], &mut base_y, &mut base_x);
+    let mut rows = Vec::with_capacity(total_patches);
+    let mut columns = Vec::with_capacity(total_patches);
+    for _ in 0..grid_t {
+        rows.extend_from_slice(&base_y);
+        columns.extend_from_slice(&base_x);
+    }
+    let mut patches = Vec::with_capacity(
+        total_patches * TEMPORAL_PATCH_SIZE * patch_size * patch_size * CHANNELS,
+    );
+    for t in 0..grid_t {
+        let f0 = frames[2 * t];
+        let f1 = frames[(2 * t + 1).min(frames.len() - 1)];
+        for block_y in (0..grid[0]).step_by(MERGE_SIZE) {
+            for block_x in (0..grid[1]).step_by(MERGE_SIZE) {
+                for dy in 0..MERGE_SIZE {
+                    for dx in 0..MERGE_SIZE {
+                        let x = (block_x + dx) * patch_size;
+                        let y = (block_y + dy) * patch_size;
+                        for frame in [f0, f1] {
+                            for row in y..y + patch_size {
+                                let start = (row * width + x) * CHANNELS;
+                                let end = start + patch_size * CHANNELS;
+                                for pixel in frame[start..end].chunks_exact(CHANNELS) {
+                                    for (channel, &sample) in pixel.iter().enumerate() {
+                                        let value = f32::from(sample) * (1.0 / 255.0);
+                                        patches.push(
+                                            (value - processor.mean[channel])
+                                                / processor.stddev[channel],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(PreparedImage {
+        patches,
+        grid_t,
+        grid,
+        y: rows,
+        x: columns,
+        patch_size,
+    })
 }
 
 pub(super) fn target_dimensions(
@@ -473,5 +570,73 @@ mod tests {
         );
         // The last patch contains only bottom and right padding.
         assert_eq!(&image.patches[16 * patch - 3..], &[0.0, -1.0, -4.0]);
+    }
+
+    #[test]
+    fn pack_video_frames_matches_single_image_and_pads_odd_frame() {
+        let proc = processor(1024, 65_536);
+        let f0 = vec![64u8; 32 * 32 * 3];
+        let f1 = vec![128u8; 32 * 32 * 3];
+        let f2 = vec![192u8; 32 * 32 * 3];
+        let single_img = pack_resized(32, 32, &f0, 16, &proc);
+        let single_vid = pack_video_frames(32, 32, &[f0.as_slice()], 16, &proc).unwrap();
+        assert_eq!(single_vid.grid_t, 1);
+        assert_eq!(single_vid.grid, single_img.grid);
+        assert_eq!(single_vid.y, single_img.y);
+        assert_eq!(single_vid.x, single_img.x);
+        assert_eq!(single_vid.patches, single_img.patches);
+
+        // Odd 3-frame video produces grid_t = 2 with frame 2 duplicated into slice 1.
+        let odd = pack_video_frames(
+            32,
+            32,
+            &[f0.as_slice(), f1.as_slice(), f2.as_slice()],
+            16,
+            &proc,
+        )
+        .unwrap();
+        let dup = pack_video_frames(
+            32,
+            32,
+            &[f0.as_slice(), f1.as_slice(), f2.as_slice(), f2.as_slice()],
+            16,
+            &proc,
+        )
+        .unwrap();
+        assert_eq!(odd.grid_t, 2);
+        assert_eq!(odd.y.len(), 8);
+        assert_eq!(odd.patches, dup.patches);
+
+        // 4 distinct frames preserve exact [f0, f1] and [f2, f3] temporal ordering.
+        let f3 = vec![255u8; 32 * 32 * 3];
+        let ordered = pack_video_frames(
+            32,
+            32,
+            &[f0.as_slice(), f1.as_slice(), f2.as_slice(), f3.as_slice()],
+            16,
+            &proc,
+        )
+        .unwrap();
+        let swapped = pack_video_frames(
+            32,
+            32,
+            &[f1.as_slice(), f0.as_slice(), f2.as_slice(), f3.as_slice()],
+            16,
+            &proc,
+        )
+        .unwrap();
+        assert_ne!(ordered.patches, swapped.patches);
+        let half_patch = 16 * 16 * CHANNELS;
+        let full_patch = half_patch * TEMPORAL_PATCH_SIZE;
+        let slice_elems = 4 * full_patch;
+        // Slice 0 slot 0 holds f0 (64), slice 0 slot 1 holds f1 (128).
+        assert_eq!(ordered.patches[0], (64.0f32 * (1.0 / 255.0) - proc.mean[0]) / proc.stddev[0]);
+        assert_eq!(ordered.patches[half_patch], (128.0f32 * (1.0 / 255.0) - proc.mean[0]) / proc.stddev[0]);
+        // Slice 1 slot 0 holds f2 (192), slice 1 slot 1 holds f3 (255).
+        assert_eq!(ordered.patches[slice_elems], (192.0f32 * (1.0 / 255.0) - proc.mean[0]) / proc.stddev[0]);
+        assert_eq!(
+            ordered.patches[slice_elems + half_patch],
+            (255.0f32 * (1.0 / 255.0) - proc.mean[0]) / proc.stddev[0]
+        );
     }
 }

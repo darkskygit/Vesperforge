@@ -562,18 +562,34 @@ pub struct AssistantTurn {
     pub replay: Vec<ReplaySeg>,
 }
 
+/// Formats per-pair midpoint timestamps matching Qwen3-VL / Qwen4 `processing_qwen4.py`.
+/// Odd frame counts duplicate the final frame index to complete the last temporal pair.
+pub fn video_pair_timestamps(frame_count: usize, fps: f64) -> Vec<String> {
+    let pairs = frame_count.div_ceil(2);
+    let mut out = Vec::with_capacity(pairs);
+    for k in 0..pairs {
+        let i0 = 2 * k;
+        let i1 = (2 * k + 1).min(frame_count - 1);
+        let t = (i0 as f64 + i1 as f64) / (2.0 * fps);
+        out.push(format!("<{t:.1} seconds>"));
+    }
+    out
+}
+
 /// Structured ordered content part inside a user message or tool response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentPart {
     Text(String),
     Image { index: usize, rows: usize },
+    Video { index: usize, pair_rows: usize, timestamps: Vec<String> },
 }
 
-/// Token offset and row count of one rendered image placeholder span in `PromptPlan::ids`.
+/// Token offset, embedding row slice, and row count of one rendered vision placeholder span.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MediaPlacement {
     pub image_index: usize,
     pub offset: usize,
+    pub first_row: usize,
     pub rows: usize,
 }
 
@@ -1507,6 +1523,7 @@ impl Dialect {
         const QWEN_VISION_START: u32 = 248053;
         const QWEN_VISION_END: u32 = 248054;
         const QWEN_IMAGE_PAD: u32 = 248056;
+        const QWEN_VIDEO_PAD: u32 = 248057;
         for part in parts {
             match part {
                 ContentPart::Text(text) => {
@@ -1526,10 +1543,29 @@ impl Dialect {
                     media.push(MediaPlacement {
                         image_index: *index,
                         offset,
+                        first_row: 0,
                         rows: *rows,
                     });
                     out.ids.extend(std::iter::repeat_n(QWEN_IMAGE_PAD, *rows));
                     out.ctrl(QWEN_VISION_END);
+                }
+                ContentPart::Video { index, pair_rows, timestamps } => {
+                    if !matches!(self.kind, DialectKind::Qwen4 | DialectKind::Qwen38) {
+                        return Err(error("Video inputs are only supported on Qwen checkpoints"));
+                    }
+                    for (k, ts) in timestamps.iter().enumerate() {
+                        out.text(ts);
+                        out.ctrl(QWEN_VISION_START);
+                        let offset = out.ids.len();
+                        media.push(MediaPlacement {
+                            image_index: *index,
+                            offset,
+                            first_row: k * *pair_rows,
+                            rows: *pair_rows,
+                        });
+                        out.ids.extend(std::iter::repeat_n(QWEN_VIDEO_PAD, *pair_rows));
+                        out.ctrl(QWEN_VISION_END);
+                    }
                 }
             }
         }
@@ -1937,5 +1973,40 @@ mod tests {
             ContentPart::Text("hello <|image_pad|> world".into()),
         ])];
         assert!(dialect.assemble(&injected, &RenderOptions::default(), &codec).is_err());
+
+        // Golden processing_qwen4.py timestamp expansion for 4 frames and 3 frames at fps=24.
+        assert_eq!(
+            video_pair_timestamps(4, 24.0),
+            vec!["<0.0 seconds>".to_owned(), "<0.1 seconds>".to_owned()]
+        );
+        assert_eq!(
+            video_pair_timestamps(3, 24.0),
+            vec!["<0.0 seconds>".to_owned(), "<0.1 seconds>".to_owned()]
+        );
+        for frame_count in [4usize, 3] {
+            let timestamps = video_pair_timestamps(frame_count, 24.0);
+            let video_history = vec![HistoryItem::UserParts(vec![
+                ContentPart::Text("watch ".into()),
+                ContentPart::Video { index: 0, pair_rows: 4, timestamps: timestamps.clone() },
+            ])];
+            let vplan = dialect
+                .assemble(&video_history, &RenderOptions::default(), &codec)
+                .unwrap();
+            assert_eq!(vplan.media.len(), 2);
+            for (k, placement) in vplan.media.iter().enumerate() {
+                assert_eq!(placement.image_index, 0);
+                assert_eq!(placement.first_row, k * 4);
+                assert_eq!(placement.rows, 4);
+                assert_eq!(vplan.ids[placement.offset - 1], 248053);
+                assert_eq!(&vplan.ids[placement.offset..placement.offset + 4], &[248057; 4]);
+                assert_eq!(vplan.ids[placement.offset + 4], 248054);
+            }
+            let ts0_tokens = codec.encode_text(&timestamps[0]);
+            let ts1_tokens = codec.encode_text(&timestamps[1]);
+            let p0_start = vplan.media[0].offset - 1;
+            let p1_start = vplan.media[1].offset - 1;
+            assert_eq!(&vplan.ids[p0_start - ts0_tokens.len()..p0_start], ts0_tokens.as_slice());
+            assert_eq!(&vplan.ids[p1_start - ts1_tokens.len()..p1_start], ts1_tokens.as_slice());
+        }
     }
 }

@@ -193,8 +193,10 @@ impl Snapshots {
 /// One decoded, resized image attached to a prompt at token index `offset`.
 #[derive(Clone, Debug)]
 pub struct MediaAttachment {
-    pub input: DecodedImageInput,
+    pub input: Arc<DecodedImageInput>,
     pub offset: usize,
+    pub first_row: usize,
+    pub rows: usize,
 }
 
 /// What a device needs to open a lane.
@@ -1460,9 +1462,14 @@ impl Device for ModelDevice<'_> {
                 .as_ref()
                 .ok_or_else(|| TextError::other("vision encoder is not loaded on this device".into()))?;
             let mut spans = Vec::with_capacity(open.media.len());
+            let mut encoded_in_open: std::collections::HashMap<([u8; 32], [usize; 3]), Arc<ImageEmbedding>> =
+                std::collections::HashMap::new();
             for attachment in &open.media {
                 let key = (attachment.input.sha256, attachment.input.grid_thw);
-                let embedding = if let Some(cached) = self.media_cache.get(&key) {
+                let embedding = if let Some(cached) = encoded_in_open.get(&key) {
+                    Arc::clone(cached)
+                } else if let Some(cached) = self.media_cache.get(&key) {
+                    encoded_in_open.insert(key, Arc::clone(&cached));
                     cached
                 } else {
                     let prepared = vision
@@ -1473,12 +1480,14 @@ impl Device for ModelDevice<'_> {
                         vision.encode_prepared(&prepared).map_err(TextError::other)?,
                     );
                     self.media_cache.insert(key, Arc::clone(&encoded), encoded.byte_size());
+                    encoded_in_open.insert(key, Arc::clone(&encoded));
                     encoded
                 };
                 spans.push(OwnedVisionSpan {
                     offset: attachment.offset,
-                    rows: attachment.input.rows,
-                    grid_thw: attachment.input.grid_thw,
+                    first_row: attachment.first_row,
+                    rows: attachment.rows,
+                    grid_thw: [1, attachment.input.grid_thw[1], attachment.input.grid_thw[2]],
                     embedding,
                 });
             }
@@ -3475,15 +3484,18 @@ mod tests {
         let (mut engine, calls) = engine_with(Fake::default());
         let mut media_spec = spec(200, 1, PrecisionMode::Auto, true, false);
         media_spec.open.media.push(MediaAttachment {
-            input: DecodedImageInput {
+            input: Arc::new(DecodedImageInput {
                 width: 32,
                 height: 32,
                 rgb: Arc::from(vec![0u8; 32 * 32 * 3]),
                 sha256: [9u8; 32],
                 grid_thw: [1, 2, 2],
                 rows: 1,
-            },
+                is_video: false,
+            }),
             offset: 5,
+            first_row: 0,
+            rows: 1,
         });
         engine.admit(spec(200, 1, PrecisionMode::Auto, true, false)).unwrap();
         engine.admit(media_spec).unwrap();

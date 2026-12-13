@@ -501,6 +501,68 @@ void test_generalized_qwen_vision_and_grid_t_parity(const std::filesystem::path&
             }
             throw std::runtime_error("grid_t=2 diverged: d0=" + std::to_string(d0) + " m0=" + std::to_string(m0) + " d1=" + std::to_string(d1) + " m1=" + std::to_string(m1));
         }
+
+        // Realistic non-4x4 frame size (8x8 patches = 128x128 RGB, 16 merged tokens/frame, grid_t=2).
+        const uint32_t rgh = 8, rgw = 8;
+        const size_t rpatches = static_cast<size_t>(rgh) * rgw;
+        const size_t rmerged = (rgh / 2) * (rgw / 2);
+        std::vector<int32_t> rpy1(rpatches), rpx1(rpatches);
+        size_t ridx = 0;
+        for (uint32_t by = 0; by < rgh; by += 2) {
+            for (uint32_t bx = 0; bx < rgw; bx += 2) {
+                for (uint32_t dy = 0; dy < 2; ++dy) {
+                    for (uint32_t dx = 0; dx < 2; ++dx) {
+                        rpy1[ridx] = static_cast<int32_t>(by + dy);
+                        rpx1[ridx] = static_cast<int32_t>(bx + dx);
+                        ++ridx;
+                    }
+                }
+            }
+        }
+        std::vector<float> rframe0(rpatches * patch_elems);
+        std::vector<float> rframe1(rpatches * patch_elems);
+        for (size_t i = 0; i < rframe0.size(); ++i) {
+            rframe0[i] = std::sin(static_cast<float>(i % 251) * 0.041f);
+            rframe1[i] = std::cos(static_cast<float>((i + 19) % 257) * 0.037f);
+        }
+        VfImageEmbedding* remb0 = vf_vision_encode_coords_thw(
+            vision, rframe0.data(), rframe0.size(), rpy1.data(), rpx1.data(),
+            rpatches, 1, rgh, rgw, pe, err, sizeof(err));
+        require(remb0 != nullptr, std::string("8x8 grid_t=1 frame0 failed: ") + err);
+        VfImageEmbedding* remb1 = vf_vision_encode_coords_thw(
+            vision, rframe1.data(), rframe1.size(), rpy1.data(), rpx1.data(),
+            rpatches, 1, rgh, rgw, pe, err, sizeof(err));
+        require(remb1 != nullptr, std::string("8x8 grid_t=1 frame1 failed: ") + err);
+        std::vector<float> rout0(rmerged * 4608);
+        std::vector<float> rout1(rmerged * 4608);
+        require(vf_vision_embedding_copy(remb0, rout0.data(), rout0.size(), err, sizeof(err)),
+                std::string("copy 8x8 frame0 failed: ") + err);
+        require(vf_vision_embedding_copy(remb1, rout1.data(), rout1.size(), err, sizeof(err)),
+                std::string("copy 8x8 frame1 failed: ") + err);
+        vf_vision_embedding_free(remb0);
+        vf_vision_embedding_free(remb1);
+
+        std::vector<float> rboth;
+        rboth.reserve(rframe0.size() + rframe1.size());
+        rboth.insert(rboth.end(), rframe0.begin(), rframe0.end());
+        rboth.insert(rboth.end(), rframe1.begin(), rframe1.end());
+        std::vector<int32_t> rpy2, rpx2;
+        rpy2.insert(rpy2.end(), rpy1.begin(), rpy1.end());
+        rpy2.insert(rpy2.end(), rpy1.begin(), rpy1.end());
+        rpx2.insert(rpx2.end(), rpx1.begin(), rpx1.end());
+        rpx2.insert(rpx2.end(), rpx1.begin(), rpx1.end());
+        VfImageEmbedding* remb2 = vf_vision_encode_coords_thw(
+            vision, rboth.data(), rboth.size(), rpy2.data(), rpx2.data(),
+            rpatches * 2, 2, rgh, rgw, pe, err, sizeof(err));
+        require(remb2 != nullptr, std::string("8x8 grid_t=2 encode failed: ") + err);
+        std::vector<float> rout2(rout0.size() + rout1.size());
+        require(vf_vision_embedding_copy(remb2, rout2.data(), rout2.size(), err, sizeof(err)),
+                std::string("copy 8x8 grid_t=2 failed: ") + err);
+        vf_vision_embedding_free(remb2);
+        require(std::memcmp(rout2.data(), rout0.data(), rout0.size() * sizeof(float)) == 0,
+                "8x8 grid_t=2 slice 0 diverged from grid_t=1");
+        require(std::memcmp(rout2.data() + rout0.size(), rout1.data(), rout1.size() * sizeof(float)) == 0,
+                "8x8 grid_t=2 slice 1 diverged from grid_t=1");
         vf_vision_free(vision);
     }
     std::filesystem::remove(s1_4608);
