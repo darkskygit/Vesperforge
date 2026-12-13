@@ -9320,36 +9320,54 @@ mod tests {
 
     #[test]
     fn w1_c_changes_three_long_files_with_footers_scroll_to_bottom() {
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.set_connection_connected();
-        let make_patch = |path: &str| {
-            let mut body = String::new();
-            for i in 1..=20 {
-                body.push_str(&format!("+let line_{i} = \"value_{i}\";\n"));
-            }
-            format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,20 @@\n{body}")
+        use crate::tokens::RectExt;
+        use vf_harness_proto::workspace::{
+            GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind,
         };
-        let patch = format!(
-            "{}{}{}",
-            make_patch("src/one.rs"),
-            make_patch("src/two.rs"),
-            make_patch("src/three.rs")
+
+        let mut app = rich_app(false);
+        let make_file = |path: &str| {
+            let mut lines = Vec::new();
+            for i in 1..=20 {
+                lines.push(GitDiffLine {
+                    kind: GitLineKind::Added,
+                    old_line: None,
+                    new_line: Some(i),
+                    text: format!("let line_{i} = \"value_{i}\";"),
+                });
+            }
+            GitFileDiff {
+                path: path.to_owned(),
+                status: GitFileStatus::Modified,
+                added: 20,
+                removed: 0,
+                binary: false,
+                truncated: false,
+                hunks: vec![GitDiffHunk {
+                    old_start: 0,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: 20,
+                    lines,
+                }],
+            }
+        };
+        app.set_session_diff(
+            "rich",
+            GitDiffView {
+                git: true,
+                base: Some("dc737b5".to_owned()),
+                truncated: false,
+                files: vec![
+                    make_file("src/one.rs"),
+                    make_file("src/two.rs"),
+                    make_file("src/three.rs"),
+                ],
+            },
         );
-        app.apply_session_diff_json(
-            &serde_json::json!({
-                "session_uid": "s1",
-                "git": true,
-                "patch": patch,
-                "files": [
-                    { "path": "src/one.rs", "status": "modified", "added": 20, "removed": 0, "binary": false, "truncated": false },
-                    { "path": "src/two.rs", "status": "modified", "added": 20, "removed": 0, "binary": false, "truncated": false },
-                    { "path": "src/three.rs", "status": "modified", "added": 20, "removed": 0, "binary": false, "truncated": false }
-                ]
-            })
-            .to_string(),
-        );
-        app.right_stage_mode = crate::inspector::RightStageMode::Changes;
-        app.inspector_open = true;
+        app.set_reduced_motion(true);
+        app.handle_hit_action("topbar:changes", "", &mut Vec::new());
+        app.set_reduced_motion(false);
 
         let _ = app.render_frame(1280.0, 620.0, 1.0);
         assert!(app.right_stage_metrics.max_scroll_y > 0.0);
@@ -9359,17 +9377,19 @@ mod tests {
             y: 300.0,
             delta_x: 0.0,
             delta_y: 5000.0,
-            modifiers: KeyModifiers::default(),
+            delta_mode: 0,
         });
         let frame = app.render_frame(1280.0, 620.0, 1.0);
         assert!(app.diff_scroll_y > 0.0);
 
-        let last_footer = frame
+        let Some(last_footer) = frame
             .scene
             .hit_regions
             .iter()
             .find(|h| h.action == "diff:expand" && h.payload == "src/three.rs")
-            .expect("third file should render a +N lines footer");
+        else {
+            panic!("third file should render a +N lines footer");
+        };
         assert!(
             last_footer.rect.bottom() <= 620.0,
             "last file footer bottom {} must fit inside viewport 620.0",
@@ -9379,68 +9399,116 @@ mod tests {
 
     #[test]
     fn w1_c_member_peek_scrolls_when_lead_has_no_changes_and_apply_timer_arms() {
+        use crate::tokens::RectExt;
+        use vf_harness_proto::workspace::{
+            ApplyPatchResult, GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus,
+            GitLineKind,
+        };
+
         let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.set_connection_connected();
-        assert!(app.state.git_diff.is_none());
+        assert!(app.state.workspace_diff.is_none());
 
         let long_line = "let very_long_identifier_name_that_exceeds_drawer_width = 1234567890_1234567890_1234567890;";
-        let make_patch = |path: &str| {
-            let mut body = format!("+{long_line}\n");
+        let make_file = |path: &str| {
+            let mut lines = vec![GitDiffLine {
+                kind: GitLineKind::Added,
+                old_line: None,
+                new_line: Some(1),
+                text: long_line.to_owned(),
+            }];
             for i in 2..=18 {
-                body.push_str(&format!("+let m_{i} = {i};\n"));
+                lines.push(GitDiffLine {
+                    kind: GitLineKind::Added,
+                    old_line: None,
+                    new_line: Some(i),
+                    text: format!("let m_{i} = {i};"),
+                });
             }
-            format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,18 @@\n{body}")
+            GitFileDiff {
+                path: path.to_owned(),
+                status: GitFileStatus::Modified,
+                added: 18,
+                removed: 0,
+                binary: false,
+                truncated: false,
+                hunks: vec![GitDiffHunk {
+                    old_start: 0,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: 18,
+                    lines,
+                }],
+            }
         };
-        let patch = format!(
-            "{}{}{}",
-            make_patch("src/m1.rs"),
-            make_patch("src/m2.rs"),
-            make_patch("src/m3.rs")
-        );
-        let team_snap = serde_json::json!({
-            "team_id": 1,
-            "name": "t",
-            "lead_uid": "lead",
-            "members": [
-                { "uid": "lead", "name": "Lead", "role": "lead", "status": "idle", "branch_id": "main" },
-                { "uid": "w1", "name": "worker-1", "role": "worker", "status": "running", "branch_id": "main" }
-            ]
+        app.load_team_snapshot(team::TeamSnapshot {
+            team: 1,
+            name: Some("t".to_owned()),
+            lead: "lead".to_owned(),
+            last_seq: 0,
+            receive_external: false,
+            members: vec![
+                team::TeamMemberView {
+                    session: "lead".to_owned(),
+                    name: "Lead".to_owned(),
+                    lead: true,
+                    status: "idle".to_owned(),
+                    run: None,
+                    context_used: None,
+                    context_window: None,
+                    context_effective: None,
+                },
+                team::TeamMemberView {
+                    session: "w1".to_owned(),
+                    name: "worker-1".to_owned(),
+                    lead: false,
+                    status: "running".to_owned(),
+                    run: None,
+                    context_used: None,
+                    context_window: None,
+                    context_effective: None,
+                },
+            ],
+            wait_for: Vec::new(),
+            main: Vec::new(),
+            activity: Vec::new(),
+            changes: Vec::new(),
+            external_leads: Vec::new(),
         });
-        app.apply_team_snapshot_json(&team_snap.to_string());
-        app.apply_member_diff_json(
+        app.set_member_peek_data(
             "w1",
-            &serde_json::json!({
-                "session_uid": "w1",
-                "git": true,
-                "patch": patch,
-                "files": [
-                    { "path": "src/m1.rs", "status": "modified", "added": 18, "removed": 0, "binary": false, "truncated": false },
-                    { "path": "src/m2.rs", "status": "modified", "added": 18, "removed": 0, "binary": false, "truncated": false },
-                    { "path": "src/m3.rs", "status": "modified", "added": 18, "removed": 0, "binary": false, "truncated": false }
-                ]
-            })
-            .to_string(),
+            None,
+            Some(GitDiffView {
+                git: true,
+                base: Some("dc737b5".to_owned()),
+                truncated: false,
+                files: vec![
+                    make_file("src/m1.rs"),
+                    make_file("src/m2.rs"),
+                    make_file("src/m3.rs"),
+                ],
+            }),
         );
-        app.right_stage_mode = crate::inspector::RightStageMode::MemberPeek {
-            member_uid: "w1".to_owned(),
-        };
-        app.inspector_open = true;
+        app.set_reduced_motion(true);
+        app.handle_hit_action("team:peek", "w1", &mut Vec::new());
+        app.set_reduced_motion(false);
 
         let frame1 = app.render_frame(1280.0, 620.0, 1.0);
         assert!(app.right_stage_metrics.max_scroll_y > 0.0);
 
-        let line_hit = frame1
+        let Some(line_hit) = frame1
             .scene
             .hit_regions
             .iter()
             .find(|h| h.action == "diff:mention_line" && h.payload == "src/m1.rs:1")
-            .expect("member peek line hit");
+        else {
+            panic!("member peek line hit");
+        };
         let _ = app.dispatch_ui_event(UiEvent::Wheel {
             x: line_hit.rect.x + 8.0,
             y: line_hit.rect.y + 8.0,
             delta_x: 120.0,
             delta_y: 0.0,
-            modifiers: KeyModifiers::default(),
+            delta_mode: 0,
         });
         assert!(app.diff_scroll_x.get("src/m1.rs").copied().unwrap_or(0.0) > 0.0);
 
@@ -9449,30 +9517,32 @@ mod tests {
             y: 300.0,
             delta_x: 0.0,
             delta_y: 5000.0,
-            modifiers: KeyModifiers::default(),
+            delta_mode: 0,
         });
         let frame2 = app.render_frame(1280.0, 620.0, 1.0);
         assert!(app.diff_scroll_y > 0.0);
-        let last_footer = frame2
+        let Some(last_footer) = frame2
             .scene
             .hit_regions
             .iter()
             .find(|h| h.action == "diff:expand" && h.payload == "src/m3.rs")
-            .expect("member third file should render a +N lines footer");
+        else {
+            panic!("member third file should render a +N lines footer");
+        };
         assert!(last_footer.rect.bottom() <= 620.0);
 
         app.now_ms = 1000;
         app.apply_dialog = Some(crate::inspector::ApplyPreflightDialog {
-            target: crate::inspector::ApplyTarget::Worktree {
+            target: crate::inspector::ApplyTargetKind::Worktree {
                 session_uid: "s1".to_owned(),
             },
             target_label: "main".to_owned(),
-            result: crate::state::ApplyPatchResult {
-                dry_run: true,
+            result: ApplyPatchResult {
                 applied: false,
-                target: "main".to_owned(),
+                dry_run: true,
                 files: vec!["src/a.rs".to_owned()],
-                error: None,
+                conflicts: Vec::new(),
+                message: String::new(),
             },
             applying: false,
             opened_at_ms: 1000,
