@@ -761,3 +761,249 @@ fn engine_streams4_nextn_matches_w1_and_batches_draft_and_verify() {
         );
     }
 }
+
+#[test]
+fn context_store_snapshot_persists_and_restores_w1_and_w4_nextn_bit_exact() {
+    use std::sync::Arc;
+    use vesperforge::{
+        protocol::SamplingSpec,
+        session_cache::{CacheScope, SessionCache},
+        text::SNAPSHOT_BLOCK,
+        text_engine::{
+            Device, Event, LaneSpec, ModelDevice, Readout, SessionOpen, Snapshots, TextEngine,
+        },
+    };
+
+    let fixture = support::session_fixture("snapshot-e2e", false, false);
+    // Raise max_position_embeddings so a 4096-token chunk + tail fits on 256 GiB hosts too.
+    let cfg_path = fixture.root().join("config.json");
+    let mut cfg_json: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    cfg_json["max_position_embeddings"] = json!(8192);
+    cfg_json["text_config"]["max_position_embeddings"] = json!(8192);
+    std::fs::write(&cfg_path, serde_json::to_vec(&cfg_json).unwrap()).unwrap();
+
+    let cache_dir = fixture.root().join("ctx-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let model = TextModel::load_mtp(fixture.root()).unwrap();
+    assert_eq!(model.max_context(), 8192);
+    let weights = [0x42u8; 32];
+    let snap_end = model.layout().prefill_boundaries(5000)[0];
+    let prompt: Vec<u32> = (0..(snap_end + 64) as u32).map(|i| 1 + ((i * 13 + 5) % 27)).collect();
+    let ctx_len = prompt.len() + 64;
+    let boundaries = model.layout().prefill_boundaries(prompt.len());
+
+    // 1. Export snapshot at `snap_end` tokens with NextN MTP enabled into persistent SessionCache.
+    let cache = Arc::new(SessionCache::open(&cache_dir).unwrap());
+    let scope = CacheScope::durable(cache.clone());
+    let mut exporter = model.session(ctx_len).unwrap();
+    exporter.set_precision_mode(PrecisionMode::Exact);
+    exporter.set_plan(Plan::EXACT).unwrap();
+    exporter.enable_mtp().unwrap();
+    let domain = model.session_cache_domain(weights, &exporter);
+
+    // Run prefill up to `snap_end` and export blocks + anchor at the held snapshot boundary.
+    exporter.start_text_prefill(prompt.clone()).unwrap();
+    exporter.hold_snapshot_point();
+    while exporter.snapshot_boundary().map(|(at, _)| at) != Some(snap_end) {
+        assert!(exporter.prefill_step_greedy().unwrap().is_none());
+    }
+    let tip = scope.store(&domain, &prompt, snap_end, |ends, sink| {
+        exporter
+            .export_snapshot(snap_end, ends, true, |record| sink(record))
+            .unwrap();
+        true
+    });
+    assert!(tip.is_some(), "expected Bailing snapshot store to succeed");
+
+    // Reference cold prefill of the full prompt and 6 NextN decode tokens.
+    let mut cold = model.session(ctx_len).unwrap();
+    cold.set_precision_mode(PrecisionMode::Exact);
+    cold.set_plan(Plan::EXACT).unwrap();
+    cold.enable_mtp().unwrap();
+    let mut cold_tok = cold.prefill(&prompt).unwrap().token_id;
+    let mut cold_seq = vec![cold_tok];
+    while cold_seq.len() < 7 {
+        let draft = cold.mtp_draft(cold_tok).unwrap();
+        let step = cold.mtp_verify(cold_tok, draft, 7 - cold_seq.len()).unwrap();
+        for &tok in step.committed() {
+            cold_seq.push(tok);
+            cold_tok = tok;
+        }
+    }
+
+    // 2. Reopen SessionCache from disk and restore into a fresh W=1 session.
+    drop(scope);
+    Arc::into_inner(cache).unwrap().finish().unwrap();
+    let cache = Arc::new(SessionCache::open(&cache_dir).unwrap());
+    let scope = CacheScope::durable(cache.clone());
+    let restored = scope.find(&domain, &prompt, &boundaries).unwrap();
+    assert_eq!(restored.end, snap_end);
+    assert_eq!(restored.block_count(), snap_end / SNAPSHOT_BLOCK);
+
+    let mut resumed = model.session(ctx_len).unwrap();
+    resumed.set_precision_mode(PrecisionMode::Exact);
+    resumed.set_plan(Plan::EXACT).unwrap();
+    resumed.enable_mtp().unwrap();
+    restored.start(&mut resumed, prompt.clone()).unwrap();
+    let mut res_tok = loop {
+        if let Some(tok) = resumed.prefill_step_greedy().unwrap() {
+            break tok;
+        }
+    };
+    let mut res_seq = vec![res_tok];
+    while res_seq.len() < 7 {
+        let draft = resumed.mtp_draft(res_tok).unwrap();
+        let step = resumed.mtp_verify(res_tok, draft, 7 - res_seq.len()).unwrap();
+        for &tok in step.committed() {
+            res_seq.push(tok);
+            res_tok = tok;
+        }
+    }
+    assert_eq!(res_seq, cold_seq, "restored W=1 Bailing NextN must match cold prefill bit-for-bit");
+
+    // 3. Restore 4 concurrent lanes via TextEngine and verify W=4 NextN parity.
+    struct OwnedModelDevice {
+        inner: ModelDevice<'static>,
+        _model: Box<TextModel>,
+    }
+    impl OwnedModelDevice {
+        fn new(model: TextModel) -> Self {
+            let boxed = Box::new(model);
+            let model_ref: &'static TextModel = unsafe { &*(boxed.as_ref() as *const TextModel) };
+            Self { inner: ModelDevice::new(model_ref), _model: boxed }
+        }
+    }
+    impl Device for OwnedModelDevice {
+        fn open(&mut self, slot: usize, open: SessionOpen) -> Result<vesperforge::text_engine::Opened, vesperforge::text::TextError> { self.inner.open(slot, open) }
+        fn close(&mut self, slot: usize) { self.inner.close(slot); }
+        fn retire(&mut self, slot: usize) -> bool { self.inner.retire(slot) }
+        fn retired_due(&self, slots: &[usize]) -> Option<&'static str> { self.inner.retired_due(slots) }
+        fn release_retired(&mut self, reason: &'static str) { self.inner.release_retired(reason); }
+        fn set_context_limit(&mut self, slot: usize, limit: usize) -> Result<(), vesperforge::text::TextError> { self.inner.set_context_limit(slot, limit) }
+        fn facts(&self, slot: usize) -> vesperforge::text_engine::Facts { self.inner.facts(slot) }
+        fn batch_mtp(&self) -> bool { self.inner.batch_mtp() }
+        fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, vesperforge::text::TextError> { self.inner.prefill(slot, readout) }
+        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<vesperforge::text::CohortPrefill, vesperforge::text::TextError>> { self.inner.prefill_cohort(slots) }
+        fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, vesperforge::text::TextError>> { self.inner.decode(lanes) }
+        fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, vesperforge::text::TextError> { self.inner.decode_one(slot, token, readout) }
+        fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<Result<u32, vesperforge::text::TextError>> { self.inner.decode_sampled(lanes) }
+        fn mtp_draft(&mut self, slot: usize, token: u32) -> Result<u32, vesperforge::text::TextError> { self.inner.mtp_draft(slot, token) }
+        fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, vesperforge::text::TextError>> { self.inner.mtp_draft_batch(lanes) }
+        fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<vesperforge::text::MtpStep, vesperforge::text::TextError>> { self.inner.mtp_verify(lanes) }
+        fn batch_copy(&self) -> bool { self.inner.batch_copy() }
+        fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<vesperforge::text::CopyStep, vesperforge::text::TextError> { self.inner.copy_step(slot, token, max_rows) }
+        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<vesperforge::text::CopyStep>, vesperforge::text::TextError> { self.inner.copy_batch(lanes) }
+        fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), vesperforge::text::TextError> { self.inner.restart_snapshot_prefill(slot) }
+        fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, vesperforge::text::TextError> { self.inner.capture(slot, ragged) }
+        fn evict(&mut self) -> u64 { self.inner.evict() }
+        fn now(&self) -> std::time::Duration { self.inner.now() }
+    }
+
+    let model_w4 = TextModel::load_mtp(fixture.root()).unwrap();
+    let ragged = model_w4.layout().session_cache_domain(weights, Plan::EXACT, true, true);
+    let streaming = model_w4.streaming_weights();
+    let mut engine = TextEngine::new(Box::new(OwnedModelDevice::new(model_w4)));
+    let mut lane_ids = Vec::new();
+    for _ in 0..4 {
+        let found = scope.find(&domain, &prompt, &boundaries).unwrap();
+        let (lane, opened) = engine
+            .admit(LaneSpec {
+                open: SessionOpen {
+                    prompt: prompt.clone(),
+                    context: Some(ctx_len),
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: true,
+                    snapshots: Some(Snapshots {
+                        scope: scope.clone(),
+                        canonical: domain.clone(),
+                        ragged: ragged.clone(),
+                        plan: None,
+                        restored: Some((found, false)),
+                        weights: streaming.clone(),
+                    }),
+                },
+                readout: Readout {
+                    spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
+                    mask: None,
+                },
+                limit: 7,
+            })
+            .unwrap();
+        assert_eq!(opened.cached_tokens, snap_end);
+        lane_ids.push(lane);
+    }
+    let mut w4_tokens: std::collections::BTreeMap<_, Vec<u32>> = std::collections::BTreeMap::new();
+    loop {
+        let events = engine.tick();
+        if events.is_empty() {
+            break;
+        }
+        for event in events {
+            match event {
+                Event::Started { lane, token } => w4_tokens.entry(lane).or_default().push(token),
+                Event::Tokens { lane, tokens } => w4_tokens.entry(lane).or_default().extend(tokens),
+                Event::Failed { lane, error } => panic!("restored W=4 lane {lane:?} failed: {error}"),
+                _ => {}
+            }
+        }
+    }
+    for (idx, lane) in lane_ids.iter().enumerate() {
+        assert_eq!(
+            w4_tokens.get(lane).map(Vec::as_slice),
+            Some(cold_seq.as_slice()),
+            "restored W=4 Bailing NextN lane {idx} must match cold prefill bit-for-bit"
+        );
+    }
+
+    // 4. Verify CLI --context-cache save -> restore under PrecisionMode::Auto.
+    let cli_cache = fixture.root().join("cli-ctx-cache");
+    let req_path = fixture.root().join("snap-req.jsonl");
+    std::fs::write(
+        &req_path,
+        format!(
+            "{}\n",
+            json!({
+                "id": "snap-cli",
+                "prompt_ids": prompt,
+                "max_tokens": 7,
+                "return_token_ids": true,
+                "ignore_eos": true
+            })
+        ),
+    )
+    .unwrap();
+    let run_cli = || -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+            .args([
+                "--model",
+                fixture.root().to_str().unwrap(),
+                "--requests",
+                req_path.to_str().unwrap(),
+                "--streams",
+                "1",
+                "--precision",
+                "auto",
+                "--context-cache",
+                cli_cache.to_str().unwrap(),
+            ])
+            .env_remove("VESPERFORGE_MTP")
+            .env_remove("VESPERFORGE_BAILING_YARN_1M")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|v| v["type"] == "request")
+            .unwrap()
+    };
+    let save_row = run_cli();
+    let restore_row = run_cli();
+    assert_eq!(save_row["cached_tokens"].as_u64(), Some(0));
+    assert_eq!(restore_row["cached_tokens"].as_u64(), Some(snap_end as u64));
+    assert_eq!(restore_row["token_ids"], save_row["token_ids"]);
+}

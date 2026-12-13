@@ -336,6 +336,11 @@ struct LatentKvPage {
                         ? mx::zeros({rows, q8_row_bytes(kv_lora_rank, qk_rope_dim)}, mx::uint8)
                         : Array(0.0f)),
           capacity_rows(rows) {}
+
+    LatentKvPage(int rows, Array data, LatentKvMode mode)
+        : bf16_latent(mode == LatentKvMode::bf16 ? std::move(data) : Array(0.0f)),
+          q8_packed(mode == LatentKvMode::q8_0 ? std::move(data) : Array(0.0f)),
+          capacity_rows(rows) {}
 };
 
 // Demand-paged latent MLA KV pool. Starts at 0 pages and appends fixed
@@ -356,6 +361,9 @@ public:
     int qk_rope_dim() const { return qk_rope_dim_; }
     int latent_dim() const { return kv_lora_rank_ + qk_rope_dim_; }
     int q8_row_bytes() const { return LatentKvPage::q8_row_bytes(kv_lora_rank_, qk_rope_dim_); }
+    int raw_row_bytes() const {
+        return mode_ == LatentKvMode::bf16 ? latent_dim() * 2 : q8_row_bytes();
+    }
     int page_rows() const { return page_rows_; }
     int max_rows() const { return max_rows_; }
     int length() const { return length_; }
@@ -552,6 +560,52 @@ public:
     void reset() {
         pages_.clear();
         length_ = 0;
+    }
+
+    // Read raw stored rows [row_start, row_start + count) without dequantizing,
+    // returning a contiguous evaluated array ([count, latent_dim] BF16 or
+    // [count, q8_row_bytes] uint8).
+    Array read_raw_rows_eval(int row_start, int count) const {
+        if (row_start < 0 || count < 0 || row_start + count > length_) {
+            throw std::out_of_range("latent KV raw read out of range");
+        }
+        if (count == 0) {
+            return mode_ == LatentKvMode::bf16
+                       ? mx::zeros({0, latent_dim()}, mx::bfloat16)
+                       : mx::zeros({0, q8_row_bytes()}, mx::uint8);
+        }
+        const int cols = mode_ == LatentKvMode::bf16 ? latent_dim() : q8_row_bytes();
+        std::vector<Array> parts;
+        int pos = row_start;
+        int remaining = count;
+        while (remaining > 0) {
+            const size_t page_idx = static_cast<size_t>(pos / page_rows_);
+            const int page_off = pos % page_rows_;
+            const auto& page = *pages_.at(page_idx);
+            const int take = std::min(remaining, page.capacity_rows - page_off);
+            const Array& storage = mode_ == LatentKvMode::bf16 ? page.bf16_latent : page.q8_packed;
+            parts.push_back(mx::slice(storage, {page_off, 0}, {page_off + take, cols}));
+            pos += take;
+            remaining -= take;
+        }
+        Array joined = parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(parts, 0);
+        Array out = mx::contiguous(joined);
+        mx::eval(out);
+        return out;
+    }
+
+    void install_page(size_t page_idx, std::shared_ptr<LatentKvPage> page) {
+        if (page_idx >= pages_.size()) {
+            pages_.resize(page_idx + 1);
+        }
+        pages_[page_idx] = std::move(page);
+    }
+
+    void set_length(int new_length) {
+        if (new_length < 0 || new_length > capacity_rows()) {
+            throw std::out_of_range("latent KV length exceeds installed page capacity");
+        }
+        length_ = new_length;
     }
 
 private:

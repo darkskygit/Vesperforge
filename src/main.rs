@@ -1538,7 +1538,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
 
     // Under `auto`, GLM defaults to long indexed NAX prefill, a host-admitted wired budget and
     // a 2 GiB MLX cache; explicit flags and `--precision exact|fast` keep their meaning.
-    if (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55) && options.context_cache.is_some() {
+    if (checkpoint.inkling2 || checkpoint.ernie55) && options.context_cache.is_some() {
         return Err("This checkpoint does not support disk snapshots".into());
     }
 

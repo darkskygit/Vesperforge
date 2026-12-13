@@ -459,6 +459,261 @@ std::vector<uint32_t> glm_speculate(void* session, uint32_t token, int position,
     return {draft, step.tokens[0], step.tokens[1], step.count, step.draft};
 }
 
+// ---------------------------------------------------------------------------------------
+// Bailing V3 (Ling-3.2): KDA + paged latent MLA (BF16 and Q8_0) + NextN MTP.
+
+vf::bailing::LinearWeight bailing_rand_linear(int out_dim, int in_dim, std::mt19937& rng, float scale = 0.08f) {
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> buf(static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim));
+    for (float& v : buf) v = dist(rng);
+    return vf::bailing::LinearWeight::make_dense(
+        mx::astype(Array(buf.data(), {out_dim, in_dim}, mx::float32), mx::bfloat16));
+}
+
+Array bailing_rand_bf16(const mx::Shape& shape, std::mt19937& rng, float scale = 0.08f) {
+    size_t count = 1;
+    for (int d : shape) count *= static_cast<size_t>(d);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> buf(count);
+    for (float& v : buf) v = dist(rng);
+    return mx::astype(Array(buf.data(), shape, mx::float32), mx::bfloat16);
+}
+
+Array bailing_ones_bf16(const mx::Shape& shape) {
+    return mx::ones(shape, mx::bfloat16);
+}
+
+vf::bailing::MlaLayerWeights bailing_rand_mla(const vf::bailing::BailingV3Config& cfg, std::mt19937& rng) {
+    vf::bailing::MlaLayerWeights m;
+    const int d = cfg.hidden_size;
+    const int q_dim = cfg.num_heads * cfg.qk_head_dim();
+    m.q_proj = bailing_rand_linear(q_dim, d, rng);
+    m.kv_a_proj_with_mqa = bailing_rand_linear(cfg.latent_dim(), d, rng);
+    m.kv_a_layernorm = bailing_ones_bf16({cfg.kv_lora_rank});
+    m.kv_b_proj = bailing_rand_linear(cfg.num_heads * (cfg.qk_nope_dim + cfg.v_head_dim), cfg.kv_lora_rank, rng);
+    m.g_proj = bailing_rand_linear(cfg.num_heads, d, rng);
+    m.dense = bailing_rand_linear(d, cfg.num_heads * cfg.v_head_dim, rng);
+    return m;
+}
+
+vf::bailing::KdaLayerWeights bailing_rand_kda(const vf::bailing::BailingV3Config& cfg, std::mt19937& rng) {
+    vf::bailing::KdaLayerWeights k;
+    const int d = cfg.hidden_size;
+    const int kd = cfg.kda_proj_dim();
+    k.q_proj = bailing_rand_linear(kd, d, rng);
+    k.k_proj = bailing_rand_linear(kd, d, rng);
+    k.v_proj = bailing_rand_linear(kd, d, rng);
+    k.f_proj = bailing_rand_linear(kd, d, rng);
+    k.g_proj = bailing_rand_linear(kd, d, rng);
+    k.b_proj = bailing_rand_linear(cfg.num_heads, d, rng);
+    k.o_proj = bailing_rand_linear(d, kd, rng);
+    k.q_conv1d = bailing_rand_bf16({kd, 1, cfg.short_conv_kernel_size}, rng, 0.2f);
+    k.k_conv1d = bailing_rand_bf16({kd, 1, cfg.short_conv_kernel_size}, rng, 0.2f);
+    k.v_conv1d = bailing_rand_bf16({kd, 1, cfg.short_conv_kernel_size}, rng, 0.2f);
+    k.a_log = mx::full({cfg.num_heads}, -1.5f, mx::float32);
+    k.dt_bias = mx::zeros({kd}, mx::float32);
+    k.o_norm = bailing_ones_bf16({cfg.head_dim});
+    return k;
+}
+
+vf::bailing::DenseMlpWeights bailing_rand_dense_mlp(int d, int inter, std::mt19937& rng) {
+    vf::bailing::DenseMlpWeights m;
+    m.gate_proj = bailing_rand_linear(inter, d, rng);
+    m.up_proj = bailing_rand_linear(inter, d, rng);
+    m.down_proj = bailing_rand_linear(d, inter, rng);
+    return m;
+}
+
+vf::bailing::MoeLayerWeights bailing_rand_moe(const vf::bailing::BailingV3Config& cfg, std::mt19937& rng) {
+    vf::bailing::MoeLayerWeights m;
+    const int d = cfg.hidden_size;
+    const int inter = cfg.moe_inter_size;
+    const int e = cfg.num_experts;
+    m.gate = bailing_rand_linear(e, d, rng, 0.2f);
+    m.expert_bias = mx::zeros({e}, mx::float32);
+    auto [gw, gs] = vf::bailing::quantize_fp8_block_128_3d(mx::astype(bailing_rand_bf16({e, inter, d}, rng), mx::float32));
+    auto [uw, us] = vf::bailing::quantize_fp8_block_128_3d(mx::astype(bailing_rand_bf16({e, inter, d}, rng), mx::float32));
+    auto [dw, ds] = vf::bailing::quantize_fp8_block_128_3d(mx::astype(bailing_rand_bf16({e, d, inter}, rng), mx::float32));
+    m.gate_bank = vf::bailing::ExpertBank3D::make_fp8_block(gw, gs);
+    m.up_bank = vf::bailing::ExpertBank3D::make_fp8_block(uw, us);
+    m.down_bank = vf::bailing::ExpertBank3D::make_fp8_block(dw, ds);
+    m.shared_gate = bailing_rand_linear(inter, d, rng);
+    m.shared_up = bailing_rand_linear(inter, d, rng);
+    m.shared_down = bailing_rand_linear(d, inter, rng);
+    return m;
+}
+
+std::unique_ptr<vf::Model> make_bailing_model(vf::bailing::LatentKvMode kv_mode, uint32_t seed) {
+    auto cfg = vf::bailing::BailingV3Config::mini_air();
+    cfg.kv_page_rows = 256;  // Exercise cross-page MTP boundary (row 255 -> page 1) at small lengths.
+    std::mt19937 rng(seed);
+    vf::bailing::BailingModel bm(cfg);
+    bm.word_embeddings = bailing_rand_bf16({cfg.vocab_size, cfg.hidden_size}, rng, 0.2f);
+    bm.final_norm = bailing_ones_bf16({cfg.hidden_size});
+    bm.lm_head = bailing_rand_linear(cfg.vocab_size, cfg.hidden_size, rng, 0.1f);
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        auto& lw = bm.layers[static_cast<size_t>(l)];
+        lw.input_layernorm = bailing_ones_bf16({cfg.hidden_size});
+        lw.post_attention_layernorm = bailing_ones_bf16({cfg.hidden_size});
+        if (cfg.is_mla_layer(l)) lw.mla = bailing_rand_mla(cfg, rng);
+        else lw.kda = bailing_rand_kda(cfg, rng);
+        if (cfg.is_moe_layer(l)) lw.moe = bailing_rand_moe(cfg, rng);
+        else lw.dense_mlp = bailing_rand_dense_mlp(cfg.hidden_size, cfg.dense_inter_size, rng);
+    }
+    vf::bailing::MtpLayerWeights mtp;
+    mtp.enorm = bailing_ones_bf16({cfg.hidden_size});
+    mtp.hnorm = bailing_ones_bf16({cfg.hidden_size});
+    mtp.final_layernorm = bailing_ones_bf16({cfg.hidden_size});
+    mtp.eh_proj = bailing_rand_linear(cfg.hidden_size, 2 * cfg.hidden_size, rng);
+    mtp.input_layernorm = bailing_ones_bf16({cfg.hidden_size});
+    mtp.post_attention_layernorm = bailing_ones_bf16({cfg.hidden_size});
+    mtp.mla = bailing_rand_mla(cfg, rng);
+    mtp.moe = bailing_rand_moe(cfg, rng);
+    bm.mtp = std::move(mtp);
+    bm.validate();
+
+    auto model = std::make_unique<vf::Model>(false, false);
+    model->max_context = static_cast<size_t>(cfg.max_position_embeddings);
+    model->bailing_kv_mode = kv_mode;
+    model->bailing_identity = vf::bailing::compute_identity(bm, kv_mode);
+    model->bailing = std::move(bm);
+    model->bailing_finished = true;
+    return model;
+}
+
+void test_bailing() {
+    mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    for (auto kv_mode : {vf::bailing::LatentKvMode::bf16, vf::bailing::LatentKvMode::q8_0}) {
+        auto model = make_bailing_model(kv_mode, 20261213u);
+        auto other = make_bailing_model(kv_mode, 20261299u);
+        const auto& cfg = model->bailing->config;
+        const auto prompt = random_prompt(600, static_cast<uint32_t>(cfg.vocab_size), 42u);
+        const uint64_t snap_len = 512;
+
+        for (bool mtp : {false, true}) {
+            void* ref = nullptr;
+            void* fresh = nullptr;
+            check(vf_text_session_new_bounded(model.get(), 1024, &ref, error, sizeof error), "bailing ref session");
+            check(vf_text_session_new_bounded(model.get(), 1024, &fresh, error, sizeof error), "bailing fresh session");
+            auto& ref_s = *static_cast<vf::Session*>(ref);
+            auto& fresh_s = *static_cast<vf::Session*>(fresh);
+            ref_s.bailing->mtp_enabled = mtp;
+            fresh_s.bailing->mtp_enabled = mtp;
+
+            // Prefill [0, 512) in two 256-token chunks and export snapshot.
+            std::vector<int32_t> i32_prompt(prompt.begin(), prompt.end());
+            vf::bailing::forward_prefill(*model->bailing, *ref_s.bailing, {i32_prompt.data(), 256}, vf::precision::exact);
+            vf::bailing::forward_prefill(*model->bailing, *ref_s.bailing, {i32_prompt.data() + 256, 256}, vf::precision::exact);
+            const Snapshot snap = capture(ref, snap_len);
+
+            // Restore into fresh session and verify bit-exact re-export.
+            check(restore(fresh, snap), "bailing restore");
+            require(capture(fresh, snap_len) == snap, "bailing re-export bytes differ");
+
+            // Continue prefill [512, 600) on both and compare final logits bit-for-bit.
+            Array ref_logits = vf::bailing::forward_prefill(
+                *model->bailing, *ref_s.bailing, {i32_prompt.data() + snap_len, prompt.size() - snap_len},
+                vf::precision::exact);
+            Array got_logits = vf::bailing::forward_prefill(
+                *model->bailing, *fresh_s.bailing, {i32_prompt.data() + snap_len, prompt.size() - snap_len},
+                vf::precision::exact);
+            mx::eval({ref_logits, got_logits});
+            require(mx::array_equal(mx::view(ref_logits, mx::uint32), mx::view(got_logits, mx::uint32)).item<bool>(),
+                    "bailing post-restore prefill logits differ");
+
+            int32_t tok = mx::argmax(ref_logits, -1).item<int32_t>();
+            if (mtp) {
+                // Verify immediate NextN draft + verify parity after restore.
+                auto d_ref = vf::bailing::forward_mtp_draft(
+                    *model->bailing, *ref_s.bailing, ref_s.bailing->last_hidden(), tok,
+                    ref_s.bailing->position() - 1, vf::precision::exact);
+                auto d_got = vf::bailing::forward_mtp_draft(
+                    *model->bailing, *fresh_s.bailing, fresh_s.bailing->last_hidden(), tok,
+                    fresh_s.bailing->position() - 1, vf::precision::exact);
+                require(d_ref.draft_token == d_got.draft_token, "bailing NextN draft token differs");
+
+                int32_t pair[2] = {tok, d_ref.draft_token};
+                auto v_ref = vf::bailing::forward_mtp_verify(*model->bailing, *ref_s.bailing, pair, vf::precision::exact);
+                auto v_got = vf::bailing::forward_mtp_verify(*model->bailing, *fresh_s.bailing, pair, vf::precision::exact);
+                require(v_ref.emitted == v_got.emitted && v_ref.accepted_drafts == v_got.accepted_drafts,
+                        "bailing NextN verify result differs");
+            } else {
+                std::vector<vf::bailing::BailingSession*> r_vec{&*ref_s.bailing};
+                std::vector<vf::bailing::BailingSession*> f_vec{&*fresh_s.bailing};
+                Array dl_ref = vf::bailing::forward_decode_batch(*model->bailing, r_vec, {&tok, 1}, vf::precision::exact);
+                Array dl_got = vf::bailing::forward_decode_batch(*model->bailing, f_vec, {&tok, 1}, vf::precision::exact);
+                mx::eval({dl_ref, dl_got});
+                require(mx::array_equal(mx::view(dl_ref, mx::uint32), mx::view(dl_got, mx::uint32)).item<bool>(),
+                        "bailing post-restore decode logits differ");
+            }
+
+            // Rejection checks: wrong mtp_enabled, wrong weights, duplicate begin, mid-stream abort.
+            void* wrong_mtp = nullptr;
+            check(vf_text_session_new_bounded(model.get(), 1024, &wrong_mtp, error, sizeof error), "wrong mtp session");
+            static_cast<vf::Session*>(wrong_mtp)->bailing->mtp_enabled = !mtp;
+            require(restore(wrong_mtp, snap) != 0, "bailing must reject mismatched mtp_enabled");
+            vf_text_session_free(wrong_mtp);
+
+            void* wrong_model = nullptr;
+            check(vf_text_session_new_bounded(other.get(), 1024, &wrong_model, error, sizeof error), "wrong model session");
+            static_cast<vf::Session*>(wrong_model)->bailing->mtp_enabled = mtp;
+            require(restore(wrong_model, snap) != 0, "bailing must reject mismatched weight identity");
+            vf_text_session_free(wrong_model);
+
+            // Duplicate begin + abort cleanup.
+            void* imp1 = nullptr;
+            void* imp2 = nullptr;
+            check(vf_text_session_snapshot_begin(fresh, snap.length, snap.anchor.data(), snap.anchor.size(),
+                                                 0, nullptr, nullptr, nullptr, &imp1, error, sizeof error),
+                  "bailing begin 1");
+            require(vf_text_session_snapshot_begin(fresh, snap.length, snap.anchor.data(), snap.anchor.size(),
+                                                   0, nullptr, nullptr, nullptr, &imp2, error, sizeof error) != 0,
+                    "bailing must reject duplicate active snapshot begin");
+            vf_text_session_snapshot_abort(imp1);
+            require(fresh_s.bailing->position() == 0, "abort must reset bailing session");
+            check(restore(fresh, snap), "bailing restore after abort");
+
+            // Corrupted block checksum rejected.
+            Snapshot bad = snap;
+            bad.blocks[0][16] ^= 0xff;
+            require(restore(fresh, bad) != 0, "bailing must reject corrupted block");
+
+            vf_text_session_free(fresh);
+            vf_text_session_free(ref);
+        }
+
+        // Non-256-aligned tail test (snap_len = 300) with kv_page_rows = 512 (multi-block page + tail).
+        auto tail_model = make_bailing_model(kv_mode, 20261277u);
+        tail_model->bailing->config.kv_page_rows = 512;
+        tail_model->bailing_identity = vf::bailing::compute_identity(*tail_model->bailing, kv_mode);
+        const auto tail_prompt = random_prompt(340, static_cast<uint32_t>(tail_model->bailing->config.vocab_size), 99u);
+        std::vector<int32_t> i32_tail(tail_prompt.begin(), tail_prompt.end());
+        void* tref = nullptr;
+        void* tfresh = nullptr;
+        check(vf_text_session_new_bounded(tail_model.get(), 1024, &tref, error, sizeof error), "tail ref");
+        check(vf_text_session_new_bounded(tail_model.get(), 1024, &tfresh, error, sizeof error), "tail fresh");
+        auto& tref_s = *static_cast<vf::Session*>(tref);
+        auto& tfresh_s = *static_cast<vf::Session*>(tfresh);
+        tref_s.bailing->mtp_enabled = true;
+        tfresh_s.bailing->mtp_enabled = true;
+        vf::bailing::forward_prefill(*tail_model->bailing, *tref_s.bailing, {i32_tail.data(), 300}, vf::precision::exact);
+        const Snapshot tsnap = capture(tref, 300);
+        require(tsnap.blocks.size() == 1, "expected 1 full block for 300-token tail snapshot");
+        check(restore(tfresh, tsnap), "bailing tail restore");
+        require(capture(tfresh, 300) == tsnap, "bailing tail re-export differs");
+        Array tl_ref = vf::bailing::forward_prefill(
+            *tail_model->bailing, *tref_s.bailing, {i32_tail.data() + 300, 40}, vf::precision::exact);
+        Array tl_got = vf::bailing::forward_prefill(
+            *tail_model->bailing, *tfresh_s.bailing, {i32_tail.data() + 300, 40}, vf::precision::exact);
+        mx::eval({tl_ref, tl_got});
+        require(mx::array_equal(mx::view(tl_ref, mx::uint32), mx::view(tl_got, mx::uint32)).item<bool>(),
+                "bailing tail post-restore logits differ");
+        vf_text_session_free(tfresh);
+        vf_text_session_free(tref);
+    }
+    std::printf("PASS bailing (bf16 + q8_0, mtp off/on, tail, rejections + abort)\n");
+}
+
 }  // namespace snapshot_test
 
 int main(int argc, char** argv) {
@@ -516,6 +771,9 @@ int main(int argc, char** argv) {
                               glm_decode, glm_speculate};
             test(graph, &dense);
             vf_text_model_free(glm);
+        }
+        if (wanted("bailing")) {
+            test_bailing();
         }
         std::printf("ALL PASSED\n");
         return 0;

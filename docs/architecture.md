@@ -99,7 +99,9 @@ lanes of `2,048` tokens each, keeping the same `4,096` rows per call
 The exact plan shares projections across up to four decode
 lanes. NextN drafts and verifies two rows per lane across widths 1 to 4 (up to
 eight total rows in one exact trunk pass) and maintains its prefix across
-ordinary decode steps. Disk prompt snapshots are unavailable for Ling-3.2, Inkling-2-Mini and ERNIE 5.5 Flash Preview.
+ordinary decode steps. Streaming disk prompt snapshots cover KDA recurrent state,
+paged latent MLA blocks and NextN prefix caches in both BF16 and Q8 modes. Disk
+prompt snapshots remain unavailable for Inkling-2-Mini and ERNIE 5.5 Flash Preview.
 
 ERNIE 5.5 Flash Preview uses four mHC residual streams across 43 layers.
 Layer 0 uses a dense SiTU-GLU MLP. The remaining layers use latent MoE with

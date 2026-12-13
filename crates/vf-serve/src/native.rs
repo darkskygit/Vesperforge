@@ -1249,7 +1249,7 @@ impl NativeText {
             return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
         }
         // Snapshots name the weights by the files this model loaded, never by the paths.
-        if !checkpoint.bailing && !checkpoint.inkling2 && !checkpoint.ernie55 {
+        if !checkpoint.inkling2 && !checkpoint.ernie55 {
             if let Err(error) = model.fingerprint_source_weights_steps(self.digest_cache.as_deref(), cooperative).await {
                 eprintln!("Checkpoint weights changed during startup: {error}");
                 drop(model);

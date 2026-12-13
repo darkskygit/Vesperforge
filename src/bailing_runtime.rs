@@ -534,6 +534,7 @@ impl TextModel {
                 "vesperforge: note: Bailing Q3 draft head disabled (insufficient unified memory headroom), using BF16 draft head"
             );
         }
+        let source = Arc::new(PinnedSource::open(path).map_err(|err| file_error(path, err))?);
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_bailing_model_new(&native_config, u32::from(kv_q8), &mut native, err, cap)
@@ -564,8 +565,18 @@ impl TextModel {
             mtp: manifest.has_mtp_weights(),
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
-            source: None,
-            effective_weight_fingerprint: [0; 32],
+            source: Some(source),
+            effective_weight_fingerprint: {
+                let mut hasher = crate::moss_lora::Sha256::new();
+                hasher.update(b"bailing-effective-v1");
+                hasher.update(&[u8::from(kv_q8), u8::from(manifest.has_mtp_weights())]);
+                hasher.update(&(cfg.max_position_embeddings as u64).to_le_bytes());
+                hasher.update(&(native_config.original_max_position_embeddings as u64).to_le_bytes());
+                hasher.update(&native_config.yarn_factor.to_le_bytes());
+                hasher.update(&native_config.yarn_mscale.to_le_bytes());
+                hasher.update(&native_config.yarn_mscale_all_dim.to_le_bytes());
+                hasher.finalize()
+            },
         };
         let fp8_banks = load_weights(native, &manifest)
             .await

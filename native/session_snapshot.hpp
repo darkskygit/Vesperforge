@@ -29,6 +29,7 @@
 //           One i32 saved row capacity per trunk QSA layer follows the walk.
 
 #include "attention.hpp"
+#include "bailing_snapshot.hpp"
 #include "deepseek41.hpp"
 #include "glm53.hpp"
 #include "ple.hpp"
@@ -79,6 +80,28 @@ void export_deepseek(dsv41::Session& state, const dsv41::Model& model,
     }
     if (anchor) {
         auto record = dsv41::export_anchor(state, identity);
+        sink(true, length, record, 0);
+    }
+}
+
+template<class Sink>
+void export_bailing(const bailing::BailingSession& state,
+                    const bailing::SnapshotIdentity& identity, uint64_t length,
+                    std::span<const uint64_t> ends, bool anchor, Sink&& sink) {
+    if (static_cast<uint64_t>(state.position()) != length) {
+        throw std::invalid_argument("Bailing snapshot length mismatch");
+    }
+    for (uint64_t end : ends) {
+        if (!end || end > length || end % bailing::kSnapshotBlockTokens) {
+            throw std::invalid_argument("invalid Bailing snapshot block end");
+        }
+        auto record = bailing::export_block(state, identity, static_cast<int>(end));
+        if (!sink(false, end, record, 0)) {
+            return;
+        }
+    }
+    if (anchor) {
+        auto record = bailing::export_anchor(state, identity);
         sink(true, length, record, 0);
     }
 }

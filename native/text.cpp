@@ -132,6 +132,7 @@ struct Model {
     std::optional<ernie55::Ernie55Model> ernie55;
     bool ernie55_finished = false;
     bailing::LatentKvMode bailing_kv_mode = bailing::LatentKvMode::bf16;
+    bailing::SnapshotIdentity bailing_identity;
     int bailing_shared_size = 0;
     bool bailing_finished = false;
     const void* deepseek_reader = nullptr;
@@ -6096,6 +6097,7 @@ int vf_bailing_finish(void* handle, char* error, size_t capacity) noexcept {
         if (!handle) throw std::invalid_argument("invalid Bailing model");
         auto& model = *static_cast<vf::Model*>(handle);
         vf::bailing::finish_weights(model.bailing.value(), model.bailing_shared_size);
+        model.bailing_identity = vf::bailing::compute_identity(model.bailing.value(), model.bailing_kv_mode);
         model.bailing_finished = true;
     });
 }
@@ -9084,13 +9086,15 @@ extern "C" int vf_text_session_snapshot_export(
         }
         auto& session = *static_cast<vf::Session*>(handle);
         if (session.inkling2 || session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
-        if (session.bailing) throw std::invalid_argument("Bailing sessions do not support disk snapshots");
         const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record, uint32_t cells) {
             return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size(), cells);
         };
         if (session.deepseek) {
             vf::snapshot::export_deepseek(*session.deepseek, *session.model.deepseek,
                 session.model.deepseek_identity, length, {ends, count}, anchor, write);
+        } else if (session.bailing) {
+            vf::snapshot::export_bailing(*session.bailing, session.model.bailing_identity,
+                length, {ends, count}, anchor, write);
         } else {
             vf::snapshot::export_session(session, static_cast<int64_t>(length), {ends, count}, anchor, write);
         }
@@ -9101,6 +9105,7 @@ struct SnapshotImporterHandle {
     vf::Session& session;
     uint64_t length;
     std::unique_ptr<vf::dsv41::SnapshotImporter> deepseek;
+    std::unique_ptr<vf::bailing::SnapshotImporter> bailing;
     std::unique_ptr<vf::snapshot::Importer<vf::Session>> regular;
 };
 
@@ -9126,8 +9131,7 @@ extern "C" int vf_text_session_snapshot_begin(
             throw std::invalid_argument("another snapshot import is already active on this session");
         }
         if (session.inkling2 || session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
-        if (session.bailing) throw std::invalid_argument("Bailing sessions do not support disk snapshots");
-        auto importer = std::make_unique<SnapshotImporterHandle>(SnapshotImporterHandle{session, length, {}, {}});
+        auto importer = std::make_unique<SnapshotImporterHandle>(SnapshotImporterHandle{session, length, {}, {}, {}});
         if (session.deepseek) {
             if (fault) throw std::invalid_argument("DeepSeek snapshots have no QSA cells");
             auto& state = *session.deepseek;
@@ -9137,6 +9141,15 @@ extern "C" int vf_text_session_snapshot_begin(
             importer->deepseek = std::make_unique<vf::dsv41::SnapshotImporter>(
                 state, std::span<const uint8_t>{anchor, anchor_size},
                 session.model.deepseek_identity, static_cast<int>(length));
+        } else if (session.bailing) {
+            if (fault) throw std::invalid_argument("Bailing snapshots have no QSA cells");
+            session.reset();
+            if (length > static_cast<uint64_t>(session.context_len)) {
+                throw std::invalid_argument("Bailing snapshot exceeds session context limit");
+            }
+            importer->bailing = std::make_unique<vf::bailing::SnapshotImporter>(
+                *session.bailing, std::span<const uint8_t>{anchor, anchor_size},
+                session.model.bailing_identity, static_cast<int>(length));
         } else {
             session.reset();
             const int limit = session.limit_snapshot_capacity ? session.context_len : 0;
@@ -9164,6 +9177,8 @@ extern "C" int vf_text_session_snapshot_block(
         std::span<const uint8_t> record{bytes, size};
         if (importer.deepseek) {
             importer.deepseek->stage_block(index, record);
+        } else if (importer.bailing) {
+            importer.bailing->stage_block(index, record);
         } else {
             importer.regular->stage_block(index, record);
         }
@@ -9195,6 +9210,15 @@ extern "C" int vf_text_session_snapshot_finish(
                 } else {
                     session.deepseek_copy->reset();
                 }
+            }
+            return;
+        }
+        if (importer->bailing) {
+            try {
+                importer->bailing->finish();
+            } catch (...) {
+                session.reset();
+                throw;
             }
             return;
         }
@@ -9230,6 +9254,11 @@ extern "C" void vf_text_session_snapshot_abort(void* importer_handle) noexcept {
     }
     if (importer->regular) {
         importer->regular.reset();
+        if (active) {
+            importer->session.reset();
+        }
+    } else if (importer->bailing) {
+        importer->bailing.reset();
         if (active) {
             importer->session.reset();
         }
