@@ -1414,18 +1414,20 @@ void test_qwen4_e2e_verify_and_bit_exact_parity(vf::Model& model,
         CHECK(vf_text_session_snapshot_export(&snap_src, 256, &end256, 1, true, sink, &snap,
                                               snap_err, sizeof(snap_err)) == 0,
               "snapshot export failed: %s", snap_err);
-        std::vector<const uint8_t*> ptrs;
-        std::vector<size_t> sizes;
-        for (const auto& blk : snap.blocks) {
-            ptrs.push_back(blk.data());
-            sizes.push_back(blk.size());
-        }
         vf::Session snap_dst(model, 512);
         snap_dst.attach_flash_dflash2(dflash_model);
-        CHECK(vf_text_session_snapshot_import(&snap_dst, 256, ptrs.data(), sizes.data(), ptrs.size(),
-                                              snap.anchor.data(), snap.anchor.size(), nullptr, 0, nullptr, nullptr, nullptr,
-                                              snap_err, sizeof(snap_err)) == 0,
-              "snapshot import failed: %s", snap_err);
+        void* importer = nullptr;
+        CHECK(vf_text_session_snapshot_begin(&snap_dst, 256, snap.anchor.data(), snap.anchor.size(),
+                                             0, nullptr, nullptr, nullptr, &importer,
+                                             snap_err, sizeof(snap_err)) == 0,
+              "snapshot begin failed: %s", snap_err);
+        for (size_t i = 0; i < snap.blocks.size(); ++i) {
+            CHECK(vf_text_session_snapshot_block(importer, i, snap.blocks[i].data(), snap.blocks[i].size(),
+                                                 snap_err, sizeof(snap_err)) == 0,
+                  "snapshot block failed: %s", snap_err);
+        }
+        CHECK(vf_text_session_snapshot_finish(importer, nullptr, snap_err, sizeof(snap_err)) == 0,
+              "snapshot finish failed: %s", snap_err);
         CHECK(snap_dst.flash_dflash2->valid &&
               snap_dst.flash_dflash2->state.committed_length() == 256 &&
               snap_dst.flash_dflash2->state.valid_count == 0,

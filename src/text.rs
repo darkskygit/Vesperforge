@@ -5273,17 +5273,34 @@ impl TextSession<'_> {
         blocks: &[&[u8]],
         anchor: &[u8],
     ) -> Result<(), TextError> {
-        self.start_text_prefill_snapshot(tokens, restored, blocks, anchor, None)
+        self.start_text_prefill_snapshot(tokens, restored, blocks.len(), anchor, None, |index, stage| {
+            let block = blocks.get(index).ok_or_else(|| TextError::other("missing snapshot block".into()))?;
+            stage(block)
+        })
     }
 
-    pub(crate) fn start_text_prefill_snapshot(
+    pub(crate) fn start_text_prefill_snapshot<F>(
         &mut self,
         tokens: Vec<u32>,
         restored: usize,
-        blocks: &[&[u8]],
+        block_count: usize,
         anchor: &[u8],
         paging: Option<PagedFaultContext>,
-    ) -> Result<(), TextError> {
+        mut stream_block: F,
+    ) -> Result<(), TextError>
+    where
+        F: FnMut(usize, &mut dyn FnMut(&[u8]) -> Result<(), TextError>) -> Result<(), TextError>,
+    {
+        struct ImportGuard(*mut c_void);
+        impl Drop for ImportGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: The handle came from vf_text_session_snapshot_begin and was not consumed by finish.
+                    unsafe { vf_text_session_snapshot_abort(self.0) };
+                }
+            }
+        }
+
         self.check_ids(&tokens, 0)?;
         if !self.prefill_boundaries(tokens.len()).contains(&restored) {
             return Err(TextError::other("a restored prefix must end at a chunk boundary".into()));
@@ -5305,10 +5322,9 @@ impl TextSession<'_> {
             self.probe_kv_growth(0, restored)?;
             0
         };
-        let pointers: Vec<*const u8> = blocks.iter().map(|block| block.as_ptr()).collect();
-        let sizes: Vec<usize> = blocks.iter().map(|block| block.len()).collect();
+        let mut raw_importer: *mut c_void = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
-            // Native takes ownership on entry, including when import fails.
+            // Native takes ownership of the paging provider on entry, including when begin fails.
             let (fault, context, drop_context) = match paging {
                 Some(provider) if pages > 0 => (
                     Some(fault_snapshot_cells as SnapshotFault),
@@ -5317,10 +5333,28 @@ impl TextSession<'_> {
                 ),
                 _ => (None, std::ptr::null_mut(), None),
             };
-            vf_text_session_snapshot_import(
-                self.native.as_ptr(), restored as u64, pointers.as_ptr(), sizes.as_ptr(), blocks.len(),
-                anchor.as_ptr(), anchor.len(), tokens.as_ptr(), pages, fault, context, drop_context, err, cap,
+            vf_text_session_snapshot_begin(
+                self.native.as_ptr(), restored as u64, anchor.as_ptr(), anchor.len(),
+                pages, fault, context, drop_context, &mut raw_importer, err, cap,
             )
+        })?;
+        let mut guard = ImportGuard(raw_importer);
+        for index in 0..block_count {
+            let importer = guard.0;
+            let mut staged = false;
+            stream_block(index, &mut |bytes| {
+                staged = true;
+                native_call(|err, cap| unsafe {
+                    vf_text_session_snapshot_block(importer, index, bytes.as_ptr(), bytes.len(), err, cap)
+                })
+            })?;
+            if !staged {
+                return Err(TextError::other("snapshot block reader produced no bytes".into()));
+            }
+        }
+        let importer = std::mem::replace(&mut guard.0, std::ptr::null_mut());
+        native_call(|err, cap| unsafe {
+            vf_text_session_snapshot_finish(importer, tokens.as_ptr(), err, cap)
         })?;
         if self.dflash2_active() {
             self.set_dflash2_expected_prompt_tokens(tokens.len())?;
@@ -8054,12 +8088,20 @@ unsafe extern "C" {
         sink: unsafe extern "C" fn(*mut c_void, u32, u64, *const u8, usize, u32) -> bool, user: *mut c_void,
         error: *mut c_char, capacity: usize,
     ) -> i32;
-    fn vf_text_session_snapshot_import(
-        session: *mut c_void, length: u64, blocks: *const *const u8, sizes: *const usize, count: usize,
-        anchor: *const u8, anchor_size: usize, tokens: *const u32, physical_pages: i32,
-        fault: Option<SnapshotFault>, context: *mut c_void,
-        drop_context: Option<unsafe extern "C" fn(*mut c_void)>, error: *mut c_char, capacity: usize,
+    fn vf_text_session_snapshot_begin(
+        session: *mut c_void, length: u64, anchor: *const u8, anchor_size: usize,
+        physical_pages: i32, fault: Option<SnapshotFault>, context: *mut c_void,
+        drop_context: Option<unsafe extern "C" fn(*mut c_void)>,
+        out_importer: *mut *mut c_void, error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_text_session_snapshot_block(
+        importer: *mut c_void, index: usize, bytes: *const u8, size: usize,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_session_snapshot_finish(
+        importer: *mut c_void, tokens: *const u32, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_session_snapshot_abort(importer: *mut c_void);
     fn vf_text_session_savepoint(
         session: *mut c_void, id: *mut u64, error: *mut c_char, capacity: usize,
     ) -> i32;
@@ -10956,10 +10998,7 @@ mod tests {
         let hit_domain = model_a_reloaded.session_cache_domain(fp_a, &hit_session);
         let plan = scope.probe(&hit_domain, &tokens, &[256]).unwrap();
         let restored = scope.load(&plan).unwrap();
-        let restored_blocks = restored.blocks();
-        hit_session
-            .start_text_prefill_restored(tokens.clone(), 256, &restored_blocks, restored.anchor())
-            .unwrap();
+        restored.start(&mut hit_session, tokens.clone()).unwrap();
         assert_eq!(hit_session.prefill_step_greedy().unwrap(), Some(seed_a));
         let restored_logits: Vec<u32> = hit_session
             .decode(seed_a)
@@ -11521,10 +11560,7 @@ mod tests {
         let domain_a = model_a.session_cache_domain(fp_a, &restore_session);
         let plan = scope.probe(&domain_a, &tokens, &[256]).unwrap();
         let restored = scope.load(&plan).unwrap();
-        let blocks = restored.blocks();
-        restore_session
-            .start_text_prefill_restored(tokens.clone(), 256, &blocks, restored.anchor())
-            .unwrap();
+        restored.start(&mut restore_session, tokens.clone()).unwrap();
         assert_eq!(restore_session.prefill_step_greedy().unwrap(), Some(seed_a));
         let restored_logits: Vec<u32> = restore_session
             .decode(seed_a)

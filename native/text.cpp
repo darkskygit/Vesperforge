@@ -365,6 +365,7 @@ struct Session {
     int context_len;
     bool limit_snapshot_capacity = false;
     bool preserve_dflash_on_savepoint = false;
+    void* active_snapshot_importer = nullptr;
     std::vector<Cache> layers;
     std::vector<glm53::Cache> glm;
     std::optional<dsv41::Session> deepseek;
@@ -502,6 +503,9 @@ struct Session {
     }
 
     void reset() {
+        if (active_snapshot_importer) {
+            throw std::invalid_argument("cannot reset a session while a snapshot import is active");
+        }
         savepoints.clear();
         bailing_savepoints.clear();
         ernie55_savepoints.clear();
@@ -8888,37 +8892,94 @@ extern "C" int vf_text_session_snapshot_export(
     });
 }
 
-// Reset the session and rebuild it at `length` tokens from `count` block records (in order)
-// and one anchor. `tokens` (null or `length` ids) are the restored inputs: a Flash MTP head
-// that follows the trunk takes them as its copy history. A failed import leaves a reset session.
-extern "C" int vf_text_session_snapshot_import(
-    void* handle, uint64_t length, const uint8_t* const* blocks, const size_t* sizes, size_t count,
-    const uint8_t* anchor, size_t anchor_size, const uint32_t* tokens,
+struct SnapshotImporterHandle {
+    vf::Session& session;
+    uint64_t length;
+    std::unique_ptr<vf::dsv41::SnapshotImporter> deepseek;
+    std::unique_ptr<vf::snapshot::Importer<vf::Session>> regular;
+};
+
+// Begin an incremental snapshot import at `length` tokens from `anchor`. Callers then feed
+// each 256-token block via `vf_text_session_snapshot_block` and finalize with
+// `vf_text_session_snapshot_finish` (or clean up early with `vf_text_session_snapshot_abort`).
+extern "C" int vf_text_session_snapshot_begin(
+    void* handle, uint64_t length, const uint8_t* anchor, size_t anchor_size,
     int physical_pages, vf::qsa_paged::FaultCellsFn fault, void* context, void (*drop_context)(void*),
-    char* error, size_t capacity) noexcept {
+    void** out_importer, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        // Claim the provider before any fallible work. On a partial import, the reset
-        // releases the pools before this local owner drops the last reference.
         std::shared_ptr<void> owner;
         if (drop_context) owner = std::shared_ptr<void>(context, drop_context);
         if ((context && !drop_context) || bool(fault) != bool(owner) || (fault && physical_pages <= 0)) {
             throw std::invalid_argument("invalid snapshot paging arguments");
         }
-        if (!handle || !anchor || (count && (!blocks || !sizes))) {
+        if (!handle || !anchor || !out_importer) {
             throw std::invalid_argument("invalid snapshot import arguments");
         }
+        *out_importer = nullptr;
         auto& session = *static_cast<vf::Session*>(handle);
+        if (session.active_snapshot_importer) {
+            throw std::invalid_argument("another snapshot import is already active on this session");
+        }
         if (session.inkling2 || session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
         if (session.bailing) throw std::invalid_argument("Bailing sessions do not support disk snapshots");
-        std::vector<std::span<const uint8_t>> records;
-        records.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            records.emplace_back(blocks[i], sizes[i]);
-        }
+        auto importer = std::make_unique<SnapshotImporterHandle>(SnapshotImporterHandle{session, length, {}, {}});
         if (session.deepseek) {
             if (fault) throw std::invalid_argument("DeepSeek snapshots have no QSA cells");
-            vf::snapshot::import_deepseek(*session.deepseek, session.model.deepseek_identity,
-                                         length, records, {anchor, anchor_size});
+            auto& state = *session.deepseek;
+            if (state.active_turn || state.active_step || length > static_cast<uint64_t>(state.context_limit)) {
+                throw std::invalid_argument("DeepSeek snapshot does not fit this session");
+            }
+            importer->deepseek = std::make_unique<vf::dsv41::SnapshotImporter>(
+                state, std::span<const uint8_t>{anchor, anchor_size},
+                session.model.deepseek_identity, static_cast<int>(length));
+        } else {
+            session.reset();
+            const int limit = session.limit_snapshot_capacity ? session.context_len : 0;
+            importer->regular = std::make_unique<vf::snapshot::Importer<vf::Session>>(
+                session, static_cast<int64_t>(length), std::span<const uint8_t>{anchor, anchor_size},
+                limit, vf::snapshot::Paging{fault, owner, physical_pages, 0});
+        }
+        void* raw = importer.release();
+        session.active_snapshot_importer = raw;
+        *out_importer = raw;
+    });
+}
+
+extern "C" int vf_text_session_snapshot_block(
+    void* importer_handle, size_t index, const uint8_t* bytes, size_t size,
+    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!importer_handle || (size && !bytes)) {
+            throw std::invalid_argument("invalid snapshot block arguments");
+        }
+        auto& importer = *static_cast<SnapshotImporterHandle*>(importer_handle);
+        if (importer.session.active_snapshot_importer != importer_handle) {
+            throw std::invalid_argument("stale snapshot importer handle");
+        }
+        std::span<const uint8_t> record{bytes, size};
+        if (importer.deepseek) {
+            importer.deepseek->stage_block(index, record);
+        } else {
+            importer.regular->stage_block(index, record);
+        }
+    });
+}
+
+extern "C" int vf_text_session_snapshot_finish(
+    void* importer_handle, const uint32_t* tokens, char* error, size_t capacity) noexcept {
+    std::unique_ptr<SnapshotImporterHandle> importer(static_cast<SnapshotImporterHandle*>(importer_handle));
+    return vf::call(error, capacity, [&] {
+        if (!importer) {
+            throw std::invalid_argument("invalid snapshot importer handle");
+        }
+        auto& session = importer->session;
+        if (session.active_snapshot_importer != importer_handle) {
+            throw std::invalid_argument("stale snapshot importer handle");
+        }
+        session.active_snapshot_importer = nullptr;
+        const uint64_t length = importer->length;
+        if (importer->deepseek) {
+            importer->deepseek->finish();
             session.copy_streak_active = false;
             if (session.deepseek_copy) {
                 if (tokens && length > 0) {
@@ -8932,11 +8993,8 @@ extern "C" int vf_text_session_snapshot_import(
             }
             return;
         }
-        session.reset();
         try {
-            const int limit = session.limit_snapshot_capacity ? session.context_len : 0;
-            vf::snapshot::import_session(session, static_cast<int64_t>(length), records, {anchor, anchor_size},
-                                         limit, {fault, owner, physical_pages, 0});
+            importer->regular->finish();
             if (tokens && session.flash_mtp && session.flash_mtp->valid) {
                 session.flash_mtp->copy.append({tokens, static_cast<size_t>(length)});
                 if (session.model.flash_mtp->shortlist) {
@@ -8956,4 +9014,21 @@ extern "C" int vf_text_session_snapshot_import(
             throw;
         }
     });
+}
+
+extern "C" void vf_text_session_snapshot_abort(void* importer_handle) noexcept {
+    if (!importer_handle) return;
+    std::unique_ptr<SnapshotImporterHandle> importer(static_cast<SnapshotImporterHandle*>(importer_handle));
+    const bool active = importer->session.active_snapshot_importer == importer_handle;
+    if (active) {
+        importer->session.active_snapshot_importer = nullptr;
+    }
+    if (importer->regular) {
+        importer->regular.reset();
+        if (active) {
+            importer->session.reset();
+        }
+    } else {
+        importer->deepseek.reset();
+    }
 }

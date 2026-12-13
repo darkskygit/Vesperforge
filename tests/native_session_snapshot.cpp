@@ -78,15 +78,20 @@ Snapshot capture(void* session, uint64_t length) {
 }
 
 int restore(void* session, const Snapshot& snapshot) {
-    std::vector<const uint8_t*> blocks;
-    std::vector<size_t> sizes;
-    for (const auto& block : snapshot.blocks) {
-        blocks.push_back(block.data());
-        sizes.push_back(block.size());
+    void* importer = nullptr;
+    int rc = vf_text_session_snapshot_begin(session, snapshot.length, snapshot.anchor.data(),
+                                            snapshot.anchor.size(), 0, nullptr, nullptr, nullptr,
+                                            &importer, error, sizeof error);
+    if (rc != 0) return rc;
+    for (size_t i = 0; i < snapshot.blocks.size(); ++i) {
+        rc = vf_text_session_snapshot_block(importer, i, snapshot.blocks[i].data(),
+                                            snapshot.blocks[i].size(), error, sizeof error);
+        if (rc != 0) {
+            vf_text_session_snapshot_abort(importer);
+            return rc;
+        }
     }
-    return vf_text_session_snapshot_import(session, snapshot.length, blocks.data(), sizes.data(), blocks.size(),
-                                           snapshot.anchor.data(), snapshot.anchor.size(), nullptr, 0, nullptr, nullptr, nullptr,
-                                           error, sizeof error);
+    return vf_text_session_snapshot_finish(importer, nullptr, error, sizeof error);
 }
 
 struct ColdSnapshot {
@@ -112,16 +117,21 @@ struct ColdSnapshot {
 };
 
 int restore_paged(void* session, const Snapshot& snapshot, bool readable = true) {
-    std::vector<const uint8_t*> blocks;
-    std::vector<size_t> sizes;
+    void* importer = nullptr;
+    int rc = vf_text_session_snapshot_begin(session, snapshot.length, snapshot.anchor.data(),
+                                            snapshot.anchor.size(), 3, ColdSnapshot::fault,
+                                            new ColdSnapshot{snapshot, readable}, ColdSnapshot::drop,
+                                            &importer, error, sizeof error);
+    if (rc != 0) return rc;
     for (size_t i = 0; i < snapshot.blocks.size(); ++i) {
-        blocks.push_back(snapshot.blocks[i].data());
-        sizes.push_back(snapshot.blocks[i].size() - snapshot.cells[i] * vf::qsa_paged::cell_bytes);
+        const size_t hot = snapshot.blocks[i].size() - snapshot.cells[i] * vf::qsa_paged::cell_bytes;
+        rc = vf_text_session_snapshot_block(importer, i, snapshot.blocks[i].data(), hot, error, sizeof error);
+        if (rc != 0) {
+            vf_text_session_snapshot_abort(importer);
+            return rc;
+        }
     }
-    return vf_text_session_snapshot_import(session, snapshot.length, blocks.data(), sizes.data(), blocks.size(),
-                                           snapshot.anchor.data(), snapshot.anchor.size(), nullptr, 3,
-                                           ColdSnapshot::fault, new ColdSnapshot{snapshot, readable},
-                                           ColdSnapshot::drop, error, sizeof error);
+    return vf_text_session_snapshot_finish(importer, nullptr, error, sizeof error);
 }
 
 std::vector<int32_t> positions(int first, int count) {

@@ -146,6 +146,11 @@ void check_snapshot(const vf::Model& model, vf::Session& source, Store& store) {
         vf::Session resident(model, 4096);
         store.restore(resident, pages, false, 4096);
         expect(!resident.layers[0].attention.paged, "small snapshot should stay resident");
+        for (int layer = 0; layer < layers; ++layer) {
+            const auto& cache = resident.layers[layer].attention;
+            expect(cache.keys && cache.values && cache.keys->is_available() && cache.values->is_available(),
+                   "resident restore must preallocate target capacity without lazy slice_update");
+        }
         Store replay;
         replay.capture(resident);
         expect(replay.blocks == store.blocks && replay.anchor == store.anchor, "resident snapshot round trip");
@@ -204,9 +209,18 @@ void check_snapshot_abi(const vf::Model& model, vf::Session& source, Store& stor
 
     int drops = 0;
     auto import = [&](vf::Session& session, const std::vector<uint8_t>& anchor) {
-        return vf_text_session_snapshot_import(&session, length, blocks.data(), sizes.data(), blocks.size(),
-                                               anchor.data(), anchor.size(), nullptr, 3, fault,
-                                               new Provider{store, drops}, release, error, sizeof(error));
+        void* importer = nullptr;
+        int rc = vf_text_session_snapshot_begin(&session, length, anchor.data(), anchor.size(), 3, fault,
+                                                new Provider{store, drops}, release, &importer, error, sizeof(error));
+        if (rc != 0) return rc;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            rc = vf_text_session_snapshot_block(importer, i, blocks[i], sizes[i], error, sizeof(error));
+            if (rc != 0) {
+                vf_text_session_snapshot_abort(importer);
+                return rc;
+            }
+        }
+        return vf_text_session_snapshot_finish(importer, nullptr, error, sizeof(error));
     };
     {
         vf::Session restored(model, 4096);
@@ -226,9 +240,26 @@ void check_snapshot_abi(const vf::Model& model, vf::Session& source, Store& stor
         expect(import(restored, store.anchor) == 0, error);
         restored.reset();
         expect(drops == 3, "reset did not release the provider");
+
+        // Mid-stream abort after staging block 0 must free staged buffers and release the provider.
+        // A concurrent second begin on the same session must be rejected without clobbering state.
+        void* partial = nullptr;
+        expect(vf_text_session_snapshot_begin(&restored, length, store.anchor.data(), store.anchor.size(), 3, fault,
+                                              new Provider{store, drops}, release, &partial, error, sizeof(error)) == 0,
+               error);
+        void* dup = nullptr;
+        expect(vf_text_session_snapshot_begin(&restored, length, store.anchor.data(), store.anchor.size(), 3, fault,
+                                              new Provider{store, drops}, release, &dup, error, sizeof(error)) != 0,
+               "concurrent begin on same session must fail");
+        expect(dup == nullptr && drops == 4, "rejected duplicate begin must release its provider");
+        expect(vf_text_session_snapshot_block(partial, 0, blocks[0], sizes[0], error, sizeof(error)) == 0, error);
+        vf_text_session_snapshot_abort(partial);
+        expect(drops == 5 && !restored.layers[0].attention.paged,
+               "mid-stream abort did not release provider or reset session");
+
         expect(import(restored, store.anchor) == 0, error);
     }
-    expect(drops == 4, "session destruction did not release the provider");
+    expect(drops == 6, "session destruction did not release the provider");
 }
 
 void check_clock_and_rollback(const vf::Model& model, Store& store, const Array& source) {

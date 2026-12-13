@@ -290,59 +290,68 @@ inline std::vector<uint8_t> export_anchor(const Session& session,
     return w.finish_with_checksum();
 }
 
-inline void import_snapshot(Session& session,
-                            std::span<const std::span<const uint8_t>> blocks,
-                            std::span<const uint8_t> anchor_bytes,
-                            const SnapshotIdentity& expected_identity, int expected_cursor = -1) {
-    detail::Reader ar(anchor_bytes);
-    if (ar.u32() != kAnchorMagic) {
-        throw std::invalid_argument("deepseek41 snapshot: invalid anchor magic");
-    }
-    if (ar.u32() != kSnapshotVersion) {
-        throw std::invalid_argument("deepseek41 snapshot: unsupported anchor version");
-    }
-    if (expected_identity.weight_digest == 0 || expected_identity.config_digest == 0) {
-        throw std::invalid_argument("deepseek41 snapshot: unbound model identity");
-    }
-    if (!(ar.read_identity() == expected_identity)) {
-        throw std::invalid_argument("deepseek41 snapshot: anchor identity mismatch");
+class SnapshotImporter {
+public:
+    SnapshotImporter(Session& session,
+                     std::span<const uint8_t> anchor_bytes,
+                     const SnapshotIdentity& expected_identity,
+                     int expected_cursor = -1)
+        : session_(session),
+          identity_(expected_identity),
+          anchor_bytes_(anchor_bytes.begin(), anchor_bytes.end()),
+          ar_(anchor_bytes_),
+          staged_(session.config, session.context_limit, session.rng.state) {
+        if (ar_.u32() != kAnchorMagic) {
+            throw std::invalid_argument("deepseek41 snapshot: invalid anchor magic");
+        }
+        if (ar_.u32() != kSnapshotVersion) {
+            throw std::invalid_argument("deepseek41 snapshot: unsupported anchor version");
+        }
+        if (identity_.weight_digest == 0 || identity_.config_digest == 0) {
+            throw std::invalid_argument("deepseek41 snapshot: unbound model identity");
+        }
+        if (!(ar_.read_identity() == identity_)) {
+            throw std::invalid_argument("deepseek41 snapshot: anchor identity mismatch");
+        }
+        cursor_ = ar_.i32();
+        if (cursor_ < 0 || cursor_ > session_.context_limit || (expected_cursor >= 0 && cursor_ != expected_cursor)) {
+            throw std::invalid_argument("deepseek41 snapshot: anchor cursor out of bounds");
+        }
+        expected_blocks_ = cursor_ / kSnapshotBlockTokens;
+        for (auto& pool : staged_.global_pools) {
+            const int rows = cursor_ / pool.ratio();
+            if (rows > 0) {
+                pool.ensure_capacity(rows);
+            }
+        }
     }
 
-    const int cursor = ar.i32();
-    if (cursor < 0 || cursor > session.context_limit || (expected_cursor >= 0 && cursor != expected_cursor)) {
-        throw std::invalid_argument("deepseek41 snapshot: anchor cursor out of bounds");
-    }
-    const int expected_blocks = cursor / kSnapshotBlockTokens;
-    if (static_cast<int>(blocks.size()) != expected_blocks) {
-        throw std::invalid_argument("deepseek41 snapshot: block count does not match anchor cursor");
-    }
+    int expected_blocks() const noexcept { return expected_blocks_; }
 
-    Session staged(session.config, session.context_limit, session.rng.state);
-
-    for (int b = 0; b < expected_blocks; ++b) {
-        detail::Reader br(blocks[static_cast<size_t>(b)]);
+    void stage_block(size_t index, std::span<const uint8_t> block) {
+        if (index != static_cast<size_t>(next_block_) || next_block_ >= expected_blocks_) {
+            throw std::invalid_argument("deepseek41 snapshot: block index out of order");
+        }
+        detail::Reader br(block);
         if (br.u32() != kBlockMagic) {
             throw std::invalid_argument("deepseek41 snapshot: invalid block magic");
         }
         if (br.u32() != kSnapshotVersion) {
             throw std::invalid_argument("deepseek41 snapshot: unsupported block version");
         }
-        if (expected_identity.weight_digest == 0 || expected_identity.config_digest == 0) {
-            throw std::invalid_argument("deepseek41 snapshot: unbound model identity");
-        }
-        if (!(br.read_identity() == expected_identity)) {
+        if (!(br.read_identity() == identity_)) {
             throw std::invalid_argument("deepseek41 snapshot: block identity mismatch");
         }
         const int tok_start = br.i32();
         const int tok_end = br.i32();
-        if (tok_start != b * kSnapshotBlockTokens || tok_end != tok_start + kSnapshotBlockTokens) {
+        if (tok_start != next_block_ * kSnapshotBlockTokens || tok_end != tok_start + kSnapshotBlockTokens) {
             throw std::invalid_argument("deepseek41 snapshot: non-contiguous block token range");
         }
-        if (br.u32() != staged.global_pools.size()) {
+        if (br.u32() != staged_.global_pools.size()) {
             throw std::invalid_argument("deepseek41 snapshot: block owner count mismatch");
         }
-        for (size_t i = 0; i < staged.global_pools.size(); ++i) {
-            auto& pool = staged.global_pools[i];
+        for (size_t i = 0; i < staged_.global_pools.size(); ++i) {
+            auto& pool = staged_.global_pools[i];
             const int ratio = br.i32();
             const int count = br.i32();
             const int main_stride = br.i32();
@@ -362,93 +371,122 @@ inline void import_snapshot(Session& session,
             pool.append_host_rows(main_tmp.data(), idx_tmp.data(), count);
         }
         br.require_eof();
+        ++next_block_;
     }
 
-    if (ar.u32() != staged.global_pools.size()) {
-        throw std::invalid_argument("deepseek41 snapshot: anchor owner count mismatch");
-    }
-    for (size_t i = 0; i < staged.global_pools.size(); ++i) {
-        auto& pool = staged.global_pools[i];
-        const int ratio = ar.i32();
-        const int total_rows = ar.i32();
-        const int tail_rows = ar.i32();
-        const int main_stride = ar.i32();
-        const int index_stride = ar.i32();
-        if (ratio != pool.ratio() || main_stride != pool.main_stride() ||
-            index_stride != pool.index_stride() || total_rows != cursor / ratio ||
-            tail_rows < 0 || pool.length() + tail_rows != total_rows) {
-            throw std::invalid_argument("deepseek41 snapshot: anchor tail geometry mismatch");
+    void finish() {
+        if (next_block_ != expected_blocks_) {
+            throw std::invalid_argument("deepseek41 snapshot: block count does not match anchor cursor");
         }
-        if (tail_rows > 0) {
-            std::vector<uint8_t> main_tmp(static_cast<size_t>(tail_rows) * main_stride);
-            std::vector<uint8_t> idx_tmp(static_cast<size_t>(tail_rows) * index_stride);
-            for (int r = 0; r < tail_rows; ++r) {
-                auto mb = ar.bytes(static_cast<size_t>(main_stride));
-                auto ib = ar.bytes(static_cast<size_t>(index_stride));
-                std::memcpy(main_tmp.data() + static_cast<size_t>(r) * main_stride, mb.data(), mb.size());
-                std::memcpy(idx_tmp.data() + static_cast<size_t>(r) * index_stride, ib.data(), ib.size());
+        if (ar_.u32() != staged_.global_pools.size()) {
+            throw std::invalid_argument("deepseek41 snapshot: anchor owner count mismatch");
+        }
+        for (size_t i = 0; i < staged_.global_pools.size(); ++i) {
+            auto& pool = staged_.global_pools[i];
+            const int ratio = ar_.i32();
+            const int total_rows = ar_.i32();
+            const int tail_rows = ar_.i32();
+            const int main_stride = ar_.i32();
+            const int index_stride = ar_.i32();
+            if (ratio != pool.ratio() || main_stride != pool.main_stride() ||
+                index_stride != pool.index_stride() || total_rows != cursor_ / ratio ||
+                tail_rows < 0 || pool.length() + tail_rows != total_rows) {
+                throw std::invalid_argument("deepseek41 snapshot: anchor tail geometry mismatch");
             }
-            pool.append_host_rows(main_tmp.data(), idx_tmp.data(), tail_rows);
-        }
-
-        auto& pend = staged.ratio2_pending[i];
-        pend.has_pending = ar.u8() != 0;
-        pend.pending_pos = ar.i32();
-        const uint32_t kv_len = ar.u32();
-        const auto pending_width = pend.has_pending ? static_cast<uint32_t>(staged.config.head_dim) : 0u;
-        if (kv_len != pending_width) {
-            throw std::invalid_argument("invalid DeepSeek snapshot pending KV width");
-        }
-        std::vector<float> kv_v(kv_len);
-        for (uint32_t j = 0; j < kv_len; ++j) kv_v[j] = ar.f32();
-        const uint32_t sc_len = ar.u32();
-        if (sc_len != pending_width) {
-            throw std::invalid_argument("invalid DeepSeek snapshot pending score width");
-        }
-        std::vector<float> sc_v(sc_len);
-        for (uint32_t j = 0; j < sc_len; ++j) sc_v[j] = ar.f32();
-        if (pend.has_pending) {
-            if (ratio != 2 || !(cursor % 2) || pend.pending_pos != cursor - 1) {
-                throw std::invalid_argument("deepseek41 snapshot: invalid ratio-2 pending state");
+            if (tail_rows > 0) {
+                std::vector<uint8_t> main_tmp(static_cast<size_t>(tail_rows) * main_stride);
+                std::vector<uint8_t> idx_tmp(static_cast<size_t>(tail_rows) * index_stride);
+                for (int r = 0; r < tail_rows; ++r) {
+                    auto mb = ar_.bytes(static_cast<size_t>(main_stride));
+                    auto ib = ar_.bytes(static_cast<size_t>(index_stride));
+                    std::memcpy(main_tmp.data() + static_cast<size_t>(r) * main_stride, mb.data(), mb.size());
+                    std::memcpy(idx_tmp.data() + static_cast<size_t>(r) * index_stride, ib.data(), ib.size());
+                }
+                pool.append_host_rows(main_tmp.data(), idx_tmp.data(), tail_rows);
             }
-            auto kb = mx::allocator::malloc(kv_len * sizeof(float));
-            auto sb = mx::allocator::malloc(sc_len * sizeof(float));
-            std::memcpy(kb.buffer().raw_ptr(), kv_v.data(), kv_len * sizeof(float));
-            std::memcpy(sb.buffer().raw_ptr(), sc_v.data(), sc_len * sizeof(float));
-            pend.kv_f32 = Array(std::move(kb), {1, static_cast<int>(kv_len)}, mx::float32);
-            pend.score_f32 = Array(std::move(sb), {1, static_cast<int>(sc_len)}, mx::float32);
+
+            auto& pend = staged_.ratio2_pending[i];
+            pend.has_pending = ar_.u8() != 0;
+            pend.pending_pos = ar_.i32();
+            const uint32_t kv_len = ar_.u32();
+            const auto pending_width = pend.has_pending ? static_cast<uint32_t>(staged_.config.head_dim) : 0u;
+            if (kv_len != pending_width) {
+                throw std::invalid_argument("invalid DeepSeek snapshot pending KV width");
+            }
+            std::vector<float> kv_v(kv_len);
+            for (uint32_t j = 0; j < kv_len; ++j) kv_v[j] = ar_.f32();
+            const uint32_t sc_len = ar_.u32();
+            if (sc_len != pending_width) {
+                throw std::invalid_argument("invalid DeepSeek snapshot pending score width");
+            }
+            std::vector<float> sc_v(sc_len);
+            for (uint32_t j = 0; j < sc_len; ++j) sc_v[j] = ar_.f32();
+            if (pend.has_pending) {
+                if (ratio != 2 || !(cursor_ % 2) || pend.pending_pos != cursor_ - 1) {
+                    throw std::invalid_argument("deepseek41 snapshot: invalid ratio-2 pending state");
+                }
+                auto kb = mx::allocator::malloc(kv_len * sizeof(float));
+                auto sb = mx::allocator::malloc(sc_len * sizeof(float));
+                std::memcpy(kb.buffer().raw_ptr(), kv_v.data(), kv_len * sizeof(float));
+                std::memcpy(sb.buffer().raw_ptr(), sc_v.data(), sc_len * sizeof(float));
+                pend.kv_f32 = Array(std::move(kb), {1, static_cast<int>(kv_len)}, mx::float32);
+                pend.score_f32 = Array(std::move(sb), {1, static_cast<int>(sc_len)}, mx::float32);
+            }
         }
-    }
 
-    if (ar.u32() != staged.swa_rings.size()) {
-        throw std::invalid_argument("deepseek41 snapshot: SWA ring count mismatch");
-    }
-    for (size_t l = 0; l < staged.swa_rings.size(); ++l) {
-        auto& ring = staged.swa_rings[l];
-        const int rlen = ar.i32();
-        const int valid = ar.i32();
-        const int stride = ar.i32();
-        if (rlen != cursor || valid != std::min(cursor, ring.window_size()) || stride != ring.stride()) {
-            throw std::invalid_argument("deepseek41 snapshot: SWA ring geometry mismatch");
+        if (ar_.u32() != staged_.swa_rings.size()) {
+            throw std::invalid_argument("deepseek41 snapshot: SWA ring count mismatch");
         }
-        if (valid > 0) {
-            auto sb = ar.bytes(static_cast<size_t>(valid) * stride);
-            ring.write_host_rows(rlen - valid, sb.data(), valid);
+        for (size_t l = 0; l < staged_.swa_rings.size(); ++l) {
+            auto& ring = staged_.swa_rings[l];
+            const int rlen = ar_.i32();
+            const int valid = ar_.i32();
+            const int stride = ar_.i32();
+            if (rlen != cursor_ || valid != std::min(cursor_, ring.window_size()) || stride != ring.stride()) {
+                throw std::invalid_argument("deepseek41 snapshot: SWA ring geometry mismatch");
+            }
+            if (valid > 0) {
+                auto sb = ar_.bytes(static_cast<size_t>(valid) * stride);
+                ring.write_host_rows(rlen - valid, sb.data(), valid);
+            }
+            ring.set_length_unchecked(rlen);
         }
-        ring.set_length_unchecked(rlen);
+
+        for (int i = 0; i < kEngramHistoryLen; ++i) {
+            staged_.eng_hist[i] = ar_.i32();
+            staged_.eng_hist_image[i] = ar_.u8();
+        }
+        staged_.rng.state = ar_.u64();
+        staged_.rng.step_count = ar_.u64();
+        ar_.require_eof();
+
+        staged_.cursor = cursor_;
+        session_ = std::move(staged_);
     }
 
-    for (int i = 0; i < kEngramHistoryLen; ++i) {
-        staged.eng_hist[i] = ar.i32();
-        staged.eng_hist_image[i] = ar.u8();
+private:
+    Session& session_;
+    SnapshotIdentity identity_;
+    std::vector<uint8_t> anchor_bytes_;
+    detail::Reader ar_;
+    Session staged_;
+    int cursor_ = 0;
+    int expected_blocks_ = 0;
+    int next_block_ = 0;
+};
+
+inline void import_snapshot(Session& session,
+                            std::span<const std::span<const uint8_t>> blocks,
+                            std::span<const uint8_t> anchor_bytes,
+                            const SnapshotIdentity& expected_identity, int expected_cursor = -1) {
+    SnapshotImporter importer(session, anchor_bytes, expected_identity, expected_cursor);
+    if (static_cast<int>(blocks.size()) != importer.expected_blocks()) {
+        throw std::invalid_argument("deepseek41 snapshot: block count does not match anchor cursor");
     }
-    staged.rng.state = ar.u64();
-    staged.rng.step_count = ar.u64();
-    ar.require_eof();
-
-    staged.cursor = cursor;
-
-    session = std::move(staged);
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        importer.stage_block(b, blocks[b]);
+    }
+    importer.finish();
 }
 
 inline void import_snapshot(Session& session,

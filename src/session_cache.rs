@@ -186,30 +186,63 @@ pub struct SnapshotPlan {
     blocks: Vec<BlockKey>,
 }
 
-/// A snapshot read from the store, ready to restore into a session.
+/// A snapshot located in the store, ready to stream block by block into a session.
 pub struct Restored {
     pub end: usize,
     pub tip: BlockKey,
     /// Leading tokens whose attention blocks live under the canonical domain.
     pub canonical_prefix: usize,
-    blocks: Vec<Arc<Payload>>,
+    scope: CacheScope,
+    block_keys: Vec<BlockKey>,
     paging: Option<PagedFaultContext>,
     anchor: Vec<u8>,
 }
 
 impl Restored {
-    /// Block records in token order. Paged blocks expose only their hot region.
-    pub fn blocks(&self) -> Vec<&[u8]> {
-        self.blocks.iter().map(|block| (**block).as_ref()).collect()
+    /// Number of 256-token blocks in this snapshot.
+    pub fn block_count(&self) -> usize {
+        self.block_keys.len()
+    }
+
+    /// Read one block record on demand. Paged blocks expose only their hot region.
+    pub fn read_block(&self, index: usize) -> Option<Arc<Payload>> {
+        if let Some(provider) = &self.paging {
+            let lease = provider.leases.get(index)?;
+            match lease.read_hot() {
+                Ok(payload) => Some(Arc::new(payload)),
+                Err(error) => {
+                    if CacheScope::damaged(&error) {
+                        self.scope.invalidate(lease);
+                    }
+                    None
+                }
+            }
+        } else {
+            let &key = self.block_keys.get(index)?;
+            self.scope.read(key)
+        }
     }
 
     pub fn anchor(&self) -> &[u8] {
         &self.anchor
     }
 
-    /// Restore the snapshot and start a prefill of the rest of `tokens`.
+    /// Restore the snapshot by streaming one block at a time and start a prefill of the rest.
     pub fn start(&self, session: &mut TextSession<'_>, tokens: Vec<u32>) -> Result<(), TextError> {
-        session.start_text_prefill_snapshot(tokens, self.end, &self.blocks(), &self.anchor, self.paging.clone())
+        session.start_text_prefill_snapshot(
+            tokens,
+            self.end,
+            self.block_keys.len(),
+            &self.anchor,
+            self.paging.clone(),
+            |index, stage| {
+                let payload = self.read_block(index).ok_or_else(|| {
+                    TextError::other(format!("failed to read snapshot block {index}"))
+                })?;
+                stage((*payload).as_ref())
+                // `payload` drops here before the next block is read.
+            },
+        )
     }
 }
 
@@ -473,8 +506,8 @@ impl CacheScope {
         usize::try_from(raw).ok()
     }
 
-    /// Read the blocks and anchor of a snapshot previously located with [`probe`] or
-    /// [`probe_ragged`].
+    /// Read the anchor and prepare a streaming handle for a snapshot previously located with
+    /// [`probe`] or [`probe_ragged`].
     pub fn load(&self, plan: &SnapshotPlan) -> Option<Restored> {
         // Set VESPERFORGE_QSA_PAGED=0 or 1 to force resident or paged restore.
         let paged = match std::env::var("VESPERFORGE_QSA_PAGED").as_deref() {
@@ -507,24 +540,15 @@ impl CacheScope {
         } else {
             None
         };
-        let blocks = if let Some(provider) = &paging {
-            provider.leases.iter().map(|lease| match lease.read_hot() {
-                Ok(payload) => Some(Arc::new(payload)),
-                Err(error) => {
-                    if Self::damaged(&error) {
-                        self.invalidate(lease);
-                    }
-                    None
-                }
-            }).collect::<Option<Vec<_>>>()?
-        } else {
-            plan.blocks.iter().map(|&key| self.read(key)).collect::<Option<Vec<_>>>()?
-        };
+        if paging.is_none() && !plan.blocks.iter().all(|&key| self.present(key)) {
+            return None;
+        }
         Some(Restored {
             end: plan.end,
             tip: plan.tip,
             canonical_prefix: plan.canonical_prefix,
-            blocks,
+            scope: self.clone(),
+            block_keys: plan.blocks.clone(),
             paging,
             anchor,
         })
@@ -1264,12 +1288,16 @@ mod tests {
         let plan = scope.probe(&domain, &tokens, &[512]).unwrap();
         let before = cache.store().io_counters().read_bytes;
         let paged = scope.load_with_paging(&plan, Some(true)).unwrap();
-        let after = cache.store().io_counters().read_bytes;
-        assert_eq!(after - before, 3 * PAGE_BYTES as u64);
-        assert_eq!(paged.blocks(), vec![&records[0][..PAGE_BYTES], &records[1][..PAGE_BYTES]]);
+        // load_with_paging reads only the anchor, and blocks stream on demand.
+        assert_eq!(cache.store().io_counters().read_bytes - before, PAGE_BYTES as u64);
+        assert_eq!(paged.block_count(), 2);
+        assert_eq!((*paged.read_block(0).unwrap()).as_ref(), &records[0][..PAGE_BYTES]);
+        assert_eq!((*paged.read_block(1).unwrap()).as_ref(), &records[1][..PAGE_BYTES]);
+        assert_eq!(cache.store().io_counters().read_bytes - before, 3 * PAGE_BYTES as u64);
         assert_eq!(paged.anchor(), b"anchor");
         let resident = scope.load_with_paging(&plan, Some(false)).unwrap();
-        assert_eq!(resident.blocks(), vec![records[0].as_slice(), records[1].as_slice()]);
+        assert_eq!((*resident.read_block(0).unwrap()).as_ref(), records[0].as_slice());
+        assert_eq!((*resident.read_block(1).unwrap()).as_ref(), records[1].as_slice());
 
         let provider = paged.paging.as_ref().unwrap();
         let requests = [
@@ -1309,13 +1337,16 @@ mod tests {
                 && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
         }).unwrap();
         scope.invalidate(&provider.leases[0]);
+        drop(resident);
         drop(paged);
         drop(scope);
         Arc::into_inner(cache).unwrap().finish().unwrap();
         let reopened = Arc::new(SessionCache::open(&dir).unwrap());
         let scope = CacheScope::durable(reopened.clone());
         let loaded = scope.load_with_paging(&plan, Some(false)).unwrap();
-        assert_eq!(loaded.blocks(), vec![records[0].as_slice(), records[1].as_slice()]);
+        assert_eq!((*loaded.read_block(0).unwrap()).as_ref(), records[0].as_slice());
+        assert_eq!((*loaded.read_block(1).unwrap()).as_ref(), records[1].as_slice());
+        drop(loaded);
         drop(scope);
         Arc::into_inner(reopened).unwrap().finish().unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -1403,7 +1434,7 @@ mod tests {
         // Reimport discards resident cells from the live page pools.
         paged.start(&mut paged_session, tokens.clone()).unwrap();
         let first_segment = dir.join("context-0000000000000000.seg");
-        let first_cell = 2 * PAGE_BYTES + paged.blocks()[0].len();
+        let first_cell = 2 * PAGE_BYTES + (*paged.read_block(0).unwrap()).as_ref().len();
         let file = fs::OpenOptions::new().read(true).write(true).open(first_segment).unwrap();
         let mut byte = [0];
         file.read_exact_at(&mut byte, first_cell as u64).unwrap();
@@ -1614,11 +1645,11 @@ mod tests {
         assert_eq!(r_plan.canonical_prefix, 1024);
         let restored = scope.load(&r_plan).unwrap();
         assert_eq!(restored.anchor(), b"rag-1536");
-        assert_eq!(restored.blocks().len(), 6);
-        assert_eq!(restored.blocks()[0], &[1u8; 16]);
-        assert_eq!(restored.blocks()[3], &[4u8; 16]);
-        assert_eq!(restored.blocks()[4], &[105u8; 16]);
-        assert_eq!(restored.blocks()[5], &[106u8; 16]);
+        assert_eq!(restored.block_count(), 6);
+        assert_eq!((*restored.read_block(0).unwrap()).as_ref(), &[1u8; 16]);
+        assert_eq!((*restored.read_block(3).unwrap()).as_ref(), &[4u8; 16]);
+        assert_eq!((*restored.read_block(4).unwrap()).as_ref(), &[105u8; 16]);
+        assert_eq!((*restored.read_block(5).unwrap()).as_ref(), &[106u8; 16]);
 
         // Extending the ragged snapshot to token 2048 exports two more blocks.
         let mut exported_rag2 = Vec::new();
@@ -1631,8 +1662,66 @@ mod tests {
         }).is_some());
         assert_eq!(exported_rag2, [1792, 2048]);
 
+        drop(restored);
         drop(scope);
         Arc::into_inner(reopened).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_load_does_not_prefetch_blocks_and_handles_corrupt_mid_block() {
+        let dir = std::env::temp_dir().join(format!("vf-stream-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let domain = Domain::new([41; 32], vec![7]);
+        let tokens = vec![3; 512];
+        let b0 = vec![0x11u8; 4096];
+        let b1 = vec![0x22u8; 4096];
+        scope
+            .store(&domain, &tokens, 512, |ends, sink| {
+                ends == [256, 512]
+                    && sink(SnapshotRecord::Block { end: 256, bytes: &b0, cells: 0 })
+                    && sink(SnapshotRecord::Block { end: 512, bytes: &b1, cells: 0 })
+                    && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
+            })
+            .unwrap();
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let plan = scope.probe(&domain, &tokens, &[512]).unwrap();
+        let before = cache.store().io_counters().read_bytes;
+        let restored = scope.load(&plan).unwrap();
+        let after_load = cache.store().io_counters().read_bytes;
+        assert_eq!(restored.block_count(), 2);
+        // Only the anchor was read on load, while blocks stay on disk until streamed.
+        assert!(after_load > before);
+        assert_eq!((*restored.read_block(0).unwrap()).as_ref(), b0.as_slice());
+        let after_b0 = cache.store().io_counters().read_bytes;
+        assert!(after_b0 > after_load);
+
+        // Corrupt the second block on disk before streaming it and verify read_block returns None.
+        let segment = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "seg"))
+            .unwrap();
+        let len = fs::metadata(&segment).unwrap().len();
+        let file = fs::OpenOptions::new().read(true).write(true).open(&segment).unwrap();
+        let mut buf = vec![0u8; len as usize];
+        file.read_exact_at(&mut buf, 0).unwrap();
+        let pos = buf
+            .windows(b1.len())
+            .position(|window| window == b1.as_slice())
+            .expect("second block payload in segment");
+        file.write_all_at(&[0xFF], pos as u64).unwrap();
+        assert!(restored.read_block(1).is_none());
+
+        drop(restored);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

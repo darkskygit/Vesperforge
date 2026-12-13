@@ -83,15 +83,6 @@ void export_deepseek(dsv41::Session& state, const dsv41::Model& model,
     }
 }
 
-inline void import_deepseek(dsv41::Session& state, const dsv41::SnapshotIdentity& identity,
-                            uint64_t length, std::span<const std::span<const uint8_t>> blocks,
-                            std::span<const uint8_t> anchor) {
-    if (state.active_turn || state.active_step || length > static_cast<uint64_t>(state.context_limit)) {
-        throw std::invalid_argument("DeepSeek snapshot does not fit this session");
-    }
-    dsv41::import_snapshot(state, blocks, anchor, identity, static_cast<int>(length));
-}
-
 inline void require(bool condition, const std::string& message) {
     if (!condition) {
         throw std::invalid_argument("session snapshot: " + message);
@@ -120,7 +111,7 @@ struct Rows {
     int axis = 0;
     RowMap map;
     int mode = 0;
-    std::function<void(std::optional<Array>, int capacity, int mode)> install;
+    std::function<void(std::optional<Array>, int count, int capacity, int mode)> install;
 };
 
 inline const std::array<Dtype, 14>& dtypes() {
@@ -293,7 +284,7 @@ void optional_token(Op& op, std::optional<uint32_t>& field) {
 
 // K/V buffers whose logical rows sit along axis 1 ([heads, rows, dim]).
 inline Rows kv_rows(std::optional<Array>& buffer, int length, RowMap map) {
-    return {buffer, length, 1, map, 0, [&buffer](std::optional<Array> rows, int capacity, int) {
+    return {buffer, length, 1, map, 0, [&buffer](std::optional<Array> rows, int, int capacity, int) {
                 buffer = rows ? std::optional(grown(*rows, 1, capacity)) : std::nullopt;
             }};
 }
@@ -312,11 +303,11 @@ void attention(Op& op, AttentionCache& cache, RowMap map, bool cold = false) {
         ? (cache.index_bank_rows ? cache.index_bank_rows : static_cast<int>(cache.index_keys->shape(0)))
         : 0;
     op.rows({cache.index_keys, index_rows, 0, map.pooled(block_size), cache.index_bank_rows != 0 ? 1 : 0,
-             [&cache](std::optional<Array> rows, int capacity, int padded) {
+             [&cache](std::optional<Array> rows, int count, int capacity, int padded) {
                  cache.index_keys_f32.reset();
                  cache.index_f32_rows = 0;
                  cache.index_keys = rows ? std::optional(grown(*rows, 0, capacity)) : std::nullopt;
-                 cache.index_bank_rows = rows && padded ? rows->shape(0) : 0;
+                 cache.index_bank_rows = rows && padded ? count : 0;
              }});
 
     op.state(cache.conv_tail);
@@ -366,8 +357,7 @@ void dense(Op& op, qwen35::Cache& cache, RowMap map) {
 
 inline Rows glm_rows(glm53::Rows& rows, RowMap map) {
     return {rows.storage(), rows.size(), 0, map, rows.float32_backing() ? 1 : 0,
-            [&rows](std::optional<Array> data, int capacity, int float32) {
-                const int count = data ? data->shape(0) : 0;
+            [&rows](std::optional<Array> data, int count, int capacity, int float32) {
                 rows.assign(data ? std::optional(grown(*data, 0, capacity)) : std::nullopt, count, float32 != 0);
             }};
 }
@@ -668,11 +658,12 @@ struct LayoutOp {
     void value(int64_t&) {}
 };
 
-// Rows of one field gathered from every block into one array of the final row count.
+// Rows of one field gathered from every block directly into its final capacity.
 struct Staged {
     std::optional<Dtype> dtype;
     mx::Shape shape;
     std::optional<mx::allocator::Data> data;
+    int target_capacity = 0;
     int filled = 0;
 };
 
@@ -692,20 +683,20 @@ struct ImportOp {
         auto& stage = staged[field++];
         if (!present) {
             require(!stage.data, "a block holds rows of an empty buffer");
-            rows.install(std::nullopt, 0, mode);
+            rows.install(std::nullopt, 0, 0, mode);
             return;
         }
-        require(stage.data && stage.filled == count && stage.shape[rows.axis] == count,
-                "the blocks do not cover the anchor rows");
         require(saved_capacity >= count, "a buffer is smaller than its rows");
         const int capacity = context_limit > 0
             ? std::min(saved_capacity, 1 + (context_limit - 1) / rows.map.stride)
             : saved_capacity;
         require(capacity >= count, "a buffer exceeds the session context");
+        require(stage.data && stage.filled == count && stage.shape[rows.axis] == capacity,
+                "the blocks do not cover the anchor rows");
         auto shape = stage.shape;
         Array value(std::move(*stage.data), shape, *stage.dtype);
         stage.data.reset();
-        rows.install(std::move(value), capacity, mode);
+        rows.install(std::move(value), count, capacity, mode);
     }
 
     void state(std::optional<Array>& value) {
@@ -759,8 +750,21 @@ inline void stage_block(Reader& in, int64_t end, int64_t length,
             require(first == 0, "the first block of a buffer is missing");
             stage.dtype = dtype;
             stage.shape = shape;
-            stage.shape[axis] = map.rows(length);
-            stage.data.emplace(mx::allocator::malloc(std::max<size_t>(elements(stage.shape) * dtype.size(), 1)));
+            const int rows_total = map.rows(length);
+            const int alloc_rows = std::max(rows_total, stage.target_capacity);
+            stage.shape[axis] = alloc_rows;
+            const size_t total_bytes = elements(stage.shape) * dtype.size();
+            stage.data.emplace(mx::allocator::malloc(std::max<size_t>(total_bytes, 1)));
+            if (alloc_rows > rows_total) {
+                const auto [outer, inner] = split(stage.shape, axis);
+                const size_t row_bytes = inner * dtype.size();
+                const size_t tail_bytes = static_cast<size_t>(alloc_rows - rows_total) * row_bytes;
+                auto* target = static_cast<uint8_t*>(stage.data->buffer().raw_ptr());
+                for (size_t o = 0; o < outer; ++o) {
+                    std::memset(target + (o * static_cast<size_t>(alloc_rows) + rows_total) * row_bytes,
+                                0, tail_bytes);
+                }
+            }
         } else {
             auto expected = stage.shape;
             expected[axis] = last - first;
@@ -793,41 +797,121 @@ struct Paging {
     int paged_threshold = 16384;
 };
 
-// Rebuild a reset session from ordered blocks and its anchor. Paged imports accept hot-only
-// blocks. Each pool shares ownership of the provider and its snapshot leases.
-template<class S>
-void import_session(S& session, int64_t length, std::span<const std::span<const uint8_t>> blocks,
-                    std::span<const uint8_t> anchor, int context_limit = 0, Paging paging = {}) {
-    require(context_limit == 0 || length <= context_limit, "the snapshot exceeds the session context");
-    require(length > 0 && length <= std::numeric_limits<int>::max() && length % block_tokens == 0,
-            "the length must be a positive multiple of 256 within the supported context");
-    require(static_cast<int64_t>(blocks.size()) == length / block_tokens, "every block up to the length is needed");
-    const auto layers = cold_layers(session);
-    const size_t cell_count = layers.size() * qsa_paged::pages_per_block;
-    const bool paged = cell_count && paging.fault && length >= paging.paged_threshold;
-    LayoutOp layout;
-    walk(layout, session, true);
-    std::vector<Staged> staged(layout.maps.size());
-    ImportOp install{Reader(anchor), staged, context_limit};
-    require(install.anchor.get<uint32_t>() == anchor_magic && install.anchor.get<uint32_t>() == version,
-            "not an anchor record");
-    require(install.anchor.get<uint64_t>() == static_cast<uint64_t>(length), "the anchor has another length");
+struct AnchorPlan {
+    std::vector<int> row_capacities;
+    std::vector<int> qsa_capacities;
+};
 
-    std::vector<std::pair<Array, Array>> resident;
-    if (!paged) {
-        resident.reserve(layers.size());
-        for (size_t i = 0; i < layers.size(); ++i) {
-            resident.emplace_back(qsa_paged::storage(static_cast<int>(length)),
-                                  qsa_paged::storage(static_cast<int>(length)));
+// Pre-scan the self-describing anchor record for each buffer's final capacity without
+// mutating the session or allocating state arrays.
+inline AnchorPlan plan_anchor_capacities(std::span<const uint8_t> anchor, int64_t length,
+                                         const LayoutOp& layout, size_t qsa_layers, int context_limit) {
+    Reader in(anchor);
+    require(in.get<uint32_t>() == anchor_magic && in.get<uint32_t>() == version, "not an anchor record");
+    require(in.get<uint64_t>() == static_cast<uint64_t>(length), "the anchor has another length");
+    AnchorPlan plan;
+    plan.row_capacities.reserve(layout.maps.size());
+    plan.qsa_capacities.reserve(qsa_layers);
+    const size_t trailing = qsa_layers * sizeof(int32_t);
+    while (in.remaining() > trailing) {
+        const uint8_t tag = in.get<uint8_t>();
+        if (tag == 'R') {
+            require(plan.row_capacities.size() < layout.maps.size(),
+                    "the record has more fields than the session");
+            const bool present = in.get<uint8_t>() != 0;
+            const int count = in.get<int32_t>();
+            const int saved = in.get<int32_t>();
+            (void)in.get<int32_t>();
+            if (!present) {
+                plan.row_capacities.push_back(0);
+            } else {
+                require(saved >= count, "a buffer is smaller than its rows");
+                const int stride = layout.maps[plan.row_capacities.size()].stride;
+                const int capacity = context_limit > 0
+                    ? std::min(saved, 1 + (context_limit - 1) / stride)
+                    : saved;
+                require(capacity >= count, "a buffer exceeds the session context");
+                plan.row_capacities.push_back(capacity);
+            }
+        } else if (tag == 'S') {
+            if (in.get<uint8_t>()) {
+                const auto [dtype, shape] = in.header();
+                in.take(elements(shape) * dtype.size());
+            }
+        } else if (tag == 'V') {
+            in.take(sizeof(int64_t));
+        } else {
+            throw std::invalid_argument("session snapshot: unknown anchor tag");
         }
     }
-    for (size_t k = 0; k < blocks.size(); ++k) {
-        const auto end = static_cast<int64_t>(k + 1) * block_tokens;
-        auto record = open_block(blocks[k], end, cell_count, paged);
-        stage_block(record.hot, end, length, layout, staged, cell_count != 0);
-        if (!paged) {
+    require(plan.row_capacities.size() <= layout.maps.size() && in.remaining() == trailing,
+            "the anchor does not match the session layout");
+    plan.row_capacities.resize(layout.maps.size(), 0);
+    for (size_t i = 0; i < qsa_layers; ++i) {
+        const int saved = in.get<int32_t>();
+        const int capacity = context_limit > 0 ? std::min(saved, context_limit) : saved;
+        require(capacity >= length, "the trunk QSA layout differs from the snapshot");
+        plan.qsa_capacities.push_back(capacity);
+    }
+    return plan;
+}
+
+// Incremental importer: stage one 256-token block at a time directly into target-capacity MLX
+// buffers, then install the anchor on `finish()`. Dropping before `finish()` frees all staged
+// buffers without leaving a partial session.
+template<class S>
+class Importer {
+public:
+    Importer(S& session, int64_t length, std::span<const uint8_t> anchor,
+             int context_limit = 0, Paging paging = {})
+        : session_(session),
+          length_(length),
+          context_limit_(context_limit),
+          paging_(std::move(paging)),
+          anchor_bytes_(anchor.begin(), anchor.end()) {
+        require(context_limit_ == 0 || length_ <= context_limit_, "the snapshot exceeds the session context");
+        require(length_ > 0 && length_ <= std::numeric_limits<int>::max() && length_ % block_tokens == 0,
+                "the length must be a positive multiple of 256 within the supported context");
+        expected_blocks_ = static_cast<size_t>(length_ / block_tokens);
+        layers_ = cold_layers(session_);
+        cell_count_ = layers_.size() * qsa_paged::pages_per_block;
+        paged_ = cell_count_ && paging_.fault && length_ >= paging_.paged_threshold;
+        walk(layout_, session_, true);
+        const auto plan = plan_anchor_capacities(anchor_bytes_, length_, layout_, layers_.size(), context_limit_);
+        staged_.resize(layout_.maps.size());
+        for (size_t i = 0; i < staged_.size(); ++i) {
+            staged_[i].target_capacity = plan.row_capacities[i];
+        }
+        if (!paged_) {
+            resident_.reserve(layers_.size());
+            for (size_t i = 0; i < layers_.size(); ++i) {
+                const int cap = plan.qsa_capacities[i];
+                auto keys = qsa_paged::storage(cap);
+                auto values = qsa_paged::storage(cap);
+                if (cap > length_) {
+                    const size_t tail = static_cast<size_t>(cap - length_) * qsa_paged::row_bytes;
+                    for (int h = 0; h < qsa_paged::heads; ++h) {
+                        const size_t off = (static_cast<size_t>(h) * cap + static_cast<size_t>(length_))
+                            * qsa_paged::row_bytes;
+                        std::memset(keys.data<uint8_t>() + off, 0, tail);
+                        std::memset(values.data<uint8_t>() + off, 0, tail);
+                    }
+                }
+                resident_.emplace_back(std::move(keys), std::move(values));
+            }
+        }
+    }
+
+    size_t expected_blocks() const noexcept { return expected_blocks_; }
+
+    void stage_block(size_t index, std::span<const uint8_t> block) {
+        require(index == next_block_ && next_block_ < expected_blocks_, "blocks arrived out of order");
+        const auto end = static_cast<int64_t>(index + 1) * block_tokens;
+        auto record = open_block(block, end, cell_count_, paged_);
+        vf::snapshot::stage_block(record.hot, end, length_, layout_, staged_, cell_count_ != 0);
+        if (!paged_) {
             auto* cell = record.cells.data();
-            for (auto& [keys, values] : resident) {
+            for (auto& [keys, values] : resident_) {
                 for (int sub = 0; sub < qsa_paged::pages_per_block; ++sub) {
                     const int token = static_cast<int>(end - block_tokens) + sub * qsa_paged::page_rows;
                     qsa_paged::write_cell(keys, values, token, cell);
@@ -835,23 +919,60 @@ void import_session(S& session, int64_t length, std::span<const std::span<const 
                 }
             }
         }
+        ++next_block_;
     }
-    walk(install, session, true);
-    for (size_t i = 0; i < layers.size(); ++i) {
-        auto& cache = *layers[i];
-        const int saved = install.anchor.get<int32_t>();
-        const int capacity = context_limit > 0 ? std::min(saved, context_limit) : saved;
-        require(cache.kv_length == length && capacity >= length, "the trunk QSA layout differs from the snapshot");
-        if (paged) {
-            cache.paged = std::make_shared<qsa_paged::Pool>(paging.physical_pages, static_cast<int>(length),
-                                                           static_cast<uint32_t>(i), paging.fault, paging.context);
-            cache.paged->saved_capacity = capacity;
-        } else {
-            cache.keys = grown(resident[i].first, 1, capacity);
-            cache.values = grown(resident[i].second, 1, capacity);
+
+    void finish() {
+        require(next_block_ == expected_blocks_, "every block up to the length is needed");
+        ImportOp install{Reader(anchor_bytes_), staged_, context_limit_};
+        require(install.anchor.get<uint32_t>() == anchor_magic && install.anchor.get<uint32_t>() == version,
+                "not an anchor record");
+        require(install.anchor.get<uint64_t>() == static_cast<uint64_t>(length_), "the anchor has another length");
+        walk(install, session_, true);
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            auto& cache = *layers_[i];
+            const int saved = install.anchor.get<int32_t>();
+            const int capacity = context_limit_ > 0 ? std::min(saved, context_limit_) : saved;
+            require(cache.kv_length == length_ && capacity >= length_, "the trunk QSA layout differs from the snapshot");
+            if (paged_) {
+                cache.paged = std::make_shared<qsa_paged::Pool>(paging_.physical_pages, static_cast<int>(length_),
+                                                               static_cast<uint32_t>(i), paging_.fault, paging_.context);
+                cache.paged->saved_capacity = capacity;
+            } else {
+                cache.keys = grown(resident_[i].first, 1, capacity);
+                cache.values = grown(resident_[i].second, 1, capacity);
+            }
         }
+        require(install.field == staged_.size() && install.anchor.done(), "the anchor does not match the session layout");
     }
-    require(install.field == staged.size() && install.anchor.done(), "the anchor does not match the session layout");
+
+private:
+    S& session_;
+    int64_t length_;
+    int context_limit_;
+    Paging paging_;
+    std::vector<uint8_t> anchor_bytes_;
+    size_t expected_blocks_ = 0;
+    size_t next_block_ = 0;
+    std::vector<AttentionCache*> layers_;
+    size_t cell_count_ = 0;
+    bool paged_ = false;
+    LayoutOp layout_;
+    std::vector<Staged> staged_;
+    std::vector<std::pair<Array, Array>> resident_;
+};
+
+// Rebuild a reset session from ordered blocks and its anchor. Paged imports accept hot-only
+// blocks. Each pool shares ownership of the provider and its snapshot leases.
+template<class S>
+void import_session(S& session, int64_t length, std::span<const std::span<const uint8_t>> blocks,
+                    std::span<const uint8_t> anchor, int context_limit = 0, Paging paging = {}) {
+    Importer<S> importer(session, length, anchor, context_limit, std::move(paging));
+    require(blocks.size() == importer.expected_blocks(), "every block up to the length is needed");
+    for (size_t k = 0; k < blocks.size(); ++k) {
+        importer.stage_block(k, blocks[k]);
+    }
+    importer.finish();
 }
 
 }  // namespace vf::snapshot

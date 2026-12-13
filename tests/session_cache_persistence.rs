@@ -81,11 +81,12 @@ fn snapshots_persist_across_restart_and_match_by_prefix() {
     let restored = scope.find(&domain, &longer, &[256, 512, 768, 1024, 1280]).unwrap();
     assert_eq!(restored.end, 768);
     assert_eq!(restored.anchor(), anchor_bytes(768));
-    let blocks = restored.blocks();
-    assert_eq!(blocks.len(), 3);
-    for (index, block) in blocks.iter().enumerate() {
-        assert_eq!(*block, block_bytes((index + 1) * SNAPSHOT_BLOCK));
+    assert_eq!(restored.block_count(), 3);
+    for index in 0..restored.block_count() {
+        let block = restored.read_block(index).unwrap();
+        assert_eq!((*block).as_ref(), block_bytes((index + 1) * SNAPSHOT_BLOCK));
     }
+    drop(restored);
 
     // Another identity, a changed prefix token or a boundary without an anchor misses.
     assert!(scope.find(&Domain::new([7; 32], b"other".to_vec()), &longer, &[768]).is_none());
@@ -164,9 +165,10 @@ fn chunked_block_streaming_persists_snapshots_larger_than_ring_capacity() {
     let restored = CacheScope::durable(cache).find(&domain, &prompt, &[256, 512, 768, 1024]).unwrap();
     assert_eq!(restored.end, 1024);
     assert_eq!(restored.anchor(), small_anchor(1024));
-    assert_eq!(restored.blocks().len(), 4);
-    for (idx, block) in restored.blocks().iter().enumerate() {
-        assert_eq!(*block, big_block((idx + 1) * SNAPSHOT_BLOCK));
+    assert_eq!(restored.block_count(), 4);
+    for idx in 0..restored.block_count() {
+        let block = restored.read_block(idx).unwrap();
+        assert_eq!((*block).as_ref(), big_block((idx + 1) * SNAPSHOT_BLOCK));
     }
 }
 
