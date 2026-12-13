@@ -588,12 +588,105 @@ void benchmark(const vf::Model& model) {
 
 } // namespace
 
+void check_shortlist() {
+    using namespace vf::qwen27_mtp;
+    require(shortlist_tail == 247936 && (shortlist_vocab - shortlist_tail) == 384 &&
+            (shortlist_vocab - shortlist_tail) % 128 == 0,
+            "shortlist_tail must leave 384 (3 x 128) tail rows");
+
+    // 1) Dual-tier adaptive hysteresis state machine.
+    DraftShortlist sl;
+    const std::vector<uint32_t> ascii_prompt(32, 42);
+    sl.prefill(ascii_prompt, 0);
+    require(sl.tier() == DraftTier::a, "ASCII prompt did not start in tier A");
+    const uint32_t special = first_special + 1;
+    sl.commit({&special, 1}, 32);
+    require(sl.tier() == DraftTier::a, "special token must stay in tier A");
+    const uint32_t b_tok = shortlist_a + 10;
+    sl.commit({&b_tok, 1}, 33);
+    require(sl.tier() == DraftTier::b, "tier B token did not promote to tier B");
+    const uint32_t full_tok = shortlist_b + 10;
+    sl.commit({&full_tok, 1}, 34);
+    require(sl.tier() == DraftTier::full, "full token did not promote to full");
+    const std::vector<uint32_t> ascii_run(24, 17);
+    sl.commit(ascii_run, 35);
+    require(sl.tier() == DraftTier::a, "24 tier-A tokens did not demote back to tier A");
+
+    // 2) GPU 0-ULP parity on 248320 x 5120 affine lm_head (W=1 vs W=4 exact_lanes + tail=247936).
+    vf::Weights weights;
+    const std::string head(qwen27.head);
+    const auto dense = mx::astype(
+        mx::random::normal({shortlist_vocab, 512}, mx::float32, 0.0f, 0.05f, mx::random::key(314)),
+        mx::bfloat16);
+    auto packed = mx::quantize(dense, 64, 4);
+    mx::eval(packed);
+    weights.tensors.emplace(head + ".weight", packed[0]);
+    weights.tensors.emplace(head + ".scales", packed[1]);
+    weights.tensors.emplace(head + ".biases", packed[2]);
+    weights.overrides.emplace(head, vf::Quant{64, 4});
+    require(shortlist_weights(weights, head), "248320-row affine lm_head must qualify for shortlist");
+
+    const auto x4 = mx::astype(
+        mx::random::normal({4, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(271)),
+        mx::bfloat16);
+    {
+        vf::precision::Context ctx{};
+        ctx.phase = vf::precision::Phase::decode;
+        ctx.default_row_exact_qmv = true;
+        vf::precision::Scope scope(ctx);
+        const uint64_t calls_before = vf::row_exact_qmv::calls[4];
+        const auto full4 = weights.linear(x4, head, true);
+        mx::eval(x4, full4);
+        for (const int end : {shortlist_a, shortlist_b}) {
+            const auto p4 = shortlist_slice_project(weights, head, x4, 0, end, true, true);
+            const auto t4 = shortlist_slice_project(weights, head, x4, shortlist_tail, shortlist_vocab,
+                                                    true, false);
+            const auto ids4 = shortlist_argmax_rows(p4, t4);
+            mx::eval(p4, t4, ids4);
+            require(ids4.shape() == mx::Shape{4}, "shortlist_argmax_rows shape mismatch");
+            require(mx::array_equal(mx::view(p4, mx::uint16),
+                                    mx::view(mx::slice(full4, {0, 0}, {4, end}), mx::uint16)).item<bool>(),
+                    "W=4 shortlist prefix differs from full exact linear");
+            require(mx::array_equal(mx::view(t4, mx::uint16),
+                                    mx::view(mx::slice(full4, {0, shortlist_tail}, {4, shortlist_vocab}),
+                                             mx::uint16)).item<bool>(),
+                    "W=4 shortlist tail differs from full exact linear");
+            const auto* got = ids4.data<uint32_t>();
+            for (int r = 0; r < 4; ++r) {
+                const auto xr = mx::slice(x4, {r, 0}, {r + 1, 512});
+                const auto p1 = shortlist_slice_project(weights, head, xr, 0, end, false, true);
+                const auto t1 = shortlist_slice_project(weights, head, xr, shortlist_tail, shortlist_vocab,
+                                                        false, false);
+                const auto id1 = shortlist_argmax(p1, t1);
+                mx::eval(p1, t1, id1);
+                require(mx::array_equal(mx::view(mx::slice(p4, {r, 0}, {r + 1, end}), mx::uint16),
+                                        mx::view(p1, mx::uint16)).item<bool>(),
+                        "W=4 prefix differs from W=1");
+                require(mx::array_equal(mx::view(mx::slice(t4, {r, 0}, {r + 1, 384}), mx::uint16),
+                                        mx::view(t1, mx::uint16)).item<bool>(),
+                        "W=4 tail differs from W=1");
+                require(got[r] == id1.item<uint32_t>(), "W=4 shortlist argmax differs from W=1");
+            }
+        }
+        require(vf::row_exact_qmv::calls[4] > calls_before,
+                "W=4 shortlist_slice_project did not dispatch row_exact_qmv");
+    }
+    const Array tie_p({1.f, 5.f, 5.f}, {1, 3}, mx::float32);
+    const Array tie_t({5.f, 5.f}, {1, 2}, mx::float32);
+    const Array win_t({5.f, 6.f}, {1, 2}, mx::float32);
+    require(shortlist_argmax(tie_p, tie_t).item<uint32_t>() == 1, "tie did not prefer lower prefix ID");
+    require(shortlist_argmax(tie_p, win_t).item<uint32_t>() == shortlist_tail + 1, "tail offset mismatch");
+    std::puts("PASS: qwen27_shortlist");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
         if (argc == 2 && std::string_view(argv[1]) == "--bench") {
             Fixture fixture(4, true);
             benchmark(fixture.model);
+        } else if (argc == 2 && std::string_view(argv[1]) == "shortlist") {
+            check_shortlist();
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
             Fixture fixture(4);
             check_nonfinite_batch(fixture.model);
@@ -614,6 +707,7 @@ int main(int argc, char** argv) {
             Fixture fixture(4);
             check_context_growth(fixture.model);
         } else {
+            check_shortlist();
             {
                 Fixture growth(4);
                 check_context_growth(growth.model);

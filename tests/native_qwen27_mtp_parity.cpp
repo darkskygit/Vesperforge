@@ -40,6 +40,14 @@ namespace vf {
 struct VisionSpan;
 }
 
+struct MtpLane {
+    void* session;
+    uint32_t tok0;
+    uint32_t draft1;
+    int32_t position;
+    uint32_t max_rows = 2;
+};
+
 struct MtpStep {
     uint32_t tokens[8];
     uint32_t count;
@@ -73,6 +81,8 @@ int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft, char* erro
 int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1, int32_t position,
                         uint32_t max_rows, MtpStep* step, float* logits, size_t vocab, uint32_t plan,
                         float* probabilities, char* error, size_t capacity) noexcept;
+int vf_qwen27_verify_mtp2_batch(const MtpLane* lanes, size_t count, MtpStep* steps, uint32_t plan,
+                                float* probabilities, char* error, size_t capacity) noexcept;
 void vf_text_mtp_stats(const void* session, uint64_t* out) noexcept;
 void vf_qwen27_row_exact_counts(uint64_t* out) noexcept;
 }
@@ -479,6 +489,73 @@ int main(int argc, char** argv) {
             std::printf("{\"case\":\"post_load_overwrite_materialized\",\"pass\":%s}\n",
                         frozen_ok ? "true" : "false");
             pass &= frozen_ok;
+        }
+        // Full 248,320-vocab W=1 vs W=4 mixed shortlist tier parity (A, B, full, A).
+        {
+            const std::vector<std::vector<uint32_t>> tier_prompts{
+                std::vector<uint32_t>(32, 42),
+                std::vector<uint32_t>(32, 98304 + 7),
+                std::vector<uint32_t>(32, 148480 + 11),
+                std::vector<uint32_t>(32, 17),
+            };
+            std::vector<void*> s1(4, nullptr), s4(4, nullptr);
+            std::vector<uint32_t> tok1(4, 0), tok4(4, 0), d1(4, 0), d4(4, 0);
+            std::vector<int32_t> pos1(4, 32), pos4(4, 32);
+            std::vector<int32_t> p32(32 * 3);
+            for (int i = 0; i < 32; ++i) p32[3 * i] = p32[3 * i + 1] = p32[3 * i + 2] = i;
+            char err[256];
+            bool mixed_ok = true;
+            for (size_t i = 0; i < 4; ++i) {
+                if (vf_text_session_new(model.handle, &s1[i], err, sizeof(err)) != 0 ||
+                    vf_text_mtp_enable(s1[i], err, sizeof(err)) != 0 ||
+                    vf_text_session_new(model.handle, &s4[i], err, sizeof(err)) != 0 ||
+                    vf_text_mtp_enable(s4[i], err, sizeof(err)) != 0) {
+                    throw std::runtime_error(err);
+                }
+                if (vf_text_forward_p(s1[i], tier_prompts[i].data(), p32.data(), 32, nullptr, 0,
+                                      nullptr, vocab, &tok1[i], 0, 0, nullptr, err, sizeof(err)) != 0 ||
+                    vf_text_forward_p(s4[i], tier_prompts[i].data(), p32.data(), 32, nullptr, 0,
+                                      nullptr, vocab, &tok4[i], 0, 0, nullptr, err, sizeof(err)) != 0 ||
+                    vf_text_mtp_draft(s1[i], tok1[i], &d1[i], err, sizeof(err)) != 0 ||
+                    vf_text_mtp_draft(s4[i], tok4[i], &d4[i], err, sizeof(err)) != 0) {
+                    throw std::runtime_error(err);
+                }
+                mixed_ok &= (tok1[i] == tok4[i] && d1[i] == d4[i]);
+            }
+            for (int step = 0; mixed_ok && step < 4; ++step) {
+                MtpLane lanes[4];
+                for (size_t i = 0; i < 4; ++i) {
+                    lanes[i] = {s4[i], tok4[i], d4[i], pos4[i], 2};
+                }
+                MtpStep batch_steps[4]{};
+                if (vf_qwen27_verify_mtp2_batch(lanes, 4, batch_steps, 0, nullptr, err, sizeof(err)) != 0) {
+                    throw std::runtime_error(err);
+                }
+                for (size_t i = 0; i < 4; ++i) {
+                    MtpStep single{};
+                    if (vf_text_verify_mtp2(s1[i], tok1[i], d1[i], pos1[i], 2, &single, nullptr,
+                                            vocab, 0, nullptr, err, sizeof(err)) != 0) {
+                        throw std::runtime_error(err);
+                    }
+                    mixed_ok &= (batch_steps[i].count == single.count &&
+                                 batch_steps[i].tokens[0] == single.tokens[0] &&
+                                 (single.count < 2 || batch_steps[i].tokens[1] == single.tokens[1]) &&
+                                 batch_steps[i].draft == single.draft);
+                    tok1[i] = single.tokens[single.count - 1];
+                    tok4[i] = batch_steps[i].tokens[batch_steps[i].count - 1];
+                    d1[i] = single.draft;
+                    d4[i] = batch_steps[i].draft;
+                    pos1[i] += static_cast<int32_t>(single.count);
+                    pos4[i] += static_cast<int32_t>(batch_steps[i].count);
+                }
+            }
+            for (size_t i = 0; i < 4; ++i) {
+                vf_text_session_free(s1[i]);
+                vf_text_session_free(s4[i]);
+            }
+            std::printf("{\"case\":\"mixed_shortlist_w4_parity\",\"pass\":%s}\n",
+                        mixed_ok ? "true" : "false");
+            pass &= mixed_ok;
         }
         std::filesystem::remove(path);
         uint64_t shared[5];

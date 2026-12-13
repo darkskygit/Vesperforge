@@ -188,6 +188,8 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
 
     std::vector<qwen27_mtp::DraftLane> drafts;
     drafts.reserve(width);
+    std::vector<qwen27_mtp::DraftShortlist> next_shortlists;
+    next_shortlists.reserve(width);
     std::array<size_t, max_lanes> draft_lanes{};
     for (size_t n = 0; n < width; ++n) {
         const auto& lane = lanes[n];
@@ -219,13 +221,18 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         head.stats.accepted += accepted;
         head.stats.committed += count;
 
+        auto shortlist = head.shortlist;
+        shortlist.commit({step.tokens, step.count}, lane.position + 1);
+        next_shortlists.push_back(shortlist);
+
         // The incoming head has already folded its previous pending row with tok0.
         // Fold precisely the committed verification rows, including a terminal row.
         const auto& hidden = head.options.pre_norm_hidden ? x : normed;
         draft_lanes[drafts.size()] = n;
         drafts.push_back({&head, {qwen27_mtp::rows(hidden, row, row + count),
                                   Array(step.tokens, {count}, mx::uint32),
-                                  mx::slice(all_positions, {row, 0}, {row + count, 3})}});
+                                  mx::slice(all_positions, {row, 0}, {row + count, 3})},
+                          shortlist.tier()});
         head.pending = qwen27_mtp::own_row(hidden, row + count - 1);
         head.pending_position = lane.position + count - 1;
         head.consumed = true;
@@ -243,6 +250,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
     mx::eval(std::move(roots));
     const auto* tokens = proposals.data<uint32_t>();
     for (size_t n = 0; n < drafts.size(); ++n) {
+        drafts[n].state->shortlist = next_shortlists[n];
         results[draft_lanes[n]].draft = tokens[n];
     }
 }

@@ -87,9 +87,148 @@ struct Stats {
     uint64_t draft_rows = 0;    // Pairs folded by draft calls (full head rows).
 };
 
+inline constexpr int shortlist_vocab = 248320;
+inline constexpr int shortlist_a = 98304;
+inline constexpr int shortlist_b = 148480;
+// 248320 - 247936 = 384 (3 x 128) keeps all special tokens [248044, 248320) and 128-row alignment.
+inline constexpr int shortlist_tail = 247936;
+inline constexpr int first_special = 248044;
+
+enum class DraftTier : uint8_t { a, b, full };
+
+class DraftShortlist {
+public:
+    DraftTier tier() const { return tier_; }
+
+    void prefill(std::span<const uint32_t> tokens, int32_t first) {
+        for (uint32_t token : new_tokens(tokens, first)) {
+            if (token < first_special) note_tail(required(token));
+        }
+        tier_ = recent_b_ < recent_ ? DraftTier::full
+              : recent_a_ < recent_ ? DraftTier::b : DraftTier::a;
+        run_a_ = run_b_ = 0;
+    }
+
+    void commit(std::span<const uint32_t> tokens, int32_t first) {
+        for (uint32_t token : new_tokens(tokens, first)) {
+            if (token >= first_special) continue;
+            const auto need = required(token);
+            note_tail(need);
+            run_a_ = streak(run_a_, need == DraftTier::a, demote_after);
+            run_b_ = streak(run_b_, need != DraftTier::full, demote_after);
+            if (need > tier_) tier_ = need;
+            if (run_a_ == demote_after) tier_ = DraftTier::a;
+            else if (tier_ == DraftTier::full && run_b_ == demote_after) tier_ = DraftTier::b;
+        }
+    }
+
+private:
+    static constexpr int prompt_tail = 64;
+    static constexpr int demote_after = 24;
+
+    static DraftTier required(uint32_t token) {
+        return token < shortlist_a || token >= shortlist_tail ? DraftTier::a
+             : token < shortlist_b ? DraftTier::b : DraftTier::full;
+    }
+
+    static uint8_t streak(int previous, bool keep, int cap) {
+        return keep ? static_cast<uint8_t>(std::min(previous + 1, cap)) : 0;
+    }
+
+    void note_tail(DraftTier need) {
+        recent_ = streak(recent_, true, prompt_tail);
+        recent_a_ = streak(recent_a_, need == DraftTier::a, prompt_tail);
+        recent_b_ = streak(recent_b_, need != DraftTier::full, prompt_tail);
+    }
+
+    std::span<const uint32_t> new_tokens(std::span<const uint32_t> tokens, int32_t first) {
+        const size_t skip = static_cast<size_t>(std::max<int64_t>(next_ - first, 0));
+        next_ = std::max(next_, int64_t(first) + static_cast<int64_t>(tokens.size()));
+        return tokens.subspan(std::min(skip, tokens.size()));
+    }
+
+    int64_t next_ = 0;
+    DraftTier tier_ = DraftTier::full;
+    uint8_t recent_ = 0, recent_a_ = 0, recent_b_ = 0;
+    uint8_t run_a_ = 0, run_b_ = 0;
+};
+
+inline bool full_vocab_draft() {
+    // Set VESPERFORGE_MTP_FULL_VOCAB=1 to bypass the shortlist and read the full vocabulary.
+    const auto* setting = std::getenv("VESPERFORGE_MTP_FULL_VOCAB");
+    return setting && std::string_view(setting) == "1";
+}
+
+inline bool shortlist_weights(const Weights& weights, const std::string& head) {
+    if (full_vocab_draft() || weights.is_iq4_nl(head) || weights.has_fast(head) ||
+        !weights.affine(head) || !weights.has(head + ".scales") || !weights.has(head + ".biases")) {
+        return false;
+    }
+    const auto& w = weights.get(head + ".weight");
+    const auto& s = weights.get(head + ".scales");
+    const auto& b = weights.get(head + ".biases");
+    return w.ndim() == 2 && w.shape(0) == shortlist_vocab && w.dtype() == mx::uint32 &&
+           s.ndim() == 2 && s.shape(0) == shortlist_vocab &&
+           s.shape() == b.shape() && s.dtype() == b.dtype() &&
+           w.flags().row_contiguous && s.flags().row_contiguous && b.flags().row_contiguous;
+}
+
+inline Array shortlist_slice_project(const Weights& weights, const std::string& head,
+                                     const Array& x, int first, int last,
+                                     bool exact_lanes, bool allow_nax) {
+    const auto slice = [first, last](const Array& tensor) {
+        return mx::slice(tensor, {first, 0}, {last, tensor.shape(1)});
+    };
+    const auto& full_scales = weights.get(head + ".scales");
+    auto w = slice(weights.get(head + ".weight"));
+    auto s = slice(full_scales);
+    auto b = slice(weights.get(head + ".biases"));
+    const auto params = weights.quant(head);
+    if (allow_nax) {
+        const auto& context = precision::current();
+        if (context.phase == precision::Phase::decode &&
+            context.has(precision::c_verify_nax_qmv) &&
+            weights.ensure_nax_verify_qmv_ready() &&
+            weights.nax_finite_affine_scales.contains(full_scales.id())) {
+            if (auto output = nax_verify_qmv::project(x, w, s, b, params.group_size,
+                                                      params.bits, true)) {
+                return *output;
+            }
+        }
+    }
+    if (!exact_lanes) {
+        return mx::quantized_matmul(x, w, s, b, true, params.group_size, params.bits);
+    }
+    if (row_exact_qmv::enabled()) {
+        if (auto shared = row_exact_qmv::project(x, w, s, b, params.group_size,
+                                                 params.bits, weights.pair_exact_four)) {
+            return *shared;
+        }
+    }
+    auto lanes = mx::quantized_matmul(mx::expand_dims(x, 1), mx::expand_dims(w, 0),
+                                      mx::expand_dims(s, 0), mx::expand_dims(b, 0), true,
+                                      params.group_size, params.bits);
+    return mx::squeeze(lanes, 1);
+}
+
+inline Array shortlist_argmax_rows(const Array& prefix, const Array& tail) {
+    const auto a = mx::argmax(prefix, 1, true);
+    const auto b = mx::argmax(tail, 1, true);
+    const auto a_max = mx::take_along_axis(prefix, a, 1);
+    const auto b_max = mx::take_along_axis(tail, b, 1);
+    return mx::squeeze(mx::where(mx::greater(b_max, a_max),
+                                 mx::add(b, Array(uint32_t(shortlist_tail))), a),
+                       1);
+}
+
+inline Array shortlist_argmax(const Array& prefix, const Array& tail) {
+    return mx::reshape(shortlist_argmax_rows(prefix, tail), {});
+}
+
 struct State {
     Options options;
     qwen35::Cache kv;              // Only keys, values and length are used.
+    DraftShortlist shortlist;
     std::optional<Array> pending;  // [1, hidden] head input of the newest trunk row.
     int32_t pending_position = 0;
     bool consumed = false;         // `pending` is already folded with its successor token.
@@ -99,6 +238,7 @@ struct State {
     void invalidate() {
         valid = false;
         pending.reset();
+        shortlist = {};
     }
 };
 
@@ -187,8 +327,8 @@ inline Array attend_projected(const Weights& weights, const std::string& attn,
     return mx::reshape(attended * mx::sigmoid(parts[1]), {1, query_width});
 }
 
-// Head logits for the newest folded pair. Earlier rows only contribute K/V.
-inline Array draft_scores(const Weights& weights, const Layout& layout,
+// Head post-norm hidden state for the newest folded pair. Earlier rows only contribute K/V.
+inline Array draft_hidden(const Weights& weights, const Layout& layout,
                           const attention_detail::RotaryEmbedding& rotary, State& state,
                           const Pairs& pairs) {
     const auto attn = name(layout.layer, "self_attn");
@@ -207,7 +347,14 @@ inline Array draft_scores(const Weights& weights, const Layout& layout,
     auto gate = weights.linear(feed, name(mlp, "gate_proj"));
     auto up = weights.linear(feed, name(mlp, "up_proj"));
     h = h + weights.linear((gate * mx::sigmoid(gate)) * up, name(mlp, "down_proj"));
-    auto out = norm(weights, h, layout.root, "norm.weight");
+    return norm(weights, h, layout.root, "norm.weight");
+}
+
+// Head logits for the newest folded pair. Earlier rows only contribute K/V.
+inline Array draft_scores(const Weights& weights, const Layout& layout,
+                          const attention_detail::RotaryEmbedding& rotary, State& state,
+                          const Pairs& pairs) {
+    auto out = draft_hidden(weights, layout, rotary, state, pairs);
 
     const std::string head(layout.head);
     const auto& weight = weights.get(head + ".weight");
@@ -235,11 +382,30 @@ inline Array draft_scores(const Weights& weights, const Layout& layout,
 // Fold `pairs` and return the lazy draft token (uint32 scalar).
 inline Array draft(const Weights& weights, const Layout& layout,
                    const attention_detail::RotaryEmbedding& rotary, State& state,
-                   const Pairs& pairs) {
+                   const Pairs& pairs, DraftTier tier = DraftTier::full) {
     if (!state.valid) {
         throw std::logic_error("MTP head timeline is invalid");
     }
     const int count = pairs.hidden.shape(0);
+    const std::string head(layout.head);
+    if (state.options.draft_vocab == 0 && tier != DraftTier::full &&
+        shortlist_weights(weights, head)) {
+        auto out = draft_hidden(weights, layout, rotary, state, pairs);
+        if (out.dtype() == weights.get(head + ".scales").dtype()) {
+            const int end = tier == DraftTier::a ? shortlist_a : shortlist_b;
+            // Prefix uses NAX when active. The 384-row tail stays on scalar/row_exact_qmv to avoid split-K tax.
+            auto prefix = shortlist_slice_project(weights, head, out, 0, end, false, true);
+            auto tail = shortlist_slice_project(weights, head, out, shortlist_tail,
+                                                shortlist_vocab, false, false);
+            state.stats.draft_rows += count;
+            ++state.stats.drafts;
+            return shortlist_argmax(prefix, tail);
+        }
+        auto scores = weights.linear(out, head);
+        state.stats.draft_rows += count;
+        ++state.stats.drafts;
+        return mx::astype(mx::argmax(mx::reshape(scores, {-1}), 0), mx::uint32);
+    }
     auto scores = draft_scores(weights, layout, rotary, state, pairs);
     state.stats.draft_rows += count;
     ++state.stats.drafts;
@@ -249,6 +415,7 @@ inline Array draft(const Weights& weights, const Layout& layout,
 struct DraftLane {
     State* state;
     Pairs pairs;
+    DraftTier tier = DraftTier::full;
 };
 
 inline Array draft_lanes(const Weights& weights, const Layout& layout,
@@ -354,7 +521,8 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
     auto qg = exact(mx::concatenate(std::move(last_input), 0), name(attn, "q_proj"));
     std::vector<Array> attended;
     for (int n = 0; n < static_cast<int>(lanes.size()); ++n) {
-        const auto& [state, pairs] = lanes[n];
+        auto* state = lanes[n].state;
+        const auto& pairs = lanes[n].pairs;
         const int last = pairs.positions.shape(0) - 1;
         auto position = mx::slice(pairs.positions, {last, 0}, {last + 1, 3});
         attended.push_back(attend_projected(weights, attn, rotary, *state, rows(qg, n, n + 1),
@@ -372,6 +540,55 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
 
     const auto head = std::string(layout.head);
     const int vocab = weights.get(head + ".weight").shape(0);
+    const bool any_draft_vocab = std::any_of(lanes.begin(), lanes.end(), [](const DraftLane& lane) {
+        return lane.state->options.draft_vocab > 0;
+    });
+    if (!any_draft_vocab && shortlist_weights(weights, head) &&
+        out.dtype() == weights.get(head + ".scales").dtype()) {
+        auto min_tier = DraftTier::full;
+        auto max_tier = DraftTier::a;
+        for (const auto& lane : lanes) {
+            if (lane.tier < min_tier) min_tier = lane.tier;
+            if (lane.tier > max_tier) max_tier = lane.tier;
+        }
+        if (max_tier != DraftTier::full) {
+            const int max_end = max_tier == DraftTier::a ? shortlist_a : shortlist_b;
+            auto prefix = shortlist_slice_project(weights, head, out, 0, max_end, true, true);
+            auto tail = shortlist_slice_project(weights, head, out, shortlist_tail,
+                                                shortlist_vocab, true, false);
+            if (min_tier == max_tier) {
+                return shortlist_argmax_rows(prefix, tail);
+            }
+            std::vector<Array> proposals;
+            proposals.reserve(lanes.size());
+            for (int n = 0; n < static_cast<int>(lanes.size()); ++n) {
+                const int end = lanes[n].tier == DraftTier::a ? shortlist_a : shortlist_b;
+                proposals.push_back(shortlist_argmax_rows(
+                    mx::slice(prefix, {n, 0}, {n + 1, end}),
+                    mx::slice(tail, {n, 0}, {n + 1, tail.shape(1)})));
+            }
+            return mx::concatenate(std::move(proposals), 0);
+        }
+        if (min_tier != DraftTier::full) {
+            auto scores = exact(out, head);
+            auto tail = shortlist_slice_project(weights, head, out, shortlist_tail,
+                                                shortlist_vocab, true, false);
+            std::vector<Array> proposals;
+            proposals.reserve(lanes.size());
+            for (int n = 0; n < static_cast<int>(lanes.size()); ++n) {
+                if (lanes[n].tier == DraftTier::full) {
+                    proposals.push_back(mx::astype(
+                        mx::argmax(mx::slice(scores, {n, 0}, {n + 1, vocab}), 1), mx::uint32));
+                } else {
+                    const int end = lanes[n].tier == DraftTier::a ? shortlist_a : shortlist_b;
+                    proposals.push_back(shortlist_argmax_rows(
+                        mx::slice(scores, {n, 0}, {n + 1, end}),
+                        mx::slice(tail, {n, 0}, {n + 1, tail.shape(1)})));
+                }
+            }
+            return mx::concatenate(std::move(proposals), 0);
+        }
+    }
     const auto keep = [vocab](const DraftLane& lane) {
         const int limit = lane.state->options.draft_vocab;
         return limit > 0 ? std::min(limit, vocab) : vocab;

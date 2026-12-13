@@ -1924,6 +1924,11 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             qwen27_mtp::observe(weights, qwen27_mtp::qwen27, model.rotary, *session.mtp,
                                 head_input, Array(tokens.data(), {rows}, mx::uint32),
                                 positions, position_ids[3 * (rows - 1)]);
+            if (rows > 1) {
+                session.mtp->shortlist.prefill(tokens, position_ids[0]);
+            } else {
+                session.mtp->shortlist.commit(tokens, position_ids[0]);
+            }
         } else {
             session.leave_mtp();
         }
@@ -2224,6 +2229,7 @@ Array prefill_dense_cohort(const Model& model, Array x, std::span<const CohortVi
             qwen27_mtp::observe(model.weights, qwen27_mtp::qwen27, model.rotary, *mtp, hidden,
                                 Array(view.tokens.data(), {view.rows}, mx::uint32), view.positions,
                                 view.position_ids[3 * (view.rows - 1)]);
+            mtp->shortlist.prefill(view.tokens, view.position_ids[0]);
         }
     }
     return x;
@@ -3129,7 +3135,9 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
         pairs.positions = mx::slice(positions, {0, 0}, {1, 3});
     }
     head.stats.committed += result.count;
-    auto draft = qwen27_mtp::draft(w, qwen27_mtp::qwen27, model.rotary, head, pairs);
+    auto shortlist = head.shortlist;
+    shortlist.commit({result.tokens, result.count}, position + 1);
+    auto draft = qwen27_mtp::draft(w, qwen27_mtp::qwen27, model.rotary, head, pairs, shortlist.tier());
     const int last = static_cast<int>(result.count) - 1;
     head.pending = qwen27_mtp::own_row(head_input, last);
     head.pending_position = position + last;
@@ -3137,6 +3145,7 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
     std::vector<Array> roots{draft};
     qwen27_mtp::retain(roots, head);
     mx::eval(std::move(roots));
+    head.shortlist = shortlist;
     result.draft = draft.item<uint32_t>();
 }
 
@@ -3153,13 +3162,17 @@ uint32_t mtp_draft(Session& session, uint32_t token) {
     }
     const int32_t p = head.pending_position;
     const int32_t position_row[] = {p, p, p};
+    auto shortlist = head.shortlist;
+    shortlist.commit({&token, 1}, head.pending_position + 1);
     qwen27_mtp::Pairs pairs{*head.pending, Array(&token, {1}, mx::uint32),
                             Array(position_row, {1, 3}, mx::int32)};
-    auto draft = qwen27_mtp::draft(model.weights, qwen27_mtp::qwen27, model.rotary, head, pairs);
+    auto draft = qwen27_mtp::draft(model.weights, qwen27_mtp::qwen27, model.rotary, head, pairs,
+                                   shortlist.tier());
     head.consumed = true;
     std::vector<Array> roots{draft};
     qwen27_mtp::retain(roots, head);
     mx::eval(std::move(roots));
+    head.shortlist = shortlist;
     return draft.item<uint32_t>();
 }
 
@@ -9301,6 +9314,9 @@ extern "C" int vf_text_session_snapshot_finish(
                 if (session.model.flash_mtp->shortlist) {
                     session.flash_mtp->shortlist.prefill({tokens, static_cast<size_t>(length)}, 0);
                 }
+            }
+            if (tokens && session.mtp && session.mtp->valid) {
+                session.mtp->shortlist.prefill({tokens, static_cast<size_t>(length)}, 0);
             }
             if (session.flash_dflash2) {
                 session.flash_dflash2->reset();
