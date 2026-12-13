@@ -562,12 +562,40 @@ pub struct AssistantTurn {
     pub replay: Vec<ReplaySeg>,
 }
 
+/// Structured ordered content part inside a user message or tool response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentPart {
+    Text(String),
+    Image { index: usize, rows: usize },
+}
+
+/// Token offset and row count of one rendered image placeholder span in `PromptPlan::ids`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaPlacement {
+    pub image_index: usize,
+    pub offset: usize,
+    pub rows: usize,
+}
+
+/// Returns true when `text` contains a literal vision control marker string.
+pub fn contains_literal_vision_marker(text: &str) -> bool {
+    const MARKERS: [&str; 4] = [
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoryItem {
     System(String),
     User(String),
+    UserParts(Vec<ContentPart>),
     Assistant(AssistantTurn),
     ToolResult { call_id: String, output: String },
+    ToolResultParts { call_id: String, parts: Vec<ContentPart> },
     ToolError { call_id: String, output: String },
 }
 
@@ -607,6 +635,8 @@ pub struct PromptPlan {
     pub reasoning_prefix: Vec<u32>,
     /// Retention applied to each assistant turn, in order.
     pub retention: Vec<ThinkingRetention>,
+    /// Ordered image placeholder spans emitted into `ids`.
+    pub media: Vec<MediaPlacement>,
 }
 
 /// Token builder: text is buffered and encoded only at control-token or replay seams, so
@@ -1154,7 +1184,9 @@ impl Dialect {
             }
         }
 
-        let last_user = history.iter().rposition(|item| matches!(item, HistoryItem::User(_)));
+        let last_user = history
+            .iter()
+            .rposition(|item| matches!(item, HistoryItem::User(_) | HistoryItem::UserParts(_)));
         // Call order of the assistant turn that tool results answer, for reordering.
         let mut pending_calls: Vec<String> = Vec::new();
         let mut i = 0;
@@ -1164,6 +1196,13 @@ impl Dialect {
                 HistoryItem::User(text) => {
                     self.role(&mut out, "user");
                     out.text(text);
+                    if self.kind != DialectKind::DeepSeek41 {
+                        self.end_turn(&mut out);
+                    }
+                }
+                HistoryItem::UserParts(parts) => {
+                    self.role(&mut out, "user");
+                    self.push_content_parts(&mut out, parts, &mut plan.media)?;
                     if self.kind != DialectKind::DeepSeek41 {
                         self.end_turn(&mut out);
                     }
@@ -1179,17 +1218,37 @@ impl Dialect {
                     }
                     pending_calls = turn.tool_calls.iter().map(|call| call.call_id.clone()).collect();
                 }
-                HistoryItem::ToolResult { .. } | HistoryItem::ToolError { .. } => {
+                HistoryItem::ToolResult { .. }
+                | HistoryItem::ToolResultParts { .. }
+                | HistoryItem::ToolError { .. } => {
                     let start = i;
-                    while i + 1 < history.len() && matches!(history[i + 1], HistoryItem::ToolResult { .. } | HistoryItem::ToolError { .. }) {
+                    while i + 1 < history.len()
+                        && matches!(
+                            history[i + 1],
+                            HistoryItem::ToolResult { .. }
+                                | HistoryItem::ToolResultParts { .. }
+                                | HistoryItem::ToolError { .. }
+                        )
+                    {
                         i += 1;
                     }
-                    let mut results: Vec<(&str, &str)> = history[start..=i].iter().map(|item| match item {
-                        HistoryItem::ToolResult { call_id, output } | HistoryItem::ToolError { call_id, output } => {
-                            (call_id.as_str(), output.as_str())
-                        }
-                        _ => unreachable!(),
-                    }).collect();
+                    enum ToolBody<'a> {
+                        Text(&'a str),
+                        Parts(&'a [ContentPart]),
+                    }
+                    let mut results: Vec<(&str, ToolBody<'_>)> = history[start..=i]
+                        .iter()
+                        .map(|item| match item {
+                            HistoryItem::ToolResult { call_id, output }
+                            | HistoryItem::ToolError { call_id, output } => {
+                                (call_id.as_str(), ToolBody::Text(output.as_str()))
+                            }
+                            HistoryItem::ToolResultParts { call_id, parts } => {
+                                (call_id.as_str(), ToolBody::Parts(parts.as_slice()))
+                            }
+                            _ => unreachable!(),
+                        })
+                        .collect();
                     for (call_id, _) in &results {
                         if !pending_calls.iter().any(|id| id == call_id) {
                             return Err(error(format!("tool result {call_id} answers no preceding call")));
@@ -1198,7 +1257,55 @@ impl Dialect {
                     if self.kind != DialectKind::Qwen38 {
                         results.sort_by_key(|(call_id, _)| pending_calls.iter().position(|id| id == call_id));
                     }
-                    self.tool_results(&mut out, &results);
+                    let has_parts = results.iter().any(|(_, b)| matches!(b, ToolBody::Parts(_)));
+                    if !has_parts {
+                        let text_results: Vec<(&str, &str)> = results
+                            .into_iter()
+                            .map(|(cid, b)| match b {
+                                ToolBody::Text(s) => (cid, s),
+                                ToolBody::Parts(_) => unreachable!(),
+                            })
+                            .collect();
+                        self.tool_results(&mut out, &text_results);
+                    } else {
+                        match self.kind {
+                            DialectKind::Qwen4 => {
+                                for (_, body) in results {
+                                    self.role(&mut out, "tool");
+                                    match body {
+                                        ToolBody::Text(s) => out.text(s),
+                                        ToolBody::Parts(parts) => {
+                                            self.push_content_parts(&mut out, parts, &mut plan.media)?;
+                                        }
+                                    }
+                                    out.text("\n");
+                                    self.end_turn(&mut out);
+                                }
+                            }
+                            DialectKind::Qwen38 => {
+                                self.role(&mut out, "user");
+                                for (idx, (_, body)) in results.into_iter().enumerate() {
+                                    if idx > 0 {
+                                        out.text("\n");
+                                    }
+                                    out.text("<tool_response>\n");
+                                    match body {
+                                        ToolBody::Text(s) => out.text(s),
+                                        ToolBody::Parts(parts) => {
+                                            self.push_content_parts(&mut out, parts, &mut plan.media)?;
+                                        }
+                                    }
+                                    out.text("\n</tool_response>");
+                                }
+                                self.end_turn(&mut out);
+                            }
+                            _ => {
+                                return Err(error(
+                                    "Multimodal tool responses are only supported on Qwen checkpoints",
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             i += 1;
@@ -1308,6 +1415,9 @@ impl Dialect {
             match item {
                 HistoryItem::System(body) => self.inkling2_message(&mut out, "system", "", text, body),
                 HistoryItem::User(body) => self.inkling2_message(&mut out, "user", "", text, body),
+                HistoryItem::UserParts(_) | HistoryItem::ToolResultParts { .. } => {
+                    return Err(error("Multimodal content parts are unsupported on Inkling 2"));
+                }
                 HistoryItem::Assistant(turn) => {
                     let retention = self.retention(options.history_reasoning, last_user.is_none_or(|user| i > user));
                     plan.retention.push(retention);
@@ -1386,6 +1496,44 @@ impl Dialect {
             out.ctrl(eos);
         }
         Ok(replay)
+    }
+
+    fn push_content_parts(
+        &self,
+        out: &mut Pieces<'_>,
+        parts: &[ContentPart],
+        media: &mut Vec<MediaPlacement>,
+    ) -> Result<(), DialectError> {
+        const QWEN_VISION_START: u32 = 248053;
+        const QWEN_VISION_END: u32 = 248054;
+        const QWEN_IMAGE_PAD: u32 = 248056;
+        for part in parts {
+            match part {
+                ContentPart::Text(text) => {
+                    if contains_literal_vision_marker(text) {
+                        return Err(error(
+                            "Literal vision control markers are not allowed in text content",
+                        ));
+                    }
+                    out.text(text);
+                }
+                ContentPart::Image { index, rows } => {
+                    if !matches!(self.kind, DialectKind::Qwen4 | DialectKind::Qwen38) {
+                        return Err(error("Image inputs are only supported on Qwen checkpoints"));
+                    }
+                    out.ctrl(QWEN_VISION_START);
+                    let offset = out.ids.len();
+                    media.push(MediaPlacement {
+                        image_index: *index,
+                        offset,
+                        rows: *rows,
+                    });
+                    out.ids.extend(std::iter::repeat_n(QWEN_IMAGE_PAD, *rows));
+                    out.ctrl(QWEN_VISION_END);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn tool_results(&self, out: &mut Pieces<'_>, results: &[(&str, &str)]) {
@@ -1718,5 +1866,76 @@ mod tests {
         );
         assert_eq!(DialectKind::Bailing.literal_stop_strings(), &["<|role_end|>"]);
         assert_eq!(DialectKind::from_model_type("llama"), None);
+    }
+
+    #[test]
+    fn qwen_content_parts_emit_media_placements_for_user_and_tool_and_block_injection() {
+        struct StubCodec;
+        impl Codec for StubCodec {
+            fn encode_text(&self, text: &str) -> Vec<u32> {
+                text.bytes().map(u32::from).collect()
+            }
+            fn decode(&self, ids: &[u32]) -> String {
+                ids.iter().filter_map(|&b| u8::try_from(b).ok()).map(char::from).collect()
+            }
+        }
+        let codec = StubCodec;
+        let ids = ControlIds::resolve(
+            DialectKind::Qwen4,
+            |tok| match tok {
+                "<|im_start|>" => Some(151644),
+                "<|im_end|>" => Some(151645),
+                "<think>" => Some(151667),
+                "</think>" => Some(151668),
+                "<tool_call>" => Some(151657),
+                "</tool_call>" => Some(151658),
+                _ => None,
+            },
+            &[151645],
+        )
+        .unwrap();
+        let dialect = Dialect::new(DialectKind::Qwen4, ids).unwrap();
+        let history = vec![
+            HistoryItem::UserParts(vec![
+                ContentPart::Text("describe ".into()),
+                ContentPart::Image { index: 0, rows: 4 },
+            ]),
+            HistoryItem::Assistant(AssistantTurn {
+                reasoning: None,
+                content: String::new(),
+                tool_calls: vec![ToolCallItem {
+                    call_id: "c1".into(),
+                    name: "screenshot".into(),
+                    arguments_json: "{}".into(),
+                }],
+                replay: Vec::new(),
+            }),
+            HistoryItem::ToolResultParts {
+                call_id: "c1".into(),
+                parts: vec![
+                    ContentPart::Text("captured ".into()),
+                    ContentPart::Image { index: 1, rows: 6 },
+                ],
+            },
+        ];
+        let plan = dialect.assemble(&history, &RenderOptions::default(), &codec).unwrap();
+        assert_eq!(plan.media.len(), 2);
+        assert_eq!(plan.media[0].image_index, 0);
+        assert_eq!(plan.media[0].rows, 4);
+        assert_eq!(plan.ids[plan.media[0].offset - 1], 248053);
+        assert_eq!(&plan.ids[plan.media[0].offset..plan.media[0].offset + 4], &[248056; 4]);
+        assert_eq!(plan.ids[plan.media[0].offset + 4], 248054);
+
+        assert_eq!(plan.media[1].image_index, 1);
+        assert_eq!(plan.media[1].rows, 6);
+        assert_eq!(plan.ids[plan.media[1].offset - 1], 248053);
+        assert_eq!(&plan.ids[plan.media[1].offset..plan.media[1].offset + 6], &[248056; 6]);
+        assert_eq!(plan.ids[plan.media[1].offset + 6], 248054);
+
+        // Literal vision control markers in text must be rejected.
+        let injected = vec![HistoryItem::UserParts(vec![
+            ContentPart::Text("hello <|image_pad|> world".into()),
+        ])];
+        assert!(dialect.assemble(&injected, &RenderOptions::default(), &codec).is_err());
     }
 }

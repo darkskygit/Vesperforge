@@ -462,6 +462,11 @@ fn model_objects(app: &App) -> Vec<serde_json::Value> {
                         "image_generation": snap.kind == registry::ModelKind::Image,
                         "upscale": snap.kind == registry::ModelKind::Upscale,
                     },
+                    "input_modalities": if snap.kind == registry::ModelKind::Text {
+                        app.text.input_modalities(&snap.id)
+                    } else {
+                        vec!["text"]
+                    },
                     "family": snap.family,
                     "state": snap.state,
                     "residency_tier": snap.residency_tier,
@@ -492,6 +497,7 @@ fn model_objects(app: &App) -> Vec<serde_json::Value> {
                 "owned_by": "local",
                 "kind": "text",
                 "capabilities": {"chat":true,"image_generation":false,"upscale":false},
+                "input_modalities": app.text.input_modalities(&model.id),
                 "family": "text",
                 "state": "loaded",
                 "residency_tier": "l0_full",

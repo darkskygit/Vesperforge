@@ -68,8 +68,7 @@ fn native_sampled_decode_batches_through_both_device_wrappers() {
     let mut open = |slot, plan| {
         device.open(slot, SessionOpen {
             prompt: vec![1; 3 + slot % 4], context: Some(16), stop_ids: Vec::new(),
-            mode: PrecisionMode::Exact, plan, mtp: false, snapshots: None,
-        }).unwrap();
+            mode: PrecisionMode::Exact, plan, mtp: false, snapshots: None, media: Vec::new() }).unwrap();
         device.prefill(slot, &base).unwrap().unwrap()
     };
     let mut inputs: Vec<_> = readouts.into_iter().enumerate().map(|(slot, readout)| {
@@ -165,8 +164,7 @@ impl TextEngineBackend for Backend {
                     mode,
                     plan: Plan::EXACT,
                     mtp: greedy,
-                    snapshots,
-                },
+                    snapshots, media: Vec::new() },
                 readout: Readout { spec, mask },
                 limit,
             },

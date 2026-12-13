@@ -2536,7 +2536,7 @@ mod tests {
             }
             fn facts(&self, _: usize) -> Facts {
                 unreachable!()
-            }
+        }
             fn batch_mtp(&self) -> bool {
                 false
             }

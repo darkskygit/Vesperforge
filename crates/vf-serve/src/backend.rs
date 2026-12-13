@@ -321,6 +321,9 @@ impl CacheProbe {
 
 pub trait TextEngineBackend: Send + Sync + 'static {
     fn models(&self) -> Vec<Model>;
+    fn input_modalities(&self, _model_id: &str) -> Vec<&'static str> {
+        vec!["text"]
+    }
     fn supports_numeric_reasoning_effort(&self, _model_id: &str) -> bool {
         false
     }

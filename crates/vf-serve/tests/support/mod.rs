@@ -400,8 +400,9 @@ impl Device for Mock {
                 && lane.cursor < lane.prompt
                 && lane.exported != Some(lane.cursor),
             prefill_cohort: lane.cohort,
+            has_media: false,
         }
-    }
+        }
 
     fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
         self.record(Call::Prefill(self.tag(slot)));

@@ -5,9 +5,11 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::moss_lora::Sha256;
 use crate::text::VisionSpan;
 
 mod preprocess;
@@ -26,6 +28,17 @@ const ERROR_CAPACITY: usize = 1024;
 pub const DEFAULT_MAX_IMAGE_PIXELS: u32 = 64 * 1024 * 1024;
 /// Maximum encoded image payload size accepted by in-memory decoders (32 MiB).
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Resized 8-bit RGB image with content digest and grid metadata, safe to pass across threads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedImageInput {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Arc<[u8]>,
+    pub sha256: [u8; 32],
+    pub grid_thw: [usize; 3],
+    pub rows: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisionFlavor {
@@ -573,6 +586,17 @@ impl VisionSpec {
         &self.weight_prefix
     }
 
+    /// Model-specific visual placeholder token IDs (`[image_pad, video_pad]`).
+    pub fn vision_pad_tokens(&self) -> [u32; 2] {
+        let (_, image_pad, _, video_pad) = self.flavor.tokens();
+        [image_pad, video_pad]
+    }
+
+    /// Model-specific vision control token IDs `(vision_start, image_pad, vision_end, video_pad)`.
+    pub fn vision_control_tokens(&self) -> (u32, u32, u32, u32) {
+        self.flavor.tokens()
+    }
+
     pub fn shards(&self) -> &[PathBuf] {
         &self.shards
     }
@@ -627,6 +651,60 @@ impl VisionSpec {
     ) -> Result<PreparedImage, String> {
         let bytes = decode_data_url(data_url)?;
         self.preprocess_bytes(&bytes, max_pixels)
+    }
+
+    /// Decodes and resizes in-memory image bytes on CPU, returning a compact resized RGB buffer
+    /// and its SHA-256 digest (dropping the original encoded bytes immediately).
+    pub fn prepare_input_bytes(
+        &self,
+        bytes: &[u8],
+        max_pixels_decode: u32,
+        max_image_tokens: Option<usize>,
+    ) -> Result<DecodedImageInput, String> {
+        let decoded = DecodedImage::read_bytes(bytes, max_pixels_decode)?;
+        let (width, height, patch_size, rgb) = preprocess::resize_for_model(
+            self.flavor,
+            &self.processor,
+            decoded.view.width as usize,
+            decoded.view.height as usize,
+            decoded.pixels(),
+            max_image_tokens,
+        )?;
+        let grid_h = height / patch_size;
+        let grid_w = width / patch_size;
+        let rows = (grid_h / MERGE_SIZE) * (grid_w / MERGE_SIZE);
+        let grid_thw = [1, grid_h, grid_w];
+        let mut hasher = Sha256::new();
+        hasher.update(match self.flavor {
+            VisionFlavor::Qwen => b"qwen-rgb-v1",
+            VisionFlavor::Glm => b"glm-rgb-v1",
+        });
+        for dim in grid_thw {
+            hasher.update(&(dim as u64).to_le_bytes());
+        }
+        hasher.update(&rgb);
+        Ok(DecodedImageInput {
+            width,
+            height,
+            rgb: Arc::from(rgb),
+            sha256: hasher.finalize(),
+            grid_thw,
+            rows,
+        })
+    }
+
+    /// Packs an already-resized `DecodedImageInput` into normalized float32 patches for encoding.
+    pub fn preprocess_resized(&self, input: &DecodedImageInput) -> Result<PreparedImage, String> {
+        if input.rgb.len() != input.width.saturating_mul(input.height).saturating_mul(3) {
+            return Err("Resized RGB buffer length mismatch".into());
+        }
+        Ok(preprocess::pack_resized(
+            input.width,
+            input.height,
+            &input.rgb,
+            self.flavor.patch_size(),
+            &self.processor,
+        ))
     }
 }
 
@@ -769,6 +847,16 @@ impl ImageEmbedding {
     /// Returns the temporal, height and width grid in unmerged patch units.
     pub fn grid_thw(&self) -> [usize; 3] {
         self.grid_thw
+    }
+
+    /// Projected hidden width per merged visual row.
+    pub fn output_width(&self) -> usize {
+        self.output_width
+    }
+
+    /// Estimated BF16 resident bytes held by this embedding on device.
+    pub fn byte_size(&self) -> usize {
+        self.rows().saturating_mul(self.output_width).saturating_mul(2)
     }
 
     /// Copies the projected rows into a row-major float32 buffer.

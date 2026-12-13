@@ -371,8 +371,7 @@ impl TextEngineBackend for DsServeBackend {
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
                     mtp: false,
-                    snapshots: None,
-                },
+                    snapshots: None, media: Vec::new() },
                 readout: Readout {
                     mask: constraint.as_ref().map(Constraint::mask),
                     spec: request.sampling,
@@ -580,8 +579,9 @@ impl Device for DsDevice {
             copy_ready: false,
             capture_due: false,
             prefill_cohort: None,
+            has_media: false,
         }
-    }
+        }
 
     fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
         let lane = self.lanes[slot].as_mut().unwrap();
@@ -1555,8 +1555,7 @@ fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
                     mtp: false,
-                    snapshots,
-                };
+                    snapshots, media: Vec::new() };
                 let readout = Readout { spec: SamplingSpec::default(), mask: None };
                 engine.admit(LaneSpec { open, readout, limit: 1 }).unwrap().0
             })
@@ -1874,7 +1873,7 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
         }
         fn facts(&self, slot: usize) -> Facts {
             self.inner.facts(slot)
-        }
+    }
         fn batch_mtp(&self) -> bool {
             self.inner.batch_mtp()
         }
@@ -1975,8 +1974,7 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
             mode: PrecisionMode::Exact,
             plan: Plan::EXACT,
             mtp: false,
-            snapshots: None,
-        },
+            snapshots: None, media: Vec::new() },
         readout: Readout {
             spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
             mask: None,

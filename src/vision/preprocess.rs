@@ -318,6 +318,59 @@ pub(super) fn target_dimensions(
     }
 }
 
+pub(super) fn resize_for_model(
+    flavor: Flavor,
+    processor: &Processor,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    max_tokens_override: Option<usize>,
+) -> Result<(usize, usize, usize, Vec<u8>), String> {
+    let mut effective = processor.clone();
+    if let Some(max_tokens) = max_tokens_override {
+        let unit = flavor.patch_size() * MERGE_SIZE;
+        let cap_pixels = (max_tokens as u64).saturating_mul((unit * unit) as u64);
+        effective.max_pixels = effective.max_pixels.min(cap_pixels);
+        if effective.min_pixels > effective.max_pixels {
+            effective.min_pixels = effective.max_pixels;
+        }
+    }
+    let image = RgbImage {
+        width,
+        height,
+        pixels: Cow::Borrowed(pixels),
+    };
+    let (resized, patch_size) = match flavor {
+        Flavor::Qwen => {
+            let patch_size = 16;
+            let (w, h) = qwen_dimensions(width, height, &effective, patch_size * MERGE_SIZE)?;
+            (image.resize(w, h), patch_size)
+        }
+        Flavor::Glm => {
+            let patch_size = 14;
+            let ((w, h), (target_w, target_h)) =
+                glm_dimensions(width, height, &effective, patch_size * MERGE_SIZE);
+            (image.resize(w, h).pad(target_w, target_h), patch_size)
+        }
+    };
+    Ok((resized.width, resized.height, patch_size, resized.pixels.into_owned()))
+}
+
+pub(super) fn pack_resized(
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    patch_size: usize,
+    processor: &Processor,
+) -> PreparedImage {
+    let image = RgbImage {
+        width,
+        height,
+        pixels: Cow::Borrowed(pixels),
+    };
+    pack(&image, patch_size, processor)
+}
+
 pub(super) fn prepare(
     flavor: Flavor,
     processor: &Processor,

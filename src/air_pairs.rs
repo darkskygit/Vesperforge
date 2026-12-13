@@ -161,6 +161,8 @@ mod tests {
             schedule: PrefillChunks::Full(4096),
             cursor,
             stop: None,
+            vision_spans: Vec::new(),
+            multimodal: false,
         }
     }
 

@@ -111,6 +111,8 @@ pub struct CacheScope {
     wait_for_ring: bool,
     /// Probe without touching, pinning or invalidating records.
     read_only: bool,
+    /// Model-specific visual placeholder token IDs that must never enter pure-text snapshots.
+    vision_pad_tokens: Vec<u32>,
 }
 
 /// Keys of one checkpoint and one session identity.
@@ -338,11 +340,35 @@ pub(crate) unsafe extern "C" fn drop_snapshot_context(context: *mut c_void) {
 
 impl CacheScope {
     pub fn durable(cache: Arc<SessionCache>) -> Self {
-        Self { cache, ephemeral: None, wait_for_ring: false, read_only: false }
+        Self {
+            cache,
+            ephemeral: None,
+            wait_for_ring: false,
+            read_only: false,
+            vision_pad_tokens: Vec::new(),
+        }
     }
 
     pub fn ephemeral(cache: Arc<SessionCache>, store: Arc<EphemeralStore>) -> Self {
-        Self { cache, ephemeral: Some(store), wait_for_ring: false, read_only: false }
+        Self {
+            cache,
+            ephemeral: Some(store),
+            wait_for_ring: false,
+            read_only: false,
+            vision_pad_tokens: Vec::new(),
+        }
+    }
+
+    /// Configure model-specific visual placeholder token IDs (`image_pad`, `video_pad`) so any
+    /// sequence containing them is structurally excluded from snapshot probe and store.
+    pub fn with_vision_pad_tokens(mut self, tokens: impl Into<Vec<u32>>) -> Self {
+        self.vision_pad_tokens = tokens.into();
+        self
+    }
+
+    fn has_vision_pad(&self, tokens: &[u32]) -> bool {
+        !self.vision_pad_tokens.is_empty()
+            && tokens.iter().any(|id| self.vision_pad_tokens.contains(id))
     }
 
     /// Wait for the writer to free ring space instead of skipping a record, so an offline
@@ -454,6 +480,9 @@ impl CacheScope {
     /// Locate the deepest canonical snapshot of `tokens` that ends at one of `boundaries`
     /// without reading any block or anchor payload bytes.
     pub fn probe(&self, domain: &Domain, tokens: &[u32], boundaries: &[usize]) -> Option<SnapshotPlan> {
+        if self.has_vision_pad(tokens) {
+            return None;
+        }
         let deepest = *boundaries.iter().max()?;
         let chain = domain.blocks(tokens, deepest);
         let mut ends = boundaries.to_vec();
@@ -486,6 +515,9 @@ impl CacheScope {
         tokens: &[u32],
         boundaries: &[usize],
     ) -> Option<SnapshotPlan> {
+        if self.has_vision_pad(tokens) {
+            return None;
+        }
         let deepest = *boundaries.iter().max()?;
         let ragged_chain = ragged.blocks(tokens, deepest);
         let mut canonical_chain: Option<Vec<RecordId>> = None;
@@ -756,6 +788,9 @@ impl CacheScope {
         anchor: bool,
         export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
     ) -> Option<BlockKey> {
+        if self.has_vision_pad(tokens) {
+            return None;
+        }
         let mut local_ragged = BlockChain::default();
         let ragged_chain = match domain_chain {
             Some(chain) => chain.extend_to(domain, tokens, end),
@@ -2209,5 +2244,29 @@ mod tests {
 
         // Non-block-aligned suffix is ignored just like Domain::blocks.
         assert_eq!(chain.extend_to(&domain, &other, SNAPSHOT_BLOCK - 1), &[]);
+    }
+
+    #[test]
+    fn vision_pad_tokens_are_structurally_excluded_from_snapshot_store_and_probe() {
+        let dir = std::env::temp_dir().join(format!("vf-sc-vision-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let qwen_scope = CacheScope::durable(Arc::clone(&cache))
+            .with_vision_pad_tokens([248056, 248057]);
+        let domain = Domain::new([7u8; 32], b"qwen-test".to_vec());
+        let ragged = Domain::new([7u8; 32], b"qwen-test-ragged".to_vec());
+
+        // Image pad placed in the tail AFTER SNAPSHOT_BLOCK must still block prefix store/probe.
+        let mut tail_media: Vec<u32> = (0..(SNAPSHOT_BLOCK * 2)).map(|i| i as u32 + 1).collect();
+        tail_media[SNAPSHOT_BLOCK + 5] = 248056;
+        assert!(qwen_scope.store(&domain, &tail_media, SNAPSHOT_BLOCK, |_, _| true).is_none());
+        assert!(qwen_scope.probe(&domain, &tail_media, &[SNAPSHOT_BLOCK]).is_none());
+        assert!(qwen_scope.probe_ragged(&domain, &ragged, &tail_media, &[SNAPSHOT_BLOCK]).is_none());
+
+        // GLM's 154854/154855 are ordinary text tokens on Qwen and must NOT be blocked.
+        let mut qwen_text: Vec<u32> = (0..(SNAPSHOT_BLOCK * 2)).map(|i| i as u32 + 1).collect();
+        qwen_text[10] = 154854;
+        assert!(!qwen_scope.has_vision_pad(&qwen_text));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

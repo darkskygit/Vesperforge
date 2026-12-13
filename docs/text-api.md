@@ -67,7 +67,13 @@ The server emits argument completion only for validated calls.
 
 Concurrent requests share batched device steps. Greedy unconstrained requests
 prefill in shared cohorts and decode or verify MTP pairs together. Sampled and
-constrained requests read one row each. In `exact` mode a request never changes
+constrained requests read one row each. Multimodal image requests (inline `data:`
+URLs on Qwen vision checkpoints, reported with `"image"` in `/v1/models`
+`input_modalities`) run on `Plan::EXACT` without MTP, prefill outside shared cohorts,
+and skip context snapshots. Images are accepted only in `user` and `tool` messages
+(at most 1,280 visual tokens per image, 512 for `detail: "low"`, and 16,384 per
+request), while remote image URLs and images on text-only models return HTTP 400.
+In `exact` mode a request never changes
 the tokens of another request. In `auto` mode concurrent lanes share ragged
 cohort prefill tails while batched decode stays row-exact. The exceptions are
 greedy lanes on `Qwen3.8-27B` or `Qwen4-35B-A3B` on a NAX GPU at any context

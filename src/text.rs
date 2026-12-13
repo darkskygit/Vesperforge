@@ -737,6 +737,16 @@ pub struct VisionSpan<'a> {
     pub embedding: &'a ImageEmbedding,
 }
 
+/// Owned vision span retained on `TextPrefill` across incremental prefill chunks.
+/// Each span's `Arc<ImageEmbedding>` is dropped as soon as its last chunk completes.
+#[derive(Clone)]
+pub struct OwnedVisionSpan {
+    pub offset: usize,
+    pub rows: usize,
+    pub grid_thw: [usize; 3],
+    pub embedding: Arc<ImageEmbedding>,
+}
+
 struct DeepSeekEngram {
     hasher: DeepSeek41EngramHasher,
     rows: RowTableReader,
@@ -1222,6 +1232,9 @@ impl TextModel {
 
     fn validate_prefill_cohort(&self, sessions: &[&mut TextSession<'_>]) -> Result<(), TextError> {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
+        if sessions.iter().any(|s| s.has_media_prefill()) {
+            return Err(TextError::other("cohort prefill does not accept sessions with vision spans".into()));
+        }
         if sessions.len() > 4 || sessions.iter().any(|s| {
             !std::ptr::eq(s.model, self) || s.plan.for_prefill() != plan.for_prefill() || s.pending_prefill.is_none()
         }) {
@@ -4523,6 +4536,11 @@ struct TextPrefill {
     cursor: usize,
     /// A cohort segment ends here instead of crossing it, so a snapshot can be exported.
     stop: Option<usize>,
+    /// Owned vision spans active for incremental prefill chunks.
+    vision_spans: Vec<OwnedVisionSpan>,
+    /// Sticky flag keeping multimodal prefills out of shared cohorts and text-only fast paths
+    /// even after earlier image spans are released mid-prefill.
+    multimodal: bool,
 }
 
 impl TextPrefill {
@@ -5270,8 +5288,50 @@ impl TextSession<'_> {
             next_position,
             cursor: 0,
             stop: None,
+            vision_spans: Vec::new(),
+            multimodal: false,
         });
         Ok(())
+    }
+
+    /// Start an incremental multimodal prefill carrying owned vision spans across chunks.
+    pub fn start_multimodal_prefill(
+        &mut self,
+        tokens: Vec<u32>,
+        spans: Vec<OwnedVisionSpan>,
+    ) -> Result<(), TextError> {
+        if spans.is_empty() {
+            return self.start_text_prefill(tokens);
+        }
+        self.check_ids(&tokens, 0)?;
+        let borrowed: Vec<VisionSpan<'_>> = spans
+            .iter()
+            .map(|span| VisionSpan {
+                offset: span.offset,
+                embedding: span.embedding.as_ref(),
+            })
+            .collect();
+        let (positions, next_position, _) =
+            prompt_positions(tokens.len(), &borrowed, self.model.spatial_merge_size)?;
+        self.reset_prefill()?;
+        self.pending_prefill = Some(TextPrefill {
+            schedule: self.prefill_schedule(),
+            tokens,
+            positions,
+            next_position,
+            cursor: 0,
+            stop: None,
+            vision_spans: spans,
+            multimodal: true,
+        });
+        Ok(())
+    }
+
+    /// Returns true when the session's active prefill is multimodal (sticky across chunks).
+    pub fn has_media_prefill(&self) -> bool {
+        self.pending_prefill
+            .as_ref()
+            .is_some_and(|p| p.multimodal)
     }
 
     /// Chunk boundaries of a `len`-token text prefill where a snapshot can start: the
@@ -5460,6 +5520,8 @@ impl TextSession<'_> {
             next_position,
             cursor: restored,
             stop: None,
+            vision_spans: Vec::new(),
+            multimodal: false,
         });
         Ok(())
     }
@@ -5525,7 +5587,7 @@ impl TextSession<'_> {
     }
 
     fn prefill_step_readout(&mut self, margin: Option<&mut f32>) -> Result<Option<u32>, TextError> {
-        if self.model.kind == ModelKind::DeepSeek41 && margin.is_none() {
+        if self.model.kind == ModelKind::DeepSeek41 && margin.is_none() && !self.has_media_prefill() {
             if self.pending_prefill.is_none() {
                 return Err(TextError::other("no text prefill is in progress".into()));
             }
@@ -5533,6 +5595,7 @@ impl TextSession<'_> {
         }
         let mut p = self.pending_prefill.take()
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?;
+        let multimodal = p.multimodal;
         let end = p.schedule.end(p.cursor, p.tokens.len());
         if let Err(err) = self.probe_kv_growth(p.cursor, end) {
             self.pending_prefill = Some(p);
@@ -5541,30 +5604,45 @@ impl TextSession<'_> {
         let complete = end == p.tokens.len();
         let tokens = &p.tokens[p.cursor..end];
         let positions = &p.positions[p.cursor..end];
-        let mode = if self.model.is_flash_next() && p.schedule.qwen4_grouped()
+        let mode = if self.model.is_flash_next() && !multimodal && p.schedule.qwen4_grouped()
         {
             PrefillChunks::Full(1024).forward_mode(p.tokens.len(), true)
         } else {
-            p.schedule.forward_mode(p.tokens.len(), self.model.is_flash_next())
+            p.schedule.forward_mode(p.tokens.len(), self.model.is_flash_next() && !multimodal)
         };
         let mut token = 0;
         let limit = p.stop.filter(|&at| end <= at).unwrap_or(p.tokens.len());
         let remaining = limit.saturating_sub(end).min(i32::MAX as usize) as i32;
         let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
             .then(|| inkling2_runtime::PrefillRemainingGuard::single(remaining));
-        let _ple_lookahead = (self.model.is_flash_next() && !complete).then(|| {
+        let _ple_lookahead = (self.model.is_flash_next() && !multimodal && !complete).then(|| {
             let next_end = p.schedule.end(end, p.tokens.len());
             PlePrefillLookaheadGuard::single(&p.tokens[end..next_end])
         });
+        let chunk_spans: Vec<NativeSpan> = p
+            .vision_spans
+            .iter()
+            .filter_map(|span| {
+                NativeSpan {
+                    embedding: span.embedding.as_raw(),
+                    offset: span.offset,
+                    first_row: 0,
+                    rows: span.rows,
+                }
+                .intersect(p.cursor, end)
+            })
+            .collect();
         match (complete, margin) {
             (true, Some(margin)) => {
                 let mut out = self.output();
-                self.forward(tokens, positions, &[], mode, Readout::Logits(&mut out))?;
+                self.forward(tokens, positions, &chunk_spans, mode, Readout::Logits(&mut out))?;
                 token = out.token_id;
                 *margin = top_two_margin(&out.logits);
             }
-            (true, None) => self.forward(tokens, positions, &[], mode, Readout::Token(&mut token))?,
-            (false, _) => self.forward(tokens, positions, &[], mode, Readout::None)?,
+            (true, None) => {
+                self.forward(tokens, positions, &chunk_spans, mode, Readout::Token(&mut token))?
+            }
+            (false, _) => self.forward(tokens, positions, &chunk_spans, mode, Readout::None)?,
         }
         drop(_ple_lookahead);
         if complete {
@@ -5572,6 +5650,8 @@ impl TextSession<'_> {
             Ok(Some(token))
         } else {
             p.cursor = end;
+            // Release Arc<ImageEmbedding> references for any image whose last chunk just completed.
+            p.vision_spans.retain(|span| span.offset + span.rows > end);
             self.pending_prefill = Some(p);
             Ok(None)
         }
@@ -8787,8 +8867,7 @@ mod tests {
             positions: vec![[0; 3]; len],
             cursor,
             next_position: len as i32,
-            stop: None,
-        };
+            stop: None, vision_spans: Vec::new(), multimodal: false };
         let long = prompt(6_000, 1024, 4096);
         let unaligned_tail = prompt(1200, 1024, 1024);
         let aligned_tail = prompt(1216, 1024, 1024);
@@ -8834,8 +8913,7 @@ mod tests {
             positions: Vec::new(),
             cursor,
             next_position: len as i32,
-            stop: None,
-        };
+            stop: None, vision_spans: Vec::new(), multimodal: false };
         let rotated = [
             prompt(1_040_000, 1_040_000 - 582),
             prompt(1_040_000, 1_040_000 - 3338),
@@ -8890,8 +8968,7 @@ mod tests {
                         positions: Vec::new(),
                         cursor: 0,
                         next_position: len as i32,
-                        stop: None,
-                    })
+                        stop: None, vision_spans: Vec::new(), multimodal: false })
                     .collect();
                 let mut cursor = start_cursor;
                 let mut steps = Vec::new();
@@ -8953,6 +9030,8 @@ mod tests {
             schedule: PrefillChunks::Full(chunk),
             cursor: 0,
             stop: None,
+            vision_spans: Vec::new(),
+            multimodal: false,
         }
     }
 
@@ -9102,8 +9181,7 @@ mod tests {
             positions: Vec::new(),
             cursor: 0,
             next_position: len as i32,
-            stop: None,
-        }).collect();
+            stop: None, vision_spans: Vec::new(), multimodal: false }).collect();
         let mut steps = Vec::new();
         loop {
             let live: Vec<usize> = (0..prompts.len()).filter(|&i| prompts[i].cursor < prompts[i].tokens.len()).collect();
@@ -9153,8 +9231,7 @@ mod tests {
         // The fixed rotation drains the shortest GLM prompt long before the others.
         let mut prompts: Vec<_> = glm.iter().map(|&len| TextPrefill {
             schedule: PrefillChunks::Full(1024), tokens: vec![0; len], positions: Vec::new(),
-            cursor: 0, next_position: len as i32, stop: None,
-        }).collect();
+            cursor: 0, next_position: len as i32, stop: None, vision_spans: Vec::new(), multimodal: false }).collect();
         let mut rotation_steps = 0;
         while prompts.iter().all(|p| p.cursor < p.tokens.len()) {
             let pending: Vec<_> = prompts.iter().collect();
@@ -9177,8 +9254,7 @@ mod tests {
             positions: Vec::new(),
             cursor: 0,
             next_position: len as i32,
-            stop: Some((len / DEEPSEEK_PREFILL_CHUNK) * DEEPSEEK_PREFILL_CHUNK),
-        }).collect();
+            stop: Some((len / DEEPSEEK_PREFILL_CHUNK) * DEEPSEEK_PREFILL_CHUNK), vision_spans: Vec::new(), multimodal: false }).collect();
         let mut steps = Vec::new();
         while prompts.iter().any(|p| p.cursor < p.tokens.len()) {
             let pending: Vec<_> = prompts.iter().collect();
@@ -9211,16 +9287,14 @@ mod tests {
                 positions: Vec::new(),
                 cursor: 0,
                 next_position: 512,
-                stop: None,
-            },
+                stop: None, vision_spans: Vec::new(), multimodal: false },
             TextPrefill {
                 schedule: PrefillChunks::Full(DEEPSEEK_PREFILL_CHUNK),
                 tokens: vec![0; 200_000],
                 positions: Vec::new(),
                 cursor: 0,
                 next_position: 200_000,
-                stop: None,
-            },
+                stop: None, vision_spans: Vec::new(), multimodal: false },
         ];
         let pending: Vec<_> = bimodal.iter().collect();
         let first = deepseek_cohort_layout(&pending);
@@ -9236,8 +9310,7 @@ mod tests {
                 positions: Vec::new(),
                 cursor: 0,
                 next_position: len as i32,
-                stop: None,
-            })
+                stop: None, vision_spans: Vec::new(), multimodal: false })
             .collect();
         let pending_syn: Vec<_> = synthetic.iter().collect();
         assert_eq!(
@@ -9358,8 +9431,7 @@ mod tests {
             positions: Vec::new(),
             next_position: len as i32,
             cursor,
-            stop,
-        };
+            stop, vision_spans: Vec::new(), multimodal: false };
         let held = prompt(10_000, 4096, Some(8192));
         let free = prompt(10_000, 4096, None);
         assert_eq!(cohort_step_rows(&held, 4096, 8192, true), 4096);
@@ -9392,8 +9464,7 @@ mod tests {
                 next_position: len as i32,
                 schedule,
                 cursor: 0,
-                stop: None,
-            };
+                stop: None, vision_spans: Vec::new(), multimodal: false };
             let pending = vec![&prompt; width];
             assert_eq!(
                 cohort_layout_with_max(&pending, rounds, rows, segment, true),
@@ -9407,8 +9478,7 @@ mod tests {
             next_position: 9000,
             schedule: PrefillChunks::Bounded(1024),
             cursor: 8192,
-            stop: None,
-        };
+            stop: None, vision_spans: Vec::new(), multimodal: false };
         assert_eq!(cohort_layout_with_max(&[&bounded], 1, 8192, 8192, true), [(0, 8192..8448)]);
     }
 
@@ -10268,8 +10338,7 @@ mod tests {
             next_position: len as i32,
             schedule: PrefillChunks::Full(1024),
             cursor: 0,
-            stop: None,
-        };
+            stop: None, vision_spans: Vec::new(), multimodal: false };
         let lanes = [make(3000, 10_000), make(2500, 20_000), make(1024, 30_000), make(2048, 40_000)];
         let pending = [&lanes[0], &lanes[1], &lanes[2], &lanes[3]];
 
@@ -11299,8 +11368,7 @@ mod tests {
             mode: PrecisionMode::Exact,
             plan: Plan::EXACT,
             mtp: false,
-            snapshots: Some(snapshots),
-        };
+            snapshots: Some(snapshots), media: Vec::new() };
         let mut loaded = snapshots();
         loaded.load_restored().unwrap();
         let mut device = ModelDevice::new(&model);
@@ -11359,8 +11427,7 @@ mod tests {
                 plan: None,
                 restored: None,
                 weights: model.streaming_weights(),
-            }),
-        };
+            }), media: Vec::new() };
         let readout = Readout { spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() }, mask: None };
         let mut device = ModelDevice::new(&model);
 
@@ -12831,5 +12898,474 @@ mod tests {
             TextModel::checkpoint_want_mtp(nax_plain, nax_auto),
             Some(false)
         );
+    }
+
+    #[test]
+    fn multimodal_chunked_prefill_matches_oneshot_zero_ulp() {
+        use crate::text_engine::{Device, MediaAttachment, ModelDevice, Readout, SessionOpen};
+        use crate::vision::{DecodedImageInput, VisionEncoder, VisionSpec};
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn f32_to_bf16(v: f32) -> u16 {
+            (v.to_bits() >> 16) as u16
+        }
+
+        fn write_streamed_safetensors(
+            path: &Path,
+            specs: &[(String, &str, Vec<usize>, u64)],
+            mut fill: impl FnMut(usize, &mut dyn Write),
+        ) {
+            let mut header = serde_json::Map::new();
+            let mut offset = 0u64;
+            for (name, dtype, shape, nbytes) in specs {
+                let end = offset + *nbytes;
+                header.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [offset, end],
+                    }),
+                );
+                offset = end;
+            }
+            let mut header_bytes = serde_json::Value::Object(header).to_string().into_bytes();
+            while header_bytes.len() % 8 != 0 {
+                header_bytes.push(b' ');
+            }
+            let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(path).unwrap());
+            out.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+            out.write_all(&header_bytes).unwrap();
+            for (idx, _) in specs.iter().enumerate() {
+                fill(idx, &mut out);
+            }
+            out.flush().unwrap();
+        }
+
+        fn write_bf16_pattern(out: &mut dyn Write, elems: usize, scale: f32, mut seed: u32) {
+            let period = elems.min(4096);
+            let mut pat = Vec::with_capacity(period * 2);
+            for _ in 0..period {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = ((seed >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0;
+                pat.extend_from_slice(&f32_to_bf16(u * scale).to_le_bytes());
+            }
+            let mut left = elems;
+            while left > 0 {
+                let take = left.min(period);
+                out.write_all(&pat[..take * 2]).unwrap();
+                left -= take;
+            }
+        }
+
+        fn write_u32_pattern(out: &mut dyn Write, elems: usize, mut seed: u32) {
+            let period = elems.min(4096);
+            let mut pat = Vec::with_capacity(period * 4);
+            for _ in 0..period {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                pat.extend_from_slice(&seed.to_le_bytes());
+            }
+            let mut left = elems;
+            while left > 0 {
+                let take = left.min(period);
+                out.write_all(&pat[..take * 4]).unwrap();
+                left -= take;
+            }
+        }
+
+        let root_path = std::env::temp_dir().join(format!(
+            "vf-multimodal-chunk-parity-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root_path);
+        fs::create_dir_all(&root_path).unwrap();
+        let _dir_guard = TempDir(root_path.clone());
+        let root = root_path.as_path();
+
+        // 1. Write synthetic QwenVision checkpoint (out_hidden_size = 5120).
+        fs::write(
+            root.join("config.json"),
+            serde_json::json!({
+                "model_type": "qwen3_5",
+                "image_token_id": 248056,
+                "video_token_id": 248057,
+                "vision_start_token_id": 248053,
+                "vision_end_token_id": 248054,
+                "vision_config": {
+                    "depth": 27,
+                    "hidden_size": 1152,
+                    "intermediate_size": 4304,
+                    "num_heads": 16,
+                    "out_hidden_size": 5120,
+                    "patch_size": 16,
+                    "spatial_merge_size": 2,
+                    "temporal_patch_size": 2
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("preprocessor_config.json"),
+            serde_json::json!({
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+                "patch_size": 16,
+                "merge_size": 2,
+                "temporal_patch_size": 2,
+                "size": {
+                    "shortest_edge": 65536,
+                    "longest_edge": 16777216
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hidden = 1152usize;
+        let inter = 4304usize;
+        let merged = hidden * 4;
+        let out_hidden = 5120usize;
+        let mut vision_specs: Vec<(String, &str, Vec<usize>, u64)> = Vec::new();
+        let mut vision_scales: Vec<f32> = Vec::new();
+        let mut push_vis = |name: String, shape: Vec<usize>, scale: f32| {
+            let elems: usize = shape.iter().product();
+            vision_specs.push((format!("model.visual.{name}"), "BF16", shape, (elems * 2) as u64));
+            vision_scales.push(scale);
+        };
+        push_vis("patch_embed.proj.weight".into(), vec![hidden, 2, 16, 16, 3], 0.02);
+        push_vis("patch_embed.proj.bias".into(), vec![hidden], 0.01);
+        push_vis("pos_embed.weight".into(), vec![48 * 48, hidden], 0.02);
+        for i in 0..27 {
+            let p = format!("blocks.{i}");
+            push_vis(format!("{p}.norm1.weight"), vec![hidden], 1.0);
+            push_vis(format!("{p}.norm1.bias"), vec![hidden], 0.01);
+            push_vis(format!("{p}.norm2.weight"), vec![hidden], 1.0);
+            push_vis(format!("{p}.norm2.bias"), vec![hidden], 0.01);
+            push_vis(format!("{p}.attn.qkv.weight"), vec![hidden * 3, hidden], 0.015);
+            push_vis(format!("{p}.attn.qkv.bias"), vec![hidden * 3], 0.01);
+            push_vis(format!("{p}.attn.proj.weight"), vec![hidden, hidden], 0.015);
+            push_vis(format!("{p}.attn.proj.bias"), vec![hidden], 0.01);
+            push_vis(format!("{p}.mlp.linear_fc1.weight"), vec![inter, hidden], 0.015);
+            push_vis(format!("{p}.mlp.linear_fc1.bias"), vec![inter], 0.01);
+            push_vis(format!("{p}.mlp.linear_fc2.weight"), vec![hidden, inter], 0.015);
+            push_vis(format!("{p}.mlp.linear_fc2.bias"), vec![hidden], 0.01);
+        }
+        push_vis("merger.norm.weight".into(), vec![hidden], 1.0);
+        push_vis("merger.norm.bias".into(), vec![hidden], 0.01);
+        push_vis("merger.linear_fc1.weight".into(), vec![merged, merged], 0.015);
+        push_vis("merger.linear_fc1.bias".into(), vec![merged], 0.01);
+        push_vis("merger.linear_fc2.weight".into(), vec![out_hidden, merged], 0.015);
+        push_vis("merger.linear_fc2.bias".into(), vec![out_hidden], 0.01);
+
+        let vision_shard = root.join("vision.safetensors");
+        write_streamed_safetensors(&vision_shard, &vision_specs, |idx, out| {
+            let elems: usize = vision_specs[idx].2.iter().product();
+            write_bf16_pattern(out, elems, vision_scales[idx], 7001u32 + idx as u32);
+        });
+
+        let spec = VisionSpec::load(root).unwrap();
+        let vision = VisionEncoder::from_spec(&spec).unwrap();
+
+        // 2. Write minimal 1-layer 4-bit Dense27B text shard (embed_tokens reused as lm_head).
+        let vocab = 248_320usize;
+        let width = 5120usize;
+        let mlp_inter = 17_408usize;
+        let mut text_specs: Vec<(String, &str, Vec<usize>, u64)> = Vec::new();
+        enum FillKind {
+            Bf16(f32),
+            U32,
+        }
+        let mut text_fills: Vec<FillKind> = Vec::new();
+        {
+            let mut push_bf16 = |name: &str, shape: Vec<usize>, scale: f32| {
+                let elems: usize = shape.iter().product();
+                text_specs.push((name.to_owned(), "BF16", shape, (elems * 2) as u64));
+                text_fills.push(FillKind::Bf16(scale));
+            };
+            push_bf16("language_model.model.norm.weight", vec![width], 1.0);
+            push_bf16("language_model.model.layers.0.input_layernorm.weight", vec![width], 1.0);
+            push_bf16("language_model.model.layers.0.post_attention_layernorm.weight", vec![width], 1.0);
+            push_bf16("language_model.model.layers.0.self_attn.q_norm.weight", vec![256], 1.0);
+            push_bf16("language_model.model.layers.0.self_attn.k_norm.weight", vec![256], 1.0);
+        }
+        {
+            let mut push_q4 = |prefix: &str, out_dim: usize, in_dim: usize| {
+                let w_shape = vec![out_dim, in_dim / 8];
+                let s_shape = vec![out_dim, in_dim / 64];
+                let w_elems: usize = w_shape.iter().product();
+                let s_elems: usize = s_shape.iter().product();
+                text_specs.push((format!("{prefix}.weight"), "U32", w_shape, (w_elems * 4) as u64));
+                text_fills.push(FillKind::U32);
+                text_specs.push((format!("{prefix}.scales"), "BF16", s_shape.clone(), (s_elems * 2) as u64));
+                text_fills.push(FillKind::Bf16(0.004));
+                text_specs.push((format!("{prefix}.biases"), "BF16", s_shape, (s_elems * 2) as u64));
+                text_fills.push(FillKind::Bf16(0.002));
+            };
+            push_q4("language_model.model.embed_tokens", vocab, width);
+            push_q4("language_model.model.layers.0.self_attn.q_proj", 24 * 256 * 2, width);
+            push_q4("language_model.model.layers.0.self_attn.k_proj", 4 * 256, width);
+            push_q4("language_model.model.layers.0.self_attn.v_proj", 4 * 256, width);
+            push_q4("language_model.model.layers.0.self_attn.o_proj", width, 24 * 256);
+            push_q4("language_model.model.layers.0.mlp.gate_proj", mlp_inter, width);
+            push_q4("language_model.model.layers.0.mlp.up_proj", mlp_inter, width);
+            push_q4("language_model.model.layers.0.mlp.down_proj", width, mlp_inter);
+        }
+
+        let text_shard = root.join("text.safetensors");
+        write_streamed_safetensors(&text_shard, &text_specs, |idx, out| {
+            let elems: usize = text_specs[idx].2.iter().product();
+            match text_fills[idx] {
+                FillKind::Bf16(scale) => write_bf16_pattern(out, elems, scale, 9001u32 + idx as u32),
+                FillKind::U32 => write_u32_pattern(out, elems, 9001u32 + idx as u32),
+            }
+        });
+
+        let plan = [0u8; 1];
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_text_model_new(plan.as_ptr(), plan.len(), 0, 0, false, 64, 4, 0, false, true, &mut native, err, cap)
+        })
+        .unwrap();
+        let file = fs::File::open(&text_shard).unwrap();
+        let shard_c = cstring(text_shard.as_os_str().as_bytes()).unwrap();
+        let mut handle = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_text_shard_load_open(file.as_raw_fd(), shard_c.as_ptr(), &mut handle, err, cap)
+        })
+        .unwrap();
+        let mut names_c = Vec::new();
+        let mut keys_c = Vec::new();
+        for (name, _, _, _) in &text_specs {
+            names_c.push(cstring(name.as_bytes()).unwrap());
+            keys_c.push(cstring(name.as_bytes()).unwrap());
+        }
+        let name_ptrs: Vec<*const c_char> = names_c.iter().map(|s| s.as_ptr()).collect();
+        let key_ptrs: Vec<*const c_char> = keys_c.iter().map(|s| s.as_ptr()).collect();
+        let mut loaded_bytes = 0u64;
+        native_call(|err, cap| unsafe {
+            vf_text_shard_load_step(
+                native,
+                handle,
+                name_ptrs.as_ptr(),
+                key_ptrs.as_ptr(),
+                name_ptrs.len(),
+                &mut loaded_bytes,
+                err,
+                cap,
+            )
+        })
+        .unwrap();
+        unsafe { vf_text_shard_load_free(handle) };
+
+        // Load lm_head from the same embed_tokens tensors in a second shard pass to keep disk small.
+        let mut head_handle = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_text_shard_load_open(file.as_raw_fd(), shard_c.as_ptr(), &mut head_handle, err, cap)
+        })
+        .unwrap();
+        let head_names_c: Vec<_> = ["weight", "scales", "biases"]
+            .iter()
+            .map(|suffix| cstring(format!("language_model.model.embed_tokens.{suffix}").as_bytes()).unwrap())
+            .collect();
+        let head_keys_c: Vec<_> = ["weight", "scales", "biases"]
+            .iter()
+            .map(|suffix| cstring(format!("language_model.lm_head.{suffix}").as_bytes()).unwrap())
+            .collect();
+        let head_name_ptrs: Vec<*const c_char> = head_names_c.iter().map(|s| s.as_ptr()).collect();
+        let head_key_ptrs: Vec<*const c_char> = head_keys_c.iter().map(|s| s.as_ptr()).collect();
+        let mut head_bytes = 0u64;
+        native_call(|err, cap| unsafe {
+            vf_text_shard_load_step(
+                native,
+                head_handle,
+                head_name_ptrs.as_ptr(),
+                head_key_ptrs.as_ptr(),
+                head_name_ptrs.len(),
+                &mut head_bytes,
+                err,
+                cap,
+            )
+        })
+        .unwrap();
+        unsafe { vf_text_shard_load_free(head_handle) };
+        loaded_bytes += head_bytes;
+        native_call(|err, cap| unsafe { vf_text_model_check(native, err, cap) }).unwrap();
+
+        let model = TextModel {
+            native: NonNull::new(native).unwrap(),
+            routing: KernelRouting::from_env(),
+            vocab_size: vocab,
+            max_context: 4096,
+            spatial_merge_size: 2,
+            kind: ModelKind::Qwen27,
+            ple_tables: None,
+            ple_table_meta: None,
+            glm_embedding: None,
+            deepseek_engram: None,
+            stream_mode: StreamMode::Never,
+            low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+            has_standby_tables: false,
+            resident_tables_evicted: Arc::new(AtomicBool::new(true)),
+            loaded_weight_bytes: loaded_bytes,
+            streamed_table_bytes: 0,
+            evicted_table_bytes: AtomicU64::new(0),
+            last_memory_probe_ns: AtomicU64::new(0),
+            last_kv_probe_bucket: AtomicU64::new(0),
+            glm_prefill_width: None,
+            air_fp8_bf16: false,
+            streams: 1,
+            mtp: false,
+            policy_cap_bytes: None,
+            source_weight_fingerprint: None,
+            source: None,
+            effective_weight_fingerprint: [0; 32],
+        };
+
+        // 3. Build two distinct 128x128 RGB images (16 merged visual tokens each).
+        let make_image = |seed: u8| -> DecodedImageInput {
+            let (w, h) = (128usize, 128usize);
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 3;
+                    rgb[off] = seed.wrapping_add((x * 3) as u8);
+                    rgb[off + 1] = seed.wrapping_mul(3).wrapping_add((y * 5) as u8);
+                    rgb[off + 2] = seed.wrapping_add(((x ^ y) * 7) as u8);
+                }
+            }
+            let mut digest = [0u8; 32];
+            digest[0] = seed;
+            DecodedImageInput {
+                width: w,
+                height: h,
+                rgb: Arc::from(rgb),
+                sha256: digest,
+                grid_thw: [1, 8, 8],
+                rows: 16,
+            }
+        };
+        let img0 = make_image(17);
+        let img1 = make_image(93);
+
+        // Prompt spans 3 chunks (0..1024, 1024..2048, 2048..2080):
+        // - img0 at 8..24 lies wholly inside chunk 0
+        // - img1 at 1016..1032 straddles the 1024 chunk seam (8 rows in chunk 0, 8 rows in chunk 1)
+        // - chunk 2 (2048..2080) is pure trailing text after both images finish
+        let mut prompt: Vec<u32> = (0..2080u32).map(|i| 100 + (i % 500)).collect();
+        prompt[7] = 248053;
+        for t in &mut prompt[8..24] {
+            *t = 248056;
+        }
+        prompt[24] = 248054;
+        prompt[1015] = 248053;
+        for t in &mut prompt[1016..1032] {
+            *t = 248056;
+        }
+        prompt[1032] = 248054;
+
+        // 4. Reference path: one-shot prefill_with_vision.
+        let emb0 = vision.encode_prepared(&spec.preprocess_resized(&img0).unwrap()).unwrap();
+        let emb1 = vision.encode_prepared(&spec.preprocess_resized(&img1).unwrap()).unwrap();
+        let mut ref_session = model.session(2200).unwrap();
+        ref_session.set_precision_mode(PrecisionMode::Exact);
+        ref_session.set_scheduled_plan(Plan::EXACT).unwrap();
+        let ref_first = ref_session
+            .prefill_with_vision(
+                &prompt,
+                &[
+                    VisionSpan { offset: 8, embedding: &emb0 },
+                    VisionSpan { offset: 1016, embedding: &emb1 },
+                ],
+            )
+            .unwrap()
+            .token_id;
+
+        // 5. Device path: ModelDevice::open -> start_multimodal_prefill -> chunked prefill_step_readout.
+        let mut device = ModelDevice::with_vision(&model, Some(vision));
+        device
+            .open(
+                0,
+                SessionOpen {
+                    prompt: prompt.clone(),
+                    context: Some(2200),
+                    plan: Plan::EXACT,
+                    mode: PrecisionMode::Exact,
+                    mtp: false,
+                    stop_ids: Vec::new(),
+                    snapshots: None,
+                    media: vec![
+                        MediaAttachment { offset: 8, input: img0 },
+                        MediaAttachment { offset: 1016, input: img1 },
+                    ],
+                },
+            )
+            .unwrap();
+        assert!(device.facts(0).has_media);
+        assert_eq!(device.facts(0).prefill_remaining, 2080);
+
+        let greedy = Readout {
+            spec: SamplingSpec::default(),
+            mask: None,
+        };
+        // Chunk 0 (0..1024): consumes img0 completely and first 8 rows of img1.
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None);
+        assert_eq!(device.facts(0).prefill_remaining, 1056);
+        assert!(device.facts(0).has_media);
+        assert_eq!(
+            device.lane_session(0).pending_prefill.as_ref().unwrap().vision_spans.len(),
+            1,
+            "img0 span must be dropped after chunk 0 finishes it"
+        );
+
+        // Chunk 1 (1024..2048): finishes remaining 8 rows of img1 and releases its Arc.
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None);
+        assert_eq!(device.facts(0).prefill_remaining, 32);
+        assert!(
+            device.lane_session(0).pending_prefill.as_ref().unwrap().vision_spans.is_empty(),
+            "all image spans must be released once consumed"
+        );
+        assert!(
+            device.facts(0).has_media,
+            "has_media must stay sticky on trailing text-only chunks"
+        );
+        // Trailing text-only chunk must still be rejected from prefill_cohort.
+        let cohort_res = device.prefill_cohort(&[0]);
+        assert!(cohort_res[0].is_err(), "sticky multimodal lane must never enter prefill_cohort");
+
+        // Chunk 2 (2048..2080): pure trailing text finishes prefill and emits first token.
+        let dev_first = device.prefill(0, &greedy).unwrap().expect("final chunk emits token");
+        assert_eq!(dev_first, ref_first, "chunked multimodal prefill first token must match one-shot");
+
+        // Verify next 3 decode steps match bit-for-bit (0-ULP across full 248K vocabulary).
+        let mut tok = ref_first;
+        for step in 0..3 {
+            let ref_next = ref_session.decode_greedy_capture(tok, 0).unwrap();
+            let dev_next = device.lane_session_mut(0).decode_greedy_capture(tok, 1).unwrap();
+            assert_eq!(dev_next, ref_next, "decode step {step} token mismatch");
+            let stats = TextSession::compare_captured(&mut ref_session, device.lane_session_mut(0), Some(ref_next)).unwrap();
+            assert_eq!(stats.finite, 1, "decode step {step} logits must be finite");
+            assert_eq!(stats.kl_full, 0.0, "decode step {step} KL must be 0.0 (0-ULP)");
+            assert_eq!(stats.exact_top1, stats.cand_top1, "decode step {step} top1 mismatch");
+            assert_eq!(
+                stats.exact_margin.to_bits(),
+                stats.cand_margin.to_bits(),
+                "decode step {step} margin bits must match 0-ULP"
+            );
+            assert_eq!(
+                stats.nll_exact.to_bits(),
+                stats.nll_cand.to_bits(),
+                "decode step {step} NLL bits must match 0-ULP"
+            );
+            tok = ref_next;
+        }
     }
 }

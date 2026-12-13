@@ -516,9 +516,28 @@ struct QwenVision final : VfVision {
                          static_cast<uint64_t>(patch_bias.nbytes()) +
                          static_cast<uint64_t>(positions.nbytes()) +
                          merge_norm.nbytes() + merge_in.nbytes() + merge_out.nbytes();
+        std::vector<mx::array> eval_list = {
+            patch_weight, patch_bias, positions,
+            merge_norm.scale, merge_norm.bias,
+            merge_in.transposed_weight, merge_in.bias,
+            merge_out.transposed_weight, merge_out.bias,
+        };
         for (const auto& block : blocks) {
             bytes += block.nbytes();
+            eval_list.push_back(block.norm1.scale);
+            eval_list.push_back(block.norm1.bias);
+            eval_list.push_back(block.norm2.scale);
+            eval_list.push_back(block.norm2.bias);
+            eval_list.push_back(block.qkv.transposed_weight);
+            eval_list.push_back(block.qkv.bias);
+            eval_list.push_back(block.projection.transposed_weight);
+            eval_list.push_back(block.projection.bias);
+            eval_list.push_back(block.fc1.transposed_weight);
+            eval_list.push_back(block.fc1.bias);
+            eval_list.push_back(block.fc2.transposed_weight);
+            eval_list.push_back(block.fc2.bias);
         }
+        mx::eval(eval_list);
         total_weight_bytes = bytes;
     }
 

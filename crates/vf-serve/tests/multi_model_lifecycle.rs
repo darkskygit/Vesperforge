@@ -1018,8 +1018,7 @@ impl TextEngineBackend for MultiTextBackend {
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
                     mtp: false,
-                    snapshots: None,
-                },
+                    snapshots: None, media: Vec::new() },
                 readout: Readout {
                     spec: request.sampling,
                     mask: None,
@@ -1586,8 +1585,7 @@ async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
                         mode: PrecisionMode::Auto,
                         plan: Plan::EXACT,
                         mtp: false,
-                        snapshots: None,
-                    },
+                        snapshots: None, media: Vec::new() },
                     readout: Readout {
                         spec: request.sampling,
                         mask: None,
@@ -2022,8 +2020,7 @@ async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
                         mode: PrecisionMode::Auto,
                         plan: Plan::EXACT,
                         mtp: false,
-                        snapshots: None,
-                    },
+                        snapshots: None, media: Vec::new() },
                     readout: Readout {
                         spec: request.sampling,
                         mask: None,
@@ -2711,8 +2708,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
                         mode: PrecisionMode::Auto,
                         plan: Plan::EXACT,
                         mtp: false,
-                        snapshots: None,
-                    },
+                        snapshots: None, media: Vec::new() },
                     readout: Readout {
                         spec: request.sampling,
                         mask: None,

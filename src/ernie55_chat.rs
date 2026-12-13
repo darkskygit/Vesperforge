@@ -222,6 +222,9 @@ impl Renderer {
                     self.role(role);
                     self.text(text);
                 }
+                HistoryItem::UserParts(_) | HistoryItem::ToolResultParts { .. } => {
+                    return Err("Multimodal content parts are unsupported on ERNIE 5.5".into());
+                }
                 HistoryItem::ToolResult { output, .. } | HistoryItem::ToolError { output, .. } => {
                     if !tool_role {
                         self.control(Control::Start);

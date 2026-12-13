@@ -24,7 +24,11 @@
 //! failed lane fails alone: devices report each lane's outcome, and a device call that fails
 //! as a whole fails only the lanes it carried.
 
-use std::{collections::BTreeMap, sync::Arc, time::{Duration, Instant}};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::{
     grammar::TokenMask,
@@ -33,9 +37,10 @@ use crate::{
     scheduler::Rotation,
     session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan},
     text::{
-        CohortOrder, CohortPrefill, CopyStep, MTP_VERIFY_ROWS, MtpStep, SavepointId, StreamingWeights, TextError,
-        TextModel, TextSession,
+        CohortOrder, CohortPrefill, CopyStep, MTP_VERIFY_ROWS, MtpStep, OwnedVisionSpan,
+        SavepointId, StreamingWeights, TextError, TextModel, TextSession,
     },
+    vision::{DecodedImageInput, ImageEmbedding, VisionEncoder},
 };
 
 /// Lanes that one batched device call takes.
@@ -185,6 +190,13 @@ impl Snapshots {
     }
 }
 
+/// One decoded, resized image attached to a prompt at token index `offset`.
+#[derive(Clone, Debug)]
+pub struct MediaAttachment {
+    pub input: DecodedImageInput,
+    pub offset: usize,
+}
+
 /// What a device needs to open a lane.
 pub struct SessionOpen {
     pub prompt: Vec<u32>,
@@ -196,6 +208,8 @@ pub struct SessionOpen {
     /// Start an MTP head timeline.
     pub mtp: bool,
     pub snapshots: Option<Snapshots>,
+    /// Optional decoded images to encode on the device host thread and bind into prefill.
+    pub media: Vec<MediaAttachment>,
 }
 
 /// What opening a lane found.
@@ -247,6 +261,8 @@ pub struct Facts {
     /// The shared prefill cohort whose deferred device state the lane still holds. The device
     /// frees that state once no open lane reports the id.
     pub prefill_cohort: Option<u64>,
+    /// True while the lane carries visual spans and must stay out of shared prefill cohorts.
+    pub has_media: bool,
 }
 
 /// The device side of a [`TextEngine`]: sessions in numbered slots. Every batched call
@@ -768,12 +784,14 @@ impl TextEngine {
             self.prefill_cursor = lead + 1;
         }
         let facts = self.device.facts(lead);
-        let cohort = self.slot(lead).readout.greedy() && facts.mode == PrecisionMode::Auto;
+        let cohort =
+            !facts.has_media && self.slot(lead).readout.greedy() && facts.mode == PrecisionMode::Auto;
         let group: Vec<usize> = if cohort {
             candidates.into_iter()
                 .filter(|&slot| {
                     let other = self.device.facts(slot);
-                    self.lanes[slot].as_ref().expect("open lane").readout.greedy()
+                    !other.has_media
+                        && self.lanes[slot].as_ref().expect("open lane").readout.greedy()
                         && other.mode == facts.mode
                         && other.plan.for_prefill() == facts.plan.for_prefill()
                 })
@@ -1127,17 +1145,114 @@ impl ModelLane<'_> {
     }
 }
 
+/// Bounded LRU cache for device-resident visual embeddings keyed by `(sha256, grid_thw)`.
+pub struct MediaLruCache<V> {
+    max_entries: usize,
+    max_bytes: usize,
+    used_bytes: usize,
+    entries: HashMap<([u8; 32], [usize; 3]), (V, usize)>,
+    order: VecDeque<([u8; 32], [usize; 3])>,
+    hits: usize,
+    misses: usize,
+}
+
+impl<V: Clone> MediaLruCache<V> {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            used_bytes: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn get(&mut self, key: &([u8; 32], [usize; 3])) -> Option<V> {
+        if let Some((val, _)) = self.entries.get(key) {
+            let cloned = val.clone();
+            self.order.retain(|k| k != key);
+            self.order.push_back(*key);
+            self.hits += 1;
+            Some(cloned)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: ([u8; 32], [usize; 3]), value: V, bytes: usize) {
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            return;
+        }
+        if let Some((_, old_bytes)) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+            self.order.retain(|k| k != &key);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.used_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, evicted_bytes)) = self.entries.remove(&evict_key) {
+                self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.entries.insert(key, (value, bytes));
+        self.order.push_back(key);
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+
+    pub fn misses(&self) -> usize {
+        self.misses
+    }
+}
+
 /// [`Device`] over the sessions of one loaded model.
 pub struct ModelDevice<'m> {
     model: &'m TextModel,
+    vision: Option<VisionEncoder>,
+    media_cache: MediaLruCache<Arc<ImageEmbedding>>,
     lanes: Vec<Option<ModelLane<'m>>>,
     retired: Retired<TextSession<'m>>,
     origin: Instant,
 }
 
 impl<'m> ModelDevice<'m> {
+    const MEDIA_CACHE_MAX_ENTRIES: usize = 16;
+    const MEDIA_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
     pub fn new(model: &'m TextModel) -> Self {
-        Self { model, lanes: Vec::new(), retired: Retired::default(), origin: Instant::now() }
+        Self::with_vision(model, None)
+    }
+
+    pub fn with_vision(model: &'m TextModel, vision: Option<VisionEncoder>) -> Self {
+        Self {
+            model,
+            vision,
+            media_cache: MediaLruCache::new(Self::MEDIA_CACHE_MAX_ENTRIES, Self::MEDIA_CACHE_MAX_BYTES),
+            lanes: Vec::new(),
+            retired: Retired::default(),
+            origin: Instant::now(),
+        }
     }
 
     fn lane(&self, slot: usize) -> &ModelLane<'m> {
@@ -1146,6 +1261,16 @@ impl<'m> ModelDevice<'m> {
 
     fn lane_mut(&mut self, slot: usize) -> &mut ModelLane<'m> {
         self.lanes[slot].as_mut().expect("open model lane")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lane_session(&self, slot: usize) -> &TextSession<'m> {
+        &self.lane(slot).session
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lane_session_mut(&mut self, slot: usize) -> &mut TextSession<'m> {
+        &mut self.lane_mut(slot).session
     }
 
     /// The lanes of `slots`, in that order.
@@ -1304,26 +1429,61 @@ impl Device for ModelDevice<'_> {
         if open.mtp {
             session.enable_mtp()?;
         }
+        let has_media = !open.media.is_empty();
         let mut opened = Opened::default();
         let anchor_at = self.model.layout().snapshot_point(open.prompt.len());
-        let capture = match open.snapshots {
-            Some(Snapshots { scope, canonical, ragged, restored, .. }) => {
-                let mut canonical_prefix = 0;
-                if let Some((restored, from_ragged)) = restored {
-                    match restored.start(&mut session, open.prompt.clone()) {
-                        Ok(()) => {
-                            canonical_prefix = restored.canonical_prefix;
-                            opened = Opened { cached_tokens: restored.end, tip: Some(restored.tip.0), ragged: from_ragged };
+        let capture = if has_media {
+            // M1 double-guard: media sessions never read or write ContextStore snapshots.
+            None
+        } else {
+            match open.snapshots {
+                Some(Snapshots { scope, canonical, ragged, restored, .. }) => {
+                    let mut canonical_prefix = 0;
+                    if let Some((restored, from_ragged)) = restored {
+                        match restored.start(&mut session, open.prompt.clone()) {
+                            Ok(()) => {
+                                canonical_prefix = restored.canonical_prefix;
+                                opened = Opened { cached_tokens: restored.end, tip: Some(restored.tip.0), ragged: from_ragged };
+                            }
+                            // A snapshot that does not fit prefills from zero. Changed weights fail the lane.
+                            Err(_) => self.model.verify_streaming_weights()?,
                         }
-                        // A snapshot that does not fit prefills from zero. Changed weights fail the lane.
-                        Err(_) => self.model.verify_streaming_weights()?,
                     }
+                    Some(Capture::from_opened(scope, canonical, ragged, anchor_at, opened.cached_tokens, canonical_prefix))
                 }
-                Some(Capture::from_opened(scope, canonical, ragged, anchor_at, opened.cached_tokens, canonical_prefix))
+                None => None,
             }
-            None => None,
         };
-        if opened.cached_tokens == 0 {
+        if has_media {
+            let vision = self
+                .vision
+                .as_ref()
+                .ok_or_else(|| TextError::other("vision encoder is not loaded on this device".into()))?;
+            let mut spans = Vec::with_capacity(open.media.len());
+            for attachment in &open.media {
+                let key = (attachment.input.sha256, attachment.input.grid_thw);
+                let embedding = if let Some(cached) = self.media_cache.get(&key) {
+                    cached
+                } else {
+                    let prepared = vision
+                        .spec()
+                        .preprocess_resized(&attachment.input)
+                        .map_err(TextError::other)?;
+                    let encoded = Arc::new(
+                        vision.encode_prepared(&prepared).map_err(TextError::other)?,
+                    );
+                    self.media_cache.insert(key, Arc::clone(&encoded), encoded.byte_size());
+                    encoded
+                };
+                spans.push(OwnedVisionSpan {
+                    offset: attachment.offset,
+                    rows: attachment.input.rows,
+                    grid_thw: attachment.input.grid_thw,
+                    embedding,
+                });
+            }
+            session.start_multimodal_prefill(open.prompt.clone(), spans)?;
+        } else if opened.cached_tokens == 0 {
             session.start_text_prefill(open.prompt.clone())?;
         }
         if capture.is_some() {
@@ -1371,6 +1531,7 @@ impl Device for ModelDevice<'_> {
             copy_ready: session.copy_ready(),
             capture_due,
             prefill_cohort: session.prefill_cohort_id(),
+            has_media: session.has_media_prefill(),
         }
     }
 
@@ -1606,6 +1767,7 @@ mod tests {
         boundary: Option<usize>,
         exported: Option<usize>,
         cohort: Option<u64>,
+        has_media: bool,
     }
 
     /// Deferred cohort state as the DeepSeek device keeps it. A cohort keeps its width,
@@ -1762,6 +1924,7 @@ mod tests {
                 boundary: open.context.map(|_| 100),
                 exported: None,
                 cohort: None,
+                has_media: !open.media.is_empty(),
             });
             Ok(Opened::default())
         }
@@ -1809,6 +1972,7 @@ mod tests {
                 copy_ready: self.copy_ready && lane.cursor == lane.prompt,
                 capture_due: lane.boundary.is_some_and(|at| lane.cursor == at && lane.exported != Some(at)),
                 prefill_cohort: lane.cohort,
+                has_media: lane.has_media && lane.cursor < lane.prompt,
             }
         }
         fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
@@ -1994,8 +2158,7 @@ mod tests {
                 mode,
                 plan: Plan::EXACT,
                 mtp,
-                snapshots: None,
-            },
+                snapshots: None, media: Vec::new() },
             readout: Readout {
                 spec: SamplingSpec { temperature: if greedy { 0.0 } else { 0.7 }, ..SamplingSpec::default() },
                 mask: None,
@@ -3281,5 +3444,66 @@ mod tests {
             assert!(events.iter().any(|e| matches!(e, Event::Failed { lane, .. } if *lane == l0)));
             assert!(events.iter().any(|e| matches!(e, Event::Failed { lane, .. } if *lane == l1)));
         }
+    }
+
+    #[test]
+    fn media_lru_cache_hits_and_evicts_by_count_and_bytes() {
+        let mut cache: MediaLruCache<u32> = MediaLruCache::new(2, 100);
+        let k1 = ([1u8; 32], [1, 4, 4]);
+        let k2 = ([2u8; 32], [1, 4, 4]);
+        let k3 = ([3u8; 32], [1, 4, 4]);
+        assert_eq!(cache.get(&k1), None);
+        assert_eq!(cache.misses(), 1);
+        cache.insert(k1, 10, 40);
+        cache.insert(k2, 20, 40);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), 80);
+        // Touch k1 so k2 becomes least-recently-used.
+        assert_eq!(cache.get(&k1), Some(10));
+        assert_eq!(cache.hits(), 1);
+        // Inserting k3 (40 bytes) exceeds max_entries=2 and max_bytes=100, evicting k2.
+        cache.insert(k3, 30, 40);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), 80);
+        assert_eq!(cache.get(&k2), None);
+        assert_eq!(cache.get(&k1), Some(10));
+        assert_eq!(cache.get(&k3), Some(30));
+    }
+
+    #[test]
+    fn media_lane_stays_out_of_prefill_cohort_while_text_lanes_batch() {
+        let (mut engine, calls) = engine_with(Fake::default());
+        let mut media_spec = spec(200, 1, PrecisionMode::Auto, true, false);
+        media_spec.open.media.push(MediaAttachment {
+            input: DecodedImageInput {
+                width: 32,
+                height: 32,
+                rgb: Arc::from(vec![0u8; 32 * 32 * 3]),
+                sha256: [9u8; 32],
+                grid_thw: [1, 2, 2],
+                rows: 1,
+            },
+            offset: 5,
+        });
+        engine.admit(spec(200, 1, PrecisionMode::Auto, true, false)).unwrap();
+        engine.admit(media_spec).unwrap();
+        engine.admit(spec(200, 1, PrecisionMode::Auto, true, false)).unwrap();
+        // Tick 1: lead=0 (text) batches with slot=2 (text) in Cohort([0, 2]), skipping media slot=1.
+        let _ = engine.tick();
+        // Tick 2: lead=1 (media) runs solo Prefill(1).
+        let _ = engine.tick();
+        let recorded = calls.borrow();
+        assert!(
+            recorded.iter().any(|c| matches!(c, Call::Cohort(slots) if slots == &[0, 2])),
+            "expected text lanes [0, 2] to cohort together, got {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|c| matches!(c, Call::Prefill(1))),
+            "expected media lane 1 to prefill solo, got {recorded:?}"
+        );
+        assert!(
+            recorded.iter().all(|c| !matches!(c, Call::Cohort(slots) if slots.contains(&1))),
+            "media lane 1 must never join a prefill cohort: {recorded:?}"
+        );
     }
 }

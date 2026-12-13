@@ -1752,6 +1752,22 @@ impl Chat {
     }
 }
 
+fn normalize_image_url_part(part: &Value) -> Result<Value> {
+    let url = part["image_url"]["url"]
+        .as_str()
+        .or_else(|| part["image_url"].as_str())
+        .ok_or_else(|| invalid("An image_url part requires url"))?;
+    let mut obj = json!({"type": "input_image", "image_url": url});
+    let detail = &part["image_url"]["detail"];
+    if !detail.is_null() {
+        let detail = detail
+            .as_str()
+            .ok_or_else(|| invalid("Image detail level must be a string"))?;
+        obj["detail"] = json!(detail);
+    }
+    Ok(obj)
+}
+
 /// Map a Chat Completions request to the text request it runs.
 fn chat_request(app: &App, chat: Chat) -> Result<Create> {
     if chat.messages.is_empty() {
@@ -1799,17 +1815,38 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
             "tool" => {
                 let content = &msg["content"];
                 let output = if let Some(text) = content.as_str() {
-                    text.to_owned()
+                    json!(text)
                 } else if let Some(parts) = content.as_array() {
-                    let mut text = String::new();
+                    let mut normalized = Vec::with_capacity(parts.len());
+                    let mut all_text = true;
+                    let mut combined = String::new();
                     for part in parts {
-                        let part = part["text"].as_str().filter(|_| part["type"] == "text")
-                            .ok_or_else(|| invalid("Tool content arrays require text parts"))?;
-                        text.push_str(part);
+                        match part["type"].as_str() {
+                            Some("text" | "input_text") => {
+                                let t = part["text"]
+                                    .as_str()
+                                    .ok_or_else(|| invalid("Tool text part requires text"))?;
+                                combined.push_str(t);
+                                normalized.push(json!({"type": "input_text", "text": t}));
+                            }
+                            Some("image_url") => {
+                                all_text = false;
+                                normalized.push(normalize_image_url_part(part)?);
+                            }
+                            Some("input_image") => {
+                                all_text = false;
+                                normalized.push(part.clone());
+                            }
+                            _ => return Err(invalid("Unsupported tool message content part")),
+                        }
                     }
-                    text
+                    if all_text {
+                        json!(combined)
+                    } else {
+                        json!(normalized)
+                    }
                 } else {
-                    return Err(invalid("Tool content requires a string or text parts"));
+                    return Err(invalid("Tool content requires a string or content parts"));
                 };
                 messages.push(json!({"type":"function_call_output","call_id":msg["tool_call_id"],"output":output}));
             }
@@ -1827,8 +1864,9 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
                         match part["type"].as_str() {
                             Some("text") => part["type"] = json!("input_text"),
                             Some("image_url") => {
-                                *part = json!({"type":"input_image","image_url":part["image_url"]["url"]})
+                                *part = normalize_image_url_part(part)?;
                             }
+                            Some("input_text" | "input_image") => {}
                             _ => return Err(invalid("Unsupported message content part")),
                         }
                     }
@@ -2034,6 +2072,7 @@ mod tests {
                 copy_ready: false,
                 capture_due: false,
                 prefill_cohort: None,
+                has_media: false,
             }
         }
         fn prefill(
@@ -2162,8 +2201,7 @@ mod tests {
                         mode: PrecisionMode::Exact,
                         plan: Plan::EXACT,
                         mtp: false,
-                        snapshots: None,
-                    },
+                        snapshots: None, media: Vec::new() },
                     limit: 4,
                     readout: Readout {
                         spec: SamplingSpec::default(),

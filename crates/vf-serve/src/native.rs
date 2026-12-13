@@ -4,10 +4,10 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Component, Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, OnceLock, RwLock, atomic::{AtomicU64, Ordering}},
+    sync::{Arc, Condvar, Mutex, OnceLock, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::Duration,
 };
 
@@ -22,8 +22,8 @@ use vesperforge::{
     context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore},
     session_cache::{CacheScope, SessionCache},
     dialect::{
-        self, AssistantTurn, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions,
-        ToolCallItem, ToolDef,
+        self, AssistantTurn, Codec, ContentPart, ControlIds, Dialect, DialectKind, HistoryItem,
+        RenderOptions, ToolCallItem, ToolDef,
     },
     gguf,
     grammar::{Constraint, Grammar, GrammarSpec, JsonReasoning, TokenMask, Vocabulary},
@@ -44,9 +44,14 @@ use vesperforge::{
     stream_parser::{THINK_OPEN, THINK_CLOSE, ThinkParser, ParserConfig, Step, StreamParser},
     text::{CohortPrefill, CopyStep, MtpStep, StreamingWeights, TextError, TextLayout, TextModel},
     text_engine::{
-        self, Device, Facts, LaneSpec, ModelDevice, Opened, Readout, SessionOpen, Snapshots,
+        self, Device, Facts, LaneSpec, MediaAttachment, ModelDevice, Opened, Readout, SessionOpen,
+        Snapshots,
     },
     upscale::{self, RunOptions, Tiling},
+    vision::{
+        DEFAULT_MAX_IMAGE_PIXELS, DecodedImageInput, VisionEncoder, VisionFlavor, VisionSpec,
+        decode_data_url,
+    },
 };
 
 use crate::{
@@ -308,6 +313,111 @@ struct LoadedMeta {
     streaming_weights: StreamingWeights,
 }
 
+/// Bounded HTTP-side concurrency and in-flight byte gate for image decoding.
+struct ImageDecodeGate {
+    state: Mutex<(usize, usize)>,
+    cv: Condvar,
+    max_concurrent: usize,
+    max_bytes: usize,
+}
+
+impl ImageDecodeGate {
+    fn new(max_concurrent: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new((0, 0)),
+            cv: Condvar::new(),
+            max_concurrent,
+            max_bytes,
+        }
+    }
+
+    fn acquire(&self, bytes: usize) -> ImageDecodePermit<'_> {
+        let charge = bytes.min(self.max_bytes);
+        let mut guard = self.state.lock().unwrap();
+        while guard.0 >= self.max_concurrent
+            || (guard.0 > 0 && guard.1.saturating_add(charge) > self.max_bytes)
+        {
+            guard = self.cv.wait(guard).unwrap();
+        }
+        guard.0 += 1;
+        guard.1 = guard.1.saturating_add(charge);
+        ImageDecodePermit { gate: self, charge }
+    }
+}
+
+struct ImageDecodePermit<'a> {
+    gate: &'a ImageDecodeGate,
+    charge: usize,
+}
+
+impl Drop for ImageDecodePermit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.gate.state.lock().unwrap();
+        guard.0 = guard.0.saturating_sub(1);
+        guard.1 = guard.1.saturating_sub(self.charge);
+        self.gate.cv.notify_all();
+    }
+}
+
+/// Small bounded CPU-side cache so repeated `prepare` entries on the same request never re-decode
+/// the same inline base64 payload twice.
+struct DecodedInputCache {
+    max_entries: usize,
+    entries: HashMap<([u8; 32], usize), DecodedImageInput>,
+    order: VecDeque<([u8; 32], usize)>,
+}
+
+impl DecodedInputCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &([u8; 32], usize)) -> Option<DecodedImageInput> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: ([u8; 32], usize), value: DecodedImageInput) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some(evict) = self.order.pop_front() {
+                self.entries.remove(&evict);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key, value);
+        self.order.push_back(key);
+    }
+}
+
+const MAX_IMAGE_TOKENS_LOW: usize = 512;
+const MAX_IMAGE_TOKENS_DEFAULT: usize = 1_280;
+const MAX_REQUEST_VISUAL_TOKENS: usize = 16_384;
+
+/// Conservative transient GPU scratch estimate for encoding the largest single image on QwenViT.
+fn transient_vit_scratch_bytes(media: &[MediaAttachment]) -> u64 {
+    let max_patches = media
+        .iter()
+        .map(|m| (m.input.rows as u64).saturating_mul(4))
+        .max()
+        .unwrap_or(0);
+    if max_patches == 0 {
+        return 0;
+    }
+    // Attention score/softmax scratch (16 heads * P^2 * 4 bytes) + MLP/projection activations.
+    let attn = max_patches
+        .saturating_mul(max_patches)
+        .saturating_mul(16 * 4);
+    let act = max_patches.saturating_mul(1152 * 16);
+    attn.saturating_add(act)
+}
+
 pub struct NativeText {
     config: TextModelConfig,
     revision: u64,
@@ -318,6 +428,11 @@ pub struct NativeText {
     model: Model,
     chat: Arc<tokenizer::Chat>,
     dialect: Option<Dialect>,
+    vision_spec: Option<Arc<VisionSpec>>,
+    /// Cleared if the vision tower fails to initialize on device, degrading cleanly to text-only.
+    vision_active: Arc<AtomicBool>,
+    decode_gate: Arc<ImageDecodeGate>,
+    decoded_cache: Arc<Mutex<DecodedInputCache>>,
     vocab: OnceLock<Arc<Vocabulary>>,
     vocab_size: usize,
     lane_base_bytes: u64,
@@ -385,6 +500,11 @@ impl TextEngineBackend for NativeMultiText {
             .values()
             .flat_map(|model| model.models())
             .collect()
+    }
+
+    fn input_modalities(&self, model_id: &str) -> Vec<&'static str> {
+        self.get(model_id)
+            .map_or_else(|| vec!["text"], |model| model.input_modalities(model_id))
     }
 
     fn supports_numeric_reasoning_effort(&self, model_id: &str) -> bool {
@@ -764,8 +884,31 @@ impl NativeText {
         } else {
             None
         };
+        let vision_spec = gguf
+            .is_none()
+            .then(|| {
+                VisionSpec::load(&checkpoint)
+                    .ok()
+                    .filter(|spec| spec.flavor() == VisionFlavor::Qwen)
+                    .map(Arc::new)
+            })
+            .flatten();
+        let vision_cold_bytes = vision_spec
+            .as_ref()
+            .and_then(|spec| {
+                let prefix = spec.weight_prefix();
+                let matcher = |name: &str| {
+                    if prefix.is_empty() {
+                        name.starts_with("vision_tower.") || name.starts_with("model.visual.")
+                    } else {
+                        name.starts_with(prefix)
+                    }
+                };
+                vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &matcher).ok()
+            })
+            .unwrap_or(0);
         let ernie55_mtp = ernie55.is_some() && matches!(policy.load, load_policy::ModelLoad::Mtp);
-        let checkpoint_bytes = if ernie55.is_some() {
+        let checkpoint_bytes = (if ernie55.is_some() {
             load_policy::ernie55_weight_bytes(ernie55_mtp)
         } else if let Some(budget) = inkling2_budget {
             budget.resident_bytes
@@ -810,7 +953,8 @@ impl NativeText {
                     return Err(unavailable());
                 }
             }
-        };
+        })
+        .saturating_add(vision_cold_bytes);
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
@@ -873,6 +1017,7 @@ impl NativeText {
             let cache = if startup_weights < checkpoint_bytes || deepseek.is_some() { host_cache_bytes } else { 0 };
             Memory { wired: startup_weights, peak: startup_weights.saturating_add(cache) }
         };
+        let vision_active = Arc::new(AtomicBool::new(vision_spec.is_some()));
         Ok(Self {
             config: config.clone(),
             revision: 0,
@@ -885,6 +1030,10 @@ impl NativeText {
             },
             chat,
             dialect,
+            vision_spec,
+            vision_active,
+            decode_gate: Arc::new(ImageDecodeGate::new(4, 64 * 1024 * 1024)),
+            decoded_cache: Arc::new(Mutex::new(DecodedInputCache::new(32))),
             vocab: OnceLock::new(),
             vocab_size,
             lane_base_bytes,
@@ -1194,7 +1343,23 @@ impl NativeText {
             Ok(None) => {}
             Err(error) => eprintln!("Flash MoE route summary unavailable ({error})"),
         }
-        let resident = model.resident_weight_bytes();
+        let vision_encoder = if let Some(spec) = &self.vision_spec {
+            match VisionEncoder::from_spec(spec) {
+                Ok(enc) => {
+                    self.vision_active.store(true, Ordering::Relaxed);
+                    Some(enc)
+                }
+                Err(error) => {
+                    eprintln!("vesperforge: vision tower load failed ({error}), degrading to text-only mode");
+                    self.vision_active.store(false, Ordering::Relaxed);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let vision_weight_bytes = vision_encoder.as_ref().map_or(0, VisionEncoder::weight_bytes);
+        let resident = model.resident_weight_bytes().saturating_add(vision_weight_bytes);
         let actual_wired = if loaded_tier != policy.load
             && wired_limit.is_none()
             && !checkpoint.ernie55
@@ -1283,7 +1448,9 @@ impl NativeText {
             next_gen
         };
         Ok(Box::new(ArbiterDevice {
-            inner: Some(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))),
+            inner: Some(OwnedDevice::new(Rc::new(model), move |model| {
+                ModelDevice::with_vision(model, vision_encoder)
+            })),
             slot: slot.0.take(),
             loaded: Arc::clone(&self.loaded),
             generation,
@@ -1309,8 +1476,8 @@ fn text_parts(value: &Value) -> Result<String> {
                 );
             }
             Some("input_image") => {
-                return Err(unsupported(
-                    "The checkpoint adapter has no multimodal execution binding",
+                return Err(crate::text_api::invalid(
+                    "This model does not support image inputs",
                 ));
             }
             _ => {
@@ -1321,6 +1488,153 @@ fn text_parts(value: &Value) -> Result<String> {
         }
     }
     Ok(text)
+}
+
+struct MediaCollector<'a> {
+    vision_spec: Option<&'a VisionSpec>,
+    decode_gate: &'a ImageDecodeGate,
+    decoded_cache: &'a Mutex<DecodedInputCache>,
+    images: Vec<DecodedImageInput>,
+    total_visual_tokens: usize,
+}
+
+impl<'a> MediaCollector<'a> {
+    fn new(
+        vision_spec: Option<&'a VisionSpec>,
+        decode_gate: &'a ImageDecodeGate,
+        decoded_cache: &'a Mutex<DecodedInputCache>,
+    ) -> Self {
+        Self {
+            vision_spec,
+            decode_gate,
+            decoded_cache,
+            images: Vec::new(),
+            total_visual_tokens: 0,
+        }
+    }
+
+    fn ingest_image_part(&mut self, part: &Value) -> Result<(usize, usize)> {
+        let spec = self.vision_spec.ok_or_else(|| {
+            crate::text_api::invalid("This model does not support image inputs")
+        })?;
+        let url = part["image_url"]
+            .as_str()
+            .or_else(|| part["image_url"]["url"].as_str())
+            .ok_or_else(|| crate::text_api::invalid("An input_image part requires image_url"))?;
+        if url.starts_with("http://") || url.starts_with("https://") {
+            return Err(crate::text_api::invalid(
+                "Remote image URLs are not supported, use inline data: URLs",
+            ));
+        }
+        if !url.starts_with("data:") {
+            return Err(crate::text_api::invalid(
+                "Only inline data: image URLs are supported",
+            ));
+        }
+        let detail_val = if !part["detail"].is_null() {
+            &part["detail"]
+        } else {
+            &part["image_url"]["detail"]
+        };
+        let max_image_tokens = if detail_val.is_null() {
+            MAX_IMAGE_TOKENS_DEFAULT
+        } else {
+            match detail_val.as_str() {
+                Some("low") => MAX_IMAGE_TOKENS_LOW,
+                Some("auto" | "high") => MAX_IMAGE_TOKENS_DEFAULT,
+                Some(other) => {
+                    return Err(crate::text_api::invalid(format!(
+                        "Unsupported image detail level: {other}"
+                    )));
+                }
+                None => {
+                    return Err(crate::text_api::invalid(
+                        "Image detail level must be a string (low, auto, or high)",
+                    ));
+                }
+            }
+        };
+
+        let mut url_hasher = Sha256::new();
+        url_hasher.update(url.as_bytes());
+        let url_digest: [u8; 32] = url_hasher.finalize().into();
+        let cache_key = (url_digest, max_image_tokens);
+
+        let decoded = if let Some(cached) = self.decoded_cache.lock().unwrap().get(&cache_key) {
+            cached
+        } else {
+            let _permit = self.decode_gate.acquire(url.len());
+            let raw_bytes = decode_data_url(url).map_err(crate::text_api::invalid)?;
+            let prepared = spec
+                .prepare_input_bytes(&raw_bytes, DEFAULT_MAX_IMAGE_PIXELS, Some(max_image_tokens))
+                .map_err(crate::text_api::invalid)?;
+            drop(raw_bytes);
+            self.decoded_cache
+                .lock()
+                .unwrap()
+                .insert(cache_key, prepared.clone());
+            prepared
+        };
+
+        if decoded.rows > max_image_tokens {
+            return Err(crate::text_api::invalid(format!(
+                "Image exceeds per-image visual token limit ({} > {max_image_tokens})",
+                decoded.rows
+            )));
+        }
+        let new_total = self.total_visual_tokens.saturating_add(decoded.rows);
+        if new_total > MAX_REQUEST_VISUAL_TOKENS {
+            return Err(crate::text_api::invalid(format!(
+                "Request exceeds total visual token limit ({new_total} > {MAX_REQUEST_VISUAL_TOKENS})"
+            )));
+        }
+        self.total_visual_tokens = new_total;
+        let idx = self.images.len();
+        let rows = decoded.rows;
+        self.images.push(decoded);
+        Ok((idx, rows))
+    }
+
+    fn parse_content_parts(&mut self, value: &Value, allow_images: bool) -> Result<Option<Vec<ContentPart>>> {
+        if value.is_string() {
+            return Ok(None);
+        }
+        let parts = value
+            .as_array()
+            .ok_or_else(|| crate::text_api::invalid("A message requires content"))?;
+        let mut out = Vec::with_capacity(parts.len());
+        let mut has_images = false;
+        for part in parts {
+            match part["type"].as_str() {
+                Some("input_text" | "output_text" | "text" | "reasoning_text" | "summary_text") => {
+                    let text = part["text"]
+                        .as_str()
+                        .ok_or_else(|| crate::text_api::invalid("A text part requires text"))?;
+                    out.push(ContentPart::Text(text.to_owned()));
+                }
+                Some("input_image") => {
+                    if !allow_images {
+                        return Err(crate::text_api::invalid(
+                            "Image inputs are only allowed in user and tool messages",
+                        ));
+                    }
+                    has_images = true;
+                    let (index, rows) = self.ingest_image_part(part)?;
+                    out.push(ContentPart::Image { index, rows });
+                }
+                _ => {
+                    return Err(unsupported(
+                        "The input part is unavailable in the checkpoint adapter",
+                    ));
+                }
+            }
+        }
+        if has_images {
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 fn messages(input: &Value, out: &mut Vec<Value>) -> Result<()> {
@@ -1368,7 +1682,11 @@ fn messages(input: &Value, out: &mut Vec<Value>) -> Result<()> {
     Ok(())
 }
 
-fn append_history_items(input: &Value, out: &mut Vec<HistoryItem>) -> Result<()> {
+fn append_history_items_with_media(
+    input: &Value,
+    out: &mut Vec<HistoryItem>,
+    media: &mut MediaCollector<'_>,
+) -> Result<()> {
     if let Some(text) = input.as_str() {
         out.push(HistoryItem::User(text.into()));
         return Ok(());
@@ -1386,17 +1704,25 @@ fn append_history_items(input: &Value, out: &mut Vec<HistoryItem>) -> Result<()>
         match item["type"].as_str() {
             None | Some("message") => {
                 let role = item["role"].as_str().unwrap_or("user");
-                let text = text_parts(&item["content"])?;
                 match role {
                     "developer" | "system" => {
+                        let _ = media.parse_content_parts(&item["content"], false)?;
+                        let text = text_parts(&item["content"])?;
                         flush_assistant(&mut pending_assistant, out);
                         out.push(HistoryItem::System(text));
                     }
                     "user" => {
                         flush_assistant(&mut pending_assistant, out);
-                        out.push(HistoryItem::User(text));
+                        if let Some(parts) = media.parse_content_parts(&item["content"], true)? {
+                            out.push(HistoryItem::UserParts(parts));
+                        } else {
+                            let text = text_parts(&item["content"])?;
+                            out.push(HistoryItem::User(text));
+                        }
                     }
                     "assistant" => {
+                        let _ = media.parse_content_parts(&item["content"], false)?;
+                        let text = text_parts(&item["content"])?;
                         let turn = pending_assistant.get_or_insert_with(AssistantTurn::default);
                         turn.content.push_str(&text);
                     }
@@ -1445,20 +1771,38 @@ fn append_history_items(input: &Value, out: &mut Vec<HistoryItem>) -> Result<()>
                     .ok_or_else(|| {
                         crate::text_api::invalid("function_call_output requires call_id")
                     })?;
-                let output = match &item["output"] {
-                    Value::String(s) => s.clone(),
-                    parts @ Value::Array(_) => text_parts(parts)?,
-                    other if !other.is_null() => other.to_string(),
+                match &item["output"] {
+                    Value::String(s) => {
+                        out.push(HistoryItem::ToolResult {
+                            call_id: call_id.into(),
+                            output: s.clone(),
+                        });
+                    }
+                    parts @ Value::Array(_) => {
+                        if let Some(structured) = media.parse_content_parts(parts, true)? {
+                            out.push(HistoryItem::ToolResultParts {
+                                call_id: call_id.into(),
+                                parts: structured,
+                            });
+                        } else {
+                            out.push(HistoryItem::ToolResult {
+                                call_id: call_id.into(),
+                                output: text_parts(parts)?,
+                            });
+                        }
+                    }
+                    other if !other.is_null() => {
+                        out.push(HistoryItem::ToolResult {
+                            call_id: call_id.into(),
+                            output: other.to_string(),
+                        });
+                    }
                     _ => {
                         return Err(crate::text_api::invalid(
                             "function_call_output requires output",
                         ));
                     }
-                };
-                out.push(HistoryItem::ToolResult {
-                    call_id: call_id.into(),
-                    output,
-                });
+                }
             }
             _ => {
                 return Err(unsupported(
@@ -1469,6 +1813,13 @@ fn append_history_items(input: &Value, out: &mut Vec<HistoryItem>) -> Result<()>
     }
     flush_assistant(&mut pending_assistant, out);
     Ok(())
+}
+
+fn append_history_items(input: &Value, out: &mut Vec<HistoryItem>) -> Result<()> {
+    let gate = ImageDecodeGate::new(1, 1);
+    let cache = Mutex::new(DecodedInputCache::new(1));
+    let mut media = MediaCollector::new(None, &gate, &cache);
+    append_history_items_with_media(input, out, &mut media)
 }
 
 fn stored_turn_assistant(turn: &Turn) -> Result<AssistantTurn> {
@@ -1612,6 +1963,14 @@ impl TextEngineBackend for NativeText {
         vec![self.model.clone()]
     }
 
+    fn input_modalities(&self, _: &str) -> Vec<&'static str> {
+        if self.active_vision_spec().is_some() {
+            vec!["text", "image"]
+        } else {
+            vec!["text"]
+        }
+    }
+
     fn supports_numeric_reasoning_effort(&self, _: &str) -> bool {
         self.dialect.as_ref().is_some_and(|dialect| dialect.kind == DialectKind::DeepSeek41)
     }
@@ -1621,8 +1980,19 @@ impl TextEngineBackend for NativeText {
     }
 
     fn prepare_retained(&self, request: &TextRequest) -> Result<PreparedText> {
-        let Rendered { ids, count, limit, size, tools, tools_enabled, strict_tools, starts_in_reasoning, reasoning_prefix } =
-            self.render(request)?;
+        let Rendered {
+            ids,
+            count,
+            limit,
+            size,
+            tools,
+            tools_enabled,
+            strict_tools,
+            starts_in_reasoning,
+            reasoning_prefix,
+            media,
+        } = self.render(request)?;
+        let has_media = !media.is_empty();
 
         let think_ids = (self.chat.tokenizer.token_to_id(THINK_OPEN), self.chat.tokenizer.token_to_id(THINK_CLOSE));
         let generic_thinking = self.dialect.is_none()
@@ -1663,14 +2033,21 @@ impl TextEngineBackend for NativeText {
         });
 
         let loaded_snapshot = self.loaded_lane();
-        let budget = self.lane_budget(loaded_snapshot.as_ref().map(|(layout, _, _)| *layout), size);
+        let mut budget = self.lane_budget(loaded_snapshot.as_ref().map(|(layout, _, _)| *layout), size);
+        if has_media {
+            budget.base = budget.base.saturating_add(transient_vit_scratch_bytes(&media));
+        }
         let (plan, mtp, snapshots) =
             if let Some((layout, width, streaming)) = loaded_snapshot {
-                let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy)?;
+                let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy, has_media)?;
                 // A changed checkpoint is an error here, never a snapshot miss.
                 streaming.verify().map_err(|error| weights_changed(&error))?;
-                let cache = request.context_store.session_scope(&request.scope);
-                let snapshots = self.pick_snapshot(layout, &streaming, plan, mtp, &ids, cache);
+                let snapshots = if has_media {
+                    None
+                } else {
+                    let cache = request.context_store.session_scope(&request.scope);
+                    self.pick_snapshot(layout, &streaming, plan, mtp, &ids, cache)
+                };
                 (plan, mtp, snapshots)
             } else {
                 // Model is currently Cold in Phase A. Defer layout/plan/MTP/snapshot
@@ -1697,6 +2074,7 @@ impl TextEngineBackend for NativeText {
                     plan,
                     mtp,
                     snapshots,
+                    media,
                 },
                 readout,
                 limit,
@@ -1736,12 +2114,16 @@ impl TextEngineBackend for NativeText {
         streaming.verify().map_err(|error| weights_changed(&error))?;
         let greedy = prepared.lane.readout.spec.is_greedy_unconstrained()
             && prepared.lane.readout.mask.is_none();
-        let (plan, mtp) = self.lane_plan(layout, width, &prepared.budget, greedy)?;
+        let has_media = !prepared.lane.open.media.is_empty();
+        let (plan, mtp) = self.lane_plan(layout, width, &prepared.budget, greedy, has_media)?;
         prepared.lane.open.plan = plan;
         prepared.lane.open.mtp = mtp;
-        let cache = context_store.session_scope(scope);
-        prepared.lane.open.snapshots =
-            self.pick_snapshot(layout, &streaming, plan, mtp, &prepared.lane.open.prompt, cache);
+        prepared.lane.open.snapshots = if has_media {
+            None
+        } else {
+            let cache = context_store.session_scope(scope);
+            self.pick_snapshot(layout, &streaming, plan, mtp, &prepared.lane.open.prompt, cache)
+        };
         Ok(())
     }
 
@@ -1757,8 +2139,12 @@ impl TextEngineBackend for NativeText {
         let Some((layout, width, streaming)) = self.loaded_lane() else {
             return Ok(CacheProbe::unknown(rendered.count));
         };
+        let has_media = !rendered.media.is_empty();
+        if has_media {
+            return Ok(CacheProbe::disabled(rendered.count));
+        }
         let budget = self.lane_budget(Some(layout), rendered.size);
-        let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy)?;
+        let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy, false)?;
         let snapshots =
             self.pick_snapshot(layout, &streaming, plan, mtp, &rendered.ids, Some(cache.read_only()));
         Ok(match snapshots {
@@ -1782,6 +2168,7 @@ struct Rendered {
     strict_tools: bool,
     starts_in_reasoning: bool,
     reasoning_prefix: Vec<u32>,
+    media: Vec<MediaAttachment>,
 }
 
 /// The output grammar a request needs, if any.
@@ -1817,25 +2204,53 @@ fn grammar_spec(
 }
 
 impl NativeText {
+    fn active_vision_spec(&self) -> Option<&VisionSpec> {
+        self.vision_active
+            .load(Ordering::Relaxed)
+            .then(|| self.vision_spec.as_deref())
+            .flatten()
+    }
+
     fn render(&self, request: &TextRequest) -> Result<Rendered> {
         let parsed_tools = dialect::canonical_tools(&request.tools)
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
         let (tools, tools_enabled, strict_tools) =
             resolve_tool_choice(parsed_tools, &request.tool_choice)?;
 
-        let (ids, starts_in_reasoning, reasoning_prefix) =
+        let active_vision = self.active_vision_spec();
+        let (ids, starts_in_reasoning, reasoning_prefix, media) =
             if let Some(dialect) = &self.dialect {
+                let mut collector = MediaCollector::new(
+                    active_vision,
+                    &self.decode_gate,
+                    &self.decoded_cache,
+                );
                 let mut items = Vec::new();
                 if let Some(instructions) = &request.instructions {
                     items.push(HistoryItem::System(instructions.clone()));
                 }
                 for turn in &request.history {
-                    append_history_items(&turn.input, &mut items)?;
+                    append_history_items_with_media(&turn.input, &mut items, &mut collector)?;
                     items.push(HistoryItem::Assistant(stored_turn_assistant(turn)?));
                 }
-                append_history_items(&request.input, &mut items)?;
-                let plan = render_dialect_prompt(dialect, &items, tools.clone(), &request.reasoning, request.parallel_tool_calls, &ChatCodec(&self.chat))?;
-                (plan.ids, plan.starts_in_reasoning, plan.reasoning_prefix)
+                append_history_items_with_media(&request.input, &mut items, &mut collector)?;
+                let plan = render_dialect_prompt(
+                    dialect,
+                    &items,
+                    tools.clone(),
+                    &request.reasoning,
+                    request.parallel_tool_calls,
+                    &ChatCodec(&self.chat),
+                )?;
+                let attachments: Vec<MediaAttachment> = plan
+                    .media
+                    .into_iter()
+                    .map(|placement| MediaAttachment {
+                        input: collector.images[placement.image_index].clone(),
+                        offset: placement.offset,
+                    })
+                    .collect();
+                (plan.ids, plan.starts_in_reasoning, plan.reasoning_prefix, attachments)
             } else {
                 if tools_enabled {
                     return Err(unsupported(
@@ -1863,8 +2278,42 @@ impl NativeText {
                 let ids = self.chat.transcript(&transcript, reasoning_enabled(&request.reasoning)).map_err(|_| {
                     crate::text_api::invalid("The checkpoint could not render the input")
                 })?;
-                (ids, false, Vec::new())
+                (ids, false, Vec::new(), Vec::new())
             };
+
+        if !media.is_empty() {
+            let Some(spec) = active_vision else {
+                return Err(crate::text_api::invalid(
+                    "This model does not support image inputs",
+                ));
+            };
+            let (v_start, v_img_pad, v_end, v_vid_pad) = spec.vision_control_tokens();
+            let mut n_start = 0usize;
+            let mut n_end = 0usize;
+            let mut n_img_pad = 0usize;
+            let mut n_vid_pad = 0usize;
+            for &id in &ids {
+                if id == v_start {
+                    n_start += 1;
+                } else if id == v_end {
+                    n_end += 1;
+                } else if id == v_img_pad {
+                    n_img_pad += 1;
+                } else if id == v_vid_pad {
+                    n_vid_pad += 1;
+                }
+            }
+            let expected_pads: usize = media.iter().map(|m| m.input.rows).sum();
+            if n_start != media.len()
+                || n_end != media.len()
+                || n_img_pad != expected_pads
+                || n_vid_pad != 0
+            {
+                return Err(crate::text_api::invalid(
+                    "Multimodal prompt contains unexpected vision control tokens",
+                ));
+            }
+        }
 
         let count = ids.len() as u64;
         let context = self.model.max_position_embeddings;
@@ -1893,6 +2342,7 @@ impl NativeText {
             strict_tools,
             starts_in_reasoning,
             reasoning_prefix,
+            media,
         })
     }
 
@@ -1924,7 +2374,18 @@ impl NativeText {
     }
 
     /// Precision plan and MTP of a lane on the loaded layout.
-    fn lane_plan(&self, layout: TextLayout, width: usize, budget: &LaneBudget, greedy: bool) -> Result<(Plan, bool)> {
+    /// Media lanes always run on `Plan::EXACT` with `mtp = false`.
+    fn lane_plan(
+        &self,
+        layout: TextLayout,
+        width: usize,
+        budget: &LaneBudget,
+        greedy: bool,
+        has_media: bool,
+    ) -> Result<(Plan, bool)> {
+        if has_media {
+            return Ok((Plan::EXACT, false));
+        }
         let plan = request_lane_plan(layout.kind(), self.precision, budget, width, greedy)?;
         let mtp = !matches!(
             layout.kind(),
@@ -1945,10 +2406,18 @@ impl NativeText {
         ids: &[u32],
         cache: Option<CacheScope>,
     ) -> Option<Snapshots> {
+        let vision_pads: Vec<u32> = self
+            .active_vision_spec()
+            .map_or_else(Vec::new, |spec| spec.vision_pad_tokens().to_vec());
         layout
             .source_weight_fingerprint()
             .zip(cache)
             .map(|(weights, scope)| {
+                let scope = if vision_pads.is_empty() {
+                    scope
+                } else {
+                    scope.with_vision_pad_tokens(vision_pads.clone())
+                };
                 let canonical = layout.session_cache_domain(weights, plan, mtp, false);
                 let ragged = layout.session_cache_domain(weights, plan, mtp, true);
                 let boundaries = layout.prefill_boundaries(ids.len());
@@ -5937,7 +6406,11 @@ mod cache_probe_tests {
         let (layout, width, streaming) = native.loaded_lane().unwrap();
         let boundaries = layout.prefill_boundaries(ids.len());
         assert!(boundaries.len() >= 3, "{boundaries:?}");
-        let (plan, mtp) = native.lane_plan(layout, width, &prepared.budget, greedy).unwrap();
+        let (plan, mtp) = native.lane_plan(layout, width, &prepared.budget, greedy, false).unwrap();
+        assert_eq!(
+            native.lane_plan(layout, width, &prepared.budget, true, true).unwrap(),
+            (Plan::EXACT, false)
+        );
         let snapshots = native.pick_snapshot(layout, &streaming, plan, mtp, &ids, Some(scope))
             .expect("the checkpoint keys its snapshots");
         (ids, snapshots.canonical, snapshots.ragged, boundaries)
@@ -6328,5 +6801,133 @@ mod cache_probe_tests {
         }
         assert_eq!(probe(url.clone()).await, estimate);
         assert_eq!(respond(url).await, 0);
+    }
+}
+
+#[cfg(test)]
+mod multimodal_tests {
+    use super::*;
+    use vesperforge::vision::VisionSpec;
+
+    fn make_qwen_vision_spec(tag: &str) -> VisionSpec {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-serve-mm-spec-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe","vision_config":{"depth":27,"hidden_size":1152,"intermediate_size":4304,"num_heads":16,"out_hidden_size":2048}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("preprocessor_config.json"),
+            r#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"size":{"shortest_edge":1024,"longest_edge":262144},"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"vision_tower.patch_embed.proj.weight":"s1.safetensors"}}"#,
+        )
+        .unwrap();
+        let spec = VisionSpec::load(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        spec
+    }
+
+    #[test]
+    fn multimodal_guardrails_and_cache_dedup() {
+        let spec = make_qwen_vision_spec("guardrails");
+        let gate = ImageDecodeGate::new(2, 16 * 1024 * 1024);
+        let cache = Mutex::new(DecodedInputCache::new(8));
+        // Minimal valid 1x1 red PNG.
+        let png_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+        // 1. Model without VisionSpec returns 400 invalid_request_error (not 501).
+        {
+            let mut collector = MediaCollector::new(None, &gate, &cache);
+            let mut out = Vec::new();
+            let err = append_history_items_with_media(
+                &json!([{"role":"user","content":[{"type":"input_image","image_url":png_url}]}]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // 2. System message with image returns 400 invalid_request_error.
+        {
+            let mut collector = MediaCollector::new(Some(&spec), &gate, &cache);
+            let mut out = Vec::new();
+            let err = append_history_items_with_media(
+                &json!([{"role":"system","content":[{"type":"input_image","image_url":png_url}]}]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // 3. Remote http/https URL rejected with 400 invalid_request_error.
+        {
+            let mut collector = MediaCollector::new(Some(&spec), &gate, &cache);
+            let mut out = Vec::new();
+            let err = append_history_items_with_media(
+                &json!([{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // 4. Pure-text request containing literal <|image_pad|> succeeds without 400 drift.
+        {
+            let mut collector = MediaCollector::new(Some(&spec), &gate, &cache);
+            let mut out = Vec::new();
+            append_history_items_with_media(
+                &json!([{"role":"user","content":"reading source <|image_pad|> ok"}]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap();
+            assert!(collector.images.is_empty());
+        }
+
+        // 4b. Non-string detail returns 400 invalid_request.
+        {
+            let mut collector = MediaCollector::new(Some(&spec), &gate, &cache);
+            let mut out = Vec::new();
+            let err = append_history_items_with_media(
+                &json!([{"role":"user","content":[{"type":"input_image","image_url":png_url,"detail":123}]}]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // 5. Valid inline PNG in user + tool result decodes once and populates structured parts.
+        {
+            let mut collector = MediaCollector::new(Some(&spec), &gate, &cache);
+            let mut out = Vec::new();
+            append_history_items_with_media(
+                &json!([
+                    {"role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":png_url,"detail":"low"}]},
+                    {"type":"function_call","call_id":"call_1","name":"snap","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"screen"},{"type":"input_image","image_url":png_url,"detail":"low"}]}
+                ]),
+                &mut out,
+                &mut collector,
+            )
+            .unwrap();
+            assert_eq!(collector.images.len(), 2);
+            assert_eq!(collector.images[0].sha256, collector.images[1].sha256);
+            assert!(collector.images[0].rows >= 1 && collector.images[0].rows <= MAX_IMAGE_TOKENS_LOW);
+            assert!(matches!(out[0], HistoryItem::UserParts(_)));
+            assert!(matches!(out[2], HistoryItem::ToolResultParts { .. }));
+        }
     }
 }
