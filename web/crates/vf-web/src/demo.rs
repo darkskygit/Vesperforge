@@ -38,6 +38,8 @@ pub struct DemoOverride {
     pub changed_files: Vec<ChangedFileSummary>,
     pub permission_full_access: bool,
     pub context_popover_open: bool,
+    pub workspace_git: bool,
+    pub workspace_worktree: bool,
 }
 
 pub fn build_demo_sessions() -> SessionListView {
@@ -59,6 +61,7 @@ pub fn build_demo_sessions() -> SessionListView {
             status: SessionStatus::Running,
             updated_ms: anchor,
             team: None,
+            isolation: None,
         },
         SessionSummary {
             uid: "demo-cli".to_owned(),
@@ -71,6 +74,7 @@ pub fn build_demo_sessions() -> SessionListView {
             status: SessionStatus::AsksYou,
             updated_ms: anchor - 60_000,
             team: None,
+            isolation: Some(vf_harness_proto::workspace::IsolationKind::Worktree),
         },
         SessionSummary {
             uid: "demo-team".to_owned(),
@@ -87,6 +91,7 @@ pub fn build_demo_sessions() -> SessionListView {
                 members: 4,
                 last_from: None,
             }),
+            isolation: None,
         },
         SessionSummary {
             uid: "demo-sched".to_owned(),
@@ -99,6 +104,7 @@ pub fn build_demo_sessions() -> SessionListView {
             status: SessionStatus::Idle,
             updated_ms: anchor - 2 * hr,
             team: None,
+            isolation: None,
         },
         SessionSummary {
             uid: "demo-glass".to_owned(),
@@ -111,6 +117,7 @@ pub fn build_demo_sessions() -> SessionListView {
             status: SessionStatus::Failed,
             updated_ms: anchor - 6 * day,
             team: None,
+            isolation: None,
         },
         SessionSummary {
             uid: "demo-cold".to_owned(),
@@ -123,6 +130,7 @@ pub fn build_demo_sessions() -> SessionListView {
             status: SessionStatus::Idle,
             updated_ms: anchor - 5 * day,
             team: None,
+            isolation: None,
         },
         SessionSummary {
             uid: "demo-mob".to_owned(),
@@ -135,6 +143,7 @@ pub fn build_demo_sessions() -> SessionListView {
             status: SessionStatus::Idle,
             updated_ms: anchor - 7 * day,
             team: None,
+            isolation: None,
         },
         SessionSummary {
             uid: "demo-yocto".to_owned(),
@@ -147,6 +156,7 @@ pub fn build_demo_sessions() -> SessionListView {
             status: SessionStatus::Idle,
             updated_ms: anchor - 8 * day,
             team: None,
+            isolation: None,
         },
     ];
     view.rows = rows;
@@ -155,7 +165,7 @@ pub fn build_demo_sessions() -> SessionListView {
     view
 }
 
-pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
+pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
     let base_models = vec![
         LaunchpadModelItem {
             id: "qwen38-27b".to_owned(),
@@ -255,28 +265,36 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                                         line_no: Some(142),
                                         sign: '-',
                                         text: "ctx.textBaseline = \"top\";".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                     DiffPreviewLine {
                                         line_no: Some(142),
                                         sign: '+',
                                         text: "const cap = capHeight(ctx, cmd.font);".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                     DiffPreviewLine {
                                         line_no: Some(143),
                                         sign: '+',
                                         text: "ctx.textBaseline = \"alphabetic\";".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                     DiffPreviewLine {
                                         line_no: Some(144),
                                         sign: '+',
                                         text: "const y = cmd.y + (cmd.line_height + cap) / 2;".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                     DiffPreviewLine {
                                         line_no: Some(145),
                                         sign: ' ',
                                         text: "ctx.fillText(cmd.text, cmd.x, y);".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                 ],
+                                binary: false,
+                                truncated: false,
+                                has_revert: true,
                             },
                             more_lines: 12,
                             expanded: false,
@@ -287,6 +305,9 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                                 status_char: 'M',
                                 added: 20,
                                 removed: 7,
+                                binary: false,
+                                truncated: false,
+                                has_revert: true,
                                 preview_lines: Vec::new(),
                             },
                             more_lines: 0,
@@ -520,34 +541,7 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                 session_uid: "w1".to_owned(),
                 read_summary: Some("Read 4 files".to_owned()),
                 read_elapsed: Some("1.1s".to_owned()),
-                diff_card: Some(ChangedFileSummary {
-                    path: "src/rollback.rs".to_owned(),
-                    status_char: 'M',
-                    added: 24,
-                    removed: 6,
-                    preview_lines: vec![
-                        DiffPreviewLine {
-                            line_no: Some(88),
-                            sign: '-',
-                            text: "let tip = self.head;".to_owned(),
-                        },
-                        DiffPreviewLine {
-                            line_no: Some(88),
-                            sign: '+',
-                            text: "let tip = self.resolve(anchor)?;".to_owned(),
-                        },
-                        DiffPreviewLine {
-                            line_no: Some(89),
-                            sign: '+',
-                            text: "self.preflight(tip, &paths)?;".to_owned(),
-                        },
-                        DiffPreviewLine {
-                            line_no: Some(90),
-                            sign: ' ',
-                            text: "for p in paths {".to_owned(),
-                        },
-                    ],
-                }),
+                diff_card: None,
                 bash_cmd: Some("cargo test -p kernel".to_owned()),
                 bash_running: true,
                 bash_elapsed: Some("38s".to_owned()),
@@ -564,13 +558,44 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                         status_char: 'M',
                         added: 24,
                         removed: 6,
-                        preview_lines: Vec::new(),
+                        binary: false,
+                        truncated: false,
+                        has_revert: false,
+                        preview_lines: vec![
+                            DiffPreviewLine {
+                                line_no: Some(88),
+                                sign: '-',
+                                text: "let tip = self.head;".to_owned(),
+                                is_hunk_sep: false,
+                            },
+                            DiffPreviewLine {
+                                line_no: Some(88),
+                                sign: '+',
+                                text: "let tip = self.resolve(anchor)?;".to_owned(),
+                                is_hunk_sep: false,
+                            },
+                            DiffPreviewLine {
+                                line_no: Some(89),
+                                sign: '+',
+                                text: "self.preflight(tip, &paths)?;".to_owned(),
+                                is_hunk_sep: false,
+                            },
+                            DiffPreviewLine {
+                                line_no: Some(90),
+                                sign: ' ',
+                                text: "for p in paths {".to_owned(),
+                                is_hunk_sep: false,
+                            },
+                        ],
                     },
                     ChangedFileSummary {
                         path: "tests/rb.rs".to_owned(),
                         status_char: 'M',
                         added: 17,
                         removed: 3,
+                        binary: false,
+                        truncated: false,
+                        has_revert: false,
                         preview_lines: Vec::new(),
                     },
                 ],
@@ -588,6 +613,146 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
             deck_states_showcase: true,
             ..Default::default()
         },
+        "launchpad-worktree-chip" | "launchpad-inplace" => {
+            let mut d = load_demo("empty", mode);
+            d.state_name = name.to_owned();
+            d.workspace_git = true;
+            d.workspace_worktree = name == "launchpad-worktree-chip";
+            d
+        }
+        "changes-3-open" | "changes-line-hover" | "changes-maximized" | "changes-apply-header"
+        | "apply-preflight" | "apply-conflict" | "archive-dirty-worktree" => {
+            let mut d = load_demo("changes", mode);
+            d.state_name = name.to_owned();
+            d.changed_files.push(ChangedFileSummary {
+                path: "crates/vf-harness/src/kernel/team/copies.rs".to_owned(),
+                status_char: 'M',
+                added: 4,
+                removed: 2,
+                binary: false,
+                truncated: false,
+                has_revert: false,
+                preview_lines: vec![
+                    DiffPreviewLine {
+                        line_no: Some(12),
+                        sign: ' ',
+                        text: "pub fn copy_root(id: &str) -> PathBuf {".to_owned(),
+                        is_hunk_sep: false,
+                    },
+                    DiffPreviewLine {
+                        line_no: Some(13),
+                        sign: '-',
+                        text: "    PathBuf::from(id)".to_owned(),
+                        is_hunk_sep: false,
+                    },
+                    DiffPreviewLine {
+                        line_no: Some(13),
+                        sign: '+',
+                        text: "    worktree_root(id)".to_owned(),
+                        is_hunk_sep: false,
+                    },
+                ],
+            });
+            d.changes.files = d.changed_files.len();
+            d.changes.added = d.changed_files.iter().map(|f| f.added).sum();
+            d.changes.removed = d.changed_files.iter().map(|f| f.removed).sum();
+            d
+        }
+        "changes-8-collapsed" => {
+            let mut d = load_demo("changes", mode);
+            d.state_name = name.to_owned();
+            d.changed_files = (0..8)
+                .map(|i| ChangedFileSummary {
+                    path: format!("crates/vf-web/src/mod_{i}.rs"),
+                    status_char: if i % 3 == 0 { 'A' } else { 'M' },
+                    added: 5 + i,
+                    removed: i,
+                    binary: false,
+                    truncated: false,
+                    has_revert: i % 2 == 0,
+                    preview_lines: vec![DiffPreviewLine {
+                        line_no: Some(1),
+                        sign: '+',
+                        text: format!("// change {i}"),
+                        is_hunk_sep: false,
+                    }],
+                })
+                .collect();
+            d.changes.files = 8;
+            d
+        }
+        "changes-long-path" | "changes-binary" | "changes-bash-file" => {
+            let mut d = load_demo("changes", mode);
+            d.state_name = name.to_owned();
+            d.changed_files = vec![
+                ChangedFileSummary {
+                    path: "crates/vf-harness/src/kernel/workspace/isolation/team/copies.rs".to_owned(),
+                    status_char: 'M',
+                    added: 12,
+                    removed: 3,
+                    binary: false,
+                    truncated: false,
+                    has_revert: false,
+                    preview_lines: vec![DiffPreviewLine {
+                        line_no: Some(42),
+                        sign: '+',
+                        text: "let root = worktree_dir();".to_owned(),
+                        is_hunk_sep: false,
+                    }],
+                },
+                ChangedFileSummary {
+                    path: "assets/logo.png".to_owned(),
+                    status_char: 'A',
+                    added: 0,
+                    removed: 0,
+                    binary: true,
+                    truncated: false,
+                    has_revert: false,
+                    preview_lines: Vec::new(),
+                },
+            ];
+            d.changes.files = d.changed_files.len();
+            d
+        }
+        "bento-4" | "bento-6" | "bento-12" => {
+            let n = match name {
+                "bento-4" => 4,
+                "bento-6" => 6,
+                _ => 12,
+            };
+            let mut d = load_demo("team", mode);
+            d.state_name = name.to_owned();
+            d.right_stage = RightStageMode::Closed;
+            d.bento = (0..n)
+                .map(|i| BentoAgentCard {
+                    session_uid: format!("w{i}"),
+                    name: if i == 0 { "Lead".to_owned() } else { format!("worker-{i}") },
+                    is_lead: i == 0,
+                    running: i % 2 == 1,
+                    needs_approval: i == 1,
+                    action_text: if i == 1 {
+                        "Needs approval".to_owned()
+                    } else if i % 2 == 1 {
+                        "Running".to_owned()
+                    } else {
+                        "Idle".to_owned()
+                    },
+                    action_mono: false,
+                    context_fraction: ((i as f32 + 1.0) * 0.07).clamp(0.1, 0.9),
+                    handoff_fraction: 0.6,
+                    tokens_label: format!("{}k", 20 + i * 10),
+                    added: if i < 2 { 12 } else { 0 },
+                    removed: if i < 2 { 3 } else { 0 },
+                    selected: false,
+                })
+                .collect();
+            d
+        }
+        "peek-running" => {
+            let mut d = load_demo("team", mode);
+            d.state_name = name.to_owned();
+            d
+        }
         // "active" and "narrow" share the same active session content
         _ => DemoOverride {
             active: true,
@@ -622,15 +787,18 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                     status_char: 'M',
                     added: 8,
                     removed: 1,
+                    binary: false,
+                    truncated: false,
+                    has_revert: true,
                     preview_lines: vec![
-                        DiffPreviewLine { line_no: Some(41), sign: ' ', text: "pub async fn fetch(&self, req: Request) -> Result<Response> {".to_owned() },
-                        DiffPreviewLine { line_no: Some(42), sign: '-', text: "    self.send(req).await".to_owned() },
-                        DiffPreviewLine { line_no: Some(42), sign: '+', text: "    let mut delay = Duration::from_millis(200);".to_owned() },
-                        DiffPreviewLine { line_no: Some(43), sign: '+', text: "    for _ in 0..MAX_RETRIES {".to_owned() },
-                        DiffPreviewLine { line_no: Some(44), sign: '+', text: "        match self.send(req.clone()).await {".to_owned() },
-                        DiffPreviewLine { line_no: Some(45), sign: '+', text: "            Ok(r) => return Ok(r),".to_owned() },
-                        DiffPreviewLine { line_no: Some(46), sign: '+', text: "            Err(e) if !e.is_timeout() => return Err(e),".to_owned() },
-                        DiffPreviewLine { line_no: Some(47), sign: '+', text: "            Err(_) => sleep(delay).await,".to_owned() },
+                        DiffPreviewLine { line_no: Some(41), sign: ' ', text: "pub async fn fetch(&self, req: Request) -> Result<Response> {".to_owned(), is_hunk_sep: false },
+                        DiffPreviewLine { line_no: Some(42), sign: '-', text: "    self.send(req).await".to_owned(), is_hunk_sep: false },
+                        DiffPreviewLine { line_no: Some(42), sign: '+', text: "    let mut delay = Duration::from_millis(200);".to_owned(), is_hunk_sep: false },
+                        DiffPreviewLine { line_no: Some(43), sign: '+', text: "    for _ in 0..MAX_RETRIES {".to_owned(), is_hunk_sep: false },
+                        DiffPreviewLine { line_no: Some(44), sign: '+', text: "        match self.send(req.clone()).await {".to_owned(), is_hunk_sep: false },
+                        DiffPreviewLine { line_no: Some(45), sign: '+', text: "            Ok(r) => return Ok(r),".to_owned(), is_hunk_sep: false },
+                        DiffPreviewLine { line_no: Some(46), sign: '+', text: "            Err(e) if !e.is_timeout() => return Err(e),".to_owned(), is_hunk_sep: false },
+                        DiffPreviewLine { line_no: Some(47), sign: '+', text: "            Err(_) => sleep(delay).await,".to_owned(), is_hunk_sep: false },
                     ],
                 },
                 ChangedFileSummary {
@@ -638,6 +806,9 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                     status_char: 'A',
                     added: 31,
                     removed: 0,
+                    binary: false,
+                    truncated: false,
+                    has_revert: true,
                     preview_lines: Vec::new(),
                 },
             ],
@@ -702,28 +873,36 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                                         line_no: Some(41),
                                         sign: ' ',
                                         text: "pub async fn fetch(&self, req: Request) -> Result<Response> {".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                     DiffPreviewLine {
                                         line_no: Some(42),
                                         sign: '-',
                                         text: "    self.send(req).await".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                     DiffPreviewLine {
                                         line_no: Some(42),
                                         sign: '+',
                                         text: "    let mut delay = Duration::from_millis(200);".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                     DiffPreviewLine {
                                         line_no: Some(43),
                                         sign: '+',
                                         text: "    for _ in 0..MAX_RETRIES {".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                     DiffPreviewLine {
                                         line_no: Some(44),
                                         sign: '+',
                                         text: "        match self.send(req.clone()).await {".to_owned(),
+                                        is_hunk_sep: false,
                                     },
                                 ],
+                                binary: false,
+                                truncated: false,
+                                has_revert: true,
                             },
                             more_lines: 6,
                             expanded: false,
@@ -734,6 +913,9 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                                 status_char: 'A',
                                 added: 31,
                                 removed: 0,
+                                binary: false,
+                                truncated: false,
+                                has_revert: true,
                                 preview_lines: Vec::new(),
                             },
                             more_lines: 0,
@@ -834,6 +1016,8 @@ fn demo_turns(turns: Vec<DemoTurn>) -> Vec<StreamTurn> {
                 attachments: t.attachments,
                 sibling_idx: t.sibling_idx,
                 sibling_total: t.sibling_total,
+                ends_ms: vec![0; blocks.len()],
+                start_ms: 0,
                 blocks,
                 show_caret: t.show_caret,
                 caret_alpha: t.caret_alpha,

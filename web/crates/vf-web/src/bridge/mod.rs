@@ -4,7 +4,7 @@ mod sessions;
 mod stream;
 mod team;
 
-pub use changes::build_changes;
+pub use changes::{build_changes, format_unified_patch, from_git_diff_view};
 pub use models::{build_launchpad_models, build_pulse_state};
 pub use sessions::{
     build_branch_map, build_launchpad_starters, build_palette_items, build_session_details,

@@ -217,6 +217,16 @@ pub struct CreateTeamDialogState {
     pub has_wider_project_guards: bool,
 }
 
+/// On-demand peek data fetched for a team member (`branches/main` + `diff`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberPeekCache {
+    pub bash_cmd: Option<String>,
+    pub bash_running: bool,
+    pub bash_elapsed: Option<String>,
+    pub bash_tail: Vec<String>,
+    pub files: Vec<crate::inspector::ChangedFileSummary>,
+}
+
 /// Live client state for an open team view.
 #[derive(Clone, Debug)]
 pub struct TeamState {
@@ -231,6 +241,8 @@ pub struct TeamState {
     pub selected_patch_member: Option<String>,
     pub selected_patch_text: Option<String>,
     pub selected_patch_error: Option<String>,
+    /// On-demand fetched member peek cache keyed by member `session_uid`.
+    pub peek_cache: std::collections::BTreeMap<String, MemberPeekCache>,
 }
 
 impl TeamState {
@@ -244,6 +256,7 @@ impl TeamState {
             selected_patch_member: None,
             selected_patch_text: None,
             selected_patch_error: None,
+            peek_cache: std::collections::BTreeMap::new(),
         }
     }
 

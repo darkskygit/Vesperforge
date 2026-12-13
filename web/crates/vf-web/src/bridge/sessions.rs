@@ -83,6 +83,17 @@ pub fn build_palette_items(
         });
     }
 
+    if state.workspace_diff.as_ref().is_some_and(|d| d.git) {
+        out.push(PaletteItem {
+            group: PaletteGroup::Commands,
+            title: "New session in worktree".to_owned(),
+            tag: None,
+            residency: None,
+            right_meta: None,
+            action: "sessions:new_worktree".to_owned(),
+            payload: String::new(),
+        });
+    }
     for item in BUILTIN_SLASH_COMMANDS {
         out.push(PaletteItem {
             group: PaletteGroup::Commands,

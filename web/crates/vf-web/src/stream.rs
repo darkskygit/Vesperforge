@@ -5,8 +5,7 @@ use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
-use crate::inspector::ChangedFileSummary;
-use crate::syntax::{highlight_line, lang_from_path, syntax_color};
+use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, render_diff_file_card};
 use crate::tokens::{
     PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, R_PILL, RectExt, SPINE_OFFSET_X, SPINE_W,
     STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
@@ -365,7 +364,35 @@ fn tail_is_last(turn: &StreamTurn, items: &[usize]) -> bool {
     items.last().is_some_and(|&last| turn.blocks[last + 1..].iter().all(is_pinned))
 }
 
-/// Renders the Team Live Agents Bento Strip (3-column grid) at the top of the work stream.
+fn bento_visible_indices(agents: &[BentoAgentCard]) -> Vec<usize> {
+    if agents.len() <= 8 {
+        return (0..agents.len()).collect();
+    }
+    let mut ranked: Vec<(u8, usize)> = agents
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let prio = if a.needs_approval {
+                0
+            } else if a.running {
+                1
+            } else if a.action_text.eq_ignore_ascii_case("waiting") {
+                2
+            } else {
+                3
+            };
+            (prio, i)
+        })
+        .collect();
+    ranked.sort_by_key(|(p, i)| (*p, *i));
+    let mut chosen: Vec<usize> = ranked.into_iter().take(7).map(|(_, i)| i).collect();
+    chosen.sort_unstable();
+    chosen
+}
+
+/// Renders the Team Live Agents Bento Strip (`C4`: 1-3 cols 82px, 4 cols 82px, 5-8 compact 46px,
+/// >8 first 7 + `+N` card, narrow 160px horizontal strip) at the top of the work stream.
+#[allow(clippy::too_many_arguments)]
 pub fn render_bento_strip(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -375,18 +402,80 @@ pub fn render_bento_strip(
     y: f32,
     axis_w: f32,
     now_ms: u64,
+    narrow: bool,
+    scroll_x: f32,
 ) -> f32 {
     if agents.is_empty() {
         return y;
     }
-    let cols = agents.len().min(3);
     let gap = 8.0;
-    let card_w = ((axis_w - gap * ((cols - 1) as f32)) / (cols as f32)).max(120.0);
-    let card_h = 82.0;
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::mono_meta();
+    let count = agents.len();
+    let overflow = count > 8;
+    let compact = narrow || count >= 5;
+    let visible_indices = bento_visible_indices(agents);
 
-    for (idx, ag) in agents.iter().take(3).enumerate() {
+    if narrow {
+        let card_w = 160.0;
+        let card_h = 46.0;
+        let strip_r = Rect::new(axis_x, y, axis_w, card_h);
+        let slots = visible_indices.len() + usize::from(overflow);
+        let content_w = (slots as f32) * card_w + (slots.saturating_sub(1) as f32) * gap;
+        let max_scroll = (content_w - axis_w).max(0.0);
+        let sx = scroll_x.clamp(0.0, max_scroll);
+        scene.push_clip(strip_r);
+        scene.push_hit(vf_gpui::input::HitRegion {
+            id: "team:bento_strip".to_owned(),
+            rect: strip_r,
+            cursor: vf_gpui::input::CursorKind::Default,
+            action: "team:bento_scroll".to_owned(),
+            payload: String::new(),
+        });
+        for (slot_idx, &ag_idx) in visible_indices.iter().enumerate() {
+            let cx = axis_x - sx + (slot_idx as f32) * (card_w + gap);
+            let card = Rect::new(cx, y, card_w, card_h);
+            draw_compact_bento_card(scene, pal, measurer, &agents[ag_idx], card, now_ms);
+        }
+        if overflow {
+            let cx = axis_x - sx + (visible_indices.len() as f32) * (card_w + gap);
+            let more_r = Rect::new(cx, y, card_w, card_h);
+            draw_bento_overflow_card(scene, pal, measurer, count - 7, more_r);
+        }
+        scene.pop_clip();
+        return y + card_h + 16.0;
+    }
+
+    if compact {
+        let cols = 4usize;
+        let card_w = ((axis_w - gap * ((cols - 1) as f32)) / (cols as f32)).max(110.0);
+        let card_h = 46.0;
+        let total_slots = if overflow { 8 } else { visible_indices.len() };
+        let rows = total_slots.div_ceil(cols);
+        for (slot_idx, &ag_idx) in visible_indices.iter().enumerate() {
+            let col = slot_idx % cols;
+            let row = slot_idx / cols;
+            let cx = axis_x + (col as f32) * (card_w + gap);
+            let cy = y + (row as f32) * (card_h + gap);
+            let card = Rect::new(cx, cy, card_w, card_h);
+            draw_compact_bento_card(scene, pal, measurer, &agents[ag_idx], card, now_ms);
+        }
+        if overflow {
+            let idx = 7usize;
+            let col = idx % cols;
+            let row = idx / cols;
+            let cx = axis_x + (col as f32) * (card_w + gap);
+            let cy = y + (row as f32) * (card_h + gap);
+            draw_bento_overflow_card(scene, pal, measurer, count - 7, Rect::new(cx, cy, card_w, card_h));
+        }
+        return y + (rows as f32) * card_h + ((rows.saturating_sub(1)) as f32) * gap + 18.0;
+    }
+
+    let cols = count.min(4);
+    let card_w = ((axis_w - gap * ((cols - 1) as f32)) / (cols as f32)).max(120.0);
+    let card_h = 82.0;
+
+    for (idx, ag) in agents.iter().take(4).enumerate() {
         let cx = axis_x + (idx as f32) * (card_w + gap);
         let card = Rect::new(cx, y, card_w, card_h);
         let hit_id = format!("team:peek:{}", ag.session_uid);
@@ -394,10 +483,16 @@ pub fn render_bento_strip(
 
         if ag.selected {
             scene.fill_rect(card, pal.bg2, R_CARD);
-            scene.stroke_rect(card, pal.line3, 1.0, R_CARD, false);
+            scene.stroke_rect(card, if ag.needs_approval { pal.amber_line } else { pal.line3 }, 1.0, R_CARD, false);
         } else {
             scene.fill_rect(card, pal.bg1, R_CARD);
-            let border = if motion.hover > 0.0 { pal.line2 } else { pal.line };
+            let border = if ag.needs_approval {
+                pal.amber_line
+            } else if motion.hover > 0.0 {
+                pal.line2
+            } else {
+                pal.line
+            };
             scene.stroke_rect(card, border, 1.0, R_CARD, false);
         }
         scene.mark_hit_styled(&hit_id);
@@ -485,6 +580,111 @@ pub fn render_bento_strip(
     y + card_h + 18.0
 }
 
+fn draw_compact_bento_card(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    ag: &BentoAgentCard,
+    card: Rect,
+    now_ms: u64,
+) {
+    let hit_id = format!("team:peek:{}", ag.session_uid);
+    let motion = scene.motion(&hit_id);
+    if ag.selected {
+        scene.fill_rect(card, pal.bg2, R_CARD);
+        scene.stroke_rect(card, if ag.needs_approval { pal.amber_line } else { pal.line3 }, 1.0, R_CARD, false);
+    } else {
+        scene.fill_rect(card, pal.bg1, R_CARD);
+        let border = if ag.needs_approval {
+            pal.amber_line
+        } else if motion.hover > 0.0 {
+            pal.line2
+        } else {
+            pal.line
+        };
+        scene.stroke_rect(card, border, 1.0, R_CARD, false);
+    }
+    scene.mark_hit_styled(&hit_id);
+
+    let ui_tm = TypeRole::Ui.metrics();
+    let pad_x = 10.0;
+    let inner_w = (card.w - pad_x * 2.0).max(20.0);
+    // Line 1: name + status dot/spinner
+    let l1_y = card.y + 8.0;
+    let clipped_name = truncate_end(measurer, &ag.name, ui_tm.size, false, (inner_w - 16.0).max(20.0));
+    scene.text(
+        card.x + pad_x,
+        l1_y,
+        clipped_name,
+        pal.fg1,
+        ui_tm.size,
+        ui_tm.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some((inner_w - 16.0).max(20.0)),
+    );
+    if ag.needs_approval {
+        scene.fill_rect(
+            Rect::new(card.right() - pad_x - 7.0, l1_y + 5.5, 7.0, 7.0),
+            pal.amber_dot,
+            3.5,
+        );
+    } else if ag.running {
+        let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
+        scene.spinner(card.right() - pad_x - 6.0, l1_y + 9.0, 4.5, pal.accent, phase);
+    } else {
+        scene.fill_rect(
+            Rect::new(card.right() - pad_x - 6.0, l1_y + 6.0, 6.0, 6.0),
+            pal.fg3,
+            3.0,
+        );
+    }
+
+    // Line 2: short context bar
+    let bar_r = Rect::new(card.x + pad_x, card.y + 32.0, inner_w, 3.0);
+    scene.fill_rect(bar_r, pal.line2, 1.5);
+    let fill_w = (bar_r.w * ag.context_fraction.clamp(0.0, 1.0)).max(2.0);
+    scene.fill_rect(Rect::new(bar_r.x, bar_r.y, fill_w, 3.0), pal.fg2, 1.5);
+
+    hit(scene, card, "team:peek", &ag.session_uid);
+}
+
+fn draw_bento_overflow_card(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    extra: usize,
+    card: Rect,
+) {
+    let hit_id = "inspector:tab:team".to_owned();
+    let motion = scene.motion(&hit_id);
+    scene.fill_rect(
+        card,
+        if motion.hover > 0.0 { pal.hover } else { pal.bg1 },
+        R_CARD,
+    );
+    scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
+    scene.mark_hit_styled(&hit_id);
+
+    let meta_tm = TypeRole::mono_meta();
+    let label = format!("+{extra}");
+    let lw = measurer.measure_width(&label, meta_tm.size, true);
+    scene.text(
+        card.x + (card.w - lw) * 0.5,
+        card.y + (card.h - meta_tm.line_height) * 0.5,
+        &label,
+        pal.fg2,
+        meta_tm.size,
+        meta_tm.line_height,
+        true,
+        FontWeight::Medium,
+        false,
+        None,
+    );
+    hit(scene, card, "inspector:tab", "team");
+}
+
 /// Renders the 2026 Single-Axis Work Stream with causal spine, prompt blocks, step rows,
 /// 8-color inline diffs, command tails, error recovery cards, and approval cards.
 /// Returns `(total_content_height, sticky_turn_info)`.
@@ -495,6 +695,7 @@ pub fn render_work_stream(
     measurer: &dyn TextMeasurer,
     stage: Rect,
     scroll_y: f32,
+    bento_scroll_x: f32,
     bento: &[BentoAgentCard],
     turns: &[StreamTurn],
     hovered_turn: Option<i64>,
@@ -513,7 +714,7 @@ pub fn render_work_stream(
     let start_y = y;
 
     if !bento.is_empty() {
-        y = render_bento_strip(scene, pal, measurer, bento, axis_x, y, axis_w, now_ms);
+        y = render_bento_strip(scene, pal, measurer, bento, axis_x, y, axis_w, now_ms, narrow, bento_scroll_x);
     }
 
     let mut sticky_candidate: Option<(usize, f32, f32)> = None;
@@ -1069,6 +1270,9 @@ fn exposed_card(block: &TurnBlock) -> Option<StreamCard> {
                 status_char: if step.tool == "write" { 'A' } else { 'M' },
                 added: change.added,
                 removed: change.removed,
+                binary: false,
+                truncated: false,
+                has_revert: true,
                 preview_lines: Vec::new(),
             },
             more_lines: 0,
@@ -1513,111 +1717,17 @@ fn render_stream_card(
     match card_data {
         StreamCard::Diff {
             file,
-            more_lines,
+            more_lines: _,
             expanded,
         } => {
-            let head_h = 36.0;
-            let body_h = if file.preview_lines.is_empty() {
-                0.0
-            } else {
-                8.0 + (file.preview_lines.len() as f32) * 20.0
+            let opts = DiffCardRenderOpts {
+                is_stream: true,
+                expanded: !file.preview_lines.is_empty(),
+                full_expanded: *expanded,
+                narrow,
+                ..Default::default()
             };
-            let foot_h = if *more_lines > 0 && !*expanded { 26.0 } else { 0.0 };
-            let card = Rect::new(x, y, w, head_h + body_h + foot_h);
-            scene.fill_rect(card, pal.bg1, R_CARD);
-            scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
-
-            let cy = card.y + 18.0;
-            scene.icon(IconId::Pencil, Rect::new(card.x + 11.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            scene.text(card.x + 36.0, cy - mono_tm.line_height * 0.5, &file.path, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some((w - 190.0).max(60.0)));
-
-            // Right header: `+8 −1  Diff ↗  ↺` (hide rollback icon on narrow)
-            let mut rx = card.right() - if narrow { 6.0 } else { 4.0 };
-            if !narrow {
-                let rev_r = Rect::new(rx - 24.0, cy - 12.0, 24.0, 24.0);
-                scene.icon(IconId::Undo, Rect::new(rev_r.x + 4.0, cy - 5.5, 14.0, 14.0), pal.fg3, ICON_STROKE);
-                hit(scene, rev_r, "diff:revert_file", &file.path);
-                rx = rev_r.x - 8.0;
-            }
-
-            let diff_lbl_w = measurer.measure_width("Diff", 12.0, false);
-            let diff_w = 6.0 + diff_lbl_w + 4.0 + 12.0 + 6.0;
-            let diff_r = Rect::new(rx - diff_w, cy - 12.0, diff_w, 24.0);
-            scene.text(diff_r.x + 6.0, cy - 8.0, "Diff", pal.fg2, 12.0, 18.0, false, FontWeight::Regular, false, None);
-            scene.icon(IconId::External, Rect::new(diff_r.x + 6.0 + diff_lbl_w + 4.0, cy - 5.5, 12.0, 12.0), pal.fg2, ICON_STROKE);
-            hit(scene, diff_r, "topbar:changes", &file.path);
-            rx = diff_r.x - 8.0;
-
-            if file.removed > 0 {
-                let d = format!("−{}", file.removed);
-                let dw = measurer.measure_width(&d, mono_tm.size, true);
-                scene.text(rx - dw, cy - mono_tm.line_height * 0.5, &d, pal.red, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-                rx -= dw + 5.0;
-            }
-            if file.added > 0 {
-                let a = format!("+{}", file.added);
-                let aw = measurer.measure_width(&a, mono_tm.size, true);
-                scene.text(rx - aw, cy - mono_tm.line_height * 0.5, &a, pal.green, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-            }
-
-            if body_h > 0.0 {
-                let code_r = Rect::new(card.x + 1.0, card.y + head_h, card.w - 2.0, body_h);
-                scene.fill_rect(code_r, pal.well, 0.0);
-                scene.line(card.x, card.y + head_h, card.right(), card.y + head_h, pal.line, 1.0);
-                let lang = lang_from_path(&file.path);
-                scene.push_clip(code_r);
-                let no_col_w = if narrow { 31.0 } else { 38.0 };
-                let sg_col_w = if narrow { 16.0 } else { 20.0 };
-                let code_size = if narrow { 11.5 } else { mono_tm.size };
-                for (idx, line) in file.preview_lines.iter().enumerate() {
-                    let ly = card.y + head_h + 4.0 + (idx as f32) * 20.0;
-                    let row_r = Rect::new(code_r.x, ly, code_r.w, 20.0);
-                    if line.sign == '+' {
-                        scene.fill_rect(row_r, pal.add_bg, 0.0);
-                    } else if line.sign == '-' {
-                        scene.fill_rect(row_r, pal.del_bg, 0.0);
-                    }
-                    if let Some(no) = line.line_no {
-                        let ns = format!("{no}");
-                        let nw = measurer.measure_width(&ns, code_size, true);
-                        scene.text(card.x + no_col_w - nw, ly, &ns, pal.fg3, code_size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-                    }
-                    if line.sign != ' ' {
-                        let sc = if line.sign == '+' { pal.green } else { pal.red };
-                        let sg_off = if narrow { 4.5 } else { 7.5 };
-                        scene.text(card.x + no_col_w + sg_off, ly, line.sign.to_string(), sc, code_size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-                    }
-                    let mut tx = card.x + no_col_w + sg_col_w;
-                    for span in highlight_line(lang, &line.text) {
-                        let seg = line.text.get(span.start..span.end).unwrap_or("");
-                        if !seg.is_empty() {
-                            scene.text(tx, ly, seg, syntax_color(span.kind, pal), code_size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-                            tx += measurer.measure_width(seg, code_size, true);
-                        }
-                    }
-                }
-                if narrow {
-                    scene.gradient_fill(
-                        Rect::new(code_r.right() - 28.0, code_r.y, 28.0, code_r.h),
-                        pal.bg1.faded(0.0),
-                        pal.bg1,
-                    );
-                }
-                scene.pop_clip();
-            }
-
-            if foot_h > 0.0 {
-                let fy = card.y + head_h + body_h;
-                let foot_r = Rect::new(card.x + 1.0, fy, card.w - 2.0, foot_h - 0.5);
-                scene.fill_rect(foot_r, pal.well, 0.0);
-                let pl = if narrow { 30.0 } else { 38.0 };
-                scene.icon(IconId::ChevDown, Rect::new(card.x + pl + 4.0, fy + 7.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
-                let ml = format!("{more_lines} more lines");
-                scene.text(card.x + pl + 24.0, fy + 4.0, &ml, pal.fg3, 12.0, 18.0, false, FontWeight::Regular, false, None);
-                hit(scene, foot_r, "diff:expand", &file.path);
-            }
-
-            card.bottom()
+            render_diff_file_card(scene, pal, measurer, file, x, y, w, &opts)
         }
         StreamCard::Command {
             cmd,

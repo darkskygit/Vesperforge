@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
@@ -7,7 +9,7 @@ use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{
     INSPECTOR_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, TOPBAR_H, TypeRole, truncate_end,
 };
-use crate::ui::{block_hits, hit};
+use crate::ui::{block_hits, hit, hit_with_tooltip};
 
 /// On-demand Right Stage mode (`0px` closed by default; `420-560px` when open).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -87,6 +89,9 @@ pub struct ChangedFileSummary {
     pub status_char: char,
     pub added: usize,
     pub removed: usize,
+    pub binary: bool,
+    pub truncated: bool,
+    pub has_revert: bool,
     pub preview_lines: Vec<DiffPreviewLine>,
 }
 
@@ -95,6 +100,7 @@ pub struct DiffPreviewLine {
     pub line_no: Option<usize>,
     pub sign: char,
     pub text: String,
+    pub is_hunk_sep: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +120,41 @@ pub struct MemberPeekData {
     pub files: Vec<ChangedFileSummary>,
 }
 
+/// Shared diff-drawer and Member Peek interaction state passed into `render_right_stage`.
+#[derive(Clone, Debug, Default)]
+pub struct InspectorDiffViewState<'a> {
+    pub expanded_diffs: Option<&'a BTreeSet<String>>,
+    pub collapsed_diffs: Option<&'a BTreeSet<String>>,
+    pub full_diffs: Option<&'a BTreeSet<String>>,
+    pub diff_scroll_x: Option<&'a BTreeMap<String, f32>>,
+    pub hovered_hit_id: Option<&'a str>,
+    pub focused_line: Option<(&'a str, usize)>,
+    pub flash_line: Option<(&'a str, usize)>,
+    pub worktree_active: bool,
+    pub has_team: bool,
+    pub scroll_y: f32,
+}
+
+/// Options controlling `render_diff_file_card` across Changes drawer, Member Peek, and Work Stream.
+#[derive(Clone, Debug, Default)]
+pub struct DiffCardRenderOpts<'a> {
+    pub is_stream: bool,
+    pub expanded: bool,
+    pub full_expanded: bool,
+    pub narrow: bool,
+    pub scroll_x: f32,
+    pub hovered_hit_id: Option<&'a str>,
+    pub focused_line: Option<(&'a str, usize)>,
+    pub flash_line: Option<(&'a str, usize)>,
+}
+
+/// Measured scroll bounds emitted by `render_right_stage` for `Changes` and `MemberPeek`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RightStageMetrics {
+    pub max_scroll_y: f32,
+    pub diff_max_scroll_x: BTreeMap<String, f32>,
+}
+
 /// Renders the Right Stage (`Changes` / `Map` / `MemberPeek`) matching `2026-team-light.png`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_right_stage(
@@ -129,9 +170,10 @@ pub fn render_right_stage(
     details: &[DetailSection],
     now_ms: u64,
     maximized: bool,
-) {
+    diff_state: &InspectorDiffViewState<'_>,
+) -> RightStageMetrics {
     if matches!(mode, RightStageMode::Closed) || rect.w <= 0.0 || rect.h <= 0.0 {
-        return;
+        return RightStageMetrics::default();
     }
 
     scene.fill_rect(rect, pal.bg1, 0.0);
@@ -174,7 +216,32 @@ pub fn render_right_stage(
     );
     rx = max_rect.x - 8.0;
 
-    render_tabs(scene, pal, measurer, mode, head, lx, rx, changes.len(), team.len());
+    // Worktree header actions: 28x28 Copy patch icon + 24px Apply primary button (Changes only; MemberPeek puts them in sub-header)
+    if matches!(mode, RightStageMode::Changes) && diff_state.worktree_active {
+        rx = draw_apply_header_actions(
+            scene,
+            pal,
+            measurer,
+            rx,
+            cy,
+            "worktree:apply",
+            "worktree:copy_patch",
+            "",
+        );
+    }
+
+    render_tabs(
+        scene,
+        pal,
+        measurer,
+        mode,
+        head,
+        lx,
+        rx,
+        changes.len(),
+        team.len(),
+        diff_state.has_team || !team.is_empty(),
+    );
     let body = Rect::new(rect.x, head.bottom(), rect.w, (rect.bottom() - head.bottom()).max(0.0));
     scene.push_clip(body);
     match mode {
@@ -183,7 +250,7 @@ pub fn render_right_stage(
         RightStageMode::Trail => render_trail_body(scene, pal, measurer, trail, body),
         RightStageMode::Team => render_team_body(scene, pal, measurer, team, body),
         RightStageMode::MemberPeek { session_uid } => {
-            // A sub-header leads back to the member list.
+            // A sub-header leads back to the member list and holds Copy patch + Apply + Branch.
             let sub = Rect::new(body.x, body.y, body.w, 40.0);
             let sy = sub.y + 20.0;
             let back = Rect::new(sub.x + 10.0, sy - 12.0, 24.0, 24.0);
@@ -200,46 +267,101 @@ pub fn render_right_stage(
                 action: "inspector:tab".to_owned(),
                 payload: "team".to_owned(),
             });
-            let mut sx = back.right() + 6.0;
-            let name = peek.map_or(session_uid.as_str(), |p| p.name.as_str());
-            scene.icon(IconId::Agent, Rect::new(sx, sy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            sx += 22.0;
-            scene.text(sx, sy - ui_tm.line_height * 0.5, name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Semibold, false, Some((sub.w * 0.45).max(60.0)));
-            sx += measurer.measure_weighted(name, ui_tm.size, false, FontWeight::Semibold).min((sub.w * 0.45).max(60.0)) + 8.0;
-            if let Some(badge) = peek.map(|p| p.badge.as_str()).filter(|b| !b.is_empty()) {
-                scene.text(sx, sy - meta_tm.line_height * 0.5, badge, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-            }
-            let br_label = "Branch to session";
-            let br_w = 6.0 + 16.0 + 4.0 + measurer.measure_width(br_label, 12.0, false) + 6.0;
-            let br_rect = Rect::new(sub.right() - 12.0 - br_w, sy - 12.0, br_w, 24.0);
+            let br_rect = Rect::new(sub.right() - 10.0 - 24.0, sy - 12.0, 24.0, 24.0);
             let br_motion = scene.motion("team:branch_member");
             if br_motion.hover > 0.0 {
                 scene.fill_rect(br_rect, pal.hover.faded(br_motion.hover), R_CHIP);
             }
-            scene.icon(IconId::External, Rect::new(br_rect.x + 6.0, sy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            scene.text(br_rect.x + 26.0, sy - 8.5, br_label, pal.fg2, 12.0, 18.0, false, FontWeight::Regular, false, None);
-            hit(scene, br_rect, "team:branch_member", session_uid.as_str());
+            scene.mark_hit_styled("team:branch_member");
+            scene.icon(IconId::External, Rect::new(br_rect.x + 4.0, sy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+            hit_with_tooltip(scene, br_rect, "team:branch_member", session_uid.as_str(), "Branch to session", None);
+
+            let sub_rx = draw_apply_header_actions(
+                scene,
+                pal,
+                measurer,
+                br_rect.x - 4.0,
+                sy,
+                "team:apply_patch",
+                "team:copy_patch",
+                session_uid.as_str(),
+            );
+
+            let mut sx = back.right() + 6.0;
+            let name = peek.map_or(session_uid.as_str(), |p| p.name.as_str());
+            scene.icon(IconId::Agent, Rect::new(sx, sy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+            sx += 22.0;
+            let name_max = (sub_rx - sx - 12.0).max(40.0);
+            let clipped_name = truncate_end(measurer, name, ui_tm.size, false, name_max);
+            scene.text(sx, sy - ui_tm.line_height * 0.5, &clipped_name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Semibold, false, Some(name_max));
+            sx += measurer.measure_weighted(&clipped_name, ui_tm.size, false, FontWeight::Semibold) + 8.0;
+            if let Some(badge) = peek.map(|p| p.badge.as_str()).filter(|b| !b.is_empty())
+                && sx + 30.0 < sub_rx
+            {
+                scene.text(sx, sy - meta_tm.line_height * 0.5, badge, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, Some((sub_rx - sx - 4.0).max(20.0)));
+            }
             scene.line(sub.x, sub.bottom() - 0.5, sub.right(), sub.bottom() - 0.5, pal.line, 1.0);
+            let mut metrics = RightStageMetrics::default();
             if let Some(data) = peek {
                 let rest = Rect::new(body.x, sub.bottom(), body.w, (body.h - sub.h).max(0.0));
-                render_member_peek_body(scene, pal, measurer, data, rest, now_ms);
+                metrics = render_member_peek_body(scene, pal, measurer, data, rest, now_ms, diff_state);
             }
+            scene.pop_clip();
+            let _ = INSPECTOR_MAX_W;
+            return metrics;
         }
         RightStageMode::Changes => {
-            let mut y = body.y + 16.0;
+            let start_y = body.y + 16.0 - diff_state.scroll_y;
+            let mut y = start_y;
             let card_w = (body.w - 32.0).max(160.0);
+            let default_open = changes.len() <= 3;
+            let mut diff_max_scroll_x = BTreeMap::new();
             for file in changes {
-                y = render_peek_diff_card(scene, pal, measurer, file, body.x + 16.0, y, card_w, true);
-                y += 10.0;
+                let expanded = if default_open {
+                    !diff_state.collapsed_diffs.is_some_and(|s| s.contains(&file.path))
+                } else {
+                    diff_state.expanded_diffs.is_some_and(|s| s.contains(&file.path))
+                };
+                let full_expanded = diff_state.full_diffs.is_some_and(|s| s.contains(&file.path));
+                let scroll_x = diff_state
+                    .diff_scroll_x
+                    .and_then(|m| m.get(&file.path).copied())
+                    .unwrap_or(0.0);
+                let opts = DiffCardRenderOpts {
+                    is_stream: false,
+                    expanded,
+                    full_expanded,
+                    narrow: false,
+                    scroll_x,
+                    hovered_hit_id: diff_state.hovered_hit_id,
+                    focused_line: diff_state.focused_line,
+                    flash_line: diff_state.flash_line,
+                };
+                let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, file, body.x + 16.0, y, card_w, &opts);
+                diff_max_scroll_x.insert(file.path.clone(), max_x);
+                y = next_y + 10.0;
             }
             if changes.is_empty() {
-                scene.text(body.x + 16.0, y, "No modified files", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+                scene.text(body.x + 16.0, body.y + 16.0, "No modified files", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
             }
+            let max_scroll_y = if changes.is_empty() {
+                0.0
+            } else {
+                let content_h = (y - start_y) + 22.0;
+                (content_h - body.h).max(0.0)
+            };
+            scene.pop_clip();
+            let _ = INSPECTOR_MAX_W;
+            return RightStageMetrics {
+                max_scroll_y,
+                diff_max_scroll_x,
+            };
         }
         RightStageMode::PluginPanel { .. } => {}
     }
     scene.pop_clip();
     let _ = INSPECTOR_MAX_W;
+    RightStageMetrics::default()
 }
 
 /// One row of the branch map popover.
@@ -432,6 +554,51 @@ pub fn render_branch_map_popover(
     }
 }
 
+fn draw_apply_header_actions(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    rx: f32,
+    cy: f32,
+    apply_action: &str,
+    copy_action: &str,
+    payload: &str,
+) -> f32 {
+    let ui_tm = TypeRole::Ui.metrics();
+    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
+    let apply_w = 10.0 + measurer.measure_weighted("Apply", ui_tm.size, false, FontWeight::Medium) + 10.0;
+    let apply_r = Rect::new(rx - apply_w, cy - 12.0, apply_w, 24.0);
+    scene.fill_rect(apply_r, pal.accent_bg, R_CHIP);
+    scene.text(
+        apply_r.x + 10.0,
+        cy - ui_tm.line_height * 0.5,
+        "Apply",
+        white,
+        ui_tm.size,
+        ui_tm.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        None,
+    );
+    hit(scene, apply_r, apply_action, payload);
+
+    let cp_r = Rect::new(apply_r.x - 6.0 - 28.0, cy - 14.0, 28.0, 28.0);
+    let cp_motion = scene.motion(copy_action);
+    if cp_motion.hover > 0.0 {
+        scene.fill_rect(cp_r, pal.hover.faded(cp_motion.hover), R_CHIP);
+    }
+    scene.mark_hit_styled(copy_action);
+    scene.icon(
+        IconId::Copy,
+        Rect::new(cp_r.x + 6.0, cp_r.y + 6.0, 16.0, 16.0),
+        pal.fg2,
+        ICON_STROKE,
+    );
+    hit_with_tooltip(scene, cp_r, copy_action, payload, "Copy patch", None);
+    cp_r.x - 8.0
+}
+
 fn render_member_peek_body(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -439,10 +606,12 @@ fn render_member_peek_body(
     data: &MemberPeekData,
     body: Rect,
     now_ms: u64,
-) {
+    diff_state: &InspectorDiffViewState<'_>,
+) -> RightStageMetrics {
     let px = body.x + 17.0;
     let pw = (body.w - 33.0).max(180.0);
-    let mut y = body.y + 10.0;
+    let start_y = body.y + 10.0 - diff_state.scroll_y;
+    let mut y = start_y;
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
@@ -482,17 +651,13 @@ fn render_member_peek_body(
         y += 38.0;
     }
 
-    if let Some(diff) = &data.diff_card {
-        y = render_peek_diff_card(scene, pal, measurer, diff, px, y, pw, false);
-        y += 10.0;
-    }
-
     if let Some(cmd) = &data.bash_cmd {
         let head_h = 34.0;
-        let tail_h = if data.bash_tail.is_empty() {
+        let visible_tail = data.bash_tail.len().min(5);
+        let tail_h = if visible_tail == 0 {
             0.0
         } else {
-            13.0 + (data.bash_tail.len() as f32) * 20.0
+            13.0 + (visible_tail as f32) * 20.0
         };
         let card = Rect::new(px, y, pw, head_h + tail_h + 2.0);
         scene.fill_rect(card, pal.bg1, R_CARD);
@@ -518,7 +683,7 @@ fn render_member_peek_body(
         );
         if let Some(el) = &data.bash_elapsed {
             let ew = measurer.measure_width(el, meta_tm.size, true);
-            let el_x = card.right() - 6.0 - ew;
+            let el_x = card.right() - 10.0 - ew;
             scene.text(
                 el_x,
                 ch_cy - meta_tm.line_height * 0.5,
@@ -535,12 +700,16 @@ fn render_member_peek_body(
                 let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
                 scene.spinner(el_x - 16.0, ch_cy, 5.0, pal.accent, phase);
             }
+        } else if data.bash_running {
+            let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
+            scene.spinner(card.right() - 16.0, ch_cy, 5.0, pal.accent, phase);
         }
         if tail_h > 0.0 {
             let tail_rect = Rect::new(card.x + 1.0, card.y + head_h + 1.0, card.w - 2.0, tail_h);
             scene.fill_rect(tail_rect, pal.well, 0.0);
             scene.line(card.x, card.y + head_h + 1.0, card.right(), card.y + head_h + 1.0, pal.line, 1.0);
-            for (idx, line) in data.bash_tail.iter().enumerate() {
+            let start = data.bash_tail.len().saturating_sub(5);
+            for (idx, line) in data.bash_tail[start..].iter().enumerate() {
                 let ly = card.y + head_h + 7.5 + (idx as f32) * 20.0;
                 let clipped = truncate_end(measurer, line, mono_tm.size, true, pw - 26.0);
                 scene.text(
@@ -560,78 +729,76 @@ fn render_member_peek_body(
         y += card.h + 10.0;
     }
 
-    // `± Patch +41 −9` section header + `Copy patch`
-    if !data.files.is_empty() {
-        let sec = Rect::new(px, y, pw, 32.0);
-        let scy = sec.y + 16.0;
-        scene.icon(IconId::Diff, Rect::new(px, scy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-        let mut sx = px + 24.0;
-        scene.text(
-            sx,
-            scy - ui_tm.line_height * 0.5,
-            "Patch",
-            pal.fg1,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            None,
-        );
-        sx += measurer.measure_weighted("Patch", ui_tm.size, false, FontWeight::Medium) + 8.0;
-        let add_s = format!("+{}", data.patch_added);
-        let del_s = format!("−{}", data.patch_removed);
-        scene.text(sx, scy - mono_tm.line_height * 0.5, &add_s, pal.green, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-        sx += measurer.measure_width(&add_s, mono_tm.size, true) + 8.5;
-        scene.text(sx, scy - mono_tm.line_height * 0.5, &del_s, pal.red, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-
-        let cp_w = 6.0 + 16.0 + 4.0 + measurer.measure_width("Copy patch", 12.0, false) + 6.0;
-        let cp_rect = Rect::new(sec.right() - cp_w, scy - 12.0, cp_w, 24.0);
-        scene.icon(IconId::Copy, Rect::new(cp_rect.x + 6.0, scy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-        scene.text(cp_rect.x + 26.0, scy - 8.5, "Copy patch", pal.fg2, 12.0, 18.0, false, FontWeight::Regular, false, None);
-        hit(scene, cp_rect, "team:copy_patch", &data.session_uid);
-
-        y += 32.0;
-        for f in &data.files {
-            let frow = Rect::new(px, y, pw, 28.0);
-            let fcy = frow.y + 14.0;
-            scene.text(
-                px,
-                fcy - meta_tm.line_height * 0.5,
-                f.status_char.to_string(),
-                pal.amber,
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-            scene.text(
-                px + 18.0,
-                fcy - mono_tm.line_height * 0.5,
-                &f.path,
-                pal.fg1,
-                mono_tm.size,
-                mono_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                Some(pw - 90.0),
-            );
-            let fa = format!("+{}", f.added);
-            let fd = format!("−{}", f.removed);
-            let dw = measurer.measure_width(&fd, meta_tm.size, true);
-            let aw = measurer.measure_width(&fa, meta_tm.size, true);
-            scene.text(frow.right() - dw, fcy - meta_tm.line_height * 0.5, &fd, pal.red, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-            scene.text(frow.right() - dw - 6.0 - aw, fcy - meta_tm.line_height * 0.5, &fa, pal.green, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-            y += 28.0;
-        }
+    let default_open = data.files.len() <= 3;
+    let mut diff_max_scroll_x = BTreeMap::new();
+    for f in &data.files {
+        let expanded = if default_open {
+            !diff_state.collapsed_diffs.is_some_and(|s| s.contains(&f.path))
+        } else {
+            diff_state.expanded_diffs.is_some_and(|s| s.contains(&f.path))
+        };
+        let full_expanded = diff_state.full_diffs.is_some_and(|s| s.contains(&f.path));
+        let scroll_x = diff_state
+            .diff_scroll_x
+            .and_then(|m| m.get(&f.path).copied())
+            .unwrap_or(0.0);
+        let opts = DiffCardRenderOpts {
+            is_stream: false,
+            expanded,
+            full_expanded,
+            narrow: false,
+            scroll_x,
+            hovered_hit_id: diff_state.hovered_hit_id,
+            focused_line: diff_state.focused_line,
+            flash_line: diff_state.flash_line,
+        };
+        let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, f, px, y, pw, &opts);
+        diff_max_scroll_x.insert(f.path.clone(), max_x);
+        y = next_y + 10.0;
+    }
+    let content_h = if y > start_y { (y - start_y) + 16.0 } else { 0.0 };
+    RightStageMetrics {
+        max_scroll_y: (content_h - body.h).max(0.0),
+        diff_max_scroll_x,
     }
 }
 
+/// Splits `path` into `(dir_with_slash, filename)`, middle-truncating `dir_with_slash` so the
+/// filename is never truncated unless it alone exceeds `max_w`.
+fn truncate_diff_path(
+    measurer: &dyn TextMeasurer,
+    path: &str,
+    size: f32,
+    max_w: f32,
+) -> (String, String) {
+    let Some(slash) = path.rfind('/') else {
+        return (String::new(), truncate_end(measurer, path, size, true, max_w));
+    };
+    let dir = &path[..=slash];
+    let name = &path[slash + 1..];
+    let name_w = measurer.measure_width(name, size, true);
+    if name_w >= max_w {
+        return (String::new(), truncate_end(measurer, name, size, true, max_w));
+    }
+    let dir_max = max_w - name_w;
+    if measurer.measure_width(dir, size, true) <= dir_max {
+        return (dir.to_owned(), name.to_owned());
+    }
+    let suffix = path[..slash].rfind('/').map_or(dir, |prev| &dir[prev..]);
+    let candidate = format!("…{suffix}");
+    if measurer.measure_width(&candidate, size, true) <= dir_max {
+        return (candidate, name.to_owned());
+    }
+    let ellipsis = "…/";
+    if measurer.measure_width(ellipsis, size, true) <= dir_max {
+        return (ellipsis.to_owned(), name.to_owned());
+    }
+    (String::new(), name.to_owned())
+}
+
+/// Unified Diff File Card shared by Changes drawer, Member Peek, and Work Stream (`C1` / `C2`).
 #[allow(clippy::too_many_arguments)]
-pub fn render_peek_diff_card(
+pub fn render_diff_file_card(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
@@ -639,121 +806,432 @@ pub fn render_peek_diff_card(
     x: f32,
     y: f32,
     w: f32,
-    is_changes_drawer: bool,
+    opts: &DiffCardRenderOpts<'_>,
 ) -> f32 {
-    let head_h = 34.0;
-    let body_h = if file.preview_lines.is_empty() {
+    render_diff_file_card_measured(scene, pal, measurer, file, x, y, w, opts).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_diff_file_card_measured(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    file: &ChangedFileSummary,
+    x: f32,
+    y: f32,
+    w: f32,
+    opts: &DiffCardRenderOpts<'_>,
+) -> (f32, f32) {
+    let head_h = if opts.is_stream { 36.0 } else { 34.0 };
+    let preview_limit = if !opts.expanded {
+        0
+    } else if opts.full_expanded {
+        usize::MAX
+    } else if opts.is_stream {
+        6
+    } else {
+        12
+    };
+    let shown_count = if file.binary {
+        0
+    } else {
+        file.preview_lines.len().min(preview_limit)
+    };
+    let visible_lines = &file.preview_lines[..shown_count];
+    let body_h = if visible_lines.is_empty() {
         0.0
     } else {
-        9.0 + (file.preview_lines.len() as f32) * 20.0
+        let rows_h: f32 = visible_lines
+            .iter()
+            .map(|l| if l.is_hunk_sep { 12.0 } else { 20.0 })
+            .sum();
+        8.0 + rows_h
     };
-    let more_lines = if is_changes_drawer
-        && !file.preview_lines.is_empty()
-        && file.added + file.removed > file.preview_lines.len()
-    {
-        3usize
+    let remaining_lines = if !file.binary && opts.expanded {
+        file.preview_lines.len().saturating_sub(shown_count)
     } else {
         0
     };
-    let foot_h = if more_lines > 0 { 26.0 } else { 0.0 };
-    let card = Rect::new(x, y, w, head_h + body_h + foot_h + 2.0);
+    let foot_h = if remaining_lines > 0 { 26.0 } else { 0.0 };
+    let card = Rect::new(x, y, w, head_h + body_h + foot_h);
     scene.fill_rect(card, pal.bg1, R_CARD);
-    scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
 
-    let cy = card.y + head_h * 0.5 + 1.0;
+    let cy = card.y + head_h * 0.5;
     let mono_tm = TypeRole::Mono.metrics();
-    scene.icon(IconId::Pencil, Rect::new(card.x + 12.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    let meta_tm = TypeRole::mono_meta();
+
+    // Left: 11px chevron, 12px mono status letter, 12px mono path (dir fg3 + name fg1)
+    let chev = if body_h > 0.0 {
+        IconId::ChevDown
+    } else {
+        IconId::ChevRight
+    };
+    scene.icon(chev, Rect::new(card.x + 10.0, cy - 5.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
+    let status_col = match file.status_char {
+        'A' | 'U' => pal.green,
+        'D' => pal.red,
+        _ => pal.fg2,
+    };
     scene.text(
-        card.x + 36.0,
+        card.x + 26.0,
         cy - mono_tm.line_height * 0.5,
-        &file.path,
+        file.status_char.to_string(),
+        status_col,
+        mono_tm.size,
+        mono_tm.line_height,
+        true,
+        FontWeight::Medium,
+        false,
+        None,
+    );
+
+    // Right stats & reserved 2x22 action slot
+    let slot_w = if opts.is_stream && opts.narrow { 22.0 } else { 46.0 };
+    let mut rx = card.right() - 8.0 - slot_w - 6.0;
+    if file.binary {
+        let bw = measurer.measure_width("binary", mono_tm.size, true);
+        scene.text(
+            rx - bw,
+            cy - mono_tm.line_height * 0.5,
+            "binary",
+            pal.fg3,
+            mono_tm.size,
+            mono_tm.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        rx -= bw + 8.0;
+    } else if file.truncated && file.preview_lines.is_empty() {
+        let lw = measurer.measure_width("large", mono_tm.size, true);
+        scene.text(
+            rx - lw,
+            cy - mono_tm.line_height * 0.5,
+            "large",
+            pal.fg3,
+            mono_tm.size,
+            mono_tm.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        rx -= lw + 8.0;
+    } else {
+        let add_s = format!("+{}", file.added);
+        let del_s = format!("−{}", file.removed);
+        if file.removed > 0 {
+            let dw = measurer.measure_width(&del_s, mono_tm.size, true);
+            scene.text(
+                rx - dw,
+                cy - mono_tm.line_height * 0.5,
+                &del_s,
+                pal.red,
+                mono_tm.size,
+                mono_tm.line_height,
+                true,
+                FontWeight::Regular,
+                false,
+                None,
+            );
+            rx -= dw + 5.0;
+        }
+        if file.added > 0 {
+            let aw = measurer.measure_width(&add_s, mono_tm.size, true);
+            scene.text(
+                rx - aw,
+                cy - mono_tm.line_height * 0.5,
+                &add_s,
+                pal.green,
+                mono_tm.size,
+                mono_tm.line_height,
+                true,
+                FontWeight::Regular,
+                false,
+                None,
+            );
+            rx -= aw + 8.0;
+        }
+    }
+
+    let path_x = card.x + 42.0;
+    let path_max_w = (rx - path_x).max(36.0);
+    let (dir_part, name_part) = truncate_diff_path(measurer, &file.path, mono_tm.size, path_max_w);
+    let mut tx = path_x;
+    if !dir_part.is_empty() {
+        scene.text(
+            tx,
+            cy - mono_tm.line_height * 0.5,
+            &dir_part,
+            pal.fg3,
+            mono_tm.size,
+            mono_tm.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        tx += measurer.measure_width(&dir_part, mono_tm.size, true);
+    }
+    scene.text(
+        tx,
+        cy - mono_tm.line_height * 0.5,
+        &name_part,
         pal.fg1,
         mono_tm.size,
         mono_tm.line_height,
         true,
         FontWeight::Regular,
         false,
-        Some((w - 150.0).max(40.0)),
+        Some((rx - tx).max(20.0)),
     );
-    let add_s = format!("+{}", file.added);
-    let del_s = format!("−{}", file.removed);
-    let dw = measurer.measure_width(&del_s, mono_tm.size, true);
-    let aw = measurer.measure_width(&add_s, mono_tm.size, true);
-    let mut rx = card.right() - 10.0;
-    let chev = if is_changes_drawer && !file.preview_lines.is_empty() {
-        IconId::ChevDown
+
+    // Header click target (pushed before action-slot buttons)
+    let head_r = Rect::new(card.x, card.y, card.w, head_h);
+    let head_action = if opts.is_stream {
+        "topbar:changes"
     } else {
-        IconId::ChevRight
+        "diff:toggle_file"
     };
-    scene.icon(chev, Rect::new(rx - 12.0, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
-    rx -= 26.0;
-    if is_changes_drawer {
-        let rev_r = Rect::new(rx - 22.0, cy - 11.0, 22.0, 22.0);
-        scene.icon(IconId::Undo, Rect::new(rev_r.x + 4.0, cy - 7.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
-        hit(scene, rev_r, "diff:revert_file", &file.path);
-        rx = rev_r.x - 8.0;
-    }
-    if file.removed > 0 {
-        scene.text(rx - dw, cy - mono_tm.line_height * 0.5, &del_s, pal.red, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-        rx -= dw + 5.0;
-    }
-    if file.added > 0 {
-        scene.text(rx - aw, cy - mono_tm.line_height * 0.5, &add_s, pal.green, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+    let head_id = format!("{head_action}:{}", file.path);
+    scene.mark_hit_styled(&head_id);
+    hit(scene, head_r, head_action, &file.path);
+
+    // Reserved 2x22 action slot: `@` mention + optional `Undo` revert (no revert if no pre-image)
+    let slot_rx = card.right() - 8.0;
+    let mention_id = format!("diff:mention_file:{}", file.path);
+    let revert_id = format!("diff:revert_file:{}", file.path);
+    let header_hovered = opts.hovered_hit_id.is_some_and(|id| {
+        id == head_id || id == mention_id || id == revert_id
+    }) || scene.motion(&head_id).hover > 0.0
+        || scene.motion(&mention_id).hover > 0.0
+        || scene.motion(&revert_id).hover > 0.0;
+
+    if !(opts.is_stream && opts.narrow) {
+        let revert_r = Rect::new(slot_rx - 22.0, cy - 11.0, 22.0, 22.0);
+        let mention_x = if file.has_revert {
+            revert_r.x - 2.0 - 22.0
+        } else {
+            slot_rx - 22.0
+        };
+        let mention_r = Rect::new(mention_x, cy - 11.0, 22.0, 22.0);
+        if header_hovered {
+            let mm = scene.motion(&mention_id);
+            if mm.hover > 0.0 {
+                scene.fill_rect(mention_r, pal.hover.faded(mm.hover), R_CHIP);
+            }
+            scene.icon(
+                IconId::At,
+                Rect::new(mention_r.x + 4.0, cy - 7.0, 14.0, 14.0),
+                pal.fg2,
+                ICON_STROKE,
+            );
+        }
+        scene.mark_hit_styled(&mention_id);
+        hit_with_tooltip(scene, mention_r, "diff:mention_file", &file.path, "Mention file", Some("@"));
+
+        if file.has_revert {
+            if header_hovered {
+                let rm = scene.motion(&revert_id);
+                if rm.hover > 0.0 {
+                    scene.fill_rect(revert_r, pal.hover.faded(rm.hover), R_CHIP);
+                }
+                scene.icon(
+                    IconId::Undo,
+                    Rect::new(revert_r.x + 4.0, cy - 7.0, 14.0, 14.0),
+                    pal.fg2,
+                    ICON_STROKE,
+                );
+            }
+            scene.mark_hit_styled(&revert_id);
+            hit_with_tooltip(scene, revert_r, "diff:revert_file", &file.path, "Revert file", Some("z"));
+        }
     }
 
+    let mut max_scroll_x = 0.0_f32;
     if body_h > 0.0 {
-        let code_rect = Rect::new(card.x + 1.0, card.y + head_h, card.w - 2.0, body_h - 1.0);
-        scene.fill_rect(code_rect, pal.well, 0.0);
+        let code_rect = Rect::new(card.x + 1.0, card.y + head_h, card.w - 2.0, body_h);
+        if foot_h == 0.0 {
+            let inner_r = (R_CARD - 1.0).max(0.0);
+            scene.fill_rect(Rect::new(code_rect.x, code_rect.y, code_rect.w, (code_rect.h - 1.0).max(0.0)), pal.well, inner_r);
+            scene.fill_rect(Rect::new(code_rect.x, code_rect.y, code_rect.w, inner_r.min(code_rect.h)), pal.well, 0.0);
+        } else {
+            scene.fill_rect(code_rect, pal.well, 0.0);
+        }
         scene.line(card.x, card.y + head_h, card.right(), card.y + head_h, pal.line, 1.0);
         let lang = lang_from_path(&file.path);
         scene.push_clip(code_rect);
-        for (idx, line) in file.preview_lines.iter().enumerate() {
-            let ly = card.y + head_h + 5.5 + (idx as f32) * 20.0;
-            let row_r = Rect::new(code_rect.x, ly, code_rect.w, 20.0);
+
+        let num_col_w = 40.0;
+        let sign_col_w = 14.0;
+        let code_x = card.x + 1.0 + num_col_w + sign_col_w;
+        let code_clip = Rect::new(
+            code_x,
+            code_rect.y,
+            (code_rect.right() - code_x).max(0.0),
+            code_rect.h,
+        );
+
+        let mut ly = card.y + head_h + 4.0;
+        for (idx, line) in visible_lines.iter().enumerate() {
+            if line.is_hunk_sep {
+                let sep_w = measurer.measure_width("⋯", meta_tm.size, true);
+                scene.text(
+                    code_rect.x + (code_rect.w - sep_w) * 0.5,
+                    ly - 2.0,
+                    "⋯",
+                    pal.fg3,
+                    meta_tm.size,
+                    16.0,
+                    true,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
+                ly += 12.0;
+                continue;
+            }
+            let row_h = if foot_h == 0.0 && idx + 1 == visible_lines.len() {
+                19.0
+            } else {
+                20.0
+            };
+            let row_r = Rect::new(code_rect.x, ly, code_rect.w, row_h);
+            let line_hit_id = format!("diff:line:{}:{idx}", file.path);
+            let is_hovered = !opts.is_stream
+                && (opts.hovered_hit_id == Some(line_hit_id.as_str())
+                    || scene.motion(&line_hit_id).hover > 0.0);
+            let is_focused = !opts.is_stream && opts.focused_line == Some((file.path.as_str(), idx));
+            let is_flashing = !opts.is_stream
+                && line
+                    .line_no
+                    .is_some_and(|no| opts.flash_line == Some((file.path.as_str(), no)));
+
             if line.sign == '+' {
                 scene.fill_rect(row_r, pal.add_bg, 0.0);
             } else if line.sign == '-' {
                 scene.fill_rect(row_r, pal.del_bg, 0.0);
             }
-            if let Some(no) = line.line_no {
+            if is_hovered || is_focused {
+                scene.fill_rect(row_r, pal.hover, 0.0);
+            }
+
+            if (is_hovered || is_focused || is_flashing) && line.line_no.is_some() {
+                let at_col = if is_flashing { pal.accent } else { pal.fg2 };
+                scene.icon(
+                    IconId::At,
+                    Rect::new(card.x + num_col_w - 16.0, ly + 4.0, 12.0, 12.0),
+                    at_col,
+                    ICON_STROKE,
+                );
+            } else if let Some(no) = line.line_no {
                 let ns = format!("{no}");
-                let nw = measurer.measure_width(&ns, mono_tm.size, true);
-                scene.text(card.x + 32.0 - nw, ly, &ns, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+                let nw = measurer.measure_width(&ns, meta_tm.size, true);
+                scene.text(
+                    card.x + num_col_w - 4.0 - nw,
+                    ly + 2.0,
+                    &ns,
+                    pal.fg3,
+                    meta_tm.size,
+                    meta_tm.line_height,
+                    true,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
             }
             if line.sign != ' ' {
                 let sc = if line.sign == '+' { pal.green } else { pal.red };
-                scene.text(card.x + 37.0, ly, line.sign.to_string(), sc, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+                scene.text(
+                    card.x + 1.0 + num_col_w + 3.0,
+                    ly,
+                    line.sign.to_string(),
+                    sc,
+                    mono_tm.size,
+                    mono_tm.line_height,
+                    true,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
             }
-            let mut tx = card.x + 50.0;
+            scene.push_clip(code_clip);
+            let mut tx = code_x - opts.scroll_x;
             for span in highlight_line(lang, &line.text) {
                 let seg = line.text.get(span.start..span.end).unwrap_or("");
                 if !seg.is_empty() {
-                    scene.text(tx, ly, seg, syntax_color(span.kind, pal), mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+                    scene.text(
+                        tx,
+                        ly,
+                        seg,
+                        syntax_color(span.kind, pal),
+                        mono_tm.size,
+                        mono_tm.line_height,
+                        true,
+                        FontWeight::Regular,
+                        false,
+                        None,
+                    );
                     tx += measurer.measure_width(seg, mono_tm.size, true);
                 }
             }
+            let line_w = tx - (code_x - opts.scroll_x);
+            max_scroll_x = max_scroll_x.max((line_w + 16.0 - code_clip.w).max(0.0));
+            scene.pop_clip();
+
+            if !opts.is_stream
+                && let Some(no) = line.line_no
+            {
+                scene.mark_hit_styled(&line_hit_id);
+                scene.push_hit(HitRegion {
+                    id: line_hit_id,
+                    rect: row_r,
+                    cursor: CursorKind::Pointer,
+                    action: "diff:mention_line".to_owned(),
+                    payload: format!("{}:{no}", file.path),
+                });
+            }
+            ly += 20.0;
         }
-        if is_changes_drawer {
-            scene.gradient_fill(
-                Rect::new(code_rect.right() - 28.0, code_rect.y, 28.0, code_rect.h),
-                pal.well.faded(0.0),
-                pal.well,
-            );
-        }
+        scene.gradient_fill(
+            Rect::new(code_rect.right() - 28.0, code_rect.y, 28.0, code_rect.h),
+            pal.well.faded(0.0),
+            pal.well,
+        );
         scene.pop_clip();
     }
 
     if foot_h > 0.0 {
         let fy = card.y + head_h + body_h;
-        let foot_r = Rect::new(card.x + 1.0, fy, card.w - 2.0, foot_h - 0.5);
-        scene.fill_rect(foot_r, pal.well, 0.0);
-        scene.icon(IconId::ChevDown, Rect::new(card.x + 44.0, fy + 7.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
-        let ml = format!("{more_lines} more lines");
-        scene.text(card.x + 64.0, fy + 5.5, &ml, pal.fg3, 12.0, 18.0, false, FontWeight::Regular, false, None);
+        let foot_r = Rect::new(card.x + 1.0, fy, card.w - 2.0, foot_h - 1.0);
+        let inner_r = (R_CARD - 1.0).max(0.0);
+        scene.fill_rect(foot_r, pal.well, inner_r);
+        scene.fill_rect(Rect::new(foot_r.x, foot_r.y, foot_r.w, inner_r.min(foot_r.h)), pal.well, 0.0);
+        scene.icon(
+            IconId::ChevDown,
+            Rect::new(card.x + 44.0, fy + 7.0, 12.0, 12.0),
+            pal.fg3,
+            ICON_STROKE,
+        );
+        let ml = format!("+{remaining_lines} lines");
+        scene.text(
+            card.x + 62.0,
+            fy + 4.0,
+            &ml,
+            pal.fg3,
+            12.0,
+            18.0,
+            true,
+            FontWeight::Regular,
+            false,
+            None,
+        );
         hit(scene, foot_r, "diff:expand", &file.path);
     }
 
-    card.bottom()
+    scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
+    (card.bottom(), max_scroll_x)
 }
 
 const TABS: [(&str, &str); 4] = [("details", "Details"), ("trail", "Trail"), ("changes", "Changes"), ("team", "Team")];
@@ -769,26 +1247,64 @@ fn render_tabs(
     right: f32,
     changes: usize,
     members: usize,
+    has_team: bool,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::mono_meta();
     let cy = head.y + head.h * 0.5 - 0.5;
     let active = mode.tab();
+    let tabs: Vec<(&str, &str)> = TABS
+        .iter()
+        .copied()
+        .filter(|(id, _)| *id != "team" || has_team)
+        .collect();
+    let avail = (right - (left - 8.0)).max(0.0);
+
+    let total_width = |show_counts: bool, pad: f32| -> f32 {
+        tabs.iter()
+            .enumerate()
+            .map(|(i, (id, label))| {
+                let on = active == Some(*id);
+                let weight = if on { FontWeight::Medium } else { FontWeight::Regular };
+                let lw = measurer.measure_weighted(label, ui_tm.size, false, weight);
+                let cw = if show_counts {
+                    match *id {
+                        "changes" if changes > 0 => 5.0 + measurer.measure_width(&changes.to_string(), meta_tm.size, true),
+                        "team" if members > 0 => 5.0 + measurer.measure_width(&members.to_string(), meta_tm.size, true),
+                        _ => 0.0,
+                    }
+                } else {
+                    0.0
+                };
+                lw + cw + pad * 2.0 + if i + 1 < tabs.len() { 2.0 } else { 0.0 }
+            })
+            .sum()
+    };
+
+    let (show_counts, pad) = if total_width(true, 10.0) <= avail {
+        (true, 10.0)
+    } else if total_width(false, 10.0) <= avail {
+        (false, 10.0)
+    } else {
+        (false, 6.0)
+    };
+
     let mut x = left - 8.0;
-    for (id, label) in TABS {
-        let count = match id {
-            "changes" if changes > 0 => Some(changes.to_string()),
-            "team" if members > 0 => Some(members.to_string()),
-            _ => None,
+    for (id, label) in tabs {
+        let count = if show_counts {
+            match id {
+                "changes" if changes > 0 => Some(changes.to_string()),
+                "team" if members > 0 => Some(members.to_string()),
+                _ => None,
+            }
+        } else {
+            None
         };
         let on = active == Some(id);
         let weight = if on { FontWeight::Medium } else { FontWeight::Regular };
         let lw = measurer.measure_weighted(label, ui_tm.size, false, weight);
         let cw = count.as_ref().map_or(0.0, |c| 5.0 + measurer.measure_width(c, meta_tm.size, true));
-        let tab = Rect::new(x, cy - 13.0, lw + cw + 20.0, 26.0);
-        if tab.right() > right {
-            break;
-        }
+        let tab = Rect::new(x, cy - 13.0, lw + cw + pad * 2.0, 26.0);
         let hit_id = format!("inspector:tab:{id}");
         let motion = scene.motion(&hit_id);
         if on {
@@ -797,9 +1313,9 @@ fn render_tabs(
             scene.fill_rect(tab, pal.hover.faded(motion.hover), R_CHIP);
         }
         scene.mark_hit_styled(&hit_id);
-        scene.text(tab.x + 10.0, cy - ui_tm.line_height * 0.5, label, if on { pal.fg1 } else { pal.fg2 }, ui_tm.size, ui_tm.line_height, false, weight, false, None);
+        scene.text(tab.x + pad, cy - ui_tm.line_height * 0.5, label, if on { pal.fg1 } else { pal.fg2 }, ui_tm.size, ui_tm.line_height, false, weight, false, None);
         if let Some(c) = &count {
-            scene.text(tab.x + 10.0 + lw + 5.0, cy - meta_tm.line_height * 0.5, c.as_str(), pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            scene.text(tab.x + pad + lw + 5.0, cy - meta_tm.line_height * 0.5, c.as_str(), pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         }
         hit(scene, tab, "inspector:tab", id);
         x = tab.right() + 2.0;
@@ -985,4 +1501,163 @@ fn render_details_body(
             break;
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyTargetKind {
+    Worktree { session_uid: String },
+    TeamMember { team_id: i64, session_uid: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplyPreflightDialog {
+    pub target: ApplyTargetKind,
+    pub target_label: String,
+    pub result: vf_harness_proto::workspace::ApplyPatchResult,
+    pub applying: bool,
+    pub opened_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveWorktreeDialog {
+    pub session_uid: String,
+    pub expected_meta_rev: u64,
+    pub files: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_apply_preflight_dialog(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    dlg: &ApplyPreflightDialog,
+    scrim: vf_gpui::theme::Color,
+    now_ms: u64,
+    vw: f32,
+    vh: f32,
+) {
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), scrim, 0.0);
+    block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
+
+    let ui_tm = TypeRole::Ui.metrics();
+    let mono_tm = TypeRole::Mono.metrics();
+    let meta_tm = TypeRole::mono_meta();
+    let w = 560.0_f32.min((vw - 32.0).max(280.0));
+    let shown_files = dlg.result.files.len().min(8);
+    let extra_files = dlg.result.files.len().saturating_sub(8);
+    let has_err = !dlg.result.conflicts.is_empty() || !dlg.result.message.is_empty();
+    let h = 112.0
+        + (shown_files as f32) * 24.0
+        + if extra_files > 0 { 22.0 } else { 0.0 }
+        + if has_err { 28.0 } else { 0.0 };
+    let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
+    scene.shadow(r, 12.0, 12.0, 32.0, pal.shadow_float);
+    scene.fill_rect(r, pal.raised, 12.0);
+    scene.stroke_rect(r, pal.line2, 1.0, 12.0, false);
+
+    let mut y = r.y + 18.0;
+    let title = if dlg.target_label.is_empty() {
+        "Apply changes".to_owned()
+    } else {
+        format!("Apply to {}", dlg.target_label)
+    };
+    scene.text(r.x + 20.0, y, &title, pal.fg1, 15.0, 22.0, false, FontWeight::Semibold, false, Some(w - 40.0));
+    y += 30.0;
+
+    for f in dlg.result.files.iter().take(8) {
+        let is_conflict = dlg.result.conflicts.contains(f);
+        let col = if is_conflict { pal.red } else { pal.fg1 };
+        let clipped = truncate_end(measurer, f, mono_tm.size, true, w - 48.0);
+        scene.text(r.x + 20.0, y, clipped, col, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        y += 24.0;
+    }
+    if extra_files > 0 {
+        let more = format!("+{extra_files} more");
+        scene.text(r.x + 20.0, y, &more, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        y += 22.0;
+    }
+
+    if has_err {
+        let msg = if !dlg.result.message.is_empty() {
+            dlg.result.message.clone()
+        } else {
+            format!("Conflicts in {} files", dlg.result.conflicts.len())
+        };
+        let clipped = truncate_end(measurer, &msg, ui_tm.size, false, w - 40.0);
+        scene.text(r.x + 20.0, y, clipped, pal.red, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+    }
+
+    let by = r.bottom() - 44.0;
+    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
+    let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
+    let can_apply = !has_err && !dlg.applying && armed;
+    let kbd_w = measurer.measure_width("⌘↵", meta_tm.size, true) + 8.0;
+    let apply_lbl_w = measurer.measure_weighted("Apply", ui_tm.size, false, FontWeight::Medium);
+    let apply_w = 14.0 + apply_lbl_w + 8.0 + kbd_w + 10.0;
+    let apply_r = Rect::new(r.right() - 20.0 - apply_w, by, apply_w, 28.0);
+    scene.fill_rect(apply_r, if can_apply { pal.accent_bg } else { pal.accent_bg.faded(0.55) }, R_CHIP);
+    scene.text(apply_r.x + 14.0, by + 5.0, "Apply", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+    let kr = Rect::new(apply_r.x + 14.0 + apply_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
+    scene.stroke_rect(kr, white.faded(0.32), 1.0, 4.0, false);
+    scene.text(kr.x + 4.0, by + 6.0, "⌘↵", white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    if can_apply {
+        hit(scene, apply_r, "worktree:apply_confirm", "");
+    }
+
+    let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
+    let cancel_r = Rect::new(apply_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
+    scene.stroke_rect(cancel_r, pal.line2, 1.0, R_CHIP, false);
+    scene.text(cancel_r.x + 14.0, by + 5.0, "Cancel", pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+    hit(scene, cancel_r, "worktree:apply_cancel", "");
+    scene.set_layer(vf_gpui::scene::LayerId::Content);
+}
+
+pub fn render_archive_worktree_dialog(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    dlg: &ArchiveWorktreeDialog,
+    scrim: vf_gpui::theme::Color,
+    vw: f32,
+    vh: f32,
+) {
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), scrim, 0.0);
+    block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
+
+    let ui_tm = TypeRole::Ui.metrics();
+    let mono_tm = TypeRole::Mono.metrics();
+    let w = 480.0_f32.min((vw - 32.0).max(280.0));
+    let shown = dlg.files.len().min(6);
+    let h = 108.0 + (shown as f32) * 22.0;
+    let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
+    scene.shadow(r, 12.0, 12.0, 32.0, pal.shadow_float);
+    scene.fill_rect(r, pal.raised, 12.0);
+    scene.stroke_rect(r, pal.line2, 1.0, 12.0, false);
+
+    let mut y = r.y + 18.0;
+    scene.text(r.x + 20.0, y, "Unapplied worktree changes", pal.fg1, 15.0, 22.0, false, FontWeight::Semibold, false, None);
+    y += 30.0;
+    for f in dlg.files.iter().take(6) {
+        let clipped = truncate_end(measurer, f, mono_tm.size, true, w - 40.0);
+        scene.text(r.x + 20.0, y, clipped, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        y += 22.0;
+    }
+
+    let by = r.bottom() - 44.0;
+    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
+    let cancel_w = 16.0 + measurer.measure_weighted("Cancel", ui_tm.size, false, FontWeight::Medium) + 16.0;
+    let cancel_r = Rect::new(r.right() - 20.0 - cancel_w, by, cancel_w, 28.0);
+    scene.fill_rect(cancel_r, pal.accent_bg, R_CHIP);
+    scene.text(cancel_r.x + 16.0, by + 5.0, "Cancel", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+    hit(scene, cancel_r, "worktree:archive_cancel", "");
+
+    let disc_lbl = "Discard and archive";
+    let disc_w = 14.0 + measurer.measure_width(disc_lbl, ui_tm.size, false) + 14.0;
+    let disc_r = Rect::new(cancel_r.x - 8.0 - disc_w, by, disc_w, 28.0);
+    scene.stroke_rect(disc_r, pal.red, 1.0, R_CHIP, false);
+    scene.text(disc_r.x + 14.0, by + 5.0, disc_lbl, pal.red, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+    hit(scene, disc_r, "worktree:archive_discard", "");
+    scene.set_layer(vf_gpui::scene::LayerId::Content);
 }

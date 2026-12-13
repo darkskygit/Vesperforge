@@ -755,6 +755,14 @@ async function main() {
     await delay(300);
     check((await hits()).some(h => h.action === "diff:revert_file"), "the change pill opens the Changes drawer");
     await shot("edits-changes");
+    const lineHit = (await hits()).find(h => h.action === "diff:mention_line");
+    if (lineHit) {
+      await click("diff:mention_line", lineHit.payload);
+      await delay(150);
+      const val = await evaluate('document.getElementById("vf-composer")?.value || ""');
+      check(val.includes("@") && val.includes(":L"), `clicking a diff line inserts mention into Deck (${val})`);
+      await evaluate('const c = document.getElementById("vf-composer"); if (c) { c.value = ""; c.dispatchEvent(new Event("input", { bubbles: true })); }');
+    }
     await click("topbar:details");
     await delay(300);
     check(!(await hits()).some(h => h.action === "diff:revert_file"), "the inspector button closes the Changes drawer");
@@ -838,7 +846,7 @@ async function main() {
 
     // Right drawer tabs.
     await click("topbar:details");
-    for (const tab of ["details", "trail", "changes", "team"]) {
+    for (const tab of ["details", "trail", "changes"]) {
       await click("inspector:tab", tab);
       await delay(250);
       const t = (await texts()).join(" | ");

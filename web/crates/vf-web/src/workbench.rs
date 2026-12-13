@@ -90,8 +90,11 @@ pub fn render_workbench_frame(
         0.0
     };
 
-    let security_dialog_open =
-        app.dialogs.is_open() || app.approval_dialog_open || app.rollback.is_some();
+    let security_dialog_open = app.dialogs.is_open()
+        || app.approval_dialog_open
+        || app.rollback.is_some()
+        || app.apply_dialog.is_some()
+        || app.archive_worktree_dialog.is_some();
     let palette_open = {
         #[cfg(feature = "visual-fixture")]
         {
@@ -325,7 +328,31 @@ pub fn render_workbench_frame(
             .map(|t| crate::bridge::build_bento_agents(t, peeked))
             .unwrap_or_default();
         let slide_dx = (1.0 - drawer_t) * drawer_target_w;
-        render_right_stage(
+        let flash_line = app.mention_flash.as_ref().and_then(|(p, line, started)| {
+            (app.now_ms.saturating_sub(*started) < 120).then_some((p.as_str(), *line))
+        });
+        let focused_line = app
+            .focused_diff_line
+            .as_ref()
+            .map(|(p, idx)| (p.as_str(), *idx));
+        let worktree_active = app
+            .state
+            .worktree_info
+            .as_ref()
+            .is_some_and(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree);
+        let diff_state = crate::inspector::InspectorDiffViewState {
+            expanded_diffs: Some(&app.expanded_diffs),
+            collapsed_diffs: Some(&app.collapsed_diffs),
+            full_diffs: Some(&app.full_diffs),
+            diff_scroll_x: Some(&app.diff_scroll_x),
+            hovered_hit_id: app.hovered_hit_id.as_deref(),
+            focused_line,
+            flash_line,
+            worktree_active,
+            has_team,
+            scroll_y: app.diff_scroll_y,
+        };
+        let right_metrics = render_right_stage(
             &mut scene,
             &pal,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
@@ -338,7 +365,11 @@ pub fn render_workbench_frame(
             &details,
             app.now_ms,
             app.inspector_maximized,
+            &diff_state,
         );
+        app.right_stage_metrics = right_metrics;
+    } else {
+        app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
     }
 
     // Main Stage area (animates width smoothly in lockstep with Changes drawer on open & close!)
@@ -402,7 +433,7 @@ pub fn render_workbench_frame(
             attachments_h,
             narrow,
         );
-        let vm = build_deck_vm(app, PulseState::Idle, draft_text.clone(), composer_blocked, false);
+        let vm = build_deck_vm(app, PulseState::Idle, draft_text.clone(), composer_blocked, false, true);
         let pulse_h = render_command_deck(
             &mut scene,
             &pal,
@@ -499,7 +530,7 @@ pub fn render_workbench_frame(
         };
 
         let bottom_pad = (stage.bottom() - deck_rect.y) + 28.0;
-        let effective_scroll_y = if demo_active && narrow && app.transcript_scroll.scroll_y == 0.0 {
+        let effective_scroll_y = if demo_active && narrow && bento.is_empty() && app.transcript_scroll.scroll_y == 0.0 {
             146.5
         } else {
             app.transcript_scroll.scroll_y
@@ -510,6 +541,7 @@ pub fn render_workbench_frame(
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             stage,
             effective_scroll_y,
+            app.bento_scroll_x,
             &bento,
             &turns,
             app.hovered_turn,
@@ -535,7 +567,7 @@ pub fn render_workbench_frame(
             }
         }
 
-        let vm = build_deck_vm(app, draw_pulse, draft_text.clone(), composer_blocked, has_team);
+        let vm = build_deck_vm(app, draw_pulse, draft_text.clone(), composer_blocked, has_team, false);
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
         let pulse_h = render_command_deck(
             &mut scene,
@@ -711,8 +743,29 @@ pub fn render_workbench_frame(
         );
     }
 
-    // Security / Rollback / Team dialogs
-    if let Some(dialog) = app.rollback.as_mut() {
+    // Security / Rollback / Worktree / Team dialogs
+    if let Some(dlg) = app.apply_dialog.as_ref() {
+        crate::inspector::render_apply_preflight_dialog(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            dlg,
+            app.theme.scrim(app.mode),
+            app.now_ms,
+            vw,
+            vh,
+        );
+    } else if let Some(dlg) = app.archive_worktree_dialog.as_ref() {
+        crate::inspector::render_archive_worktree_dialog(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            dlg,
+            app.theme.scrim(app.mode),
+            vw,
+            vh,
+        );
+    } else if let Some(dialog) = app.rollback.as_mut() {
         let total = 1 + app.dialogs.total_count();
         render_rollback(
             dialog,
@@ -882,6 +935,7 @@ fn build_deck_vm(
     input_text: String,
     disabled: bool,
     is_team: bool,
+    is_launchpad: bool,
 ) -> DeckViewModel {
     let running = !matches!(pulse, PulseState::Idle)
         || app
@@ -1000,12 +1054,28 @@ fn build_deck_vm(
         handoff_fraction: handoff_frac,
         context_popover_open: app.composer.usage_popover_open,
         context_window: app.state.context.as_ref().and_then(|c| c.window),
-        menu: build_deck_menu(app, is_team),
+        menu: build_deck_menu(app, is_team, is_launchpad),
         disabled,
+        is_launchpad,
+        workspace_git: {
+            #[cfg(feature = "visual-fixture")]
+            let demo_git = app.demo.active && app.demo.workspace_git;
+            #[cfg(not(feature = "visual-fixture"))]
+            let demo_git = false;
+            demo_git || app.state.workspace_diff.as_ref().is_some_and(|d| d.git)
+        },
+        workspace_worktree: {
+            #[cfg(feature = "visual-fixture")]
+            let demo_wt = app.demo.active && app.demo.workspace_worktree;
+            #[cfg(not(feature = "visual-fixture"))]
+            let demo_wt = false;
+            demo_wt || app.launchpad_worktree
+        },
+        border_pulse: app.deck_border_pulse(),
     }
 }
 
-fn build_deck_menu(app: &VfWebApp, is_team: bool) -> Option<crate::deck::DeckMenu> {
+fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool) -> Option<crate::deck::DeckMenu> {
     use crate::deck::{DeckMenu, DeckMenuItem, DeckMenuKind};
     let item = |label: &str, detail: Option<String>, checked: bool, action: Option<(&str, &str)>| DeckMenuItem {
         label: label.to_owned(),
@@ -1042,6 +1112,16 @@ fn build_deck_menu(app: &VfWebApp, is_team: bool) -> Option<crate::deck::DeckMen
             }
         }
         return Some(DeckMenu { kind: DeckMenuKind::Model, items });
+    }
+    if is_launchpad && app.workspace_menu_open && !is_team {
+        let wt = app.launchpad_worktree;
+        return Some(DeckMenu {
+            kind: DeckMenuKind::Workspace,
+            items: vec![
+                item("In place", None, !wt, Some(("launchpad:set_workspace", "in_place"))),
+                item("Worktree", None, wt, Some(("launchpad:set_workspace", "worktree"))),
+            ],
+        });
     }
     if app.permission_menu_open {
         let perms = app.state.permissions.as_ref();
@@ -1176,6 +1256,10 @@ fn render_deck_states_showcase(
             context_window: None,
             menu: None,
             disabled: true,
+            is_launchpad: false,
+            workspace_git: false,
+            workspace_worktree: false,
+            border_pulse: 0.0,
         };
         let _ = render_command_deck(scene, pal, measurer, stage, deck_rect, 0.0, &vm, false, now_ms, narrow);
         y += deck_h + 9.0;

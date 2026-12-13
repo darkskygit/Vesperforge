@@ -8,7 +8,7 @@ use crate::tokens::{
     NARROW_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole,
     truncate_end,
 };
-use crate::ui::{block_hits, hit};
+use crate::ui::{block_hits, hit, hit_with_tooltip};
 
 /// Summary of uncommitted/branch changes shown in the topbar Changes chip.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -245,7 +245,7 @@ pub fn render_topbar(
         0.0
     };
 
-    // 4. Breadcrumb `workspace / title ▾`
+    // 4. Breadcrumb `workspace / [branch] / title ▾`
     let max_crumb_w = (rx - lx - branch_chip_w - 12.0).max(80.0);
     let ws_text = if narrow { "" } else { workspace_name };
     let ws_w = if ws_text.is_empty() {
@@ -253,11 +253,24 @@ pub fn render_topbar(
     } else {
         measurer.measure_width(ws_text, ui_tm.size, false) + 16.0
     };
+    let wt_label = if narrow {
+        None
+    } else {
+        state
+            .worktree_info
+            .as_ref()
+            .filter(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree)
+            .and_then(|w| w.source_label.as_deref())
+            .filter(|s| !s.is_empty())
+    };
+    let wt_w = wt_label.map_or(0.0, |lbl| {
+        14.0 + measurer.measure_width(lbl, meta_tm.size, true) + 16.0
+    });
     let chev_w = if is_empty { 0.0 } else { 16.0 };
-    let title_max_w = (max_crumb_w - ws_w - chev_w - 12.0).max(40.0);
+    let title_max_w = (max_crumb_w - ws_w - wt_w - chev_w - 12.0).max(40.0);
     let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
     let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
-    let crumb_w = (6.0 + ws_w + title_w + chev_w + 6.0).min(max_crumb_w);
+    let crumb_w = (6.0 + ws_w + wt_w + title_w + chev_w + 6.0).min(max_crumb_w);
     let crumb_rect = Rect::new(lx, cy - 14.0, crumb_w, 28.0);
     let crumb_motion = scene.motion("topbar:crumb");
     if crumb_motion.hover > 0.0 {
@@ -280,6 +293,51 @@ pub fn render_topbar(
             None,
         );
         cx += measurer.measure_width(ws_text, ui_tm.size, false) + 6.0;
+        scene.text(
+            cx,
+            cy - ui_tm.line_height * 0.5,
+            "/",
+            pal.fg3,
+            ui_tm.size,
+            ui_tm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        cx += 10.0;
+    }
+    if let Some(wt) = wt_label {
+        let wt_start = cx;
+        scene.icon(
+            IconId::Fork,
+            Rect::new(cx, cy - 6.0, 12.0, 12.0),
+            pal.fg3,
+            ICON_STROKE,
+        );
+        cx += 14.0;
+        let wt_text_w = measurer.measure_width(wt, meta_tm.size, true);
+        scene.text(
+            cx,
+            cy - meta_tm.line_height * 0.5,
+            wt,
+            pal.fg3,
+            meta_tm.size,
+            meta_tm.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        hit_with_tooltip(
+            scene,
+            Rect::new(wt_start - 2.0, cy - 11.0, 14.0 + wt_text_w + 4.0, 22.0),
+            "topbar:worktree_info",
+            "",
+            format!("Worktree from {wt}"),
+            None,
+        );
+        cx += wt_text_w + 6.0;
         scene.text(
             cx,
             cy - ui_tm.line_height * 0.5,

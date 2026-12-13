@@ -714,6 +714,8 @@ pub struct SessionSummary {
     pub updated_ms: i64,
     #[serde(default)]
     pub team: Option<TeamListing>,
+    #[serde(default)]
+    pub isolation: Option<vf_harness_proto::workspace::IsolationKind>,
 }
 
 /// One page of the session list, newest first.
@@ -994,6 +996,35 @@ pub enum ClientIntent {
         branch_id: String,
         head_node_id: Option<i64>,
         handoff: bool,
+    },
+    NewWorktreeSession {
+        cwd: String,
+    },
+    FetchSessionDiff {
+        session_uid: String,
+    },
+    FetchWorktreeInfo {
+        session_uid: String,
+    },
+    LoadMemberPeek {
+        session_uid: String,
+    },
+    ApplyWorktree {
+        session_uid: String,
+        dry_run: bool,
+    },
+    ApplyTeamMemberPatch {
+        team_id: i64,
+        session_uid: String,
+        dry_run: bool,
+    },
+    CheckArchiveWorktree {
+        session_uid: String,
+        expected_meta_rev: u64,
+    },
+    RemoveWorktreeAndArchive {
+        session_uid: String,
+        expected_meta_rev: u64,
     },
 }
 
@@ -1364,6 +1395,14 @@ impl ClientIntent {
             | Self::CheckoutBranch { .. }
             | Self::LoadSessions
             | Self::NewSession { .. }
+            | Self::NewWorktreeSession { .. }
+            | Self::FetchSessionDiff { .. }
+            | Self::FetchWorktreeInfo { .. }
+            | Self::LoadMemberPeek { .. }
+            | Self::ApplyWorktree { .. }
+            | Self::ApplyTeamMemberPatch { .. }
+            | Self::CheckArchiveWorktree { .. }
+            | Self::RemoveWorktreeAndArchive { .. }
             | Self::EditSessionTitle { .. }
             | Self::UpdateSession { .. }
             | Self::ForkBranch { .. }
@@ -1485,6 +1524,8 @@ pub struct ClientState {
     /// Why the last run of a branch failed, as `branch -> (run_id, message)`. The failure card
     /// at the end of the work stream reads it. A new run on the branch clears it.
     pub run_failures: BTreeMap<String, (i64, String)>,
+    pub workspace_diff: Option<vf_harness_proto::workspace::GitDiffView>,
+    pub worktree_info: Option<vf_harness_proto::workspace::WorktreeInfo>,
     op_prefix: String,
     next_op_counter: u64,
     next_branch_counter: u64,
@@ -1582,6 +1623,8 @@ impl ClientState {
             clock_offset_ms: 0,
             terminal_runs: BTreeSet::new(),
             run_failures: BTreeMap::new(),
+            workspace_diff: None,
+            worktree_info: None,
             op_prefix: default_op_prefix(),
             next_op_counter: 1,
             next_branch_counter: 1,

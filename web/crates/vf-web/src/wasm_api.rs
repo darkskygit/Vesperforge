@@ -198,6 +198,115 @@ impl WasmClient {
             .set_team_member_patch(team_id as i64, session_uid, ok, body);
     }
 
+    pub fn set_session_diff_json(&mut self, session_uid: &str, raw: &str) -> Result<(), JsValue> {
+        let diff: vf_harness_proto::workspace::GitDiffView = serde_json::from_str(raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid diff: {err}")))?;
+        self.app.set_session_diff(session_uid, diff);
+        Ok(())
+    }
+
+    pub fn set_worktree_info_json(
+        &mut self,
+        session_uid: &str,
+        raw: Option<String>,
+    ) -> Result<(), JsValue> {
+        let info = match raw {
+            Some(text) if !text.trim().is_empty() => Some(
+                serde_json::from_str::<vf_harness_proto::workspace::WorktreeInfo>(&text)
+                    .map_err(|err| JsValue::from_str(&format!("invalid worktree info: {err}")))?,
+            ),
+            _ => None,
+        };
+        self.app.set_worktree_info(session_uid, info);
+        Ok(())
+    }
+
+    pub fn handle_apply_patch_result_json(
+        &mut self,
+        target_kind: &str,
+        target_id: &str,
+        ok: bool,
+        dry_run: bool,
+        raw: &str,
+    ) -> Result<String, JsValue> {
+        let res: vf_harness_proto::workspace::ApplyPatchResult =
+            serde_json::from_str(raw).unwrap_or_else(|_| {
+                let message = serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("message").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        let t = raw.trim();
+                        if t.is_empty() {
+                            "Apply failed.".to_owned()
+                        } else {
+                            t.to_owned()
+                        }
+                    });
+                vf_harness_proto::workspace::ApplyPatchResult {
+                    applied: false,
+                    dry_run,
+                    files: Vec::new(),
+                    conflicts: Vec::new(),
+                    message,
+                }
+            });
+        let mut intents = Vec::new();
+        self.app
+            .handle_apply_patch_result(target_kind, target_id, ok, res, &mut intents);
+        serde_json::to_string(&self.project_intents(&intents)?)
+            .map_err(|err| JsValue::from_str(&format!("serialize intents: {err}")))
+    }
+
+    pub fn active_peek_session_uid(&self) -> Option<String> {
+        match &self.app.right_stage {
+            crate::inspector::RightStageMode::MemberPeek { session_uid } => {
+                Some(session_uid.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn handle_archive_check_error(&mut self, session_uid: &str, message: &str) {
+        self.app.handle_archive_check_error(session_uid, message);
+    }
+
+    pub fn set_member_peek_json(
+        &mut self,
+        session_uid: &str,
+        branch_raw: Option<String>,
+        diff_raw: Option<String>,
+    ) -> Result<(), JsValue> {
+        let snap = match branch_raw {
+            Some(raw) if !raw.trim().is_empty() => {
+                serde_json::from_str::<PathSnapshot>(&raw).ok()
+            }
+            _ => None,
+        };
+        let diff = match diff_raw {
+            Some(raw) if !raw.trim().is_empty() => {
+                serde_json::from_str::<vf_harness_proto::workspace::GitDiffView>(&raw).ok()
+            }
+            _ => None,
+        };
+        self.app.set_member_peek_data(session_uid, snap, diff);
+        Ok(())
+    }
+
+    pub fn handle_archive_diff_check_json(
+        &mut self,
+        session_uid: &str,
+        raw: &str,
+    ) -> Result<String, JsValue> {
+        let diff: vf_harness_proto::workspace::GitDiffView = serde_json::from_str(raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid diff: {err}")))?;
+        let mut intents = Vec::new();
+        self.app
+            .handle_archive_diff_check(session_uid, diff, &mut intents);
+        serde_json::to_string(&self.project_intents(&intents)?)
+            .map_err(|err| JsValue::from_str(&format!("serialize intents: {err}")))
+    }
+
     pub fn handle_context_probe_json(
         &mut self,
         session_uid: &str,

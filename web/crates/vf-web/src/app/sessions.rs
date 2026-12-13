@@ -173,6 +173,7 @@ mod tests {
             status,
             updated_ms,
             team: None,
+            isolation: None,
         }
     }
 

@@ -10,7 +10,7 @@ use crate::tokens::{
     DECK_BOTTOM_GAP, DECK_BOTTOM_GAP_NARROW, DECK_FADE_H, Palette2026, R_DECK, R_DECK_BTN,
     RectExt, TypeRole, single_axis_bounds,
 };
-use crate::ui::{block_hits, hit};
+use crate::ui::{block_hits, hit, hit_with_tooltip};
 
 /// Inputs needed to render the unified 2026 Command Deck.
 #[derive(Clone, Debug)]
@@ -33,6 +33,10 @@ pub struct DeckViewModel {
     pub context_window: Option<u64>,
     pub menu: Option<DeckMenu>,
     pub disabled: bool,
+    pub is_launchpad: bool,
+    pub workspace_git: bool,
+    pub workspace_worktree: bool,
+    pub border_pulse: f32,
 }
 
 /// Which deck control an open menu belongs to.
@@ -41,6 +45,7 @@ pub enum DeckMenuKind {
     Model,
     Permission,
     Recipient,
+    Workspace,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +109,15 @@ pub fn render_command_deck(
     scene.shadow(deck_rect, R_DECK, 12.0, 22.0, deck_shadow);
     scene.fill_rect(deck_rect, pal.raised, R_DECK);
     scene.stroke_rect(deck_rect, pal.line2, 1.0, R_DECK, false);
+    if vm.border_pulse > 0.001 {
+        scene.stroke_rect(
+            deck_rect,
+            pal.accent.faded(0.60 * vm.border_pulse.clamp(0.0, 1.0)),
+            1.5,
+            R_DECK,
+            false,
+        );
+    }
     block_hits(scene, deck_rect, "deck:bg");
 
     let tray_h = tray_h.max(0.0);
@@ -223,6 +237,53 @@ pub fn render_command_deck(
     }
     lx = pr.right() + 4.0;
 
+    // Launchpad-only Workspace capsule (`In place` / `Worktree`, git workspaces only)
+    if vm.is_launchpad && vm.workspace_git {
+        let ws_label = if vm.workspace_worktree { "Worktree" } else { "In place" };
+        let ws_text = if narrow { "" } else { ws_label };
+        let ww = 8.0
+            + 16.0
+            + if ws_text.is_empty() {
+                0.0
+            } else {
+                6.0 + measurer.measure_width(ws_text, ui_tm.size, false)
+            }
+            + 24.0;
+        let wr = Rect::new(lx, cy - 14.0, ww, 28.0);
+        draw_pb_hover(scene, pal, wr, "launchpad:workspace_menu");
+        scene.icon(
+            IconId::Branch,
+            Rect::new(wr.x + 8.0, cy - 8.0, 16.0, 16.0),
+            if vm.workspace_worktree { pal.accent } else { pal.fg2 },
+            ICON_STROKE,
+        );
+        if !ws_text.is_empty() {
+            scene.text(
+                wr.x + 30.0,
+                cy - ui_tm.line_height * 0.5,
+                ws_text,
+                pal.fg1,
+                ui_tm.size,
+                ui_tm.line_height,
+                false,
+                FontWeight::Regular,
+                false,
+                None,
+            );
+        }
+        scene.icon(
+            IconId::ChevDown,
+            Rect::new(wr.right() - 18.0, cy - 6.0, 12.0, 12.0),
+            pal.fg2,
+            ICON_STROKE,
+        );
+        hit_with_tooltip(scene, wr, "launchpad:workspace_menu", "", ws_label, None);
+        if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Workspace) {
+            menu_anchor = Some((DeckMenuKind::Workspace, wr));
+        }
+        lx = wr.right() + 4.0;
+    }
+
     if vm.is_team {
         // `🌐 External [toggle]`
         let ext_w = 8.0 + 16.0 + 6.0 + measurer.measure_width("External", ui_tm.size, false) + 6.0 + 26.0 + 8.0;
@@ -236,8 +297,8 @@ pub fn render_command_deck(
         let knob_x = if vm.external_enabled { tog_r.right() - 14.0 } else { tog_r.x + 2.0 };
         scene.fill_rect(Rect::new(knob_x, tog_r.y + 2.0, 12.0, 12.0), pal.bg1, 6.0);
         hit(scene, er, "team:toggle_external", "");
-    } else {
-        // `34×4` Context Ruler
+    } else if !(narrow && vm.is_launchpad && vm.workspace_git) {
+        // `34×4` Context Ruler (omitted on narrow Launchpad when workspace chip is shown)
         let ruler_btn = Rect::new(lx, cy - 14.0, 50.0, 28.0);
         if vm.context_popover_open {
             scene.fill_rect(ruler_btn, pal.sel, R_DECK_BTN);
@@ -367,6 +428,10 @@ mod tests {
             context_window: None,
             menu: None,
             disabled: false,
+            is_launchpad: false,
+            workspace_git: false,
+            workspace_worktree: false,
+            border_pulse: 0.0,
         };
         let mut scene = SceneBuilder::new(1280.0, 800.0, 1.0);
         render_command_deck(

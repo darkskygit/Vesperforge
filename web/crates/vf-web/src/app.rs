@@ -518,10 +518,26 @@ pub struct VfWebApp {
     pub inspector_drag: Option<(f32, f32)>,
     pub permission_menu_open: bool,
     pub recipient_menu_open: bool,
+    pub workspace_menu_open: bool,
+    pub launchpad_worktree: bool,
     /// Mode the right drawer showed when it was last open, so it keeps its content while it
     /// slides closed.
     pub last_drawer_mode: crate::inspector::RightStageMode,
     pub expanded_diffs: BTreeSet<String>,
+    pub collapsed_diffs: BTreeSet<String>,
+    pub full_diffs: BTreeSet<String>,
+    pub diff_scroll_x: BTreeMap<String, f32>,
+    pub diff_scroll_y: f32,
+    pub right_stage_metrics: crate::inspector::RightStageMetrics,
+    pub bento_scroll_x: f32,
+    pub focused_diff_line: Option<(String, usize)>,
+    pub last_mention: Option<(String, usize, usize)>,
+    pub mention_flash: Option<(String, usize, u64)>,
+    pub deck_pulse_started_ms: Option<u64>,
+    pub last_shift_down: bool,
+    pub apply_dialog: Option<crate::inspector::ApplyPreflightDialog>,
+    pub archive_worktree_dialog: Option<crate::inspector::ArchiveWorktreeDialog>,
+    pub pending_archive_check: Option<(String, u64)>,
     pub selection: vf_gpui::selection::SelectionIndex,
 }
 
@@ -634,8 +650,24 @@ impl VfWebApp {
             inspector_drag: None,
             permission_menu_open: false,
             recipient_menu_open: false,
+            workspace_menu_open: false,
+            launchpad_worktree: false,
             last_drawer_mode: crate::inspector::RightStageMode::Changes,
             expanded_diffs: BTreeSet::new(),
+            collapsed_diffs: BTreeSet::new(),
+            full_diffs: BTreeSet::new(),
+            diff_scroll_x: BTreeMap::new(),
+            diff_scroll_y: 0.0,
+            right_stage_metrics: crate::inspector::RightStageMetrics::default(),
+            bento_scroll_x: 0.0,
+            focused_diff_line: None,
+            last_mention: None,
+            mention_flash: None,
+            deck_pulse_started_ms: None,
+            last_shift_down: false,
+            apply_dialog: None,
+            archive_worktree_dialog: None,
+            pending_archive_check: None,
             selection: vf_gpui::selection::SelectionIndex::new(),
         }
     }
@@ -697,6 +729,66 @@ impl VfWebApp {
         self.composer.usage_popover_open = self.demo.context_popover_open;
         self.rail_open_override = None;
         self.panels.drawer_left_open = false;
+        self.inspector_maximized = name == "changes-maximized";
+        self.hovered_hit_id = if name == "changes-line-hover" {
+            Some("diff:line:src/net.rs:1".to_owned())
+        } else {
+            None
+        };
+        self.state.worktree_info = if matches!(
+            name,
+            "topbar-worktree-crumb" | "changes-apply-header" | "rail-worktree-row"
+        ) {
+            Some(vf_harness_proto::workspace::WorktreeInfo {
+                kind: vf_harness_proto::workspace::IsolationKind::Worktree,
+                root: "/tmp/wt".to_owned(),
+                source: "/tmp/src".to_owned(),
+                base: Some("dc737b5".to_owned()),
+                source_label: Some("main".to_owned()),
+            })
+        } else {
+            None
+        };
+        self.apply_dialog = if name == "apply-preflight" || name == "apply-conflict" {
+            Some(crate::inspector::ApplyPreflightDialog {
+                target: crate::inspector::ApplyTargetKind::Worktree {
+                    session_uid: "demo".to_owned(),
+                },
+                target_label: "main".to_owned(),
+                result: vf_harness_proto::workspace::ApplyPatchResult {
+                    applied: false,
+                    dry_run: true,
+                    files: vec![
+                        "src/net.rs".to_owned(),
+                        "tests/net_retry.rs".to_owned(),
+                        "crates/vf-harness/src/kernel/team/copies.rs".to_owned(),
+                    ],
+                    conflicts: if name == "apply-conflict" {
+                        vec!["src/net.rs".to_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                    message: if name == "apply-conflict" {
+                        "Uncommitted changes in target workspace".to_owned()
+                    } else {
+                        String::new()
+                    },
+                },
+                applying: false,
+                opened_at_ms: 0,
+            })
+        } else {
+            None
+        };
+        self.archive_worktree_dialog = if name == "archive-dirty-worktree" {
+            Some(crate::inspector::ArchiveWorktreeDialog {
+                session_uid: "demo-cli".to_owned(),
+                expected_meta_rev: 1,
+                files: vec!["src/net.rs".to_owned(), "tests/net_retry.rs".to_owned()],
+            })
+        } else {
+            None
+        };
     }
 
     pub(crate) fn is_demo_team(&self) -> bool {
@@ -902,6 +994,276 @@ impl VfWebApp {
         }
     }
 
+    pub fn insert_mention(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        shift: bool,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let session_uid = self
+            .state
+            .session
+            .as_ref()
+            .map_or("", |s| s.uid.as_str())
+            .to_owned();
+        let branch_id = self
+            .state
+            .active_branch_id()
+            .unwrap_or("main")
+            .to_owned();
+        let mut text = self.composer.draft_for(&session_uid, &branch_id).text;
+        match line {
+            Some(line_no) => {
+                let mut replaced = false;
+                if shift
+                    && let Some((prev_path, prev_start, prev_end)) = self.last_mention.clone()
+                    && prev_path == path
+                {
+                    let old_single = format!("@{path}:L{prev_start} ");
+                    let old_range = format!("@{path}:L{prev_start}-{prev_end} ");
+                    let lo = prev_start.min(line_no);
+                    let hi = prev_start.max(line_no);
+                    let next_tok = if lo == hi {
+                        format!("@{path}:L{lo} ")
+                    } else {
+                        format!("@{path}:L{lo}-{hi} ")
+                    };
+                    if let Some(pos) = text.rfind(&old_range) {
+                        text.replace_range(pos..pos + old_range.len(), &next_tok);
+                        self.last_mention = Some((path.to_owned(), lo, hi));
+                        replaced = true;
+                    } else if let Some(pos) = text.rfind(&old_single) {
+                        text.replace_range(pos..pos + old_single.len(), &next_tok);
+                        self.last_mention = Some((path.to_owned(), lo, hi));
+                        replaced = true;
+                    }
+                }
+                if !replaced {
+                    if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                        text.push(' ');
+                    }
+                    text.push_str(&format!("@{path}:L{line_no} "));
+                    self.last_mention = Some((path.to_owned(), line_no, line_no));
+                }
+                self.mention_flash = Some((path.to_owned(), line_no, self.now_ms));
+            }
+            None => {
+                if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                    text.push(' ');
+                }
+                text.push_str(&format!("@{path} "));
+                self.last_mention = None;
+            }
+        }
+        self.composer.set_draft_text(&session_uid, &branch_id, text);
+        self.deck_pulse_started_ms = Some(self.now_ms);
+        intents.push(ClientIntent::FocusComposer);
+    }
+
+    pub fn set_session_diff(
+        &mut self,
+        session_uid: &str,
+        diff: vf_harness_proto::workspace::GitDiffView,
+    ) {
+        if self.state.session.as_ref().is_some_and(|s| s.uid == session_uid) {
+            self.state.workspace_diff = Some(diff);
+        }
+    }
+
+    pub fn set_worktree_info(
+        &mut self,
+        session_uid: &str,
+        info: Option<vf_harness_proto::workspace::WorktreeInfo>,
+    ) {
+        if self.state.session.as_ref().is_some_and(|s| s.uid == session_uid) {
+            self.state.worktree_info = info;
+        }
+    }
+
+    pub fn handle_apply_patch_result(
+        &mut self,
+        target_kind: &str,
+        target_id: &str,
+        ok: bool,
+        res: vf_harness_proto::workspace::ApplyPatchResult,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let target = if target_kind == "team" {
+            let Some(team_id) = self.team.as_ref().map(|t| t.snapshot.team) else {
+                return;
+            };
+            crate::inspector::ApplyTargetKind::TeamMember {
+                team_id,
+                session_uid: target_id.to_owned(),
+            }
+        } else {
+            crate::inspector::ApplyTargetKind::Worktree {
+                session_uid: target_id.to_owned(),
+            }
+        };
+        let target_label = if target_kind == "team" {
+            "team workspace".to_owned()
+        } else {
+            self.state
+                .worktree_info
+                .as_ref()
+                .and_then(|w| w.source_label.clone())
+                .unwrap_or_else(|| "main".to_owned())
+        };
+        if res.dry_run {
+            self.apply_dialog = Some(crate::inspector::ApplyPreflightDialog {
+                target,
+                target_label,
+                result: res,
+                applying: false,
+                opened_at_ms: self.now_ms,
+            });
+            return;
+        }
+        if ok && res.applied {
+            self.apply_dialog = None;
+            let n = res.files.len();
+            let text = if n == 1 {
+                "Applied 1 file".to_owned()
+            } else {
+                format!("Applied {n} files")
+            };
+            self.state.toast = Some(ToastMessage {
+                text,
+                tone: Tone::Success,
+            });
+            if target_kind == "worktree" {
+                intents.push(ClientIntent::FetchSessionDiff {
+                    session_uid: target_id.to_owned(),
+                });
+            }
+        } else {
+            self.apply_dialog = Some(crate::inspector::ApplyPreflightDialog {
+                target,
+                target_label,
+                result: res,
+                applying: false,
+                opened_at_ms: self.now_ms,
+            });
+        }
+    }
+
+    pub fn should_refresh_diff(ev: &vf_harness_proto::events::ServerEvent) -> bool {
+        use vf_harness_proto::events::{RunPhase, ServerEvent};
+        use vf_harness_proto::tree::ExecStatus;
+        match ev {
+            ServerEvent::ToolCallUpdated { status, .. } => {
+                matches!(status, ExecStatus::Done | ExecStatus::Failed | ExecStatus::Denied)
+            }
+            ServerEvent::RunState { phase, .. } => *phase != RunPhase::Running,
+            ServerEvent::FileRollbackSettled { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn handle_archive_check_error(&mut self, session_uid: &str, message: &str) {
+        if self
+            .pending_archive_check
+            .as_ref()
+            .is_some_and(|(uid, _)| uid == session_uid)
+        {
+            self.pending_archive_check = None;
+        }
+        self.archive_worktree_dialog = None;
+        self.state.toast = Some(ToastMessage {
+            text: message.to_owned(),
+            tone: Tone::Danger,
+        });
+    }
+
+    pub fn set_member_peek_data(
+        &mut self,
+        session_uid: &str,
+        snap: Option<PathSnapshot>,
+        diff: Option<vf_harness_proto::workspace::GitDiffView>,
+    ) {
+        let Some(team) = self.team.as_mut() else {
+            return;
+        };
+        let mut cache = crate::app::team::MemberPeekCache::default();
+        if let Some(snap) = snap {
+            if let Some(call) = snap.nodes.iter().rev().find(|n| {
+                n.kind == vf_harness_proto::tree::NodeKind::ToolCall
+                    && n.meta
+                        .as_ref()
+                        .and_then(|m| m.get("tool").or_else(|| m.get("tool_name")))
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| matches!(t, "bash" | "shell" | "run_command"))
+            }) {
+                let cmd = call
+                    .meta
+                    .as_ref()
+                    .and_then(|m| {
+                        m.get("arguments")
+                            .and_then(|a| a.get("command").or_else(|| a.get("cmd")))
+                            .or_else(|| m.get("command"))
+                            .or_else(|| m.get("summary"))
+                    })
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(call.body.as_str())
+                    .to_owned();
+                cache.bash_cmd = Some(cmd);
+                let result = snap.nodes.iter().rev().find(|n| {
+                    n.kind == vf_harness_proto::tree::NodeKind::ToolResult
+                        && n.call_node_id == Some(call.id)
+                });
+                if let Some(res) = result {
+                    cache.bash_running = false;
+                    let lines: Vec<&str> = res.body.lines().collect();
+                    cache.bash_tail = lines[lines.len().saturating_sub(5)..]
+                        .iter()
+                        .map(|l| (*l).to_owned())
+                        .collect();
+                } else {
+                    cache.bash_running = snap
+                        .run
+                        .as_ref()
+                        .is_some_and(|r| r.status == "running");
+                }
+            }
+        }
+        if let Some(diff) = diff {
+            let empty = BTreeSet::new();
+            let (_, files) = crate::bridge::from_git_diff_view(&diff, &empty);
+            cache.files = files;
+        }
+        team.peek_cache.insert(session_uid.to_owned(), cache);
+    }
+
+    pub fn handle_archive_diff_check(
+        &mut self,
+        session_uid: &str,
+        diff: vf_harness_proto::workspace::GitDiffView,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let rev = self
+            .pending_archive_check
+            .take()
+            .filter(|(uid, _)| uid == session_uid)
+            .map(|(_, r)| r)
+            .or_else(|| self.sessions.row(session_uid).map(|r| r.meta_rev))
+            .unwrap_or(0);
+        if diff.files.is_empty() {
+            intents.push(ClientIntent::RemoveWorktreeAndArchive {
+                session_uid: session_uid.to_owned(),
+                expected_meta_rev: rev,
+            });
+        } else {
+            self.archive_worktree_dialog = Some(crate::inspector::ArchiveWorktreeDialog {
+                session_uid: session_uid.to_owned(),
+                expected_meta_rev: rev,
+                files: diff.files.into_iter().map(|f| f.path).collect(),
+            });
+        }
+    }
+
     pub(crate) fn current_workspace(&self) -> Option<String> {
         if let Some(ws) = self
             .state
@@ -1050,6 +1412,18 @@ impl VfWebApp {
         }
         if session_changed {
             self.compare = CompareView::default();
+            self.state.workspace_diff = None;
+            self.state.worktree_info = None;
+            self.collapsed_diffs.clear();
+            self.full_diffs.clear();
+            self.diff_scroll_x.clear();
+            self.diff_scroll_y = 0.0;
+            self.bento_scroll_x = 0.0;
+            self.focused_diff_line = None;
+            self.last_mention = None;
+            self.apply_dialog = None;
+            self.archive_worktree_dialog = None;
+            self.launchpad_worktree = false;
         } else if prev_branch != branch {
             if self.compare.branch_id == branch {
                 self.compare.branch_id = None;
@@ -1846,10 +2220,38 @@ impl VfWebApp {
     }
 
     pub(crate) fn any_surface_anim_active(&self) -> bool {
+        let mention_active = !self.reduced_motion
+            && self
+                .mention_flash
+                .as_ref()
+                .is_some_and(|(_, _, t)| self.now_ms.saturating_sub(*t) < 120);
+        let deck_pulse_active = !self.reduced_motion
+            && self
+                .deck_pulse_started_ms
+                .is_some_and(|t| self.now_ms.saturating_sub(t) < 400);
         self.drawer_anim.is_active(self.now_ms, self.reduced_motion)
             || self.map_anim.is_active(self.now_ms, self.reduced_motion)
             || self.palette_anim.is_active(self.now_ms, self.reduced_motion)
             || self.pulse_anim.is_active(self.now_ms, self.reduced_motion)
+            || mention_active
+            || deck_pulse_active
+    }
+
+    pub fn deck_border_pulse(&self) -> f32 {
+        if self.reduced_motion {
+            return 0.0;
+        }
+        let Some(started) = self.deck_pulse_started_ms else {
+            return 0.0;
+        };
+        let elapsed = self.now_ms.saturating_sub(started);
+        if elapsed < 160 {
+            elapsed as f32 / 160.0
+        } else if elapsed < 400 {
+            1.0 - (elapsed - 160) as f32 / 240.0
+        } else {
+            0.0
+        }
     }
 
     pub(crate) fn compute_next_timer_ms(&self) -> Option<u64> {
@@ -1911,6 +2313,12 @@ impl VfWebApp {
             && self.now_ms < t.until_ms
         {
             at(t.until_ms.saturating_sub(self.now_ms));
+        }
+        if let Some(d) = &self.apply_dialog {
+            let arm_at = d.opened_at_ms.saturating_add(500);
+            if self.now_ms < arm_at {
+                at(arm_at.saturating_sub(self.now_ms).max(1));
+            }
         }
         next
     }
@@ -2002,6 +2410,7 @@ impl VfWebApp {
                 button,
             } => {
                 self.tooltip.dismiss(self.now_ms);
+                self.last_shift_down = shift;
                 let hit = self
                     .last_frame
                     .as_ref()
@@ -2051,17 +2460,60 @@ impl VfWebApp {
             UiEvent::Wheel {
                 x,
                 y,
-                delta_x: _,
+                delta_x,
                 delta_y,
                 delta_mode: _,
             } => {
                 self.tooltip.dismiss(self.now_ms);
-                let over = self
+                let hit_info = self
                     .last_frame
                     .as_ref()
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
-                    .map(|r| r.action.clone())
-                    .unwrap_or_default();
+                    .map(|r| (r.action.clone(), r.id.clone(), r.payload.clone()));
+                let over = hit_info.as_ref().map_or("", |(a, _, _)| a.as_str()).to_owned();
+                let in_right_drawer = matches!(
+                    self.right_stage,
+                    crate::inspector::RightStageMode::Changes
+                        | crate::inspector::RightStageMode::MemberPeek { .. }
+                ) && x >= self.last_viewport.0 - self.inspector_w;
+                if over == "team:bento_scroll"
+                    || (over == "team:peek" && self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT)
+                {
+                    let dx = if delta_x.abs() > 0.1 { delta_x } else { delta_y };
+                    let count = self.team.as_ref().map_or(0, |t| t.snapshot.members.len());
+                    let slots = count.min(7) + usize::from(count > 8);
+                    let content_w = (slots as f32) * 160.0 + (slots.saturating_sub(1) as f32) * 8.0;
+                    let max_bento = (content_w - (self.last_viewport.0 - 20.0)).max(0.0);
+                    self.bento_scroll_x = (self.bento_scroll_x + dx).clamp(0.0, max_bento);
+                    return intents;
+                }
+                if in_right_drawer && delta_x.abs() > 0.1 {
+                    if let Some((_, id, payload)) = &hit_info {
+                        let path = if id.starts_with("diff:line:") {
+                            payload.split_once(':').map(|(p, _)| p)
+                        } else if id.starts_with("diff:") {
+                            Some(payload.as_str())
+                        } else {
+                            None
+                        };
+                        if let Some(p) = path {
+                            let max_x = self
+                                .right_stage_metrics
+                                .diff_max_scroll_x
+                                .get(p)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let cur = self.diff_scroll_x.get(p).copied().unwrap_or(0.0);
+                            self.diff_scroll_x.insert(p.to_owned(), (cur + delta_x).clamp(0.0, max_x));
+                            return intents;
+                        }
+                    }
+                }
+                if in_right_drawer && delta_y.abs() > 0.1 {
+                    let max_y = self.right_stage_metrics.max_scroll_y;
+                    self.diff_scroll_y = (self.diff_scroll_y + delta_y).clamp(0.0, max_y);
+                    return intents;
+                }
                 if matches!(over.as_str(), "composer:slash_menu" | "composer:run_slash")
                     && self.composer.slash_menu_open
                     && !self.dialogs.is_open()
@@ -3074,6 +3526,38 @@ impl VfWebApp {
             return true;
         }
         if action == "topbar:changes" {
+            if !payload.is_empty() {
+                let was_open = self.right_stage.is_drawer();
+                self.right_stage = crate::inspector::RightStageMode::Changes;
+                self.expanded_diffs.insert(payload.to_owned());
+                self.collapsed_diffs.remove(payload);
+                #[cfg(feature = "visual-fixture")]
+                if self.demo.active {
+                    self.demo.right_stage = crate::inspector::RightStageMode::Changes;
+                }
+                if !was_open {
+                    self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
+                }
+                // Scroll drawer to the selected file card
+                let (_, files) = crate::bridge::build_changes(&self.state);
+                let default_open = files.len() <= 3;
+                let mut offset = 0.0_f32;
+                for f in &files {
+                    if f.path == payload {
+                        break;
+                    }
+                    let exp = if default_open {
+                        !self.collapsed_diffs.contains(&f.path)
+                    } else {
+                        self.expanded_diffs.contains(&f.path)
+                    };
+                    let rows = if exp { f.preview_lines.len().min(12) } else { 0 };
+                    let bh = if rows == 0 { 0.0 } else { 8.0 + rows as f32 * 20.0 };
+                    offset += 34.0 + bh + 10.0;
+                }
+                self.diff_scroll_y = offset;
+                return true;
+            }
             let next = if matches!(self.right_stage, crate::inspector::RightStageMode::Changes) {
                 crate::inspector::RightStageMode::Closed
             } else {
@@ -3166,15 +3650,46 @@ impl VfWebApp {
                 session_uid: payload.to_owned(),
             };
             self.right_stage = next.clone();
+            self.diff_scroll_y = 0.0;
             #[cfg(feature = "visual-fixture")]
             if self.demo.active {
                 self.demo.right_stage = next;
+                return true;
+            }
+            if !payload.is_empty() {
+                intents.push(ClientIntent::LoadMemberPeek {
+                    session_uid: payload.to_owned(),
+                });
+            }
+            return true;
+        }
+        if action == "diff:toggle_file" {
+            let (_, files) = crate::bridge::build_changes(&self.state);
+            let default_open = files.len() <= 3;
+            if default_open {
+                if !self.collapsed_diffs.insert(payload.to_owned()) {
+                    self.collapsed_diffs.remove(payload);
+                }
+            } else if !self.expanded_diffs.insert(payload.to_owned()) {
+                self.expanded_diffs.remove(payload);
             }
             return true;
         }
         if action == "diff:expand" {
-            if !self.expanded_diffs.insert(payload.to_owned()) {
-                self.expanded_diffs.remove(payload);
+            if !self.full_diffs.insert(payload.to_owned()) {
+                self.full_diffs.remove(payload);
+            }
+            return true;
+        }
+        if action == "diff:mention_file" {
+            self.insert_mention(payload, None, false, intents);
+            return true;
+        }
+        if action == "diff:mention_line" {
+            if let Some((path, line_s)) = payload.rsplit_once(':')
+                && let Ok(line_no) = line_s.parse::<usize>()
+            {
+                self.insert_mention(path, Some(line_no), self.last_shift_down, intents);
             }
             return true;
         }
@@ -4083,15 +4598,103 @@ impl VfWebApp {
             }
             "sessions:archive" => {
                 self.sessions.menu = None;
-                if let Some(row) = self.sessions.row(payload) {
-                    intents.push(ClientIntent::UpdateSession {
-                        session_uid: payload.to_owned(),
-                        expected_meta_rev: row.meta_rev,
-                        title: None,
-                        archived: Some(true),
+                if let Some(row) = self.sessions.row(payload).cloned() {
+                    if row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree) {
+                        self.pending_archive_check = Some((payload.to_owned(), row.meta_rev));
+                        intents.push(ClientIntent::CheckArchiveWorktree {
+                            session_uid: payload.to_owned(),
+                            expected_meta_rev: row.meta_rev,
+                        });
+                    } else {
+                        intents.push(ClientIntent::UpdateSession {
+                            session_uid: payload.to_owned(),
+                            expected_meta_rev: row.meta_rev,
+                            title: None,
+                            archived: Some(true),
+                        });
+                    }
+                }
+            }
+            "sessions:new_worktree" => {
+                self.command_palette_open = false;
+                self.palette_query.clear();
+                let cwd = self.current_workspace().unwrap_or_else(|| ".".to_owned());
+                intents.push(ClientIntent::NewWorktreeSession { cwd });
+            }
+            "launchpad:workspace_menu" => {
+                self.composer.model_menu_open = false;
+                self.permission_menu_open = false;
+                self.workspace_menu_open = !self.workspace_menu_open;
+            }
+            "launchpad:set_workspace" => {
+                self.workspace_menu_open = false;
+                self.launchpad_worktree = payload == "worktree";
+            }
+            "worktree:copy_patch" => {
+                if let Some(diff) = &self.state.workspace_diff {
+                    intents.push(ClientIntent::CopyText {
+                        text: crate::bridge::format_unified_patch(diff),
                     });
                 }
             }
+            "worktree:apply" => {
+                if let Some(s) = &self.state.session {
+                    intents.push(ClientIntent::ApplyWorktree {
+                        session_uid: s.uid.clone(),
+                        dry_run: true,
+                    });
+                }
+            }
+            "team:apply_patch" => {
+                if let Some(team) = &self.team
+                    && !payload.is_empty()
+                {
+                    intents.push(ClientIntent::ApplyTeamMemberPatch {
+                        team_id: team.snapshot.team,
+                        session_uid: payload.to_owned(),
+                        dry_run: true,
+                    });
+                }
+            }
+            "worktree:apply_confirm" => {
+                if let Some(dlg) = self.apply_dialog.as_mut()
+                    && dlg.result.conflicts.is_empty()
+                    && dlg.result.message.is_empty()
+                    && !dlg.applying
+                {
+                    dlg.applying = true;
+                    match &dlg.target {
+                        crate::inspector::ApplyTargetKind::Worktree { session_uid } => {
+                            intents.push(ClientIntent::ApplyWorktree {
+                                session_uid: session_uid.clone(),
+                                dry_run: false,
+                            });
+                        }
+                        crate::inspector::ApplyTargetKind::TeamMember { team_id, session_uid } => {
+                            intents.push(ClientIntent::ApplyTeamMemberPatch {
+                                team_id: *team_id,
+                                session_uid: session_uid.clone(),
+                                dry_run: false,
+                            });
+                        }
+                    }
+                }
+            }
+            "worktree:apply_cancel" => {
+                self.apply_dialog = None;
+            }
+            "worktree:archive_cancel" => {
+                self.archive_worktree_dialog = None;
+            }
+            "worktree:archive_discard" => {
+                if let Some(dlg) = self.archive_worktree_dialog.take() {
+                    intents.push(ClientIntent::RemoveWorktreeAndArchive {
+                        session_uid: dlg.session_uid,
+                        expected_meta_rev: dlg.expected_meta_rev,
+                    });
+                }
+            }
+            "topbar:worktree_info" | "team:bento_scroll" => {}
             "ring0:toggle_inspector" => self.toggle_sidebar_right(),
             "health_pop:toggle_healthy" => {
                 self.state.popover_healthy_expanded = !self.state.popover_healthy_expanded;
@@ -4991,6 +5594,27 @@ impl VfWebApp {
             });
             return Some(ClientIntent::NewSession { cwd });
         }
+        if self.launchpad_worktree
+            && self.state.branches.get(branch_id).and_then(|b| b.head_node_id).is_none()
+            && composer_route(&self.state, branch_id) == ComposerRoute::Prompt
+        {
+            let cwd = self
+                .state
+                .session
+                .as_ref()
+                .map(|s| s.workspace_root.clone())
+                .unwrap_or_default();
+            self.pending_fork_edit = Some(PendingForkEdit {
+                kind: PendingForkEditKind::NewSession {
+                    source_session: session_uid.to_owned(),
+                    source_branch: branch_id.to_owned(),
+                },
+                text: draft.text,
+                attachments: draft.attachments,
+            });
+            self.launchpad_worktree = false;
+            return Some(ClientIntent::NewWorktreeSession { cwd });
+        }
         let target = if let Some(retry) = draft.retry.clone() {
             retry
         } else {
@@ -5327,6 +5951,9 @@ impl VfWebApp {
         }
         if !matches!(action, "team:recipient_menu" | "team:toggle_recipient" | "composer:menu_bg") {
             self.recipient_menu_open = false;
+        }
+        if !matches!(action, "launchpad:workspace_menu" | "launchpad:set_workspace" | "composer:menu_bg") {
+            self.workspace_menu_open = false;
         }
         if action != "shortcuts:close" {
             self.shortcuts_open = false;
@@ -6359,6 +6986,117 @@ impl VfWebApp {
         if self.dialogs.is_open() {
             return None;
         }
+        if let Some(dlg) = self.apply_dialog.as_ref() {
+            if is_esc {
+                self.apply_dialog = None;
+                return Some(intents);
+            }
+            if mod_primary
+                && key == "Enter"
+                && !repeat
+                && self.now_ms.saturating_sub(dlg.opened_at_ms) >= 500
+                && dlg.result.conflicts.is_empty()
+                && dlg.result.message.is_empty()
+            {
+                self.handle_hit_action("worktree:apply_confirm", "", &mut intents);
+                return Some(intents);
+            }
+            return Some(intents);
+        }
+        if self.archive_worktree_dialog.is_some() {
+            if is_esc || (key == "Enter" && !repeat) {
+                self.archive_worktree_dialog = None;
+            }
+            return Some(intents);
+        }
+        if !self.composer.focused
+            && matches!(self.right_stage, crate::inspector::RightStageMode::Changes)
+            && (plain || key == "@")
+            && !repeat
+        {
+            let (_, files) = crate::bridge::build_changes(&self.state);
+            if !files.is_empty() {
+                let default_open = files.len() <= 3;
+                let mut rows: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
+                for f in &files {
+                    rows.push((f.path.clone(), None, None));
+                    let expanded = if default_open {
+                        !self.collapsed_diffs.contains(&f.path)
+                    } else {
+                        self.expanded_diffs.contains(&f.path)
+                    };
+                    if expanded {
+                        let limit = if self.full_diffs.contains(&f.path) {
+                            usize::MAX
+                        } else {
+                            12
+                        };
+                        for (idx, l) in f.preview_lines.iter().take(limit).enumerate() {
+                            if !l.is_hunk_sep {
+                                rows.push((f.path.clone(), Some(idx), l.line_no));
+                            }
+                        }
+                    }
+                }
+                let cur_pos = self.focused_diff_line.as_ref().and_then(|(fp, fidx)| {
+                    rows.iter().position(|(p, idx, _)| {
+                        p == fp && (*idx == Some(*fidx) || (*fidx == usize::MAX && idx.is_none()))
+                    })
+                });
+                match lower.as_str() {
+                    "j" | "arrowdown" => {
+                        let next = cur_pos.map_or(0, |p| (p + 1).min(rows.len() - 1));
+                        let (p, idx, _) = &rows[next];
+                        self.focused_diff_line = Some((p.clone(), idx.unwrap_or(usize::MAX)));
+                        return Some(intents);
+                    }
+                    "k" | "arrowup" => {
+                        let prev = cur_pos.map_or(0, |p| p.saturating_sub(1));
+                        let (p, idx, _) = &rows[prev];
+                        self.focused_diff_line = Some((p.clone(), idx.unwrap_or(usize::MAX)));
+                        return Some(intents);
+                    }
+                    "enter" => {
+                        if let Some(pos) = cur_pos {
+                            let path = rows[pos].0.clone();
+                            self.handle_hit_action("diff:toggle_file", &path, &mut intents);
+                            return Some(intents);
+                        }
+                    }
+                    "@" => {
+                        if let Some(pos) = cur_pos {
+                            let (p, _, line_no) = rows[pos].clone();
+                            self.insert_mention(&p, line_no, shift, &mut intents);
+                            return Some(intents);
+                        }
+                    }
+                    "z" => {
+                        if let Some(pos) = cur_pos {
+                            let path = rows[pos].0.clone();
+                            self.handle_hit_action("diff:revert_file", &path, &mut intents);
+                            return Some(intents);
+                        }
+                    }
+                    "c" => {
+                        if let Some(pos) = cur_pos {
+                            let (p, idx, _) = &rows[pos];
+                            let text = if let Some(line_idx) = idx {
+                                files
+                                    .iter()
+                                    .find(|f| &f.path == p)
+                                    .and_then(|f| f.preview_lines.get(*line_idx))
+                                    .map_or_else(|| p.clone(), |l| l.text.clone())
+                            } else {
+                                p.clone()
+                            };
+                            intents.push(ClientIntent::CopyText { text });
+                            return Some(intents);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         if mod_primary && alt && !shift && key == "0" {
             if !repeat {
                 self.reset_layout(&mut intents);
@@ -6775,7 +7513,7 @@ mod tests {
         let mut intents = Vec::new();
         app.handle_hit_action("topbar:details", "", &mut intents);
         assert_eq!(app.right_stage, RightStageMode::Details);
-        for (tab, mode) in [("trail", RightStageMode::Trail), ("changes", RightStageMode::Changes), ("team", RightStageMode::Team), ("details", RightStageMode::Details)] {
+        for (tab, mode) in [("trail", RightStageMode::Trail), ("changes", RightStageMode::Changes), ("details", RightStageMode::Details)] {
             let frame = app.render_frame(1440.0, 900.0, 1.0);
             assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "tab {tab} is drawn");
             assert!(app.handle_hit_action("inspector:tab", tab, &mut intents));
@@ -7637,7 +8375,7 @@ mod tests {
 
     #[test]
     fn session_list_freezes_hover_order() {
-        use crate::state::{SessionStatus, SessionSummary};
+        use crate::state::SessionSummary;
         use vf_gpui::scene::DrawCommand;
 
         let summary = |uid: &str, title: &str, updated_ms: i64| SessionSummary {
@@ -7648,9 +8386,10 @@ mod tests {
             meta_rev: 3,
             branch_count: 1,
             preview: format!("Preview {uid}"),
-            status: SessionStatus::Idle,
+            status: crate::state::SessionStatus::Idle,
             updated_ms,
             team: None,
+            isolation: None,
         };
         let page = |rows: Vec<SessionSummary>| SessionPage {
             sessions: rows,
@@ -7812,7 +8551,7 @@ mod tests {
 
     #[test]
     fn session_list_scrolls_to_last_row() {
-        use crate::state::{SessionStatus, SessionSummary};
+        use crate::state::SessionSummary;
 
         let mut app = VfWebApp::new(ThemeMode::Light, false);
         let snap: PathSnapshot = serde_json::from_value(json!({
@@ -7830,9 +8569,10 @@ mod tests {
                 meta_rev: 1,
                 branch_count: 1,
                 preview: String::new(),
-                status: SessionStatus::Idle,
+                status: crate::state::SessionStatus::Idle,
                 updated_ms: 1000 - i,
                 team: None,
+                isolation: None,
             })
             .collect();
         app.dispatch_ui_event(UiEvent::SessionsLoaded {
@@ -8302,6 +9042,443 @@ mod tests {
         app.dispatch_ui_event(UiEvent::PointerMove { x: 112.5, y: 212.5 });
         app.dispatch_ui_event(UiEvent::Tick { now_ms: 2_220 });
         assert!(app.tooltip.active_render(2_220, false).is_none());
+        assert_eq!(app.compute_next_timer_ms(), None);
+    }
+
+    #[test]
+    fn w1_c_real_git_diff_line_mention_and_zero_repaint() {
+        use vf_harness_proto::workspace::{
+            GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind,
+        };
+
+        let mut app = rich_app(false);
+        app.set_now_ms(1_000);
+        let diff = GitDiffView {
+            git: true,
+            base: Some("dc737b5".to_owned()),
+            truncated: false,
+            files: vec![
+                GitFileDiff {
+                    path: "src/lib.rs".to_owned(),
+                    status: GitFileStatus::Modified,
+                    added: 1,
+                    removed: 1,
+                    binary: false,
+                    truncated: false,
+                    hunks: vec![GitDiffHunk {
+                        old_start: 41,
+                        old_lines: 2,
+                        new_start: 41,
+                        new_lines: 2,
+                        lines: vec![
+                            GitDiffLine {
+                                kind: GitLineKind::Removed,
+                                old_line: Some(41),
+                                new_line: None,
+                                text: "old".to_owned(),
+                            },
+                            GitDiffLine {
+                                kind: GitLineKind::Added,
+                                old_line: None,
+                                new_line: Some(42),
+                                text: "new".to_owned(),
+                            },
+                        ],
+                    }],
+                },
+                GitFileDiff {
+                    path: "bash_only.rs".to_owned(),
+                    status: GitFileStatus::Added,
+                    added: 1,
+                    removed: 0,
+                    binary: false,
+                    truncated: false,
+                    hunks: vec![GitDiffHunk {
+                        old_start: 0,
+                        old_lines: 0,
+                        new_start: 1,
+                        new_lines: 1,
+                        lines: vec![GitDiffLine {
+                            kind: GitLineKind::Added,
+                            old_line: None,
+                            new_line: Some(1),
+                            text: "fn x() {}".to_owned(),
+                        }],
+                    }],
+                },
+            ],
+        };
+        app.set_session_diff("rich", diff);
+        app.set_reduced_motion(true);
+        app.handle_hit_action("topbar:changes", "", &mut Vec::new());
+        app.set_reduced_motion(false);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" && h.payload == "src/lib.rs"));
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" && h.payload == "bash_only.rs"));
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "diff:mention_line" && h.payload == "src/lib.rs:42"));
+
+        let mut intents = Vec::new();
+        app.last_shift_down = false;
+        assert!(app.handle_hit_action("diff:mention_line", "src/lib.rs:42", &mut intents));
+        assert_eq!(app.composer.draft_for("rich", "main").text, "@src/lib.rs:L42 ");
+        assert!(intents.iter().any(|i| matches!(i, ClientIntent::FocusComposer)));
+        assert!(app.any_surface_anim_active());
+
+        app.last_shift_down = true;
+        assert!(app.handle_hit_action("diff:mention_line", "src/lib.rs:47", &mut intents));
+        assert_eq!(app.composer.draft_for("rich", "main").text, "@src/lib.rs:L42-47 ");
+
+        // Animation settles to zero repaint after 400ms
+        app.set_now_ms(1_400);
+        assert!(!app.any_surface_anim_active());
+        assert_eq!(app.deck_border_pulse(), 0.0);
+    }
+
+    #[test]
+    fn w1_c_worktree_launchpad_apply_and_archive() {
+        use vf_harness_proto::workspace::{ApplyPatchResult, GitDiffView, IsolationKind};
+
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let snap: PathSnapshot = serde_json::from_value(json!({
+            "addr": {"session": "wt-1", "branch": "main"}, "head": null, "rev": 1, "last_seq": 1,
+            "branches": [{"session_uid": "wt-1", "id": "main", "name": "main", "head_node_id": null, "rev": 1, "updated_ms": 1}]
+        }))
+        .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
+        app.load_path_snapshot(snap);
+        app.set_session_diff("wt-1", GitDiffView { git: true, base: None, files: Vec::new(), truncated: false });
+
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "launchpad:workspace_menu"));
+
+        let mut intents = Vec::new();
+        assert!(app.handle_hit_action("launchpad:set_workspace", "worktree", &mut intents));
+        assert!(app.launchpad_worktree);
+
+        // Preflight conflict disables confirm; clean preflight requires arming delay + Mod+Enter
+        app.set_now_ms(1_000);
+        app.handle_apply_patch_result(
+            "worktree",
+            "wt-1",
+            true,
+            ApplyPatchResult {
+                applied: false,
+                dry_run: true,
+                files: vec!["src/lib.rs".to_owned()],
+                conflicts: Vec::new(),
+                message: String::new(),
+            },
+            &mut intents,
+        );
+        // Bare Enter never confirms; Mod+Enter before 500ms arming delay does not confirm
+        let out_bare = app.route_phase_two_key(false, false, false, false, "Enter", false);
+        assert!(out_bare.is_some_and(|v| v.is_empty()));
+        let out_early = app.route_phase_two_key(true, false, false, false, "Enter", false);
+        assert!(out_early.is_some_and(|v| v.is_empty()));
+        app.set_now_ms(1_600);
+        let out_armed = app.route_phase_two_key(true, false, false, false, "Enter", false);
+        assert!(out_armed.is_some_and(|v| v.iter().any(|i| matches!(i, ClientIntent::ApplyWorktree { dry_run: false, .. }))));
+
+        app.handle_apply_patch_result(
+            "worktree",
+            "wt-1",
+            false,
+            ApplyPatchResult {
+                applied: false,
+                dry_run: true,
+                files: vec!["src/lib.rs".to_owned()],
+                conflicts: vec!["src/lib.rs".to_owned()],
+                message: "conflict".to_owned(),
+            },
+            &mut intents,
+        );
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "worktree:apply_confirm"));
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "worktree:apply_cancel"));
+
+        // Real ServerEvent triggers diff refresh
+        use vf_harness_proto::events::{RunPhase, ServerEvent};
+        use vf_harness_proto::tree::ExecStatus;
+        assert!(VfWebApp::should_refresh_diff(&ServerEvent::ToolCallUpdated {
+            session_uid: "s".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 1,
+            call_node_id: 2,
+            tool: "bash".to_owned(),
+            status: ExecStatus::Done,
+        }));
+        assert!(VfWebApp::should_refresh_diff(&ServerEvent::RunState {
+            session_uid: "s".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 1,
+            epoch: 1,
+            phase: RunPhase::Done,
+            resume_turn_key: None,
+        }));
+        assert!(!VfWebApp::should_refresh_diff(&ServerEvent::RunState {
+            session_uid: "s".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 1,
+            epoch: 1,
+            phase: RunPhase::Running,
+            resume_turn_key: None,
+        }));
+        assert!(VfWebApp::should_refresh_diff(&ServerEvent::FileRollbackSettled {
+            session_uid: "s".to_owned(),
+            branch_id: "main".to_owned(),
+            node_id: 3,
+            outcomes: Vec::new(),
+        }));
+
+        // Dirty worktree archive opens Keep/Discard modal
+        app.sessions.rows.push(SessionSummary {
+            uid: "wt-1".to_owned(),
+            workspace: "vesperforge".to_owned(),
+            title: "wt".to_owned(),
+            archived: false,
+            meta_rev: 2,
+            branch_count: 1,
+            preview: String::new(),
+            status: crate::state::SessionStatus::Idle,
+            updated_ms: 1,
+            team: None,
+            isolation: Some(IsolationKind::Worktree),
+        });
+        assert!(app.handle_hit_action("sessions:archive", "wt-1", &mut intents));
+        assert!(intents.iter().any(|i| matches!(i, ClientIntent::CheckArchiveWorktree { .. })));
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    #[test]
+    fn w1_c_bento_and_chrome_copy_whitelist() {
+        let allowed_chrome: &[&str] = &[
+            "New session", "Active", "vesperforge", "affine-native",
+            "Details", "Trail", "Changes", "Team", "Apply",
+            "Send", "Stop", "Stop all", "Ask", "Full access",
+            "In place", "Worktree", "Warm", "Start a team", "External",
+            "Needs approval", "Running", "Idle",
+            "Thought 6.0s", "Thought 8.0s", "steps", "Picked up", "lead",
+            "Why does fetch give up on the first timeout?",
+            "Add a retry with backoff to fetch() and keep the tests green.",
+            "Compare against this screenshot and list what is still off.",
+            "Steer or queue a follow-up", "Ask, or type / for commands", "Direct the team",
+            "Decoding", "KV", "prefill", "steer", "lanes", "tok",
+            "Allow once", "Deny", "Deny and steer", "workspace write",
+            "Read 4 files", "Lead", "Coordinating 2 tasks",
+            "fetch retry backoff", "Port CLI flags to derive", "Release 0.9 checklist",
+            "Explain scheduler admission", "Glass alignment check", "Profile cold start",
+            "Mobile table selection", "y-octo export bench",
+            "Freeze main and list what blocks 0.9.",
+            "Verify liquid glass and hover feedback on every clickable control.",
+            "report ready, 3 findings", "patch ready, 2 files",
+            "Two blockers. Hover and press feedback is missing on some controls, and the glass tiers drift",
+            "between light and dark.", "refreshes the glass snapshots.", ". worker-2",
+            "2 running", "@Everyone", "@Lead", "Workspace write", "tok/s", "worker-2 wants to run",
+            "Splitting this in two. worker-1 audits hover and press states in",
+            ". worker-2 refreshes the glass snapshots.",
+            "All 12 tests pass. The retry is exponential from 200 ms, capped at 5 s, and only fires on timeouts, so other errors still surface immediately.",
+            "calls send once and returns the first error, so a single timeout fails the whole call.",
+            "I'll add the retry in one place so every caller gets it.",
+            "Fixed optical centering in", "and the glass budget check. Context accounting now matches the pill.",
+            "covers the cap and the timeout-only path. Callers need no cha",
+            "DeepSeek-V4.1", "Qwen3.8-27B", "High", "Qwen4-35B-A3B",
+            "Resume fetch retry backoff", "Review 3 modified files", "New session",
+            "worker-1", "worker-2", "worker-3", "worker-4", "worker-5", "worker-6",
+            "worker-7", "worker-8", "worker-9", "worker-10", "worker-11", "spawned", "wants to run",
+        ];
+
+        for (name, vw, vh) in [
+            ("bento-4", 1440.0, 900.0),
+            ("bento-6", 1440.0, 900.0),
+            ("bento-12", 1440.0, 900.0),
+            ("changes-3-open", 1440.0, 900.0),
+            ("changes-8-collapsed", 1440.0, 900.0),
+            ("changes-apply-header", 1440.0, 900.0),
+            ("launchpad-worktree-chip", 1440.0, 900.0),
+            ("peek-running", 1440.0, 900.0),
+        ] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.load_demo_state(name);
+            let frame = app.render_frame(vw, vh, 1.0);
+            assert!(!frame.scene.commands.is_empty(), "{name} rendered empty");
+            crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &[], allowed_chrome);
+            if name == "bento-12" {
+                assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == "team"));
+            }
+            if name == "changes-apply-header" {
+                for tab in ["details", "trail", "changes"] {
+                    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "missing tab {tab}");
+                }
+                assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == "team"));
+            }
+            if name == "peek-running" {
+                for tab in ["details", "trail", "changes", "team"] {
+                    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "peek missing tab {tab}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w1_c_changes_three_long_files_with_footers_scroll_to_bottom() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_connection_connected();
+        let make_patch = |path: &str| {
+            let mut body = String::new();
+            for i in 1..=20 {
+                body.push_str(&format!("+let line_{i} = \"value_{i}\";\n"));
+            }
+            format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,20 @@\n{body}")
+        };
+        let patch = format!(
+            "{}{}{}",
+            make_patch("src/one.rs"),
+            make_patch("src/two.rs"),
+            make_patch("src/three.rs")
+        );
+        app.apply_session_diff_json(
+            &serde_json::json!({
+                "session_uid": "s1",
+                "git": true,
+                "patch": patch,
+                "files": [
+                    { "path": "src/one.rs", "status": "modified", "added": 20, "removed": 0, "binary": false, "truncated": false },
+                    { "path": "src/two.rs", "status": "modified", "added": 20, "removed": 0, "binary": false, "truncated": false },
+                    { "path": "src/three.rs", "status": "modified", "added": 20, "removed": 0, "binary": false, "truncated": false }
+                ]
+            })
+            .to_string(),
+        );
+        app.right_stage_mode = crate::inspector::RightStageMode::Changes;
+        app.inspector_open = true;
+
+        let _ = app.render_frame(1280.0, 620.0, 1.0);
+        assert!(app.right_stage_metrics.max_scroll_y > 0.0);
+
+        let _ = app.dispatch_ui_event(UiEvent::Wheel {
+            x: 1120.0,
+            y: 300.0,
+            delta_x: 0.0,
+            delta_y: 5000.0,
+            modifiers: KeyModifiers::default(),
+        });
+        let frame = app.render_frame(1280.0, 620.0, 1.0);
+        assert!(app.diff_scroll_y > 0.0);
+
+        let last_footer = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|h| h.action == "diff:expand" && h.payload == "src/three.rs")
+            .expect("third file should render a +N lines footer");
+        assert!(
+            last_footer.rect.bottom() <= 620.0,
+            "last file footer bottom {} must fit inside viewport 620.0",
+            last_footer.rect.bottom()
+        );
+    }
+
+    #[test]
+    fn w1_c_member_peek_scrolls_when_lead_has_no_changes_and_apply_timer_arms() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_connection_connected();
+        assert!(app.state.git_diff.is_none());
+
+        let long_line = "let very_long_identifier_name_that_exceeds_drawer_width = 1234567890_1234567890_1234567890;";
+        let make_patch = |path: &str| {
+            let mut body = format!("+{long_line}\n");
+            for i in 2..=18 {
+                body.push_str(&format!("+let m_{i} = {i};\n"));
+            }
+            format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,18 @@\n{body}")
+        };
+        let patch = format!(
+            "{}{}{}",
+            make_patch("src/m1.rs"),
+            make_patch("src/m2.rs"),
+            make_patch("src/m3.rs")
+        );
+        let team_snap = serde_json::json!({
+            "team_id": 1,
+            "name": "t",
+            "lead_uid": "lead",
+            "members": [
+                { "uid": "lead", "name": "Lead", "role": "lead", "status": "idle", "branch_id": "main" },
+                { "uid": "w1", "name": "worker-1", "role": "worker", "status": "running", "branch_id": "main" }
+            ]
+        });
+        app.apply_team_snapshot_json(&team_snap.to_string());
+        app.apply_member_diff_json(
+            "w1",
+            &serde_json::json!({
+                "session_uid": "w1",
+                "git": true,
+                "patch": patch,
+                "files": [
+                    { "path": "src/m1.rs", "status": "modified", "added": 18, "removed": 0, "binary": false, "truncated": false },
+                    { "path": "src/m2.rs", "status": "modified", "added": 18, "removed": 0, "binary": false, "truncated": false },
+                    { "path": "src/m3.rs", "status": "modified", "added": 18, "removed": 0, "binary": false, "truncated": false }
+                ]
+            })
+            .to_string(),
+        );
+        app.right_stage_mode = crate::inspector::RightStageMode::MemberPeek {
+            member_uid: "w1".to_owned(),
+        };
+        app.inspector_open = true;
+
+        let frame1 = app.render_frame(1280.0, 620.0, 1.0);
+        assert!(app.right_stage_metrics.max_scroll_y > 0.0);
+
+        let line_hit = frame1
+            .scene
+            .hit_regions
+            .iter()
+            .find(|h| h.action == "diff:mention_line" && h.payload == "src/m1.rs:1")
+            .expect("member peek line hit");
+        let _ = app.dispatch_ui_event(UiEvent::Wheel {
+            x: line_hit.rect.x + 8.0,
+            y: line_hit.rect.y + 8.0,
+            delta_x: 120.0,
+            delta_y: 0.0,
+            modifiers: KeyModifiers::default(),
+        });
+        assert!(app.diff_scroll_x.get("src/m1.rs").copied().unwrap_or(0.0) > 0.0);
+
+        let _ = app.dispatch_ui_event(UiEvent::Wheel {
+            x: 1120.0,
+            y: 300.0,
+            delta_x: 0.0,
+            delta_y: 5000.0,
+            modifiers: KeyModifiers::default(),
+        });
+        let frame2 = app.render_frame(1280.0, 620.0, 1.0);
+        assert!(app.diff_scroll_y > 0.0);
+        let last_footer = frame2
+            .scene
+            .hit_regions
+            .iter()
+            .find(|h| h.action == "diff:expand" && h.payload == "src/m3.rs")
+            .expect("member third file should render a +N lines footer");
+        assert!(last_footer.rect.bottom() <= 620.0);
+
+        app.now_ms = 1000;
+        app.apply_dialog = Some(crate::inspector::ApplyPreflightDialog {
+            target: crate::inspector::ApplyTarget::Worktree {
+                session_uid: "s1".to_owned(),
+            },
+            target_label: "main".to_owned(),
+            result: crate::state::ApplyPatchResult {
+                dry_run: true,
+                applied: false,
+                target: "main".to_owned(),
+                files: vec!["src/a.rs".to_owned()],
+                error: None,
+            },
+            applying: false,
+            opened_at_ms: 1000,
+        });
+        assert_eq!(app.compute_next_timer_ms(), Some(500));
+        app.now_ms = 1500;
         assert_eq!(app.compute_next_timer_ms(), None);
     }
 }

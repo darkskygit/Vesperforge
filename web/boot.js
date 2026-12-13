@@ -1423,6 +1423,7 @@ async function loadBranchSnapshot(sessionUid, branchId) {
       const bid = client.active_branch_id() || branch;
       syncUrlLocation(uid, bid);
       connectEventStream(uid, bid, snapshotLastSeq);
+      fetchSessionDiffAndWorktree(uid);
       // The next frame reads the session list. Rust keeps one read in flight at a time.
       dispatchAndExecute({ type: "sessions_stale" });
       scheduleRender();
@@ -1715,6 +1716,150 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       }
       break;
     }
+    case "new_worktree_session": {
+      const generation = addressGeneration;
+      const { status, data: opened } = await postJsonWithStatus("/v1/sessions", {
+        cwd: intent.cwd,
+        worktree: true,
+      });
+      if (generation !== addressGeneration) break;
+      if (status === 401) {
+        requireSignIn(generation);
+      } else if (opened?.session) {
+        await loadBranchSnapshot(opened.session, opened.branch || "main");
+      } else {
+        await dispatchAndExecute({
+          type: "session_create_failed",
+          message: opened?.message || (status ? `HTTP ${status}` : "The worktree session could not be created."),
+        });
+      }
+      break;
+    }
+    case "fetch_session_diff":
+      await fetchSessionDiffAndWorktree(intent.session_uid);
+      break;
+    case "fetch_worktree_info":
+      await fetchWorktreeInfo(intent.session_uid);
+      break;
+    case "load_member_peek": {
+      if (!intent.session_uid) break;
+      const sid = encodeURIComponent(intent.session_uid);
+      const [branchRes, diffRes] = await Promise.all([
+        getText(`/v1/sessions/${sid}/branches/main`),
+        getText(`/v1/sessions/${sid}/diff`),
+      ]);
+      if (client) {
+        client.set_member_peek_json(
+          intent.session_uid,
+          branchRes.ok ? branchRes.text : null,
+          diffRes.ok ? diffRes.text : null,
+        );
+        scheduleRender();
+      }
+      break;
+    }
+    case "apply_worktree": {
+      if (!intent.session_uid) break;
+      const res = await postTextJson(
+        `/v1/sessions/${encodeURIComponent(intent.session_uid)}/worktree/apply`,
+        { dry_run: Boolean(intent.dry_run) },
+      );
+      if (res.status === 401) {
+        requireSignIn(intentGeneration);
+        break;
+      }
+      if (client) {
+        const nextIntents = JSON.parse(
+          client.handle_apply_patch_result_json(
+            "worktree",
+            intent.session_uid,
+            res.ok,
+            Boolean(intent.dry_run),
+            res.text || JSON.stringify({ message: `HTTP ${res.status}` }),
+          ),
+        );
+        scheduleRender();
+        for (const next of nextIntents) await executeIntent(next, intentGeneration);
+      }
+      break;
+    }
+    case "apply_team_member_patch": {
+      if (typeof intent.team_id !== "number" || !intent.session_uid) break;
+      const res = await postTextJson(
+        `/v1/teams/${encodeURIComponent(String(intent.team_id))}/members/${encodeURIComponent(intent.session_uid)}/apply-patch`,
+        { dry_run: Boolean(intent.dry_run) },
+      );
+      if (res.status === 401) {
+        requireSignIn(intentGeneration);
+        break;
+      }
+      if (client) {
+        const nextIntents = JSON.parse(
+          client.handle_apply_patch_result_json(
+            "team",
+            intent.session_uid,
+            res.ok,
+            Boolean(intent.dry_run),
+            res.text || JSON.stringify({ message: `HTTP ${res.status}` }),
+          ),
+        );
+        scheduleRender();
+        for (const next of nextIntents) await executeIntent(next, intentGeneration);
+      }
+      break;
+    }
+    case "check_archive_worktree": {
+      if (!intent.session_uid) break;
+      const res = await getText(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/diff`);
+      if (res.status === 401) {
+        requireSignIn(intentGeneration);
+        break;
+      }
+      if (res.ok && client) {
+        const nextIntents = JSON.parse(
+          client.handle_archive_diff_check_json(intent.session_uid, res.text),
+        );
+        scheduleRender();
+        for (const next of nextIntents) await executeIntent(next, intentGeneration);
+      } else if (client) {
+        client.handle_archive_check_error(intent.session_uid, errorMessage(res.text, res.status));
+        scheduleRender();
+      }
+      break;
+    }
+    case "remove_worktree_and_archive": {
+      if (!intent.session_uid) break;
+      try {
+        const delRes = await fetch(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/worktree`, {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        if (delRes.status === 401) {
+          requireSignIn(intentGeneration);
+          break;
+        }
+        if (!delRes.ok && delRes.status !== 404) {
+          const msg = errorMessage(await delRes.text(), delRes.status);
+          if (client) {
+            client.handle_archive_check_error(intent.session_uid, msg);
+            scheduleRender();
+          }
+          break;
+        }
+      } catch (err) {
+        if (client) {
+          client.handle_archive_check_error(intent.session_uid, String(err));
+          scheduleRender();
+        }
+        break;
+      }
+      await updateSession({
+        session_uid: intent.session_uid,
+        expected_meta_rev: intent.expected_meta_rev,
+        archived: true,
+      });
+      break;
+    }
     case "edit_session_title":
       editSessionTitle(intent);
       break;
@@ -1965,6 +2110,68 @@ function editSessionTitle({ session_uid: sessionUid, rect, title }) {
   }, 0);
 }
 
+async function postTextJson(url, body) {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "same-origin",
+      body: jsonBody(body),
+    });
+    return { ok: res.ok, status: res.status, text: await res.text() };
+  } catch (err) {
+    return { ok: false, status: 0, text: JSON.stringify({ message: String(err) }) };
+  }
+}
+
+const diffRefreshState = { inFlight: false, dirty: false, seq: 0, sessionUid: "" };
+let lastPeekRefreshMs = 0;
+
+async function refreshSessionDiff(sessionUid) {
+  if (!client || !sessionUid) return;
+  if (diffRefreshState.sessionUid !== sessionUid) {
+    diffRefreshState.inFlight = false;
+    diffRefreshState.dirty = false;
+    diffRefreshState.sessionUid = sessionUid;
+  }
+  if (diffRefreshState.inFlight) {
+    diffRefreshState.dirty = true;
+    return;
+  }
+  diffRefreshState.inFlight = true;
+  diffRefreshState.dirty = false;
+  const seq = ++diffRefreshState.seq;
+  try {
+    const diffRes = await getText(`/v1/sessions/${encodeURIComponent(sessionUid)}/diff`);
+    if (seq !== diffRefreshState.seq || !client || client.active_session_uid() !== sessionUid) return;
+    if (diffRes.ok) {
+      client.set_session_diff_json(sessionUid, diffRes.text);
+      scheduleRender();
+    }
+  } finally {
+    diffRefreshState.inFlight = false;
+    if (diffRefreshState.dirty && client && client.active_session_uid() === sessionUid) {
+      diffRefreshState.dirty = false;
+      refreshSessionDiff(sessionUid);
+    }
+  }
+}
+
+async function fetchWorktreeInfo(sessionUid) {
+  if (!client || !sessionUid) return;
+  const res = await getText(`/v1/sessions/${encodeURIComponent(sessionUid)}/worktree`);
+  if (!client || client.active_session_uid() !== sessionUid) return;
+  try {
+    client.set_worktree_info_json(sessionUid, res.ok ? res.text : null);
+    scheduleRender();
+  } catch (_) {}
+}
+
+async function fetchSessionDiffAndWorktree(sessionUid) {
+  if (!client || !sessionUid) return;
+  await Promise.all([refreshSessionDiff(sessionUid), fetchWorktreeInfo(sessionUid)]);
+}
+
 async function postJsonWithStatus(url, body) {
   try {
     const res = await fetch(url, {
@@ -2079,6 +2286,11 @@ function connectTeamEventStream(teamId, minAfter = 0) {
       if (needsRefresh) {
         loadTeamSnapshot(teamId, true);
       }
+      const peekUid = typeof client.active_peek_session_uid === "function" ? client.active_peek_session_uid() : null;
+      if (peekUid && Date.now() - lastPeekRefreshMs >= 1000) {
+        lastPeekRefreshMs = Date.now();
+        executeIntent({ kind: "load_member_peek", session_uid: peekUid }, generation);
+      }
     } catch (err) {
       console.error("ingest_team_event failed", err);
     }
@@ -2183,6 +2395,13 @@ function connectEventStream(sessionUid, branchId, minAfter = 0) {
             deliverToSurfaceEntry(entry, msg);
           }
         }
+      }
+      if (inner && (
+        (inner.type === "tool_call_updated" && (inner.status === "done" || inner.status === "failed" || inner.status === "denied")) ||
+        (inner.type === "run_state" && inner.phase !== "running") ||
+        inner.type === "file_rollback_settled"
+      )) {
+        refreshSessionDiff(sessionUid);
       }
       scheduleRender();
     } catch (err) {

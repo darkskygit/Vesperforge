@@ -483,7 +483,16 @@ fn draw_rail_row(
     }
 
     // Left-aligned single-line title (14px from rail left = row_rect.x + 8px)
-    let title_x = row_rect.x + 8.0;
+    let mut title_x = row_rect.x + 8.0;
+    if row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree) {
+        scene.icon(
+            IconId::Branch,
+            Rect::new(title_x, cy - 6.0, 12.0, 12.0),
+            pal.fg3,
+            ICON_STROKE,
+        );
+        title_x += 16.0;
+    }
     let title_max_w = (right_x - status_w - title_x).max(40.0);
     let title = short_session_title(&row.title, &row.uid);
     let clipped = truncate_end(measurer, &title, ui_tm.size, false, title_max_w);
@@ -588,6 +597,7 @@ mod tests {
             status: SessionStatus::Idle,
             updated_ms: 0,
             team: None,
+            isolation: None,
         });
         assert!(should_auto_collapse_rail(&sessions, false, Some("s1"), 1440.0));
         assert!(!should_auto_collapse_rail(&sessions, true, Some("s1"), 1440.0));
