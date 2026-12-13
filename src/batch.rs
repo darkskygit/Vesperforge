@@ -2055,21 +2055,27 @@ fn decode_tick<'model>(
             return Ok(true);
         }
     }
-    // VESPERFORGE_DSV41_COPY_BATCH=0 runs the ordinary decode path for comparison.
+    // VESPERFORGE_DSV41_COPY_BATCH=0 runs the ordinary decode path for comparison on DeepSeek.
     let copy_batch = ready.len() >= 2
         && !run.observe_margins
-        && model.kind() == precision::ModelKind::DeepSeek41
-        && std::env::var_os("VESPERFORGE_DSV41_COPY_BATCH").as_deref()
-            != Some(std::ffi::OsStr::new("0"));
+        && match model.kind() {
+            precision::ModelKind::DeepSeek41 => {
+                std::env::var_os("VESPERFORGE_DSV41_COPY_BATCH").as_deref()
+                    != Some(std::ffi::OsStr::new("0"))
+            }
+            precision::ModelKind::Inkling2 => true,
+            _ => false,
+        };
     let mut ready = ready.as_slice();
     for &width in text_engine::decode_widths(ready.len()) {
         let (group, rest) = ready.split_at(width);
         if copy_batch
             && width >= 2
             && group.iter().any(|&slot| {
-                slots[slot]
-                    .as_ref()
-                    .is_some_and(|lane| lane.session.copy_ready())
+                slots[slot].as_ref().is_some_and(|lane| {
+                    lane.generation.limit - lane.generation.ids.len() >= 2
+                        && lane.session.copy_ready()
+                })
             })
         {
             decode_copy_batch(model, slots, group, run)?;

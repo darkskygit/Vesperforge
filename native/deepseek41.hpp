@@ -123,6 +123,7 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      bool maintain_dspark = true);
 
 inline constexpr int MAX_COHORT_VERIFY_ROWS = 6;
+inline constexpr int MAX_COPY_BATCH_EMIT = 8;
 inline constexpr size_t MAX_COHORT_VERIFY_LANES = 4;
 
 struct VerifyCohortLane {
@@ -134,7 +135,7 @@ struct VerifyCohortLane {
 };
 
 struct CopyBatchStep {
-    std::array<uint32_t, MAX_COHORT_VERIFY_ROWS> emitted{};
+    std::array<uint32_t, MAX_COPY_BATCH_EMIT> emitted{};
     uint32_t count = 0;
     uint32_t drafted = 0;
     uint32_t accepted = 0;

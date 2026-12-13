@@ -1149,6 +1149,156 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
     return res;
 }
 
+std::vector<MtpVerifyResult> forward_mtp_verify_batch(
+    const Inkling2Model& model,
+    std::span<const PrefillLane> lanes,
+    vf::precision::Plan plan,
+    std::span<const uint32_t> stop_ids,
+    std::span<const std::span<const uint32_t>> per_lane_stop_ids) {
+    vf::precision::check(plan);
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    const auto& cfg = model.config;
+    if (lanes.empty() || lanes.size() > 4) {
+        throw std::invalid_argument("Inkling2 mtp_verify_batch supports 1..4 lanes");
+    }
+    if (!per_lane_stop_ids.empty() && per_lane_stop_ids.size() != lanes.size()) {
+        throw std::invalid_argument("Inkling2 mtp_verify_batch stop list count mismatch");
+    }
+
+    std::vector<StepMark> saved;
+    std::vector<int> ends;
+    saved.reserve(lanes.size());
+    ends.reserve(lanes.size() + 1);
+    ends.push_back(0);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        if (!lane.session) {
+            throw std::invalid_argument("Inkling2 mtp_verify_batch lane has null session");
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (lanes[j].session == lane.session) {
+                throw std::invalid_argument("Inkling2 mtp_verify_batch requires distinct sessions");
+            }
+        }
+        const int seq_len = static_cast<int>(lane.tokens.size());
+        if (seq_len < 1 || seq_len > cfg.swa_ring_slack) {
+            throw std::invalid_argument("Inkling2 mtp_verify_batch supports 1..swa_ring_slack tokens per lane");
+        }
+        ends.push_back(ends.back() + seq_len);
+    }
+    if (ends.back() > 16) {
+        throw std::invalid_argument("Inkling2 mtp_verify_batch supports at most 16 total rows");
+    }
+    for (const auto& lane : lanes) {
+        saved.push_back(lane.session->capture_step_mark());
+    }
+    struct RollbackGuard {
+        std::span<const PrefillLane> lanes;
+        const std::vector<StepMark>& saved;
+        bool committed = false;
+        ~RollbackGuard() {
+            if (!committed) {
+                for (size_t i = 0; i < saved.size(); ++i) {
+                    lanes[i].session->restore_step_mark(saved[i]);
+                }
+            }
+        }
+    } guard{lanes, saved, false};
+
+    TrunkResult tr = run_trunk_cohort(
+        model, lanes, /*exact_lanes=*/true, /*full_logits=*/true,
+        /*update_positions_and_mtp=*/false, /*capture_sconv_inputs=*/true,
+        /*single_stream_decode=*/false);
+
+    Array argmax_arr = mx::argmax(tr.logits, -1);
+    Array finite = mx::all(mx::isfinite(tr.logits));
+    mx::eval({argmax_arr, finite});
+    if (!finite.item<bool>()) {
+        throw std::runtime_error("non-finite Inkling2 verification logits");
+    }
+
+    const uint32_t* arg_ptr = argmax_arr.data<uint32_t>();
+    std::vector<MtpVerifyResult> results(lanes.size());
+    std::vector<int> kept_counts(lanes.size(), 0);
+    std::vector<Array> pending;
+
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto& sess = *lanes[i].session;
+        const int saved_pos = saved[i].position;
+        const int s0 = ends[i];
+        const int s1 = ends[i + 1];
+        const int seq_len = s1 - s0;
+        const auto lane_stops = per_lane_stop_ids.empty() ? stop_ids : per_lane_stop_ids[i];
+
+        auto& res = results[i];
+        res.argmax.resize(static_cast<size_t>(seq_len));
+        for (int k = 0; k < seq_len; ++k) {
+            res.argmax[static_cast<size_t>(k)] = static_cast<int32_t>(arg_ptr[s0 + k]);
+        }
+
+        int accepted = 0;
+        for (int k = 0; k + 1 < seq_len; ++k) {
+            const int32_t tok = res.argmax[static_cast<size_t>(k)];
+            const bool is_stop = std::find(lane_stops.begin(), lane_stops.end(),
+                                           static_cast<uint32_t>(tok)) != lane_stops.end();
+            if (tok == lanes[i].tokens[static_cast<size_t>(k + 1)] && !is_stop) {
+                ++accepted;
+            } else {
+                break;
+            }
+        }
+        const int kept = accepted + 1;
+        kept_counts[i] = kept;
+        res.accepted_drafts = accepted;
+        res.kept_inputs = kept;
+        res.emitted.reserve(static_cast<size_t>(kept));
+        for (int k = 0; k < kept; ++k) {
+            res.emitted.push_back(res.argmax[static_cast<size_t>(k)]);
+        }
+
+        const auto lane_prefix = [s0, kept](const Array& input) {
+            return mx::slice(input, {s0, 0}, {s0 + kept, input.shape(1)});
+        };
+        if (kept < seq_len) {
+            for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+                sess.kv_slot(cid).truncate(saved_pos + kept);
+                const auto& inputs = tr.verify_sconv_inputs[cid].value();
+                const auto& before = saved[i].sconv_states[cid];
+                auto& conv = sess.sconv_state(cid);
+                conv.k_conv = next_sconv_state(before.k_conv, lane_prefix(inputs.k_in));
+                conv.v_conv = next_sconv_state(before.v_conv, lane_prefix(inputs.v_in));
+                conv.attn_conv = next_sconv_state(before.attn_conv, lane_prefix(inputs.attn_in));
+                conv.mlp_conv = next_sconv_state(before.mlp_conv, lane_prefix(inputs.mlp_in));
+            }
+        }
+
+        if (!sess.dspark_disabled() && !tr.target_hiddens.empty()) {
+            std::vector<Array> lane_targets;
+            std::vector<Array> last_h;
+            lane_targets.reserve(4);
+            last_h.reserve(4);
+            for (int t = 0; t < 4; ++t) {
+                Array seg = lane_prefix(tr.target_hiddens[static_cast<size_t>(t)]);
+                last_h.push_back(mx::slice(seg, {kept - 1, 0}, {kept, cfg.hidden_size}));
+                lane_targets.push_back(std::move(seg));
+            }
+            inject_mtp_context_kv(model, sess, lane_targets, saved_pos, true);
+            for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+                sess.mtp_kv(ml).retain_roots(saved_pos, pending);
+            }
+            sess.set_last_target_hiddens(std::move(last_h));
+        }
+        sess.collect_state_roots(pending);
+    }
+
+    mx::eval(pending);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        lanes[i].session->set_position(saved[i].position + kept_counts[i]);
+    }
+    guard.committed = true;
+    return results;
+}
+
 }  // namespace vf::inkling2
 
 // ---------------------------------------------------------------------------

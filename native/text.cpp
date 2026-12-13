@@ -2014,10 +2014,10 @@ static_assert(sizeof(bool) == 1);
 static_assert(sizeof(CopyBatchLane) == 16 && alignof(CopyBatchLane) == 8);
 static_assert(offsetof(CopyBatchLane, session) == 0 && offsetof(CopyBatchLane, token) == 8 &&
               offsetof(CopyBatchLane, max_emit) == 12);
-static_assert(sizeof(dsv41::CopyBatchStep) == 40 && alignof(dsv41::CopyBatchStep) == 4);
-static_assert(offsetof(dsv41::CopyBatchStep, emitted) == 0 && offsetof(dsv41::CopyBatchStep, count) == 24 &&
-              offsetof(dsv41::CopyBatchStep, drafted) == 28 && offsetof(dsv41::CopyBatchStep, accepted) == 32 &&
-              offsetof(dsv41::CopyBatchStep, nonfinite) == 36);
+static_assert(sizeof(dsv41::CopyBatchStep) == 48 && alignof(dsv41::CopyBatchStep) == 4);
+static_assert(offsetof(dsv41::CopyBatchStep, emitted) == 0 && offsetof(dsv41::CopyBatchStep, count) == 32 &&
+              offsetof(dsv41::CopyBatchStep, drafted) == 36 && offsetof(dsv41::CopyBatchStep, accepted) == 40 &&
+              offsetof(dsv41::CopyBatchStep, nonfinite) == 44);
 
 struct BatchCounts {
     std::array<uint64_t, 5> ticks_by_width{};
@@ -7236,6 +7236,110 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
         ++stats.steps;
         stats.draft_tokens += rows - 1;
         stats.committed += *count;
+    });
+}
+
+extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, size_t count,
+                                             uint32_t plan, vf::dsv41::CopyBatchStep* out,
+                                             char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        using vf::dsv41::MAX_COHORT_VERIFY_LANES;
+        using vf::dsv41::MAX_COPY_BATCH_EMIT;
+        if (!lanes || !out || count < 2 || count > MAX_COHORT_VERIFY_LANES || !lanes[0].session ||
+            plan != vf::precision::exact) {
+            throw std::invalid_argument("invalid Inkling 2 DSpark batch arguments");
+        }
+        const auto& model = lanes[0].session->model;
+        if (!model.inkling2) {
+            throw std::invalid_argument("Inkling 2 DSpark batch requires an Inkling 2 model");
+        }
+        const auto& inkling = *model.inkling2;
+
+        std::array<std::array<int32_t, MAX_COPY_BATCH_EMIT>, MAX_COHORT_VERIFY_LANES> tokens{};
+        std::array<size_t, MAX_COHORT_VERIFY_LANES> rows{};
+        std::array<bool, MAX_COHORT_VERIFY_LANES> lane_dspark_ready{};
+        std::array<vf::inkling2::PrefillLane, MAX_COHORT_VERIFY_LANES> verify_lanes{};
+        std::array<std::span<const uint32_t>, MAX_COHORT_VERIFY_LANES> lane_stops{};
+        const int per_lane_row_cap = static_cast<int>(16 / count);
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& lane = lanes[i];
+            if (!lane.session || &lane.session->model != &model || !lane.session->inkling2 ||
+                lane.max_emit < 1 ||
+                std::any_of(lanes, lanes + i, [&](const auto& earlier) {
+                    return earlier.session == lane.session;
+                })) {
+                throw std::invalid_argument("invalid Inkling 2 DSpark batch lane");
+            }
+            auto& state = *lane.session;
+            auto& session = *state.inkling2;
+            vf::inkling2_validate(state, {&lane.token, 1}, nullptr, 1);
+
+            tokens[i][0] = static_cast<int32_t>(lane.token);
+            rows[i] = 1;
+            const bool ready = vf_inkling2_dspark_ready(lane.session);
+            lane_dspark_ready[i] = ready;
+            if (ready && lane.max_emit >= 2) {
+                const int capacity_rows =
+                    state.context_len > 0 ? state.context_len : inkling.config.max_position_embeddings;
+                const int draft_limit = std::min({
+                    inkling.config.mtp_block_size - 1,
+                    lane.max_emit - 1,
+                    per_lane_row_cap - 1,
+                    capacity_rows - session.position() - 1,
+                    inkling.config.swa_ring_slack - 1,
+                    MAX_COPY_BATCH_EMIT - 1,
+                });
+                if (draft_limit > 0) {
+                    const auto draft = vf::inkling2::forward_mtp_propose(inkling, session, tokens[i][0], plan);
+                    for (const int32_t next : draft.draft_tokens) {
+                        if (rows[i] > static_cast<size_t>(draft_limit) ||
+                            state.stops(static_cast<uint32_t>(next))) {
+                            break;
+                        }
+                        tokens[i][rows[i]++] = next;
+                    }
+                }
+            }
+            verify_lanes[i] = {&session, {tokens[i].data(), rows[i]}};
+            lane_stops[i] = state.stop_ids;
+        }
+
+        std::vector<vf::inkling2::MtpVerifyResult> results;
+        try {
+            results = vf::inkling2::forward_mtp_verify_batch(
+                inkling, {verify_lanes.data(), count}, plan, {}, {lane_stops.data(), count});
+        } catch (const std::runtime_error& err) {
+            if (std::string_view(err.what()).find("non-finite") != std::string_view::npos) {
+                for (size_t i = 0; i < count; ++i) {
+                    out[i] = {};
+                    out[i].nonfinite = true;
+                }
+                return;
+            }
+            throw;
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& res = results[i];
+            auto& step = out[i];
+            step = {};
+            for (size_t k = 0; k < res.emitted.size(); ++k) {
+                step.emitted[k] = static_cast<uint32_t>(res.emitted[k]);
+            }
+            step.count = static_cast<uint32_t>(res.emitted.size());
+            step.drafted = static_cast<uint32_t>(rows[i] - 1);
+            step.accepted = static_cast<uint32_t>(res.accepted_drafts);
+            step.nonfinite = false;
+
+            if (lane_dspark_ready[i]) {
+                auto& stats = lanes[i].session->inkling2_dspark_stats;
+                ++stats.steps;
+                stats.draft_tokens += step.drafted;
+                stats.accepted += step.accepted;
+                stats.committed += step.count;
+            }
+        }
     });
 }
 

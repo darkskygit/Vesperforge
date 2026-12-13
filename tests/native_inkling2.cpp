@@ -1378,6 +1378,267 @@ void test_dspark_prompt_threshold_is_latched_until_reset() {
     check(!at_limit.dspark_disabled() && at_limit.has_last_target_hiddens(), "reset restores DSpark eligibility");
 }
 
+void test_mtp_verify_batch_mixed_widths_and_parity() {
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.has_mtp = true;
+    const Inkling2Model model = build_synthetic_model(cfg, 1401);
+    const int vocab = cfg.unpadded_vocab_size;
+
+    const auto make_prompt = [vocab](int seed, int len) {
+        std::vector<int32_t> out(static_cast<size_t>(len));
+        for (int i = 0; i < len; ++i) {
+            out[static_cast<size_t>(i)] = (seed + i * 5) % vocab;
+        }
+        return out;
+    };
+    const auto truth_chain = [&](const std::vector<int32_t>& prompt, int32_t first_tok, int steps) {
+        std::vector<int32_t> seq{first_tok};
+        Inkling2Session probe(cfg);
+        (void)forward_prefill(model, probe, prompt);
+        int32_t cur = first_tok;
+        for (int s = 0; s < steps; ++s) {
+            std::vector<Inkling2Session*> one{&probe};
+            Array logits = forward_decode_batch(model, one, {&cur, 1});
+            Array arg = mx::argmax(logits, -1);
+            mx::eval(arg);
+            cur = static_cast<int32_t>(arg.data<uint32_t>()[0]);
+            seq.push_back(cur);
+        }
+        return seq;
+    };
+    const auto check_mtp_parity = [&](const Inkling2Session& a, const Inkling2Session& b,
+                                      int32_t cur, const char* tag) {
+        check(a.has_last_target_hiddens() == b.has_last_target_hiddens(),
+              std::string(tag) + " has_last_target_hiddens mismatch");
+        if (a.has_last_target_hiddens()) {
+            const auto& ha = a.last_target_hiddens();
+            const auto& hb = b.last_target_hiddens();
+            check(ha.size() == hb.size(), std::string(tag) + " last_target_hiddens count mismatch");
+            for (size_t t = 0; t < ha.size(); ++t) {
+                check(bits_equal(ha[t], hb[t]), std::string(tag) + " last_target_hiddens mismatch");
+            }
+            for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+                const auto& ka = a.mtp_kv(ml);
+                const auto& kb = b.mtp_kv(ml);
+                check(ka.length() == kb.length(), std::string(tag) + " mtp_kv length mismatch");
+                if (ka.is_global) {
+                    auto [k_a, v_a] = ka.global_pool.read_all(ka.length());
+                    auto [k_b, v_b] = kb.global_pool.read_all(kb.length());
+                    check(bits_equal(k_a, k_b) && bits_equal(v_a, v_b),
+                          std::string(tag) + " mtp global KV mismatch");
+                } else {
+                    check(bits_equal(ka.swa_ring.raw_k(), kb.swa_ring.raw_k()) &&
+                          bits_equal(ka.swa_ring.raw_v(), kb.swa_ring.raw_v()),
+                          std::string(tag) + " mtp SWA KV mismatch");
+                }
+            }
+            auto da = forward_mtp_propose(model, a, cur, vf::precision::exact);
+            auto db = forward_mtp_propose(model, b, cur, vf::precision::exact);
+            check(da.draft_tokens == db.draft_tokens, std::string(tag) + " post-verify propose mismatch");
+        }
+    };
+
+    // 1. W=4 mixed widths: lane 0 = 1 token (plain), lane 1 = 4 tokens with kept == 2 (< hist=3),
+    // lane 2 = 4 tokens with kept == 3 (3 <= kept < seq_len), lane 3 = 3 tokens with stop token hit.
+    {
+        const std::array<std::vector<int32_t>, 4> prompts = {{
+            make_prompt(3, 7),
+            make_prompt(5, 13),
+            make_prompt(2, 19),
+            make_prompt(1, 25),
+        }};
+        std::vector<Inkling2Session> batch_sess;
+        std::vector<Inkling2Session> serial_sess;
+        std::array<int32_t, 4> next_tok{};
+        for (int i = 0; i < 4; ++i) {
+            batch_sess.emplace_back(cfg);
+            serial_sess.emplace_back(cfg);
+            Array lb = forward_prefill(model, batch_sess.back(), prompts[static_cast<size_t>(i)]);
+            Array ls = forward_prefill(model, serial_sess.back(), prompts[static_cast<size_t>(i)]);
+            check(bits_equal(lb, ls), "prefill parity before mtp_verify_batch");
+            Array arg = mx::argmax(ls, -1);
+            mx::eval(arg);
+            next_tok[static_cast<size_t>(i)] = static_cast<int32_t>(arg.data<uint32_t>()[0]);
+        }
+
+        const auto lane0_tokens = std::vector<int32_t>{next_tok[0]};
+        auto lane1_tokens = truth_chain(prompts[1], next_tok[1], 3);
+        lane1_tokens[2] = (lane1_tokens[2] + 1) % vocab;  // accepts draft 0 -> kept == 2 (< hist=3)
+        auto lane2_tokens = truth_chain(prompts[2], next_tok[2], 3);
+        lane2_tokens[3] = (lane2_tokens[3] + 1) % vocab;  // accepts drafts 0..1 -> kept == 3 (< seq_len=4)
+        const auto lane3_truth = truth_chain(prompts[3], next_tok[3], 2);
+        const std::vector<int32_t> lane3_tokens{
+            next_tok[3],
+            lane3_truth[1],
+            (lane3_truth[2] + 1) % vocab,
+        };
+        const std::vector<uint32_t> empty_stops;
+        const std::vector<uint32_t> lane3_stops{static_cast<uint32_t>(lane3_truth[1])};
+        const std::array<std::span<const uint32_t>, 4> per_lane_stops = {
+            empty_stops, empty_stops, empty_stops, lane3_stops,
+        };
+
+        const std::array<PrefillLane, 4> batch_lanes = {{
+            {&batch_sess[0], lane0_tokens},
+            {&batch_sess[1], lane1_tokens},
+            {&batch_sess[2], lane2_tokens},
+            {&batch_sess[3], lane3_tokens},
+        }};
+        const auto batch_res = forward_mtp_verify_batch(
+            model, batch_lanes, vf::precision::exact, {}, per_lane_stops);
+        check(batch_res.size() == 4, "batch verify must return 4 results");
+
+        {
+            std::vector<Inkling2Session*> one{&serial_sess[0]};
+            Array l0 = forward_decode_batch(model, one, lane0_tokens);
+            Array a0 = mx::argmax(l0, -1);
+            mx::eval(a0);
+            check(batch_res[0].emitted.size() == 1 &&
+                  batch_res[0].emitted[0] == static_cast<int32_t>(a0.data<uint32_t>()[0]),
+                  "lane 0 single-token emitted mismatch");
+        }
+        const auto s1 = forward_mtp_verify(model, serial_sess[1], lane1_tokens);
+        const auto s2 = forward_mtp_verify(model, serial_sess[2], lane2_tokens);
+        const auto s3 = forward_mtp_verify(model, serial_sess[3], lane3_tokens, vf::precision::exact, lane3_stops);
+        check(batch_res[1].emitted == s1.emitted && batch_res[1].kept_inputs == 2,
+              "lane 1 partial-accept kept==2 mismatch vs W=1");
+        check(batch_res[2].emitted == s2.emitted && batch_res[2].kept_inputs == 3,
+              "lane 2 partial-accept kept==3 mismatch vs W=1");
+        check(batch_res[3].emitted == s3.emitted && batch_res[3].accepted_drafts == 0,
+              "lane 3 stop-token verify mismatch vs W=1");
+
+        for (int i = 0; i < 4; ++i) {
+            check(batch_sess[static_cast<size_t>(i)].position() == serial_sess[static_cast<size_t>(i)].position(),
+                  "post-verify position mismatch");
+            int32_t cur = batch_res[static_cast<size_t>(i)].emitted.back();
+            check_mtp_parity(batch_sess[static_cast<size_t>(i)], serial_sess[static_cast<size_t>(i)], cur, "w4");
+            for (int step = 0; step < 4; ++step) {
+                std::vector<Inkling2Session*> lb{&batch_sess[static_cast<size_t>(i)]};
+                std::vector<Inkling2Session*> ls{&serial_sess[static_cast<size_t>(i)]};
+                Array out_b = forward_decode_batch(model, lb, {&cur, 1});
+                Array out_s = forward_decode_batch(model, ls, {&cur, 1});
+                check(bits_equal(out_b, out_s), "post-verify decode logits must match W=1 at 0 ULP");
+                Array arg = mx::argmax(out_s, -1);
+                mx::eval(arg);
+                cur = static_cast<int32_t>(arg.data<uint32_t>()[0]);
+            }
+        }
+    }
+
+    // 2. W=2 upper bound (8 + 8 = 16 rows) + >16 rejection + duplicate session rejection.
+    {
+        const auto p0 = make_prompt(7, 11);
+        const auto p1 = make_prompt(13, 15);
+        Inkling2Session b0(cfg), b1(cfg), s0(cfg), s1(cfg);
+        Array l0 = forward_prefill(model, b0, p0);
+        (void)forward_prefill(model, s0, p0);
+        Array l1 = forward_prefill(model, b1, p1);
+        (void)forward_prefill(model, s1, p1);
+        Array a0 = mx::argmax(l0, -1);
+        Array a1 = mx::argmax(l1, -1);
+        mx::eval({a0, a1});
+        auto t0 = truth_chain(p0, static_cast<int32_t>(a0.data<uint32_t>()[0]), 7);
+        auto t1 = truth_chain(p1, static_cast<int32_t>(a1.data<uint32_t>()[0]), 7);
+        t1[5] = (t1[5] + 1) % vocab;  // partial reject at kept == 5 out of 8
+
+        const std::array<PrefillLane, 2> w2_lanes = {{{&b0, t0}, {&b1, t1}}};
+        const auto bres = forward_mtp_verify_batch(model, w2_lanes);
+        const auto r0 = forward_mtp_verify(model, s0, t0);
+        const auto r1 = forward_mtp_verify(model, s1, t1);
+        check(bres[0].emitted == r0.emitted && bres[0].kept_inputs == 8, "W=2 8+8 full accept mismatch");
+        check(bres[1].emitted == r1.emitted && bres[1].kept_inputs == 5, "W=2 8+8 partial accept mismatch");
+        check_mtp_parity(b0, s0, bres[0].emitted.back(), "w2-0");
+        check_mtp_parity(b1, s1, bres[1].emitted.back(), "w2-1");
+
+        std::vector<int32_t> nine(9, 1);
+        bool over16_threw = false;
+        try {
+            const std::array<PrefillLane, 2> over16 = {{{&b0, nine}, {&b1, t1}}};
+            (void)forward_mtp_verify_batch(model, over16);
+        } catch (const std::invalid_argument&) {
+            over16_threw = true;
+        }
+        check(over16_threw, "total_rows > 16 in mtp_verify_batch must throw");
+
+        bool dup_threw = false;
+        try {
+            const std::array<PrefillLane, 2> dup = {{{&b0, {t0.data(), 1}}, {&b0, {t0.data(), 1}}}};
+            (void)forward_mtp_verify_batch(model, dup);
+        } catch (const std::invalid_argument&) {
+            dup_threw = true;
+        }
+        check(dup_threw, "duplicate session in mtp_verify_batch must throw");
+    }
+
+    // 3. Mixed batch with one dspark_disabled() lane preserves 0-ULP and keeps MTP untouched.
+    {
+        auto long_cfg = cfg;
+        long_cfg.max_position_embeddings = kInkling2DsparkMaxPromptPos + 16;
+        const auto long_model = build_synthetic_model(long_cfg, 1402);
+        Inkling2Session enabled_b(long_cfg), disabled_b(long_cfg);
+        Inkling2Session enabled_s(long_cfg), disabled_s(long_cfg);
+        const int32_t prefix[] = {4, 9};
+        const int remaining = kInkling2DsparkMaxPromptPos - 2;
+        (void)forward_prefill(long_model, enabled_b, prefix);
+        (void)forward_prefill(long_model, enabled_s, prefix);
+        (void)forward_prefill(long_model, disabled_b, prefix, vf::precision::exact, false, remaining);
+        (void)forward_prefill(long_model, disabled_s, prefix, vf::precision::exact, false, remaining);
+        check(!enabled_b.dspark_disabled() && disabled_b.dspark_disabled(), "expected mixed DSpark eligibility");
+
+        const int32_t e_toks[] = {11, 12, 13};
+        const int32_t d_toks[] = {14};
+        const std::array<PrefillLane, 2> mixed = {{{&enabled_b, e_toks}, {&disabled_b, d_toks}}};
+        const auto bres = forward_mtp_verify_batch(long_model, mixed);
+        const auto s_en = forward_mtp_verify(long_model, enabled_s, e_toks);
+        std::vector<Inkling2Session*> s_dis_one{&disabled_s};
+        Array dis_logits = forward_decode_batch(long_model, s_dis_one, d_toks);
+        Array dis_arg = mx::argmax(dis_logits, -1);
+        mx::eval(dis_arg);
+        check(bres[0].emitted == s_en.emitted, "mixed-disabled enabled lane mismatch");
+        check(bres[1].emitted.size() == 1 &&
+              bres[1].emitted[0] == static_cast<int32_t>(dis_arg.data<uint32_t>()[0]),
+              "mixed-disabled disabled lane mismatch");
+        check(disabled_b.dspark_disabled() && !disabled_b.has_last_target_hiddens() &&
+              disabled_b.mtp_kv(0).length() == 0,
+              "disabled lane must not populate MTP state during batch verify");
+    }
+
+    // 4. Non-finite logits roll back every lane's StepMark (position, KV lengths, SConv states).
+    {
+        Inkling2Model bad_model = build_synthetic_model(cfg, 1403);
+        bad_model.norm = mx::full(
+            bad_model.norm.shape(), std::numeric_limits<float>::quiet_NaN(), bad_model.norm.dtype());
+        mx::eval(bad_model.norm);
+        Inkling2Session l0(cfg), l1(cfg);
+        (void)forward_prefill(model, l0, make_prompt(4, 9));
+        (void)forward_prefill(model, l1, make_prompt(8, 12));
+        const int pos0 = l0.position();
+        const int pos1 = l1.position();
+        const auto snap0 = l0.capture_step_mark();
+        const auto snap1 = l1.capture_step_mark();
+        const int32_t t0[] = {1, 2, 3};
+        const int32_t t1[] = {4, 5, 6};
+        bool nonfinite_threw = false;
+        try {
+            const std::array<PrefillLane, 2> lanes = {{{&l0, t0}, {&l1, t1}}};
+            (void)forward_mtp_verify_batch(bad_model, lanes);
+        } catch (const std::runtime_error&) {
+            nonfinite_threw = true;
+        }
+        check(nonfinite_threw, "non-finite batch verify logits must throw");
+        check(l0.position() == pos0 && l1.position() == pos1, "non-finite rollback must restore positions");
+        for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+            check(l0.kv_slot(cid).length() == pos0 && l1.kv_slot(cid).length() == pos1,
+                  "non-finite rollback must restore KV lengths");
+            check(bits_equal(l0.sconv_state(cid).k_conv, snap0.sconv_states[cid].k_conv) &&
+                  bits_equal(l1.sconv_state(cid).mlp_conv, snap1.sconv_states[cid].mlp_conv),
+                  "non-finite rollback must restore SConv states");
+        }
+    }
+
+    std::cout << "PASS: mtp_verify_batch_mixed_widths_and_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1397,6 +1658,7 @@ int main() {
     test_chunked_prefill_exceeding_swa_slack_matches_decode();
     test_visit47_light_cone_pruning_and_unembed_skip();
     test_dspark_prompt_threshold_is_latched_until_reset();
+    test_mtp_verify_batch_mixed_widths_and_parity();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

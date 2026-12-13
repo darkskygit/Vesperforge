@@ -3620,21 +3620,40 @@ impl TextModel {
         self.decode_batch_readout(lanes, None, None, None).map(|(tokens, _)| tokens)
     }
 
-    /// Verify lossless copy drafts across two to four ready DeepSeek sessions.
+    /// Verify lossless copy or DSpark drafts across two to four ready DeepSeek or Inkling 2 sessions.
     pub fn decode_copy_batch(
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, usize)],
     ) -> Result<[DeepSeekCopyBatchStep; 4], TextError> {
-        if self.kind != ModelKind::DeepSeek41 || !(2..=4).contains(&lanes.len()) {
+        if !matches!(self.kind, ModelKind::DeepSeek41 | ModelKind::Inkling2)
+            || !(2..=4).contains(&lanes.len())
+        {
             return Err(TextError::other(
-                "copy batch needs two to four DeepSeek sessions".into(),
+                "copy batch needs two to four DeepSeek or Inkling 2 sessions".into(),
             ));
         }
-        let max_rows = if lanes.len() == 2 { 4 } else { 3 };
+        // Keep W * max_rows <= 16 on Inkling 2 so MoE stays on the exact unsorted path (0 ULP vs W = 1).
+        let max_rows = match self.kind {
+            ModelKind::Inkling2 => match lanes.len() {
+                2 => 8,
+                3 => 5,
+                _ => 4,
+            },
+            _ => {
+                if lanes.len() == 2 {
+                    4
+                } else {
+                    3
+                }
+            }
+        };
         let mut inputs = [NativeDeepSeekCopyBatchLane::default(); 4];
+        let mut caps = [0usize; 4];
         let mut max_projected = 0;
         let mut growth = 0;
-        for (input, (session, token, max_emit)) in inputs.iter_mut().zip(lanes.iter()) {
+        for ((input, lane_cap), (session, token, max_emit)) in
+            inputs.iter_mut().zip(caps.iter_mut()).zip(lanes.iter())
+        {
             if !std::ptr::eq(session.model, self) || !session.ready || *max_emit == 0 {
                 return Err(TextError::other(
                     "copy batch lanes must be ready sessions of one model with a positive budget"
@@ -3643,12 +3662,17 @@ impl TextModel {
             }
             session.check_ids(&[*token], session.consumed)?;
             let cap = (*max_emit).min(max_rows).min(session.context_left());
+            *lane_cap = cap;
             session
                 .next_position
                 .checked_add(cap as i32)
                 .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
-            // Native drafting stays within the KV capacity that a plain decode would use.
-            let projected = session.consumed + 1;
+            let projected = if self.kind == ModelKind::Inkling2 {
+                session.consumed + cap
+            } else {
+                // Native DeepSeek drafting stays within the KV capacity that a plain decode would use.
+                session.consumed + 1
+            };
             max_projected = max_projected.max(projected);
             growth += session.projected_kv_growth(session.consumed, projected);
             *input = NativeDeepSeekCopyBatchLane {
@@ -3659,6 +3683,11 @@ impl TextModel {
         }
         let plans: Vec<_> = lanes.iter().map(|(session, _, _)| session.plan).collect();
         let plan = resolve_decode_batch_plan(&plans, |i| lanes[i].0.guard_nax_width)?;
+        if self.kind == ModelKind::Inkling2 && !plan.is_exact() {
+            return Err(TextError::other(
+                "Inkling 2 DSpark batch requires an exact precision plan".into(),
+            ));
+        }
         self.maybe_evict_resident_tables(false, max_projected, growth)?;
 
         let mut steps = [DeepSeekCopyBatchStep::default(); 4];
@@ -3666,28 +3695,48 @@ impl TextModel {
             session.ready = false;
         }
         native_call(|err, cap| unsafe {
-            vf_dsv41_copy_batch_step(
-                inputs.as_ptr(),
-                lanes.len(),
-                plan.bits(),
-                steps.as_mut_ptr(),
-                err,
-                cap,
-            )
+            match self.kind {
+                ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_batch_step(
+                    inputs.as_ptr(),
+                    lanes.len(),
+                    plan.bits(),
+                    steps.as_mut_ptr(),
+                    err,
+                    cap,
+                ),
+                _ => vf_dsv41_copy_batch_step(
+                    inputs.as_ptr(),
+                    lanes.len(),
+                    plan.bits(),
+                    steps.as_mut_ptr(),
+                    err,
+                    cap,
+                ),
+            }
         })?;
-        let nonfinite = steps.iter().any(|step| step.nonfinite);
-        for ((session, _, _), step) in lanes.iter_mut().zip(&steps) {
+        let nonfinite = steps[..lanes.len()].iter().any(|step| step.nonfinite);
+        for (((session, _, _), &cap), step) in
+            lanes.iter_mut().zip(caps.iter()).zip(steps.iter())
+        {
             debug_assert!(step.accepted <= step.drafted);
             debug_assert!(step.count <= step.accepted + 1);
+            debug_assert!(step.count as usize <= cap);
             debug_assert_eq!(step.count == 0, nonfinite);
+            if step.count as usize > cap {
+                return Err(TextError::other(
+                    "speculative batch emitted more tokens than budget".into(),
+                ));
+            }
             session.consumed += step.count as usize;
             session.next_position += step.count as i32;
             session.ready = true;
         }
         if nonfinite {
-            return Err(TextError::other(
-                "non-finite DeepSeek copy batch logits".into(),
-            ));
+            return Err(TextError::other(if self.kind == ModelKind::Inkling2 {
+                "non-finite Inkling 2 DSpark batch logits".into()
+            } else {
+                "non-finite DeepSeek copy batch logits".into()
+            }));
         }
         Ok(steps)
     }
@@ -7539,7 +7588,7 @@ struct NativeDecodeLane {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct NativeDeepSeekCopyBatchLane {
+pub(crate) struct NativeDeepSeekCopyBatchLane {
     session: *mut c_void,
     token: u32,
     max_emit: i32,
@@ -7548,7 +7597,7 @@ struct NativeDeepSeekCopyBatchLane {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct DeepSeekCopyBatchStep {
-    emitted: [u32; 6],
+    emitted: [u32; 8],
     count: u32,
     drafted: u32,
     accepted: u32,
@@ -8285,13 +8334,13 @@ mod tests {
         assert_eq!(offset_of!(NativeDeepSeekCopyBatchLane, token), 8);
         assert_eq!(offset_of!(NativeDeepSeekCopyBatchLane, max_emit), 12);
 
-        assert_eq!(size_of::<DeepSeekCopyBatchStep>(), 40);
+        assert_eq!(size_of::<DeepSeekCopyBatchStep>(), 48);
         assert_eq!(align_of::<DeepSeekCopyBatchStep>(), 4);
         assert_eq!(offset_of!(DeepSeekCopyBatchStep, emitted), 0);
-        assert_eq!(offset_of!(DeepSeekCopyBatchStep, count), 24);
-        assert_eq!(offset_of!(DeepSeekCopyBatchStep, drafted), 28);
-        assert_eq!(offset_of!(DeepSeekCopyBatchStep, accepted), 32);
-        assert_eq!(offset_of!(DeepSeekCopyBatchStep, nonfinite), 36);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, count), 32);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, drafted), 36);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, accepted), 40);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, nonfinite), 44);
     }
 
     #[test]

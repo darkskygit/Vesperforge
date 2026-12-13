@@ -445,6 +445,14 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    pub(super) fn vf_inkling2_dspark_batch_step(
+        lanes: *const crate::text::NativeDeepSeekCopyBatchLane,
+        count: usize,
+        plan: u32,
+        out: *mut crate::text::DeepSeekCopyBatchStep,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     pub(super) fn vf_inkling2_dspark_stats(session: *const c_void, out: *mut u64);
     pub(super) fn vf_text_session_cache_bytes(session: *const c_void) -> u64;
 }

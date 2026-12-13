@@ -70,6 +70,16 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
                                    vf::precision::Plan plan = vf::precision::exact,
                                    std::span<const uint32_t> stop_ids = {});
 
+// Batched speculative verification across 1..4 distinct sessions in one trunk cohort pass.
+// Each lane supplies 1..swa_ring_slack tokens with at most 16 total rows across the cohort
+// so MoE stays on the exact unsorted path and keeps 0-ULP parity with W = 1 verification.
+std::vector<MtpVerifyResult> forward_mtp_verify_batch(
+    const Inkling2Model& model,
+    std::span<const PrefillLane> lanes,
+    vf::precision::Plan plan = vf::precision::exact,
+    std::span<const uint32_t> stop_ids = {},
+    std::span<const std::span<const uint32_t>> per_lane_stop_ids = {});
+
 }  // namespace vf::inkling2
 
 extern "C" {

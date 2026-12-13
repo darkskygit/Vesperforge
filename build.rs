@@ -121,6 +121,7 @@ fn main() {
             "_vf_inkling2_finish",
             "_vf_inkling2_dspark_ready",
             "_vf_inkling2_dspark_step",
+            "_vf_inkling2_dspark_batch_step",
             "_vf_inkling2_dspark_stats",
             "_vf_text_session_cache_bytes",
             "_vf_bailing_model_new",
