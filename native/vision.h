@@ -25,12 +25,29 @@ VfVision* vf_vision_load_shards(
     char* error,
     size_t error_capacity);
 VfVision* vf_glm_vision_load(const char* const* shards, size_t count, char* error, size_t capacity);
+VfVision* vf_inkling2_vision_load(
+    const char* const* shards,
+    size_t count,
+    uint32_t num_hidden_layers,
+    uint32_t output_width,
+    float layer_norm_eps,
+    float rope_theta,
+    bool projector_bias,
+    char* error,
+    size_t error_capacity);
 uint64_t vf_vision_weight_bytes(const VfVision* vision);
 void vf_vision_free(VfVision* vision);
 
 // The view borrows pixels until the returned image is freed.
 VfRgbImage* vf_vision_read_rgb(const char* path, VfRgbView* view, char* error, size_t error_capacity);
 VfRgbImage* vf_vision_read_rgb_bytes(
+    const uint8_t* data,
+    size_t len,
+    uint32_t max_pixels,
+    VfRgbView* view,
+    char* error,
+    size_t error_capacity);
+VfRgbImage* vf_vision_read_rgb_bytes_checkerboard(
     const uint8_t* data,
     size_t len,
     uint32_t max_pixels,
@@ -79,6 +96,15 @@ VfImageEmbedding* vf_vision_encode_coords_thw(
     uint32_t grid_h,
     uint32_t grid_w,
     uint32_t patch_extent,
+    char* error,
+    size_t error_capacity);
+
+VfImageEmbedding* vf_inkling2_vision_encode(
+    const VfVision* vision,
+    const float* pixels,
+    size_t pixel_count,
+    uint32_t grid_rows,
+    uint32_t grid_cols,
     char* error,
     size_t error_capacity);
 

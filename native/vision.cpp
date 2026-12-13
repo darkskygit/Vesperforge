@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <unordered_map>
@@ -278,6 +279,109 @@ VfRgbImage read_image_bytes(const uint8_t* data, size_t len, uint32_t max_pixels
     return decode_image_source(source.get(), limit, true);
 }
 
+// Decode in-memory image bytes, apply EXIF orientation 1..8 on RGBA, and composite
+// transparent pixels onto an 8x8 checkerboard (204 / 153) in oriented coordinates.
+VfRgbImage read_image_bytes_checkerboard(const uint8_t* data, size_t len, uint32_t max_pixels) {
+    if (!data || len == 0) {
+        throw std::invalid_argument("Image byte buffer is empty");
+    }
+    if (!has_allowed_image_magic(data, len)) {
+        throw std::invalid_argument("Unsupported image format (expected JPEG, PNG, or WebP)");
+    }
+    const uint64_t limit = max_pixels == 0 ? default_max_image_pixels : static_cast<uint64_t>(max_pixels);
+    CfOwned<CFDataRef, CFRelease> cf_data(
+        CFDataCreateWithBytesNoCopy(nullptr, data, static_cast<CFIndex>(len), kCFAllocatorNull),
+        CFRelease);
+    if (!cf_data) {
+        throw std::runtime_error("Cannot wrap image bytes");
+    }
+    CfOwned<CGImageSourceRef, CFRelease> source(
+        CGImageSourceCreateWithData(cf_data.get(), nullptr), CFRelease);
+    if (!source) {
+        throw std::runtime_error("Cannot read image bytes");
+    }
+    if (CGImageSourceGetStatusAtIndex(source.get(), 0) != kCGImageStatusComplete) {
+        throw std::runtime_error("Truncated or corrupt image data");
+    }
+    CfOwned<CFDictionaryRef, CFRelease> props(
+        CGImageSourceCopyPropertiesAtIndex(source.get(), 0, nullptr), CFRelease);
+    const int orientation = read_exif_orientation(props.get());
+    if (props) {
+        const auto pw = cf_dict_int64(props.get(), kCGImagePropertyPixelWidth);
+        const auto ph = cf_dict_int64(props.get(), kCGImagePropertyPixelHeight);
+        if (pw && ph) {
+            if (*pw <= 0 || *ph <= 0 || *pw > INT32_MAX || *ph > INT32_MAX ||
+                static_cast<uint64_t>(*pw) > limit / static_cast<uint64_t>(*ph)) {
+                throw std::runtime_error("Image dimensions exceed maximum allowed pixels");
+            }
+        }
+    }
+    CfOwned<CGImageRef, CGImageRelease> image(
+        CGImageSourceCreateImageAtIndex(source.get(), 0, nullptr), CGImageRelease);
+    if (!image) {
+        throw std::runtime_error("Cannot decode image");
+    }
+    const size_t width = CGImageGetWidth(image.get());
+    const size_t height = CGImageGetHeight(image.get());
+    if (width == 0 || height == 0 || width > INT32_MAX || height > INT32_MAX ||
+        width > SIZE_MAX / height / 4) {
+        throw std::runtime_error("Invalid image dimensions");
+    }
+    if (static_cast<uint64_t>(width) > limit / static_cast<uint64_t>(height)) {
+        throw std::runtime_error("Image dimensions exceed maximum allowed pixels");
+    }
+
+    std::vector<uint8_t> rgba(width * height * 4, 0);
+    CfOwned<CGColorSpaceRef, CGColorSpaceRelease> color(
+        CGColorSpaceCreateWithName(kCGColorSpaceSRGB), CGColorSpaceRelease);
+    CfOwned<CGContextRef, CGContextRelease> bitmap(
+        CGBitmapContextCreate(rgba.data(), width, height, 8, width * 4, color.get(),
+                              kCGBitmapByteOrder32Big |
+                                  static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast)),
+        CGContextRelease);
+    if (!bitmap) {
+        throw std::runtime_error("Cannot allocate image bitmap");
+    }
+    CGContextSetBlendMode(bitmap.get(), kCGBlendModeCopy);
+    CGContextDrawImage(bitmap.get(), CGRectMake(0, 0, width, height), image.get());
+
+    const int w = static_cast<int>(width);
+    const int h = static_cast<int>(height);
+    const bool swapped = orientation >= 5 && orientation <= 8;
+    const int out_w = swapped ? h : w;
+    const int out_h = swapped ? w : h;
+    VfRgbImage out{out_w, out_h, std::vector<uint8_t>(static_cast<size_t>(out_w) * out_h * channels)};
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int dx = x;
+            int dy = y;
+            switch (orientation) {
+                case 2: dx = w - 1 - x; dy = y; break;
+                case 3: dx = w - 1 - x; dy = h - 1 - y; break;
+                case 4: dx = x; dy = h - 1 - y; break;
+                case 5: dx = y; dy = x; break;
+                case 6: dx = h - 1 - y; dy = x; break;
+                case 7: dx = h - 1 - y; dy = w - 1 - x; break;
+                case 8: dx = y; dy = w - 1 - x; break;
+                default: break;
+            }
+            const size_t src_off = (static_cast<size_t>(y) * width + static_cast<size_t>(x)) * 4;
+            const size_t dst_off =
+                (static_cast<size_t>(dy) * static_cast<size_t>(out_w) + static_cast<size_t>(dx)) *
+                channels;
+            const int alpha = rgba[src_off + 3];
+            const int bg = (((dy / 8) + (dx / 8)) % 2 == 0) ? 204 : 153;
+            const int inv_alpha = 255 - alpha;
+            const int bg_term = (inv_alpha * bg + 127) / 255;
+            for (int c = 0; c < channels; ++c) {
+                out.pixels[dst_off + c] =
+                    static_cast<uint8_t>(std::min(255, static_cast<int>(rgba[src_off + c]) + bg_term));
+            }
+        }
+    }
+    return out;
+}
+
 struct PreparedImage {
     mx::array patches;
     mx::array y;
@@ -510,6 +614,9 @@ Weights load_prefixed_shards(const char* const* shards, size_t count, const char
 struct VfVision {
     virtual ~VfVision() = default;
     virtual mx::array operator()(const PreparedImage& image) const = 0;
+    virtual mx::array encode_inkling2(const mx::array&, int, int) const {
+        throw std::invalid_argument("Vision tower is not an Inkling-2 vision encoder");
+    }
     virtual uint64_t weight_bytes() const = 0;
 };
 
@@ -686,6 +793,279 @@ struct GlmVision final : VfVision {
     }
 };
 
+struct Inkling2Vision final : VfVision {
+    static constexpr int kHidden = 1024;
+    static constexpr int kInter = 4096;
+    static constexpr int kHeads = 16;
+    static constexpr int kHeadDim = kHidden / kHeads;
+    static constexpr int kPatchSize = 20;
+    static constexpr int kMerge = 2;
+    static constexpr int kPatchDim = kPatchSize * kPatchSize * channels;
+    static constexpr int kBaseGrid = 32;
+    static constexpr int kMergedDim = kHidden * kMerge * kMerge;
+
+    struct LayerNormEps {
+        mx::array scale;
+        mx::array bias;
+        float eps;
+
+        LayerNormEps(const Weights& weights, const std::string& prefix, float e)
+            : scale(weight(weights, prefix + ".weight", {kHidden})),
+              bias(weight(weights, prefix + ".bias", {kHidden})),
+              eps(e) {}
+
+        mx::array operator()(const mx::array& x) const {
+            return mx::fast::layer_norm(x, scale, bias, eps);
+        }
+
+        uint64_t nbytes() const {
+            return static_cast<uint64_t>(scale.nbytes()) + static_cast<uint64_t>(bias.nbytes());
+        }
+    };
+
+    struct OptionalBiasLinear {
+        mx::array transposed_weight;
+        std::optional<mx::array> bias;
+
+        OptionalBiasLinear(const Weights& weights, const std::string& prefix, int in, int out,
+                           bool load_bias)
+            : transposed_weight(mx::transpose(weight(weights, prefix + ".weight", {out, in}))) {
+            if (load_bias) {
+                bias.emplace(weight(weights, prefix + ".bias", {out}));
+            }
+        }
+
+        mx::array operator()(const mx::array& x) const {
+            if (bias) {
+                return mx::addmm(*bias, x, transposed_weight);
+            }
+            return mx::matmul(x, transposed_weight);
+        }
+
+        uint64_t nbytes() const {
+            uint64_t total = static_cast<uint64_t>(transposed_weight.nbytes());
+            if (bias) {
+                total += static_cast<uint64_t>(bias->nbytes());
+            }
+            return total;
+        }
+    };
+
+    struct Block {
+        LayerNormEps ln_1;
+        LayerNormEps ln_2;
+        mx::array ls_1_gamma;
+        mx::array ls_2_gamma;
+        Linear q_proj;
+        Linear k_proj;
+        Linear v_proj;
+        Linear out_proj;
+        Linear c_fc;
+        Linear c_proj;
+
+        Block(const Weights& weights, const std::string& prefix, float eps)
+            : ln_1(weights, prefix + ".ln_1", eps),
+              ln_2(weights, prefix + ".ln_2", eps),
+              ls_1_gamma(weight(weights, prefix + ".ls_1.gamma", {kHidden})),
+              ls_2_gamma(weight(weights, prefix + ".ls_2.gamma", {kHidden})),
+              q_proj(weights, prefix + ".self_attn.q_proj", kHidden, kHidden),
+              k_proj(weights, prefix + ".self_attn.k_proj", kHidden, kHidden),
+              v_proj(weights, prefix + ".self_attn.v_proj", kHidden, kHidden),
+              out_proj(weights, prefix + ".self_attn.out_proj", kHidden, kHidden),
+              c_fc(weights, prefix + ".mlp.c_fc", kHidden, kInter),
+              c_proj(weights, prefix + ".mlp.c_proj", kInter, kHidden) {}
+
+        static mx::array rotate_pairs(const mx::array& x) {
+            const int n = x.shape(2);
+            auto pairs = mx::reshape(x, {1, kHeads, n, kHeadDim / 2, 2});
+            auto even = mx::squeeze(mx::slice(pairs, {0, 0, 0, 0, 0}, {1, kHeads, n, kHeadDim / 2, 1}), -1);
+            auto odd = mx::squeeze(mx::slice(pairs, {0, 0, 0, 0, 1}, {1, kHeads, n, kHeadDim / 2, 2}), -1);
+            return mx::reshape(mx::stack({-odd, even}, -1), {1, kHeads, n, kHeadDim});
+        }
+
+        mx::array operator()(const mx::array& x, const mx::array& cosine, const mx::array& sine) const {
+            const int n = x.shape(0);
+            const auto n1 = ln_1(x);
+            auto q = mx::transpose(mx::reshape(q_proj(n1), {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
+            auto k = mx::transpose(mx::reshape(k_proj(n1), {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
+            auto v = mx::transpose(mx::reshape(v_proj(n1), {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
+            q = mx::astype(mx::astype(q, mx::float32) * cosine +
+                               mx::astype(rotate_pairs(q), mx::float32) * sine,
+                           q.dtype());
+            k = mx::astype(mx::astype(k, mx::float32) * cosine +
+                               mx::astype(rotate_pairs(k), mx::float32) * sine,
+                           k.dtype());
+            auto attn = mx::fast::scaled_dot_product_attention(
+                q, k, v, 1.0f / std::sqrt(static_cast<float>(kHeadDim)));
+            attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {n, kHidden});
+            const auto residual = x + ls_1_gamma * out_proj(attn);
+            return residual + ls_2_gamma * c_proj(gelu({c_fc(ln_2(residual))})[0]);
+        }
+
+        uint64_t nbytes() const {
+            return ln_1.nbytes() + ln_2.nbytes() +
+                   static_cast<uint64_t>(ls_1_gamma.nbytes()) +
+                   static_cast<uint64_t>(ls_2_gamma.nbytes()) +
+                   q_proj.nbytes() + k_proj.nbytes() + v_proj.nbytes() + out_proj.nbytes() +
+                   c_fc.nbytes() + c_proj.nbytes();
+        }
+    };
+
+    mx::array class_embedding;
+    mx::array cls_position_embedding;
+    mx::array patch_weight_t;
+    mx::array position_embedding;
+    LayerNormEps ln_pre;
+    std::vector<Block> layers;
+    OptionalBiasLinear proj_in;
+    OptionalBiasLinear proj_out;
+    float rope_theta;
+    uint64_t total_weight_bytes = 0;
+
+    Inkling2Vision(const Weights& weights, int num_layers, int output_size, float ln_eps,
+                   float theta, bool projector_bias)
+        : class_embedding(weight(weights, "backbone.embeddings.class_embedding", {kHidden})),
+          cls_position_embedding(
+              weight(weights, "backbone.embeddings.cls_position_embedding", {kHidden})),
+          patch_weight_t(mx::transpose(
+              weight(weights, "backbone.embeddings.patch_embedding.weight", {kHidden, kPatchDim}))),
+          position_embedding(weight(weights, "backbone.embeddings.position_embedding",
+                                    {kBaseGrid * kBaseGrid, kHidden})),
+          ln_pre(weights, "backbone.ln_pre", ln_eps),
+          proj_in(weights, "proj_in", kMergedDim, kMergedDim, projector_bias),
+          proj_out(weights, "proj_out", kMergedDim, output_size, projector_bias),
+          rope_theta(theta) {
+        layers.reserve(static_cast<size_t>(num_layers));
+        for (int i = 0; i < num_layers; ++i) {
+            layers.emplace_back(weights, "backbone.layers." + std::to_string(i), ln_eps);
+        }
+        uint64_t bytes = static_cast<uint64_t>(class_embedding.nbytes()) +
+                         static_cast<uint64_t>(cls_position_embedding.nbytes()) +
+                         static_cast<uint64_t>(patch_weight_t.nbytes()) +
+                         static_cast<uint64_t>(position_embedding.nbytes()) +
+                         ln_pre.nbytes() + proj_in.nbytes() + proj_out.nbytes();
+        std::vector<mx::array> eval_list = {
+            class_embedding, cls_position_embedding, patch_weight_t, position_embedding,
+            ln_pre.scale, ln_pre.bias, proj_in.transposed_weight, proj_out.transposed_weight,
+        };
+        if (proj_in.bias) eval_list.push_back(*proj_in.bias);
+        if (proj_out.bias) eval_list.push_back(*proj_out.bias);
+        for (const auto& block : layers) {
+            bytes += block.nbytes();
+            eval_list.push_back(block.ln_1.scale);
+            eval_list.push_back(block.ln_1.bias);
+            eval_list.push_back(block.ln_2.scale);
+            eval_list.push_back(block.ln_2.bias);
+            eval_list.push_back(block.ls_1_gamma);
+            eval_list.push_back(block.ls_2_gamma);
+            eval_list.push_back(block.q_proj.transposed_weight);
+            eval_list.push_back(block.q_proj.bias);
+            eval_list.push_back(block.k_proj.transposed_weight);
+            eval_list.push_back(block.k_proj.bias);
+            eval_list.push_back(block.v_proj.transposed_weight);
+            eval_list.push_back(block.v_proj.bias);
+            eval_list.push_back(block.out_proj.transposed_weight);
+            eval_list.push_back(block.out_proj.bias);
+            eval_list.push_back(block.c_fc.transposed_weight);
+            eval_list.push_back(block.c_fc.bias);
+            eval_list.push_back(block.c_proj.transposed_weight);
+            eval_list.push_back(block.c_proj.bias);
+        }
+        mx::eval(eval_list);
+        total_weight_bytes = bytes;
+    }
+
+    uint64_t weight_bytes() const override {
+        return total_weight_bytes;
+    }
+
+    mx::array operator()(const PreparedImage&) const override {
+        throw std::invalid_argument("Inkling-2 vision requires vf_inkling2_vision_encode");
+    }
+
+    static mx::array resize_bilinear_nhwc(const mx::array& table, int h_out, int w_out) {
+        auto flat = mx::astype(table, mx::float32);
+        const auto make_axis = [](int out_size) {
+            auto src = (mx::arange(0, out_size, mx::float32) + mx::array(0.5f)) *
+                           mx::array(static_cast<float>(kBaseGrid) / static_cast<float>(out_size)) -
+                       mx::array(0.5f);
+            auto clipped = mx::clip(src, mx::array(0.0f), mx::array(static_cast<float>(kBaseGrid - 1)));
+            auto low = mx::astype(mx::floor(clipped), mx::int32);
+            auto high = mx::minimum(low + 1, mx::array(kBaseGrid - 1));
+            auto weight = clipped - mx::astype(low, mx::float32);
+            return std::tuple{low, high, weight};
+        };
+        auto [y0, y1, wy] = make_axis(h_out);
+        auto [x0, x1, wx] = make_axis(w_out);
+        auto y0_2d = mx::expand_dims(y0, 1);
+        auto y1_2d = mx::expand_dims(y1, 1);
+        auto x0_2d = mx::expand_dims(x0, 0);
+        auto x1_2d = mx::expand_dims(x1, 0);
+        const int hw = h_out * w_out;
+        auto p00 = mx::take(flat, mx::reshape(y0_2d * kBaseGrid + x0_2d, {hw}), 0);
+        auto p01 = mx::take(flat, mx::reshape(y0_2d * kBaseGrid + x1_2d, {hw}), 0);
+        auto p10 = mx::take(flat, mx::reshape(y1_2d * kBaseGrid + x0_2d, {hw}), 0);
+        auto p11 = mx::take(flat, mx::reshape(y1_2d * kBaseGrid + x1_2d, {hw}), 0);
+        auto wy_f = mx::reshape(mx::broadcast_to(mx::expand_dims(wy, 1), {h_out, w_out}), {hw, 1});
+        auto wx_f = mx::reshape(mx::broadcast_to(mx::expand_dims(wx, 0), {h_out, w_out}), {hw, 1});
+        auto top = p00 * (mx::array(1.0f) - wx_f) + p01 * wx_f;
+        auto bot = p10 * (mx::array(1.0f) - wx_f) + p11 * wx_f;
+        auto out = top * (mx::array(1.0f) - wy_f) + bot * wy_f;
+        return mx::reshape(out, {h_out, w_out, kHidden});
+    }
+
+    mx::array encode_inkling2(const mx::array& pixel_values, int rows, int cols) const override {
+        const int count = rows * cols;
+        const int h_sub = rows * kMerge;
+        const int w_sub = cols * kMerge;
+        const int n_patches = count * kMerge * kMerge;
+        const int n_total = n_patches + 1;
+        const auto dtype = ln_pre.scale.dtype();
+
+        auto patches = mx::astype(pixel_values, dtype);
+        auto sub = mx::reshape(
+            mx::transpose(mx::reshape(patches, {count, kMerge, kPatchSize, kMerge, kPatchSize, channels}),
+                          {0, 1, 3, 2, 4, 5}),
+            {n_patches, kPatchDim});
+        auto x = mx::matmul(sub, patch_weight_t);
+
+        auto pos_grid = mx::astype(resize_bilinear_nhwc(position_embedding, h_sub, w_sub), dtype);
+        auto pos = mx::reshape(
+            mx::transpose(mx::reshape(pos_grid, {rows, kMerge, cols, kMerge, kHidden}), {0, 2, 1, 3, 4}),
+            {n_patches, kHidden});
+        x = x + pos;
+
+        auto cls = mx::reshape(mx::astype(class_embedding + cls_position_embedding, dtype), {1, kHidden});
+        x = mx::concatenate({cls, x}, 0);
+        x = ln_pre(x);
+
+        // 2D RoPE positions: [0, 0] for CLS, then 1-indexed [x, y] in merged-cell sub-patch order.
+        auto xx = mx::broadcast_to(mx::expand_dims(mx::arange(0, w_sub, mx::float32), 0), {h_sub, w_sub});
+        auto yy = mx::broadcast_to(mx::expand_dims(mx::arange(0, h_sub, mx::float32), 1), {h_sub, w_sub});
+        auto grid_xy = mx::reshape(
+            mx::transpose(mx::reshape(mx::stack({xx, yy}, -1), {rows, kMerge, cols, kMerge, 2}),
+                          {0, 2, 1, 3, 4}),
+            {n_patches, 2}) + mx::array(1.0f);
+        auto positions = mx::concatenate({mx::zeros({1, 2}, mx::float32), grid_xy}, 0);
+
+        constexpr int spatial_dim = kHeadDim / 2;
+        auto inv = mx::power(
+            mx::array(rope_theta),
+            -mx::arange(0, spatial_dim, 2, mx::float32) / static_cast<float>(spatial_dim));
+        auto angles_half = mx::reshape(mx::expand_dims(positions, -1) * inv, {n_total, spatial_dim});
+        auto angles = mx::repeat(angles_half, 2, -1);
+        auto cosine = mx::reshape(mx::cos(angles), {1, 1, n_total, kHeadDim});
+        auto sine = mx::reshape(mx::sin(angles), {1, 1, n_total, kHeadDim});
+
+        for (const auto& block : layers) {
+            x = block(x, cosine, sine);
+        }
+
+        auto tokens = mx::reshape(mx::slice(x, {1, 0}, {n_total, kHidden}), {count, kMergedDim});
+        return proj_out(gelu({proj_in(tokens)})[0]);
+    }
+};
+
 struct VfImageEmbedding {
     mx::array values;
 };
@@ -763,6 +1143,42 @@ VfVision* vf_glm_vision_load(const char* const* shards, size_t count, char* erro
     }
 }
 
+VfVision* vf_inkling2_vision_load(
+    const char* const* shards, size_t count, uint32_t num_hidden_layers, uint32_t output_width,
+    float layer_norm_eps, float rope_theta, bool projector_bias, char* error, size_t error_capacity) {
+    try {
+        if (!shards || count == 0) {
+            throw std::invalid_argument("Inkling-2 vision loader received no checkpoint shards");
+        }
+        if (num_hidden_layers == 0 || num_hidden_layers > 64) {
+            throw std::invalid_argument("Unsupported Inkling-2 vision layer count");
+        }
+        if (!(layer_norm_eps > 0.0f) || !std::isfinite(layer_norm_eps) ||
+            !(rope_theta > 0.0f) || !std::isfinite(rope_theta)) {
+            throw std::invalid_argument("Invalid Inkling-2 vision norm eps or RoPE theta");
+        }
+        Weights weights = load_prefixed_shards(shards, count, "model.visual.");
+        const auto proj_out = weights.find("proj_out.weight");
+        if (proj_out == weights.end() || proj_out->second.ndim() != 2) {
+            throw std::runtime_error("Missing or incompatible Inkling-2 tensor proj_out.weight");
+        }
+        const int actual = proj_out->second.shape(0);
+        if (actual <= 0 || (actual % 2) != 0) {
+            throw std::runtime_error("Unsupported Inkling-2 vision output width " +
+                                     std::to_string(actual));
+        }
+        if (output_width != 0 && static_cast<int>(output_width) != actual) {
+            throw std::runtime_error("Inkling-2 vision output width mismatch");
+        }
+        return new Inkling2Vision(
+            weights, static_cast<int>(num_hidden_layers), actual, layer_norm_eps, rope_theta,
+            projector_bias);
+    } catch (const std::exception& failure) {
+        set_error(error, error_capacity, failure);
+        return nullptr;
+    }
+}
+
 uint64_t vf_vision_weight_bytes(const VfVision* vision) {
     return vision ? vision->weight_bytes() : 0;
 }
@@ -795,6 +1211,23 @@ VfRgbImage* vf_vision_read_rgb_bytes(
             throw std::invalid_argument("Vision byte reader received a null view");
         }
         auto image = std::make_unique<VfRgbImage>(read_image_bytes(data, len, max_pixels));
+        *view = {image->pixels.data(), image->pixels.size(),
+                 static_cast<uint32_t>(image->width), static_cast<uint32_t>(image->height)};
+        return image.release();
+    } catch (const std::exception& failure) {
+        set_error(error, error_capacity, failure);
+        return nullptr;
+    }
+}
+
+VfRgbImage* vf_vision_read_rgb_bytes_checkerboard(
+    const uint8_t* data, size_t len, uint32_t max_pixels,
+    VfRgbView* view, char* error, size_t error_capacity) {
+    try {
+        if (!view) {
+            throw std::invalid_argument("Vision checkerboard reader received a null view");
+        }
+        auto image = std::make_unique<VfRgbImage>(read_image_bytes_checkerboard(data, len, max_pixels));
         *view = {image->pixels.data(), image->pixels.size(),
                  static_cast<uint32_t>(image->width), static_cast<uint32_t>(image->height)};
         return image.release();
@@ -895,6 +1328,34 @@ VfImageEmbedding* vf_vision_encode(
         return vf_vision_encode_coords(
             vision, pixels, pixel_count, patch_y.data(), patch_x.data(), patch_count,
             grid_h, grid_w, patch_extent, error, error_capacity);
+    } catch (const std::exception& failure) {
+        set_error(error, error_capacity, failure);
+        return nullptr;
+    }
+}
+
+VfImageEmbedding* vf_inkling2_vision_encode(
+    const VfVision* vision, const float* pixels, size_t pixel_count,
+    uint32_t grid_rows, uint32_t grid_cols, char* error, size_t error_capacity) {
+    try {
+        if (!vision || !pixels) {
+            throw std::invalid_argument("Inkling-2 vision encode received a null buffer pointer");
+        }
+        if (grid_rows == 0 || grid_cols == 0) {
+            throw std::invalid_argument("Invalid Inkling-2 vision grid dimensions");
+        }
+        const size_t r = static_cast<size_t>(grid_rows);
+        const size_t c = static_cast<size_t>(grid_cols);
+        constexpr size_t cell_elems = 40ull * 40ull * static_cast<size_t>(channels);
+        if (r > SIZE_MAX / c || r * c > static_cast<size_t>(INT32_MAX) ||
+            r * c > SIZE_MAX / cell_elems || pixel_count != r * c * cell_elems) {
+            throw std::invalid_argument("Inkling-2 vision encode buffer length mismatch");
+        }
+        const int count = static_cast<int>(r * c);
+        mx::array input(pixels, {count, 40, 40, channels}, mx::float32);
+        auto values = vision->encode_inkling2(input, static_cast<int>(grid_rows), static_cast<int>(grid_cols));
+        mx::eval(values);
+        return new VfImageEmbedding{std::move(values)};
     } catch (const std::exception& failure) {
         set_error(error, error_capacity, failure);
         return nullptr;

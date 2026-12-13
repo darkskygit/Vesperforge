@@ -56,6 +56,7 @@ pub enum VisionFlavor {
     Qwen,
     Glm,
     Bailing,
+    Inkling2,
 }
 
 type Flavor = VisionFlavor;
@@ -92,6 +93,14 @@ impl Flavor {
                 video_end: BAILING_VISION_CONTROL_IDS.video_end,
                 video_pad: BAILING_VISION_CONTROL_IDS.video_pad,
             },
+            Self::Inkling2 => VisionControlTokens {
+                vision_start: 0,
+                vision_end: 0,
+                image_pad: 200054,
+                video_start: 0,
+                video_end: 0,
+                video_pad: 200054,
+            },
         }
     }
 
@@ -99,6 +108,7 @@ impl Flavor {
         match self {
             Self::Qwen | Self::Bailing => 16,
             Self::Glm => 14,
+            Self::Inkling2 => 20,
         }
     }
 }
@@ -116,6 +126,17 @@ unsafe extern "C" {
     fn vf_glm_vision_load(
         shards: *const *const c_char,
         count: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
+    fn vf_inkling2_vision_load(
+        shards: *const *const c_char,
+        count: usize,
+        num_hidden_layers: u32,
+        output_width: u32,
+        layer_norm_eps: f32,
+        rope_theta: f32,
+        projector_bias: bool,
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
@@ -143,6 +164,14 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
+    fn vf_vision_read_rgb_bytes_checkerboard(
+        data: *const u8,
+        len: usize,
+        max_pixels: u32,
+        view: *mut RgbView,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
     fn vf_vision_free_rgb(image: *mut c_void);
     fn vf_vision_encode_coords_thw(
         vision: *const c_void,
@@ -155,6 +184,15 @@ unsafe extern "C" {
         grid_h: u32,
         grid_w: u32,
         patch_extent: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
+    fn vf_inkling2_vision_encode(
+        vision: *const c_void,
+        pixels: *const f32,
+        pixel_count: usize,
+        grid_rows: u32,
+        grid_cols: u32,
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
@@ -226,6 +264,34 @@ impl DecodedImage {
         })
     }
 
+    fn read_bytes_checkerboard(bytes: &[u8], max_pixels: u32) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("Image byte buffer is empty".into());
+        }
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "Image payload exceeds maximum size of {} bytes",
+                MAX_IMAGE_BYTES
+            ));
+        }
+        let mut view = RgbView::default();
+        let mut error = [0; ERROR_CAPACITY];
+        let handle = unsafe {
+            vf_vision_read_rgb_bytes_checkerboard(
+                bytes.as_ptr(),
+                bytes.len(),
+                max_pixels,
+                &mut view,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(Self {
+            handle: NonNull::new(handle).ok_or_else(|| native_error(&error))?,
+            view,
+        })
+    }
+
     fn pixels(&self) -> &[u8] {
         // The native decoder owns this view until the handle is freed.
         unsafe { std::slice::from_raw_parts(self.view.pixels, self.view.len) }
@@ -250,6 +316,17 @@ pub struct DecodedRgb {
 /// Passing `max_pixels == 0` uses `DEFAULT_MAX_IMAGE_PIXELS` (64 MP).
 pub fn decode_rgb_bytes(bytes: &[u8], max_pixels: u32) -> Result<DecodedRgb, String> {
     let decoded = DecodedImage::read_bytes(bytes, max_pixels)?;
+    Ok(DecodedRgb {
+        width: decoded.view.width,
+        height: decoded.view.height,
+        pixels: decoded.pixels().to_vec(),
+    })
+}
+
+/// Decodes in-memory JPEG, PNG, or WebP bytes into an EXIF-oriented RGB buffer,
+/// compositing transparent pixels over an 8x8 checkerboard (204 / 153) in oriented coordinates.
+pub fn decode_rgb_bytes_checkerboard(bytes: &[u8], max_pixels: u32) -> Result<DecodedRgb, String> {
+    let decoded = DecodedImage::read_bytes_checkerboard(bytes, max_pixels)?;
     Ok(DecodedRgb {
         width: decoded.view.width,
         height: decoded.view.height,
@@ -342,6 +419,7 @@ struct Processor {
     max_pixels: u64,
     mean: [f32; 3],
     stddev: [f32; 3],
+    rescale_factor: f32,
 }
 
 impl Processor {
@@ -384,6 +462,7 @@ impl Processor {
             max_pixels,
             mean,
             stddev,
+            rescale_factor: 1.0 / 255.0,
         })
     }
 
@@ -432,6 +511,7 @@ impl Processor {
             max_pixels,
             mean,
             stddev,
+            rescale_factor: 1.0 / 255.0,
         })
     }
 
@@ -488,6 +568,65 @@ impl Processor {
             max_pixels,
             mean,
             stddev,
+            rescale_factor: 1.0 / 255.0,
+        })
+    }
+
+    fn load_inkling2(model_dir: &Path) -> Result<Self, String> {
+        let mut mean = [0.5f32, 0.5, 0.5];
+        let mut stddev = [0.5f32, 0.5, 0.5];
+        let mut rescale_factor = 1.0f32 / 255.0;
+        let path = model_dir.join("processor_config.json");
+        if path.exists() {
+            let root = read_json(&path)?;
+            let cfg = if root["image_processor"].is_object() {
+                &root["image_processor"]
+            } else {
+                &root
+            };
+            if !cfg["size"].is_null() {
+                if cfg["size"]["height"].as_u64() != Some(40)
+                    || cfg["size"]["width"].as_u64() != Some(40)
+                {
+                    return Err("Inkling-2 vision requires processor size {height: 40, width: 40}".into());
+                }
+            }
+            let parse_channel = |field: &str, default: [f32; 3]| -> Result<[f32; 3], String> {
+                if cfg[field].is_null() {
+                    return Ok(default);
+                }
+                let error = || format!("Inkling-2 vision requires three finite values for {field}");
+                let values = cfg[field].as_array().ok_or_else(error)?;
+                if values.len() != 3 {
+                    return Err(error());
+                }
+                let mut result = [0.0f32; 3];
+                for (output, input) in result.iter_mut().zip(values) {
+                    *output = input.as_f64().ok_or_else(error)? as f32;
+                    if !output.is_finite() {
+                        return Err(error());
+                    }
+                }
+                Ok(result)
+            };
+            mean = parse_channel("image_mean", mean)?;
+            stddev = parse_channel("image_std", stddev)?;
+            if stddev.iter().any(|v| *v <= 0.0) {
+                return Err("Invalid Inkling-2 vision image_std".into());
+            }
+            if !cfg["rescale_factor"].is_null() {
+                rescale_factor = cfg["rescale_factor"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or("Invalid Inkling-2 vision rescale_factor")? as f32;
+            }
+        }
+        Ok(Self {
+            min_pixels: 40 * 40,
+            max_pixels: 1280 * 40 * 40,
+            mean,
+            stddev,
+            rescale_factor,
         })
     }
 }
@@ -577,6 +716,14 @@ fn read_token_id(config: &Value, key: &str, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
+#[derive(Clone, Debug)]
+struct Inkling2VisionParams {
+    num_hidden_layers: u32,
+    layer_norm_eps: f32,
+    rope_theta: f32,
+    projector_bias: bool,
+}
+
 /// Pure-data, thread-safe specification of a checkpoint's vision tower.
 /// Can be cloned and shared across HTTP threads without holding any GPU handle.
 #[derive(Clone, Debug)]
@@ -587,6 +734,7 @@ pub struct VisionSpec {
     weight_prefix: String,
     shards: Vec<PathBuf>,
     control_tokens: VisionControlTokens,
+    inkling2: Option<Inkling2VisionParams>,
 }
 
 impl VisionSpec {
@@ -637,6 +785,7 @@ impl VisionSpec {
                 weight_prefix,
                 shards,
                 control_tokens: VisionFlavor::Glm.default_control_tokens(),
+                inkling2: None,
             });
         }
 
@@ -709,9 +858,99 @@ impl VisionSpec {
                 weight_prefix: "model.visual.".to_string(),
                 shards,
                 control_tokens,
+                inkling2: None,
             });
         }
-        if matches!(model_type, "inkling2" | "deepseek_v41") {
+        if matches!(model_type, "inkling2" | "inkling2_loop") {
+            if vision_cfg["model_type"].as_str() != Some("inkling2_vision") {
+                return Err("Unsupported Inkling-2 vision checkpoint geometry".into());
+            }
+            for (field, expected) in [
+                ("hidden_size", 1024u64),
+                ("intermediate_size", 4096u64),
+                ("num_attention_heads", 16u64),
+                ("native_patch_size", 20u64),
+                ("patch_size", 20u64),
+                ("adapter_merge_size", MERGE_SIZE as u64),
+                ("merge_size", MERGE_SIZE as u64),
+                ("posemb_grid_size", 32u64),
+                ("projection_hidden_dim", 4096u64),
+            ] {
+                if !vision_cfg[field].is_null() && vision_cfg[field].as_u64() != Some(expected) {
+                    return Err(format!("Unsupported Inkling-2 vision geometry for {field}"));
+                }
+            }
+            if !vision_cfg["mlp_ratio"].is_null() {
+                let ratio = vision_cfg["mlp_ratio"]
+                    .as_f64()
+                    .ok_or("Unsupported Inkling-2 vision geometry for mlp_ratio")?;
+                if (ratio - 4.0).abs() > 1e-6 {
+                    return Err("Unsupported Inkling-2 vision geometry for mlp_ratio".into());
+                }
+            }
+            let num_hidden_layers = vision_cfg["num_hidden_layers"]
+                .as_u64()
+                .unwrap_or(23);
+            if num_hidden_layers == 0 || num_hidden_layers > 64 {
+                return Err("Unsupported Inkling-2 vision layer count".into());
+            }
+            let layer_norm_eps = vision_cfg["layer_norm_eps"].as_f64().unwrap_or(1e-5) as f32;
+            let rope_theta = vision_cfg["rope_theta"].as_f64().unwrap_or(10000.0) as f32;
+            if !(layer_norm_eps > 0.0)
+                || !layer_norm_eps.is_finite()
+                || !(rope_theta > 0.0)
+                || !rope_theta.is_finite()
+            {
+                return Err("Invalid Inkling-2 vision norm eps or RoPE theta".into());
+            }
+            let projector_bias = vision_cfg["projector_bias"].as_bool().unwrap_or(false);
+            let vis_text_hidden = vision_cfg["text_hidden_size"].as_u64();
+            let text_cfg_hidden = config["text_config"]["hidden_size"].as_u64();
+            if let (Some(a), Some(b)) = (vis_text_hidden, text_cfg_hidden)
+                && a != b
+            {
+                return Err(format!(
+                    "Inkling-2 vision text_hidden_size ({a}) disagrees with text_config.hidden_size ({b})"
+                ));
+            }
+            let out_hidden = vis_text_hidden
+                .or(text_cfg_hidden)
+                .or_else(|| vision_cfg["projector_output_size"].as_u64())
+                .or_else(|| config["hidden_size"].as_u64())
+                .unwrap_or(2304);
+            if out_hidden == 0 || out_hidden % 2 != 0 || out_hidden > u32::MAX as u64 {
+                return Err("Unsupported Inkling-2 vision output width".into());
+            }
+            let processor = Processor::load_inkling2(model_dir)?;
+            let shards = if let Some(ref weights) = index_weights {
+                collect_indexed_shards(model_dir, weights, &["model.visual."])?
+                    .ok_or("Checkpoint index has no Inkling-2 vision tensors")?
+                    .1
+            } else {
+                scan_safetensors_dir(model_dir)?
+            };
+            let image_pad = read_token_id(&config, "image_token_id", 200054);
+            let control_tokens = VisionControlTokens {
+                image_pad,
+                video_pad: image_pad,
+                ..VisionFlavor::Inkling2.default_control_tokens()
+            };
+            return Ok(Self {
+                flavor: VisionFlavor::Inkling2,
+                processor,
+                output_width: out_hidden as usize,
+                weight_prefix: "model.visual.".to_string(),
+                shards,
+                control_tokens,
+                inkling2: Some(Inkling2VisionParams {
+                    num_hidden_layers: num_hidden_layers as u32,
+                    layer_norm_eps,
+                    rope_theta,
+                    projector_bias,
+                }),
+            });
+        }
+        if model_type == "deepseek_v41" {
             return Err(format!("Unsupported vision checkpoint architecture: {model_type}"));
         }
         if let Some(vis_type) = vision_cfg["model_type"].as_str()
@@ -762,11 +1001,30 @@ impl VisionSpec {
             weight_prefix,
             shards,
             control_tokens: VisionFlavor::Qwen.default_control_tokens(),
+            inkling2: None,
         })
     }
 
     pub fn flavor(&self) -> VisionFlavor {
         self.flavor
+    }
+
+    pub fn supports_video(&self) -> bool {
+        matches!(self.flavor, VisionFlavor::Qwen | VisionFlavor::Bailing)
+    }
+
+    /// Estimated transient ViT activation scratch bytes for encoding `rows` merged visual tokens.
+    pub fn transient_vit_scratch_bytes(&self, rows: usize) -> u64 {
+        match self.flavor {
+            VisionFlavor::Inkling2 => {
+                let n_vit = (rows as u64).saturating_mul(4).saturating_add(1);
+                n_vit.saturating_mul(1024).saturating_mul(32)
+            }
+            _ => {
+                let patches = (rows as u64).saturating_mul(4);
+                patches.saturating_mul(1152).saturating_mul(32)
+            }
+        }
     }
 
     pub fn output_width(&self) -> usize {
@@ -831,7 +1089,11 @@ impl VisionSpec {
     /// Decodes in-memory JPEG/PNG/WebP bytes (with magic-byte, pixel-cap, and EXIF orientation
     /// handling) and preprocesses them into normalized patches on CPU.
     pub fn preprocess_bytes(&self, bytes: &[u8], max_pixels: u32) -> Result<PreparedImage, String> {
-        let decoded = DecodedImage::read_bytes(bytes, max_pixels)?;
+        let decoded = if self.flavor == VisionFlavor::Inkling2 {
+            DecodedImage::read_bytes_checkerboard(bytes, max_pixels)?
+        } else {
+            DecodedImage::read_bytes(bytes, max_pixels)?
+        };
         preprocess::prepare(
             self.flavor,
             &self.processor,
@@ -859,7 +1121,11 @@ impl VisionSpec {
         max_pixels_decode: u32,
         max_image_tokens: Option<usize>,
     ) -> Result<DecodedImageInput, String> {
-        let decoded = DecodedImage::read_bytes(bytes, max_pixels_decode)?;
+        let decoded = if self.flavor == VisionFlavor::Inkling2 {
+            DecodedImage::read_bytes_checkerboard(bytes, max_pixels_decode)?
+        } else {
+            DecodedImage::read_bytes(bytes, max_pixels_decode)?
+        };
         let (width, height, patch_size, rgb) = preprocess::resize_for_model(
             self.flavor,
             &self.processor,
@@ -868,15 +1134,23 @@ impl VisionSpec {
             decoded.pixels(),
             max_image_tokens,
         )?;
-        let grid_h = height / patch_size;
-        let grid_w = width / patch_size;
-        let rows = (grid_h / MERGE_SIZE) * (grid_w / MERGE_SIZE);
+        let (grid_h, grid_w, rows) = if self.flavor == VisionFlavor::Inkling2 {
+            let cell = patch_size * MERGE_SIZE;
+            let cell_rows = height.div_ceil(cell);
+            let cell_cols = width.div_ceil(cell);
+            (cell_rows * MERGE_SIZE, cell_cols * MERGE_SIZE, cell_rows * cell_cols)
+        } else {
+            let gh = height / patch_size;
+            let gw = width / patch_size;
+            (gh, gw, (gh / MERGE_SIZE) * (gw / MERGE_SIZE))
+        };
         let grid_thw = [1, grid_h, grid_w];
         let mut hasher = Sha256::new();
         hasher.update(match self.flavor {
             VisionFlavor::Qwen => b"qwen-rgb-v1",
             VisionFlavor::Glm => b"glm-rgb-v1",
             VisionFlavor::Bailing => b"bailing-rgb-v1",
+            VisionFlavor::Inkling2 => b"inkling2-rgb-v1",
         });
         for dim in grid_thw {
             hasher.update(&(dim as u64).to_le_bytes());
@@ -1045,6 +1319,14 @@ impl VisionSpec {
             return Err("Resized RGB buffer is empty".into());
         }
         if !input.is_video && input.grid_thw[0] == 1 && frame_count == 1 {
+            if self.flavor == VisionFlavor::Inkling2 {
+                return Ok(preprocess::pack_inkling2(
+                    input.width,
+                    input.height,
+                    &input.rgb,
+                    &self.processor,
+                ));
+            }
             return Ok(preprocess::pack_resized(
                 input.width,
                 input.height,
@@ -1099,6 +1381,25 @@ impl VisionEncoder {
                     error.len(),
                 )
             },
+            VisionFlavor::Inkling2 => {
+                let params = spec
+                    .inkling2
+                    .as_ref()
+                    .ok_or("Missing Inkling-2 vision parameters")?;
+                unsafe {
+                    vf_inkling2_vision_load(
+                        pointers.as_ptr(),
+                        pointers.len(),
+                        params.num_hidden_layers,
+                        spec.output_width as u32,
+                        params.layer_norm_eps,
+                        params.rope_theta,
+                        params.projector_bias,
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                }
+            }
             VisionFlavor::Qwen | VisionFlavor::Bailing => {
                 let prefix_c = if spec.weight_prefix.is_empty() {
                     None
@@ -1139,21 +1440,37 @@ impl VisionEncoder {
         let [height, width] = prepared.grid;
         let grid_t = prepared.grid_t.max(1);
         let mut error = [0; ERROR_CAPACITY];
-        let handle = unsafe {
-            vf_vision_encode_coords_thw(
-                self.handle.as_ptr(),
-                prepared.patches.as_ptr(),
-                prepared.patches.len(),
-                prepared.y.as_ptr(),
-                prepared.x.as_ptr(),
-                prepared.y.len(),
-                grid_t as u32,
-                height as u32,
-                width as u32,
-                prepared.patch_size as u32,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let handle = if self.spec.flavor == VisionFlavor::Inkling2 {
+            let cell_rows = (height / MERGE_SIZE) as u32;
+            let cell_cols = (width / MERGE_SIZE) as u32;
+            unsafe {
+                vf_inkling2_vision_encode(
+                    self.handle.as_ptr(),
+                    prepared.patches.as_ptr(),
+                    prepared.patches.len(),
+                    cell_rows,
+                    cell_cols,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            }
+        } else {
+            unsafe {
+                vf_vision_encode_coords_thw(
+                    self.handle.as_ptr(),
+                    prepared.patches.as_ptr(),
+                    prepared.patches.len(),
+                    prepared.y.as_ptr(),
+                    prepared.x.as_ptr(),
+                    prepared.y.len(),
+                    grid_t as u32,
+                    height as u32,
+                    width as u32,
+                    prepared.patch_size as u32,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            }
         };
         Ok(ImageEmbedding {
             handle: NonNull::new(handle).ok_or_else(|| native_error(&error))?,
@@ -1466,5 +1783,173 @@ mod tests {
         assert!((prepared.patches[2] - expected_b).abs() < 1e-5);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inkling2_vision_spec_resize_padding_and_video_rejection() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-inkling2-vision-spec-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{
+                "model_type": "inkling2_loop",
+                "image_token_id": 200054,
+                "text_config": {
+                    "hidden_size": 2304
+                },
+                "vision_config": {
+                    "model_type": "inkling2_vision",
+                    "num_hidden_layers": 23,
+                    "hidden_size": 1024,
+                    "mlp_ratio": 4.0,
+                    "num_attention_heads": 16,
+                    "native_patch_size": 20,
+                    "adapter_merge_size": 2,
+                    "posemb_grid_size": 32,
+                    "projection_hidden_dim": 4096,
+                    "text_hidden_size": 2304,
+                    "layer_norm_eps": 1e-5,
+                    "rope_theta": 10000.0,
+                    "projector_bias": false
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("processor_config.json"),
+            r#"{
+                "image_processor": {
+                    "size": {"height": 40, "width": 40},
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_std": [0.5, 0.5, 0.5],
+                    "rescale_factor": 0.00392156862745098
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.visual.backbone.embeddings.class_embedding":"s1.safetensors","model.visual.proj_out.weight":"s2.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let spec = VisionSpec::load(&dir).unwrap();
+        assert_eq!(spec.flavor(), VisionFlavor::Inkling2);
+        assert_eq!(spec.output_width(), 2304);
+        assert_eq!(spec.weight_prefix(), "model.visual.");
+        assert_eq!(spec.shards().len(), 2);
+        assert_eq!(spec.vision_pad_tokens(), [200054, 200054]);
+        assert!(!spec.supports_video());
+        assert_eq!(spec.transient_vit_scratch_bytes(6), (6 * 4 + 1) * 1024 * 32);
+
+        // Video frames are rejected for Inkling-2 checkpoints.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let raw_png = decode_data_url(&format!("data:image/png;base64,{png_b64}")).unwrap();
+        assert!(spec
+            .prepare_video_frames_bytes(&[raw_png.as_slice()], DEFAULT_MAX_IMAGE_PIXELS, 256, 4096)
+            .is_err());
+
+        // Extreme aspect ratios and high-res images converge cleanly under 1280 tokens.
+        for (w, h) in [(1usize, 1usize), (1, 50_000), (50_000, 1), (2001, 1001), (4000, 3000)] {
+            let (rw, rh) = spec.smart_resize(w, h).unwrap();
+            assert!(rw >= 1 && rh >= 1);
+            let rows = rh.div_ceil(40);
+            let cols = rw.div_ceil(40);
+            assert!(
+                rows * cols <= 1280,
+                "({w}x{h}) -> ({rw}x{rh}) yielded {} tokens > 1280",
+                rows * cols
+            );
+            assert_eq!(spec.image_grid(w, h).unwrap(), [rows * 2, cols * 2]);
+            assert_eq!(spec.image_tokens(w, h).unwrap(), rows * cols);
+        }
+
+        // Low-detail budget (512 tokens) caps the cell grid.
+        let low = spec
+            .prepare_input_bytes(&raw_png, DEFAULT_MAX_IMAGE_PIXELS, Some(512))
+            .unwrap();
+        assert_eq!(low.rows, 1);
+        assert_eq!(low.grid_thw, [1, 2, 2]);
+        let (lw, lh, _, _) = preprocess::resize_for_model(
+            VisionFlavor::Inkling2,
+            &spec.processor,
+            2001,
+            1001,
+            &vec![128u8; 2001 * 1001 * 3],
+            Some(512),
+        )
+        .unwrap();
+        assert!(lh.div_ceil(40) * lw.div_ceil(40) <= 512);
+
+        // Right/bottom padding fills -1.0f before normalization -> (-1/255 - 0.5)/0.5 = -257/255.
+        let rgb = vec![255u8, 0, 128]; // 1x1 image -> padded into 1x1 cell (40x40x3)
+        let prepared = spec.preprocess_rgb(1, 1, &rgb).unwrap();
+        assert_eq!(prepared.grid, [2, 2]);
+        assert_eq!(prepared.patches.len(), 40 * 40 * 3);
+        assert!((prepared.patches[0] - 1.0).abs() < 1e-6);
+        assert!((prepared.patches[1] - (-1.0)).abs() < 1e-6);
+        assert!((prepared.patches[2] - ((128.0 / 255.0 - 0.5) / 0.5)).abs() < 1e-6);
+        let expected_pad = ((-1.0f32 / 255.0f32) - 0.5f32) / 0.5f32;
+        for idx in [3usize, 4, 5, 40 * 3, 40 * 3 + 1, 40 * 3 + 2] {
+            assert!((prepared.patches[idx] - expected_pad).abs() < 1e-6);
+        }
+
+        // preprocess_bytes routes Inkling-2 through checkerboard compositing.
+        let transparent_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+        let raw_transparent =
+            decode_data_url(&format!("data:image/png;base64,{transparent_png_b64}")).unwrap();
+        let prep_transparent = spec
+            .preprocess_bytes(&raw_transparent, DEFAULT_MAX_IMAGE_PIXELS)
+            .unwrap();
+        let expected_204 = (204.0f32 / 255.0f32 - 0.5f32) / 0.5f32;
+        for ch in 0..3 {
+            assert!((prep_transparent.patches[ch] - expected_204).abs() < 1e-6);
+        }
+
+        // Legacy "inkling2" model_type remains compatible, while mismatched text_hidden_size or size is rejected.
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"inkling2","hidden_size":2304,"vision_config":{"model_type":"inkling2_vision","num_hidden_layers":23,"hidden_size":1024,"intermediate_size":4096,"num_attention_heads":16,"patch_size":20,"merge_size":2}}"#,
+        )
+        .unwrap();
+        let compat = VisionSpec::load(&dir).unwrap();
+        assert_eq!(compat.flavor(), VisionFlavor::Inkling2);
+        assert_eq!(compat.vision_pad_tokens(), [200054, 200054]);
+
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"inkling2_loop","text_config":{"hidden_size":2048},"vision_config":{"model_type":"inkling2_vision","text_hidden_size":2304}}"#,
+        )
+        .unwrap();
+        assert!(VisionSpec::load(&dir).is_err());
+
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"inkling2_loop","vision_config":{"model_type":"inkling2_vision","text_hidden_size":2304}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("processor_config.json"),
+            r#"{"image_processor":{"size":{"height":32,"width":32}}}"#,
+        )
+        .unwrap();
+        assert!(VisionSpec::load(&dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inkling2_checkerboard_decode_composites_transparent_rgba_png() {
+        // Minimal valid 1x1 fully transparent RGBA PNG (pixel 0,0 -> light checkerboard 204).
+        let transparent_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+        let raw = decode_data_url(&format!("data:image/png;base64,{transparent_png_b64}")).unwrap();
+        let decoded = decode_rgb_bytes_checkerboard(&raw, DEFAULT_MAX_IMAGE_PIXELS).unwrap();
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        assert_eq!(decoded.pixels, vec![204, 204, 204]);
     }
 }

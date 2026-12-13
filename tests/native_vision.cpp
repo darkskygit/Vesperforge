@@ -30,6 +30,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -794,6 +795,334 @@ void test_generalized_qwen_vision_and_grid_t_parity(const std::filesystem::path&
         "\"bailing_linear_proj_zero_ulp\":true,\"grid_t2_zero_ulp\":true,\"pass\":true}\n");
 }
 
+std::vector<uint8_t> encode_cg_rgba_png(int width, int height, const std::vector<uint8_t>& rgba_straight) {
+    // Convert straight RGBA to premultiplied RGBA for CGBitmapContext.
+    std::vector<uint8_t> premul(static_cast<size_t>(width) * height * 4);
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i) {
+        const uint32_t a = rgba_straight[4 * i + 3];
+        premul[4 * i] = static_cast<uint8_t>((rgba_straight[4 * i] * a + 127) / 255);
+        premul[4 * i + 1] = static_cast<uint8_t>((rgba_straight[4 * i + 1] * a + 127) / 255);
+        premul[4 * i + 2] = static_cast<uint8_t>((rgba_straight[4 * i + 2] * a + 127) / 255);
+        premul[4 * i + 3] = static_cast<uint8_t>(a);
+    }
+    CfOwned<CGColorSpaceRef, CGColorSpaceRelease> cs(
+        CGColorSpaceCreateWithName(kCGColorSpaceSRGB), CGColorSpaceRelease);
+    CfOwned<CGContextRef, CGContextRelease> ctx(
+        CGBitmapContextCreate(premul.data(), width, height, 8, width * 4, cs.get(),
+                              kCGBitmapByteOrder32Big |
+                                  static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast)),
+        CGContextRelease);
+    require(ctx != nullptr, "Failed to create RGBA CGBitmapContext");
+    CfOwned<CGImageRef, CGImageRelease> img(CGBitmapContextCreateImage(ctx.get()), CGImageRelease);
+    require(img != nullptr, "Failed to create RGBA CGImage");
+    CfOwned<CFMutableDataRef, CFRelease> data(CFDataCreateMutable(nullptr, 0), CFRelease);
+    CfOwned<CFStringRef, CFRelease> type(
+        CFStringCreateWithCString(nullptr, "public.png", kCFStringEncodingUTF8), CFRelease);
+    CfOwned<CGImageDestinationRef, CFRelease> dest(
+        CGImageDestinationCreateWithData(data.get(), type.get(), 1, nullptr), CFRelease);
+    require(dest != nullptr, "Failed to create RGBA PNG destination");
+    CGImageDestinationAddImage(dest.get(), img.get(), nullptr);
+    require(CGImageDestinationFinalize(dest.get()), "Failed to finalize RGBA PNG");
+    const auto* ptr = CFDataGetBytePtr(data.get());
+    const auto len = static_cast<size_t>(CFDataGetLength(data.get()));
+    return std::vector<uint8_t>(ptr, ptr + len);
+}
+
+void test_checkerboard_rgba_decode() {
+    const int w = 16;
+    const int h = 16;
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4, 0);
+    // Opaque pixel at (2, 3) = (10, 200, 30, 255).
+    const size_t opaque_idx = (static_cast<size_t>(3) * w + 2) * 4;
+    rgba[opaque_idx] = 10;
+    rgba[opaque_idx + 1] = 200;
+    rgba[opaque_idx + 2] = 30;
+    rgba[opaque_idx + 3] = 255;
+
+    auto png = encode_cg_rgba_png(w, h, rgba);
+    require(!png.empty(), "Failed to synthesize RGBA PNG");
+
+    char err[256]{};
+    VfRgbView view{};
+    auto* img = vf_vision_read_rgb_bytes_checkerboard(png.data(), png.size(), 0, &view, err, sizeof(err));
+    require(img != nullptr, std::string("Checkerboard RGBA decode failed: ") + err);
+    require(view.width == 16 && view.height == 16 && view.len == 16 * 16 * 3,
+            "Checkerboard output dimensions mismatch");
+
+    auto pixel_at = [&](int x, int y) {
+        const size_t off = (static_cast<size_t>(y) * w + x) * 3;
+        return std::tuple<uint8_t, uint8_t, uint8_t>(
+            view.pixels[off], view.pixels[off + 1], view.pixels[off + 2]);
+    };
+    require(pixel_at(0, 0) == std::make_tuple(uint8_t{204}, uint8_t{204}, uint8_t{204}),
+            "Checkerboard (0,0) expected 204");
+    require(pixel_at(8, 0) == std::make_tuple(uint8_t{153}, uint8_t{153}, uint8_t{153}),
+            "Checkerboard (8,0) expected 153");
+    require(pixel_at(0, 8) == std::make_tuple(uint8_t{153}, uint8_t{153}, uint8_t{153}),
+            "Checkerboard (0,8) expected 153");
+    require(pixel_at(8, 8) == std::make_tuple(uint8_t{204}, uint8_t{204}, uint8_t{204}),
+            "Checkerboard (8,8) expected 204");
+    require(pixel_at(2, 3) == std::make_tuple(uint8_t{10}, uint8_t{200}, uint8_t{30}),
+            "Checkerboard opaque pixel (2,3) mismatch");
+    vf_vision_free_rgb(img);
+
+    std::printf("{\"case\":\"checkerboard_rgba\",\"pass\":true}\n");
+}
+
+void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
+    constexpr int layers = 2;
+    constexpr int hidden = 1024;
+    constexpr int inter = 4096;
+    constexpr int heads = 16;
+    constexpr int head_dim = 64;
+    constexpr int out_width = 2304;
+    constexpr float ln_eps = 1e-5f;
+    constexpr float rope_theta = 10000.0f;
+
+    auto make_bf16 = [](mx::Shape shape, float scale, float offset) {
+        size_t total = 1;
+        for (int d : shape) {
+            total *= static_cast<size_t>(d);
+        }
+        std::vector<float> vals(total);
+        for (size_t i = 0; i < total; ++i) {
+            vals[i] = offset + scale * std::sin(static_cast<float>(i % 251) * 0.13f + offset);
+        }
+        auto arr = mx::astype(mx::array(vals.data(), shape, mx::float32), mx::bfloat16);
+        mx::eval(arr);
+        return arr;
+    };
+
+    std::unordered_map<std::string, mx::array> weights;
+    weights.emplace("model.visual.backbone.embeddings.class_embedding",
+                    make_bf16({hidden}, 0.05f, 0.01f));
+    weights.emplace("model.visual.backbone.embeddings.cls_position_embedding",
+                    make_bf16({hidden}, 0.04f, -0.02f));
+    weights.emplace("model.visual.backbone.embeddings.patch_embedding.weight",
+                    make_bf16({hidden, 1200}, 0.02f, 0.005f));
+    weights.emplace("model.visual.backbone.embeddings.position_embedding",
+                    make_bf16({1024, hidden}, 0.03f, 0.01f));
+    weights.emplace("model.visual.backbone.ln_pre.weight", make_bf16({hidden}, 0.05f, 1.0f));
+    weights.emplace("model.visual.backbone.ln_pre.bias", make_bf16({hidden}, 0.02f, 0.0f));
+
+    for (int i = 0; i < layers; ++i) {
+        const std::string p = "model.visual.backbone.layers." + std::to_string(i);
+        weights.emplace(p + ".ln_1.weight", make_bf16({hidden}, 0.05f, 1.0f));
+        weights.emplace(p + ".ln_1.bias", make_bf16({hidden}, 0.02f, 0.0f));
+        weights.emplace(p + ".ln_2.weight", make_bf16({hidden}, 0.05f, 1.0f));
+        weights.emplace(p + ".ln_2.bias", make_bf16({hidden}, 0.02f, 0.0f));
+        weights.emplace(p + ".ls_1.gamma", make_bf16({hidden}, 0.15f, 0.85f + 0.05f * i));
+        weights.emplace(p + ".ls_2.gamma", make_bf16({hidden}, 0.12f, 0.90f - 0.04f * i));
+        weights.emplace(p + ".self_attn.q_proj.weight", make_bf16({hidden, hidden}, 0.02f, 0.001f * i));
+        weights.emplace(p + ".self_attn.q_proj.bias", make_bf16({hidden}, 0.01f, 0.0f));
+        weights.emplace(p + ".self_attn.k_proj.weight", make_bf16({hidden, hidden}, 0.02f, -0.001f * i));
+        weights.emplace(p + ".self_attn.k_proj.bias", make_bf16({hidden}, 0.01f, 0.0f));
+        weights.emplace(p + ".self_attn.v_proj.weight", make_bf16({hidden, hidden}, 0.02f, 0.002f * i));
+        weights.emplace(p + ".self_attn.v_proj.bias", make_bf16({hidden}, 0.01f, 0.0f));
+        weights.emplace(p + ".self_attn.out_proj.weight", make_bf16({hidden, hidden}, 0.02f, 0.0f));
+        weights.emplace(p + ".self_attn.out_proj.bias", make_bf16({hidden}, 0.01f, 0.0f));
+        weights.emplace(p + ".mlp.c_fc.weight", make_bf16({inter, hidden}, 0.02f, 0.001f));
+        weights.emplace(p + ".mlp.c_fc.bias", make_bf16({inter}, 0.01f, 0.0f));
+        weights.emplace(p + ".mlp.c_proj.weight", make_bf16({hidden, inter}, 0.02f, -0.001f));
+        weights.emplace(p + ".mlp.c_proj.bias", make_bf16({hidden}, 0.01f, 0.0f));
+    }
+    weights.emplace("model.visual.proj_in.weight", make_bf16({4096, 4096}, 0.015f, 0.002f));
+    weights.emplace("model.visual.proj_out.weight", make_bf16({out_width, 4096}, 0.015f, -0.002f));
+
+    uint64_t expected_bytes = 0;
+    for (const auto& [k, v] : weights) {
+        expected_bytes += static_cast<uint64_t>(v.nbytes());
+    }
+
+    const std::string shard_path = (work / "inkling2_vis.safetensors").string();
+    mx::save_safetensors(shard_path, weights, {{"format", "mlx"}});
+
+    char err[256]{};
+    const char* shards[1] = {shard_path.c_str()};
+    VfVision* vision = vf_inkling2_vision_load(
+        shards, 1, layers, out_width, ln_eps, rope_theta, false, err, sizeof(err));
+    require(vision != nullptr, std::string("vf_inkling2_vision_load failed: ") + err);
+    require(vf_vision_weight_bytes(vision) == expected_bytes,
+            "Inkling2Vision weight_bytes mismatch");
+
+    // Independent reference forward helper.
+    auto gelu_ref = [](const mx::array& x) {
+        auto s = [&](float v) { return mx::array(v, x.dtype()); };
+        return x * (s(1.0f) + mx::erf(x / s(1.4142135623730951f))) / s(2.0f);
+    };
+    auto rot_pairs = [](const mx::array& x) {
+        auto s = x.shape();
+        mx::Shape ps = s;
+        ps.back() = s.back() / 2;
+        ps.push_back(2);
+        auto p = mx::reshape(x, ps);
+        auto a = mx::slice(p, {0, 0, 0, 0, 0}, {ps[0], ps[1], ps[2], ps[3], 1});
+        auto b = mx::slice(p, {0, 0, 0, 0, 1}, {ps[0], ps[1], ps[2], ps[3], 2});
+        return mx::reshape(mx::concatenate({-b, a}, -1), s);
+    };
+
+    auto run_ref = [&](const std::vector<float>& pv, int rows, int cols, bool direct_32x32_pos) {
+        const int count = rows * cols;
+        const int h_out = rows * 2;
+        const int w_out = cols * 2;
+        const int n_patches = count * 4;
+        const auto& pw = weights.at("model.visual.backbone.embeddings.patch_embedding.weight");
+        auto x = mx::astype(mx::array(pv.data(), {count, 40, 40, 3}, mx::float32), pw.dtype());
+        x = mx::reshape(x, {count, 2, 20, 2, 20, 3});
+        x = mx::transpose(x, {0, 1, 3, 2, 4, 5});
+        x = mx::reshape(x, {n_patches, 1200});
+        x = mx::matmul(x, mx::transpose(pw));
+
+        const auto& pe = weights.at("model.visual.backbone.embeddings.position_embedding");
+        mx::array pos = pe;
+        if (direct_32x32_pos) {
+            // Directly use raw 32x32 table without interpolation.
+            pos = mx::reshape(pe, {32, 32, hidden});
+        } else {
+            auto grid = mx::reshape(mx::astype(pe, mx::float32), {32, 32, hidden});
+            auto y = mx::clip((mx::arange(h_out, mx::float32) + 0.5f) * (32.0f / h_out) - 0.5f,
+                              mx::array(0.0f), mx::array(31.0f));
+            auto xc = mx::clip((mx::arange(w_out, mx::float32) + 0.5f) * (32.0f / w_out) - 0.5f,
+                               mx::array(0.0f), mx::array(31.0f));
+            auto y0 = mx::astype(mx::floor(y), mx::int32);
+            auto x0 = mx::astype(mx::floor(xc), mx::int32);
+            auto y1 = mx::minimum(y0 + 1, mx::array(31));
+            auto x1 = mx::minimum(x0 + 1, mx::array(31));
+            auto wy = mx::reshape(y - mx::astype(y0, mx::float32), {h_out, 1, 1});
+            auto wx = mx::reshape(xc - mx::astype(x0, mx::float32), {1, w_out, 1});
+            auto top = mx::take(grid, y0, 0);
+            auto bot = mx::take(grid, y1, 0);
+            auto tl = mx::take(top, x0, 1);
+            auto tr = mx::take(top, x1, 1);
+            auto bl = mx::take(bot, x0, 1);
+            auto br = mx::take(bot, x1, 1);
+            pos = mx::astype((tl * (1.0f - wx) + tr * wx) * (1.0f - wy) +
+                                 (bl * (1.0f - wx) + br * wx) * wy,
+                             pe.dtype());
+        }
+        pos = mx::reshape(pos, {rows, 2, cols, 2, hidden});
+        pos = mx::transpose(pos, {0, 2, 1, 3, 4});
+        pos = mx::reshape(pos, {n_patches, hidden});
+        x = x + pos;
+
+        auto cls = mx::reshape(
+            weights.at("model.visual.backbone.embeddings.class_embedding") +
+                weights.at("model.visual.backbone.embeddings.cls_position_embedding"),
+            {1, hidden});
+        x = mx::concatenate({cls, x}, 0);
+        x = mx::fast::layer_norm(
+            x, weights.at("model.visual.backbone.ln_pre.weight"),
+            weights.at("model.visual.backbone.ln_pre.bias"), ln_eps);
+
+        std::vector<float> coord_x(static_cast<size_t>(n_patches) + 1, 0.0f);
+        std::vector<float> coord_y(static_cast<size_t>(n_patches) + 1, 0.0f);
+        size_t idx = 1;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                for (int dr = 0; dr < 2; ++dr) {
+                    for (int dc = 0; dc < 2; ++dc) {
+                        coord_x[idx] = static_cast<float>(c * 2 + dc + 1);
+                        coord_y[idx] = static_cast<float>(r * 2 + dr + 1);
+                        ++idx;
+                    }
+                }
+            }
+        }
+        const int seq = n_patches + 1;
+        auto inv = 1.0f / mx::power(mx::array(rope_theta), mx::arange(0, 32, 2, mx::float32) / 32.0f);
+        auto fx = mx::outer(mx::array(coord_x.data(), {seq}, mx::float32), inv);
+        auto fy = mx::outer(mx::array(coord_y.data(), {seq}, mx::float32), inv);
+        auto freqs = mx::concatenate({mx::repeat(fx, 2, -1), mx::repeat(fy, 2, -1)}, -1);
+        auto cos_r = mx::reshape(mx::cos(freqs), {1, 1, seq, head_dim});
+        auto sin_r = mx::reshape(mx::sin(freqs), {1, 1, seq, head_dim});
+
+        auto lin_b = [&](const mx::array& in, const std::string& name) {
+            return mx::addmm(weights.at(name + ".bias"), in, mx::transpose(weights.at(name + ".weight")));
+        };
+        for (int i = 0; i < layers; ++i) {
+            const std::string p = "model.visual.backbone.layers." + std::to_string(i);
+            auto h = mx::fast::layer_norm(
+                x, weights.at(p + ".ln_1.weight"), weights.at(p + ".ln_1.bias"), ln_eps);
+            auto q = mx::transpose(mx::reshape(lin_b(h, p + ".self_attn.q_proj"), {1, seq, heads, head_dim}),
+                                   {0, 2, 1, 3});
+            auto k = mx::transpose(mx::reshape(lin_b(h, p + ".self_attn.k_proj"), {1, seq, heads, head_dim}),
+                                   {0, 2, 1, 3});
+            auto v = mx::transpose(mx::reshape(lin_b(h, p + ".self_attn.v_proj"), {1, seq, heads, head_dim}),
+                                   {0, 2, 1, 3});
+            q = mx::astype(q * cos_r + rot_pairs(q) * sin_r, q.dtype());
+            k = mx::astype(k * cos_r + rot_pairs(k) * sin_r, k.dtype());
+            auto attn = mx::fast::scaled_dot_product_attention(q, k, v, 1.0f / std::sqrt(64.0f));
+            attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hidden});
+            x = x + lin_b(attn, p + ".self_attn.out_proj") * weights.at(p + ".ls_1.gamma");
+
+            auto h2 = mx::fast::layer_norm(
+                x, weights.at(p + ".ln_2.weight"), weights.at(p + ".ln_2.bias"), ln_eps);
+            auto m = lin_b(gelu_ref(lin_b(h2, p + ".mlp.c_fc")), p + ".mlp.c_proj");
+            x = x + m * weights.at(p + ".ls_2.gamma");
+        }
+        auto patch_toks = mx::slice(x, {1, 0}, {seq, hidden});
+        auto merged = mx::reshape(patch_toks, {count, 4096});
+        auto proj = mx::matmul(gelu_ref(mx::matmul(merged, mx::transpose(weights.at("model.visual.proj_in.weight")))),
+                               mx::transpose(weights.at("model.visual.proj_out.weight")));
+        auto f32 = mx::contiguous(mx::astype(proj, mx::float32));
+        mx::eval(f32);
+        return f32;
+    };
+
+    // Case A: Non-square grid (rows=2, cols=3) 0-ULP parity against independent reference.
+    {
+        const int rows = 2;
+        const int cols = 3;
+        const size_t n_floats = static_cast<size_t>(rows) * cols * 40 * 40 * 3;
+        std::vector<float> pv(n_floats);
+        for (size_t i = 0; i < n_floats; ++i) {
+            pv[i] = std::sin(static_cast<float>(i) * 0.011f);
+        }
+        VfImageEmbedding* emb = vf_inkling2_vision_encode(
+            vision, pv.data(), pv.size(), rows, cols, err, sizeof(err));
+        require(emb != nullptr, std::string("Inkling2Vision encode (2x3) failed: ") + err);
+        std::vector<float> out(static_cast<size_t>(rows) * cols * out_width);
+        require(vf_vision_embedding_copy(emb, out.data(), out.size(), err, sizeof(err)),
+                std::string("Inkling2Vision copy (2x3) failed: ") + err);
+        vf_vision_embedding_free(emb);
+
+        auto ref = run_ref(pv, rows, cols, false);
+        require(ref.size() == out.size() &&
+                    std::memcmp(ref.data<float>(), out.data(), out.size() * sizeof(float)) == 0,
+                "Inkling2Vision 2x3 output diverged from independent reference");
+    }
+
+    // Case B: Exact 32x32 position embedding grid (rows=16, cols=16) bit-identical to uninterpolated table.
+    {
+        const int rows = 16;
+        const int cols = 16;
+        const size_t n_floats = static_cast<size_t>(rows) * cols * 40 * 40 * 3;
+        std::vector<float> pv(n_floats);
+        for (size_t i = 0; i < n_floats; ++i) {
+            pv[i] = std::cos(static_cast<float>(i % 997) * 0.019f);
+        }
+        VfImageEmbedding* emb = vf_inkling2_vision_encode(
+            vision, pv.data(), pv.size(), rows, cols, err, sizeof(err));
+        require(emb != nullptr, std::string("Inkling2Vision encode (16x16) failed: ") + err);
+        std::vector<float> out(static_cast<size_t>(rows) * cols * out_width);
+        require(vf_vision_embedding_copy(emb, out.data(), out.size(), err, sizeof(err)),
+                std::string("Inkling2Vision copy (16x16) failed: ") + err);
+        vf_vision_embedding_free(emb);
+
+        auto ref = run_ref(pv, rows, cols, true);
+        require(ref.size() == out.size() &&
+                    std::memcmp(ref.data<float>(), out.data(), out.size() * sizeof(float)) == 0,
+                "Inkling2Vision 32x32 pos_embed diverged from uninterpolated table");
+    }
+
+    vf_vision_free(vision);
+    std::filesystem::remove(shard_path);
+
+    std::printf(
+        "{\"case\":\"inkling2_vision\",\"non_square_2x3_zero_ulp\":true,"
+        "\"exact_32x32_pos_zero_ulp\":true,\"pass\":true}\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -804,7 +1133,9 @@ int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
         test_memory_decode_and_exif();
+        test_checkerboard_rgba_decode();
         test_generalized_qwen_vision_and_grid_t_parity(std::filesystem::path(argv[1]));
+        test_inkling2_vision_zero_ulp(std::filesystem::path(argv[1]));
         std::printf("{\"status\":\"pass\"}\n");
         return 0;
     } catch (const std::exception& failure) {

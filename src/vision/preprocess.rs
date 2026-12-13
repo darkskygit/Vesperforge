@@ -196,6 +196,90 @@ fn glm_dimensions(
     ((content_w, content_h), (target_w, target_h))
 }
 
+const INKLING2_CELL: usize = 40;
+const INKLING2_DEFAULT_MAX_TOKENS: usize = 1280;
+
+pub(super) fn inkling2_dimensions(
+    width: usize,
+    height: usize,
+    max_tokens: usize,
+) -> ((usize, usize), (usize, usize)) {
+    let cap = max_tokens.max(1);
+    let (mut w, mut h) = (width.max(1), height.max(1));
+    let rows = h.div_ceil(INKLING2_CELL);
+    let cols = w.div_ceil(INKLING2_CELL);
+    if rows.saturating_mul(cols) > cap {
+        let scale = (cap as f64 / (rows as f64 * cols as f64)).sqrt();
+        w = ((w as f64 * scale).floor() as usize).max(1);
+        h = ((h as f64 * scale).floor() as usize).max(1);
+        while h.div_ceil(INKLING2_CELL).saturating_mul(w.div_ceil(INKLING2_CELL)) > cap {
+            let r = h.div_ceil(INKLING2_CELL);
+            let c = w.div_ceil(INKLING2_CELL);
+            if c >= r && w > INKLING2_CELL {
+                w = (c - 1) * INKLING2_CELL;
+            } else if h > INKLING2_CELL {
+                h = (r - 1) * INKLING2_CELL;
+            } else if w > 1 {
+                w = 1;
+            } else {
+                h = 1;
+            }
+        }
+    }
+    ((w, h), (h.div_ceil(INKLING2_CELL), w.div_ceil(INKLING2_CELL)))
+}
+
+pub(super) fn pack_inkling2(
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    processor: &Processor,
+) -> PreparedImage {
+    let rows = height.div_ceil(INKLING2_CELL);
+    let cols = width.div_ceil(INKLING2_CELL);
+    let count = rows * cols;
+    let pad = [
+        ((-1.0f32 * processor.rescale_factor) - processor.mean[0]) / processor.stddev[0],
+        ((-1.0f32 * processor.rescale_factor) - processor.mean[1]) / processor.stddev[1],
+        ((-1.0f32 * processor.rescale_factor) - processor.mean[2]) / processor.stddev[2],
+    ];
+    let mut patches = vec![0.0f32; count * INKLING2_CELL * INKLING2_CELL * CHANNELS];
+    for px in patches.chunks_exact_mut(CHANNELS) {
+        px.copy_from_slice(&pad);
+    }
+    for r in 0..rows {
+        for c in 0..cols {
+            let cell_base = (r * cols + c) * INKLING2_CELL * INKLING2_CELL * CHANNELS;
+            for dy in 0..INKLING2_CELL {
+                let y = r * INKLING2_CELL + dy;
+                if y >= height {
+                    break;
+                }
+                for dx in 0..INKLING2_CELL {
+                    let x = c * INKLING2_CELL + dx;
+                    if x >= width {
+                        break;
+                    }
+                    let src = (y * width + x) * CHANNELS;
+                    let dst = cell_base + (dy * INKLING2_CELL + dx) * CHANNELS;
+                    for ch in 0..CHANNELS {
+                        let value = f32::from(pixels[src + ch]) * processor.rescale_factor;
+                        patches[dst + ch] = (value - processor.mean[ch]) / processor.stddev[ch];
+                    }
+                }
+            }
+        }
+    }
+    PreparedImage {
+        patches,
+        grid_t: 1,
+        grid: [rows * MERGE_SIZE, cols * MERGE_SIZE],
+        y: Vec::new(),
+        x: Vec::new(),
+        patch_size: 20,
+    }
+}
+
 fn fill_patch_coordinates(grid_h: usize, grid_w: usize, rows: &mut [i32], columns: &mut [i32]) {
     let mut index = 0;
     for block_y in (0..grid_h).step_by(MERGE_SIZE) {
@@ -412,6 +496,13 @@ pub(super) fn target_dimensions(
                 glm_dimensions(width, height, processor, patch_size * MERGE_SIZE);
             Ok((target_w, target_h, patch_size))
         }
+        Flavor::Inkling2 => {
+            let patch_size = 20;
+            let max_tokens = (processor.max_pixels as usize / (INKLING2_CELL * INKLING2_CELL))
+                .clamp(1, INKLING2_DEFAULT_MAX_TOKENS);
+            let (_, (rows, cols)) = inkling2_dimensions(width, height, max_tokens);
+            Ok((cols * INKLING2_CELL, rows * INKLING2_CELL, patch_size))
+        }
     }
 }
 
@@ -449,6 +540,14 @@ pub(super) fn resize_for_model(
                 glm_dimensions(width, height, &effective, patch_size * MERGE_SIZE);
             (image.resize(w, h).pad(target_w, target_h), patch_size)
         }
+        Flavor::Inkling2 => {
+            let patch_size = 20;
+            let cap = (effective.max_pixels as usize / (INKLING2_CELL * INKLING2_CELL))
+                .clamp(1, INKLING2_DEFAULT_MAX_TOKENS);
+            let max_tokens = max_tokens_override.map_or(cap, |limit| limit.min(cap));
+            let ((w, h), _) = inkling2_dimensions(width, height, max_tokens);
+            (image.resize(w, h), patch_size)
+        }
     };
     Ok((resized.width, resized.height, patch_size, resized.pixels.into_owned()))
 }
@@ -480,6 +579,13 @@ pub(super) fn prepare(
         height,
         pixels: Cow::Borrowed(pixels),
     };
+    if flavor == Flavor::Inkling2 {
+        let max_tokens = (processor.max_pixels as usize / (INKLING2_CELL * INKLING2_CELL))
+            .clamp(1, INKLING2_DEFAULT_MAX_TOKENS);
+        let ((w, h), _) = inkling2_dimensions(width, height, max_tokens);
+        let resized = image.resize(w, h);
+        return Ok(pack_inkling2(resized.width, resized.height, &resized.pixels, processor));
+    }
     let (resized, patch_size) = match flavor {
         Flavor::Qwen | Flavor::Bailing => {
             let patch_size = 16;
@@ -492,6 +598,7 @@ pub(super) fn prepare(
                 glm_dimensions(width, height, processor, patch_size * MERGE_SIZE);
             (image.resize(w, h).pad(target_w, target_h), patch_size)
         }
+        Flavor::Inkling2 => unreachable!(),
     };
     Ok(pack(&resized, patch_size, processor))
 }
@@ -506,6 +613,7 @@ mod tests {
             max_pixels,
             mean: [0.0, 0.5, 1.0],
             stddev: [1.0, 0.5, 0.25],
+            rescale_factor: 1.0 / 255.0,
         }
     }
 
