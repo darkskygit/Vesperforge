@@ -301,3 +301,275 @@ fn inkling2_engine_streams4_dspark_matches_w1_when_provided() {
         );
     }
 }
+
+#[test]
+fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_provided() {
+    use std::{
+        collections::BTreeMap,
+        path::Path,
+        sync::Arc,
+    };
+    use vesperforge::{
+        protocol::SamplingSpec,
+        session_cache::{CacheScope, SessionCache},
+        text::{CohortPrefill, CopyStep, MtpStep, SNAPSHOT_BLOCK, TextError, TextModel},
+        text_engine::{
+            Device, Event, Facts, LaneSpec, ModelDevice, Opened, Readout, SessionOpen, Snapshots,
+            TextEngine,
+        },
+    };
+
+    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
+        return;
+    };
+
+    struct OwnedDevice {
+        inner: ModelDevice<'static>,
+        _model: Box<TextModel>,
+    }
+    impl OwnedDevice {
+        fn new(model: TextModel) -> Self {
+            let boxed = Box::new(model);
+            let model_ref: &'static TextModel = unsafe { &*(boxed.as_ref() as *const TextModel) };
+            Self { inner: ModelDevice::new(model_ref), _model: boxed }
+        }
+    }
+    impl Device for OwnedDevice {
+        fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> { self.inner.open(slot, open) }
+        fn close(&mut self, slot: usize) { self.inner.close(slot); }
+        fn retire(&mut self, slot: usize) -> bool { self.inner.retire(slot) }
+        fn retired_due(&self, slots: &[usize]) -> Option<&'static str> { self.inner.retired_due(slots) }
+        fn release_retired(&mut self, reason: &'static str) { self.inner.release_retired(reason); }
+        fn set_context_limit(&mut self, slot: usize, limit: usize) -> Result<(), TextError> { self.inner.set_context_limit(slot, limit) }
+        fn facts(&self, slot: usize) -> Facts { self.inner.facts(slot) }
+        fn batch_mtp(&self) -> bool { self.inner.batch_mtp() }
+        fn batch_copy(&self) -> bool { self.inner.batch_copy() }
+        fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> { self.inner.prefill(slot, readout) }
+        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { self.inner.prefill_cohort(slots) }
+        fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> { self.inner.decode(lanes) }
+        fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, TextError> { self.inner.decode_one(slot, token, readout) }
+        fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<Result<u32, TextError>> { self.inner.decode_sampled(lanes) }
+        fn mtp_draft(&mut self, slot: usize, token: u32) -> Result<u32, TextError> { self.inner.mtp_draft(slot, token) }
+        fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> { self.inner.mtp_draft_batch(lanes) }
+        fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> { self.inner.mtp_verify(lanes) }
+        fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError> { self.inner.copy_step(slot, token, max_rows) }
+        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> { self.inner.copy_batch(lanes) }
+        fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> { self.inner.restart_snapshot_prefill(slot) }
+        fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> { self.inner.capture(slot, ragged) }
+        fn evict(&mut self) -> u64 { self.inner.evict() }
+        fn now(&self) -> std::time::Duration { self.inner.now() }
+    }
+
+    let model = TextModel::load_mtp(Path::new(&path)).unwrap();
+    assert!(model.max_context() >= 8192);
+    let snap_end = model.layout().prefill_boundaries(5000)[0];
+    let mut prompt = vec![200028u32, 200000, 200004];
+    for i in 0..(snap_end + 32) {
+        prompt.push(65 + (i as u32 % 26));
+    }
+    prompt.extend_from_slice(&[200010, 200001, 200004]);
+    let ctx_len = prompt.len() + 64;
+    let boundaries = model.layout().prefill_boundaries(prompt.len());
+    let weights = model.fingerprint_source_weights(None).unwrap();
+
+    let cache_dir = std::env::temp_dir().join(format!("inkling2-snap-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. Export snapshot at snap_end and compute cold W=1 reference tokens.
+    let cache = Arc::new(SessionCache::open(&cache_dir).unwrap());
+    let scope = CacheScope::durable(cache.clone());
+    let mut exporter = model.session(ctx_len).unwrap();
+    exporter.set_precision_mode(PrecisionMode::Exact);
+    exporter.set_plan(Plan::EXACT).unwrap();
+    let domain = model.session_cache_domain(weights, &exporter);
+    exporter.start_text_prefill(prompt.clone()).unwrap();
+    exporter.hold_snapshot_point();
+    while exporter.snapshot_boundary().map(|(at, _)| at) != Some(snap_end) {
+        assert!(exporter.prefill_step_greedy().unwrap().is_none());
+    }
+    let tip = scope.store(&domain, &prompt, snap_end, |ends, sink| {
+        exporter.export_snapshot(snap_end, ends, true, |rec| sink(rec)).unwrap();
+        true
+    });
+    assert!(tip.is_some());
+
+    let mut cold = model.session(ctx_len).unwrap();
+    cold.set_precision_mode(PrecisionMode::Exact);
+    cold.set_plan(Plan::EXACT).unwrap();
+    let mut cold_tok = cold.prefill(&prompt).unwrap().token_id;
+    let mut cold_seq = vec![cold_tok];
+    while cold_seq.len() < 9 {
+        let step = cold.copy_step(cold_tok, 9 - cold_seq.len()).unwrap();
+        for &tok in step.committed() {
+            cold_seq.push(tok);
+            cold_tok = tok;
+        }
+    }
+
+    // 2. Reopen SessionCache and restore into W=1 and W=4 TextEngine with DSpark.
+    drop(exporter);
+    drop(cold);
+    drop(scope);
+    Arc::into_inner(cache).unwrap().finish().unwrap();
+    let cache = Arc::new(SessionCache::open(&cache_dir).unwrap());
+    let scope = CacheScope::durable(cache.clone());
+    let restored = scope.find(&domain, &prompt, &boundaries).unwrap();
+    assert_eq!(restored.end, snap_end);
+    assert_eq!(restored.block_count(), snap_end / SNAPSHOT_BLOCK);
+
+    let mut resumed = model.session(ctx_len).unwrap();
+    resumed.set_precision_mode(PrecisionMode::Exact);
+    resumed.set_plan(Plan::EXACT).unwrap();
+    restored.start(&mut resumed, prompt.clone()).unwrap();
+    let mut res_tok = loop {
+        if let Some(tok) = resumed.prefill_step_greedy().unwrap() {
+            break tok;
+        }
+    };
+    let mut res_seq = vec![res_tok];
+    while res_seq.len() < 9 {
+        let step = resumed.copy_step(res_tok, 9 - res_seq.len()).unwrap();
+        for &tok in step.committed() {
+            res_seq.push(tok);
+            res_tok = tok;
+        }
+    }
+    assert_eq!(res_seq, cold_seq, "restored W=1 Inkling2 DSpark must match cold prefill bit-for-bit");
+    drop(resumed);
+
+    let ragged = model.layout().session_cache_domain(weights, Plan::EXACT, false, true);
+    let streaming = model.streaming_weights();
+    let mut engine = TextEngine::new(Box::new(OwnedDevice::new(model)));
+    let mut lane_ids = Vec::new();
+    for _ in 0..4 {
+        let found = scope.find(&domain, &prompt, &boundaries).unwrap();
+        let (lane, opened) = engine
+            .admit(LaneSpec {
+                open: SessionOpen {
+                    prompt: prompt.clone(),
+                    context: Some(ctx_len),
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    snapshots: Some(Snapshots {
+                        scope: scope.clone(),
+                        canonical: domain.clone(),
+                        ragged: ragged.clone(),
+                        plan: None,
+                        restored: Some((found, false)),
+                        weights: streaming.clone(),
+                    }),
+                },
+                readout: Readout {
+                    spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
+                    mask: None,
+                },
+                limit: 9,
+            })
+            .unwrap();
+        assert_eq!(opened.cached_tokens, snap_end);
+        lane_ids.push(lane);
+    }
+    let mut w4_tokens: BTreeMap<_, Vec<u32>> = BTreeMap::new();
+    loop {
+        let events = engine.tick();
+        if events.is_empty() {
+            break;
+        }
+        for event in events {
+            match event {
+                Event::Started { lane, token } => w4_tokens.entry(lane).or_default().push(token),
+                Event::Tokens { lane, tokens } => w4_tokens.entry(lane).or_default().extend(tokens),
+                Event::Failed { lane, error } => panic!("restored W=4 inkling2 lane {lane:?} failed: {error}"),
+                _ => {}
+            }
+        }
+    }
+    for (idx, lane) in lane_ids.iter().enumerate() {
+        assert_eq!(
+            w4_tokens.get(lane).map(Vec::as_slice),
+            Some(cold_seq.as_slice()),
+            "restored W=4 Inkling2 DSpark lane {idx} must match cold prefill bit-for-bit"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn inkling2_single_shard_fixture_fingerprints_and_invalidates_on_mtp_edit() {
+    use vesperforge::session_cache::weights_fingerprint_in_cache;
+
+    let fixture = fixture::session_fixture();
+    let cache = fixture.0.join("digests");
+    let before = weights_fingerprint_in_cache(&fixture.0, Some(&cache)).unwrap();
+
+    // Mutate the optional mtp.safetensors sidecar and verify the fingerprint changes.
+    let mtp_path = fixture.0.join("mtp.safetensors");
+    let mut bytes = std::fs::read(&mtp_path).unwrap();
+    let last = bytes.last_mut().expect("non-empty mtp.safetensors");
+    *last ^= 0xff;
+    std::fs::write(&mtp_path, bytes).unwrap();
+    let after_mtp = weights_fingerprint_in_cache(&fixture.0, Some(&cache)).unwrap();
+    assert_ne!(after_mtp, before, "editing mtp.safetensors must change Inkling2 weight fingerprint");
+
+    // Mutate hf_quant_config.json and verify the fingerprint changes again.
+    let qcfg_path = fixture.0.join("hf_quant_config.json");
+    let mut qcfg = std::fs::read(&qcfg_path).unwrap();
+    qcfg.push(b' ');
+    std::fs::write(&qcfg_path, qcfg).unwrap();
+    let after_qcfg = weights_fingerprint_in_cache(&fixture.0, Some(&cache)).unwrap();
+    assert_ne!(after_qcfg, after_mtp, "editing hf_quant_config.json must change Inkling2 weight fingerprint");
+}
+
+#[test]
+fn inkling2_cli_prompt_context_cache_round_trip_when_provided() {
+    use serde_json::Value;
+    use std::process::Command;
+
+    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
+        return;
+    };
+    let cache_dir =
+        std::env::temp_dir().join(format!("inkling2-cli-prompt-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let prompt = "The quick brown fox jumps over the lazy dog. ".repeat(600);
+    let run_cli = || -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+            .args([
+                "--model",
+                path.to_str().unwrap(),
+                "--prompt",
+                &prompt,
+                "--max-tokens",
+                "16",
+                "--temperature",
+                "0",
+                "--precision",
+                "auto",
+                "--context-cache",
+                cache_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let save = run_cli();
+    let restore = run_cli();
+    assert_eq!(save["cached_tokens"].as_u64(), Some(0));
+    assert!(
+        restore["cached_tokens"].as_u64().unwrap_or(0) > 0,
+        "expected non-zero cached_tokens on restore: {restore}"
+    );
+    assert_eq!(restore["text"], save["text"]);
+    assert!(save["dspark"]["steps"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(restore["dspark"], save["dspark"]);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

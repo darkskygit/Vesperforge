@@ -328,11 +328,38 @@ impl TextModel {
             .1
         };
         let cfg = &manifest.config.text_config;
+        let mtp_cfg = manifest.config.mtp_config.as_ref();
         let native_config = NativeConfig::new(&manifest.config, budget.with_mtp)?;
+        let source = Arc::new(PinnedSource::open(path).map_err(|err| file_error(path, err))?);
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_inkling2_model_new(&native_config, &mut native, err, cap)
         })?;
+        let effective_weight_fingerprint = {
+            let mut hasher = crate::moss_lora::Sha256::new();
+            hasher.update(b"inkling2-effective-v1");
+            hasher.update(&[u8::from(budget.with_mtp)]);
+            for v in [
+                cfg.vocab_size,
+                cfg.unpadded_vocab_size,
+                cfg.hidden_size,
+                cfg.num_hidden_layers,
+                cfg.loop_config.core_start,
+                cfg.loop_config.core_end,
+                cfg.loop_config.num_passes,
+                cfg.num_attention_heads,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                cfg.sliding_window_size,
+                cfg.sconv_kernel_size,
+                cfg.model_max_length,
+                mtp_cfg.map_or(0, |m| m.num_hidden_layers),
+                mtp_cfg.map_or(0, |m| m.block_size),
+            ] {
+                hasher.update(&(v as u64).to_le_bytes());
+            }
+            hasher.finalize()
+        };
         let mut model = Self {
             native: NonNull::new(native).expect("successful native Inkling 2 model creation"),
             routing: KernelRouting::from_env(),
@@ -359,8 +386,8 @@ impl TextModel {
             mtp: budget.with_mtp,
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
-            source: None,
-            effective_weight_fingerprint: [0; 32],
+            source: Some(source),
+            effective_weight_fingerprint,
         };
         load_weights(native, &manifest, budget.with_mtp)
             .await

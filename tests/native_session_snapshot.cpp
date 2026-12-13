@@ -714,6 +714,310 @@ void test_bailing() {
     std::printf("PASS bailing (bf16 + q8_0, mtp off/on, tail, rejections + abort)\n");
 }
 
+// ---------------------------------------------------------------------------------------
+// Inkling-2: looped transformer with paged global KV, SWA rings, SConv, and DSpark MTP.
+
+Array inkling2_rand_f32(const mx::Shape& shape, std::mt19937& rng, float scale = 0.15f) {
+    size_t count = 1;
+    for (int d : shape) count *= static_cast<size_t>(d);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> buf(count);
+    for (float& v : buf) v = dist(rng);
+    return Array(buf.data(), shape, mx::float32);
+}
+
+Array inkling2_rand_bf16(const mx::Shape& shape, std::mt19937& rng, float scale = 0.15f) {
+    return mx::astype(inkling2_rand_f32(shape, rng, scale), mx::bfloat16);
+}
+
+vf::inkling2::ExpertBank inkling2_nvfp4_bank(int e, int out_dim, int in_dim, std::mt19937& rng) {
+    std::vector<Array> ws, ss;
+    std::vector<float> amax(static_cast<size_t>(e), 2688.0f * 0.25f);
+    for (int i = 0; i < e; ++i) {
+        auto q = mx::quantize(inkling2_rand_bf16({out_dim, in_dim}, rng, 0.2f), 16, 4, "nvfp4");
+        ws.push_back(mx::view(mx::contiguous(q[0]), mx::uint8));
+        ss.push_back(mx::view(mx::contiguous(q[1]), mx::uint8));
+    }
+    Array wu = mx::stack(ws, 0), su = mx::stack(ss, 0), am(amax.data(), {e}, mx::float32);
+    mx::eval({wu, su, am});
+    return vf::inkling2::ExpertBank::make_nvfp4(wu, su, am, 2688.0f);
+}
+
+vf::inkling2::ExpertBank inkling2_mxfp8_bank(int e, int out_dim, int in_dim, std::mt19937& rng) {
+    std::vector<Array> ws, ss;
+    for (int i = 0; i < e; ++i) {
+        auto q = mx::quantize(inkling2_rand_bf16({out_dim, in_dim}, rng, 0.2f), 32, 8, "mxfp8");
+        ws.push_back(mx::view(mx::contiguous(q[0]), mx::uint8));
+        ss.push_back(mx::view(mx::contiguous(q[1]), mx::uint8));
+    }
+    Array wu = mx::stack(ws, 0), su = mx::stack(ss, 0);
+    mx::eval({wu, su});
+    return vf::inkling2::ExpertBank::make_mxfp8(wu, su);
+}
+
+std::unique_ptr<vf::Model> make_inkling2_model(int page_rows, uint32_t seed, int swa_window = -1) {
+    auto cfg = vf::inkling2::Inkling2Config::mini_synthetic();
+    cfg.kv_page_rows = page_rows;
+    if (swa_window > 0) {
+        cfg.sliding_window_size = swa_window;
+    }
+    std::mt19937 rng(seed);
+    vf::inkling2::Inkling2Model m(cfg);
+    const int d = cfg.hidden_size;
+    m.embed = inkling2_rand_bf16({cfg.vocab_size, d}, rng, 0.25f);
+    m.embed_norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+    m.norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+    m.unembed = inkling2_rand_bf16({cfg.unpadded_vocab_size, d}, rng, 0.15f);
+    for (int l = 1; l < cfg.num_hidden_layers; ++l) {
+        const mx::Shape sh = cfg.is_global_physical_layer(l) ? mx::Shape{3, d} : mx::Shape{d};
+        m.attn_res_attn_queries[static_cast<size_t>(l - 1)] = inkling2_rand_f32(sh, rng, 0.2f);
+    }
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        m.attn_res_mlp_queries[static_cast<size_t>(l)] = inkling2_rand_f32({d}, rng, 0.2f);
+    }
+    m.attn_res_output_query = inkling2_rand_f32({d}, rng, 0.2f);
+    m.middle_cycle_cross_pass_queries = inkling2_rand_f32({2 * cfg.core_len(), d}, rng, 0.2f);
+    m.middle_cycle_cross_pass_kv_queries = inkling2_rand_f32({2 * cfg.core_len(), d}, rng, 0.2f);
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        auto& lw = m.layers[static_cast<size_t>(l)];
+        const bool is_global = cfg.is_global_physical_layer(l);
+        if (is_global) {
+            lw.q_input_norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            lw.k_input_norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            lw.v_input_norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        } else {
+            lw.attn_norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        }
+        lw.mlp_norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        lw.attn_sconv.weight = inkling2_rand_bf16({d, 1, cfg.sconv_kernel_size}, rng, 0.2f);
+        lw.mlp_sconv.weight = inkling2_rand_bf16({d, 1, cfg.sconv_kernel_size}, rng, 0.2f);
+        lw.attn.wq_du = inkling2_rand_bf16({cfg.q_dim(), d}, rng, 0.15f);
+        lw.attn.wk_dv = inkling2_rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+        lw.attn.wv_dv = inkling2_rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+        lw.attn.wr_du = inkling2_rand_bf16({cfg.rel_proj_in_dim(), d}, rng, 0.15f);
+        lw.attn.gate_attn = inkling2_rand_bf16({cfg.q_dim(), d}, rng, 0.15f);
+        lw.attn.attn_sink_proj = inkling2_rand_bf16({cfg.num_attention_heads, d}, rng, 0.2f);
+        lw.attn.wo_ud = inkling2_rand_bf16({d, cfg.q_dim()}, rng, 0.15f);
+        lw.attn.q_l2_clip_scale = inkling2_rand_bf16({cfg.num_attention_heads, cfg.head_dim}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        lw.attn.rel_l2_clip_scale = inkling2_rand_bf16({cfg.num_attention_heads, cfg.d_rel}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        lw.attn.rel_logits_proj = inkling2_rand_bf16({cfg.d_rel, cfg.rel_extent}, rng, 0.15f);
+        if (is_global) {
+            lw.attn.k_sconv_dynamic->static_w = inkling2_rand_bf16({cfg.sconv_kernel_size, cfg.kv_dim()}, rng, 0.2f);
+            lw.attn.k_sconv_dynamic->weight_proj = inkling2_rand_bf16({cfg.num_key_value_heads * cfg.sconv_kernel_size, d}, rng, 0.15f);
+            lw.attn.v_sconv_dynamic->static_w = inkling2_rand_bf16({cfg.sconv_kernel_size, cfg.kv_dim()}, rng, 0.2f);
+            lw.attn.v_sconv_dynamic->weight_proj = inkling2_rand_bf16({cfg.num_key_value_heads * cfg.sconv_kernel_size, d}, rng, 0.15f);
+        } else {
+            lw.attn.k_sconv_static->weight = inkling2_rand_bf16({cfg.kv_dim(), 1, cfg.sconv_kernel_size}, rng, 0.2f);
+            lw.attn.v_sconv_static->weight = inkling2_rand_bf16({cfg.kv_dim(), 1, cfg.sconv_kernel_size}, rng, 0.2f);
+        }
+        if (lw.controllers) {
+            auto fill = [&](vf::inkling2::MessageControllerWeights& mc) {
+                mc.down_weight = inkling2_rand_bf16({cfg.gate_rank, 2 * d}, rng, 0.15f);
+                mc.gain_weight = inkling2_rand_bf16({d, cfg.gate_rank}, rng, 0.15f);
+                mc.forget_weight = inkling2_rand_bf16({d, cfg.gate_rank}, rng, 0.15f);
+            };
+            fill(lw.controllers->attn);
+            fill(lw.controllers->k);
+            fill(lw.controllers->v);
+            fill(lw.controllers->mlp);
+        }
+        lw.moe.gate_weight = inkling2_rand_bf16({cfg.n_routed_experts, d}, rng, 0.2f);
+        lw.moe.gate_bias = inkling2_rand_f32({cfg.n_routed_experts}, rng, 0.1f);
+        if (cfg.is_nvfp4_layer(l)) {
+            lw.moe.w13 = inkling2_nvfp4_bank(cfg.n_routed_experts, 2 * cfg.intermediate_size, d, rng);
+            lw.moe.w2 = inkling2_nvfp4_bank(cfg.n_routed_experts, d, cfg.intermediate_size, rng);
+        } else {
+            lw.moe.w13 = inkling2_mxfp8_bank(cfg.n_routed_experts, 2 * cfg.intermediate_size, d, rng);
+            lw.moe.w2 = inkling2_mxfp8_bank(cfg.n_routed_experts, d, cfg.intermediate_size, rng);
+        }
+    }
+    if (m.mtp) {
+        auto& mtp = *m.mtp;
+        mtp.fuse_weight = inkling2_rand_bf16({4, 4}, rng, 0.3f);
+        mtp.mask_embed = inkling2_rand_bf16({d}, rng, 0.2f);
+        mtp.norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        for (int i = 0; i < cfg.mtp_num_layers; ++i) {
+            auto& ml = mtp.layers[static_cast<size_t>(i)];
+            ml.dflare_norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.input_layernorm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.post_attention_layernorm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.q_proj = inkling2_rand_bf16({cfg.q_dim(), d}, rng, 0.15f);
+            ml.k_proj = inkling2_rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+            ml.v_proj = inkling2_rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+            ml.k_proj_ctx = inkling2_rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+            ml.v_proj_ctx = inkling2_rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+            ml.o_proj = inkling2_rand_bf16({d, cfg.q_dim()}, rng, 0.15f);
+            ml.q_norm = inkling2_rand_bf16({cfg.head_dim}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.k_norm = inkling2_rand_bf16({cfg.head_dim}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.k_norm_ctx = inkling2_rand_bf16({cfg.head_dim}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.gate_proj = inkling2_rand_bf16({cfg.mtp_intermediate_size, d}, rng, 0.15f);
+            ml.up_proj = inkling2_rand_bf16({cfg.mtp_intermediate_size, d}, rng, 0.15f);
+            ml.down_proj = inkling2_rand_bf16({d, cfg.mtp_intermediate_size}, rng, 0.15f);
+        }
+        mtp.markov_dflare_norm = inkling2_rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        mtp.markov_w1 = inkling2_rand_bf16({cfg.vocab_size, cfg.mtp_markov_rank}, rng, 0.2f);
+        mtp.markov_rnn_proj_weight = inkling2_rand_bf16({3 * cfg.mtp_markov_rank, 2 * cfg.mtp_markov_rank + 2 * d}, rng, 0.1f);
+        mtp.markov_rnn_proj_bias = inkling2_rand_bf16({3 * cfg.mtp_markov_rank}, rng, 0.1f);
+        mtp.markov_hidden_out_weight = inkling2_rand_bf16({d, cfg.mtp_markov_rank}, rng, 0.15f);
+        mtp.markov_hidden_out_bias = inkling2_rand_bf16({d}, rng, 0.1f);
+    }
+    m.prepare_derived_weights();
+    m.validate();
+
+    auto model = std::make_unique<vf::Model>(false, false);
+    model->max_context = static_cast<size_t>(cfg.max_position_embeddings);
+    model->inkling2_identity = vf::inkling2::compute_identity(m);
+    model->inkling2 = std::move(m);
+    model->inkling2_finished = true;
+    return model;
+}
+
+void test_inkling2() {
+    mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    auto model = make_inkling2_model(256, 20261214u);
+    auto other = make_inkling2_model(256, 20261288u);
+    const auto& cfg = model->inkling2->config;
+    const auto prompt = random_prompt(560, static_cast<uint32_t>(cfg.unpadded_vocab_size), 55u);
+    std::vector<int32_t> i32_prompt(prompt.begin(), prompt.end());
+
+    for (bool disable_dspark : {false, true}) {
+        void* ref = nullptr;
+        void* fresh = nullptr;
+        check(vf_text_session_new_bounded(model.get(), 1024, &ref, error, sizeof error), "inkling2 ref");
+        check(vf_text_session_new_bounded(model.get(), 1024, &fresh, error, sizeof error), "inkling2 fresh");
+        auto& ref_s = *static_cast<vf::Session*>(ref);
+        auto& fresh_s = *static_cast<vf::Session*>(fresh);
+        if (disable_dspark) {
+            ref_s.inkling2->disable_dspark();
+            fresh_s.inkling2->disable_dspark();
+        }
+        vf::inkling2::forward_prefill(*model->inkling2, *ref_s.inkling2, {i32_prompt.data(), 256}, vf::precision::exact);
+        vf::inkling2::forward_prefill(*model->inkling2, *ref_s.inkling2, {i32_prompt.data() + 256, 256}, vf::precision::exact);
+        const Snapshot snap = capture(ref, 512);
+        require(snap.blocks.size() == 2, "expected 2 blocks for 512-token inkling2 snapshot");
+
+        check(restore(fresh, snap), "inkling2 restore");
+        require(capture(fresh, 512) == snap, "inkling2 re-export bytes differ");
+
+        Array ref_logits = vf::inkling2::forward_prefill(
+            *model->inkling2, *ref_s.inkling2, {i32_prompt.data() + 512, 48}, vf::precision::exact);
+        Array got_logits = vf::inkling2::forward_prefill(
+            *model->inkling2, *fresh_s.inkling2, {i32_prompt.data() + 512, 48}, vf::precision::exact);
+        mx::eval({ref_logits, got_logits});
+        require(mx::array_equal(mx::view(ref_logits, mx::uint32), mx::view(got_logits, mx::uint32)).item<bool>(),
+                "inkling2 post-restore prefill logits differ");
+
+        int32_t tok = mx::argmax(ref_logits, -1).item<int32_t>();
+        if (!disable_dspark) {
+            auto p_ref = vf::inkling2::forward_mtp_propose(*model->inkling2, *ref_s.inkling2, tok, vf::precision::exact);
+            auto p_got = vf::inkling2::forward_mtp_propose(*model->inkling2, *fresh_s.inkling2, tok, vf::precision::exact);
+            require(p_ref.draft_tokens == p_got.draft_tokens, "inkling2 DSpark draft tokens differ");
+            std::vector<int32_t> verify_ids{tok};
+            verify_ids.insert(verify_ids.end(), p_ref.draft_tokens.begin(), p_ref.draft_tokens.end());
+            auto v_ref = vf::inkling2::forward_mtp_verify(*model->inkling2, *ref_s.inkling2, verify_ids, vf::precision::exact);
+            auto v_got = vf::inkling2::forward_mtp_verify(*model->inkling2, *fresh_s.inkling2, verify_ids, vf::precision::exact);
+            require(v_ref.emitted == v_got.emitted && v_ref.accepted_drafts == v_got.accepted_drafts,
+                    "inkling2 DSpark verify differs");
+        } else {
+            std::vector<vf::inkling2::Inkling2Session*> rv{&*ref_s.inkling2}, fv{&*fresh_s.inkling2};
+            Array dl_ref = vf::inkling2::forward_decode_batch(*model->inkling2, rv, {&tok, 1}, vf::precision::exact);
+            Array dl_got = vf::inkling2::forward_decode_batch(*model->inkling2, fv, {&tok, 1}, vf::precision::exact);
+            mx::eval({dl_ref, dl_got});
+            require(mx::array_equal(mx::view(dl_ref, mx::uint32), mx::view(dl_got, mx::uint32)).item<bool>(),
+                    "inkling2 post-restore decode logits differ");
+        }
+
+        // Negative tests: wrong weights, corrupted block, duplicate begin, abort cleanup.
+        void* wrong = nullptr;
+        check(vf_text_session_new_bounded(other.get(), 1024, &wrong, error, sizeof error), "inkling2 wrong model");
+        require(restore(wrong, snap) != 0, "inkling2 must reject mismatched weight identity");
+        vf_text_session_free(wrong);
+
+        Snapshot bad = snap;
+        bad.blocks[0][16] ^= 0xff;
+        require(restore(fresh, bad) != 0, "inkling2 must reject corrupted block");
+
+        void* imp1 = nullptr;
+        void* imp2 = nullptr;
+        check(vf_text_session_snapshot_begin(fresh, snap.length, snap.anchor.data(), snap.anchor.size(),
+                                             0, nullptr, nullptr, nullptr, &imp1, error, sizeof error),
+              "inkling2 begin 1");
+        require(vf_text_session_snapshot_begin(fresh, snap.length, snap.anchor.data(), snap.anchor.size(),
+                                               0, nullptr, nullptr, nullptr, &imp2, error, sizeof error) != 0,
+                "inkling2 must reject duplicate active snapshot begin");
+        vf_text_session_snapshot_abort(imp1);
+        require(fresh_s.inkling2->position() == 0, "abort must reset inkling2 session");
+        check(restore(fresh, snap), "inkling2 restore after abort");
+
+        vf_text_session_free(fresh);
+        vf_text_session_free(ref);
+    }
+
+    // Non-256-aligned tail test (snap_len = 300, kv_page_rows = 512) + cross-format rejection.
+    auto tail_model = make_inkling2_model(512, 20261266u);
+    void* tref = nullptr;
+    void* tfresh = nullptr;
+    check(vf_text_session_new_bounded(tail_model.get(), 1024, &tref, error, sizeof error), "inkling2 tail ref");
+    check(vf_text_session_new_bounded(tail_model.get(), 1024, &tfresh, error, sizeof error), "inkling2 tail fresh");
+    auto& tref_s = *static_cast<vf::Session*>(tref);
+    auto& tfresh_s = *static_cast<vf::Session*>(tfresh);
+    vf::inkling2::forward_prefill(*tail_model->inkling2, *tref_s.inkling2, {i32_prompt.data(), 300}, vf::precision::exact);
+    const Snapshot tsnap = capture(tref, 300);
+    require(tsnap.blocks.size() == 1, "expected 1 block for 300-token inkling2 tail snapshot");
+    check(restore(tfresh, tsnap), "inkling2 tail restore");
+    require(capture(tfresh, 300) == tsnap, "inkling2 tail re-export differs");
+    Array tl_ref = vf::inkling2::forward_prefill(*tail_model->inkling2, *tref_s.inkling2, {i32_prompt.data() + 300, 32}, vf::precision::exact);
+    Array tl_got = vf::inkling2::forward_prefill(*tail_model->inkling2, *tfresh_s.inkling2, {i32_prompt.data() + 300, 32}, vf::precision::exact);
+    mx::eval({tl_ref, tl_got});
+    require(mx::array_equal(mx::view(tl_ref, mx::uint32), mx::view(tl_got, mx::uint32)).item<bool>(),
+            "inkling2 tail post-restore logits differ");
+
+    // Cross-format rejection: feed a Bailing VFA3 magic into Inkling2 importer.
+    Snapshot wrong_magic = tsnap;
+    wrong_magic.anchor[0] = 'V';
+    wrong_magic.anchor[1] = 'F';
+    wrong_magic.anchor[2] = 'A';
+    wrong_magic.anchor[3] = '3';
+    require(restore(tfresh, wrong_magic) != 0, "inkling2 must reject non-VFA4 anchor magic");
+
+    vf_text_session_free(tfresh);
+    vf_text_session_free(tref);
+
+    // Wrapped SWA ring test: sliding_window_size=128 (ring_capacity=144 < snap_len=300) forces wraparound.
+    auto wrap_model = make_inkling2_model(256, 20261277u, 128);
+    void* wref = nullptr;
+    void* wfresh = nullptr;
+    check(vf_text_session_new_bounded(wrap_model.get(), 1024, &wref, error, sizeof error), "inkling2 wrap ref");
+    check(vf_text_session_new_bounded(wrap_model.get(), 1024, &wfresh, error, sizeof error), "inkling2 wrap fresh");
+    auto& wref_s = *static_cast<vf::Session*>(wref);
+    auto& wfresh_s = *static_cast<vf::Session*>(wfresh);
+    vf::inkling2::forward_prefill(*wrap_model->inkling2, *wref_s.inkling2, {i32_prompt.data(), 300}, vf::precision::exact);
+    require(wref_s.inkling2->kv_slot(0).swa_ring.length() == 300, "expected wrapped SWA ring length 300");
+    require(wref_s.inkling2->kv_slot(0).swa_ring.ring_capacity() == 144, "expected SWA ring capacity 144");
+    const Snapshot wsnap = capture(wref, 300);
+    check(restore(wfresh, wsnap), "inkling2 wrapped SWA restore");
+    require(capture(wfresh, 300) == wsnap, "inkling2 wrapped SWA re-export differs");
+    Array wl_ref = vf::inkling2::forward_prefill(*wrap_model->inkling2, *wref_s.inkling2, {i32_prompt.data() + 300, 32}, vf::precision::exact);
+    Array wl_got = vf::inkling2::forward_prefill(*wrap_model->inkling2, *wfresh_s.inkling2, {i32_prompt.data() + 300, 32}, vf::precision::exact);
+    mx::eval({wl_ref, wl_got});
+    require(mx::array_equal(mx::view(wl_ref, mx::uint32), mx::view(wl_got, mx::uint32)).item<bool>(),
+            "inkling2 wrapped SWA post-restore prefill logits differ");
+    int32_t wtok = mx::argmax(wl_ref, -1).item<int32_t>();
+    auto wp_ref = vf::inkling2::forward_mtp_propose(*wrap_model->inkling2, *wref_s.inkling2, wtok, vf::precision::exact);
+    auto wp_got = vf::inkling2::forward_mtp_propose(*wrap_model->inkling2, *wfresh_s.inkling2, wtok, vf::precision::exact);
+    require(wp_ref.draft_tokens == wp_got.draft_tokens, "inkling2 wrapped SWA DSpark draft tokens differ");
+    std::vector<int32_t> wverify{wtok};
+    wverify.insert(wverify.end(), wp_ref.draft_tokens.begin(), wp_ref.draft_tokens.end());
+    auto wv_ref = vf::inkling2::forward_mtp_verify(*wrap_model->inkling2, *wref_s.inkling2, wverify, vf::precision::exact);
+    auto wv_got = vf::inkling2::forward_mtp_verify(*wrap_model->inkling2, *wfresh_s.inkling2, wverify, vf::precision::exact);
+    require(wv_ref.emitted == wv_got.emitted && wv_ref.accepted_drafts == wv_got.accepted_drafts,
+            "inkling2 wrapped SWA DSpark verify differs");
+    vf_text_session_free(wfresh);
+    vf_text_session_free(wref);
+
+    std::printf("PASS inkling2 (dspark on/off, tail, wrapped-swa, rejections + abort + cross-format)\n");
+}
+
 }  // namespace snapshot_test
 
 int main(int argc, char** argv) {
@@ -774,6 +1078,9 @@ int main(int argc, char** argv) {
         }
         if (wanted("bailing")) {
             test_bailing();
+        }
+        if (wanted("inkling2")) {
+            test_inkling2();
         }
         std::printf("ALL PASSED\n");
         return 0;

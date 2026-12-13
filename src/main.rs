@@ -1538,7 +1538,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
 
     // Under `auto`, GLM defaults to long indexed NAX prefill, a host-admitted wired budget and
     // a 2 GiB MLX cache; explicit flags and `--precision exact|fast` keep their meaning.
-    if (checkpoint.inkling2 || checkpoint.ernie55) && options.context_cache.is_some() {
+    if checkpoint.ernie55 && options.context_cache.is_some() {
         return Err("This checkpoint does not support disk snapshots".into());
     }
 
@@ -2027,6 +2027,7 @@ fn cached_prefill(
     }
     if restored == 0 {
         session.start_text_prefill(tokens.to_vec())?;
+        session.hold_snapshot_point();
     }
     loop {
         vesperforge::signal::check()?;
@@ -2038,6 +2039,7 @@ fn cached_prefill(
             Err(error) if restored > 0 && error.is_snapshot_fault() => {
                 session.model().verify_streaming_weights()?;
                 session.start_text_prefill(tokens.to_vec())?;
+                session.hold_snapshot_point();
                 restored = 0;
             }
             Err(error) => return Err(error.into()),

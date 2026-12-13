@@ -3412,7 +3412,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
     let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&path), Checkpoint::from_gguf);
-    if options.context_cache.is_some() && (checkpoint.inkling2 || checkpoint.ernie55) {
+    if options.context_cache.is_some() && checkpoint.ernie55 {
         return Err("This checkpoint does not support disk snapshots".into());
     }
     crate::warn_unused_convert_options(

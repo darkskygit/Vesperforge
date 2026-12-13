@@ -215,6 +215,11 @@ struct KvPage {
         : k(mx::zeros({rows, num_kv_heads, head_dim}, mx::bfloat16)),
           v(mx::zeros({rows, num_kv_heads, head_dim}, mx::bfloat16)),
           capacity_rows(rows) {}
+
+    KvPage(int rows, Array k_in, Array v_in)
+        : k(std::move(k_in)),
+          v(std::move(v_in)),
+          capacity_rows(rows) {}
 };
 
 // Demand-paged global KV pool using fixed page_rows (default 4096).
@@ -375,6 +380,50 @@ public:
         length_ = 0;
     }
 
+    // Read contiguous evaluated [count, num_kv_heads, head_dim] BF16 K and V
+    // across [row_start, row_start + count).
+    std::pair<Array, Array> read_raw_rows_eval(int row_start, int count) const {
+        if (row_start < 0 || count < 0 || row_start + count > length_) {
+            throw std::out_of_range("global KV raw read out of range");
+        }
+        if (count == 0) {
+            return {mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16),
+                    mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16)};
+        }
+        std::vector<Array> ks;
+        std::vector<Array> vs;
+        int pos = row_start;
+        int remaining = count;
+        while (remaining > 0) {
+            const size_t page_idx = static_cast<size_t>(pos / page_rows_);
+            const int page_off = pos % page_rows_;
+            const auto& page = *pages_.at(page_idx);
+            const int take = std::min(remaining, page.capacity_rows - page_off);
+            ks.push_back(mx::slice(page.k, {page_off, 0, 0}, {page_off + take, num_kv_heads_, head_dim_}));
+            vs.push_back(mx::slice(page.v, {page_off, 0, 0}, {page_off + take, num_kv_heads_, head_dim_}));
+            pos += take;
+            remaining -= take;
+        }
+        Array k_out = mx::contiguous(ks.size() == 1 ? std::move(ks[0]) : mx::concatenate(ks, 0));
+        Array v_out = mx::contiguous(vs.size() == 1 ? std::move(vs[0]) : mx::concatenate(vs, 0));
+        mx::eval({k_out, v_out});
+        return {std::move(k_out), std::move(v_out)};
+    }
+
+    void install_page(size_t page_idx, std::shared_ptr<KvPage> page) {
+        if (page_idx >= pages_.size()) {
+            pages_.resize(page_idx + 1);
+        }
+        pages_[page_idx] = std::move(page);
+    }
+
+    void set_length(int new_length) {
+        if (new_length < 0 || new_length > capacity_rows()) {
+            throw std::out_of_range("global KV length exceeds installed page capacity");
+        }
+        length_ = new_length;
+    }
+
 private:
     int num_kv_heads_ = 8;
     int head_dim_ = 128;
@@ -508,6 +557,18 @@ public:
         k_.reset();
         v_.reset();
         length_ = 0;
+    }
+
+    void restore_raw(int new_length, std::optional<Array> k_in, std::optional<Array> v_in) {
+        if (new_length < 0) {
+            throw std::invalid_argument("SWA ring restore length cannot be negative");
+        }
+        if (k_in.has_value() != v_in.has_value()) {
+            throw std::invalid_argument("SWA ring restore requires both K and V");
+        }
+        k_ = std::move(k_in);
+        v_ = std::move(v_in);
+        length_ = new_length;
     }
 
 private:

@@ -32,6 +32,7 @@
 #include "bailing_snapshot.hpp"
 #include "deepseek41.hpp"
 #include "glm53.hpp"
+#include "inkling2_snapshot.hpp"
 #include "ple.hpp"
 #include "qwen35.hpp"
 
@@ -102,6 +103,28 @@ void export_bailing(const bailing::BailingSession& state,
     }
     if (anchor) {
         auto record = bailing::export_anchor(state, identity);
+        sink(true, length, record, 0);
+    }
+}
+
+template<class Sink>
+void export_inkling2(const inkling2::Inkling2Session& state,
+                     const inkling2::SnapshotIdentity& identity, uint64_t length,
+                     std::span<const uint64_t> ends, bool anchor, Sink&& sink) {
+    if (static_cast<uint64_t>(state.position()) != length) {
+        throw std::invalid_argument("Inkling2 snapshot length mismatch");
+    }
+    for (uint64_t end : ends) {
+        if (!end || end > length || end % inkling2::kSnapshotBlockTokens) {
+            throw std::invalid_argument("invalid Inkling2 snapshot block end");
+        }
+        auto record = inkling2::export_block(state, identity, static_cast<int>(end));
+        if (!sink(false, end, record, 0)) {
+            return;
+        }
+    }
+    if (anchor) {
+        auto record = inkling2::export_anchor(state, identity);
         sink(true, length, record, 0);
     }
 }

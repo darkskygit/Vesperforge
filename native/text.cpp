@@ -128,6 +128,7 @@ struct Model {
     std::optional<dsv41::Model> deepseek;
     std::optional<bailing::BailingModel> bailing;
     std::optional<inkling2::Inkling2Model> inkling2;
+    inkling2::SnapshotIdentity inkling2_identity;
     bool inkling2_finished = false;
     std::optional<ernie55::Ernie55Model> ernie55;
     bool ernie55_finished = false;
@@ -6047,6 +6048,7 @@ extern "C" int vf_inkling2_finish(void* handle, char* error, size_t capacity) no
         auto& model = inkling2_loading_model(handle);
         model.inkling2->prepare_derived_weights();
         model.inkling2->validate();
+        model.inkling2_identity = vf::inkling2::compute_identity(*model.inkling2);
         model.inkling2_finished = true;
     });
 }
@@ -9085,7 +9087,7 @@ extern "C" int vf_text_session_snapshot_export(
             throw std::invalid_argument("invalid snapshot export arguments");
         }
         auto& session = *static_cast<vf::Session*>(handle);
-        if (session.inkling2 || session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
+        if (session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
         const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record, uint32_t cells) {
             return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size(), cells);
         };
@@ -9094,6 +9096,9 @@ extern "C" int vf_text_session_snapshot_export(
                 session.model.deepseek_identity, length, {ends, count}, anchor, write);
         } else if (session.bailing) {
             vf::snapshot::export_bailing(*session.bailing, session.model.bailing_identity,
+                length, {ends, count}, anchor, write);
+        } else if (session.inkling2) {
+            vf::snapshot::export_inkling2(*session.inkling2, session.model.inkling2_identity,
                 length, {ends, count}, anchor, write);
         } else {
             vf::snapshot::export_session(session, static_cast<int64_t>(length), {ends, count}, anchor, write);
@@ -9106,6 +9111,7 @@ struct SnapshotImporterHandle {
     uint64_t length;
     std::unique_ptr<vf::dsv41::SnapshotImporter> deepseek;
     std::unique_ptr<vf::bailing::SnapshotImporter> bailing;
+    std::unique_ptr<vf::inkling2::SnapshotImporter> inkling2;
     std::unique_ptr<vf::snapshot::Importer<vf::Session>> regular;
 };
 
@@ -9130,8 +9136,8 @@ extern "C" int vf_text_session_snapshot_begin(
         if (session.active_snapshot_importer) {
             throw std::invalid_argument("another snapshot import is already active on this session");
         }
-        if (session.inkling2 || session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
-        auto importer = std::make_unique<SnapshotImporterHandle>(SnapshotImporterHandle{session, length, {}, {}, {}});
+        if (session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
+        auto importer = std::make_unique<SnapshotImporterHandle>(SnapshotImporterHandle{session, length, {}, {}, {}, {}});
         if (session.deepseek) {
             if (fault) throw std::invalid_argument("DeepSeek snapshots have no QSA cells");
             auto& state = *session.deepseek;
@@ -9150,6 +9156,15 @@ extern "C" int vf_text_session_snapshot_begin(
             importer->bailing = std::make_unique<vf::bailing::SnapshotImporter>(
                 *session.bailing, std::span<const uint8_t>{anchor, anchor_size},
                 session.model.bailing_identity, static_cast<int>(length));
+        } else if (session.inkling2) {
+            if (fault) throw std::invalid_argument("Inkling2 snapshots have no QSA cells");
+            session.reset();
+            if (length > static_cast<uint64_t>(session.context_len)) {
+                throw std::invalid_argument("Inkling2 snapshot exceeds session context limit");
+            }
+            importer->inkling2 = std::make_unique<vf::inkling2::SnapshotImporter>(
+                *session.inkling2, std::span<const uint8_t>{anchor, anchor_size},
+                session.model.inkling2_identity, static_cast<int>(length));
         } else {
             session.reset();
             const int limit = session.limit_snapshot_capacity ? session.context_len : 0;
@@ -9179,6 +9194,8 @@ extern "C" int vf_text_session_snapshot_block(
             importer.deepseek->stage_block(index, record);
         } else if (importer.bailing) {
             importer.bailing->stage_block(index, record);
+        } else if (importer.inkling2) {
+            importer.inkling2->stage_block(index, record);
         } else {
             importer.regular->stage_block(index, record);
         }
@@ -9222,6 +9239,15 @@ extern "C" int vf_text_session_snapshot_finish(
             }
             return;
         }
+        if (importer->inkling2) {
+            try {
+                importer->inkling2->finish();
+            } catch (...) {
+                session.reset();
+                throw;
+            }
+            return;
+        }
         try {
             importer->regular->finish();
             if (tokens && session.flash_mtp && session.flash_mtp->valid) {
@@ -9259,6 +9285,11 @@ extern "C" void vf_text_session_snapshot_abort(void* importer_handle) noexcept {
         }
     } else if (importer->bailing) {
         importer->bailing.reset();
+        if (active) {
+            importer->session.reset();
+        }
+    } else if (importer->inkling2) {
+        importer->inkling2.reset();
         if (active) {
             importer->session.reset();
         }

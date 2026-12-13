@@ -881,6 +881,7 @@ pub(crate) struct PinnedSource {
     root: PathBuf,
     config: Vec<u8>,
     index: Option<Vec<u8>>,
+    quant_config: Option<Vec<u8>>,
     /// Each file by its name in `root`, in fingerprint order.
     files: Vec<(PathBuf, PinnedShard)>,
     gguf: bool,
@@ -888,31 +889,54 @@ pub(crate) struct PinnedSource {
 }
 
 impl PinnedSource {
-    /// Pin `config.json`, `model.safetensors.index.json` when present and the shards of `dir`
-    /// that the index names, or `model.safetensors` without an index. Other files in `dir`,
-    /// such as adapters or broken links, never block a load.
+    /// Pin `config.json`, `model.safetensors.index.json` when present, optional Inkling 2
+    /// `hf_quant_config.json` and `mtp.safetensors`, and the shards of `dir` that the index names,
+    /// or the single default shard without an index. Other files in `dir`, such as adapters or
+    /// broken links, never block a load.
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         let config = fs::read(dir.join("config.json"))?;
+        let inkling2 = serde_json::from_slice(&config)
+            .ok()
+            .is_some_and(|raw| crate::inkling2_loader::Inkling2Config::recognizes(&raw));
         let index = match fs::read(dir.join("model.safetensors.index.json")) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
+        let quant_config = if inkling2 {
+            match fs::read(dir.join("hf_quant_config.json")) {
+                Ok(bytes) => Some(bytes),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
         let names = match &index {
             Some(index) => indexed_shard_names(index)?,
+            None if inkling2 => vec![PathBuf::from("model-00001-of-00001.safetensors")],
             None => vec![PathBuf::from("model.safetensors")],
         };
-        let files = names
+        let mut files = names
             .into_iter()
             .map(|name| {
                 let shard = PinnedShard::open(&dir.join(&name))?;
                 Ok((name, shard))
             })
-            .collect::<io::Result<_>>()?;
+            .collect::<io::Result<Vec<_>>>()?;
+        if inkling2 && !files.iter().any(|(name, _)| name == Path::new("mtp.safetensors")) {
+            let mtp = PathBuf::from("mtp.safetensors");
+            match PinnedShard::open(&dir.join(&mtp)) {
+                Ok(shard) => files.push((mtp, shard)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
         Ok(Self {
             root: dir.to_path_buf(),
             config,
             index,
+            quant_config,
             files,
             gguf: false,
             fingerprint: OnceLock::new(),
@@ -940,6 +964,7 @@ impl PinnedSource {
             root: path.parent().unwrap_or(Path::new("")).to_path_buf(),
             config: Vec::new(),
             index: None,
+            quant_config: None,
             files: names.zip(pins).collect(),
             gguf: true,
             fingerprint: OnceLock::new(),
@@ -1020,6 +1045,11 @@ impl PinnedSource {
             regions
         } else {
             hash_metadata(&mut hasher, &self.config, self.index.as_deref());
+            if let Some(quant_config) = &self.quant_config {
+                hasher.update(b"hf_quant_config.json\0");
+                hasher.update(&(quant_config.len() as u64).to_le_bytes());
+                hasher.update(quant_config);
+            }
             let paths: Vec<_> = self.files.iter().map(|(name, _)| self.root.join(name)).collect();
             let refs: Vec<(&Path, &File)> = paths
                 .iter()
@@ -1907,6 +1937,55 @@ mod tests {
 
         drop(scope);
         Arc::into_inner(reopened).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inkling2_pinned_source_pins_single_shard_quant_config_and_mtp_sidecar() {
+        let dir = std::env::temp_dir().join(format!("vf-inkling2-pinned-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let write_shard = |path: &Path, byte: u8| {
+            let header = br#"{"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            raw.extend_from_slice(header);
+            raw.extend_from_slice(&[byte; 4]);
+            fs::write(path, raw).unwrap();
+        };
+        fs::write(
+            dir.join("config.json"),
+            br#"{"model_type":"inkling2_loop","architectures":["Inkling2LoopForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("hf_quant_config.json"), br#"{"producer":{"name":"modelopt"}}"#).unwrap();
+        write_shard(&dir.join("model-00001-of-00001.safetensors"), 0x11);
+        write_shard(&dir.join("mtp.safetensors"), 0x22);
+
+        let cache = dir.join("digests");
+        let source = PinnedSource::open(&dir).unwrap();
+        let pinned: Vec<_> = source.files.iter().map(|(name, _)| name.to_str().unwrap()).collect();
+        assert_eq!(pinned, vec!["model-00001-of-00001.safetensors", "mtp.safetensors"]);
+        let baseline = source.fingerprint(Some(&cache)).unwrap();
+        assert_eq!(weights_fingerprint_in_cache(&dir, Some(&cache)).unwrap(), baseline);
+
+        // Mutating the sidecar mtp.safetensors must change the fingerprint.
+        write_shard(&dir.join("mtp.safetensors"), 0x33);
+        let after_mtp = weights_fingerprint_in_cache(&dir, Some(&cache)).unwrap();
+        assert_ne!(after_mtp, baseline);
+
+        // Mutating hf_quant_config.json must also change the fingerprint.
+        fs::write(dir.join("hf_quant_config.json"), br#"{"producer":{"name":"modelopt","v":2}}"#).unwrap();
+        let after_quant = weights_fingerprint_in_cache(&dir, Some(&cache)).unwrap();
+        assert_ne!(after_quant, after_mtp);
+
+        // Removing the optional mtp.safetensors still succeeds and changes the fingerprint.
+        fs::remove_file(dir.join("mtp.safetensors")).unwrap();
+        let without_mtp = PinnedSource::open(&dir).unwrap();
+        let names: Vec<_> = without_mtp.files.iter().map(|(name, _)| name.to_str().unwrap()).collect();
+        assert_eq!(names, vec!["model-00001-of-00001.safetensors"]);
+        assert_ne!(without_mtp.fingerprint(Some(&cache)).unwrap(), after_quant);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

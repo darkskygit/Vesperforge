@@ -101,7 +101,8 @@ lanes. NextN drafts and verifies two rows per lane across widths 1 to 4 (up to
 eight total rows in one exact trunk pass) and maintains its prefix across
 ordinary decode steps. Streaming disk prompt snapshots cover KDA recurrent state,
 paged latent MLA blocks and NextN prefix caches in both BF16 and Q8 modes. Disk
-prompt snapshots remain unavailable for Inkling-2-Mini and ERNIE 5.5 Flash Preview.
+prompt snapshots are also supported on Inkling-2-Mini and remain unavailable only
+for ERNIE 5.5 Flash Preview.
 
 ERNIE 5.5 Flash Preview uses four mHC residual streams across 43 layers.
 Layer 0 uses a dense SiTU-GLU MLP. The remaining layers use latent MoE with
@@ -194,8 +195,11 @@ active streams together within the 16-row exact unsorted MoE ceiling (up to 8,
 0-ULP parity with `W=1`. Prefill disables this head for prompts of 262,144
 tokens or more. Decode keeps the prefill decision as the sequence grows. Memory
 savepoints retain ring handles, and speculative rejection truncates KV and
-rebuilds convolution state from the accepted prefix. Disk prompt snapshots are
-unavailable for this family.
+rebuilds convolution state from the accepted prefix. Disk prompt snapshots
+stream 256-token global KV blocks (`VFB4`) directly into target pages and store
+the 40 SWA rings, 48 SConv states, DSpark MTP KV rings, target hiddens, and
+prefill DSpark state in the anchor (`VFA4`) with `0-ULP` parity across
+`W=1..4` and `vesperforge-serve`.
 
 ## 5. Image Generation Subsystems
 
