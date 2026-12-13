@@ -1,5 +1,6 @@
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, GlassTier, HostGeometry, SceneBuilder};
+use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 use vf_harness_proto::events::RunPhase;
 
@@ -383,7 +384,8 @@ pub fn render_workbench_frame(
         (vh - topbar_rect.bottom()).max(160.0),
     );
 
-    let session_uid = app.state.session.as_ref().map_or("", |s| s.uid.as_str());
+    let session_uid_owned = app.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone());
+    let session_uid = session_uid_owned.as_str();
     let branch_id = app.state.active_branch_id().unwrap_or("main").to_owned();
     let draft_text = app.composer.draft_for(session_uid, &branch_id).text;
     let project_cmds: Vec<ProjectSlashCommand> = app.composer.project_commands.clone();
@@ -485,6 +487,13 @@ pub fn render_workbench_frame(
             deck_rect.y += full_h - anim_h;
             deck_rect.h = anim_h;
         }
+        let deck_running = !matches!(draw_pulse, PulseState::Idle)
+            || app
+                .state
+                .active_branch_id()
+                .and_then(|b| app.state.active_runs.get(b))
+                .is_some_and(|r| r.phase == RunPhase::Running);
+        crate::tray_queue::sync(app, deck_running, narrow);
         let queue_target_h = crate::tray_queue::measure_height(app);
         let attachments_target_h = crate::tray_attachments::measure_height(app);
         let (queue_h, attachments_h) =
@@ -495,7 +504,22 @@ pub fn render_workbench_frame(
             .launchpad_transition
             .offset_y(deck_rect.y, app.now_ms, app.reduced_motion);
         deck_rect.y += dy;
-        deck_rect = crate::deck_tray::DeckTrayState::apply_to_deck_rect(deck_rect, tray_h);
+        // A draft that wraps grows the text area upward, up to 40 percent of the stage.
+        let input_extra_h = {
+            let prompt_tm = TypeRole::Prompt.metrics();
+            let text_w = (deck_rect.w - 30.0).max(80.0);
+            let lines = if draft_text.is_empty() {
+                1
+            } else {
+                crate::browser_measure::LiveMeasurer::new(&app.measurer)
+                    .wrap_lines(&draft_text, text_w, prompt_tm.size, false)
+                    .len()
+                    .max(1)
+            };
+            let max_extra = (stage.h * 0.4 - 28.0).max(0.0);
+            ((lines - 1) as f32 * prompt_tm.line_height).min(max_extra)
+        };
+        deck_rect = crate::deck_tray::DeckTrayState::apply_to_deck_rect(deck_rect, tray_h + input_extra_h);
 
         let peeked_uid = match &active_right {
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
@@ -553,7 +577,8 @@ pub fn render_workbench_frame(
         };
         app.fold.has_draft = !draft_text.trim().is_empty();
         app.fold.split_menu_deck_top = deck_rect.y;
-        let (total_h, _) = render_work_stream(
+        let anchoring = !demo_active && !app.transcript_scroll.follow_tail;
+        let layout = render_work_stream(
             &mut scene,
             &pal,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
@@ -569,7 +594,18 @@ pub fn render_workbench_frame(
             app.now_ms,
             narrow,
             bottom_pad,
+            anchoring,
+            app.state.is_read_only_member(),
         );
+        let total_h = layout.total_h;
+        // Content above the viewport changed height: keep what the reader sees in place.
+        if layout.scroll_delta != 0.0 {
+            let scroll = &mut app.transcript_scroll;
+            scroll.scroll_y = (scroll.scroll_y + layout.scroll_delta).max(0.0);
+            if scroll.anchor_id.is_some() {
+                scroll.anchor_offset_in_item = scroll.scroll_y;
+            }
+        }
         app.last_transcript_viewport_h = stage.h;
         app.last_transcript_metrics = vec![vf_gpui::virtual_list::VirtualItemMetrics {
             id: "stream".to_owned(),
@@ -577,7 +613,8 @@ pub fn render_workbench_frame(
         }];
         // Keep the newest step in view while the reader follows the tail. A changed offset
         // paints once more at the new position.
-        if !demo_active {
+        // A fixture with a tray still settles at the end, so the deck never covers the last turn.
+        if !demo_active || tray_h > 0.0 {
             let before = app.transcript_scroll.scroll_y;
             app.transcript_scroll.reconcile(&app.last_transcript_metrics, stage.h);
             if (app.transcript_scroll.scroll_y - before).abs() > 0.5 {
@@ -585,7 +622,8 @@ pub fn render_workbench_frame(
             }
         }
 
-        let vm = build_deck_vm(app, draw_pulse, draft_text.clone(), composer_blocked, has_team, false);
+        let mut vm = build_deck_vm(app, draw_pulse, draft_text.clone(), composer_blocked, has_team, false);
+        vm.input_extra_h = input_extra_h;
         active_deck_rect = Some(deck_rect);
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
         let pulse_h = render_command_deck(
@@ -606,6 +644,7 @@ pub fn render_workbench_frame(
             queue_h,
             attachments_h,
         );
+        app.queue_tray.rect = slots.queue;
         if let Some(qr) = slots.queue {
             crate::tray_queue::render(app, &mut scene, &pal, &measurer, qr, app.now_ms);
         }
@@ -813,8 +852,25 @@ pub fn render_workbench_frame(
         );
     }
 
-    // Top-right safe-slot Toast (never overlaps first prompt message!)
-    if let Some(toast) = &app.state.toast {
+    // Top-right safe-slot Toast (never overlaps first prompt message!). A toast with `Undo` takes
+    // the slot over a plain one.
+    if let Some(toast) = &app.undo_toast {
+        let action = crate::state::ToastAction {
+            label: toast.action_label.clone(),
+            action: "toast:action".to_owned(),
+            payload: String::new(),
+            expires_at_ms: toast.until_ms,
+        };
+        render_top_right_toast(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &toast.text,
+            Some(&action),
+            vw,
+            topbar_h,
+        );
+    } else if let Some(toast) = &app.state.toast {
         render_top_right_toast(
             &mut scene,
             &pal,
@@ -910,7 +966,7 @@ pub fn render_workbench_frame(
             .and_then(|b| app.state.active_runs.get(b))
             .is_some_and(|r| r.phase == RunPhase::Running)
     {
-        "Steer or queue a follow-up".to_owned()
+        "Steer or queue".to_owned()
     } else {
         let p = composer_placeholder(&app.state, &branch_id);
         if p.is_empty() {
@@ -933,7 +989,12 @@ pub fn render_workbench_frame(
             line_height_px: prompt_tm.line_height,
         },
         safe_mode: app.state.safe_mode,
-        title: session_title,
+        title: match app.away_mark() {
+            Some(crate::app::AwayMark::Waiting) => format!("● {session_title}"),
+            Some(crate::app::AwayMark::Done) => format!("✓ {session_title}"),
+            None => session_title,
+        },
+        away: app.away_mark(),
         security_dialog_open,
         reduced_motion: app.reduced_motion,
         next_timer_ms: app.compute_next_timer_ms(),
@@ -1017,7 +1078,7 @@ fn build_deck_vm(
     let placeholder = if is_team {
         "Direct the team".to_owned()
     } else if running {
-        "Steer or queue a follow-up".to_owned()
+        "Steer or queue".to_owned()
     } else {
         "Ask, or type / for commands".to_owned()
     };
@@ -1087,6 +1148,12 @@ fn build_deck_vm(
             demo_wt || app.launchpad_worktree
         },
         border_pulse: app.deck_border_pulse(),
+        queue_editing: app
+            .composer
+            .draft_for(app.state.session.as_ref().map_or("", |s| s.uid.as_str()), app.state.active_branch_id().unwrap_or("main"))
+            .editing_queue_id
+            .is_some(),
+        input_extra_h: 0.0,
     }
 }
 
@@ -1253,7 +1320,7 @@ fn render_deck_states_showcase(
             pulse,
             input_text: String::new(),
             placeholder: if running {
-                "Steer or queue a follow-up".to_owned()
+                "Steer or queue".to_owned()
             } else {
                 "Ask, or type / for commands".to_owned()
             },
@@ -1282,6 +1349,8 @@ fn render_deck_states_showcase(
             workspace_git: false,
             workspace_worktree: false,
             border_pulse: 0.0,
+            queue_editing: false,
+            input_extra_h: 0.0,
         };
         let _ = render_command_deck(scene, pal, measurer, stage, deck_rect, 0.0, &vm, false, now_ms, narrow);
         y += deck_h + 9.0;
@@ -1418,4 +1487,51 @@ mod tests {
         });
         assert_eq!(app.rail_open_override, Some(false));
     }
+
+    #[test]
+    fn queue_rewind_and_deck_fixtures_keep_to_their_words() {
+        let queued = ["Also cap the retry delay at 5 s", "Then run the whole net test suite", "Rename MAX_RETRIES to RETRY_LIMIT",
+            "Add a doc comment on fetch about timeouts", "Log each retry at debug level", "Check the CLI still builds",
+            "Bench fetch with a cold server", "Write the changelog line", "Prefer jitter over a fixed delay"];
+        for (name, vw, vh) in [("tray-queue-3", 1440.0, 900.0), ("tray-queue-paused", 1440.0, 900.0), ("tray-queue-editing", 1440.0, 900.0),
+            ("tray-queue-6-fold", 390.0, 844.0), ("tray-queue-6-open", 1440.0, 900.0), ("tray-queue-and-attach", 1440.0, 900.0)] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.set_reduced_motion(true);
+            app.load_demo_state(name);
+            let _ = app.render_frame(vw, vh, 1.0);
+            let frame = app.render_frame(vw, vh, 1.0);
+            let Some(tray) = app.queue_tray.rect else { panic!("{name}: tray drawn") };
+            crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(tray), &queued, &[]);
+        }
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_demo_state("deck-running-typing");
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let Some(deck) = frame.scene.hit_regions.iter().rev().find(|h| h.action == "deck:bg").map(|h| h.rect) else { panic!("deck") };
+        let ctl = vf_gpui::layout::Rect::new(deck.x, deck.y + deck.h - 40.0, deck.w, 40.0);
+        crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(ctl), &["Qwen3.8-27B", "High", "Ask"], &["Stop", "steer", "queue"]);
+        for (name, fact) in [
+            ("rewind-dialog-default", "Moves the conversation back to before this message and restores 2 files."),
+            ("rewind-dialog-files-only", "Restores 2 files. The conversation stays."),
+            ("rewind-dialog-untracked", "Moves the conversation back to before this message and restores 2 files."),
+        ] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.load_demo_state(name);
+            // The dialog alone, without the stream under its scrim.
+            let theme = app.theme.clone();
+            let mode = app.mode;
+            let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+            let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
+            let Some(dialog) = app.rollback.as_mut() else { panic!("{name}: dialog") };
+            crate::rollback::render_rollback(dialog, 1, 1440.0, 900.0, 0, false, &theme, mode, &measurer, &mut scene);
+            let frame = scene.finish();
+            crate::ui::assert_chrome_copy_whitelist(
+                &frame,
+                None,
+                &[],
+                &["Rewind?", "Roll back files?", "Conversation and files", "Files only", "Cancel", "Rewind", "Roll back files",
+                    "Mod+Enter", "Restore before", "Delete", fact, "2 files changed by commands are not restored."],
+            );
+        }
+    }
+
 }

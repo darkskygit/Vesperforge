@@ -341,6 +341,15 @@ async fn core_driver_settles_model_tool_calls_without_an_alternate() {
     );
     let snapshot = fixture.kernel.snapshot(&fixture.addr).unwrap();
     assert_eq!(snapshot.nodes.last().unwrap().kind, NodeKind::Assistant);
+    let receipt = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.kind == NodeKind::ToolResult)
+        .unwrap();
+    assert!(
+        receipt.meta.as_ref().unwrap()["duration_ms"].is_u64(),
+        "a tool that ran records how long it ran"
+    );
 }
 
 #[tokio::test]
@@ -483,7 +492,7 @@ async fn alternate_driver_tool_batches_still_require_human_approval() {
         receipt
             .meta
             .as_ref()
-            .is_some_and(|meta| meta["is_error"] == true)
+            .is_some_and(|meta| meta["is_error"] == true && meta.get("duration_ms").is_none())
     );
 }
 

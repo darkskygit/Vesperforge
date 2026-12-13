@@ -46,7 +46,7 @@ use crate::rollback::{
 use crate::slot_panels::{PanelMenu, PanelTab, SlotPanelsState, panel_tabs};
 use crate::stage_layout::{
     CHAT_TAB, DeferredLayoutOp, GalleryFocus, GalleryState, HostSlot, PreviewState,
-    ResolvedTemplate, STAGE_TRANSITION_MS, StageDivider, StageFallback, StageSolve, StripFocus,
+    STAGE_TRANSITION_MS, StageDivider, StageSolve, StripFocus,
     can_preview, drag_divider, find_template, gallery_templates,
 };
 use crate::state::{
@@ -54,14 +54,10 @@ use crate::state::{
     SandboxUiDetails, SessionPage, SessionSnapshot, SessionSummary, SubmitKind, ToastMessage,
     abbreviate_home, grant_allows_elevation,
 };
-use crate::transcript::CardFocusItem;
-use crate::tree_nav::{TreeFilter, TreeNavState};
 use crate::view_renderer::ViewButtonAction;
 
 pub(crate) mod sessions;
 
-/// Narrowest viewport that docks the inspector. Below it the inspector opens as a drawer.
-const DOCK_INSPECTOR_MIN_W: f32 = 1180.0;
 
 use self::sessions::{LIVE_REFRESH_MS, SessionListView};
 
@@ -237,6 +233,48 @@ pub enum UiEvent {
     SessionRuleOpFailed {
         message: String,
     },
+    /// The page became hidden or visible.
+    Visibility {
+        hidden: bool,
+    },
+    /// The branch snapshot a `FetchExportSnapshot` asked for.
+    ExportSnapshotLoaded {
+        snapshot: String,
+        title: String,
+        copy: bool,
+        file_name: String,
+    },
+    /// The saved `Notify when away` choice, or the browser's answer to the permission request.
+    NotifyAway {
+        enabled: bool,
+    },
+}
+
+/// Sub-focus target inside a focused tool card for `Tab` navigation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CardFocusItem {
+    Raw,
+    CopyFrozenArgs,
+    AllowOnce,
+    Deny,
+}
+
+/// What a hidden page shows in its tab title and icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AwayMark {
+    /// The run waits for the reader.
+    Waiting,
+    /// The run ended.
+    Done,
+}
+
+/// A rewind of a turn with file changes: once the file rollback lands, the head moves back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingRewind {
+    record: i64,
+    node_id: i64,
+    files: usize,
 }
 
 const APPROVAL_REARM_MS: u64 = 500;
@@ -318,6 +356,9 @@ pub struct RenderedAppFrame {
         serialize_with = "serialize_frame_intents"
     )]
     pub intents: Vec<ClientIntent>,
+    /// Set while the page is hidden and a run needs the reader or ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away: Option<AwayMark>,
 }
 
 fn serialize_frame_intents<S>(intents: &[ClientIntent], serializer: S) -> Result<S::Ok, S::Error>
@@ -397,6 +438,8 @@ pub struct PendingPreflight {
     pub node_id: Option<i64>,
     pub started_ms: u64,
     pub return_focus: Option<i64>,
+    /// A rewind of the turn `node_id`: the conversation moves back with the files.
+    pub rewind: bool,
 }
 
 /// Read only state of `Host(CompareTranscript)` (section 14.6).
@@ -452,7 +495,6 @@ pub struct VfWebApp {
     pub(crate) address_loading: bool,
     pub composer: ComposerState,
     pub transcript_scroll: VirtualListState,
-    pub tree_nav: TreeNavState,
     pub key_router: KeyRouter,
     pub measurer: CachedTextMeasurer,
     pub panels: ShellPanels,
@@ -489,7 +531,9 @@ pub struct VfWebApp {
     pub rollback: Option<RollbackDialog>,
     pub rollback_pending: Option<PendingPreflight>,
     pub rollback_retry: Option<PendingPreflight>,
-    pub rollback_queued: Option<(FileRollbackPlan, RollbackRequest, Option<i64>)>,
+    /// A settled preflight waiting for its dialog: the plan, the request, the focus to return to
+    /// and the turn a rewind moves back from.
+    pub rollback_queued: Option<(FileRollbackPlan, RollbackRequest, Option<i64>, Option<i64>)>,
     pub undo_toast: Option<UndoToast>,
     /// Session, branch and record of a rollback whose settlement still owes a receipt toast. It
     /// outlives the toast that announced it and clears when the view moves elsewhere.
@@ -499,7 +543,6 @@ pub struct VfWebApp {
     host_rects: BTreeMap<HostSlot, Rect>,
     transition: Option<(u64, BTreeMap<HostSlot, Rect>)>,
     pub(crate) composer_clip: Option<Rect>,
-    pub(crate) frame_template: (ResolvedTemplate, Option<StageFallback>),
     pub(crate) frame_tree_in_stage: bool,
     pub(crate) frame_intents: Vec<ClientIntent>,
     pub(crate) last_stage_solve: Option<StageSolve>,
@@ -568,7 +611,28 @@ pub struct VfWebApp {
     pub archive_worktree_dialog: Option<crate::inspector::ArchiveWorktreeDialog>,
     pub pending_archive_check: Option<(String, u64)>,
     pub selection: vf_gpui::selection::SelectionIndex,
+    pub queue_tray: crate::tray_queue::QueueTrayState,
+    /// The queued item the last delete removed, for its `Undo`.
+    queue_undo: Option<(String, String, usize, crate::composer::QueuedMessage)>,
+    /// When `Escape` last reached the app, and when one stopped a run.
+    last_escape_ms: Option<u64>,
+    escape_stopped_ms: Option<u64>,
+    pending_rewind: Option<PendingRewind>,
+    /// The rollback record whose undo review waits until the server moved the head back onto
+    /// it, and the branch revision when `Undo` asked for that move.
+    pending_undo_rewind: Option<(i64, u64)>,
+    page_hidden: bool,
+    away: Option<AwayMark>,
+    /// Whether a run was active at the last check while the page was hidden.
+    away_busy: bool,
 }
+
+/// Two `Escape` presses this close open a rewind of the last turn.
+const ESCAPE_TWICE_MS: u64 = 400;
+/// An `Escape` this soon after one that stopped a run never opens a rewind.
+const ESCAPE_AFTER_STOP_MS: u64 = 1_000;
+/// How long a toast with `Undo` stays.
+const UNDO_TOAST_MS: u64 = 6_000;
 
 impl VfWebApp {
     pub fn composer_has_slash_matches(&self) -> bool {
@@ -595,7 +659,6 @@ impl VfWebApp {
             address_loading: false,
             composer: ComposerState::new(),
             transcript_scroll: VirtualListState::new(),
-            tree_nav: TreeNavState::default(),
             key_router: KeyRouter::new(),
             measurer: CachedTextMeasurer::new(),
             panels: ShellPanels::default(),
@@ -640,7 +703,6 @@ impl VfWebApp {
             host_rects: BTreeMap::new(),
             transition: None,
             composer_clip: None,
-            frame_template: (ResolvedTemplate::builtin(BuiltinStageLayout::Default), None),
             frame_tree_in_stage: false,
             frame_intents: Vec::new(),
             last_stage_solve: None,
@@ -701,7 +763,21 @@ impl VfWebApp {
             archive_worktree_dialog: None,
             pending_archive_check: None,
             selection: vf_gpui::selection::SelectionIndex::new(),
+            queue_tray: crate::tray_queue::QueueTrayState::default(),
+            queue_undo: None,
+            last_escape_ms: None,
+            escape_stopped_ms: None,
+            pending_rewind: None,
+            pending_undo_rewind: None,
+            page_hidden: false,
+            away: None,
+            away_busy: false,
         }
+    }
+
+    /// What the tab title and icon show while the page is hidden.
+    pub fn away_mark(&self) -> Option<AwayMark> {
+        self.away.filter(|_| self.page_hidden)
     }
 
     #[cfg(feature = "visual-fixture")]
@@ -761,6 +837,43 @@ impl VfWebApp {
         self.composer.usage_popover_open = self.demo.context_popover_open;
         self.rail_open_override = None;
         self.panels.drawer_left_open = false;
+        let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
+        let sid = self.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone());
+        self.composer.drafts.clear();
+        if let Some(draft) = self.demo.draft.clone() {
+            self.composer.drafts.insert((sid, branch), draft);
+        }
+        self.queue_tray = crate::tray_queue::QueueTrayState::default();
+        self.queue_tray.expanded = self.demo.queue_expanded;
+        self.undo_toast = self.demo.undo_toast.clone().map(|(text, action_label)| UndoToast {
+            text,
+            action_label,
+            action: "toast:dismiss".to_owned(),
+            payload: String::new(),
+            until_ms: u64::MAX,
+            tone: Tone::Success,
+        });
+        self.rollback = self.demo.rewind.clone().and_then(|(plan, files_only)| {
+            let plan: FileRollbackPlan = serde_json::from_value(plan).ok()?;
+            let mut dialog = RollbackDialog::open(
+                plan,
+                RollbackRequest::Range { anchor: Some(1), tip: 9 },
+                &self.state,
+                0,
+                None,
+            );
+            dialog.set_rewind(Some(1));
+            dialog.files_only = files_only;
+            Some(dialog)
+        });
+        self.fold = crate::stream::StreamFold::default();
+        self.fold.reduced_motion = self.reduced_motion;
+        for key in self.demo.open_work.clone() {
+            self.fold.work.insert(key);
+        }
+        self.sessions.menu = self.demo.rail_menu.clone();
+        // On a narrow screen the rail is a drawer, so a fixture with an open row menu opens it.
+        self.panels.drawer_left_open = self.demo.rail_menu.is_some();
         self.inspector_maximized = name == "changes-maximized";
         self.hovered_hit_id = if name == "changes-line-hover" {
             Some("diff:line:src/net.rs:1".to_owned())
@@ -1074,6 +1187,7 @@ impl VfWebApp {
         self.overlays.set_reduced_motion(reduced);
         self.deck_tray.set_reduced_motion(reduced);
         self.streaming_reveal.set_reduced_motion(reduced);
+        self.fold.reduced_motion = reduced;
     }
 
     pub fn focus_node(&mut self, node_id: Option<i64>) {
@@ -1097,7 +1211,6 @@ impl VfWebApp {
         self.clear_stale_sent_steers();
         self.composer.slash_completed();
         self.sync_project_declarations();
-        self.tree_nav.selected_node_id = self.state.active_branch().and_then(|b| b.head_node_id);
         self.dialogs = SecurityDialogQueue::new();
         self.state
             .prompted_trust_keys
@@ -1495,7 +1608,6 @@ impl VfWebApp {
         self.clear_stale_sent_steers();
         self.composer.slash_completed();
         self.sync_project_declarations();
-        self.tree_nav.selected_node_id = self.state.active_branch().and_then(|b| b.head_node_id);
         self.dialogs = SecurityDialogQueue::new();
         self.state
             .prompted_trust_keys
@@ -1715,16 +1827,28 @@ impl VfWebApp {
                 branch_id,
                 node,
             } if node.kind == NodeKind::User => {
-                Some((session_uid.clone(), branch_id.clone(), node.body.clone()))
+                Some((session_uid.clone(), branch_id.clone(), node.body.clone(), node.id))
             }
             _ => None,
         };
         let was_offline = self.is_offline();
         self.state.apply_server_event(env);
-        if let Some((sid, bid, body)) = injected_user_node
+        if let Some((sid, bid, body, node_id)) = injected_user_node
             && self.state.session.as_ref().is_some_and(|s| s.uid == sid)
         {
-            self.composer.pop_injected_sent_steer(&sid, &bid, &body);
+            // A steer or follow-up leaving the tray fades in on the stream a beat after its row
+            // fades out.
+            let left_at = if self.composer.pop_injected_sent_steer(&sid, &bid, &body) {
+                Some(self.now_ms)
+            } else {
+                self.queue_tray.take_relayed(&body, self.now_ms)
+            };
+            if let Some(at) = left_at {
+                let start = at
+                    .saturating_add(crate::tray_queue::RELAY_DELAY_MS)
+                    .max(self.now_ms);
+                self.fold.relay_in.insert(node_id, start);
+            }
         }
         if let Some((sid, bid, phase)) = run_state_event
             && self.state.session.as_ref().is_some_and(|s| s.uid == sid)
@@ -1758,6 +1882,13 @@ impl VfWebApp {
         if let Some(node_id) = pending_rollback {
             self.show_rollback_receipt(node_id);
         }
+        self.finish_pending_rewind();
+        if self.pending_undo_rewind.is_some() {
+            let mut intents = Vec::new();
+            self.finish_pending_undo_rewind(&mut intents);
+            self.frame_intents.extend(intents);
+        }
+        self.sync_away();
         if let Some((_, _, ref mut ts)) = self.state.reload_success
             && *ts == 0
         {
@@ -1882,6 +2013,16 @@ impl VfWebApp {
             {
                 self.state
                     .remember_run_turn_key(run_id, pending.target.turn_key);
+                // A short run can end before its prompt is acknowledged. Its end found a send in
+                // flight and held the queue, so the next follow-up goes now.
+                let ended = self.state.terminal_runs.contains(&run_id)
+                    && !self.state.active_runs.contains_key(&pending.branch_id);
+                if ended
+                    && !self.is_offline()
+                    && let Some(intent) = self.dispatch_next_queued(&pending.session_uid, &pending.branch_id)
+                {
+                    self.frame_intents.push(intent);
+                }
             }
             return;
         }
@@ -2443,6 +2584,8 @@ impl VfWebApp {
             || self.overlays.is_animating(self.now_ms)
             || self.deck_tray.is_animating(self.now_ms)
             || self.fold.approval_collapse.is_animating(self.now_ms)
+            || self.queue_tray.is_animating(self.now_ms)
+            || self.fold.is_animating(self.now_ms)
             || self.streaming_reveal.is_animating()
             || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)
             || self.any_surface_anim_active()
@@ -2719,6 +2862,10 @@ impl VfWebApp {
                         (self.popover_scroll_y + delta_y).clamp(0.0, self.popover_max_scroll_y);
                 } else if self.sessions.list_rect.contains(x, y) {
                     self.sessions.scroll_by(delta_y);
+                } else if self.queue_tray.expanded
+                    && self.queue_tray.rect.is_some_and(|r| r.contains(x, y))
+                {
+                    self.queue_tray.scroll_by(delta_y);
                 } else {
                     self.transcript_scroll.scroll_by(
                         delta_y,
@@ -2961,15 +3108,26 @@ impl VfWebApp {
                         return intents;
                     }
                 }
+                // `Escape` leaves one layer at a time: the slash menu, an edit, then the run.
                 if key == "Escape"
                     && !self.composer.is_composing
                     && !is_composing
                     && key_code != 229
-                    && let Some(intent) = self.stop_active_run(&session_uid, &branch_id)
+                    && !self.composer.slash_menu_open
                 {
-                    self.composer.slash_completed();
-                    intents.push(intent);
-                    return intents;
+                    if self.composer.cancel_queue_edit(&session_uid, &branch_id) {
+                        return intents;
+                    }
+                    if self.composer.cancel_fork_edit(&session_uid, &branch_id) {
+                        self.composer.focused = true;
+                        return intents;
+                    }
+                    if let Some(intent) = self.stop_active_run(&session_uid, &branch_id) {
+                        self.escape_stopped_ms = Some(self.now_ms);
+                        self.last_escape_ms = Some(self.now_ms);
+                        intents.push(intent);
+                        return intents;
+                    }
                 }
                 if self.mention_open
                     && !self.composer.is_composing
@@ -3074,7 +3232,16 @@ impl VfWebApp {
                 );
                 match outcome {
                     ComposerKeyOutcome::Submit => {
-                        if let Some(intent) = self.submit_or_expand_slash(&session_uid, &branch_id)
+                        // `↵` on a queued item open for editing puts it back in its place.
+                        let editing = self
+                            .composer
+                            .draft_for(&session_uid, &branch_id)
+                            .editing_queue_id
+                            .is_some();
+                        if editing {
+                            self.queue_composer_draft(&session_uid, &branch_id);
+                        } else if let Some(intent) =
+                            self.submit_or_expand_slash(&session_uid, &branch_id)
                         {
                             intents.push(intent);
                         }
@@ -3083,16 +3250,22 @@ impl VfWebApp {
                         self.execute_slash_command(&cmd, &session_uid, &branch_id, &mut intents);
                     }
                     ComposerKeyOutcome::InterruptOrBlur => {
-                        if let Some(intent) = self.stop_active_run(&session_uid, &branch_id) {
-                            intents.push(intent);
-                        } else if self.composer.cancel_fork_edit(&session_uid, &branch_id) {
-                            self.composer.focused = true;
-                        } else {
+                        if !self.escape_twice(&mut intents) {
                             self.composer.focused = false;
                         }
                     }
                     ComposerKeyOutcome::EditLastUserMessage => {
-                        if let Some(last_user_id) = self
+                        // `↑` in an empty draft edits the last queued item, or else the last
+                        // prompt.
+                        let last_queued = self
+                            .composer
+                            .draft_for(&session_uid, &branch_id)
+                            .queued
+                            .last()
+                            .map(|q| q.id.clone());
+                        if let Some(id) = last_queued {
+                            self.composer.edit_queued(&session_uid, &branch_id, &id);
+                        } else if let Some(last_user_id) = self
                             .state
                             .active_branch_path()
                             .iter()
@@ -3138,6 +3311,28 @@ impl VfWebApp {
                     self.composer
                         .remove_attachment(&session_uid, &branch_id, &id);
                 }
+            }
+            UiEvent::Visibility { hidden } => {
+                self.page_hidden = hidden;
+                self.away = None;
+                self.away_busy = self.run_busy();
+            }
+            UiEvent::ExportSnapshotLoaded {
+                snapshot,
+                title,
+                copy,
+                file_name,
+            } => {
+                if let Ok(snap) = serde_json::from_str::<PathSnapshot>(&snapshot) {
+                    let mut cs = ClientState::new(self.state.safe_mode);
+                    cs.load_path_snapshot(snap);
+                    let turns = crate::bridge::build_stream_turns(&cs, self.now_ms);
+                    let text = crate::stream::conversation_markdown(&title, &turns);
+                    intents.push(markdown_intent(text, copy, file_name));
+                }
+            }
+            UiEvent::NotifyAway { enabled } => {
+                self.state.notify_when_away = enabled;
             }
             UiEvent::EphemeralInput {
                 id: _,
@@ -3729,13 +3924,15 @@ impl VfWebApp {
                 } else if self.host_menu_open {
                     self.host_menu_open = false;
                     self.state.popover_overflow_plugin = None;
-                } else if self.tree_nav.pending_move_head_node_id.is_some() {
-                    self.tree_nav.pending_move_head_node_id = None;
                 } else if self.panels.drawer_left_open || self.panels.drawer_right_open {
                     self.panels.drawer_left_open = false;
                     self.panels.drawer_right_open = false;
                 } else if let Some(intent) = self.stop_active_run(session_uid, branch_id) {
+                    self.escape_stopped_ms = Some(self.now_ms);
+                    self.last_escape_ms = Some(self.now_ms);
                     intents.push(intent);
+                } else {
+                    self.escape_twice(&mut intents);
                 }
                 true
             }
@@ -3790,7 +3987,12 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::UndoHeadMove) => {
-                if let Some(intent) = self.state.undo_last_head_move() {
+                if let Some(t) = self
+                    .undo_toast
+                    .take_if(|t| t.action == "turn:undo_rewind")
+                {
+                    self.handle_hit_action(&t.action, &t.payload, &mut intents);
+                } else if let Some(intent) = self.state.undo_last_head_move() {
                     intents.push(intent);
                 }
                 true
@@ -3974,7 +4176,6 @@ impl VfWebApp {
         };
         if let Some(id) = next_id {
             self.set_focused_node(Some(id));
-            self.tree_nav.selected_node_id = Some(id);
         }
     }
 
@@ -4671,9 +4872,6 @@ impl VfWebApp {
                     );
                 }
             }
-            "transcript:jump_latest" => {
-                self.transcript_scroll.follow_tail = true;
-            }
             "transcript:fork_prev" | "transcript:fork_next" => {
                 if let Ok(nid) = payload.parse::<i64>()
                     && let Some((pos, _, siblings)) = self.state.inline_fork_info(nid)
@@ -4693,110 +4891,11 @@ impl VfWebApp {
                     }
                 }
             }
-            "transcript:edit_user" => {
-                if let Ok(nid) = payload.parse::<i64>() {
-                    self.begin_fork_edit_for_node(nid, intents);
-                }
-            }
-            "transcript:toggle_reasoning" => {
-                if let Some(id_str) = payload.strip_prefix("reason-")
-                    && let Ok(nid) = id_str.parse::<i64>()
-                {
-                    let next = !self
-                        .state
-                        .reasoning_expand_overrides
-                        .get(&nid)
-                        .copied()
-                        .unwrap_or(false);
-                    self.state.reasoning_expand_overrides.insert(nid, next);
-                }
-            }
-            "transcript:toggle_original" => {
-                if let Ok(nid) = payload.parse::<i64>()
-                    && !self.state.show_original_overrides.insert(nid)
-                {
-                    self.state.show_original_overrides.remove(&nid);
-                }
-            }
-            "transcript:toggle_compaction" => {
-                if let Ok(nid) = payload.parse::<i64>()
-                    && !self.state.expanded_compactions.insert(nid)
-                {
-                    self.state.expanded_compactions.remove(&nid);
-                }
-            }
-            "tree:filter" => {
-                self.tree_nav.filter = match payload {
-                    "forks" => TreeFilter::Forks,
-                    "all" => TreeFilter::All,
-                    _ => TreeFilter::Turns,
-                };
-                self.tree_nav.pending_move_head_node_id = None;
-                self.tree_nav.menu_open = None;
-            }
             "tree:compare" | "compare:open" => {
                 self.open_compare_branch(payload);
             }
-            "tree:select_node" => {
-                if let Ok(nid) = payload.parse::<i64>() {
-                    let active_head = self.state.active_branch().and_then(|b| b.head_node_id);
-                    if active_head == Some(nid) {
-                        self.tree_nav.selected_node_id = Some(nid);
-                        self.tree_nav.pending_move_head_node_id = None;
-                    } else if self.tree_nav.pending_move_head_node_id == Some(nid) {
-                        self.tree_nav.pending_move_head_node_id = None;
-                        let old_tip = active_head;
-                        if let Some(intent) = self.state.move_active_head(nid) {
-                            intents.push(intent);
-                        }
-                        if let Some(tip) = old_tip {
-                            let changed = self.state.files_changed_between(nid, tip);
-                            if changed > 0 {
-                                self.state.toast = None;
-                                self.undo_toast = Some(UndoToast {
-                                    text: format!(
-                                        "Head moved. {changed} {} changed after this point {} still on disk.",
-                                        if changed == 1 { "file" } else { "files" },
-                                        if changed == 1 { "is" } else { "are" }
-                                    ),
-                                    action_label: "Roll back files".to_owned(),
-                                    action: "rollback:open_range".to_owned(),
-                                    payload: format!("{nid}:{tip}"),
-                                    until_ms: self.now_ms.saturating_add(6000),
-                                    tone: Tone::Default,
-                                });
-                            }
-                        }
-                    } else if self.tree_nav.selected_node_id == Some(nid)
-                        && self.state.active_branch_path().iter().any(|n| n.id == nid)
-                    {
-                        self.tree_nav.pending_move_head_node_id = Some(nid);
-                        self.state.toast = Some(ToastMessage {
-                            text: "Click this node again to move head here. Mod+Z can undo."
-                                .to_owned(),
-                            tone: Tone::Default,
-                        });
-                    } else {
-                        self.tree_nav.selected_node_id = Some(nid);
-                        self.tree_nav.pending_move_head_node_id = None;
-                    }
-                }
-            }
             "tree:checkout" => {
                 if let Some(intent) = self.state.checkout_branch(payload) {
-                    intents.push(intent);
-                }
-            }
-            "tree:checkout_by_name" => {
-                let bid = self
-                    .state
-                    .branches
-                    .values()
-                    .find(|b| b.name == payload)
-                    .map(|b| b.id.clone());
-                if let Some(id) = bid
-                    && let Some(intent) = self.state.checkout_branch(&id)
-                {
                     intents.push(intent);
                 }
             }
@@ -4804,7 +4903,6 @@ impl VfWebApp {
                 let target = payload
                     .parse::<i64>()
                     .ok()
-                    .or(self.tree_nav.selected_node_id)
                     .or_else(|| self.state.active_branch().and_then(|b| b.head_node_id));
                 if let Some(nid) = target
                     && let Some(intent) = self.state.fork_at_node(nid)
@@ -4883,6 +4981,13 @@ impl VfWebApp {
                     if let Some(intent) = self.submit_team_post() {
                         intents.push(intent);
                     }
+                } else if self
+                    .composer
+                    .draft_for(&session_uid, &branch_id)
+                    .editing_queue_id
+                    .is_some()
+                {
+                    self.queue_composer_draft(&session_uid, &branch_id);
                 } else if let Some(intent) = self.submit_or_expand_slash(&session_uid, &branch_id) {
                     intents.push(intent);
                 }
@@ -4975,8 +5080,41 @@ impl VfWebApp {
                 }
             }
             "composer:queue_delete" => {
-                self.composer
-                    .delete_queued(&session_uid, &branch_id, payload);
+                if let Some((index, item)) =
+                    self.composer
+                        .delete_queued(&session_uid, &branch_id, payload)
+                {
+                    self.queue_tray.note_deleted(payload);
+                    self.queue_undo = Some((session_uid.clone(), branch_id.clone(), index, item));
+                    self.state.toast = None;
+                    self.undo_toast = Some(UndoToast {
+                        text: "Removed".to_owned(),
+                        action_label: "Undo".to_owned(),
+                        action: "composer:queue_restore".to_owned(),
+                        payload: payload.to_owned(),
+                        until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
+                        tone: Tone::Default,
+                    });
+                }
+            }
+            "composer:queue_restore" => {
+                if let Some((sid, bid, index, item)) = self.queue_undo.take() {
+                    self.composer.restore_queued(&sid, &bid, index, item);
+                }
+            }
+            "composer:queue_expand" => {
+                self.queue_tray.expanded = true;
+            }
+            "composer:queue_collapse" => {
+                self.queue_tray.expanded = false;
+                self.queue_tray.scroll_y = 0.0;
+            }
+            "queue:focus" => {
+                self.queue_tray.focused = if self.queue_tray.focused.as_deref() == Some(payload) {
+                    None
+                } else {
+                    Some(payload.to_owned())
+                };
             }
             "composer:stop" => {
                 if let Some(intent) = self.stop_active_run(&session_uid, &branch_id) {
@@ -5480,6 +5618,11 @@ impl VfWebApp {
                 self.state.theme_preference = pref;
                 intents.push(ClientIntent::SetTheme { preference: pref });
             }
+            "ring0:toggle_notify_away" => {
+                let enabled = !self.state.notify_when_away;
+                self.state.notify_when_away = enabled;
+                intents.push(ClientIntent::SetNotifyAway { enabled });
+            }
             "ring0:set_glass" => {
                 let mode = match payload {
                     "solid" => crate::state::GlassPreference::Solid,
@@ -5685,17 +5828,34 @@ impl VfWebApp {
             }
             "turn:copy" => {
                 if let Ok(nid) = payload.parse::<i64>()
-                    && let Some(node) = self.state.nodes.get(&nid)
+                    && let Some(turn) = self.stream_turns().into_iter().find(|t| t.node_id == nid)
                 {
                     intents.push(ClientIntent::CopyText {
-                        text: node.body.clone(),
+                        text: crate::stream::turn_markdown(&turn),
                     });
+                    self.fold.copied = Some((nid, self.now_ms));
                 }
             }
             "turn:rewind" => {
                 if let Ok(nid) = payload.parse::<i64>() {
-                    self.open_rollback_for_node(nid, intents);
+                    self.rewind_turn(nid, intents);
                 }
+            }
+            "turn:undo_rewind" => {
+                self.undo_toast = None;
+                if let Some(intent) = self.state.undo_last_head_move() {
+                    intents.push(intent);
+                }
+                self.state.toast = None;
+                self.composer.clear_branch_draft(&session_uid, &branch_id);
+                // The undo review reads the record on the path of the head, so it waits until the
+                // head is back on it.
+                let rev = self.state.active_branch().map_or(0, |b| b.rev);
+                self.pending_undo_rewind = payload.parse::<i64>().ok().map(|record| (record, rev));
+            }
+            "sessions:copy_md" | "sessions:export_md" => {
+                self.sessions.menu = None;
+                self.export_markdown(payload, action == "sessions:copy_md", intents);
             }
             "turn:fork" => {
                 return self.handle_hit_action("tree:fork", payload, intents);
@@ -6351,14 +6511,9 @@ impl VfWebApp {
                 self.composer.model_menu_open = true;
                 self.composer.usage_popover_open = false;
             }
-            "/rollback" => {
-                if let Some(hid) = self
-                    .state
-                    .branches
-                    .get(branch_id)
-                    .and_then(|b| b.head_node_id)
-                {
-                    self.open_rollback_for_node(hid, intents);
+            "/rewind" => {
+                if let Some(nid) = self.last_user_turn() {
+                    self.rewind_turn(nid, intents);
                 }
             }
             "/handoff" => {
@@ -6447,25 +6602,6 @@ impl VfWebApp {
     fn focus_tree(&mut self) {
         self.right_stage = crate::inspector::RightStageMode::Map;
         self.composer.slash_completed();
-        return;
-        #[allow(unreachable_code)]
-        if self.frame_tree_in_stage {
-            if self
-                .last_stage_solve
-                .as_ref()
-                .is_some_and(|s| s.folded.iter().any(|(n, _)| n == "tree"))
-            {
-                self.stage_tab = "tree".to_owned();
-            }
-            return;
-        }
-        if self.frame_template.0.builtin_id() == Some(BuiltinStageLayout::Focused)
-            || self.last_viewport.0 < DOCK_INSPECTOR_MIN_W
-        {
-            self.panels.drawer_right_open = true;
-            return;
-        }
-        self.panels.sidebar_right = true;
     }
 
     fn panel_host_tabs(&self, slot: &str) -> Vec<(&'static str, &'static str)> {
@@ -6534,9 +6670,6 @@ impl VfWebApp {
         }
         if !matches!(action, "card:menu" | "rollback:open") {
             self.state.card_menu_open = None;
-        }
-        if !matches!(action, "tree:menu" | "rollback:open") {
-            self.tree_nav.menu_open = None;
         }
         if !matches!(
             action,
@@ -6822,11 +6955,224 @@ impl VfWebApp {
         }
     }
 
+    /// The last prompt on the active path.
+    fn last_user_turn(&self) -> Option<i64> {
+        self.state
+            .active_branch_path()
+            .iter()
+            .rev()
+            .find(|n| n.kind == NodeKind::User)
+            .map(|n| n.id)
+    }
+
+    /// The turns the stream shows, as the copy and export actions read them.
+    fn stream_turns(&self) -> Vec<crate::stream::StreamTurn> {
+        #[cfg(feature = "visual-fixture")]
+        if self.demo.active {
+            return self.demo.turns.clone();
+        }
+        crate::bridge::build_stream_turns(&self.state, self.now_ms)
+    }
+
+    /// Whether a run of the active branch is running or parked.
+    fn run_busy(&self) -> bool {
+        self.state
+            .active_branch_id()
+            .and_then(|b| self.state.active_runs.get(b))
+            .is_some_and(|r| matches!(r.phase, RunPhase::Running | RunPhase::Parked))
+    }
+
+    /// Records an `Escape` that nothing else used. The second one within `ESCAPE_TWICE_MS`, with
+    /// no run, an empty draft and no run stopped by `Escape` in the last `ESCAPE_AFTER_STOP_MS`,
+    /// rewinds the last turn. Returns whether it did.
+    fn escape_twice(&mut self, intents: &mut Vec<ClientIntent>) -> bool {
+        if self.state.is_read_only_member() {
+            return false;
+        }
+        let now = self.now_ms;
+        let twice = self
+            .last_escape_ms
+            .is_some_and(|t| now.saturating_sub(t) <= ESCAPE_TWICE_MS);
+        let after_stop = self
+            .escape_stopped_ms
+            .is_some_and(|t| now.saturating_sub(t) < ESCAPE_AFTER_STOP_MS);
+        self.last_escape_ms = Some(now);
+        let sid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
+        let bid = self.state.active_branch_id().unwrap_or("main");
+        let draft = self.composer.draft_for(sid, bid);
+        let empty = draft.text.trim().is_empty() && draft.attachments.is_empty();
+        if !twice || after_stop || !empty || self.run_busy() {
+            return false;
+        }
+        let Some(nid) = self.last_user_turn() else {
+            return false;
+        };
+        self.last_escape_ms = None;
+        self.rewind_turn(nid, intents);
+        true
+    }
+
+    /// Rewinds to before the turn `node_id`: the head moves to before it and its prompt returns
+    /// to the composer. When the turn changed files, the rollback dialog opens first.
+    fn rewind_turn(&mut self, node_id: i64, intents: &mut Vec<ClientIntent>) {
+        self.open_rollback_preflight(node_id, true, intents);
+    }
+
+    /// Moves the head to before `node_id` and loads its prompt into the composer. A first turn
+    /// has no parent, so its prompt opens as the edit that starts a new session.
+    fn rewind_conversation(&mut self, node_id: i64, files: usize, record: Option<i64>, intents: &mut Vec<ClientIntent>) {
+        let Some(node) = self.state.nodes.get(&node_id).cloned() else {
+            return;
+        };
+        let Some(parent) = node.parent_id else {
+            self.begin_fork_edit_for_node(node_id, intents);
+            return;
+        };
+        let (Some(sid), Some(bid)) = (
+            self.state.session.as_ref().map(|s| s.uid.clone()),
+            self.state.active_branch_id().map(ToOwned::to_owned),
+        ) else {
+            return;
+        };
+        let Some(intent) = self.state.move_active_head(parent) else {
+            return;
+        };
+        intents.push(intent);
+        self.state.toast = None;
+        let attachments = node
+            .blobs
+            .iter()
+            .map(|b| DraftAttachment {
+                id: format!("rewind-{}", b.recipe_hash),
+                name: b.slot.clone(),
+                mime: b.mime.clone(),
+                byte_len: b.byte_len,
+                state: AttachmentUploadState::Ready {
+                    recipe_hash: b.recipe_hash.clone(),
+                },
+            })
+            .collect();
+        self.composer.seed_branch_draft(&sid, &bid, node.body.clone(), attachments);
+        self.composer.focused = true;
+        intents.push(ClientIntent::FocusComposer);
+        self.undo_toast = Some(UndoToast {
+            text: match files {
+                0 => "Rewound".to_owned(),
+                1 => "Rewound 1 file".to_owned(),
+                n => format!("Rewound {n} files"),
+            },
+            action_label: "Undo".to_owned(),
+            action: "turn:undo_rewind".to_owned(),
+            payload: record.map(|r| r.to_string()).unwrap_or_default(),
+            until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
+            tone: Tone::Success,
+        });
+    }
+
+    /// Moves the head back once the file rollback of a rewind is the branch head.
+    fn finish_pending_rewind(&mut self) {
+        let Some(p) = self.pending_rewind.as_ref() else {
+            return;
+        };
+        if self.state.active_branch().and_then(|b| b.head_node_id) != Some(p.record) {
+            return;
+        }
+        let PendingRewind { record, node_id, files } = self.pending_rewind.take().unwrap_or(PendingRewind {
+            record: 0,
+            node_id: 0,
+            files: 0,
+        });
+        let mut intents = Vec::new();
+        self.rewind_conversation(node_id, files, Some(record), &mut intents);
+        self.frame_intents.extend(intents);
+    }
+
+    /// Opens the undo review of a rewind's file rollback once the head is back on its record.
+    fn finish_pending_undo_rewind(&mut self, intents: &mut Vec<ClientIntent>) {
+        let Some((record, asked_rev)) = self.pending_undo_rewind else {
+            return;
+        };
+        // The head moves on the client at once. Only a newer revision says the server moved it.
+        let moved = self
+            .state
+            .active_branch()
+            .is_some_and(|b| b.head_node_id == Some(record) && b.rev > asked_rev);
+        if !moved {
+            return;
+        }
+        self.pending_undo_rewind = None;
+        self.handle_hit_action("rollback:undo", &record.to_string(), intents);
+    }
+
+    /// Tracks what a hidden page should flag: a run that waits for the reader, or one that ended.
+    fn sync_away(&mut self) {
+        if !self.page_hidden {
+            self.away = None;
+            return;
+        }
+        let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
+        let waiting = self.state.has_pending_approval()
+            || matches!(composer_route(&self.state, &branch), ComposerRoute::Reply { .. });
+        let busy = self.run_busy();
+        let next = if waiting {
+            Some(AwayMark::Waiting)
+        } else if self.away_busy && !busy {
+            Some(AwayMark::Done).filter(|_| self.away != Some(AwayMark::Waiting)).or(self.away)
+        } else {
+            self.away
+        };
+        self.away_busy = busy;
+        if next != self.away {
+            self.away = next;
+            if self.state.notify_when_away && next.is_some() {
+                let title = short_session_title_for(self);
+                let mark = if next == Some(AwayMark::Waiting) { "●" } else { "✓" };
+                self.frame_intents.push(ClientIntent::NotifyAway {
+                    title: format!("{mark} {title}"),
+                });
+            }
+        }
+    }
+
+    /// Copies or saves a conversation as Markdown. The active session is read here, another one
+    /// through its snapshot.
+    fn export_markdown(&mut self, session_uid: &str, copy: bool, intents: &mut Vec<ClientIntent>) {
+        let active = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
+        let uid = if session_uid.is_empty() { active.clone() } else { session_uid.to_owned() };
+        let title = if uid == active {
+            short_session_title_for(self)
+        } else {
+            self.sessions
+                .row(&uid)
+                .map(|r| display_title(&r.title, &r.uid, None).0)
+                .unwrap_or_default()
+        };
+        let file_name = markdown_file_name(&title);
+        if uid == active || uid.is_empty() {
+            let text = crate::stream::conversation_markdown(&title, &self.stream_turns());
+            intents.push(markdown_intent(text, copy, file_name));
+        } else {
+            intents.push(ClientIntent::FetchExportSnapshot {
+                session_uid: uid,
+                branch_id: "main".to_owned(),
+                title,
+                copy,
+                file_name,
+            });
+        }
+    }
+
     /// Opens a rollback preflight for the range that ends at the head and starts after the parent
     /// of `node_id` (section 15.2).
     fn open_rollback_for_node(&mut self, node_id: i64, intents: &mut Vec<ClientIntent>) {
+        self.open_rollback_preflight(node_id, false, intents);
+    }
+
+    fn open_rollback_preflight(&mut self, node_id: i64, rewind: bool, intents: &mut Vec<ClientIntent>) {
+        if self.state.is_read_only_member() {
+            return;
+        }
         self.state.card_menu_open = None;
-        self.tree_nav.menu_open = None;
         if self.state.run_blocks_rollback() {
             self.state.toast = Some(ToastMessage {
                 text: "Stop the run first. A running tool can write the same files.".to_owned(),
@@ -6846,6 +7192,9 @@ impl VfWebApp {
             Some(node_id),
             intents,
         );
+        if let Some(p) = self.rollback_pending.as_mut() {
+            p.rewind = rewind;
+        }
     }
 
     fn request_rollback_preflight(
@@ -6883,6 +7232,7 @@ impl VfWebApp {
             node_id,
             started_ms: self.now_ms,
             return_focus: self.focused_node_id.or(node_id),
+            rewind: false,
         });
     }
 
@@ -6897,14 +7247,22 @@ impl VfWebApp {
             return;
         }
         self.state.rollback_checking = None;
+        let rewind_node = pending.node_id.filter(|_| pending.rewind);
         if plan.blocked == Some(FileRollbackBlocked::NoTrackedFiles) {
+            // A rewind with no file changes needs no dialog: it is undone with one key.
+            if let Some(nid) = rewind_node {
+                let mut intents = Vec::new();
+                self.rewind_conversation(nid, 0, None, &mut intents);
+                self.frame_intents.extend(intents);
+                return;
+            }
             self.state.toast = Some(ToastMessage {
                 text: "No file changes to roll back in these steps.".to_owned(),
                 tone: Tone::Default,
             });
             return;
         }
-        self.rollback_queued = Some((plan, pending.request, pending.return_focus));
+        self.rollback_queued = Some((plan, pending.request, pending.return_focus, rewind_node));
         self.activate_queued_rollback();
     }
 
@@ -6912,19 +7270,15 @@ impl VfWebApp {
         if self.rollback.is_some() || self.dialogs.is_open() {
             return;
         }
-        let Some((plan, request, return_focus)) = self.rollback_queued.take() else {
+        let Some((plan, request, return_focus, rewind_node)) = self.rollback_queued.take() else {
             return;
         };
         self.host_menu_open = false;
         self.gallery = None;
         self.panels_state.menu = None;
-        self.rollback = Some(RollbackDialog::open(
-            plan,
-            request,
-            &self.state,
-            self.now_ms,
-            return_focus,
-        ));
+        let mut dialog = RollbackDialog::open(plan, request, &self.state, self.now_ms, return_focus);
+        dialog.set_rewind(rewind_node);
+        self.rollback = Some(dialog);
     }
 
     /// Whether a preflight still belongs to the session and branch on screen.
@@ -7056,11 +7410,27 @@ impl VfWebApp {
         if ok && let Ok(result) = serde_json::from_value::<FileRollbackResult>(parsed.clone()) {
             self.state
                 .apply_rollback_outcomes(result.record_node_id, &result.outcomes);
+            let rewind = self.rollback.as_ref().and_then(RollbackDialog::rewinds_conversation);
             if let Some(d) = self.rollback.as_mut() {
                 d.return_focus = Some(result.record_node_id);
             }
             self.close_rollback();
             self.transcript_scroll.follow_tail = true;
+            if let Some(node_id) = rewind {
+                use FileRollbackOutcome::*;
+                let files = result
+                    .outcomes
+                    .iter()
+                    .filter(|o| matches!(o.outcome, Restored | Deleted | Recreated | Pending))
+                    .count();
+                self.pending_rewind = Some(PendingRewind {
+                    record: result.record_node_id,
+                    node_id,
+                    files,
+                });
+                self.finish_pending_rewind();
+                return;
+            }
             self.show_rollback_receipt(result.record_node_id);
             return;
         }
@@ -7376,7 +7746,7 @@ impl VfWebApp {
             }
             "toast:action" => {
                 if let Some(t) = self.undo_toast.take() {
-                    self.handle_phase_two_hit(&t.action, &t.payload, intents);
+                    self.handle_hit_action(&t.action, &t.payload, intents);
                 }
             }
             "compare:menu" => self.compare.menu_open = !self.compare.menu_open,
@@ -7432,15 +7802,6 @@ impl VfWebApp {
                         Some(cid)
                     };
                     self.set_focused_node(Some(cid));
-                }
-            }
-            "tree:menu" => {
-                if let Ok(nid) = payload.parse::<i64>() {
-                    self.tree_nav.menu_open = if self.tree_nav.menu_open == Some(nid) {
-                        None
-                    } else {
-                        Some(nid)
-                    };
                 }
             }
             "rollback:open" => {
@@ -7524,6 +7885,11 @@ impl VfWebApp {
                 }
             }
             "rollback:apply" => self.apply_rollback(intents),
+            "rollback:mode" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.files_only = payload == "files";
+                }
+            }
             "rollback:check_again" => {
                 if let Some(d) = self.rollback.take() {
                     self.request_rollback_preflight(d.request, None, intents);
@@ -7818,12 +8184,10 @@ impl VfWebApp {
             if self.compare.menu_open
                 || self.panels_state.menu.is_some()
                 || self.state.card_menu_open.is_some()
-                || self.tree_nav.menu_open.is_some()
             {
                 self.compare.menu_open = false;
                 self.panels_state.menu = None;
                 self.state.card_menu_open = None;
-                self.tree_nav.menu_open = None;
                 return Some(intents);
             }
             return None;
@@ -7834,8 +8198,14 @@ impl VfWebApp {
         if plain && lower == "z" && !repeat {
             let target = self
                 .focused_node_id
-                .filter(|id| self.state.nodes.contains_key(id))
-                .or(self.tree_nav.selected_node_id);
+                .filter(|id| self.state.nodes.contains_key(id));
+            // `z` on a focused turn rewinds to before it. On a step it rolls back the files.
+            if let Some(nid) = target
+                && self.state.nodes.get(&nid).is_some_and(|n| n.kind == NodeKind::User)
+            {
+                self.rewind_turn(nid, &mut intents);
+                return Some(intents);
+            }
             if let Some(nid) = target
                 && self.state.range_has_fs_write(nid)
             {
@@ -7880,9 +8250,47 @@ fn encode_query_component(raw: &str) -> String {
     out
 }
 
+/// The short title of the active session, as the top bar shows it.
+fn short_session_title_for(app: &VfWebApp) -> String {
+    let uid = app.state.session.as_ref().map_or("", |s| s.uid.as_str());
+    crate::rail::short_session_title(&app.current_title_string(), uid)
+}
+
+/// A file name for a conversation saved as Markdown: the title in lower case, with words joined
+/// by `-`.
+fn markdown_file_name(title: &str) -> String {
+    let mut name = String::new();
+    for word in title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if !name.is_empty() {
+            name.push('-');
+        }
+        name.push_str(&word.to_lowercase());
+        if name.chars().count() >= 60 {
+            break;
+        }
+    }
+    if name.is_empty() {
+        name.push_str("conversation");
+    }
+    format!("{name}.md")
+}
+
+/// Copies Markdown to the clipboard or saves it as a file.
+fn markdown_intent(text: String, copy: bool, file_name: String) -> ClientIntent {
+    if copy {
+        ClientIntent::CopyText { text }
+    } else {
+        ClientIntent::DownloadText { file_name, text }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokens::TypeRole;
 
     /// A session with every kind of turn the work stream draws: forked prompts, reasoning,
     /// reads, a command, a file write, a denied call, a pending approval and a failed run.
@@ -7936,6 +8344,397 @@ mod tests {
         app
     }
 
+
+    fn seed_queue(app: &mut VfWebApp, n: usize) {
+        let draft = app.composer.drafts.entry(("rich".to_owned(), "main".to_owned())).or_default();
+        draft.queued = (0..n)
+            .map(|i| crate::composer::QueuedMessage {
+                id: format!("q-{i}"),
+                text: format!("follow up {i}"),
+                attachments: Vec::new(),
+            })
+            .collect();
+    }
+
+    fn esc(app: &mut VfWebApp) -> Vec<ClientIntent> {
+        app.route_key_down(false, false, false, false, "Escape".to_owned(), "rich", "main").1
+    }
+
+    fn rewind_preflight(intents: &[ClientIntent]) -> bool {
+        intents.iter().any(|i| {
+            matches!(i, ClientIntent::RollbackPreflight { anchor: Some(8), tip: 9, .. })
+        })
+    }
+
+    #[test]
+    fn escape_twice_rewinds_the_last_turn_but_not_right_after_an_escape_stopped_a_run() {
+        let mut app = rich_app(false);
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        app.now_ms = 10_000;
+        assert!(esc(&mut app).is_empty());
+        app.now_ms += 500;
+        assert!(!rewind_preflight(&esc(&mut app)), "presses 500 ms apart are not a double press");
+        app.now_ms += ESCAPE_TWICE_MS;
+        assert!(rewind_preflight(&esc(&mut app)), "two presses within 400 ms rewind the last turn");
+        assert!(app.rollback_pending.as_ref().is_some_and(|p| p.rewind && p.node_id == Some(9)));
+
+        // An Escape that stopped a run blocks the double press for 1000 ms.
+        let mut app = rich_app(false);
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        app.now_ms = 20_000;
+        app.escape_stopped_ms = Some(app.now_ms);
+        app.last_escape_ms = Some(app.now_ms);
+        app.now_ms += 200;
+        assert!(!rewind_preflight(&esc(&mut app)));
+        app.now_ms += 200;
+        assert!(!rewind_preflight(&esc(&mut app)));
+        app.now_ms += ESCAPE_AFTER_STOP_MS;
+        let _ = esc(&mut app);
+        app.now_ms += 100;
+        assert!(rewind_preflight(&esc(&mut app)), "after 1000 ms the double press works again");
+
+        // A draft in the composer keeps Escape from rewinding.
+        let mut app = rich_app(false);
+        app.composer.set_draft_text("rich", "main", "draft".to_owned());
+        app.now_ms = 30_000;
+        let _ = esc(&mut app);
+        app.now_ms += 100;
+        assert!(!rewind_preflight(&esc(&mut app)));
+    }
+
+    fn no_files_plan() -> FileRollbackPlan {
+        serde_json::from_value(json!({
+            "kind": "file_rollback_plan", "plan_id": "p1", "plan_fp": "f1",
+            "range": {"anchor_node_id": 8, "tip_node_id": 9, "steps": 1, "first_step": 9},
+            "files": [], "untracked": [], "blocked": "no_tracked_files"
+        }))
+        .unwrap_or_else(|err| panic!("plan: {err}"))
+    }
+
+    fn files_plan(untracked: usize) -> FileRollbackPlan {
+        serde_json::from_value(json!({
+            "kind": "file_rollback_plan", "plan_id": "p2", "plan_fp": "f2",
+            "range": {"anchor_node_id": 8, "tip_node_id": 9, "steps": 1, "first_step": 9},
+            "files": [{"path": "src/lib.rs", "change": "modified", "status": "clean",
+                "default_choice": "restore_before", "call_node_ids": [4], "binary": false,
+                "before": {"hash": "a1", "bytes": 10, "lines": 1},
+                "after": {"hash": "b2", "bytes": 12, "lines": 1},
+                "current": {"hash": "b2", "bytes": 12, "lines": 1}}],
+            "untracked": (0..untracked).map(|i| json!({"call_node_id": 3, "tool": "bash", "summary": format!("cmd {i}")})).collect::<Vec<_>>(),
+            "blocked": null
+        }))
+        .unwrap_or_else(|err| panic!("plan: {err}"))
+    }
+
+    #[test]
+    fn a_rewind_without_file_changes_moves_the_head_loads_the_prompt_and_undoes() {
+        let mut app = rich_app(false);
+        let mut intents = Vec::new();
+        assert!(app.handle_hit_action("turn:rewind", "9", &mut intents));
+        assert!(rewind_preflight(&intents));
+        app.handle_rollback_plan(no_files_plan());
+        assert!(app.rollback.is_none(), "no dialog without file changes");
+        assert!(app.frame_intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 8, .. })));
+        assert_eq!(app.composer.draft_for("rich", "main").text, "third prompt");
+        let toast = app.undo_toast.clone().unwrap_or_else(|| panic!("undo toast"));
+        assert_eq!((toast.text.as_str(), toast.action_label.as_str()), ("Rewound", "Undo"));
+        app.frame_intents.clear();
+        let mut intents = Vec::new();
+        assert!(app.handle_hit_action("toast:action", "", &mut intents));
+        assert!(intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 9, .. })), "Undo moves the head back");
+        assert!(app.composer.draft_for("rich", "main").text.is_empty());
+    }
+
+    #[test]
+    fn a_rewind_with_file_changes_offers_conversation_or_files_and_moves_back_after_the_rollback() {
+        let mut app = rich_app(false);
+        let mut intents = Vec::new();
+        app.handle_hit_action("turn:rewind", "9", &mut intents);
+        app.handle_rollback_plan(files_plan(2));
+        let dialog = app.rollback.as_ref().unwrap_or_else(|| panic!("dialog"));
+        assert_eq!(dialog.rewinds_conversation(), Some(9));
+        assert_eq!(dialog.approve_label(), "Rewind");
+        assert_eq!(
+            crate::rollback::untracked_warning(&dialog.plan).as_deref(),
+            Some("2 files changed by commands are not restored.")
+        );
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let texts: Vec<String> = frame.scene.commands.iter().filter_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        }).collect();
+        for want in ["Rewind?", "Conversation and files", "Files only", "Rewind",
+            "Moves the conversation back to before this message and restores 1 file."] {
+            assert!(texts.iter().any(|t| t == want), "{want} is drawn");
+        }
+        assert_eq!(texts.iter().filter(|t| t.contains("changed by commands")).count(), 1, "one warning line");
+        for gone in ["Range", "What happens", "Conflicts", "not undone", "The conversation stays."] {
+            assert!(!texts.iter().any(|t| t.contains(gone)), "{gone} is not drawn in a rewind");
+        }
+        // The rewind review keeps its words to the switch, one sentence, the warning and the buttons.
+        let dialog_only = {
+            let theme = app.theme.clone();
+            let mode = app.mode;
+            let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+            let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
+            let Some(dialog) = app.rollback.as_mut() else { panic!("dialog") };
+            crate::rollback::render_rollback(dialog, 1, 1440.0, 900.0, 0, false, &theme, mode, &measurer, &mut scene);
+            scene.finish()
+        };
+        crate::ui::assert_chrome_copy_whitelist(
+            &dialog_only,
+            None,
+            &["src/lib.rs"],
+            &["Rewind?", "Conversation and files", "Files only", "Cancel", "Rewind", "Mod+Enter",
+                "Restore before", "Moves the conversation back to before this message and restores 1 file.",
+                "2 files changed by commands are not restored."],
+        );
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "rollback:mode" && h.payload == "files"));
+        app.handle_hit_action("rollback:mode", "files", &mut intents);
+        let dialog = app.rollback.as_ref().unwrap_or_else(|| panic!("dialog"));
+        assert_eq!((dialog.approve_label().as_str(), dialog.rewinds_conversation()), ("Roll back files", None));
+        assert_eq!(crate::rollback::rewind_fact(dialog), "Restores 1 file. The conversation stays.");
+        app.handle_hit_action("rollback:mode", "conversation", &mut intents);
+
+        // The rollback lands as the new head, then the conversation moves back with one undo.
+        app.rollback = None;
+        app.pending_rewind = Some(PendingRewind { record: 11, node_id: 9, files: 1 });
+        app.finish_pending_rewind();
+        assert!(app.pending_rewind.is_some(), "waits until the record is the head");
+        if let Some(b) = app.state.branches.get_mut("main") {
+            b.head_node_id = Some(11);
+        }
+        app.finish_pending_rewind();
+        assert!(app.frame_intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 8, .. })));
+        let toast = app.undo_toast.clone().unwrap_or_else(|| panic!("toast"));
+        assert_eq!((toast.text.as_str(), toast.payload.as_str()), ("Rewound 1 file", "11"));
+
+        // Undo moves the head back first. The undo review waits for the server to confirm it,
+        // because the review reads the record on the path of the head.
+        let mut intents = Vec::new();
+        app.handle_hit_action("toast:action", "", &mut intents);
+        assert!(intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 11, .. })));
+        assert!(!intents.iter().any(|i| matches!(i, ClientIntent::RollbackUndoPreflight { .. })), "no review in the same frame");
+        let mut later = Vec::new();
+        app.finish_pending_undo_rewind(&mut later);
+        assert!(later.is_empty(), "the client's own head move is not the server's");
+        if let Some(b) = app.state.branches.get_mut("main") {
+            b.head_node_id = Some(11);
+            b.rev += 1;
+        }
+        app.finish_pending_undo_rewind(&mut later);
+        assert!(later.iter().any(|i| matches!(i, ClientIntent::RollbackUndoPreflight { record: 11, .. })));
+    }
+
+    #[test]
+    fn a_wrapping_draft_grows_the_text_area_without_moving_the_deck_bottom() {
+        let mut app = rich_app(false);
+        let anchor = |app: &mut VfWebApp| {
+            let frame = app.render_frame(1440.0, 900.0, 1.0);
+            frame.scene.dom_anchors.iter().find(|a| a.id == "vf-composer").map(|a| a.rect)
+        };
+        let Some(one) = anchor(&mut app) else { panic!("composer anchor") };
+        app.composer.set_draft_text("rich", "main", "line one\nline two\nline three".to_owned());
+        let Some(three) = anchor(&mut app) else { panic!("composer anchor") };
+        assert!((three.h - one.h - 2.0 * TypeRole::Prompt.metrics().line_height).abs() < 0.5, "{one:?} {three:?}");
+        assert!((three.y + three.h - (one.y + one.h)).abs() < 0.5, "the text area grows upward");
+        app.composer.set_draft_text("rich", "main", "line\n".repeat(200));
+        let Some(capped) = anchor(&mut app) else { panic!("composer anchor") };
+        assert!(capped.h <= 900.0 * 0.4 + 1.0, "growth stops at 40 percent of the stage ({})", capped.h);
+    }
+
+    #[test]
+    fn a_short_queued_run_that_ends_before_its_ack_still_sends_the_next_item() {
+        let mut app = rich_app(false);
+        seed_queue(&mut app, 1);
+        let target = SendTarget {
+            kind: SubmitKind::Prompt,
+            turn_key: "t-1".to_owned(),
+            head_node_id: Some(9),
+            op_id: "op-q".to_owned(),
+        };
+        let item = crate::composer::QueuedMessage { id: "q-x".to_owned(), text: "earlier".to_owned(), attachments: Vec::new() };
+        app.composer.begin_pending_queued_send("rich", "main", target, item);
+        app.state.mark_run_terminal(77);
+        app.handle_prompt_response("op-q", true, false, None, Some(77));
+        assert!(
+            app.frame_intents.iter().any(|i| matches!(i, ClientIntent::Submit { text, .. } if text == "follow up 0")),
+            "{:?}",
+            app.frame_intents
+        );
+    }
+
+    #[test]
+    fn a_rewound_prompt_keeps_its_images() {
+        let mut app = rich_app(false);
+        let mut intents = Vec::new();
+        app.rewind_conversation(9, 0, None, &mut intents);
+        let draft = app.composer.draft_for("rich", "main");
+        assert_eq!(draft.text, "third prompt");
+        assert_eq!(draft.attachments.len(), 1);
+        assert_eq!(draft.attachments[0].state, AttachmentUploadState::Ready { recipe_hash: "00".to_owned() });
+    }
+
+    #[test]
+    fn a_read_only_member_view_offers_no_rewind() {
+        let mut app = rich_app(false);
+        app.state.member_view = Some(
+            serde_json::from_value(json!({"session_uid": "rich", "name": "worker-1"}))
+                .unwrap_or_else(|err| panic!("member meta: {err}")),
+        );
+        assert!(app.state.is_read_only_member());
+        let mut intents = Vec::new();
+        for action in ["turn:rewind", "turn:edit", "turn:fork", "turn:undo_rewind"] {
+            app.handle_hit_action(action, "9", &mut intents);
+        }
+        assert!(intents.is_empty() && app.rollback_pending.is_none());
+        app.now_ms = 5_000;
+        let _ = esc(&mut app);
+        app.now_ms += 100;
+        assert!(!rewind_preflight(&esc(&mut app)));
+        app.hovered_turn = Some(9);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "turn:copy"));
+        assert!(!frame.scene.hit_regions.iter().any(|h| matches!(h.action.as_str(), "turn:rewind" | "turn:edit" | "turn:fork")));
+    }
+
+    #[test]
+    fn rewind_replaces_rollback_in_the_slash_menu() {
+        let names: Vec<&str> = BUILTIN_SLASH_COMMANDS.iter().map(|c| c.command).collect();
+        assert!(names.contains(&"/rewind") && !names.contains(&"/rollback"));
+        let mut app = rich_app(false);
+        let mut intents = Vec::new();
+        app.execute_slash_command("/rewind", "rich", "main", &mut intents);
+        assert!(rewind_preflight(&intents));
+    }
+
+    #[test]
+    fn queue_keys_steer_queue_edit_in_place_and_undo_a_delete() {
+        let mut app = rich_app(false);
+        seed_queue(&mut app, 2);
+        app.composer.focused = true;
+        let key = |app: &mut VfWebApp, key: &str| {
+            app.dispatch_ui_event(UiEvent::ComposerKeyDown { key: key.to_owned(), shift: false, key_code: 0, is_composing: false })
+        };
+        // Up in an empty draft opens the last queued item, Enter puts it back in place.
+        key(&mut app, "ArrowUp");
+        let draft = app.composer.draft_for("rich", "main");
+        assert_eq!((draft.text.as_str(), draft.editing_queue_id.as_deref()), ("follow up 1", Some("q-1")));
+        app.composer.set_draft_text("rich", "main", "follow up 1, edited".to_owned());
+        let intents = key(&mut app, "Enter");
+        assert!(intents.is_empty(), "saving an edit sends nothing");
+        let draft = app.composer.draft_for("rich", "main");
+        assert_eq!(draft.queued.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["follow up 0", "follow up 1, edited"]);
+        assert!(draft.editing_queue_id.is_none() && draft.text.is_empty());
+        // Escape drops an edit and keeps the item.
+        key(&mut app, "ArrowUp");
+        app.composer.set_draft_text("rich", "main", "scratch".to_owned());
+        key(&mut app, "Escape");
+        let draft = app.composer.draft_for("rich", "main");
+        assert!(draft.text.is_empty() && draft.editing_queue_id.is_none());
+        assert_eq!(draft.queued.len(), 2);
+        // A delete can be undone from the toast.
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:queue_delete", "q-0", &mut intents);
+        assert_eq!(app.composer.draft_for("rich", "main").queued.len(), 1);
+        assert_eq!(app.undo_toast.as_ref().map(|t| t.until_ms - app.now_ms), Some(UNDO_TOAST_MS));
+        app.handle_hit_action("toast:action", "", &mut intents);
+        let queued: Vec<String> = app.composer.draft_for("rich", "main").queued.iter().map(|q| q.id.clone()).collect();
+        assert_eq!(queued, ["q-0", "q-1"]);
+    }
+
+    #[test]
+    fn queue_tray_draws_rows_without_chrome_text() {
+        let mut app = rich_app(false);
+        seed_queue(&mut app, 3);
+        if let Some(d) = app.composer.drafts.get_mut(&("rich".to_owned(), "main".to_owned())) {
+            d.queue_paused = true;
+            d.sent_steers.push(crate::composer::SentSteerItem { op_id: "op".to_owned(), text: "steer now".to_owned(), confirmed: true });
+        }
+        app.hovered_hit_id = Some("queue:row:queued:q-0".to_owned());
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        // The tray grows in over `M_ENTER`.
+        app.now_ms += crate::tokens::M_ENTER;
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let Some(rect) = app.queue_tray.rect else { panic!("queue tray drawn") };
+        crate::ui::assert_chrome_copy_whitelist(
+            &frame.scene,
+            Some(rect),
+            &["follow up 0", "follow up 1", "follow up 2", "steer now"],
+            &[],
+        );
+        // 4 rows fold to 2 rows and a `+2` row on a wide screen.
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "composer:queue_expand"));
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "composer:queue_send_now" && h.payload == "q-0"), "a paused queue sends now");
+        assert!(frame.scene.tooltips.contains_key("composer:queue_delete:q-0"));
+        // A click focuses a row and shows its keys without a pointer over it.
+        app.hovered_hit_id = None;
+        let mut intents = Vec::new();
+        app.handle_hit_action("queue:focus", "queued:q-0", &mut intents);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "composer:queue_edit" && h.payload == "q-0"));
+    }
+
+    #[test]
+    fn copy_puts_the_whole_turn_as_markdown_and_shows_a_check_that_settles() {
+        let mut app = rich_app(false);
+        app.now_ms = 1_000;
+        let mut intents = Vec::new();
+        app.handle_hit_action("turn:copy", "1", &mut intents);
+        let Some(ClientIntent::CopyText { text }) = intents.first() else { panic!("copy intent") };
+        assert!(text.starts_with("> first prompt\n"), "{text}");
+        assert!(text.contains("Done `x` here."), "{text}");
+        assert!(app.state.toast.is_none() && app.undo_toast.is_none(), "a copy shows no toast");
+        assert!(app.fold.is_animating(1_000 + crate::stream::COPIED_MS - 1));
+        assert!(!app.fold.is_animating(1_000 + crate::stream::COPIED_MS));
+    }
+
+    #[test]
+    fn export_saves_the_active_conversation_and_fetches_another_one() {
+        let mut app = rich_app(false);
+        let mut intents = Vec::new();
+        app.handle_hit_action("sessions:export_md", "rich", &mut intents);
+        let Some(ClientIntent::DownloadText { file_name, text }) = intents.first() else { panic!("{intents:?}") };
+        assert_eq!(file_name, "rich.md");
+        assert!(text.starts_with("# Rich\n") && text.contains("> third prompt"), "{text}");
+        let mut intents = Vec::new();
+        app.handle_hit_action("sessions:copy_md", "other", &mut intents);
+        assert!(matches!(intents.first(), Some(ClientIntent::FetchExportSnapshot { session_uid, copy: true, file_name, .. })
+            if session_uid == "other" && file_name == "other.md"));
+        let intents = app.dispatch_ui_event(UiEvent::ExportSnapshotLoaded {
+            snapshot: json!({"addr": {"session": "other", "branch": "main"}, "head": 1, "rev": 1, "plugins": [],
+                "nodes": [{"id": 1, "session_uid": "other", "kind": "user", "body": "hello", "created_ms": 0}]}).to_string(),
+            title: "Other".to_owned(),
+            copy: true,
+            file_name: "other.md".to_owned(),
+        });
+        assert!(matches!(intents.first(), Some(ClientIntent::CopyText { text }) if text == "# Other\n\n> hello\n"));
+    }
+
+    #[test]
+    fn a_hidden_page_marks_its_title_until_the_reader_returns() {
+        let mut app = rich_app(false);
+        app.state.notify_when_away = true;
+        app.dispatch_ui_event(UiEvent::Visibility { hidden: true });
+        app.away_busy = true;
+        app.sync_away();
+        assert_eq!(app.away_mark(), Some(AwayMark::Done), "a run that ended while hidden");
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.title.starts_with("✓ "), "{}", frame.title);
+        assert_eq!(frame.away, Some(AwayMark::Done));
+        assert!(frame.intents.iter().any(|i| matches!(i, ClientIntent::NotifyAway { title } if title.starts_with("✓ "))));
+        app.dispatch_ui_event(UiEvent::Visibility { hidden: false });
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(!frame.title.starts_with("✓ ") && frame.away.is_none());
+        // A visible page never marks itself.
+        app.away_busy = true;
+        app.sync_away();
+        assert_eq!(app.away_mark(), None);
+        let mut intents = Vec::new();
+        app.state.notify_when_away = false;
+        app.handle_hit_action("ring0:toggle_notify_away", "", &mut intents);
+        assert_eq!(intents, [ClientIntent::SetNotifyAway { enabled: true }]);
+    }
 
     fn tool_session() -> VfWebApp {
         let mut app = VfWebApp::new(ThemeMode::Light, false);
@@ -8187,6 +8986,21 @@ mod tests {
                 a.fold.work.insert((1, 0));
                 a.fold.steps.insert(2);
             }),
+            ("queue tray", false, |a| {
+                a.set_reduced_motion(true);
+                seed_queue(a, 4);
+                a.hovered_hit_id = Some("queue:row:queued:q-0".to_owned());
+            }),
+            ("undo toast", false, |a| {
+                a.undo_toast = Some(UndoToast {
+                    text: "Removed".to_owned(),
+                    action_label: "Undo".to_owned(),
+                    action: "composer:queue_restore".to_owned(),
+                    payload: "q-0".to_owned(),
+                    until_ms: u64::MAX,
+                    tone: Tone::Default,
+                });
+            }),
             ("toast", false, |a| a.state.toast = Some(ToastMessage { text: "note".to_owned(), tone: Tone::Default })),
             ("host menu", false, |a| a.host_menu_open = true),
             ("trail tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Trail),
@@ -8229,7 +9043,9 @@ mod tests {
             "composer:attach", "topbar:details", "topbar:cmdk", "topbar:sidebar", "error:switch_model",
             "error:edit_prompt", "error:remove_image_retry", "turn:copy", "sessions:menu", "composer:select_model",
             "composer:set_permission", "inspector:tab", "map:pin", "tree:checkout", "prose:link", "prose:copy_code",
-            "team:open_create", "turn:scroll_to", "turn:toggle_work", "turn:toggle_step"] {
+            "team:open_create", "turn:scroll_to", "turn:toggle_work", "turn:toggle_step",
+            "composer:queue_send_now", "composer:queue_edit", "composer:queue_delete", "composer:queue_expand",
+            "turn:rewind", "sessions:copy_md", "sessions:export_md", "toast:action"] {
             assert!(seen.iter().any(|(a, _)| a == action), "no scene renders {action}");
         }
     }
@@ -10015,7 +10831,7 @@ mod tests {
             "Why does fetch give up on the first timeout?",
             "Add a retry with backoff to fetch() and keep the tests green.",
             "Compare against this screenshot and list what is still off.",
-            "Steer or queue a follow-up", "Ask, or type / for commands", "Direct the team",
+            "Steer or queue", "Ask, or type / for commands", "Direct the team",
             "Decoding", "KV", "prefill", "steer", "lanes", "tok",
             "Allow once", "Deny", "Deny and steer", "workspace write",
             "Read 4 files", "Lead", "Coordinating 2 tasks",
@@ -10041,6 +10857,14 @@ mod tests {
             "worker-7", "worker-8", "worker-9", "worker-10", "worker-11", "spawned", "wants to run",
         ];
 
+        // Reply text of the fixture turns as it wraps beside an open drawer. It is data, not chrome.
+        let fixture_prose: &[&str] = &[
+            "12 passed", "calls", "in", "covers the cap and", "the whole call.",
+            "All 12 tests pass. The retry is exponential from 200 ms, capped at 5 s, and only fires on",
+            "once and returns the first error, so a single timeout fails",
+            "the timeout-only path. Callers need no cha",
+            "timeouts, so other errors still surface immediately.",
+        ];
         for (name, vw, vh) in [
             ("bento-4", 1440.0, 900.0),
             ("bento-6", 1440.0, 900.0),
@@ -10055,7 +10879,7 @@ mod tests {
             app.load_demo_state(name);
             let frame = app.render_frame(vw, vh, 1.0);
             assert!(!frame.scene.commands.is_empty(), "{name} rendered empty");
-            crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &[], allowed_chrome);
+            crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, fixture_prose, allowed_chrome);
             if name == "bento-12" {
                 assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == "team"));
             }
@@ -10458,7 +11282,6 @@ mod tests {
             "/new",
             "/recovery",
             "/rewind",
-            "/rollback",
             "/safe",
             "/tree",
         ];
@@ -10491,7 +11314,7 @@ mod tests {
             "Clear the current composer draft",
             "Start a new session",
             "Choose model and reasoning effort",
-            "Roll back files to before the active turn",
+            "Rewind to before the last turn",
             "Compact context into a handoff checkpoint",
             "Run security audit",
         ];

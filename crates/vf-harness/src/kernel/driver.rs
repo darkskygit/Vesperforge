@@ -68,7 +68,8 @@ enum Denial<'a> {
 /// kernel commits with the receipt.
 #[derive(Clone, Copy)]
 enum Outcome<'a> {
-    Ran(&'a ToolOutput),
+    /// A tool output and how long the tool ran, when it ran.
+    Ran(&'a ToolOutput, Option<u64>),
     Commit(
         &'a KernelCall,
         ExecClass,
@@ -252,6 +253,11 @@ impl SessionKernel {
             finish_drive(&kernel, &addr, &start, outcome).await;
         });
     }
+}
+
+/// Whole milliseconds since `start`.
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 async fn cancelled(rx: &mut watch::Receiver<bool>) {
@@ -1334,6 +1340,7 @@ async fn run_tool(
         }
         Err(err) => return Err(err),
     };
+    let started = Instant::now();
     let (out, patch) = if origin == Origin::Core && tool_id == HISTORY_TOOLS {
         // Only the kernel knows the path of the call, so it reads the page itself.
         let out = kernel.history(&addr.session, call_node, &args)?;
@@ -1345,6 +1352,7 @@ async fn run_tool(
             () = cancelled(&mut cancel) => return Ok(false),
         }
     };
+    let ran_ms = Some(elapsed_ms(started));
     let mut effects = Effects::default();
     if !out.is_error
         && let (Some(id), Some(seen)) = (tool.state_owner(), state)
@@ -1382,6 +1390,7 @@ async fn run_tool(
             call_node,
             &call,
             &out,
+            ran_ms,
             None,
             false,
             origin == Origin::Core,
@@ -1396,6 +1405,7 @@ async fn run_tool(
             call_node,
             &call,
             &out,
+            ran_ms,
             None,
             false,
             origin == Origin::Core,
@@ -1431,6 +1441,7 @@ async fn run_tool(
         call_node,
         &call,
         &out,
+        ran_ms,
         Some(&grant),
         false,
         origin == Origin::Core,
@@ -1560,6 +1571,7 @@ async fn run_tool(
                 &call,
                 &ToolOutput::error(ROLLBACK_BUSY),
                 None,
+                None,
                 true,
                 origin == Origin::Core,
                 Effects::default(),
@@ -1568,6 +1580,7 @@ async fn run_tool(
         }
         Ok(Launch::Started(_)) => {}
     }
+    let started = Instant::now();
     let out = tokio::select! {
         biased;
         output = tokio::time::timeout(
@@ -1583,6 +1596,7 @@ async fn run_tool(
     ) => output.unwrap_or_else(|_| ToolOutput::error("confined file operation timed out")),
         () = cancelled(&mut cancel) => return Ok(false),
     };
+    let ran_ms = Some(elapsed_ms(started));
     let write_receipt = match capture {
         Some(capture) => {
             kernel.finish_capture(call_node, capture, out.file_path.as_deref(), !out.is_error)?
@@ -1604,6 +1618,7 @@ async fn run_tool(
         call_node,
         &call,
         &out,
+        ran_ms,
         None,
         true,
         origin == Origin::Core,
@@ -2501,6 +2516,7 @@ impl SessionKernel {
         call_node: i64,
         call: &ToolCallReq,
         out: &ToolOutput,
+        ran_ms: Option<u64>,
         grant: Option<&Grant>,
         allowed: bool,
         is_core: bool,
@@ -2521,7 +2537,7 @@ impl SessionKernel {
             start,
             call_node,
             call,
-            Outcome::Ran(out),
+            Outcome::Ran(out, ran_ms),
             None,
             details,
             grant.is_some(),
@@ -2547,7 +2563,7 @@ impl SessionKernel {
             start,
             call_node,
             call,
-            Outcome::Ran(&out),
+            Outcome::Ran(&out, None),
             denial,
             details,
             false,
@@ -2585,8 +2601,12 @@ impl SessionKernel {
             }
             let mut used_copy = false;
             let committed;
+            let mut ran_ms = None;
             let out = match outcome {
-                Outcome::Ran(out) => out,
+                Outcome::Ran(out, ms) => {
+                    ran_ms = ms;
+                    out
+                }
                 Outcome::Commit(KernelCall::Send(args), ..) => {
                     committed = team::mail::post_in_tx(tx, start.session_id, call_node, args, &mut envs)?;
                     &committed
@@ -2644,6 +2664,9 @@ impl SessionKernel {
                 }
             }
             let mut meta = json!({ "tool": call.name, "is_error": out.is_error, "status": state.as_str(), "final_args":call.args });
+            if let Some(ms) = ran_ms {
+                meta["duration_ms"] = Value::from(ms);
+            }
             if let Some(rule) = lock(&self.inner.rule_hits).remove(&call_node) {
                 meta["approved_by_rule"] = Value::String(rule);
             }

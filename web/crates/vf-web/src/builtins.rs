@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 use vf_harness_proto::ext::Origin;
 use vf_harness_proto::view::{ViewSpec, validate_view_spec};
@@ -63,31 +62,6 @@ const WRITE_CARD_JSON: &str = r#"{
        "child": {"kind": "diff", "before": "${$doc.before}", "after": "${$doc.after}"}}}
   ]}
 }"#;
-
-pub(crate) fn turn_change_spec(diff: bool) -> &'static ViewSpec {
-    static DIFF: OnceLock<ViewSpec> = OnceLock::new();
-    static CONTENT: OnceLock<ViewSpec> = OnceLock::new();
-    let (spec, source) = if diff {
-        (
-            &DIFF,
-            r#"{
-      "slot": {"slot": "render_tool", "name": "edit"},
-      "root": {"kind": "scroll", "max_height": 240,
-        "child": {"kind": "diff", "before": "${$doc.before}", "after": "${$doc.after}"}}
-    }"#,
-        )
-    } else {
-        (
-            &CONTENT,
-            r#"{
-      "slot": {"slot": "render_tool", "name": "write"},
-      "root": {"kind": "scroll", "max_height": 240,
-        "child": {"kind": "code", "content": "${$doc.after}", "language": "${$doc.language}"}}
-    }"#,
-        )
-    };
-    spec.get_or_init(|| serde_json::from_str(source).expect("turn change view"))
-}
 
 const BASH_CARD_JSON: &str = r#"{
   "version": 1,

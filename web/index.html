@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VF Harness</title>
+  <link id="vf-icon" rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='2' width='28' height='28' rx='7' fill='%231c1f24'/%3E%3Cpath d='M9 10l7 13 7-13' stroke='%23ffffff' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="assets/recovery-theme.css">
   <style>
     * { box-sizing: border-box; }
@@ -70,9 +71,13 @@
     }
     #vf-composer {
       resize: none;
+      scrollbar-width: none;
       font-size: 14.5px;
       line-height: 22px;
       z-index: 4;
+    }
+    #vf-composer::-webkit-scrollbar {
+      display: none;
     }
     #vf-ephemeral-input {
       z-index: 11;

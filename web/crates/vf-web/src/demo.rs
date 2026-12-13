@@ -6,8 +6,10 @@ use crate::launchpad::{LaunchpadModelItem, ModelResidency, StarterAction};
 use crate::palette::{PaletteGroup, PaletteItem};
 use crate::pulse::PulseState;
 use crate::state::{SessionStatus, SessionSummary, TeamListing};
+use crate::composer::{BranchDraft, DraftAttachment, QueuedMessage, SentSteerItem, AttachmentUploadState};
 use crate::stream::{
-    BentoAgentCard, StreamAttachment, StreamCard, StreamMilestone, StreamTurn, TurnBlock,
+    BentoAgentCard, ChangedFile, StreamAttachment, StreamCard, StreamMilestone, StreamTurn,
+    ToolStatus, ToolStep, TurnBlock,
 };
 use crate::topbar::TopbarChanges;
 
@@ -40,6 +42,139 @@ pub struct DemoOverride {
     pub context_popover_open: bool,
     pub workspace_git: bool,
     pub workspace_worktree: bool,
+    /// Composer draft of the demo branch: its text and queue.
+    pub draft: Option<BranchDraft>,
+    /// Opens the queue tray unfolded.
+    pub queue_expanded: bool,
+    /// A rewind review: the plan, whether `Files only` is picked.
+    pub rewind: Option<(serde_json::Value, bool)>,
+    /// A toast with an action: its text and action label.
+    pub undo_toast: Option<(String, String)>,
+    /// Work rows that start open.
+    pub open_work: Vec<(i64, usize)>,
+    /// The session row whose `···` menu is open.
+    pub rail_menu: Option<String>,
+}
+
+fn queued(n: usize) -> Vec<QueuedMessage> {
+    let texts = [
+        "Also cap the retry delay at 5 s",
+        "Then run the whole net test suite",
+        "Rename MAX_RETRIES to RETRY_LIMIT",
+        "Add a doc comment on fetch about timeouts",
+        "Log each retry at debug level",
+        "Check the CLI still builds",
+        "Bench fetch with a cold server",
+        "Write the changelog line",
+    ];
+    (0..n)
+        .map(|i| QueuedMessage {
+            id: format!("q-{i}"),
+            text: texts[i % texts.len()].to_owned(),
+            attachments: if i == 1 {
+                vec![DraftAttachment {
+                    id: "a-1".to_owned(),
+                    name: "timeout-trace.png".to_owned(),
+                    mime: "image/png".to_owned(),
+                    byte_len: 184_000,
+                    state: AttachmentUploadState::Ready {
+                        recipe_hash: "demo".to_owned(),
+                    },
+                }]
+            } else {
+                Vec::new()
+            },
+        })
+        .collect()
+}
+
+fn rewind_plan(untracked: bool) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "file_rollback_plan",
+        "plan_id": "rbp_demo", "plan_fp": "demo",
+        "range": {"anchor_node_id": 1, "tip_node_id": 9, "steps": 6, "first_step": 3},
+        "files": [
+          {"path": "src/net.rs", "change": "modified", "status": "clean", "default_choice": "restore_before",
+           "call_node_ids": [5], "binary": false,
+           "before": {"hash": "a41d0c9e11", "bytes": 1843, "lines": 61},
+           "after": {"hash": "71be04d922", "bytes": 2410, "lines": 79},
+           "current": {"hash": "71be04d922", "bytes": 2410, "lines": 79}},
+          {"path": "tests/net_retry.rs", "change": "added", "status": "clean", "default_choice": "restore_before",
+           "call_node_ids": [6], "binary": false, "before": null,
+           "after": {"hash": "0b8e", "bytes": 1520, "lines": 31},
+           "current": {"hash": "0b8e", "bytes": 1520, "lines": 31}}
+        ],
+        "untracked": if untracked {
+            serde_json::json!([{"call_node_id": 7, "tool": "bash", "summary": "cargo fmt"},
+                               {"call_node_id": 8, "tool": "bash", "summary": "sed -i s/a/b/ Cargo.toml"}])
+        } else {
+            serde_json::json!([])
+        },
+        "blocked": null
+    })
+}
+
+fn tool(node_id: i64, tool: &str, summary: &str, ms: u64, changed: Option<(&str, usize, usize)>) -> TurnBlock {
+    TurnBlock::Tool(ToolStep {
+        node_id,
+        tool: tool.to_owned(),
+        summary: summary.to_owned(),
+        status: ToolStatus::Done,
+        duration_ms: Some(ms),
+        approved_by_rule: None,
+        output: String::new(),
+        changed: changed.map(|(path, added, removed)| ChangedFile {
+            path: path.to_owned(),
+            added,
+            removed,
+        }),
+    })
+}
+
+/// A finished turn whose steps fold into one work row, then a turn whose steps stand alone.
+fn work_turns() -> Vec<StreamTurn> {
+    let turn = |node_id: i64, prompt: &str, blocks: Vec<TurnBlock>| StreamTurn {
+        node_id,
+        is_fork: false,
+        is_live: false,
+        is_error: false,
+        is_approval: false,
+        recipient: None,
+        picked_up: false,
+        prompt: prompt.to_owned(),
+        attachments: Vec::new(),
+        sibling_idx: 1,
+        sibling_total: 1,
+        blocks,
+        start_ms: 0,
+        ends_ms: Vec::new(),
+        show_caret: false,
+        caret_alpha: 0.0,
+        receipt: None,
+    };
+    vec![
+        turn(
+            1,
+            "Add a retry with backoff to fetch() and keep the tests green.",
+            vec![
+                TurnBlock::Thought { node_id: 2, duration_ms: Some(3_400), detail: String::new(), live: false },
+                tool(3, "read", "src/net.rs", 180, None),
+                tool(4, "read", "tests/net.rs", 140, None),
+                tool(5, "edit", "src/net.rs", 260, Some(("src/net.rs", 8, 1))),
+                tool(6, "write", "tests/net_retry.rs", 90, Some(("tests/net_retry.rs", 31, 0))),
+                tool(7, "bash", "cargo test -p net", 4_200, None),
+                TurnBlock::Prose("All 12 tests pass. The retry backs off from 200 ms and only fires on timeouts.".to_owned()),
+            ],
+        ),
+        turn(
+            10,
+            "Run clippy on the crate.",
+            vec![
+                tool(11, "bash", "cargo clippy -p net -- -D warnings", 6_800, None),
+                TurnBlock::Prose("Clippy is clean.".to_owned()),
+            ],
+        ),
+    ]
 }
 
 pub fn build_demo_sessions() -> SessionListView {
@@ -165,7 +300,70 @@ pub fn build_demo_sessions() -> SessionListView {
     view
 }
 
+/// Loads a fixture by name. The queue, rewind, stream and export fixtures build on `active`.
 pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
+    let typing = || BranchDraft {
+        text: "Keep the old timeout as the first delay".to_owned(),
+        ..BranchDraft::default()
+    };
+    let with_queue = |n: usize, paused: bool, editing: bool| BranchDraft {
+        queued: queued(n),
+        sent_steers: if n == 1 && !paused {
+            vec![SentSteerItem {
+                op_id: "op-1".to_owned(),
+                text: "Prefer jitter over a fixed delay".to_owned(),
+                confirmed: true,
+            }]
+        } else {
+            Vec::new()
+        },
+        queue_paused: paused,
+        editing_queue_id: editing.then(|| "q-1".to_owned()),
+        text: if editing { queued(2)[1].text.clone() } else { String::new() },
+        ..BranchDraft::default()
+    };
+    let mut demo = match name {
+        "tray-queue-1" => DemoOverride { draft: Some(with_queue(1, false, false)), ..base(mode) },
+        "tray-queue-3" => DemoOverride { draft: Some(with_queue(3, false, false)), ..base(mode) },
+        "tray-queue-6-fold" => DemoOverride { draft: Some(with_queue(6, false, false)), ..base(mode) },
+        "tray-queue-6-open" => DemoOverride { draft: Some(with_queue(8, false, false)), queue_expanded: true, ..base(mode) },
+        "tray-queue-paused" => DemoOverride { draft: Some(with_queue(2, true, false)), pulse: None, ..base(mode) },
+        "tray-queue-editing" => DemoOverride { draft: Some(with_queue(3, false, true)), ..base(mode) },
+        "tray-queue-and-attach" => DemoOverride {
+            draft: Some(BranchDraft {
+                attachments: queued(2)[1].attachments.clone(),
+                ..with_queue(3, false, false)
+            }),
+            ..base(mode)
+        },
+        "deck-running-typing" => DemoOverride { draft: Some(typing()), ..base(mode) },
+        "deck-running-empty" => base(mode),
+        "rewind-no-files-toast" => DemoOverride {
+            pulse: None,
+            draft: Some(BranchDraft {
+                text: "Add a retry with backoff to fetch() and keep the tests green.".to_owned(),
+                ..BranchDraft::default()
+            }),
+            undo_toast: Some(("Rewound".to_owned(), "Undo".to_owned())),
+            ..base(mode)
+        },
+        "rewind-dialog-default" => DemoOverride { pulse: None, rewind: Some((rewind_plan(false), false)), ..base(mode) },
+        "rewind-dialog-files-only" => DemoOverride { pulse: None, rewind: Some((rewind_plan(false), true)), ..base(mode) },
+        "rewind-dialog-untracked" => DemoOverride { pulse: None, rewind: Some((rewind_plan(true), false)), ..base(mode) },
+        "work-row-open" => DemoOverride { pulse: None, turns: work_turns(), open_work: vec![(1, 0)], ..base(mode) },
+        "step-durations" => DemoOverride { pulse: None, turns: work_turns(), ..base(mode) },
+        "rail-menu-export" => DemoOverride { pulse: None, rail_menu: Some("demo-fetch".to_owned()), ..base(mode) },
+        _ => return load_base_demo(name, mode),
+    };
+    demo.state_name = name.to_owned();
+    demo
+}
+
+fn base(mode: ThemeMode) -> DemoOverride {
+    load_base_demo("active", mode)
+}
+
+fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
     let base_models = vec![
         LaunchpadModelItem {
             id: "qwen38-27b".to_owned(),

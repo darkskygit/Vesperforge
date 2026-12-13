@@ -870,6 +870,7 @@ pub fn render_host_menu(
 fn host_menu_header_height(state: &ClientState) -> f32 {
     let mut h = 4.0 + 2.0 * 32.0; // Safe mode + Open Recovery
     h += 8.0 + 28.0 + 28.0 + 4.0; // Separator + Theme + Glass
+    h += 28.0; // Notify when away
     h += 8.0 + 24.0; // Separator + Health/Connection row
     if state.permissions.is_some() {
         h += 20.0;
@@ -1088,6 +1089,38 @@ fn render_menu_rows(
         gx -= 4.0;
     }
     cy += 32.0;
+
+    // Notify when away: off until turned on. The browser asks for permission the first time.
+    let notify_row = Rect::new(rect.x + 4.0, cy, rect.w - 8.0, 28.0);
+    scene.text(
+        rect.x + 14.0,
+        cy + (28.0 - xs.line_height) * 0.5,
+        "Notify when away",
+        ink3,
+        xs.size,
+        xs.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some((rect.w - 72.0).max(0.0)),
+    );
+    let on = state.notify_when_away;
+    let toggle = Rect::new(rect.x + rect.w - 12.0 - 26.0, cy + 6.0, 26.0, 16.0);
+    scene.fill_rect(toggle, if on { accent } else { well }, 8.0);
+    let knob_x = if on { toggle.x + toggle.w - 14.0 } else { toggle.x + 2.0 };
+    scene.fill_rect(
+        Rect::new(knob_x, toggle.y + 2.0, 12.0, 12.0),
+        if on { on_accent } else { ink3 },
+        6.0,
+    );
+    scene.push_hit(HitRegion {
+        id: "host_menu:notify_away".to_owned(),
+        rect: notify_row,
+        cursor: CursorKind::Pointer,
+        action: "ring0:toggle_notify_away".to_owned(),
+        payload: String::new(),
+    });
+    cy += 28.0;
 
     // Health & read-only host limits
     scene.line(

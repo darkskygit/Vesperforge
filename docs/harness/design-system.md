@@ -220,9 +220,35 @@ Diagnostics go to the plugin health of the host menu (section 8.2), to `plugin_r
 
 ### 6.1 Frame
 
-The stage spans the full height between the session sidebar and the inspector. Two host islands float over its top edge at y 12, 36 px tall. Everything below y 56 is the plugin plane: stage panes other than the transcript, the fold tabs, drawers and every plugin surface start there. The transcript scrolls the full height. Its rows start 8 px below the islands, end 44 px above the dock and pass under both, with a 16 px paper fade at the top and a seam at the bottom: 40 px of fade over 16 px of solid paper. The dock sits at the bottom of the transcript column, at most 752 px wide and 16 px from the stage edges (10 px below 640 px). It holds the composer island, with the `composer.dock` rows inside its top, and the approval card above it. Toasts sit in the 44 px gap above it. `statusbar.items` render in the session sidebar footer and `topbar.items` in their own island after the left host island. `panel.bottom` rises from the bottom of the stage with 16 px top corners. Below 1180 px the inspector and below 860 px the session sidebar open as Thick glass drawers that start at y 56. The scrim covers the whole viewport and stays under the islands. `HostGeometry` carries the island rectangles, the 56 px line and the dock. Layout, hit testing and DOM clipping all read it: a surface iframe never starts above 56, and a stage pane's iframe ends at the dock where it overlaps it.
+The workbench is one column of work with its controls around it. Every part below is drawn on the canvas, except the composer text area, the palette query and the rename field, which are DOM inputs that the canvas positions every frame.
 
-The session sidebar lists sessions from `GET /v1/sessions`, grouped by workspace, with the open session's group first. A row shows the title, a preview line and the branch count when there is more than one branch. The title comes from the server. Without one, the row and the left host island both fall back to the first line of the first user message, then to a muted `New session`. A `session_meta` patch replaces the title in place without moving the row. The end of the first line shows one state, strongest first: `Asks you`, running, failed, finished and unread, then the age. While the pointer is over the list the rows keep their places: new rows join at the end and removed rows drop out. Leaving the list or the window restores the server order. The list reloads after a branch snapshot, after a `run_state` event, and every 10 s while another session runs or waits, with at most one read in flight. The row menu renames the session in a field over its title (Enter or blur keeps the text, Escape drops it) or archives it, both through `PATCH /v1/sessions/{id}` with `expected_meta_rev`. The sidebar header is 56 px when docked so it lines up with the host islands. A slot that holds only its host panel shows its name instead of tabs: `Sessions` or `Tree`. The session sidebar always keeps its new session button, and a slot keeps its panel menu while it hides any panel. The list scrolls with the wheel and leaves 16 px below its last row. The session sidebar docks at 860 px and the inspector at 1180 px.
+```text
++-- Run Rail 232 px --+-- Topbar 40 px (44 px narrow) --------------------------------+-- Right Stage --+
+| workspace           |  workspace / session   [branch v]  [+A -D]   [Mod+K]  [i] [=] | Details | Trail |
+| sessions by group   +-----------------------------------------------------------------+ Changes | Team  |
+| [...] row menu      |                                                    toast  [Undo]|                 |
+|                     |   Work Stream: prompts, work rows, replies, cards               | drawer 360 to   |
+|                     |                                                                 | max, resizable  |
+|                     |   +-- Command Deck ------------------------------------------+  |                 |
+|                     |   | Pulse Bar (while a run works)                            |  |                 |
+|                     |   | tray: queue rows, then attachments                       |  |                 |
+|                     |   | composer text area                                       |  |                 |
+|                     |   | [+] model  permission  context ruler     hints [Stop esc]|  |                 |
+|                     |   +----------------------------------------------------------+  |                 |
++---------------------+-----------------------------------------------------------------+-----------------+
+```
+
+| Part | Spec |
+|---|---|
+| Run Rail | 232 px on the left. Sessions grouped by workspace, newest first, one state per row (`Asks you`, running, failed, unread, then the age). The row `···` menu holds `Rename`, `Copy as Markdown`, `Export Markdown` and `Archive`. It collapses on narrow screens and opens as a drawer over a scrim. |
+| Topbar | 40 px, 44 px narrow. Breadcrumb of workspace and session, the branch chip that opens the branch map, the `+A −D` chip that opens Changes, the `Mod+K` chip, the drawer button and the host menu button. |
+| Work Stream | One axis, centered in the stage, the width of the Command Deck. It scrolls under the deck, which keeps a 150 px fade above it. Section 9.3. |
+| Command Deck | Floats 16 px above the stage bottom (10 px narrow), radius 14. From the top: the Pulse Bar while a run works, the tray, the composer text area and a 40 px control row. The tray and the Pulse Bar grow the deck upward, so the text area never moves. Section 9.6. |
+| Right Stage | A drawer under the Topbar with the `Details`, `Trail`, `Changes` and `Team` tabs. It slides in over `M_DRAWER` and the stage narrows with it. On narrow screens it is not shown. |
+| Toasts | Top right, 12 px under the Topbar. A toast that offers an action (`Undo`, `Retry`, `View`) takes the slot over a plain one and stays for its own time, 6 s for `Undo`. |
+| Hidden page | While the page is hidden, a run that waits for the reader or ends marks the tab: the title gets a `● ` or `✓ ` prefix and the site icon a 6 px amber or green dot in its lower right. Coming back to the page clears both. Section 9.9. |
+
+Motion uses the tokens in `tokens.rs`: `M_PRESS` 80 ms, `M_HOVER` 120 ms, `M_EXIT` 100 ms smoothstep, `M_ENTER` 160 ms ease out cubic and `M_DRAWER` 240 ms. With `reduced_motion` every transition goes straight to its end. Once a transition ends the frame asks for no further frame: only a running spinner, the Pulse Bar speed line and streaming text keep repainting.
 
 ### 6.2 Slot and primitive matrix
 
@@ -541,519 +567,87 @@ Keyboard: native tab order only, visible focus ring `accent` 2 px. No custom sho
 
 Specified in section 8.1. It is the first host element painted after boot and the last one removed.
 
-### 9.3 Transcript (`Host(Transcript)`)
+### 9.3 Work Stream
 
-A virtual list of nodes on the path `root` to `branch.head_node_id` of the active branch. Content column max width 860 px, centered in `stage.main`, padding 4u.
+The stream shows the turns on the path from the root to the head of the active branch. A turn is the prompt and the reply the run produced, in the order it produced it.
+
+The prompt is a `bg2` block with radius 10. Pointing at it shows the action keys at its top right, each 22 by 22 with a 14 px icon: copy, rewind, fork and edit. Below 640 px they fold into a `···` key. Copy puts the whole turn on the clipboard as Markdown, the prompt as a quote and the reply text after it, and the copy icon turns into a check for 1.2 s with no toast. Rewind is section 9.5. A prompt the queue tray handed to the run fades in over `M_ENTER`, 80 ms after its tray row starts to fade out.
 
 In a turn, a run of steps folds into one work row. Steps are thoughts and tool calls. Short text between steps (one paragraph, no block Markdown, at most 160 characters) folds with them. Body text and milestones end a run. The work row has the same 28 px geometry as a step row and shows the step count, the wall time once the run ends, a red cross for failed steps, and a `+A −D` pill that opens Changes. While the run streams it names the current step, changing the name at most every 200 ms, and the newest short text stays below it. The row starts closed in every state, and a row the reader opens stays open after the run ends. Opened, it lists its steps on a 1 px rail in path order, and each step row opens its own output, the last 14 lines for a command. A run of one step shows that step's own row. When a turn ends without text, its last step shows in full. Approval and error cards never fold.
 
-The transcript follows the end while the reader is at the bottom. Opening or closing a row stops following, so the clicked row stays in place. The streamed thought and reply keep their row identity as they are committed. A paused run reserves the footer row so the composer inset stays separate.
+A tool row shows the tool, its main argument and, once the tool returned, how long it ran in mono `fg3` at its right edge. The time comes from `duration_ms` in the meta of the tool result, which the kernel measures around the tool call. A running step shows only a spinner.
 
-Assistant replies lay out Markdown on the transcript column. Headings, lists, inline code, fenced code and tables use the same line breaks for virtual row measurement and painting. Fenced code uses the code face and syntax colors. A copy icon copies its contents. A Markdown thumbnail resolves only to a raster blob attached to the current session, using its content hash. Unresolved image references display their alt text. The renderer paints HTML as text.
+Opening a work or step row reveals its body from the top down over 140 ms ease out, and the content below moves down with it. Closing reverses the reveal over `M_EXIT`. A body taller than the viewport skips the reveal. The row the reader clicked keeps its place on screen.
 
-Tables size each column to its widest cell when the sum fits the transcript column. For wider tables, columns give up space toward the width of their longest unbreakable word, and cell text wraps with the same line breaker used for measurement and painting. If the sum of those word widths exceeds the available space, the line breaker can split a word to keep the grid inside the column. The table uses this wrapping behavior at every viewport width.
+The stream follows the end while the reader is at the bottom. Opening or closing a row stops following. When content above the viewport changes height, the scroll offset moves by the same amount in the same frame, so what the reader sees does not jump. The anchor is the last drawn piece that starts at or above the viewport top: a prompt, a work row, a step row, a block of text or a card.
 
-Explicit HTTP and HTTPS Markdown links use `accent` labels. The transcript places a pointer hit region over every measured link fragment and opens its destination in a new tab with no opener. Other link labels use `ink` and have no pointer hit region. Standalone thematic breaks draw a 1 px `sep` rule with the standard 2u gaps between Markdown blocks. The streaming block caret uses `ink`, the current text face size, and the measured width of one character.
+Assistant replies lay out Markdown on the stream column. Headings, lists, inline code, fenced code and tables use the same line breaks for measurement and painting. Fenced code uses the code face and syntax colors, and a copy key copies its contents. Explicit HTTP and HTTPS links use `accent` and open in a new tab with no opener. The renderer paints HTML as text.
 
-A Markdown thumbnail uses the attachment's display-oriented dimensions to size its box before image decode. The box preserves the image aspect ratio, fits in the transcript column, and caps each edge at 240 CSS px. Small images keep their intrinsic size. Records without dimensions reserve a 16:9 box. Measurement and drawing use the same box so decoding leaves the transcript row height stable.
+### 9.4 Cards in the stream
 
-```text
-+--------------------------------------------------------------------------+
-|  You                                               < 2 / 3 >  12:03      |
-|  Add a retry with backoff to fetch() and keep the tests green.           |
-|                                                                          |
-|  > Thinking  1.2k tokens  8 s                                            |
-|                                                                          |
-|  I will read the client and the tests first.                             |
-|                                                                          |
-|  +-- read  src/net.rs  L1-120 ---------------------- (v) Done  [Raw] --+ |
-|  |  ...                                                                 | |
-|  +----------------------------------------------------------------------+ |
-|  +-- Tool calls  3 parallel ------------------------------------------+ |
-|  |  (v) read  tests/net.rs                                            | |
-|  |  (v) bash  cargo test -p net                                       | |
-|  |  (~) edit  src/net.rs                               Running 4 s    | |
-|  +----------------------------------------------------------------------+ |
-|                                                                          |
-|  [image 320 x 200]  screenshot.png  PNG  184 KB                          |
-|                                                                          |
-|  The retry is in place. Streaming text continues here|                   |
-|                                                                          |
-|  (~) Running  14 s  2 tools           Esc to stop                        |
-+--------------------------------------------------------------------------+
-                                       [ Jump to latest  v ]
-```
-
-Node rendering:
-
-| Node kind | Rendering | Tokens |
-|---|---|---|
-| `user` | Header row: "You", inline fork pointer when the parent has more than one user child, time. Body `base`. Attachments as 64 px thumbnails. | Header `ink-3` `sm`, body `ink` |
-| `reasoning` | Disclosure, closed by default: "Thinking", token count, duration. While streaming: open with the last 3 lines in `ink-3` italic and a pulsing dot. Collapses when text starts. | `ink-3`, body `sm` |
-| `text` | `markdown`. While streaming: block caret at the end. | `ink` |
-| `tool_call` and `tool_result` | One tool card per call (section 9.4). Calls from one generation group into a "Tool calls N parallel" frame when N is above 1. | Section 9.4 |
-| image handle (blob in `node_blob`) | `image` with max 320 by 240, caption with name, MIME and size. Click opens a full viewer with zoom. | Caption `ink-3` `xs` |
-| `override` | The edited result with a badge "Edited by you" and a link "Show original" | Badge `default` tone |
-| `config` | 20 px divider row: "Context sections changed: rules, skills" | `ink-3` `xs`, rule `sep` |
-| `compaction`, `summary` | Divider row "Compacted 42 earlier nodes" with a disclosure to show the summary | `ink-3` |
-| `inject` | Row "Added by plan-verify: Verify step required" with a plugin icon | `ink-3` `sm` |
-| interrupted (`meta.interrupted`) | Normal rendering plus a capsule "Interrupted" | `warn` |
-
-Vertical rhythm: 4u between turns, 2u between nodes of one turn, 1u inside a parallel tool frame.
-
-Run footer (the last row while a run is active): spinner, "Running", elapsed seconds, count of tools, and the hint "Esc to stop". After stop: "Stopped. Partial text kept." in `warn`.
-
-Streaming and scroll: the list follows the tail while the user is at the bottom. Any upward scroll pins the position and shows "Jump to latest" (pill, `well` fill, bottom center, `End`). New content never shifts the visible rows: the scroll anchor is the first fully visible node.
-
-States:
-
-| State | Spec |
+| Card | Spec |
 |---|---|
-| Empty session | Centered block: title "Start with a task" (`xl`), three hints with shortcuts: `Enter` send, `/` commands, `Mod+Shift+T` tree. |
-| Loading history | 6 skeleton rows in `well`, heights 20, 64, 20, 120, 20, 48 px. No spinner. |
-| Event stream lost | 28 px strip right below the host islands in `warn`: "Reconnecting. Events resume from where they stopped." It disappears on reconnect with no content jump. |
-| Load error | Card in `err`: "This session could not be loaded." with `Retry` and `Open recovery`. |
+| Diff | The file of an `edit` or `write` that ended a turn: status letter, path, `+A −D` and a preview of the changed lines. The card head opens Changes at that file. |
+| Command | A `bash` call that ended a turn: the command, its time and the last 5 lines of output. |
+| Approval | 122 px, `amber` edge. The tool, the frozen arguments and `Deny`, `Allow once` and, while the draft is not empty, `Deny and steer`. `Allow once` arms after 500 ms. `Mod+Enter` allows the focused card. Ordinary `Enter`, IME composition and key repeat never resolve an approval. |
+| Error | The reason in full, the status code at its right and the recovery keys (`Switch model`, `Edit prompt`, `Remove image and retry`). |
 
-Keyboard: `Mod+Up` and `Mod+Down` jump between user turns, `j` and `k` move node focus when the transcript has focus, `Enter` on a tool card toggles it, `[` and `]` on a user node switch the inline fork pointer, `e` on a user node edits it (section 9.5), `c` copies the focused node, `End` jumps to latest.
+`Deny and steer` binds to the session, branch, run, turn key and approval fingerprint, re-arms for 500 ms when it appears or rebinds, sends `ResolveApproval(Deny)` and steers only after the denial succeeds on the same run.
 
-### 9.4 Tool cards
+### 9.5 Branches, rewind and the Trail
 
-#### Host chrome (cannot be replaced)
+Vocabulary used in the interface: **branch** (a named head), **head** (where the next message attaches), **checkout** (make a branch active), **fork** (new branch at a node), **rewind** (move the head to before a turn). None of these create nodes or start runs.
 
-Every tool card, built in or plugin rendered, sits in the same host frame:
+The branch chip in the Topbar opens the branch map: one row per branch with its latest prompt, picked to check it out, and a pin that keeps the map open. The `Trail` tab of the Right Stage lists the turns of the session tree, the active path on the first rail and each side branch one level deeper at its fork, with the branch names at their heads. A Trail row scrolls the stream to its turn.
 
-```text
-+-- [icon] edit  src/net.rs                    +12 -3   1.4 s   (v) Done   [Raw] [...] --+
-|                                                                                         |
-|   ViewSpec body (render.tool:edit), or the raw output when [Raw] is on                  |
-|                                                                                         |
-+-----------------------------------------------------------------------------------------+
-```
+Rewind moves the head to before a turn and puts its prompt back in the composer. It starts from the `↶` key of a prompt, from `z` on a focused prompt, from `/rewind`, and from `Esc` twice within 400 ms when no run is active and the draft is empty. An `Esc` that stopped a run blocks the double press for 1000 ms. Rewind runs the file rollback preflight first (section 15.1):
+
+- With no file changes in the range there is no dialog. The head moves to the parent of the turn, its prompt fills the composer and the toast reads `Rewound` with `Undo`. `Undo` or `Mod+Z` moves the head back and clears the draft.
+- With file changes the 560 px rewind dialog opens: the title (`Rewind?`, or `Roll back files?` for files only), a 28 px switch `Conversation and files` (the default) and `Files only`, one sentence that follows the switch ("Moves the conversation back to before this message and restores N files." or "Restores N files. The conversation stays."), the file list, the one warning about commands when there is one, and `Cancel` (default focus) beside `Rewind` or `Roll back files` with `Mod+Enter`. With `Conversation and files` the head moves back once the rollback record is the branch head, and the toast reads `Rewound N files` with `Undo`. `Undo` moves the head back to the record, and once the server reports that move it opens the undo review of the rollback.
+- The rewound prompt returns with its images as ready attachments.
+- Rewinding the first turn of a session, which has no parent, opens its prompt as the edit that starts a new session.
+
+Conflicts and active runs keep the compare drawer and the read-only review of section 15. They offer no switch. A read-only member view offers only copy on its prompts and no rewind.
+
+### 9.6 Command Deck
+
+The composer is a native DOM `<textarea>` that GPUI positions and sizes every frame inside the deck. GPUI draws the deck, the tray and the control row around it.
 
 | Part | Spec |
 |---|---|
-| Frame | `card` fill, 1 px `sep`, `radius-card`. Left rule 2 px in the status color for failed, denied, sandbox failure and unknown states. |
-| Header | 32 px, padding 0 3u. Icon 16 px, tool name weight 500, primary argument in mono `sm` (path or command, middle truncated), then `tool.card.actions:<name>` items, duration, status capsule, `[Raw]`, overflow menu. |
-| Status capsule | Pill 20 px, padding 0 2u, `xs` weight 500, icon plus word, status color for icon, word and 1 px outline on `card`. Always drawn by the host from `exec.state` and the outcome. |
-| `[Raw]` | Ghost icon button with text "Raw". Toggles the body between the `ViewSpec` and `Host(ToolCardRawOutput)`. Always present. Shortcut `r` with the card focused. |
-| Body | Padding 2u 3u 3u. Collapsed by default when the result is longer than 12 lines and the card is not the latest. |
+| Pulse Bar | Shown while a run works: the phase (`Loading weights`, `Prefilling`, `Decoding`), `tok/s` with a speed line, `KV` and `prefill`. It opens over `M_ENTER` and pushes the deck top up. |
+| Tray | Between the Pulse Bar and the text area. The queue rows come first, then the attachment thumbnails. Its height tweens over `M_ENTER` when it grows and `M_EXIT` when it shrinks. |
+| Text area | `Prompt` text. Placeholder `Ask, or type / for commands`, or `Steer or queue` while a run works. A draft that wraps grows the deck upward a line at a time, up to 40 percent of the stage height, then scrolls with no visible scroll bar. |
+| Control row | 40 px. Left: `+` attachment picker, model and effort, permission, the 34 by 4 context ruler. Right: `Send ↵` in `accent_bg`, or `Stop esc` in `fg1` while a run works. While a run works and the draft is not empty, `↵ steer` and `⌥↵ queue` show left of `Stop` in 12 px `fg3` with key caps. Narrow screens drop the hints. |
 
-Capsule words:
-
-| Condition | Capsule | Token |
-|---|---|---|
-| Awaiting approval | Needs approval | `warn` |
-| Executing | Running and elapsed seconds | `accent` |
-| Done | Done | `ok` |
-| Done with non zero exit or tool error | Failed | `err` |
-| Guard denied | Denied | `deny` |
-| OS sandbox refused | Blocked by sandbox | `deny` |
-| Sandbox runner broke | Sandbox failed | `err` |
-| Stopped by the user or a crash | Interrupted | `warn` |
-| Intent found after restart | Unknown, verify | `warn` |
-| Branched away before execution | Skipped | `ink-3`, dashed outline |
-| Receipt taken from another branch | Done, plus badge "Adopted from main" | `ok` |
-
-A plugin card that renders "pass" while the host capsule says Failed keeps the Failed capsule and the red rule. The plugin cannot reach the header.
-
-Successful built-in file edits and writes show the tool, file link, status, Raw and Roll back in their header. The file link and Copy path share a second row with the change count when the record carries both file versions. The body keeps write metadata and Content. The unified Diff stays under a disclosure and folds runs of more than six unchanged lines. The card keeps its status and Raw when the Diff is closed. Failed tools and pending approvals stay in their own cards.
-
-A finished turn with file changes ends with a summary. Each path appears once. Counts add the lines shown as added and removed across that file's calls in the turn when their file versions are available. Review opens the first file, and each file row opens its own Diff or recorded content. Roll back files opens a preflight for the turn's user message through its last committed step.
-
-#### Data contracts (`ui_details`)
-
-| Tool | Fields under `$doc` |
-|---|---|
-| `read` | `path`, `language`, `start`, `end`, `total_lines`, `content`, `truncated` |
-| `edit` | `path`, `language`, `before`, `after`, `added`, `removed` |
-| `write` | `path`, `language`, `created`, `bytes`, `before`, `after` |
-| `bash` | `command`, `cwd`, `exit_code`, `ok`, `duration_ms`, `stdout`, `stderr`, `has_stderr`, `truncated`, `policy` |
-
-`ok` is `exit_code == 0` computed by the tool so that badge tone does not need an expression.
-
-#### `read`
-
-```text
-[file] src/net.rs   L1-120 of 342   truncated
-> Preview
-  1  use std::time::Duration
-  2  ...
-```
-
-```json
-{
-  "version": 1,
-  "slot": {"slot": "render_tool", "name": "read"},
-  "local": {"open": false},
-  "root": {"kind": "col", "gap": 6, "children": [
-    {"kind": "row", "gap": 8, "align": "center", "children": [
-      {"kind": "icon", "name": "file", "tone": "muted"},
-      {"kind": "button", "label": "${$doc.path}", "tone": "muted",
-       "action": {"kind": "open", "target_kind": "file", "target_expr": "$doc.path"}},
-      {"kind": "badge", "label": "L${$doc.start}-${$doc.end} of ${$doc.total_lines}", "tone": "muted"},
-      {"kind": "badge", "label": "truncated", "tone": "warning", "when": "$doc.truncated"}
-    ]},
-    {"kind": "disclosure", "bind_local": "open", "title": "Preview", "default_open": false,
-     "child": {"kind": "scroll", "max_height": 320,
-       "child": {"kind": "code", "content": "${$doc.content}", "language": "${$doc.language}"}}}
-  ]}
-}
-```
-
-#### `edit`
-
-```text
-[pencil] src/net.rs   +12   -3
-  @@ 40 @@
-  40   let client = Client::new()
-- 41   let res = client.get(url).send()
-+ 41   let res = retry(3, || client.get(url).send())
-```
-
-```json
-{
-  "version": 1,
-  "slot": {"slot": "render_tool", "name": "edit"},
-  "local": {},
-  "root": {"kind": "col", "gap": 6, "children": [
-    {"kind": "row", "gap": 8, "align": "center", "children": [
-      {"kind": "icon", "name": "pencil", "tone": "muted"},
-      {"kind": "button", "label": "${$doc.path}", "tone": "muted",
-       "action": {"kind": "open", "target_kind": "file", "target_expr": "$doc.path"}},
-      {"kind": "badge", "label": "+${$doc.added}", "tone": "success"},
-      {"kind": "badge", "label": "-${$doc.removed}", "tone": "danger"}
-    ]},
-    {"kind": "scroll", "max_height": 480,
-     "child": {"kind": "diff", "before": "${$doc.before}", "after": "${$doc.after}", "path": "${$doc.path}"}}
-  ]}
-}
-```
-
-#### `write`
-
-```text
-[file-plus] docs/retry.md   created   2.1 KB
-> Content
-```
-
-```json
-{
-  "version": 1,
-  "slot": {"slot": "render_tool", "name": "write"},
-  "local": {"open": false},
-  "root": {"kind": "col", "gap": 6, "children": [
-    {"kind": "row", "gap": 8, "align": "center", "children": [
-      {"kind": "icon", "name": "file-plus", "tone": "muted"},
-      {"kind": "button", "label": "${$doc.path}", "tone": "muted",
-       "action": {"kind": "open", "target_kind": "file", "target_expr": "$doc.path"}},
-      {"kind": "badge", "label": "created", "tone": "success", "when": "$doc.created"},
-      {"kind": "badge", "label": "overwritten", "tone": "warning", "when": "!$doc.created"},
-      {"kind": "badge", "label": "${$doc.bytes} bytes", "tone": "muted"}
-    ]},
-    {"kind": "disclosure", "bind_local": "open", "title": "Content", "default_open": false,
-     "when": "$doc.created",
-     "child": {"kind": "scroll", "max_height": 320,
-       "child": {"kind": "code", "content": "${$doc.after}", "language": "${$doc.language}"}}},
-    {"kind": "scroll", "max_height": 480, "when": "!$doc.created",
-     "child": {"kind": "diff", "before": "${$doc.before}", "after": "${$doc.after}", "path": "${$doc.path}"}}
-  ]}
-}
-```
-
-#### `bash`
-
-```text
-$ cargo test -p net                                   in ~/demo-repo
-exit 0   12.4 s   workspace-write   no network
-[ stdout ] [ stderr ]
-  running 14 tests ...
-```
-
-```json
-{
-  "version": 1,
-  "slot": {"slot": "render_tool", "name": "bash"},
-  "local": {"stream": "stdout"},
-  "root": {"kind": "col", "gap": 6, "children": [
-    {"kind": "code", "content": "$ ${$doc.command}", "language": "shell"},
-    {"kind": "row", "gap": 8, "align": "center", "children": [
-      {"kind": "badge", "label": "exit ${$doc.exit_code}", "tone": "success", "when": "$doc.ok"},
-      {"kind": "badge", "label": "exit ${$doc.exit_code}", "tone": "danger", "when": "!$doc.ok"},
-      {"kind": "text", "value": "${$doc.duration_ms} ms", "tone": "muted"},
-      {"kind": "badge", "label": "${$doc.policy}", "tone": "muted"},
-      {"kind": "badge", "label": "output truncated", "tone": "warning", "when": "$doc.truncated"}
-    ]},
-    {"kind": "tabs", "bind_local": "stream", "tabs": [
-      {"id": "stdout", "label": "stdout",
-       "content": {"kind": "scroll", "max_height": 360,
-         "child": {"kind": "code", "content": "${$doc.stdout}", "language": "text"}}},
-      {"id": "stderr", "label": "stderr",
-       "content": {"kind": "scroll", "max_height": 360,
-         "child": {"kind": "code", "content": "${$doc.stderr}", "language": "text"}}}
-    ]}
-  ]}
-}
-```
-
-While running, `$doc` streams from the branch live document at about 100 ms and the stdout tab follows the tail. When `has_stderr` is true and the exit code is non zero, the host sets `local.stream` to `stderr` on first render.
-
-#### Built in card actions
-
-```json
-{
-  "version": 1,
-  "slot": {"slot": "tool_card_actions", "name": "bash"},
-  "local": {},
-  "root": {"kind": "row", "gap": 4, "children": [
-    {"kind": "button", "label": "Copy command", "tone": "muted",
-     "action": {"kind": "copy", "text_expr": "$doc.command"}}
-  ]}
-}
-```
-
-`read`, `edit` and `write` contribute "Copy path" the same way. Each built in contribution passes `validate_view_spec` and is registered under `Origin::Core`.
-
-#### Card states
-
-| State | Body |
-|---|---|
-| Arguments streaming | Header shows the tool name and "preparing". Body shows the partial arguments in `code` at 60 percent opacity. |
-| Needs approval | Host approval footer stays visible in every mode. With `[Raw]` on, the content region shows frozen `final_args`, fingerprint and Copy above the footer. |
-| Running | Built in body with live data. `bash` shows the output tail. |
-| Done | Built in body |
-| Failed | Built in body plus a red left rule. `bash` opens on stderr. |
-| Denied, blocked, sandbox failed | Section 10 |
-| Interrupted | Body with whatever data arrived and a footer "Stopped before completion" |
-| Unknown, verify | A local receipt offers `Mark as done` and `Run again` with "This call may have run before the restart. Check its effects." An imported receipt says "Archived outcome is unknown." Its footer has no local execution actions. |
-| Skipped | No body. One line: "Skipped: the user branched before execution." |
-| View failed | Default host view plus the folded warning strip (section 8.3) |
-
-#### Pending approval with `[Raw]` on
-
-```text
-+-- [>] bash  touch ok.txt                               (!) Needs approval  [Raw*] --+
-|  Arguments (frozen)                                  fp 7c1e90ab44d2e8f1  [Copy]  |
-|  +------------------------------------------------------------------------------+ |
-|  | {                                                                            | |
-|  |   "command": "touch ok.txt",                                                 | |
-|  |   "timeout_ms": 120000                                                       | |
-|  | }                                                                            | |
-|  +------------------------------------------------------------------------------+ |
-|  ------------------------------------------------------------------------------- |
-|  Approval required before running this tool.            [Allow once]  [ Deny ]   |
-+------------------------------------------------------------------------------------+
-```
-
-| Rule | Spec |
-|---|---|
-| Footer independence | The card body splits into a content region and a host footer region. The footer is drawn after the content in every body mode (summary, `ViewSpec`, raw, slot fallback) and is never inside a branch that can return early. |
-| Footer geometry | Height 40 px, fixed, measured once in `measure_tool_entry`. Top divider 1 px `sep` at the footer top, inset 0 in the body width. Buttons 24 px high, vertically centered (8 px above and below). Hit rects are the button rects extended 4 px up and down (32 px tall), which stays inside the footer because the content region ends 8 px above the divider. Allow 96 x 24, Deny 72 x 24, gap 2u, right aligned to the body right edge. Prompt text `xs` weight 500 `warn` left aligned, truncates before the buttons. |
-| Content region | Height = body height minus 40. The raw `well` fill covers only this region, never the footer. |
-| Raw content while awaiting approval | Title row 20 px: "Arguments (frozen)" `sm` weight 500 `ink`, the approval fingerprint (first 16 characters, prefixed "fp") in mono `xs` `ink-3`, and a 24 px `[Copy]` ghost button that copies the full JSON. Below it, `record.final_args` pretty printed with 2 space indent in mono `sm` on `well` (`ink`), padding 1u 2u. |
-| Raw content after the run | Unchanged: `raw_output`. The `Arguments (frozen)` block stays above it, folded to one line, for every call that went through approval. Once `pending_approval` is none the folded line drops the fingerprint and shows only "Arguments (frozen)" and Copy. |
-| Height cap | At most 16 lines in the content region. Longer content scrolls inside the region with a 4 px scrollbar. The card height does not change with the scroll position. `measure_tool_entry` counts the argument lines (not `raw_output` lines) while the call awaits approval, so the card does not jump when `[Raw]` toggles. |
-| Toggle stability | Toggling `[Raw]` keeps the footer at the same screen position when the content height is equal, and keeps the card top anchored when it differs (transcript scroll anchor on the card top). Focus stays on the card. |
-| `[Raw]` on state | `bubble` fill, `accent-ink` text (6.77 Light, 7.43 Dark), 1 px `accent` outline. Off: ghost with `ink-3` text. Exposes pressed state to assistive tech. |
-| Keys | `r` toggles Raw (unchanged, host owned). With the card focused, `Tab` moves Raw, Copy, Allow once, Deny in that order. `Enter` on Deny denies. `Enter` on Allow once approves only after the card has been focused for 500 ms, so a key held while the card scrolls into focus cannot approve. Events with `key.repeat` set are ignored for both `Enter` and `Mod+Enter`. `Mod+Enter` with the card focused also approves after the same 500 ms. |
-| Same rule for Unknown | The Unknown footer ("This call may have run before the restart.", `Mark as done`, `Run again`) follows the same footer contract and also stays visible with `[Raw]` on. |
-
-### 9.5 Tree navigation, revert and fork
-
-Vocabulary used in the interface: **branch** (a named head), **head** (where the next message attaches), **checkout** (make a branch active), **fork** (new branch at a node), **move head** (revert the active branch to an earlier node). None of these create nodes or start runs.
-
-#### Tree view (`sidebar.right`)
-
-```text
-+-- Tree ------------------------------------- [Fork] [...] --+
-|  Branch  fix-timeout  v                                     |
-|                                                             |
-|  *  You  Add a retry with backoff to fetch()                |
-|  |  *  read  src/net.rs                                     |
-|  |  *  Tool calls 3                                         |
-|  |  *  read tests/net.rs          (v)                       |
-|  <>  bash cargo test -p net      (v)    shared              |
-|  |\                                                         |
-|  | o  edit src/net.rs            (~)    main                |
-|  | o  You  Now add jitter                main   2 ahead     |
-|  |                                                          |
-|  *  You  Skip the edit, add a timeout first                  |
-|  *  It adds a 5 s timeout...           HEAD  fix-timeout    |
-|                                                             |
-|  o  tip  You  Try reqwest instead      (unnamed)  [Name]    |
-+-------------------------------------------------------------+
-```
-
-| Glyph | Meaning | Token |
-|---|---|---|
-| `*` filled dot, solid rail | Node on the active path | `accent` |
-| `o` hollow dot, thin rail | Node on another branch | `ink-3` |
-| `<>` diamond | Shared ancestor where branches diverge | `ink-3` |
-| `HEAD` pill | Head of the active branch | `accent` outline pill |
-| branch label | Branch whose head is in that subtree, with "N ahead" | `ink-3` |
-| `tip (unnamed)` | Leaf no branch points to (left behind by a head move) | `ink-3`, `[Name]` turns it into a branch |
-
-Rows are 24 px, `sm`, indented 12 px per fork level. Turns collapse to one row per user message by default. `Right` expands a turn to its nodes. Long runs of one branch fold to "8 more" rows. Selection uses `bubble` with `accent-ink`.
-
-#### Actions and their exact effect
-
-| Action | Trigger | Effect | Feedback |
-|---|---|---|---|
-| Checkout branch | Branch menu, `Enter` on a branch label, inline fork pointer | `session.active_branch` changes. 0 nodes, 0 runs. | Transcript swaps in one frame. Toast: "On fix-timeout. Nothing was rerun." |
-| Fork here | `f` on a node, `Fork` button | New `branch` row with `head` at the node, made active. 0 nodes, 0 runs. | Inline rename field on the new branch, default name `branch-N`. Composer label: "Continue from: <node summary>". |
-| Move head | `Enter` on a node of the active branch, confirm with `Enter` | Active branch head moves to the node with a CAS on `expected_head`. 0 nodes, 0 runs. The old tip stays visible as an unnamed tip. | Toast: "Head moved. The previous tip is kept in the tree. Mod+Z to undo." |
-| Undo head move | `Mod+Z` within the session while the tree or transcript has focus | Restores the previous head with the same CAS | Toast: "Head restored." |
-| Edit a user message | `e` on a user node, or `Up` in an empty composer | Composer opens with the message text. Sending creates a sibling node under the same parent on a new branch. | Inline fork pointer appears on the message: `< 2 / 2 >` |
-| Name a tip | `[Name]` | New branch row pointing at the tip | Rename field |
-
-Head conflicts: if the CAS fails because another client moved the branch, the tree reloads and a toast reads "This branch moved elsewhere. The tree is up to date." Nothing is retried on the user's behalf.
-
-#### Inline fork pointer (transcript)
-
-```text
-You                                         < 2 / 3 >  fix-timeout
-```
-
-Shown on a user message whose parent has more than one user child. `<` and `>` (or `[` and `]` with the message focused) check out the branch whose head descends from the previous or next sibling. If several branches descend from that sibling, a menu lists them with their heads. If none does, the pointer checks out an unnamed tip and offers `[Name]`. Each step is O(1): it changes `active_branch` only. Arrow buttons are 20 px ghost buttons, counter in `ink-3` `xs`, branch name in `accent`.
-
-#### Head state machine
-
-```text
-          checkout / fork / move head (CAS)
-  IDLE ------------------------------------> SWITCHING
-   ^                                           |   |
-   |            ok: new head rendered          |   | stale: expected_head mismatch
-   +-------------------------------------------+   v
-   ^                                          CONFLICT -- reload tree --> IDLE
-   |
-   |   send message                     run ends (done, stopped, failed)
-  IDLE --------------> RUNNING(branch) -------------------------------> IDLE
-                          |
-                          | checkout another branch: allowed, run continues on its own branch
-                          v
-                       IDLE(other branch) with the running capsule "main running" in the left host island
-```
-
-A run belongs to the branch it started on. Its late output is fenced by `run.epoch` and only ever lands on that branch.
-
-#### Parallel tools: branching between results
-
-Scenario: the model called `A`, `B` and `C` in parallel. `A` and `B` returned. The user forks at `result(B)`.
-
-```text
-+-- Tool calls  3 parallel  2 settled before this branch -----------------------+
-|  (v) read  tests/net.rs                                     shared with main  |
-|  (v) bash  cargo test -p net                                shared with main  |
-|  ( ) edit  src/net.rs                          Not run on this branch         |
-|        Result ready on main, done in 2.1 s.  [Adopt result]  [Run here]       |
-|        If you send a message now, this call is recorded as Skipped.           |
-+-------------------------------------------------------------------------------+
-```
-
-| C on the original branch | Row on the new branch | Actions |
-|---|---|---|
-| Done (`exec.state = done`) | "Result ready on main" | `Adopt result` (`a`): appends a `tool_result` from the stored receipt. 0 reruns. Capsule Done plus badge "Adopted from main". `Run here` (`R`): runs C on this branch after the normal approval gates. |
-| Still running | "Running on main" with a spinner in `accent` | `Run here`. When C finishes on main, the row changes to "Result ready on main" with one 600 ms highlight, and `Adopt result` appears. Nothing is adopted automatically. |
-| Failed, denied | "Failed on main" or "Denied on main" in the matching color | `Run here` only. A failed receipt is never adopted. |
-| Not started | "Not run" | `Run here` |
-
-If the user sends a message while C is unsettled on this branch, the projection records `tool_result(C, is_error = true, "[Skipped: user branched before execution]")`. The row becomes:
-
-```text
-|  (-) edit  src/net.rs     Skipped   user branched before execution            |
-```
-
-Late receipt after skip: if C completes on main afterwards, the skipped row gains a second line in `ink-3`: "A result arrived on main after this branch skipped it. [View on main]". The skipped record never changes and the late result never enters this branch.
-
-Shared rows carry the "shared with main" tag in `ink-3` and the `ink-3` diamond in the tree, so the user sees which results both branches reuse.
-
-#### Shortcuts
-
-| Key | Context | Action |
-|---|---|---|
-| `Mod+Shift+T` | Global | Focus the tree (opens the drawer on narrow screens) |
-| `/tree` | Composer | Same as `Mod+Shift+T` |
-| `Up`, `Down` | Tree | Move along visible rows |
-| `Left`, `Right` | Tree | Collapse or expand a turn |
-| `[`, `]` | Tree or user message | Previous or next sibling branch at the nearest fork |
-| `Enter` | Tree, branch label | Checkout |
-| `Enter`, then `Enter` | Tree, node on the active path | Move head (second `Enter` confirms, `Esc` cancels) |
-| `f` | Tree or transcript node | Fork here |
-| `n` | Tree branch or tip | Rename or name |
-| `a`, `R`, `s` | Unsettled parallel row | Adopt result, run here, mark skipped |
-| `Mod+Z` | Tree or transcript | Undo the last head move |
-| `Esc` | Tree | Return focus to the composer |
-
-Branch inspection and comparison in the Tree rail and split compare pane are strictly non-destructive: switching the tree filter (`Turns`, `Forks`, `All`), checking out a branch, or opening a side-by-side comparison never starts a run or moves the active branch head. The split compare header displays the compared branch with a vector chevron selector, ahead/behind counts, and an explicit `Exit compare` control that restores the previous stage layout. Moving the active head on the current branch requires two-step confirmation on an active-path node other than the current head, paired with an inline confirmation prompt and `Mod+Z` undo. When a file rollback preflight reports active runs blocking the workspace, the rollback dialog opens in read-only review mode so the blocking runs remain visible without allowing apply. Built-in `write` receipts render server-provided file diff metadata verbatim and mark missing pre-edit content on legacy records as unavailable rather than synthesizing a newly created file.
-
-Editing a previous user message, either via the `Fork and edit` control on the user message row or by pressing `ArrowUp` with an empty composer draft while the active branch is idle, opens the same edit-fork state in the composer. When the edited message has a parent node, the composer header indicates the parent fork point with a `Cancel` action and the primary button becomes `Fork and send`: submitting forks from that parent node first and sends a single `Prompt` on the newly created sibling branch once loaded. When editing the first message of a session (which has no parent node), the primary button becomes `New session with this draft`, opening a fresh session pre-populated with the edited draft while leaving the original session intact. If forking, session creation, or submission fails, the draft is preserved and the pending edit is never replayed onto another branch.
-
-### 9.6 Composer (`Host(Composer)`) and `composer.dock`
-
-The composer is a native DOM `<textarea>` that GPUI positions and sizes every frame. GPUI draws the frame, the attachment row and the footer around it.
-
-```text
-+-- composer island --------------------------------------------------------------+
-| composer.dock (0 px when empty, each row 32 px, at most 3)                         |
-| [plan-verify]  Step 2 of 3: Verify    [Open]                                       |
-| [thumb 64] [thumb 64 uploading 40%] [thumb 64 failed (!) Retry]                    |
-|                                                                                    |
-| Ask, or type / for commands                                                        |
-|                                                                                    |
-+------------------------------------------------------------------------------------+
-| [b] fix-timeout  from "Skip the edit, add a timeout first"   model v   [Send  Enter]|
-+------------------------------------------------------------------------------------+
-```
+The queue tray holds two kinds of rows for the active session and branch: steers sent to the running turn that the kernel has not picked up yet, and follow-ups that wait for the run to end.
 
 | Part | Spec |
 |---|---|
-| Frame | Regular glass island, `radius-overlay`, at most 752 px wide, 16 px from the stage bottom (10 px below 640 px). Focus: 1 px `accent` edge plus 3 px `accent` at 25 percent alpha outside it. |
-| Textarea | Transparent, `base` text, padding 3u, min 3 lines (60 px), grows to 40 percent of the stage height, then scrolls. Placeholder `ink-3`. |
-| Attachment row | Shows when attachments exist. 64 px thumbnails, `radius-block`, 1 px `sep`, remove button on hover. Uploading: `accent` progress ring. Failed: `err` icon with `Retry`. Non image files: 64 px file tile with extension and size. |
-| Footer | 32 px. Left: head chip (branch and "from <node summary>" when the head is not the latest node of the branch). Middle: model menu. Right: Send button (`accent` tone). While a run is active on this branch the button becomes Stop (`danger` tone) with the hint `Esc`. |
-| `composer.dock` | List slot inside the top of the composer island, 10 px below its top edge and inset by half the corner radius. Each contribution is one 32 px row with inline bar layout, at most 3. Zero height when empty. Safe mode hides it. |
+| Rows | 26 px, inset 9 px from the deck edges, radius 6, 6 px above the first row. A 16 px icon on the left: a clock in `fg3` for a queued follow-up, a check in `fg3` with the text in `fg2` for a sent steer, a pause icon in `amber` for a held queue. The first line of the message in `Ui` 13, cut at the end. A message with images adds a 12 px image icon and the count. |
+| Fold | At most 3 rows, 2 on narrow screens. A longer queue shows one row fewer and a 22 px `+N` row with a down chevron that unfolds it to 6 rows, 4 on narrow screens, which scroll inside the tray. An unfolded queue ends in a 22 px row that folds it again. The row open for editing always stays in view. |
+| Actions | Pointing at a queued row, or a click or tap on it, shows three 22 px keys at its right: steer now (an up arrow, which sends now when the queue is held or no run works), edit and delete, each named by its tooltip. Their width stays reserved, so the text never moves. A sent steer has no keys. |
+| Edit | The row takes the `sel` fill and its text and images move into the composer. `↵` puts the edit back in its place, `Esc` drops it. While it is open the control row hints `↵ save` and `esc cancel`, and with no run the primary button reads `Save`. The row open for editing is skipped when the run ends. |
+| Delete | Removes the row and shows `Removed` with `Undo` for 6 s. `Undo` puts the row back at its index. |
+| Motion | A new row rises 8 px and fades in over `M_ENTER` while the text area clears in the same frame. A row the run picked up or sent fades out over 240 ms, a deleted row over `M_EXIT`, then the tray closes the gap. Leaving rows take no clicks. |
 
 Input rules:
 
-- `Enter` sends. `Shift+Enter` inserts a newline. During IME composition (`isComposing` or key code 229) `Enter` confirms the candidate and never sends.
-- `Esc` stops the run on the active branch (reserved, plugins cannot bind it). With no run, `Esc` clears a pending slash menu, then blurs.
-- `Up` in an empty composer edits the last user message on this branch (section 9.5).
-- `/` at the start opens the command menu. The menu uses `card-raised`, a 1 px `sep`, `radius-card` and 4 px inner padding. It sits one spacing unit above the Composer and is as wide as the Composer up to 420 px. It shows up to eight 28 px rows and scrolls when more match. Selection uses `bubble` with a radius concentric to the menu. Command names use `ink`. Descriptions align to the same baseline and clip at the right edge. The menu stays below Ring 0 and security dialogs.
-- Built-in commands come first in their existing order. Project commands from the active registration match the prefix without regard to ASCII case, ordered by name and then plugin ID. A built-in name keeps its row. When two plugins use the same name, the first plugin ID supplies the row.
-- Arrow keys move through the matches and keep the selected row visible. `Tab` completes the command name. `Enter` or click on a project command expands its prompt into the focused Composer. Send also expands an exact command name. The text after the command name is available in the template as `$doc.args`. Without a template, selection completes the name. Draft attachments stay attached. The user reviews the expanded text and presses Enter or Send again to submit it through the regular Composer. Expanded text is not interpreted as a second command.
-- A declared shortcut targets a command in the same plugin and opens it in the empty Composer. Ring 0 keys, host shortcuts, text editing and IME composition keep priority. Safe mode, a security dialog, disabling a plugin and changing to an address without its active registration remove access to the affected project commands and shortcuts.
-- Paste or drop of an image creates an upload lease, shows the thumbnail at once and uploads in the background. Send waits for pending uploads and shows "Uploading 1 file" on the button.
-- Drag over the stage shows a drop target: dashed 2 px `accent` border and "Drop to attach" in `ink` on `bubble`.
-- The draft survives branch switches, layout changes and slot reloads. It is stored per session and branch.
-- A turn paused for input shows “Paused. Add a message to resume.” in the Composer and replaces Send with Resume. Resume submits the draft and attachments to the parked turn through its resume key. Stop and `Esc` cancel that turn. A turn waiting on tool approval keeps the existing approval controls and does not offer Resume.
-- A pending approval from a child task appears in a host card above the Composer, in the same column. The card identifies the child task and tool, shows the frozen arguments, and uses the existing Raw, Copy frozen arguments, Allow once and Deny controls. It shows the first pending child approval and advances to the next when settled. The card stays out of the branch path and returns after reconnect while its approval remains pending. Cancellation or settlement removes the card.
+- `↵` hands the draft to the model now: it sends when no run works and steers the running turn otherwise. `⌥↵` while a run works puts the draft in the queue. `⇧↵` inserts a newline. During IME composition (`isComposing` or key code 229) `↵` confirms the candidate and never sends.
+- `↑` in an empty composer edits the last queued item, or with no queue the last prompt on this branch.
+- `Esc` leaves one layer at a time: the slash menu, then an edit of a queued item or a prompt, then the run, which it stops. With nothing left it blurs the composer, and a second `Esc` within 400 ms rewinds (section 9.5).
+- Queued follow-ups go strictly one at a time after the run ends with `Done` while connected. A cancelled or failed run, or a failed queued send, holds the queue and turns its first key into send now. Offline and snapshot reloads never guess that a run succeeded.
+- `/` at the start opens the command menu above the deck: up to 16 rows of 28 px, built-in commands first, then project commands from the active registration by name and plugin ID. Arrow keys move, `Tab` completes the name and `↵` runs a built-in command or expands a project command into the composer. The built-in commands are `/tree`, `/fork`, `/safe`, `/recovery`, `/clear`, `/new`, `/model`, `/rewind` and `/handoff`.
+- Paste or drop of an image creates an upload lease and shows its thumbnail in the tray at once. Send waits for pending uploads.
+- The draft and the queue live per session and branch and survive branch switches and layout changes.
 
-States:
+One submit path handles every message from the composer. The run and wait state of the branch pick the command: an idle branch starts a prompt with a fresh `turn_key`, a running branch or one parked on an approval steers with the run's known `turn_key`, and a branch parked for user input replies by steering with its `resume_turn_key`. When a running turn has no known `turn_key`, or a parent run waits on a subtask, the composer does not steer. Submitting never resolves a pending approval.
 
-| State | Spec |
-|---|---|
-| Idle | Placeholder, Send disabled until text or an attachment exists |
-| Run active | Stop button, footer shows "Running 14 s". Typing is allowed. Sending queues the message after the run with a "Queued" chip that can be removed. |
-| Offline | Send disabled, footer note "Offline. Your draft is kept." in `warn` |
-| Approval open | Composer stays visible under the overlay and does not take focus |
-| Head not at branch tip | Head chip in `accent`: "Continue from <node>". Sending appends there. |
-
-One submit path handles every message from the Composer. The active run and wait state of the branch pick the command before anything leaves the client: an idle branch starts a prompt with a fresh non-empty `turn_key`, a running branch or one parked on an approval steers with the run's known `turn_key`, and a branch parked for user input replies by steering with its `resume_turn_key`. When a running turn has no known `turn_key`, or when a parent run is parked on a `join` wait for a subtask, the Composer does not offer Steer. A `join` wait shows `Inspect` (which checks out the subtask branch) beside `Stop`. Submitting from the Composer never resolves a pending approval.
-
-The control footer holds the `+` attachment picker and the model selector on the left and the active seat buttons on the right, with a neutral-ink `Stop` button always rightmost while a run is active (`Esc` triggers the same cancel command outside IME composition). When the measured widths of the left controls and the seat buttons do not fit on one row, the footer wraps into two rows so labels and buttons never collide at larger font scales or narrow widths. The head indicator moves to the top strip of the island and appears only when the branch head is behind the tip. Offline state appears in the same top strip.
-
-Above the attachment row and textarea, the Composer island separates two lists per `(session, branch)`: read-only `Sent` rows for steers already submitted to the active run, and editable in-page `Queued` rows for follow-up prompts that stay in browser memory. While a branch is actively running with a known `turn_key`, the seat offers `Queue` (`Alt+Enter`) alongside `Steer` and `Stop`, and each queued row offers `Steer now`, edit, and delete. Queued messages dispatch strictly one at a time after the active run finishes with `Done` while connected. If a run is cancelled or fails, or a queued submission fails, the queue pauses (`Queued, paused`) and switches its row action to `Send now` without auto-sending. Offline and snapshot reloads never guess that an active turn succeeded.
-
-Tool approvals appear in a thick-glass decision card stacked directly above the composer island and below toasts, clamped below the host island safe area so neither overlays nor notifications collide. Each approval card renders the server-reported approval source (branch, principal, and run identifier), a queue counter when multiple approvals are pending, frozen arguments inside a concentric well, and consistent action placement with `Deny` on the left and `Allow once` on the right. While an approval is pending on an active steerable run and the draft is non-empty, the composer exposes an explicit `Deny and steer` button alongside `Steer` and `Stop`, wrapping cleanly on narrow viewports so `Stop` remains pinned in the bottom-right corner. Ordinary `Enter`, IME composition, key repeat, and `Shift+Enter` never resolve an approval. `Deny and steer` binds to the active session, branch, run, turn key, and approval fingerprint with a 500 ms re-arming delay on appearance or rebinding, submits `ResolveApproval(Deny)` first, and sends `Steer` only after denial succeeds on the same run, preserving the draft and reporting an error if either step fails without retargeting another approval or starting a new run.
-
-The composer footer surfaces the active branch's model catalog and reasoning effort selection alongside live token usage. Selecting a model or reasoning effort opens a thick-glass popover anchored above the composer and issues a `SelectModel` command to the kernel. Switches are blocked with a warning toast while a run is active, and changing models clears any cached context-window denominator until the server reports the new model's metadata. The usage chip displays a breakdown popover (used tokens, window capacity when known, input, output, and cache read/write counts) synced from branch snapshots and `UsageUpdated` events, omitting percentage and denominator values whenever the model window size is unknown. Built-in slash commands (`/new`, `/model`, `/rollback`), the command palette (`Mod+K`), session switcher (`Mod+P`), new session (`Mod+N`), and the keyboard shortcuts sheet (`Mod+/`) share the same host action and composer routing path.
-
-Context fullness reads `PathSnapshot.context.used` ahead of historical branch usage so a post-handoff reset is never masked by earlier turn totals. When the active model's window size is known, the composer footer and context popover render a single-tick meter marking only the resolved effective handoff line (defaulting to 60%). When the window size is unknown, the meter omits bars, percentages, and denominators rather than drawing a placeholder limit. The thick-glass context popover surfaces threshold controls (`SetConfig` under the `context` key, queued for the next safe step when a run is active), non-blocking notices when a saved limits file is ignored, and a manual handoff trigger (`/handoff` / `Compact`) available while idle. Failed handoff requests report an error toast while leaving the branch's existing context and timeline nodes untouched. Committed compaction nodes appear as expandable handoff checkpoint cards with pre-handoff input token counts and coverage boundaries, read-only `history` tool calls group into compact expandable work rows, and fork-and-edit banners warn when the target prefix already exceeds the hard context line.
-
-The web client probes prompt cache reuse on demand when the user opens the Context popover. The client posts the branch head query to the context probe endpoint, fences the response against the active session, branch, head node, branch revision, selected model, and authentication stream fence, and discards any stale reply if the branch or model moved while the request was in flight. When the backend returns an estimated reusable token count, the Context popover shows a single concise `Cache reuse` row with token counts and percentage. When cache status is unknown or disabled, the row is omitted altogether and no duration or seconds estimate is displayed.
+The model menu lists the models of the endpoint with the efforts of the selected one and sends `SelectModel`. The permission menu switches between `Ask` and `Full access` and shows the sandbox. The context ruler opens a 262 px popover with the used share, the hand off presets that send `SetConfig` under the `context` key and the `KV` row. A window size the model does not report hides the bar and the presets.
 
 ### 9.7 Read-only member view (`MemberView`)
 
-Inspecting a team member session opens the read-only `MemberView`, reusing the standard transcript and branch tree panes beneath a compact member header strip (back-to-team button, member name, optional Lead badge, status pill, a short linear context bar with the single effective-line tick, and a `Read-only` badge). In `MemberView`, the composer dock and DOM text input are omitted, bubble `Fork and edit` actions, tree `Fork` and `MoveHead` controls, approval prompts, and stop actions are hidden, and keyboard shortcuts or hit actions that would mutate the member session or trigger writes emit no commands.
+Inspecting a team member session opens the read-only `MemberView`, reusing the work stream beneath a compact member header strip (back-to-team button, member name, optional Lead badge, status pill, a short linear context bar with the single effective-line tick, and a `Read-only` badge). In `MemberView`, the Command Deck and its DOM text input are omitted, prompt edit, fork and rewind actions, approval prompts, and stop actions are hidden, and keyboard shortcuts or hit actions that would mutate the member session or trigger writes emit no commands.
 
 ### 9.8 Team main view and sidebar (`TeamView`)
 
@@ -1062,6 +656,12 @@ Opening a team loads the read-only `TeamSnapshot` (`GET /v1/teams/{id}`) and sub
 The web client provides team creation and live control actions alongside the team feed. From the host menu, users can open the Create team dialog to choose a permission preset (`Read-only`, `Workspace write`, or `Full`), inspect read-only host budget limits, and review an explicit warning before requesting full host and network access. In the team main view, the right sidebar tab is titled `Team`, the header provides an independent external inbox toggle and a group `Stop all` control, each active member row offers an individual `Stop` control targeting only running or parked local runs, and the bottom composer posts or replies directly to the team without session queueing or steering controls.
 
 The team web interface supports cross-team multi-lead messaging and branching from a member's read-only history into an independent fine-grained session. Above the team composer, users can toggle local recipients (`Lead`, `Everyone`) alongside external team leads in the same harness, while each post displays separate per-target delivery receipts (such as `delivered`, `picked_up`, or `refused` with its reason) without exposing any remote stop action. Member handoff entries stay strictly in the sidebar activity feed and never appear in the team main stream. Inside the read-only member detail view, users can trigger a confirmation dialog to copy committed history up to the selected node into a new fine-grained session whose permission mode resets to `Ask`, leaving the source member running untouched on both success and failure.
+
+### 9.9 Copy, export and away notices
+
+`Copy as Markdown` and `Export Markdown` sit in the Rail row menu between `Rename` and `Archive`, and in `Mod+K` for the open session. Both write the conversation of the branch as Markdown: the title as a heading, then each turn with its prompt as a quote and its reply text. Copy puts it on the clipboard. Export saves a `.md` file named after the title with no dialog. A session that is not open is read from its `main` branch snapshot first.
+
+The host menu has a `Notify when away` switch, off by default. Turning it on asks the browser for permission the first time, and a refusal turns it off again. While it is on and the page is hidden, the same events that mark the tab also show a system notification with the marked title. The choice is kept in the browser.
 
 ## 10. Core OS sandbox denial, elevation modal and runner failure
 
@@ -1233,7 +833,9 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 | Key | Action | Reserved |
 |---|---|---|
-| `Esc` | Stop the run on the active branch, close the top popover or choose the safe answer in a security dialog | Yes |
+| `Esc` | Close the top popover, drop an edit, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
+| `Esc` `Esc` | Rewind the last turn: within 400 ms, no run, empty draft, and not within 1000 ms of an `Esc` that stopped a run | No |
+| `↵`, `⌥↵` | In the composer: send, or steer a running turn. Queue the draft while a run works | No |
 | `Mod+Alt+S` | Toggle Safe mode | Yes |
 | `Mod+Enter` | Approve in an armed security dialog or focused approval card, send in the composer, or apply in the layout gallery or preview strip | Yes in security dialogs |
 | `Mod+K` | Command palette | No |
@@ -1245,10 +847,10 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | ``Ctrl+` `` | Toggle `panel.bottom` | No |
 | `Mod+Up`, `Mod+Down` | Previous or next user turn | No |
 | `End` | Jump to latest | No |
-| `Mod+Z` | Undo the last head move (tree or transcript focus) | No |
+| `Mod+Z` | Undo the last rewind or head move | No |
 | `Mod+Alt+G` | Open the stage layout gallery | No |
 | `Mod+Alt+0` | Reset the stage layout to Default | Yes |
-| `z` | Roll back files to before the focused step | No |
+| `z` | Rewind to before the focused prompt, or roll back files to before the focused step | No |
 | `r` | Toggle Raw on the focused tool card | Yes, host owned |
 
 Plugin bindings that collide with a reserved key are dropped at load with a `keybinding_conflict` diagnostic naming both sources.
@@ -1609,7 +1211,8 @@ The kernel computes the plan. The client renders it and never classifies files i
 |---|---|
 | Roll back in the header of a successful built-in edit or write | The call's parent through the active head. |
 | Roll back files in a turn's file summary | The turn's user message through its last committed step. |
-| `z` with a tool card or a tree node focused | Same as above for that node. On a user node the anchor is its parent. |
+| `z` with a step focused | Same as above for that node. |
+| Rewind: the `↶` key of a prompt, `z` on a focused prompt, `/rewind`, `Esc` twice | The prompt's parent through the active head. The dialog opens only when the range changed files, with the `Conversation and files` and `Files only` switch (section 9.5). |
 | Tree node menu `[...]`: "Roll back files to before here" | Same. |
 | Toast after Move head (section 9.5) | When calls between the new head and the old tip changed files, the toast becomes "Head moved. 3 files changed after this point are still on disk. [Roll back files]". Anchor is the new head. Tip is the old tip. |
 | Command palette "Roll back files" | Uses the focused node, or asks for a node with the tree focused. |
@@ -1631,19 +1234,18 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
    |  Range        6 steps, "Add a retry with backoff" to HEAD                 |
    |  Restore      2 modified   1 added (delete)   1 deleted (recreate)        |
    |  Conflicts    none                                                        |
-   |  Not tracked  1 shell command: cargo fmt                                  |
    |                                                                           |
    |  [x] M  src/net.rs                          +12 -40   Restore before      |
    |  [x] M  src/lib.rs                           +1 -3    Restore before      |
    |  [x] A  src/retry.rs                        -58       Delete              |
    |  [x] D  tests/old_net.rs                    +31       Recreate            |
    |  > 2 already match                                                        |
+   |  (!) 1 file changed by commands is not restored.                          |
    |                                                                           |
    |  What happens                                                             |
    |  Writes 4 files. Saves each file it overwrites first.                     |
    |  The conversation stays. The 6 steps are marked Files rolled back.        |
    |  Every branch shares this folder and sees these files.                    |
-   |  The shell command above is not undone.                                   |
    |  The agent is told about this rollback in its next turn.                  |
    |                                                                           |
    |                              [ Cancel ]   [ Roll back 4 files  Mod+Enter ] |
@@ -1652,15 +1254,17 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
 
 | Part | Spec |
 |---|---|
-| Title | "Roll back files?" Queue counter as in section 13. |
+| Title | "Roll back files?", or "Rewind?" for a rewind that moves the conversation back. Queue counter as in section 13. |
+| Rewind | A rewind (section 9.5) uses a shorter form of this dialog: no lead, field grid or What happens. Under the title a 28 px switch `Conversation and files` (default) and `Files only`, radius 6, 1 px `sep`, the picked segment on `well` in `ink`, then one sentence that follows the switch, the file list and the warning about commands. |
 | Lead | `base` `ink`: "Restore N files to how they were before step K." K is the step index of the anchor child in the transcript. |
-| Field grid | Section 13 grid. `Range`: step count and the summary of the first and last node. `Restore`: counts by change, with the word for what restore does. `Conflicts`: "none", or "2 files changed outside these steps" in `warn` (4.98 Light, 7.84 Dark on `card-raised`). `Not tracked`: shell, plugin and MCP calls in the range, by tool and summary, up to 3 then "+N". Row absent when there are none. |
+| Field grid | Section 13 grid. `Range`: step count and the summary of the first and last node. `Restore`: counts by change, with the word for what restore does. `Conflicts`: "none", or "2 files changed outside these steps" in `warn` (4.98 Light, 7.84 Dark on `card-raised`). |
+| Not restored | When the range has calls the rollback cannot undo (shell, plugin and MCP calls), one line below the file list: a 14 px `warn` warning icon and "N files changed by commands are not restored." It is the only sentence about them. |
 | File list | Rows 28 px. Checkbox 16 px (outline rule of section 10.3: `ink-3` on Light at 5.31, `ink` at 60 percent on Dark at 5.80). Change letter `M`, `A` or `D` in mono `xs` weight 600 `ink-3` in a 16 px column. Path mono `sm` `ink`, middle truncated. Diff stat mono `xs`: added count in `diff-add-ink` (6.42 Light, 7.05 Dark), removed count in `diff-del-ink` (6.04 Light, 6.05 Dark), both on `card-raised`. Action word right aligned `sm` `ink-3`: "Restore before", "Delete", "Recreate", or "Keep current" when unchecked. Click on a row opens its diff inline below the row (unified `diff` primitive, current to before, max 240 px with scroll). |
 | Locked rows | `no_saved_copy`: checkbox disabled and unchecked, action word "No saved copy" with an info icon, tooltip "This file was not captured, so it cannot be restored." |
 | Folded rows | `already_restored` rows fold to "> N already match", `sm` `ink-3`. They need no write. |
 | Many files | Above 200 rows the list virtualizes. The body scrolls, the title and footer stay fixed (section 13). |
 | What happens | Section label `sm` weight 500 `ink`. Lines `sm` `ink`, built from the plan. Fixed sentences only, chosen by condition (15.6). |
-| Buttons | Safe: "Cancel", `well` fill. Approving: "Roll back N files", `accent` fill, with "Mod+Enter" at 70 percent alpha. N follows the checked rows. With N = 0 the button is disabled and reads "Nothing to roll back". |
+| Buttons | Safe: "Cancel", `well` fill. Approving: "Roll back N files", or for a rewind "Rewind" or "Roll back files" after the switch, `accent` fill, with "Mod+Enter" at 70 percent alpha. N follows the checked rows. With N = 0 the button is disabled and reads "Nothing to roll back". |
 
 ### 15.4 Compare drawer (with conflicts)
 

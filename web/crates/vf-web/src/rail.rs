@@ -248,13 +248,12 @@ pub fn render_run_rail(
     }
 }
 
-/// The `Rename` and `Archive` menu of one session row, below the row or above it near the
-/// bottom of the rail.
+/// The menu of one session row, below the row or above it near the bottom of the rail.
 fn render_row_menu(scene: &mut SceneBuilder, pal: &Palette2026, uid: &str, row: Rect, bounds: Rect) {
     let ui_tm = TypeRole::Ui.metrics();
     let item_h = 30.0;
-    let w = 160.0_f32.min(bounds.w - 12.0);
-    let h = 8.0 + 2.0 * item_h;
+    let w = 184.0_f32.min(bounds.w - 12.0);
+    let h = 8.0 + 4.0 * item_h;
     let x = (row.right() - w).max(bounds.x + 6.0);
     let below = row.bottom() + 2.0;
     let y = if below + h <= bounds.bottom() { below } else { row.y - 2.0 - h };
@@ -271,6 +270,8 @@ fn render_row_menu(scene: &mut SceneBuilder, pal: &Palette2026, uid: &str, row: 
     });
     for (i, (icon, label, action)) in [
         (IconId::Pencil, "Rename", "sessions:rename"),
+        (IconId::Copy, "Copy as Markdown", "sessions:copy_md"),
+        (IconId::ArrowDown, "Export Markdown", "sessions:export_md"),
         (IconId::Box, "Archive", "sessions:archive"),
     ]
     .into_iter()

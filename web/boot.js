@@ -269,11 +269,70 @@ function scheduleRender(widthCorrection = false) {
     return;
   }
   scheduledWidthCorrection = widthCorrection;
-  window.requestAnimationFrame(() => {
+  const run = () => {
     const widthCorrection = scheduledWidthCorrection;
     scheduledWidthCorrection = null;
     renderFrame(widthCorrection);
-  });
+  };
+  // A hidden tab gets no animation frames, but its title and icon still follow the run.
+  if (document.hidden) {
+    window.setTimeout(run, 0);
+  } else {
+    window.requestAnimationFrame(run);
+  }
+}
+
+// The tab icon of a hidden page: the default icon with a 6 px dot in the lower right, amber while
+// the run waits for the reader and green once it ended. Without a mark the default icon returns.
+const awayIconLink = document.getElementById("vf-icon");
+const defaultIconHref = awayIconLink?.getAttribute("href") ?? "";
+let awayIconMark = null;
+let awayIconBase = null;
+function syncAwayIcon(mark) {
+  const next = mark === "waiting" || mark === "done" ? mark : null;
+  if (next === awayIconMark || !awayIconLink) return;
+  awayIconMark = next;
+  if (!next) {
+    awayIconLink.setAttribute("href", defaultIconHref);
+    return;
+  }
+  const draw = () => {
+    if (awayIconMark !== next) return;
+    const icon = document.createElement("canvas");
+    icon.width = 32;
+    icon.height = 32;
+    const g = icon.getContext("2d");
+    if (!g) return;
+    g.drawImage(awayIconBase, 0, 0, 32, 32);
+    g.fillStyle = next === "waiting" ? "#d99a1e" : "#2f9e5b";
+    g.beginPath();
+    g.arc(26, 26, 6, 0, Math.PI * 2);
+    g.fill();
+    awayIconLink.setAttribute("href", icon.toDataURL("image/png"));
+  };
+  if (awayIconBase?.complete) {
+    draw();
+  } else {
+    awayIconBase = new Image();
+    awayIconBase.addEventListener("load", draw, { once: true });
+    awayIconBase.src = defaultIconHref;
+  }
+}
+
+const NOTIFY_AWAY_KEY = "vf.notifyWhenAway";
+function readNotifyAway() {
+  try {
+    return window.localStorage.getItem(NOTIFY_AWAY_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+function writeNotifyAway(enabled) {
+  try {
+    window.localStorage.setItem(NOTIFY_AWAY_KEY, enabled ? "1" : "0");
+  } catch {
+    // A page without storage keeps the choice until it reloads.
+  }
 }
 
 function renderFrame(widthCorrection) {
@@ -301,6 +360,7 @@ function renderFrame(widthCorrection) {
     return;
   }
   document.title = frame.title || "VF Harness";
+  syncAwayIcon(frame.away);
   securityDialogOpen = Boolean(frame.security_dialog_open);
   if (liveRegion && typeof frame.live_announcement === "string" && frame.live_announcement.length > 0) {
     liveRegion.textContent = "";
@@ -1622,6 +1682,55 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         await navigator.clipboard.writeText(intent.text).catch(() => {});
       }
       break;
+    case "download_text": {
+      const url = URL.createObjectURL(new Blob([intent.text], { type: "text/markdown;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = intent.file_name || "conversation.md";
+      link.rel = "noopener";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      break;
+    }
+    case "fetch_export_snapshot": {
+      const res = await getText(branchPath(intent.session_uid, intent.branch_id));
+      if (res.ok) {
+        await dispatchAndExecute({
+          type: "export_snapshot_loaded",
+          snapshot: res.text,
+          title: intent.title,
+          copy: intent.copy,
+          file_name: intent.file_name,
+        });
+      } else if (res.status === 401) {
+        requireSignIn(intentGeneration);
+      }
+      break;
+    }
+    case "set_notify_away": {
+      let enabled = Boolean(intent.enabled);
+      if (enabled && typeof Notification !== "undefined" && Notification.permission !== "granted") {
+        const answer = await Notification.requestPermission().catch(() => "denied");
+        enabled = answer === "granted";
+      }
+      if (enabled && typeof Notification === "undefined") enabled = false;
+      writeNotifyAway(enabled);
+      if (enabled !== Boolean(intent.enabled)) {
+        await dispatchAndExecute({ type: "notify_away", enabled });
+      }
+      break;
+    }
+    case "notify_away":
+      if (document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
+        try {
+          new Notification(intent.title);
+        } catch (err) {
+          console.warn("notification failed", err);
+        }
+      }
+      break;
     case "submit":
       await sendCommand(intent.command);
       break;
@@ -2626,6 +2735,9 @@ function copyCanvasSelection() {
 
 function wireDomListeners() {
   window.addEventListener("resize", () => scheduleRender());
+  document.addEventListener("visibilitychange", () => {
+    dispatchAndExecute({ type: "visibility", hidden: document.hidden });
+  });
   reducedTransparencyQuery.addEventListener("change", () => scheduleRender());
   window.addEventListener("pagehide", leavePage);
   window.addEventListener("pageshow", (event) => {
@@ -2891,6 +3003,8 @@ async function boot() {
       bootRing0.style.display = "none";
     }
     wireDomListeners();
+    if (document.hidden) dispatchAndExecute({ type: "visibility", hidden: true });
+    if (readNotifyAway()) dispatchAndExecute({ type: "notify_away", enabled: true });
 
     const demoParam = params.get("demo");
     const themeParam = params.get("theme");

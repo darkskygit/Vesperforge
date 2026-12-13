@@ -563,6 +563,8 @@ async function main() {
       await click("sessions:menu", failSession.session);
       check(Boolean(await hit("sessions:rename", failSession.session)) && Boolean(await hit("sessions:archive", failSession.session)),
         "row menu offers Rename and Archive");
+      check(Boolean(await hit("sessions:copy_md", failSession.session)) && Boolean(await hit("sessions:export_md", failSession.session)),
+        "row menu offers Copy as Markdown and Export Markdown");
       await shot("row-menu");
       await move(5, 5);
       await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: 900, y: 500 });
@@ -700,6 +702,10 @@ async function main() {
     log(`  order ${JSON.stringify(order)}`);
     check(order.every(([, y]) => Number.isFinite(y)) && order.every(([, y], i) => i === 0 || order[i - 1][1] < y),
       "opened: summary < thought1 < text1 < bash < thought2 < read < final text");
+    // Each tool row shows how long the tool ran, from the result the kernel recorded.
+    const lsY = yOf(b => b.text === "ls");
+    const durations = boxes.filter(b => /^\d+(\.\d)?s$/.test(b.text) && Math.abs(b.y - lsY) < 6);
+    check(durations.length === 1, `the bash row shows its run time (${JSON.stringify(durations.map(b => b.text))})`);
     check(thoughts.length === 2 && thoughts.every(t => /^Thought( \d+(\.\d)?s)?$/.test(t.text)) && thoughts[0].text !== "Thought",
       `thought rows show measured time only: ${JSON.stringify(thoughts.map(t => t.text))}`);
     const bashNode = toolSnap.nodes.find(n => n.kind === "tool_call" && n.meta?.tool === "bash");
@@ -714,6 +720,13 @@ async function main() {
     await click("turn:toggle_work");
     await delay(200);
     check(!(await hasText("TEXT_ONE")) && (await hasText("steps")), "a second click folds the steps again");
+    // The fold motion ends: a folded stream at rest paints no more frames.
+    await move(5, 5);
+    await delay(400);
+    const foldIdle = await evaluate("vfObserved.renders");
+    await delay(1000);
+    const foldRenders = (await evaluate("vfObserved.renders")) - foldIdle;
+    check(foldRenders <= 2, `after folding, the stream renders ${foldRenders} frames in 1 s`);
     check(!(await hits()).some(h => (h.action === "topbar:changes" || h.action === "diff:revert_file") && h.payload === "fixture.txt"),
       "the read call has no Diff chip");
     check(!boxes.some(b => b.text.includes("**") || b.text.includes("|---") || /^#+ /.test(b.text) || b.text.trim() === "|"),
@@ -777,6 +790,33 @@ async function main() {
     await delay(300);
     check(!(await hit("turn:toggle_work")) && (await texts()).includes("read"), "a single step shows as its own row");
     await shot("single-step");
+    // Rewind without file changes: no dialog, the head moves back and the prompt returns. A first
+    // turn has no parent to move to, so the check rewinds a second one.
+    await sendPrompt("ONE 再看一次");
+    await waitIdle(oneSession, "second single step turn done");
+    await open(oneSession);
+    await until("second reply", async () => (await texts()).filter(t => t.includes("ONE_DONE")).length >= 2, 8000).catch(() => null);
+    await delay(300);
+    const oneBefore = await api(`/v1/sessions/${oneSession.session}/branches/${oneSession.branch}`);
+    const onePrompt = oneBefore.nodes.filter(n => n.kind === "user").at(-1);
+    const oneCard = await hit("turn:hover", String(onePrompt.id));
+    await move(oneCard.rect.x + 20, oneCard.rect.y + 10);
+    await delay(200);
+    await click("turn:rewind", String(onePrompt.id));
+    const rewound = await until("rewound", async () => {
+      const snap = await api(`/v1/sessions/${oneSession.session}/branches/${oneSession.branch}`);
+      return snap.head !== oneBefore.head ? snap : null;
+    }, 5000).catch(() => null);
+    check(Boolean(rewound) && !(await hit("rollback:cancel")), "a rewind with no file changes opens no dialog and moves the head");
+    check((await evaluate('document.getElementById("vf-composer").value')) === onePrompt.body && (await hasText("Rewound")),
+      "the prompt returns to the composer and the toast offers Undo");
+    await shot("rewind-no-files");
+    await click("toast:action");
+    const undone = await until("rewind undone", async () => {
+      const snap = await api(`/v1/sessions/${oneSession.session}/branches/${oneSession.branch}`);
+      return snap.head === oneBefore.head ? snap : null;
+    }, 5000).catch(() => null);
+    check(Boolean(undone), "Undo puts the head back");
 
     // A live run is one row naming the running step, with the model's last remark below it.
     const slowSession = await api("/v1/sessions", { cwd: workspace });
@@ -788,10 +828,45 @@ async function main() {
     check(Boolean(liveSeen) && liveTexts.includes("steps") && liveTexts.some(t => t.includes("SLOW_NOTE")) && liveRow?.rect.h === 28,
       "a live run is one 28 px row with the running command, and the last remark stays below it");
     await shot("running");
+    // While the run works: typing shows `↵ steer` and `⌥↵ queue`, and `⌥↵` puts the draft in the tray.
+    await evaluate('document.getElementById("vf-composer").focus()');
+    await cdp.send("Input.insertText", { text: "QUEUED 跑完再说" });
+    await until("draft synced", () => evaluate(`document.getElementById("vf-composer").value === "QUEUED 跑完再说"`));
+    await delay(100);
+    const hintTexts = await texts();
+    check(hintTexts.includes("steer") && hintTexts.includes("queue") && !hintTexts.some(t => t === "⌥↵ steer"),
+      "a running deck with a draft shows ↵ steer and ⌥↵ queue");
+    const optionEnter = async () => {
+      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", modifiers: 1, windowsVirtualKeyCode: 13 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", modifiers: 1, windowsVirtualKeyCode: 13 });
+    };
+    await optionEnter();
+    const queuedRow = await until("queue row", async () => (await hits()).find(h => h.action === "queue:focus") ?? null, 3000).catch(() => null);
+    check(Boolean(queuedRow) && (await evaluate('document.getElementById("vf-composer").value')) === "" && (await hasText("QUEUED")),
+      "⌥↵ clears the draft into a queue row above the input");
+    for (const n of [2, 3]) {
+      await cdp.send("Input.insertText", { text: `QUEUED ${n} 跑完再说` });
+      await until("draft synced", () => evaluate(`document.getElementById("vf-composer").value === "QUEUED ${n} 跑完再说"`));
+      await optionEnter();
+    }
+    await delay(400);
+    const queueRows = (await hits()).filter(h => h.action === "queue:focus");
+    const tray = queueRows.reduce((top, h) => Math.min(top, h.rect.y), Infinity);
+    const tail = (await textBoxes()).filter(b => b.text.includes("SLOW_NOTE")).map(b => b.y).at(-1) ?? NaN;
+    check(queueRows.length === 3 && tail < tray, `three queued rows sit above the input and the stream tail stays above them (${tail} < ${tray})`);
+    await shot("running-queued");
+    const queuedSent = state.requests.length;
     await click("turn:toggle_work");
     await waitIdle(slowSession, "slow turn done");
     await until("slow reply", () => hasText("SLOW_DONE"), 5000).catch(() => null);
-    await delay(300);
+    const relayed = await until("queued follow-ups sent", async () => {
+      const snap = await api(`/v1/sessions/${slowSession.session}/branches/${slowSession.branch}`);
+      return !snap.run && snap.nodes.filter(n => n.kind === "user" && n.body.includes("QUEUED")).length === 3 ? snap : null;
+    }, 25_000).catch(() => null);
+    check(Boolean(relayed) && state.requests.length > queuedSent, "the queued follow-ups are sent one at a time when each run ends");
+    await waitIdle(slowSession, "queued turns done");
+    await delay(400);
+    check(!(await hits()).some(h => h.action === "queue:focus"), "the tray empties once the follow-up is sent");
     check((await texts()).some(t => /^Thought/.test(t)), "a row opened during the run stays open after it ends");
     await shot("running-opened-then-done");
 

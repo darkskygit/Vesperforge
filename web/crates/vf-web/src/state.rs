@@ -965,6 +965,29 @@ pub enum ClientIntent {
         hash: String,
         file_name: String,
     },
+    /// Saves `text` as a file named `file_name` without a dialog.
+    DownloadText {
+        file_name: String,
+        text: String,
+    },
+    /// Reads a branch of another session so its conversation can be copied or saved as Markdown.
+    /// The shell hands the snapshot back with `UiEvent::ExportSnapshotLoaded`.
+    FetchExportSnapshot {
+        session_uid: String,
+        branch_id: String,
+        title: String,
+        copy: bool,
+        file_name: String,
+    },
+    /// Turns `Notify when away` on or off. Turning it on asks the browser for permission the
+    /// first time.
+    SetNotifyAway {
+        enabled: bool,
+    },
+    /// Shows a system notification while the page is hidden.
+    NotifyAway {
+        title: String,
+    },
     SelectModel {
         session_uid: String,
         branch_id: String,
@@ -1465,7 +1488,11 @@ impl ClientIntent {
             | Self::RevokeSessionRule { .. }
             | Self::RestoreSessionRule { .. }
             | Self::FetchWorkspaceFiles { .. }
-            | Self::FetchWorkspaceSkills { .. } => return serde_json::to_value(self),
+            | Self::FetchWorkspaceSkills { .. }
+            | Self::DownloadText { .. }
+            | Self::FetchExportSnapshot { .. }
+            | Self::SetNotifyAway { .. }
+            | Self::NotifyAway { .. } => return serde_json::to_value(self),
         };
         let Some(session) = state.session.as_ref().filter(|session| {
             !session.uid.is_empty()
@@ -1498,7 +1525,6 @@ pub struct ClientState {
     pub session: Option<SessionMeta>,
     pub branches: BTreeMap<String, Branch>,
     pub nodes: BTreeMap<i64, Node>,
-    pub(crate) markdown_cache: crate::transcript::MarkdownCache,
     pub execs: BTreeMap<i64, ExecOverlay>,
     external_approval_call: Option<i64>,
     pub active_runs: BTreeMap<String, ActiveRunState>,
@@ -1535,6 +1561,8 @@ pub struct ClientState {
     pub member_view: Option<MemberDetailMeta>,
     pub theme_preference: ThemePreference,
     pub glass_preference: GlassPreference,
+    /// Show a system notification when a run needs the reader or ends while the page is hidden.
+    pub notify_when_away: bool,
     pub stream_fenced: bool,
     pub connection: ConnectionStatus,
     pub head_state: HeadState,
@@ -1610,7 +1638,6 @@ impl ClientState {
             session: None,
             branches: BTreeMap::new(),
             nodes: BTreeMap::new(),
-            markdown_cache: crate::transcript::MarkdownCache::default(),
             execs: BTreeMap::new(),
             external_approval_call: None,
             active_runs: BTreeMap::new(),
@@ -1644,6 +1671,7 @@ impl ClientState {
             member_view: None,
             theme_preference: ThemePreference::System,
             glass_preference: GlassPreference::Auto,
+            notify_when_away: false,
             stream_fenced: false,
             connection: ConnectionStatus::LoadingHistory,
             head_state: HeadState::Idle,

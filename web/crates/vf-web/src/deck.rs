@@ -38,6 +38,10 @@ pub struct DeckViewModel {
     pub workspace_git: bool,
     pub workspace_worktree: bool,
     pub border_pulse: f32,
+    /// A queued item is open in the composer: `↵` saves it back and `esc` drops the edit.
+    pub queue_editing: bool,
+    /// Height the text area grows by for a draft that wraps to more lines.
+    pub input_extra_h: f32,
 }
 
 /// Which deck control an open menu belongs to.
@@ -124,7 +128,7 @@ pub fn render_command_deck(
 
     let tray_h = tray_h.max(0.0);
     let pulse_h = if vm.pulse.height() > 0.0 {
-        (deck_rect.h - tray_h - crate::layout_row::DECK_BODY_H).max(0.0)
+        (deck_rect.h - tray_h - vm.input_extra_h - crate::layout_row::DECK_BODY_H).max(0.0)
     } else {
         0.0
     };
@@ -140,7 +144,7 @@ pub fn render_command_deck(
     let input_top = deck_rect.y + pulse_h + tray_h;
     let ctl_h = 40.0;
     let input_h = (deck_rect.h - pulse_h - tray_h - ctl_h).max(40.0);
-    let is_hero_launchpad = (deck_rect.h - tray_h) > 100.0 && vm.pulse.height() == 0.0;
+    let is_hero_launchpad = (deck_rect.h - tray_h - vm.input_extra_h) > 100.0 && vm.pulse.height() == 0.0;
     let input_y = if is_hero_launchpad { input_top + 12.0 } else { input_top + 14.5 };
     let input_rect = Rect::new(deck_rect.x + 15.0, input_y, deck_rect.w - 30.0, input_h - 14.0);
 
@@ -346,17 +350,29 @@ pub fn render_command_deck(
         }
         hit(scene, sr, if vm.is_team { "team:stop_all" } else { "composer:stop" }, "");
 
-        if !narrow {
-            let kbd_w = 24.0;
-            let steer_w = kbd_w + 6.0 + measurer.measure_width("steer", 12.0, false);
-            let st_x = sr.x - 10.0 - steer_w;
-            let kr = Rect::new(st_x, cy - 8.0, kbd_w, 16.0);
-            scene.stroke_rect(kr, pal.line, 1.0, 4.0, false);
-            scene.text(kr.x + 5.5, cy - 8.0, "⌥↵", pal.fg3, 10.5, 16.0, true, FontWeight::Regular, false, None);
-            scene.text(kr.right() + 6.0, cy - 9.0, "steer", pal.fg3, 12.0, 18.0, false, FontWeight::Regular, false, None);
+        // `↵` hands the draft to the run now, `⌥↵` holds it until the run ends. While a queued
+        // item is open, `↵` saves it back and `esc` drops the edit.
+        let hints: &[(&str, &str)] = if vm.queue_editing {
+            &[("esc", "cancel"), ("↵", "save")]
+        } else {
+            &[("⌥↵", "queue"), ("↵", "steer")]
+        };
+        if !narrow && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
+            let mut hx = sr.x - 10.0;
+            for &(keys, word) in hints {
+                let kbd_w = 8.0 + measurer.measure_width(keys, 10.5, true);
+                let word_w = measurer.measure_width(word, 12.0, false);
+                hx -= word_w;
+                scene.text(hx, cy - 9.0, word, pal.fg3, 12.0, 18.0, false, FontWeight::Regular, false, None);
+                hx -= 6.0 + kbd_w;
+                let kr = Rect::new(hx, cy - 8.0, kbd_w, 16.0);
+                scene.stroke_rect(kr, pal.line, 1.0, 4.0, false);
+                scene.text(kr.x + 4.0, cy - 8.0, keys, pal.fg3, 10.5, 16.0, true, FontWeight::Regular, false, None);
+                hx -= 12.0;
+            }
         }
     } else {
-        let send_lbl = "Send";
+        let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
         let sw = 12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
             + if narrow { 12.0 } else { 8.0 + 18.0 + 8.0 };
         let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
@@ -436,6 +452,8 @@ mod tests {
             workspace_git: false,
             workspace_worktree: false,
             border_pulse: 0.0,
+            queue_editing: false,
+            input_extra_h: 0.0,
         };
         let mut scene = SceneBuilder::new(1280.0, 800.0, 1.0);
         render_command_deck(
@@ -455,6 +473,95 @@ mod tests {
             panic!("vf-composer anchor missing");
         };
         anchor.rect
+    }
+
+    fn running_frame(input: &str) -> vf_gpui::scene::SceneFrame {
+        deck_frame(input, true, false)
+    }
+
+    fn deck_frame(input: &str, running: bool, queue_editing: bool) -> vf_gpui::scene::SceneFrame {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let stage = Rect::new(232.0, 40.0, 1048.0, 760.0);
+        let pulse = if running {
+            PulseState::Decoding {
+                tok_s: 40.0,
+                sparkline: vec![40.0; 8],
+                kv_percent: Some(90),
+                prefill_k: Some(2.0),
+                elapsed_s: 3.0,
+            }
+        } else {
+            PulseState::Idle
+        };
+        let deck_rect = bottom_deck_rect(stage, &pulse, false);
+        let vm = DeckViewModel {
+            pulse,
+            input_text: input.to_owned(),
+            placeholder: "Steer or queue".to_owned(),
+            running,
+            is_team: false,
+            recipient_label: None,
+            model_name: "Qwen3.8-27B".to_owned(),
+            model_effort: None,
+            model_residency: ModelResidency::Cold,
+            permission_label: "Ask".to_owned(),
+            external_enabled: false,
+            context_fraction: 0.2,
+            handoff_fraction: 0.6,
+            context_popover_open: false,
+            context_window: None,
+            menu: None,
+            disabled: false,
+            has_session_rules: false,
+            is_launchpad: false,
+            workspace_git: false,
+            workspace_worktree: false,
+            border_pulse: 0.0,
+            queue_editing,
+            input_extra_h: 0.0,
+        };
+        let mut scene = SceneBuilder::new(1280.0, 800.0, 1.0);
+        render_command_deck(&mut scene, &pal, &FixedMeasurer, stage, deck_rect, 0.0, &vm, false, 1_000, false);
+        scene.finish()
+    }
+
+    fn texts(frame: &vf_gpui::scene::SceneFrame) -> Vec<(f32, String)> {
+        frame
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                vf_gpui::scene::DrawCommand::Text { x, text, .. } => Some((*x, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn running_deck_hints_enter_steers_and_option_enter_queues_only_while_typing() {
+        let typing = running_frame("keep the timeout");
+        let t = texts(&typing);
+        let x_of = |word: &str| t.iter().find(|(_, s)| s == word).map(|(x, _)| *x);
+        let (Some(steer), Some(queue), Some(stop)) = (x_of("steer"), x_of("queue"), x_of("Stop")) else {
+            panic!("hints missing: {t:?}");
+        };
+        assert!(steer < queue && queue < stop, "`↵ steer` then `⌥↵ queue` left of Stop");
+        assert!(!t.iter().any(|(_, s)| s.contains("⌥↵ steer")));
+        let deck_ctl = Rect::new(0.0, 740.0, 1280.0, 60.0);
+        crate::ui::assert_chrome_copy_whitelist(&typing, Some(deck_ctl), &["Qwen3.8-27B", "Ask"], &["Stop", "steer", "queue"]);
+
+        let empty = texts(&running_frame(""));
+        assert!(!empty.iter().any(|(_, s)| s == "steer" || s == "queue"), "no key hints for an empty draft");
+        assert!(empty.iter().any(|(_, s)| s == "Steer or queue"));
+    }
+
+    #[test]
+    fn an_open_queue_edit_hints_save_and_cancel_and_the_idle_button_saves() {
+        let editing = texts(&deck_frame("edited follow up", true, true));
+        let words: Vec<&str> = editing.iter().map(|(_, s)| s.as_str()).collect();
+        assert!(words.contains(&"save") && words.contains(&"cancel"), "{words:?}");
+        assert!(!words.contains(&"steer") && !words.contains(&"queue"));
+        let idle = texts(&deck_frame("edited follow up", false, true));
+        assert!(idle.iter().any(|(_, s)| s == "Save") && !idle.iter().any(|(_, s)| s == "Send"));
     }
 
     #[test]

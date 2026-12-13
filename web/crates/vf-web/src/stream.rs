@@ -166,7 +166,7 @@ pub struct DeferredSplitMenu {
     pub rule: vf_harness_proto::events::SessionRuleView,
 }
 
-/// Which rows of the stream the reader opened. Kept in memory only.
+/// Which rows of the stream the reader opened, and the motion of the stream. Kept in memory only.
 #[derive(Clone, Debug)]
 pub struct StreamFold {
     /// Open step rows, by node id.
@@ -185,6 +185,17 @@ pub struct StreamFold {
     pub deferred_split_menu: Option<DeferredSplitMenu>,
     /// Collapsing approval cards (`approval:<call_node_id>`), 122px -> 28px over `M_ENTER`.
     pub approval_collapse: crate::ui::KeyedPresenceAnimator,
+    /// Rows that are opening or closing.
+    anims: BTreeMap<FoldKey, FoldAnim>,
+    /// The turn whose copy key shows a check, and when the copy happened.
+    pub copied: Option<(i64, u64)>,
+    /// Prompts that fade in as the tray hands them over, with when the fade starts.
+    pub relay_in: BTreeMap<i64, u64>,
+    pub reduced_motion: bool,
+    /// The piece at the top edge of the viewport last frame and its content offset. Content
+    /// above it that changes height moves the scroll offset by the same amount.
+    anchor: Option<(PieceKey, f32)>,
+    piece_tops: Vec<(PieceKey, f32)>,
 }
 
 impl Default for StreamFold {
@@ -198,9 +209,38 @@ impl Default for StreamFold {
             split_menu_deck_top: 0.0,
             deferred_split_menu: None,
             approval_collapse: crate::ui::KeyedPresenceAnimator::new(0, crate::tokens::M_ENTER),
+            anims: BTreeMap::new(),
+            copied: None,
+            relay_in: BTreeMap::new(),
+            reduced_motion: false,
+            anchor: None,
+            piece_tops: Vec::new(),
         }
     }
 }
+
+/// A row that opens and closes with a clip reveal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FoldKey {
+    Work(i64, usize),
+    Step(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FoldAnim {
+    opening: bool,
+    start_ms: u64,
+    /// Revealed fraction when the motion started.
+    from: f32,
+}
+
+/// One drawn piece of the stream: a turn's prompt (`-1`) or the index of a piece of its reply.
+type PieceKey = (i64, i64);
+
+/// Time a row takes to open.
+pub const FOLD_OPEN_MS: u64 = 140;
+/// Time the copy key shows its check.
+pub const COPIED_MS: u64 = 1_200;
 
 /// The longest reply text that still folds into the steps around it.
 const NARRATION_MAX_CHARS: usize = 160;
@@ -723,7 +763,19 @@ fn draw_bento_overflow_card(
 
 /// Renders the 2026 Single-Axis Work Stream with causal spine, prompt blocks, step rows,
 /// 8-color inline diffs, command tails, error recovery cards, and approval cards.
-/// Returns `(total_content_height, sticky_turn_info)`.
+/// What one frame of the stream produced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamLayout {
+    /// Height of the whole content, padding included.
+    pub total_h: f32,
+    pub sticky: Option<(usize, f32, f32)>,
+    /// How far content above the viewport grew this frame. Adding it to the scroll offset keeps
+    /// what the reader sees in place.
+    pub scroll_delta: f32,
+}
+
+/// Draws the work stream. With `anchoring`, content above the viewport that changes height
+/// moves the drawing by the same amount in the same frame, and `scroll_delta` reports it.
 #[allow(clippy::too_many_arguments)]
 pub fn render_work_stream(
     scene: &mut SceneBuilder,
@@ -741,7 +793,9 @@ pub fn render_work_stream(
     now_ms: u64,
     narrow: bool,
     bottom_pad: f32,
-) -> (f32, Option<(usize, f32, f32)>) {
+    anchoring: bool,
+    read_only: bool,
+) -> StreamLayout {
     turn_tops.clear();
     fold.deferred_split_menu = None;
     fold.approval_collapse.begin_frame();
@@ -749,7 +803,10 @@ pub fn render_work_stream(
     scene.push_clip(stage);
 
     let mut y = stage.y + 16.0 - scroll_y;
-    let start_y = y;
+    let mut start_y = y;
+    let mut scroll_delta = 0.0_f32;
+    let anchor = if anchoring { fold.anchor } else { None };
+    fold.piece_tops.clear();
 
     if !bento.is_empty() {
         y = render_bento_strip(scene, pal, measurer, bento, axis_x, y, axis_w, now_ms, narrow, bento_scroll_x);
@@ -769,11 +826,47 @@ pub fn render_work_stream(
     }
     let mut spine_infos: Vec<TurnSpineInfo> = Vec::with_capacity(turns.len());
 
+    // At the anchor piece, compares its offset with last frame and shifts the rest of the frame
+    // so the piece stays where the reader saw it.
+    // Evaluates to the shift it applied, which the caller also applies to the turn it draws.
+    macro_rules! anchor_piece {
+        ($key:expr) => {{
+            let key: PieceKey = $key;
+            let mut shift = 0.0_f32;
+            if let Some((akey, old)) = anchor
+                && akey == key
+            {
+                let delta = (y - start_y) - old;
+                if delta.abs() > 0.01 {
+                    y -= delta;
+                    start_y -= delta;
+                    scroll_delta += delta;
+                    shift = delta;
+                    for info in spine_infos.iter_mut() {
+                        info.top -= delta;
+                        info.bottom -= delta;
+                        info.node_cy -= delta;
+                        if let Some(t) = info.first_card_top.as_mut() {
+                            *t -= delta;
+                        }
+                    }
+                }
+            }
+            fold.piece_tops.push((key, y - start_y));
+            shift
+        }};
+    }
+
     for (t_idx, turn) in turns.iter().enumerate() {
-        let turn_top = y;
+        let _ = anchor_piece!((turn.node_id, -1));
+        let mut turn_top = y;
         turn_tops.push((turn.node_id, turn_top - start_y));
 
-        // 1. Prompt block
+        // 1. Prompt block. A prompt the tray hands over fades in.
+        let relay = fold.relay_alpha(turn.node_id, now_ms);
+        if relay < 0.999 {
+            scene.push_layer(relay, 1.0, (axis_x, turn_top), (0.0, 0.0));
+        }
         let prompt_bottom = render_prompt_block(
             scene,
             pal,
@@ -785,7 +878,12 @@ pub fn render_work_stream(
             hovered_turn == Some(turn.node_id),
             turn_menu == Some(turn.node_id),
             narrow,
+            fold.copy_check(turn.node_id, now_ms),
+            read_only,
         );
+        if relay < 0.999 {
+            scene.pop_layer();
+        }
         y = prompt_bottom + 4.0;
 
         // 2. Reply pieces in the order the run produced them. Steps fold into work rows.
@@ -804,7 +902,12 @@ pub fn render_work_stream(
             g
         };
         let prose_w = axis_w.min(PROSE_MAX_W);
-        for piece in layout_turn(turn) {
+        for (p_idx, piece) in layout_turn(turn).into_iter().enumerate() {
+            let shift = anchor_piece!((turn.node_id, p_idx as i64));
+            turn_top -= shift;
+            if let Some(t) = first_card_top.as_mut() {
+                *t -= shift;
+            }
             match piece {
                 TurnPiece::Block(bi) => {
                     let block = &turn.blocks[bi];
@@ -846,8 +949,17 @@ pub fn render_work_stream(
                     let opened = fold.work.contains(&key);
                     let current = fold.hold_current(key, seg.current.clone(), now_ms);
                     y = render_work_row(scene, pal, measurer, &seg, current.as_ref(), turn.node_id, axis_x, y, axis_w, opened);
-                    if opened {
-                        y = render_step_list(scene, pal, measurer, turn, &seg.items, axis_x, y, axis_w, fold, now_ms);
+                    let fkey = FoldKey::Work(key.0, key.1);
+                    let shown = fold.revealed(fkey, opened, now_ms);
+                    if shown > 0.0 {
+                        let top = y;
+                        let (bottom, settle) = reveal_body(scene, stage, top, shown, opened, |scene| {
+                            render_step_list(scene, pal, measurer, turn, &seg.items, axis_x, top, axis_w, &mut *fold, now_ms)
+                        });
+                        y = bottom;
+                        if settle {
+                            fold.settle(fkey);
+                        }
                     } else if let Some(t) = seg.tail
                         && let TurnBlock::Prose(text) = &turn.blocks[t]
                     {
@@ -996,7 +1108,46 @@ pub fn render_work_stream(
     scene.pop_clip();
     fold.approval_collapse.end_frame(now_ms);
     let total_h = (y - start_y) + bottom_pad;
-    (total_h, sticky_candidate)
+    // The new anchor is the last piece that starts at or above the viewport top.
+    let view_top = scroll_y + scroll_delta - 16.0;
+    fold.anchor = fold
+        .piece_tops
+        .iter()
+        .rev()
+        .find(|(_, top)| *top <= view_top)
+        .copied();
+    fold.gc(now_ms);
+    StreamLayout {
+        total_h,
+        sticky: sticky_candidate,
+        scroll_delta,
+    }
+}
+
+/// Draws a row body revealed to `shown` of its height, clipped from the top down. A body taller
+/// than the viewport moves straight to its end. Returns the bottom edge and whether the motion
+/// ended early.
+fn reveal_body(
+    scene: &mut SceneBuilder,
+    stage: Rect,
+    top: f32,
+    shown: f32,
+    open: bool,
+    mut draw: impl FnMut(&mut SceneBuilder) -> f32,
+) -> (f32, bool) {
+    if shown >= 0.999 {
+        return (draw(scene), false);
+    }
+    let mut probe = SceneBuilder::new(scene.viewport_width(), scene.viewport_height(), 1.0);
+    let full = (draw(&mut probe) - top).max(0.0);
+    if full > stage.h {
+        return (if open { draw(scene) } else { top }, true);
+    }
+    let h = full * shown;
+    scene.push_clip(Rect::new(stage.x, top, stage.w, h));
+    draw(scene);
+    scene.pop_clip();
+    (top + h, false)
 }
 
 fn render_prompt_line_with_mentions(
@@ -1104,6 +1255,8 @@ fn render_prompt_block(
     is_hovered: bool,
     menu_open: bool,
     narrow: bool,
+    copied: Option<f32>,
+    read_only: bool,
 ) -> f32 {
     let prompt_tm = TypeRole::Prompt.metrics();
     let pad_l = 14.0;
@@ -1223,13 +1376,14 @@ fn render_prompt_block(
         rx = mr.x - 2.0;
     }
     if (narrow && menu_open) || (!narrow && is_hovered) {
+        // A read-only view keeps only copy, which changes nothing.
         let acts = [
-            (IconId::Copy, "turn:copy"),
-            (IconId::Undo, "turn:rewind"),
-            (IconId::Fork, "turn:fork"),
-            (IconId::Pencil, "turn:edit"),
+            (IconId::Copy, "turn:copy", "Copy"),
+            (IconId::Undo, "turn:rewind", "Rewind"),
+            (IconId::Fork, "turn:fork", "Fork"),
+            (IconId::Pencil, "turn:edit", "Edit"),
         ];
-        for (ic, act) in acts {
+        for (ic, act, name) in acts.into_iter().take(if read_only { 1 } else { 4 }) {
             let ar = Rect::new(rx - 22.0, ty, 22.0, 22.0);
             let act_id = format!("{act}:{}", turn.node_id);
             let motion = scene.motion(&act_id);
@@ -1238,8 +1392,19 @@ fn render_prompt_block(
                 scene.fill_rect(ar, pal.sel.faded(motion.hover), 5.0);
             }
             scene.mark_hit_styled(&act_id);
-            scene.icon(ic, Rect::new(ar.x + 4.0, ar.y + 4.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
-            hit(scene, ar, act, turn.node_id.to_string());
+            let icon_r = Rect::new(ar.x + 4.0, ar.y + 4.0, 14.0, 14.0);
+            match copied.filter(|_| act == "turn:copy") {
+                // A copy shows a check in place of the key for a moment, with no toast.
+                Some(a) => {
+                    if a < 1.0 {
+                        scene.icon(ic, icon_r, pal.fg2.faded(1.0 - a), ICON_STROKE);
+                    }
+                    scene.icon(IconId::Check, icon_r, pal.fg2.faded(a), ICON_STROKE);
+                }
+                None => scene.icon(ic, icon_r, pal.fg2, ICON_STROKE),
+            }
+            let keycap = (act == "turn:rewind").then_some("z");
+            crate::ui::hit_with_tooltip(scene, ar, act, turn.node_id.to_string(), name, keycap);
             rx = ar.x - 2.0;
         }
     }
@@ -1293,6 +1458,40 @@ fn render_sticky_prompt_bar(
         Some((axis_w - 80.0).max(80.0)),
     );
     hit(scene, bar, "turn:scroll_to", turn.node_id.to_string());
+}
+
+/// One turn as Markdown: the prompt as a quote, then the reply text. Steps and cards are left out.
+pub fn turn_markdown(turn: &StreamTurn) -> String {
+    let mut out = String::new();
+    for line in turn.prompt.trim().lines() {
+        if line.trim().is_empty() {
+            out.push_str(">\n");
+        } else {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for block in &turn.blocks {
+        if let TurnBlock::Prose(text) = block
+            && !text.trim().is_empty()
+        {
+            out.push('\n');
+            out.push_str(text.trim());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// A whole conversation as Markdown, under its title.
+pub fn conversation_markdown(title: &str, turns: &[StreamTurn]) -> String {
+    let mut out = format!("# {}\n", title.trim());
+    for turn in turns {
+        out.push('\n');
+        out.push_str(&turn_markdown(turn));
+    }
+    out
 }
 
 /// Formats a measured duration: `0.4s`, `12s`, `2m 5s`.
@@ -1365,6 +1564,118 @@ impl PieceKind {
 }
 
 impl StreamFold {
+    /// Opens or closes a work row and starts its reveal.
+    pub fn toggle_work(&mut self, key: (i64, usize), now_ms: u64) {
+        let opening = self.work.insert(key);
+        if !opening {
+            self.work.remove(&key);
+        }
+        self.start_fold(FoldKey::Work(key.0, key.1), opening, now_ms);
+    }
+
+    /// Opens or closes a step row and starts its reveal.
+    pub fn toggle_step(&mut self, node_id: i64, now_ms: u64) {
+        let opening = self.steps.insert(node_id);
+        if !opening {
+            self.steps.remove(&node_id);
+        }
+        self.start_fold(FoldKey::Step(node_id), opening, now_ms);
+    }
+
+    fn start_fold(&mut self, key: FoldKey, opening: bool, now_ms: u64) {
+        if self.reduced_motion {
+            self.anims.remove(&key);
+            return;
+        }
+        let from = self.revealed(key, !opening, now_ms);
+        self.anims.insert(key, FoldAnim { opening, start_ms: now_ms, from });
+    }
+
+    /// Revealed fraction of a row body: `1.0` open, `0.0` closed, between while it moves.
+    fn revealed(&self, key: FoldKey, open: bool, now_ms: u64) -> f32 {
+        let Some(a) = self.anims.get(&key).filter(|_| !self.reduced_motion) else {
+            return if open { 1.0 } else { 0.0 };
+        };
+        let elapsed = now_ms.saturating_sub(a.start_ms) as f32;
+        if a.opening {
+            let t = (elapsed / FOLD_OPEN_MS as f32).clamp(0.0, 1.0);
+            a.from + (1.0 - a.from) * (1.0 - (1.0 - t).powi(3))
+        } else {
+            let t = (elapsed / crate::tokens::M_EXIT as f32).clamp(0.0, 1.0);
+            a.from * (1.0 - t * t * (3.0 - 2.0 * t))
+        }
+    }
+
+    /// Ends the reveal of a body taller than the viewport, which moves straight to its end.
+    fn settle(&mut self, key: FoldKey) {
+        self.anims.remove(&key);
+    }
+
+    /// Whether a fold, a copy check or a relay fade still needs frames.
+    pub fn is_animating(&self, now_ms: u64) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
+        let fold = self.anims.values().any(|a| {
+            let dur = if a.opening { FOLD_OPEN_MS } else { crate::tokens::M_EXIT };
+            now_ms < a.start_ms.saturating_add(dur)
+        });
+        let relay = self
+            .relay_in
+            .values()
+            .any(|&at| now_ms < at.saturating_add(crate::tokens::M_ENTER));
+        fold || relay || self.copy_check(0, now_ms).is_some()
+    }
+
+    /// Drops finished motion. Called once per frame after drawing.
+    fn gc(&mut self, now_ms: u64) {
+        self.anims.retain(|_, a| {
+            let dur = if a.opening { FOLD_OPEN_MS } else { crate::tokens::M_EXIT };
+            now_ms < a.start_ms.saturating_add(dur)
+        });
+        self.relay_in
+            .retain(|_, at| now_ms < at.saturating_add(crate::tokens::M_ENTER));
+        if self
+            .copied
+            .is_some_and(|(_, at)| now_ms >= at.saturating_add(COPIED_MS))
+        {
+            self.copied = None;
+        }
+    }
+
+    /// For the copy key of `turn` (any turn when `turn` is `0`): how far its check shows.
+    fn copy_check(&self, turn: i64, now_ms: u64) -> Option<f32> {
+        let (id, at) = self.copied?;
+        if turn != 0 && id != turn {
+            return None;
+        }
+        let elapsed = now_ms.saturating_sub(at);
+        if elapsed >= COPIED_MS {
+            return None;
+        }
+        if self.reduced_motion {
+            return Some(1.0);
+        }
+        let fade = crate::tokens::M_HOVER as f32;
+        let a = (elapsed as f32 / fade).min((COPIED_MS - elapsed) as f32 / fade);
+        Some(a.clamp(0.0, 1.0))
+    }
+
+    /// Opacity of a prompt that fades in as the tray hands it over.
+    fn relay_alpha(&self, turn: i64, now_ms: u64) -> f32 {
+        match self.relay_in.get(&turn) {
+            Some(&at) if !self.reduced_motion => {
+                if now_ms < at {
+                    0.0
+                } else {
+                    let t = (now_ms.saturating_sub(at) as f32 / crate::tokens::M_ENTER as f32).clamp(0.0, 1.0);
+                    1.0 - (1.0 - t).powi(3)
+                }
+            }
+            _ => 1.0,
+        }
+    }
+
     /// The step name a live work row shows. A new name replaces the shown one at most once
     /// per `CURRENT_STEP_HOLD_MS`, so quick steps do not flicker.
     fn hold_current(&mut self, key: (i64, usize), next: Option<(String, String)>, now_ms: u64) -> Option<(String, String)> {
@@ -1436,15 +1747,22 @@ fn render_step(
 ) -> f32 {
     let block = &turn.blocks[idx];
     let opened = step_open(block, fold);
+    let stage = scene_stage(scene);
     match block {
         TurnBlock::Thought { node_id, duration_ms, detail, live } => {
             let expandable = !detail.is_empty() || !narration.is_empty();
             y = render_thought_row(scene, pal, *node_id, *duration_ms, *live, expandable, x, y, w, opened);
-            if opened {
-                y = render_narration(scene, pal, measurer, turn, narration, x, y, w);
-                if !detail.is_empty() {
-                    y = render_step_detail(scene, pal, measurer, detail, x + 18.0, y, w.min(PROSE_MAX_W) - 18.0);
-                }
+            let shown = fold.revealed(FoldKey::Step(*node_id), opened, now_ms);
+            if shown > 0.0 {
+                let top = y;
+                y = reveal_body(scene, stage, top, shown, opened, |scene| {
+                    let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
+                    if !detail.is_empty() {
+                        y = render_step_detail(scene, pal, measurer, detail, x + 18.0, y, w.min(PROSE_MAX_W) - 18.0);
+                    }
+                    y
+                })
+                .0;
             }
         }
         TurnBlock::Tool(step) => {
@@ -1466,17 +1784,32 @@ fn render_step(
                 y += h;
             } else {
                 y = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms);
-                if opened {
-                    y = render_narration(scene, pal, measurer, turn, narration, x, y, w);
-                    if !step.output.is_empty() {
-                        y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash", x + 18.0, y, w - 18.0);
-                    }
+                let shown = if step.changed.is_none() {
+                    fold.revealed(FoldKey::Step(step.node_id), opened, now_ms)
+                } else {
+                    0.0
+                };
+                if shown > 0.0 {
+                    let top = y;
+                    y = reveal_body(scene, stage, top, shown, opened, |scene| {
+                        let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
+                        if !step.output.is_empty() {
+                            y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash", x + 18.0, y, w - 18.0);
+                        }
+                        y
+                    })
+                    .0;
                 }
             }
         }
         _ => {}
     }
     y
+}
+
+/// The viewport a step body may fill before its reveal jumps to the end.
+fn scene_stage(scene: &SceneBuilder) -> Rect {
+    Rect::new(0.0, 0.0, scene.viewport_width(), scene.viewport_height())
 }
 
 /// Short text between steps, drawn as plain lines aligned with the step names.
@@ -2404,4 +2737,106 @@ mod tests {
         assert_eq!(fold.hold_current(key, b.clone(), 1_200), b);
         assert_eq!(fold.hold_current(key, None, 1_300), None);
     }
+
+    struct Fixed;
+
+    impl TextMeasurer for Fixed {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+            text.chars().count() as f32 * size * 0.55
+        }
+
+        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
+            self.measure_width(text, size, mono)
+        }
+    }
+
+    /// Longer than a narration, so it stays a piece of its own below the work row.
+    const LONG_REPLY: &str = "The retry now backs off from 200 ms and only fires on timeouts. Every other error still surfaces at once, and the new test covers both the cap and the timeout path.";
+
+    fn two_turns() -> Vec<StreamTurn> {
+        let mut first = turn(&[B::T, B::Tool("read", ToolStatus::Done, false), B::Tool("bash", ToolStatus::Done, false), B::Text(LONG_REPLY)], false);
+        first.node_id = 1;
+        let mut second = turn(&[B::Text("second reply")], false);
+        second.node_id = 2;
+        vec![first, second]
+    }
+
+    fn draw(fold: &mut StreamFold, turns: &[StreamTurn], scroll_y: f32, now_ms: u64, anchoring: bool) -> (StreamLayout, Vec<(i64, f32)>, vf_gpui::scene::SceneFrame) {
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let mut scene = SceneBuilder::new(1280.0, 400.0, 1.0);
+        let mut tops = Vec::new();
+        let stage = Rect::new(0.0, 40.0, 1280.0, 360.0);
+        let layout = render_work_stream(&mut scene, &pal, &Fixed, stage, scroll_y, 0.0, &[], turns, None, None, fold, &mut tops, now_ms, false, 100.0, anchoring, false);
+        (layout, tops, scene.finish())
+    }
+
+    fn prompt_y(frame: &vf_gpui::scene::SceneFrame, node: i64) -> Option<f32> {
+        let id = format!("turn:prompt:{node}");
+        frame.hit_regions.iter().find(|h| h.id == id).map(|h| h.rect.y)
+    }
+
+    #[test]
+    fn a_work_row_reveals_its_steps_and_stops_asking_for_frames() {
+        let turns = two_turns();
+        let mut fold = StreamFold::default();
+        let (closed, _, _) = draw(&mut fold, &turns, 0.0, 0, false);
+        fold.toggle_work((1, 0), 1_000);
+        let (mid, _, _) = draw(&mut fold, &turns, 0.0, 1_070, false);
+        assert!(fold.is_animating(1_070));
+        let (open, _, _) = draw(&mut fold, &turns, 0.0, 1_000 + FOLD_OPEN_MS, false);
+        assert!(mid.total_h > closed.total_h && mid.total_h < open.total_h, "{} {} {}", closed.total_h, mid.total_h, open.total_h);
+        assert!(!fold.is_animating(1_000 + FOLD_OPEN_MS), "the reveal ends after 140 ms");
+        fold.toggle_work((1, 0), 2_000);
+        assert!(fold.is_animating(2_000 + crate::tokens::M_EXIT - 1));
+        let (shut, _, _) = draw(&mut fold, &turns, 0.0, 2_000 + crate::tokens::M_EXIT, false);
+        assert_eq!(shut.total_h, closed.total_h);
+        assert!(!fold.is_animating(2_000 + crate::tokens::M_EXIT));
+
+        let mut still = StreamFold { reduced_motion: true, ..StreamFold::default() };
+        still.toggle_work((1, 0), 0);
+        assert!(!still.is_animating(0), "reduced motion opens at once");
+        assert_eq!(draw(&mut still, &turns, 0.0, 0, false).0.total_h, open.total_h);
+    }
+
+    #[test]
+    fn opening_a_row_above_the_viewport_keeps_the_visible_turn_in_place() {
+        let turns = two_turns();
+        let mut fold = StreamFold { reduced_motion: true, ..StreamFold::default() };
+        let (_, tops, _) = draw(&mut fold, &turns, 0.0, 0, true);
+        let second_top = tops.iter().find(|(id, _)| *id == 2).map(|(_, t)| *t).unwrap_or(0.0);
+        // Scroll so the second prompt sits at the top of the viewport.
+        let scroll = second_top;
+        let (before, _, frame) = draw(&mut fold, &turns, scroll, 0, true);
+        assert_eq!(before.scroll_delta, 0.0);
+        let y0 = prompt_y(&frame, 2);
+        fold.toggle_work((1, 0), 0);
+        let (after, _, frame) = draw(&mut fold, &turns, scroll, 0, true);
+        assert!(after.scroll_delta > 0.0, "the opened steps above add their height to the scroll offset");
+        assert_eq!(prompt_y(&frame, 2), y0, "the second prompt does not move");
+        // The next frame draws at the moved offset with no further shift.
+        let (settled, _, frame) = draw(&mut fold, &turns, scroll + after.scroll_delta, 0, true);
+        assert_eq!(settled.scroll_delta, 0.0);
+        assert_eq!(prompt_y(&frame, 2), y0);
+        // Closing it again gives the height back.
+        fold.toggle_work((1, 0), 0);
+        let (closed, _, frame) = draw(&mut fold, &turns, scroll + after.scroll_delta, 0, true);
+        assert!((closed.scroll_delta + after.scroll_delta).abs() < 0.01);
+        assert_eq!(prompt_y(&frame, 2), y0);
+        // Without anchoring the turn moves.
+        let mut free = StreamFold { reduced_motion: true, ..StreamFold::default() };
+        let _ = draw(&mut free, &turns, scroll, 0, false);
+        free.toggle_work((1, 0), 0);
+        let (moved, _, frame) = draw(&mut free, &turns, scroll, 0, false);
+        assert_eq!(moved.scroll_delta, 0.0);
+        assert_ne!(prompt_y(&frame, 2), y0);
+    }
+
+    #[test]
+    fn markdown_quotes_the_prompt_and_keeps_only_reply_text() {
+        let mut t = turn(&[B::T, B::Tool("bash", ToolStatus::Done, false), B::Text("Fixed it.")], false);
+        t.prompt = "Fix the bug\n\nin net.rs".to_owned();
+        assert_eq!(turn_markdown(&t), "> Fix the bug\n>\n> in net.rs\n\nFixed it.\n");
+        assert_eq!(conversation_markdown("Bug", &[t]), "# Bug\n\n> Fix the bug\n>\n> in net.rs\n\nFixed it.\n");
+    }
+
 }

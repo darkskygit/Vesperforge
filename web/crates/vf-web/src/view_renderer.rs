@@ -1616,17 +1616,6 @@ fn diff_context(old_lines: &[&str], new_lines: &[&str]) -> (usize, usize) {
     (prefix, suffix)
 }
 
-pub(crate) fn diff_counts(before: &str, after: &str) -> (u64, u64) {
-    let old_lines: Vec<&str> = before.lines().collect();
-    let new_lines: Vec<&str> = after.lines().collect();
-    let (prefix, suffix) = diff_context(&old_lines, &new_lines);
-    let shared = prefix + suffix;
-    (
-        (new_lines.len() - shared) as u64,
-        (old_lines.len() - shared) as u64,
-    )
-}
-
 fn compute_folded_diff(before: &str, after: &str) -> Vec<DiffRow> {
     let old_lines: Vec<&str> = before.lines().collect();
     let new_lines: Vec<&str> = after.lines().collect();

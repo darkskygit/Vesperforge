@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::{
     TextMeasurer, TextRun, TypeMetrics, TypeStep, truncate_middle, type_metrics, wrap_text_runs,
 };
@@ -144,7 +144,14 @@ pub struct RollbackDialog {
     /// keyboard moves can scroll the selection into view.
     pub row_tops: Vec<(String, f32)>,
     pub view_h: f32,
+    /// The turn a rewind moves back from. Set only for a rewind shown in the small dialog.
+    pub rewind_node: Option<i64>,
+    /// A rewind that restores the files and keeps the conversation.
+    pub files_only: bool,
 }
+
+/// Height of the `Conversation and files` / `Files only` switch of a rewind.
+pub const REWIND_SWITCH_H: f32 = 28.0;
 
 fn default_choice(file: &FileRollbackPlanFile) -> Option<FileRollbackChoice> {
     match file.status {
@@ -270,12 +277,28 @@ impl RollbackDialog {
             range_summary,
             row_tops: Vec::new(),
             view_h: 0.0,
+            rewind_node: None,
+            files_only: false,
             plan,
             request,
         };
         dialog.selected = dialog.row_order().first().cloned();
         dialog.sync_choice_cursor();
         dialog
+    }
+
+    /// Makes this review a rewind of the turn `node_id`. The conflict drawer stays a file review.
+    pub fn set_rewind(&mut self, node_id: Option<i64>) {
+        self.rewind_node = node_id.filter(|_| {
+            !self.is_drawer() && matches!(self.request, RollbackRequest::Range { .. })
+        });
+        self.files_only = false;
+    }
+
+    /// The turn whose conversation moves back after the files, when the reader kept
+    /// `Conversation and files`.
+    pub fn rewinds_conversation(&self) -> Option<i64> {
+        self.rewind_node.filter(|_| !self.files_only)
     }
 
     pub fn is_drawer(&self) -> bool {
@@ -700,6 +723,8 @@ impl RollbackDialog {
                 let n = self.restore_count();
                 if n == 0 {
                     "Nothing to roll back".to_owned()
+                } else if self.rewind_node.is_some() {
+                    if self.files_only { "Roll back files" } else { "Rewind" }.to_owned()
                 } else {
                     format!("Roll back {n} {}", plural(n, "file", "files"))
                 }
@@ -729,9 +754,12 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 }
 
 /// The "What happens" sentences of section 15.6, each shown only when its condition holds.
+/// `with_untracked` adds the sentence about calls the rollback cannot undo. The small dialog
+/// shows that warning on its own line instead.
 pub fn what_happens(
     plan: &FileRollbackPlan,
     choices: &BTreeMap<String, FileRollbackChoice>,
+    with_untracked: bool,
 ) -> Vec<String> {
     let restore: Vec<&FileRollbackPlanFile> = plan
         .files
@@ -760,6 +788,7 @@ pub fn what_happens(
     ));
     out.push("Every branch shares this folder and sees these files.".to_owned());
     match plan.untracked.as_slice() {
+        _ if !with_untracked => {}
         [] => {}
         [one] if one.tool == "bash" => {
             out.push("The shell command above is not undone.".to_owned());
@@ -822,25 +851,13 @@ fn restore_word(change: FileRollbackChange) -> &'static str {
     }
 }
 
-fn untracked_text(plan: &FileRollbackPlan) -> Option<String> {
-    let calls = &plan.untracked;
-    if calls.is_empty() {
-        return None;
+/// The one warning about changes the rollback cannot undo.
+pub fn untracked_warning(plan: &FileRollbackPlan) -> Option<String> {
+    match plan.untracked.len() {
+        0 => None,
+        1 => Some("1 file changed by commands is not restored.".to_owned()),
+        n => Some(format!("{n} files changed by commands are not restored.")),
     }
-    if let [one] = calls.as_slice()
-        && one.tool == "bash"
-    {
-        return Some(format!("1 shell command: {}", one.summary));
-    }
-    let mut parts: Vec<String> = calls
-        .iter()
-        .take(3)
-        .map(|c| format!("{}: {}", c.tool, c.summary))
-        .collect();
-    if calls.len() > 3 {
-        parts.push(format!("+{}", calls.len() - 3));
-    }
-    Some(parts.join(", "))
 }
 
 fn restore_counts_text(dialog: &RollbackDialog) -> String {
@@ -1125,7 +1142,11 @@ fn title_row(
     ctx: &Ctx<'_>,
     scene: &mut SceneBuilder,
 ) {
-    let title = "Roll back files?";
+    let title = if dialog.rewinds_conversation().is_some() {
+        "Rewind?"
+    } else {
+        "Roll back files?"
+    };
     label(
         scene,
         x,
@@ -1208,15 +1229,11 @@ fn checkbox(scene: &mut SceneBuilder, ctx: &Ctx<'_>, rect: Rect, checked: bool, 
     let a = if disabled { 0.5 } else { 1.0 };
     if checked {
         scene.fill_rect(rect, ctx.c("accent").faded(a), 4.0);
-        label(
-            scene,
-            rect.x + 3.0,
-            rect.y,
-            "v",
+        scene.icon(
+            IconId::Check,
+            rect.inset(2.0, 2.0),
             ctx.c("on-accent").faded(a),
-            ctx.xs,
-            FontWeight::Semibold,
-            rect.w,
+            ICON_STROKE,
         );
     } else {
         scene.stroke_rect(rect, outline.faded(a), 1.0, 4.0, false);
@@ -1413,12 +1430,16 @@ fn render_small(
     ctx: &Ctx<'_>,
     scene: &mut SceneBuilder,
 ) {
+    if dialog.rewind_node.is_some() {
+        render_rewind(dialog, queue_total, viewport_w, viewport_h, now_ms, reduced_motion, ctx, scene);
+        return;
+    }
     let u = ctx.u;
     let pad = 6.0 * u;
     let safe_top = HOST_SAFE_BOTTOM;
     let w = 560.0_f32.min((viewport_w - 32.0).max(260.0));
     let inner = (w - 2.0 * pad).max(120.0);
-    let sentences = what_happens(&dialog.plan, &dialog.choices);
+    let sentences = what_happens(&dialog.plan, &dialog.choices, false);
     let rows = dialog.row_order();
     let already = dialog
         .plan
@@ -1426,10 +1447,13 @@ fn render_small(
         .iter()
         .filter(|f| f.status == FileRollbackStatus::AlreadyRestored)
         .count();
-    let untracked = untracked_text(&dialog.plan);
-    let field_rows = 3 + usize::from(untracked.is_some());
+    let untracked = untracked_warning(&dialog.plan);
+    let field_rows = 3;
     let mut content_h = ctx.base.line_height + 3.0 * u + field_rows as f32 * (24.0 + u) + 2.0 * u;
     content_h += rows.len() as f32 * ROW_H;
+    if untracked.is_some() {
+        content_h += u + ctx.sm.line_height.max(14.0);
+    }
     if dialog.expanded.is_some() {
         content_h += 240.0 + u;
     }
@@ -1506,10 +1530,6 @@ fn render_small(
     y += 24.0 + u;
     field_row(scene, ctx, x, y, inner, "Conflicts", "none", fg);
     y += 24.0 + u;
-    if let Some(text) = &untracked {
-        field_row(scene, ctx, x, y, inner, "Not tracked", text, fg);
-        y += 24.0 + u;
-    }
     y += 2.0 * u;
     dialog.view_h = body.h;
     dialog.row_tops.clear();
@@ -1560,6 +1580,27 @@ fn render_small(
         hit(scene, row, "rollback:toggle_already", "");
         y += ROW_H;
     }
+    if let Some(text) = &untracked {
+        y += u;
+        let line_h = ctx.sm.line_height.max(14.0);
+        scene.icon(
+            IconId::Warning,
+            Rect::new(x, y + (line_h - 14.0) * 0.5, 14.0, 14.0),
+            ctx.c("warn"),
+            ICON_STROKE,
+        );
+        label(
+            scene,
+            x + 20.0,
+            y,
+            text.clone(),
+            ctx.c("ink"),
+            ctx.sm,
+            FontWeight::Regular,
+            inner - 20.0,
+        );
+        y += line_h;
+    }
     y += 3.0 * u;
     label(
         scene,
@@ -1609,6 +1650,185 @@ fn render_small(
         ctx,
         scene,
     );
+}
+
+/// The one sentence a rewind review states, which follows the switch.
+pub fn rewind_fact(dialog: &RollbackDialog) -> String {
+    let n = dialog.restore_count();
+    let files = format!("{n} {}", plural(n, "file", "files"));
+    if dialog.files_only {
+        format!("Restores {files}. The conversation stays.")
+    } else {
+        format!("Moves the conversation back to before this message and restores {files}.")
+    }
+}
+
+/// The rewind review: title, switch, one sentence, the files, the warning about commands and
+/// the buttons. A rewind with conflicts uses the compare drawer instead.
+#[allow(clippy::too_many_arguments)]
+fn render_rewind(
+    dialog: &mut RollbackDialog,
+    queue_total: usize,
+    viewport_w: f32,
+    viewport_h: f32,
+    now_ms: u64,
+    reduced_motion: bool,
+    ctx: &Ctx<'_>,
+    scene: &mut SceneBuilder,
+) {
+    let u = ctx.u;
+    let pad = 6.0 * u;
+    let safe_top = HOST_SAFE_BOTTOM;
+    let w = 560.0_f32.min((viewport_w - 32.0).max(260.0));
+    let inner = (w - 2.0 * pad).max(120.0);
+    let rows = dialog.row_order();
+    let already = dialog
+        .plan
+        .files
+        .iter()
+        .filter(|f| f.status == FileRollbackStatus::AlreadyRestored)
+        .count();
+    let untracked = untracked_warning(&dialog.plan);
+    let fact = rewind_fact(dialog);
+    let fact_lines = ctx.measurer.wrap_lines(&fact, inner, ctx.base.size, false);
+    let warn_h = ctx.sm.line_height.max(14.0);
+    let mut content_h = fact_lines.len().max(1) as f32 * ctx.base.line_height + 3.0 * u;
+    content_h += rows.len() as f32 * ROW_H;
+    if dialog.expanded.is_some() {
+        content_h += 240.0 + u;
+    }
+    if already > 0 {
+        content_h += ROW_H;
+    }
+    if untracked.is_some() {
+        content_h += 2.0 * u + warn_h;
+    }
+    let title_h = ctx.lg.line_height + 3.0 * u + REWIND_SWITCH_H + 3.0 * u;
+    let refused = refused_line(dialog);
+    let err_h = if refused.is_some() {
+        ctx.sm.line_height + 2.0 * u
+    } else {
+        0.0
+    };
+    let hint_h = if dialog.hint_until_ms.is_some_and(|t| now_ms < t) {
+        ctx.xs.line_height + u
+    } else {
+        0.0
+    };
+    let footer_h = 6.0 * u + 32.0 + err_h + hint_h;
+    let max_h = (viewport_h - safe_top - 96.0).max(200.0);
+    let h = (2.0 * pad + title_h + content_h + footer_h).min(max_h);
+    let body_h = (h - 2.0 * pad - title_h - footer_h).max(40.0);
+    dialog.max_scroll_y = (content_h - body_h).max(0.0);
+    dialog.scroll_y = dialog.scroll_y.clamp(0.0, dialog.max_scroll_y);
+    let rect = Rect::new(
+        ((viewport_w - w) * 0.5).max(8.0),
+        safe_top
+            + ((viewport_h - safe_top - h) * 0.5)
+                .max(48.0)
+                .min((viewport_h - safe_top - h).max(0.0)),
+        w,
+        h,
+    );
+    surface(rect, ctx, scene);
+    title_row(dialog, queue_total, rect.x + pad, rect.y + pad, inner, ctx, scene);
+    rewind_switch(
+        dialog,
+        Rect::new(rect.x + pad, rect.y + pad + ctx.lg.line_height + 3.0 * u, inner, REWIND_SWITCH_H),
+        ctx,
+        scene,
+    );
+    let body = Rect::new(rect.x + pad, rect.y + pad + title_h, inner, body_h);
+    scene.push_clip(body);
+    let x = body.x;
+    let mut y = body.y - dialog.scroll_y;
+    for line in &fact_lines {
+        label(scene, x, y, line.clone(), ctx.c("ink"), ctx.base, FontWeight::Regular, inner);
+        y += ctx.base.line_height;
+    }
+    y += 3.0 * u;
+    dialog.view_h = body.h;
+    dialog.row_tops.clear();
+    let visible = |top: f32, h: f32| top + h > body.y && top < body.y + body.h;
+    for path in &rows {
+        dialog.row_tops.push((path.clone(), y - body.y + dialog.scroll_y));
+        let expanded = dialog.expanded.as_deref() == Some(path.as_str());
+        if visible(y, ROW_H)
+            && let Some(file) = dialog.file(path).cloned()
+        {
+            file_row(dialog, &file, Rect::new(x, y, inner, ROW_H), true, ctx, scene);
+        }
+        y += ROW_H;
+        if expanded {
+            if visible(y, 240.0)
+                && let Some(file) = dialog.file(path).cloned()
+            {
+                render_diff_area(dialog, &file, DiffTab::IfRestored, Rect::new(x, y, inner, 240.0), ctx, scene);
+            }
+            y += 240.0 + u;
+        }
+    }
+    if already > 0 {
+        let row = Rect::new(x, y, inner, ROW_H);
+        label(
+            scene,
+            x,
+            y + 5.0,
+            format!("{} {already} already match", if dialog.already_open { "v" } else { ">" }),
+            ctx.c("ink-3"),
+            ctx.sm,
+            FontWeight::Regular,
+            inner,
+        );
+        hit(scene, row, "rollback:toggle_already", "");
+        y += ROW_H;
+    }
+    if let Some(text) = &untracked {
+        y += 2.0 * u;
+        scene.icon(
+            IconId::Warning,
+            Rect::new(x, y + (warn_h - 14.0) * 0.5, 14.0, 14.0),
+            ctx.c("warn"),
+            ICON_STROKE,
+        );
+        label(scene, x + 20.0, y, text.clone(), ctx.c("ink"), ctx.sm, FontWeight::Regular, inner - 20.0);
+    }
+    scene.pop_clip();
+    let fy = rect.y + rect.h - pad - 32.0 - hint_h;
+    if let Some(line) = refused {
+        label(scene, rect.x + pad, fy - err_h, line, ctx.c("err"), ctx.sm, FontWeight::Medium, inner);
+    }
+    footer_buttons(dialog, rect.x + rect.w - pad, fy, now_ms, reduced_motion, ctx, scene);
+}
+
+/// The two-way switch of a rewind: move the conversation back with the files, or only the files.
+fn rewind_switch(dialog: &RollbackDialog, rect: Rect, ctx: &Ctx<'_>, scene: &mut SceneBuilder) {
+    let seg_w = rect.w * 0.5;
+    scene.stroke_rect(rect, ctx.c("sep"), 1.0, 6.0, false);
+    for (i, (label_text, payload, on)) in [
+        ("Conversation and files", "conversation", !dialog.files_only),
+        ("Files only", "files", dialog.files_only),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seg = Rect::new(rect.x + seg_w * i as f32, rect.y, seg_w, rect.h);
+        if on {
+            scene.fill_rect(seg.inset(1.0, 1.0), ctx.c("well"), 5.0);
+        }
+        let tw = ctx.measurer.measure_width(label_text, ctx.sm.size, false);
+        label(
+            scene,
+            seg.x + ((seg.w - tw) * 0.5).max(4.0),
+            seg.y + (seg.h - ctx.sm.line_height) * 0.5,
+            label_text,
+            if on { ctx.c("ink") } else { ctx.c("ink-3") },
+            ctx.sm,
+            if on { FontWeight::Medium } else { FontWeight::Regular },
+            seg.w - 8.0,
+        );
+        hit(scene, seg, "rollback:mode", payload);
+    }
 }
 
 fn file_row(
@@ -1841,7 +2061,7 @@ fn render_drawer(
         );
     }
     let header_h = pad + ctx.lg.line_height + u + ctx.base.line_height + 2.0 * u;
-    let sentences = what_happens(&dialog.plan, &dialog.choices);
+    let sentences = what_happens(&dialog.plan, &dialog.choices, true);
     let details_h = if dialog.details_open {
         sentences.len() as f32 * ctx.sm.line_height + 2.0 * u
     } else {
@@ -3076,7 +3296,7 @@ mod tests {
         assert_eq!(sel.len(), 4);
         assert!(sel.iter().all(|s| s.path != "README.md"));
         assert_eq!(
-            what_happens(&d.plan, &d.choices),
+            what_happens(&d.plan, &d.choices, true),
             vec![
                 "Writes 2 files. Saves each file it overwrites first.",
                 "Keeps 2 files as they are now.",
@@ -3094,6 +3314,18 @@ mod tests {
             Some(false)
         );
         assert_eq!(d.file("src/net.rs").map(text_compare_allowed), Some(true));
+    }
+
+    #[test]
+    fn a_rewind_in_the_conflict_drawer_stays_a_file_review() {
+        let mut d = open(sample_plan());
+        d.set_rewind(Some(9));
+        assert_eq!((d.rewind_node, d.rewinds_conversation()), (None, None));
+        assert_eq!(d.approve_label(), "Roll back 2 files");
+        assert_eq!(
+            untracked_warning(&d.plan).as_deref(),
+            Some("1 file changed by commands is not restored.")
+        );
     }
 
     #[test]
