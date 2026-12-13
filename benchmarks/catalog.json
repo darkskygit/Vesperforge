@@ -375,7 +375,7 @@
             "4": "200K"
           },
           "methodologyNotes": [
-            "Prompts end at natural conversation boundaries. The longest concurrent point comes from an earlier release.",
+            "Prompts end at natural conversation boundaries.",
             "Single-stream runs use the native DSpark drafter with bit-exact verification. Concurrent runs decode without drafting and measure the union of active decode windows.",
             "oMLX did not serve this checkpoint."
           ],
