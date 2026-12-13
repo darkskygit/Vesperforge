@@ -556,6 +556,7 @@ pub fn render_workbench_frame(
         let map_rows = crate::bridge::build_branch_map(&app.state, app.now_ms);
         let anchor_x = left_w + 277.5;
         let pop_dy = (1.0 - map_t) * -10.0;
+        let hit_start = scene.hit_count();
         crate::inspector::render_branch_map_popover(
             &mut scene,
             &pal,
@@ -567,6 +568,9 @@ pub fn render_workbench_frame(
             app.map_pinned,
             app.now_ms,
         );
+        if !map_popover_open {
+            scene.retain_hits_from(hit_start, |_| false);
+        }
     }
 
     // Omni-Palette (`⌘K`)
