@@ -78,6 +78,20 @@ impl TextEngineBackend for Backend {
         vec!["text", "image", "video"]
     }
 
+    fn resident_memory(&self, model_id: &str) -> (Memory, &'static str) {
+        if model_id == "fixture" {
+            (
+                Memory {
+                    wired: 12 * 1024 * 1024,
+                    peak: 16 * 1024 * 1024,
+                },
+                "measured",
+            )
+        } else {
+            (Memory::default(), "estimated")
+        }
+    }
+
     fn supports_numeric_reasoning_effort(&self, _: &str) -> bool {
         self.0.numeric_effort.load(Ordering::Relaxed)
     }
@@ -1559,6 +1573,21 @@ async fn configured_text_default_and_image_base_apply_to_http_requests() {
     assert_eq!(model, all["data"][0]);
     assert_eq!(model["object"], "model");
     assert!(model["created"].as_i64().unwrap() > 0);
+    assert_eq!(model["resident_wired_bytes"], 12 * 1024 * 1024);
+    assert_eq!(model["resident_peak_bytes"], 16 * 1024 * 1024);
+    assert_eq!(model["measurement"], "measured");
+    let metrics_text = h.get("/metrics").send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    let arbiter_line = metrics_text
+        .lines()
+        .find(|line| line.starts_with("vf_arbiter_wired_limit_bytes "))
+        .expect("vf_arbiter_wired_limit_bytes gauge missing");
+    let metrics_wired_limit: u64 = arbiter_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(all["wired_limit_bytes"].as_u64(), Some(metrics_wired_limit));
     assert_eq!(h.get("/v1/models/missing").send().await.unwrap().status(), StatusCode::NOT_FOUND);
     let images = Harness::start_config(true, 1000, budget, support::Mock::new().0, |config, _| {
         config.public_base_url = Some("https://images.example.com:443/prefix/".into());

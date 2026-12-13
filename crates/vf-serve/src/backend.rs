@@ -324,6 +324,11 @@ pub trait TextEngineBackend: Send + Sync + 'static {
     fn input_modalities(&self, _model_id: &str) -> Vec<&'static str> {
         vec!["text"]
     }
+    /// Resident memory footprint `(memory, measurement)` for `model_id` in single-model mode,
+    /// where `measurement` is `"measured"` or `"estimated"`.
+    fn resident_memory(&self, _model_id: &str) -> (Memory, &'static str) {
+        (Memory::default(), "estimated")
+    }
     fn supports_numeric_reasoning_effort(&self, _model_id: &str) -> bool {
         false
     }

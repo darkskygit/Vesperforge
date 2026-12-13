@@ -490,6 +490,7 @@ fn model_objects(app: &App) -> Vec<serde_json::Value> {
         .models()
         .into_iter()
         .map(|model| {
+            let (resident, measurement) = app.text.resident_memory(&model.id);
             json!({
                 "id": model.id,
                 "object": "model",
@@ -503,9 +504,9 @@ fn model_objects(app: &App) -> Vec<serde_json::Value> {
                 "residency_tier": "l0_full",
                 "pinned": false,
                 "draining_for_evict": false,
-                "resident_wired_bytes": 0,
-                "resident_peak_bytes": 0,
-                "measurement": "estimated",
+                "resident_wired_bytes": resident.wired,
+                "resident_peak_bytes": resident.peak,
+                "measurement": measurement,
                 "active_lanes": app.device.active_lanes(),
                 "queued_requests": 0,
                 "generation": 1,
@@ -518,8 +519,18 @@ fn model_objects(app: &App) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn arbiter_limits_bytes() -> (u64, u64) {
+    let (wired_limit, cache_limit) = vesperforge::governor::WiredLimitArbiter::global().current_limits();
+    (wired_limit.unwrap_or(0), cache_limit.unwrap_or(0))
+}
+
 async fn models(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
-    Json(json!({"object":"list","data":model_objects(&app)}))
+    let (wired_limit_bytes, _) = arbiter_limits_bytes();
+    Json(json!({
+        "object": "list",
+        "wired_limit_bytes": wired_limit_bytes,
+        "data": model_objects(&app),
+    }))
 }
 
 async fn model(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<serde_json::Value>> {
@@ -587,7 +598,7 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
         app.device.active_lanes()
     );
     let arbiter = vesperforge::governor::WiredLimitArbiter::global();
-    let (wired_limit, cache_limit) = arbiter.current_limits();
+    let (wired_limit, cache_limit) = arbiter_limits_bytes();
     let (handoff_used, handoff_max) = {
         let pool = app.handoff.lock().unwrap();
         (pool.used_bytes(), pool.max_bytes())
@@ -599,8 +610,8 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
          # TYPE vf_arbiter_active_slots gauge\nvf_arbiter_active_slots {}\n\
          # TYPE vf_handoff_used_bytes gauge\nvf_handoff_used_bytes {}\n\
          # TYPE vf_handoff_max_bytes gauge\nvf_handoff_max_bytes {}",
-        wired_limit.unwrap_or(0),
-        cache_limit.unwrap_or(0),
+        wired_limit,
+        cache_limit,
         arbiter.active_slot_count(),
         handoff_used,
         handoff_max,

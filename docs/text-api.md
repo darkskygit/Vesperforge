@@ -2,8 +2,9 @@
 
 `GET /v1/models` lists the configured model IDs with their
 `max_position_embeddings`, `kind`, `family`, `state`, `residency_tier`,
-`pinned`, byte counts and `load_count`. The token window comes from the
-checkpoint configuration. `GET /v1/models/{id}` returns one model object.
+`pinned`, byte counts (`resident_wired_bytes`, `resident_peak_bytes`, `measurement`), and `load_count`,
+alongside the top-level `wired_limit_bytes` matching `vf_arbiter_wired_limit_bytes` on `/metrics`.
+The token window comes from the checkpoint configuration. `GET /v1/models/{id}` returns one model object.
 `created` records the server start time. Use `capabilities.chat` to select
 chat models from a catalog that also contains image and upscale models. The backend accounts for the fully rendered input,
 history and output reservation within that window.

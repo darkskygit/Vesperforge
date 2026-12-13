@@ -1381,6 +1381,26 @@ async fn scenario_6_disk_region_refresh_control_plane_ws_switch_and_handoff() {
     assert!(metrics_text.contains("vf_device_ticks_total{class=\"model_load_shard\"}"));
     assert!(metrics_text.contains("vf_model_resident_wired_bytes{model=\"model-a\""));
     assert!(metrics_text.contains("vf_arbiter_wired_limit_bytes"));
+    let metrics_wired_limit: u64 = metrics_text
+        .lines()
+        .find(|line| line.starts_with("vf_arbiter_wired_limit_bytes "))
+        .expect("vf_arbiter_wired_limit_bytes gauge missing")
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let models_body: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models_body["wired_limit_bytes"].as_u64(), Some(metrics_wired_limit));
 
     // Verify 409 model_busy via pure state machine check as well as HTTP status mapping.
     let busy_fault = Fault::new("model_busy", "busy");

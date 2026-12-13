@@ -519,6 +519,12 @@ impl TextEngineBackend for NativeMultiText {
             .map_or_else(|| vec!["text"], |model| model.input_modalities(model_id))
     }
 
+    fn resident_memory(&self, model_id: &str) -> (Memory, &'static str) {
+        self.get(model_id).map_or((Memory::default(), "estimated"), |model| {
+            <NativeText as TextEngineBackend>::resident_memory(&model, model_id)
+        })
+    }
+
     fn supports_numeric_reasoning_effort(&self, model_id: &str) -> bool {
         self.get(model_id).is_some_and(|model| model.supports_numeric_reasoning_effort(model_id))
     }
@@ -2177,6 +2183,19 @@ impl TextEngineBackend for NativeText {
             vec!["text", "image", "video"]
         } else {
             vec!["text"]
+        }
+    }
+
+    fn resident_memory(&self, model_id: &str) -> (Memory, &'static str) {
+        if model_id != self.model.id {
+            return (Memory::default(), "estimated");
+        }
+        let guard = self.loaded.read().unwrap();
+        if let Some(meta) = guard.1.as_ref() {
+            (meta.resident, "measured")
+        } else {
+            drop(guard);
+            (self.minimum_resident_memory(), "estimated")
         }
     }
 
