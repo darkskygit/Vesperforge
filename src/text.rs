@@ -11161,6 +11161,7 @@ mod tests {
         let plan = scope.probe(&hit_domain, &tokens, &[256]).unwrap();
         let restored = scope.load(&plan).unwrap();
         restored.start(&mut hit_session, tokens.clone()).unwrap();
+        drop(restored);
         assert_eq!(hit_session.prefill_step_greedy().unwrap(), Some(seed_a));
         let restored_logits: Vec<u32> = hit_session
             .decode(seed_a)
